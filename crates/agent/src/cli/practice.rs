@@ -12,15 +12,14 @@ use agent_bus::{
     TaskReply, TaskRequest,
 };
 use agent_practice::materialize::{
-    ApplyOptions, PlanAction, execute_apply, load_applied_manifest, load_applied_manifest_checked,
-    plan_apply,
+    ApplyOptions, PlanAction, execute_apply, load_applied_manifest_checked, plan_apply,
 };
 use agent_practice::render::{RenderOptions, render_bundle};
 use agent_practice::snapshot::{
     HostPracticeConfig, load_active, load_host_config, load_snapshot_version, publish,
     save_host_config,
 };
-use agent_practice::store::{CheckIssue, IssueSeverity, PracticeStore, check_repo};
+use agent_practice::store::{CheckIssue, CheckNote, IssueSeverity, PracticeStore, check_repo};
 use agent_practice::view::{
     EditCommitInput, apply_unified_diff, build_store_view, edit_and_commit, is_editable_store_path,
     read_head_file,
@@ -39,6 +38,7 @@ use serde::Serialize;
 
 use super::bus_practice::publish_practice_changed_id;
 use super::command::{ArgRule, Def, Doc};
+use super::remote;
 use super::root::Ctx;
 use super::task_route::{
     TaskBusContext, call_task_op_as, caller_actor, clean_inline_multiline, clean_line,
@@ -128,8 +128,16 @@ pub const STATUS_DOC: Doc = Doc {
     short: "Show active practice revision, applied harness state, and stale agents",
     long: r#"Status reports the configured practice store source, active published or
 cached revision, materialized harness versions, and any live local agents
-running an older practice revision or CLI version."#,
-    example: "  agent practice status\n  agent practice status --json",
+running an older practice revision or CLI version. It lists the repo overlays
+`apply --repo` materialized, with the version each was applied at, and flags
+stale ones and ones whose directory is gone.
+
+--host HOST asks another host's bus for its status, store host or leaf (the
+`practice` op, which that host's --remote-ops must allow; a host that allows
+it shares its store source directory, applied versions, repo overlay paths
+and stale agent names). A host that doesn't allow `practice`, or isn't
+linked, doesn't answer."#,
+    example: "  agent practice status\n  agent practice status --json\n  agent practice status --host laptop-2",
     args: ArgRule::None,
     ..Doc::DEFAULT
 };
@@ -138,6 +146,13 @@ running an older practice revision or CLI version."#,
 pub struct StatusArgs {
     #[arg(long = "json", help = "Print status as JSON")]
     pub json: bool,
+    #[arg(
+        long = "host",
+        value_name = "string",
+        default_value = "",
+        help = "Show another host's practice status over the bus"
+    )]
+    pub host: String,
     #[arg(hide = true)]
     pub args: Vec<String>,
 }
@@ -146,87 +161,53 @@ pub fn status_def() -> Def {
     leaf!(STATUS_DOC, StatusArgs, run_status)
 }
 
-#[derive(Serialize)]
-struct StaleAgentOut {
-    name: String,
-    backend: String,
-    practice_ver: u64,
-    practice_stale: bool,
-    cli_version: String,
-    cli_stale: bool,
-}
-
-#[derive(Serialize)]
-struct PracticeStatusJson {
-    host: String,
-    source: String,
-    store_id: String,
-    active_ver: u64,
-    active_sha: String,
-    git_rev: String,
-    applied_ver: u64,
-    drift: bool,
-    harnesses: std::collections::BTreeMap<String, u64>,
-    stale_agents: Vec<StaleAgentOut>,
-}
-
 fn run_status(ctx: &Ctx, args: &StatusArgs) -> anyhow::Result<()> {
-    let ddir = data_dir_of(ctx);
-    let hcfg = load_host_config(&ddir)?;
-    let active = load_active(&ddir)?;
-    let applied = load_applied_manifest(&ddir);
-
-    let active_ver = active.as_ref().map_or(0, |a| a.meta.practice_ver);
-    let applied_ver = applied.as_ref().map_or(0, |m| m.practice_ver);
-    let drift = active_ver > 0 && applied_ver != active_ver;
-
-    let mut stale_agents = Vec::new();
-    if let Ok(svc) = ctx.service()
-        && let Ok(store) = ctx.store()
-        && let Ok(agents) = store.list_agents()
-    {
-        for a in agents {
-            let is_ended = svc
-                .status_info(&a.name)
-                .ok()
-                .is_some_and(|i| i.status == agent_service::AGENT_STATUS_ENDED);
-            let st = svc.agent_staleness(&a, is_ended);
-            if st.practice_stale || st.cli_stale {
-                stale_agents.push(StaleAgentOut {
-                    name: a.name,
-                    backend: a.backend,
-                    practice_ver: st.practice_ver,
-                    practice_stale: st.practice_stale,
-                    cli_version: st.cli_version,
-                    cli_stale: st.cli_stale,
-                });
-            }
-        }
+    if !args.host.is_empty() {
+        agent_bus::validate_host(&args.host)?;
     }
-
-    let report = PracticeStatusJson {
-        host: ctx.cfg().host.clone(),
-        source: hcfg.source,
-        store_id: active
-            .as_ref()
-            .map_or_else(String::new, |a| a.meta.store_id.clone()),
-        active_ver,
-        active_sha: active
-            .as_ref()
-            .map_or_else(String::new, |a| a.meta.short_sha().to_string()),
-        git_rev: active
-            .as_ref()
-            .map_or_else(String::new, |a| a.meta.git_rev.clone()),
-        applied_ver,
-        drift,
-        harnesses: applied.map(|m| m.harnesses).unwrap_or_default(),
-        stale_agents,
+    let report = if remote::is_remote_host(ctx, &args.host) {
+        remote_practice_status(ctx, &remote::canonical_host(ctx, &args.host))?
+    } else {
+        let stale_agents = ctx
+            .service()
+            .map(|svc| svc.practice_stale_agents())
+            .unwrap_or_default();
+        agent_service::practice_status_report(
+            &data_dir_of(ctx),
+            &ctx.cfg().host,
+            stale_agents,
+        )?
     };
-
     if args.json {
         return ctx.print_json(&report);
     }
+    ctx.write_out(&format_practice_status(&report))
+}
 
+/// Asks `host` for its practice status over the bus. A host that doesn't
+/// answer is reported as the bus error says; a host that answers with an
+/// error gets a hint for the case that it predates the action, worded as a
+/// possibility since the error itself isn't inspected.
+fn remote_practice_status(ctx: &Ctx, host: &str) -> anyhow::Result<agent_bus::PracticeStatus> {
+    remote::call_remote(ctx, host, |c| {
+        c.practice_status(&agent_bus::Context::background(), host)
+    })
+    .map_err(|e| {
+        let refused = e
+            .chain()
+            .any(|c| c.downcast_ref::<agent_bus::RemoteError>().is_some());
+        if refused {
+            e.context(format!(
+                "host {host} refused practice status (if host {host}'s agent predates `practice status --host`, update it)"
+            ))
+        } else {
+            e.context(format!("asking host {host} for its practice status"))
+        }
+    })
+}
+
+/// The text `agent practice status` prints for `report`.
+pub(crate) fn format_practice_status(report: &agent_bus::PracticeStatus) -> String {
     let mut out = format!("Practice on {}:\n", report.host);
     if report.source.is_empty() {
         out += "  source:   (not configured)\n";
@@ -284,7 +265,35 @@ fn run_status(ctx: &Ctx, args: &StatusArgs) -> anyhow::Result<()> {
             out += &format!("    {} ({}): {}\n", a.name, a.backend, tags.join(", "));
         }
     }
-    ctx.write_out(&out)
+    if !report.repo_overlays.is_empty() {
+        let stale = report.repo_overlays.iter().filter(|o| o.stale).count();
+        let missing = report.repo_overlays.iter().filter(|o| o.missing).count();
+        let mut counts = format!("{}", report.repo_overlays.len());
+        if stale > 0 {
+            counts += &format!(", {stale} stale");
+        }
+        if missing > 0 {
+            counts += &format!(", {missing} gone");
+        }
+        out += &format!("  repo overlays ({counts}):\n");
+        for o in &report.repo_overlays {
+            let ver = match (o.ver_source.as_str(), o.practice_ver) {
+                (_, 0) => "version unknown".to_string(),
+                ("header", v) => format!("v{v} (from its header)"),
+                (_, v) => format!("v{v}"),
+            };
+            let mut tags = String::new();
+            if o.parent_missing {
+                tags += " [gone: kept, the directory that held it is missing too (an unmounted volume?)]";
+            } else if o.missing {
+                tags += " [gone: the next apply forgets it]";
+            } else if o.stale {
+                tags += " [stale]";
+            }
+            out += &format!("    {} {ver}{tags}\n", o.root);
+        }
+    }
+    out
 }
 
 // `agent practice check`
@@ -335,6 +344,9 @@ struct CheckReportJson {
     errors: usize,
     warnings: usize,
     issues: Vec<CheckIssue>,
+    /// Budget overrides `--repo` applied (`[budgets.repo_agents_md]`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    notes: Vec<CheckNote>,
 }
 
 fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
@@ -350,12 +362,12 @@ fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
     };
     let store = PracticeStore::load(&store_root)?;
     let mut issues = store.validate();
+    let mut notes = Vec::new();
     if !args.repo.is_empty() {
         let repo = expand_tilde(&args.repo);
-        issues.extend(check_repo(
-            &repo,
-            store.manifest.budgets.max_repo_agents_md_bytes,
-        ));
+        let found = check_repo(&repo, &store.manifest);
+        issues.extend(found.issues);
+        notes = found.notes;
     }
 
     let errors = issues
@@ -373,15 +385,20 @@ fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
             errors,
             warnings,
             issues,
+            notes,
         })?;
     } else if issues.is_empty() {
-        ctx.write_out(&format!(
+        let mut out = format!(
             "Practice store {} is valid ({} rules, {} skills, {} roles, 0 issues).\n",
             store_root.display(),
             store.rules.len(),
             store.skills.len(),
             store.roles.len(),
-        ))?;
+        );
+        for note in &notes {
+            out += &format!("  [note] {}: {}\n", note.path, note.message);
+        }
+        ctx.write_out(&out)?;
     } else {
         let mut out = format!(
             "Practice check for {}: {} error(s), {} warning(s):\n",
@@ -395,6 +412,9 @@ fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
                 IssueSeverity::Warning => "WARN ",
             };
             out += &format!("  [{sev}] {}: {}\n", issue.path, issue.message);
+        }
+        for note in &notes {
+            out += &format!("  [note] {}: {}\n", note.path, note.message);
         }
         ctx.write_out(&out)?;
     }
@@ -811,7 +831,16 @@ fn run_apply(ctx: &Ctx, args: &ApplyArgs) -> anyhow::Result<()> {
             PlanAction::Blocked { path, reason } => {
                 out += &format!("  [BLOCK]  {path}: {reason}\n");
             }
+            PlanAction::ForgetRepo { repo_root } => {
+                let verb = if args.apply { "forgot" } else { "forget" };
+                out += &format!(
+                    "  [forget] {verb} repo {repo_root}: its directory is gone (applied.json record only)\n"
+                );
+            }
         }
+    }
+    for note in &plan.notes {
+        out += &format!("  [note]   {note}\n");
     }
     if !plan.backups.is_empty() {
         out += "\nBackups created before adoption:\n";

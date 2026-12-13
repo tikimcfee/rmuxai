@@ -120,10 +120,10 @@ prompt: `agent approve <name>` trusts the folder (a Claude agent's first
 message waits for that, then goes in), or respawn with `--trust-workspace`,
 which answers it at launch (trusting a folder enables its own hooks and
 settings, so only for folders you trust). A Claude agent is launched
-with `--settings '{"skillOverrides":{"auto-mode-setup":"off"}}'` (its
-session only): that turns off `/auto-mode-setup` there, and with it the
-"Teach auto mode about your environment?" offer, which comes up when a
-turn ends and would take the next message's keys. The agent
+with `--settings '{"env":{"CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY":"1"},"skillOverrides":{"auto-mode-setup":"off"}}'`
+(its session only, carried across `/restart`): that disables Claude's inline
+feedback surveys and `/auto-mode-setup` there, both of which come up when a
+turn ends and would cover the input line or take the next message's keys. The agent
 starts in the directory you run spawn from (`--cwd DIR` picks another),
 with that project's permission settings; `--skip-permissions` bypasses
 them (use with caution). `--model <model>` runs the CLI on that model
@@ -997,7 +997,7 @@ agent practice check [--repo ~/src/myrepo]           # validate schema, INDEX.md
 agent practice publish                               # publish an immutable monotonic snapshot (vN) and emit changed:practice
 agent practice sync [--from HOST]                    # pull the latest verified snapshot from the hub over OP_PRACTICE
 agent practice apply [--harness claude|agy|aider] [--repo DIR] [--global] [--latest] [--adopt-existing] [--apply]
-agent practice status [--json]                       # active revision, applied harnesses, drift, stale agents
+agent practice status [--host HOST] [--json]         # active revision, applied harnesses, drift, repo overlays, stale agents
 agent practice render --harness claude [--role NAME] # deterministic rendered prompt bundle
 agent practice propose <file> --why "..." [--what "..."] [--patch FILE] [--json]
 agent practice proposals [--all] [--show ID] [--json]
@@ -1006,7 +1006,9 @@ agent friction add "<summary>" --practice <file>     # cite a practice file for 
 ```
 
 - Hosts configured with `agent practice set-source <dir>` advertise
-  `rmux/<host>/serves/practice` and serve `OP_PRACTICE` over the bus.
+  `rmux/<host>/serves/practice` and serve their snapshot over `OP_PRACTICE`.
+  Every host whose `--remote-ops` allows `practice` answers its `status`
+  action; a host with no source refuses snapshot reads.
   Leaf hosts running `agent bus run` automatically sync newly published
   snapshots via event-driven `PracticeWatcher` (reacting to `serves/practice`
   liveliness and `changed:practice` events, zero timers) and emit local
@@ -1020,7 +1022,20 @@ agent friction add "<summary>" --practice <file>     # cite a practice file for 
   snapshot (touching nothing global and leaving the host's applied version
   unchanged); pass `--global` with `--repo` to apply global + repo together, or
   `--latest` with `--repo` to render only the repo from the latest unapplied
-  snapshot.
+  snapshot. `applied.json` records each repo's overlays and the practice
+  version they were applied at; every apply forgets the records of a repo
+  whose directory is gone (`[forget]` lines), and `practice status` lists the
+  repo overlays, flagging ones left at an older version.
+- `practice status --host HOST` reads another host's status over the bus,
+  store host or leaf (`OP_PRACTICE`'s `status` action, read-only): a host
+  whose `--remote-ops` allows `practice` shares its store source directory,
+  applied versions, repo overlay paths and stale agent names.
+- `practice check --repo DIR` holds the repo's AGENTS.md to
+  `[budgets] max_repo_agents_md_bytes`, or to its own cap when practice.toml
+  names one for an upstream-owned file
+  (`[budgets.repo_agents_md] makepad = { max_bytes = 50000, reason = "upstream-owned" }`,
+  matched by repo name, worktree or alias); a file over the default but within
+  its cap passes with a `[note]` line.
 - `spawn --role <name>` injects `roles/<name>.md` from the active snapshot
   (preserving `_role` across resume) and rejects unknown role names.
 - Every spawned agent records `_practice_ver`, `_practice_sha`, and

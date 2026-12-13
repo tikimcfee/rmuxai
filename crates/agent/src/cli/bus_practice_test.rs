@@ -117,6 +117,20 @@ fn seed_store(root: &Path, rule_text: &str) {
     );
 }
 
+/// Configures `src` as the practice store source of the host whose data
+/// directory is `data`, so its handler serves snapshot reads (`meta`,
+/// `bundle`); a host without a source answers only `status`.
+fn make_store_host(data: &Path, src: &Path) {
+    save_host_config(
+        data,
+        &HostPracticeConfig {
+            source: src.display().to_string(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+}
+
 struct LinkedPair {
     _hub_dir: TempDir,
     _leaf_dir: TempDir,
@@ -240,6 +254,7 @@ fn watcher_syncs_on_liveliness_and_changed_events_and_flags_stale_agents() {
     let store_src = pair.hub_data.join("source-store");
     seed_store(&store_src, "Convention version 1.");
     publish(&store_src, &pair.hub_data, false).unwrap();
+    make_store_host(&pair.hub_data, &store_src);
 
     // Start leaf's local changed subscriber BEFORE watcher so we observe the
     // leaf's own CHANGED_PRACTICE broadcast (zero sleeps).
@@ -425,6 +440,7 @@ fn watcher_rejects_tampered_bundle_without_mutating_local_snapshot() {
                     files.insert("practice.toml".into(), "dGFtcGVy".into());
                     Ok(PracticeReply::Bundle(PracticeBundle { meta, files }))
                 }
+                PracticeAction::Status => anyhow::bail!("unused"),
             }
         }
     }
@@ -464,6 +480,7 @@ fn cli_practice_sync_pulls_once_is_idempotent_and_refuses_source_host() {
     let store_src = pair.hub_data.join("source-store");
     seed_store(&store_src, "Sync CLI rule v1.");
     publish(&store_src, &pair.hub_data, false).unwrap();
+    make_store_host(&pair.hub_data, &store_src);
 
     let hub_handler = Arc::new(new_rpc_handler(Arc::clone(&pair.hub_svc)));
     let _hub_rpc = serve_rpc(&pair.hub_conn, "hub", hub_handler, ALL_OPS).unwrap();
@@ -543,6 +560,7 @@ fn multi_store_ambiguity_blocks_auto_sync_and_requires_from_flag() {
     let store_src = pair.hub_data.join("source-store");
     seed_store(&store_src, "Ambiguous store rule v1.");
     publish(&store_src, &pair.hub_data, false).unwrap();
+    make_store_host(&pair.hub_data, &store_src);
 
     let hub_handler = Arc::new(new_rpc_handler(Arc::clone(&pair.hub_svc)));
     let _hub_rpc = serve_rpc(&pair.hub_conn, "hub", hub_handler, ALL_OPS).unwrap();
@@ -717,6 +735,7 @@ fn leaf_pins_store_id_rejects_downgrade_and_same_ver_divergence_and_allows_expli
     let hub_src = pair.hub_data.join("hub-store");
     seed_store(&hub_src, "Hub reset v1.");
     publish(&hub_src, &pair.hub_data, false).unwrap();
+    make_store_host(&pair.hub_data, &hub_src);
 
     let hub_handler = Arc::new(new_rpc_handler(Arc::clone(&pair.hub_svc)));
     let _hub_rpc = serve_rpc(&pair.hub_conn, "hub", hub_handler, ALL_OPS).unwrap();
@@ -914,4 +933,155 @@ fn rejected_first_sync_leaves_no_practice_dir_and_corrupt_config_fails_closed() 
         !fresh.path().join("practice").exists(),
         "rejected first install must not create practice/ or .lock"
     );
+}
+
+#[test]
+fn practice_status_host_reads_another_hosts_applied_state_over_the_bus() {
+    let Some(pair) = start_linked_pair() else {
+        eprintln!("skipping: no agent-busd binary");
+        return;
+    };
+    // Hub: v1 published, applied, with one repo overlay root in a scratch dir
+    // left at v1 while v2 is active.
+    let store_src = pair.hub_data.join("source-store");
+    seed_store(&store_src, "Convention version 1.");
+    publish(&store_src, &pair.hub_data, false).unwrap();
+    seed_store(&store_src, "Convention version 2.");
+    publish(&store_src, &pair.hub_data, false).unwrap();
+    let overlay_root = pair.hub_data.join("scratch-repo");
+    fs::create_dir_all(&overlay_root).unwrap();
+    let root = overlay_root.display().to_string();
+    let applied = agent_practice::materialize::AppliedManifest {
+        store_id: "bus-test".into(),
+        practice_ver: 2,
+        harnesses: BTreeMap::from([("claude".to_string(), 2)]),
+        repo_overlays: BTreeMap::from([(
+            root.clone(),
+            std::collections::BTreeSet::from([format!("{root}/.claude/rules/x.md")]),
+        )]),
+        repo_overlay_vers: BTreeMap::from([(root.clone(), 1)]),
+        ..Default::default()
+    };
+    fs::write(
+        agent_practice::applied_manifest_path(&pair.hub_data),
+        serde_json::to_vec(&applied).unwrap(),
+    )
+    .unwrap();
+
+    let hub_handler = Arc::new(new_rpc_handler(Arc::clone(&pair.hub_svc)));
+    let _hub_rpc = serve_rpc(&pair.hub_conn, "hub", hub_handler, ALL_OPS).unwrap();
+
+    let leaf_run = |words: &[&str]| {
+        let (out, err) = (SharedBuf::default(), SharedBuf::default());
+        let mut ctx = Ctx::new(out.writer(), err.writer());
+        ctx.base_cfg = Some(pair.leaf_cfg.clone());
+        ctx.set_termd(Arc::new(NoTerm));
+        let res = run_words(&mut ctx, words);
+        (out.contents(), res)
+    };
+
+    let (json, res) = leaf_run(&["practice", "status", "--host", "hub", "--json"]);
+    res.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["host"], "hub");
+    assert_eq!(v["active_ver"], 2);
+    assert_eq!(v["applied_ver"], 2);
+    assert_eq!(v["repo_overlays"][0]["root"], root.as_str());
+    assert_eq!(v["repo_overlays"][0]["practice_ver"], 1);
+    assert_eq!(v["repo_overlays"][0]["stale"], true);
+
+    let (text, res) = leaf_run(&["practice", "status", "--host", "hub"]);
+    res.unwrap();
+    assert!(text.starts_with("Practice on hub:\n"), "{text}");
+    assert!(text.contains(&format!("    {root} v1 [stale]\n")), "{text}");
+
+    // A far side that answers with an error: the hint is worded as a
+    // possibility, never as the cause.
+    fs::write(pair.hub_data.join("practice/config.json"), b"not json").unwrap();
+    let (_, res) = leaf_run(&["practice", "status", "--host", "hub"]);
+    let msg = format!("{:#}", res.expect_err("hub's status fails"));
+    assert!(
+        msg.contains(
+            "host hub refused practice status (if host hub's agent predates `practice status --host`, update it)"
+        ),
+        "{msg}"
+    );
+}
+
+/// `agent bus run` on a host with no practice source (every leaf) still
+/// declares the `practice` queryable when `practice` is in `--remote-ops`, so
+/// it answers `status`; it refuses snapshot reads, and holds no
+/// `serves/practice` token (discovery and auto-sync are store-only).
+#[test]
+fn serve_bus_answers_practice_status_on_a_host_without_a_source() {
+    use super::bus::{BusRunArgs, BusStop, query_bus, serve_bus};
+
+    let Some(busd) = busd_binary() else {
+        eprintln!("skipping: no agent-busd binary");
+        return;
+    };
+    let env = super::testenv::TestEnv::new();
+    env.ctx.set_termd(Arc::new(NoTerm));
+    env.ctx.set_caller_chain(|| Ok(Vec::new()));
+    let cfg = env.ctx.cfg().clone();
+    agent_bus::init_identity(cfg.bus_dir(), "local").unwrap();
+    let args = BusRunArgs {
+        listen: String::new(),
+        remote_ops: agent_bus::DEFAULT_REMOTE_OPS
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        task_store: String::new(),
+        non_agent_namespaces: String::new(),
+        saved: false,
+        args: Vec::new(),
+    };
+    struct StopOnDrop<'a>(&'a BusStop);
+    impl Drop for StopOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.stop();
+        }
+    }
+    let stop = BusStop::new().unwrap();
+    std::thread::scope(|s| {
+        let ctx = &env.ctx;
+        let run = s.spawn(|| serve_bus(ctx, &args, Some(busd), &stop));
+        let _stop_on_panic = StopOnDrop(&stop);
+        // serve_bus has no ready event to wait on; this is the startup wait
+        // every serve_bus test uses.
+        agent_base::await_::until("bus status", || {
+            match query_bus(ctx, Duration::from_secs(1)) {
+                Ok(_) => ("ok".into(), true),
+                Err(e) => (format!("{e:#}"), false),
+            }
+        });
+
+        let nc = ctx.bus_connect().unwrap();
+        let rpc = agent_bus::RpcClient::new(nc.clone(), DEFAULT_RPC_TIMEOUT);
+        let bg = Context::background();
+        let st = rpc
+            .practice_status(&bg, "local")
+            .expect("a host without a source answers practice status");
+        assert_eq!(st.host, "local");
+        assert!(st.source.is_empty());
+
+        let err = rpc
+            .practice(&bg, "local", &PracticeRequest::meta())
+            .expect_err("a host without a source serves no snapshot");
+        assert!(
+            format!("{err:#}").contains("no practice store source configured"),
+            "{err:#}"
+        );
+        let tokens = nc
+            .alive_now(
+                &subject_serves("local", OP_PRACTICE),
+                agent_bus::FLEET_TIMEOUT,
+            )
+            .unwrap();
+        assert!(tokens.is_empty(), "no serves/practice token: {tokens:?}");
+        nc.close();
+
+        stop.stop();
+        run.join().unwrap().unwrap();
+    });
 }

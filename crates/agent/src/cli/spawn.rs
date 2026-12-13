@@ -68,12 +68,14 @@ session-only --settings trustedWorkspaces without editing settings.json; for
 Claude, by answering its prompt; trusting a folder also enables its own hooks
 and settings, so only for folders you trust).
 
-A Claude agent is launched with --settings '{"skillOverrides":
-{"auto-mode-setup":"off"}}', for its session only: that turns off
-/auto-mode-setup there, whose offer comes up when a turn ends in auto mode
-and would take the keys of the next message. Another dialog Claude shows
-on its own (at startup or between turns) makes the agent waiting, tool
-"dialog"; its first message is held until the dialog is gone.
+A Claude agent is launched with --settings '{"env":
+{"CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY":"1"},"skillOverrides":
+{"auto-mode-setup":"off"}}', for its session only: that disables Claude's
+inline feedback surveys and /auto-mode-setup there, both of which come up
+when a turn ends and would cover the input line or take the keys of the
+next message. Another dialog Claude shows on its own (at startup or between
+turns) makes the agent waiting, tool "dialog"; its first message is held
+until the dialog is gone.
 
 If agy lands on its sign-in screen ("Select login method:", e.g. after a
 reboot when the OS keyring is locked), the agent is waiting with tool

@@ -39,15 +39,15 @@ use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_bus::zconfig::{self, RouterSpec};
 use agent_bus::{
     BUS_LOG_FILE, BUS_URL_FILE, BUSD_ERR_FILE, BUSD_LINKS_FILE, BUSD_READY_FILE, DISCLAIMED_ENV,
-    LOCAL_PROBE, RuntimeOwner, load_identity, load_peers, remove_owned_runtime_files,
-    subject_local, validate_host,
+    LOCAL_PROBE, RuntimeOwner, SingleWriteAppendFile, load_identity, load_peers,
+    remove_owned_runtime_files, subject_local, validate_host,
 };
 use serde::Serialize;
 use tokio::signal::unix::{SignalKind, signal};
@@ -409,7 +409,15 @@ async fn serve_router(
             if t.is_multicast() || t.whatami() != WhatAmI::Router {
                 return;
             }
-            let _ = transport_tx.send(PeerEvent::RouterDelete(*t.zid()));
+            let zid = *t.zid();
+            let (probe_seq, since_probe_ms) = probe::since_last_probe();
+            let _ = transport_tx.send(PeerEvent::RouterDelete(zid));
+            tracing::info!(
+                zid = %zid,
+                probe_seq,
+                since_probe_ms,
+                "wake-timeline: link_down"
+            );
         })
         .await
         .map_err(|e| anyhow::anyhow!("declaring transport events listener: {e}"))?;
@@ -427,8 +435,8 @@ async fn serve_router(
                 return;
             }
             let link = event.link();
+            let from_history = !link_history_done_cb.load(Ordering::Acquire);
             if is_peer_unicast_link(link) {
-                let from_history = !link_history_done_cb.load(Ordering::Acquire);
                 let _ = peer_tx.send(PeerEvent::LinkPut {
                     zid: *link.zid(),
                     from_history,
@@ -455,7 +463,19 @@ async fn serve_router(
             else {
                 return;
             };
-            if zenoh_link_tls::mark_link_established(src, dst) {
+            let backoff_reset = zenoh_link_tls::mark_link_established(src, dst);
+            let (probe_seq, since_probe_ms) = probe::since_last_probe();
+            tracing::info!(
+                zid = %link.zid(),
+                %src,
+                %dst,
+                from_history,
+                backoff_reset,
+                probe_seq,
+                since_probe_ms,
+                "wake-timeline: link_up"
+            );
+            if backoff_reset {
                 tracing::debug!(%src, %dst, "peer TLS transport established; backoff reset");
             }
         })
@@ -1035,11 +1055,7 @@ fn check_bus_dir(dir: &Path) -> anyhow::Result<()> {
 
 fn init_logging(dir: &Path) -> anyhow::Result<()> {
     let log_path = dir.join(BUS_LOG_FILE);
-    let log_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(&log_path)
+    let writer = SingleWriteAppendFile::open(&log_path)
         .map_err(|e| anyhow::anyhow!("opening {}: {e}", log_path.display()))?;
     let filter = match std::env::var("RUST_LOG") {
         Ok(val) if !val.trim().is_empty() => {
@@ -1050,7 +1066,7 @@ fn init_logging(dir: &Path) -> anyhow::Result<()> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_ansi(false)
-        .with_writer(Mutex::new(log_file))
+        .with_writer(writer)
         .try_init();
     Ok(())
 }
@@ -1481,6 +1497,8 @@ fn parse_bool(s: &str) -> Result<bool, ()> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
 
     fn s(items: &[&str]) -> Vec<String> {

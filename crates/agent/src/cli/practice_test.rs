@@ -373,3 +373,36 @@ fn fold_peer_rubbing_dedups_by_item_id_and_preserves_votes() {
     assert_eq!(rubbing[0].items[0].host, "laptop-2");
     assert_eq!(rubbing[0].items[0].votes, 4);
 }
+
+/// Status says what apply will do with a gone root: forget it, or keep it
+/// because the directory that held it is missing too.
+#[test]
+fn practice_status_says_a_gone_root_with_a_gone_parent_is_kept() {
+    let overlay = |root: &str, parent_missing: bool| agent_bus::PracticeRepoOverlay {
+        root: root.into(),
+        practice_ver: 1,
+        ver_source: "applied".into(),
+        stale: false,
+        missing: true,
+        parent_missing,
+    };
+    let report = agent_bus::PracticeStatus {
+        host: "laptop-2".into(),
+        repo_overlays: vec![
+            overlay("/scratch/removed-repo", false),
+            overlay("/volumes/offline/repo", true),
+        ],
+        ..Default::default()
+    };
+    let text = super::practice::format_practice_status(&report);
+    assert!(
+        text.contains("    /scratch/removed-repo v1 [gone: the next apply forgets it]\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "    /volumes/offline/repo v1 [gone: kept, the directory that held it is missing too (an unmounted volume?)]\n"
+        ),
+        "{text}"
+    );
+}

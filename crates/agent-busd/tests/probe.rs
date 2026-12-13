@@ -1086,3 +1086,42 @@ fn measure_probe_and_lease_baselines() {
         drop(hub_daemon);
     }
 }
+
+#[test]
+fn probe_emits_wake_timeline_lines_in_bus_log() {
+    let host = ScratchHost::new("probe-log-host");
+    let daemon = host.start("127.0.0.1:0", BusdOpts::default());
+    let conn = host.connect();
+
+    let reply = conn
+        .probe(
+            &ProbeRequest {
+                reason: PROBE_REASON_WAKE.to_string(),
+                gone_addrs: Vec::new(),
+            },
+            TIMEOUT,
+        )
+        .expect("local probe request should succeed");
+    assert_eq!(reply.closed, 0);
+
+    // Every probe `wake-timeline:` line is written synchronously via
+    // `SingleWriteAppendFile` before `agent-busd` sends the query reply, so a
+    // single read with zero polling or timing assertions sees all four lines.
+    let log_text = std::fs::read_to_string(host.dir().join(agent_bus::BUS_LOG_FILE))
+        .expect("bus.log should exist after probe");
+    for expected in [
+        "wake-timeline: probe_fired",
+        "reason=\"wake\"",
+        "wake-timeline: probe_links_checked",
+        "wake-timeline: backoff_woken",
+        "wake-timeline: probe_tx",
+    ] {
+        assert!(
+            log_text.contains(expected),
+            "expected {expected:?} in bus.log:\n{log_text}"
+        );
+    }
+
+    drop(conn);
+    drop(daemon);
+}

@@ -1393,6 +1393,12 @@ fn bus_log_mark_tail() {
         .unwrap();
     append("after the cut\n");
     assert_eq!(mark.tail(), "after the cut");
+
+    // Wake-timeline entries are omitted so start-failure tails keep the real cause.
+    let mark = BusLogMark::now(&env.ctx);
+    append("ERROR bind failed\n");
+    append("2026-01-01T00:00:01Z  INFO agent_busd: wake-timeline: link_down zid=abc\n");
+    assert_eq!(mark.tail(), "ERROR bind failed");
 }
 
 /// A termd client whose respawn_pane first checks that the old bus's

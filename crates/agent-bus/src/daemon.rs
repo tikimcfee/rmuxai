@@ -3,7 +3,7 @@
 
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
@@ -520,12 +520,76 @@ fn clean_pipeless_files(dir: &Path) {
     }
 }
 
+/// Log prefix for measure-first wake timeline entries; skipped when reading
+/// `bus.log` for a daemon start-failure cause.
+pub const WAKE_TIMELINE_PREFIX: &str = "wake-timeline:";
+
+/// `tracing_subscriber::fmt::MakeWriter` that buffers each formatted event and
+/// flushes it via `write_all` onto a shared `O_APPEND` `0600` file descriptor
+/// with no process-local mutex. For normal log lines on POSIX filesystems this
+/// issues a single atomic-append `write(2)` so `agent-busd` and `agent bus run`
+/// sharing `bus.log` do not interleave lines (a short write still loops via
+/// `write_all`).
+#[derive(Clone)]
+pub struct SingleWriteAppendFile {
+    file: Arc<std::fs::File>,
+}
+
+impl SingleWriteAppendFile {
+    pub fn open(path: &Path) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)?;
+        Ok(Self {
+            file: Arc::new(file),
+        })
+    }
+}
+
+pub struct SingleWriteGuard {
+    file: Arc<std::fs::File>,
+    buf: Vec<u8>,
+}
+
+impl Write for SingleWriteGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for SingleWriteGuard {
+    fn drop(&mut self) {
+        if !self.buf.is_empty() {
+            let mut file_ref: &std::fs::File = &self.file;
+            let _ = file_ref.write_all(&self.buf);
+        }
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SingleWriteAppendFile {
+    type Writer = SingleWriteGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        SingleWriteGuard {
+            file: Arc::clone(&self.file),
+            buf: Vec::with_capacity(256),
+        }
+    }
+}
+
 fn last_bus_log_line(dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(dir.join(BUS_LOG_FILE)).ok()?;
     text.lines()
         .rev()
         .map(str::trim)
-        .find(|l| !l.is_empty())
+        .find(|l| !l.is_empty() && !l.contains(WAKE_TIMELINE_PREFIX))
         .map(ToOwned::to_owned)
 }
 
@@ -1118,6 +1182,46 @@ mod runtime_owner_tests {
         assert!(
             rx2.try_recv().is_ok(),
             "already-exited on_exit did not fire immediately"
+        );
+    }
+
+    #[test]
+    fn single_write_append_file_opens_0600_and_writes_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(BUS_LOG_FILE);
+        let writer = SingleWriteAppendFile::open(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "bus.log must be mode 0600");
+
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(writer)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(seq = 1, "wake-timeline: sample_a");
+            tracing::info!(seq = 2, "wake-timeline: sample_b");
+        });
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), 2, "got:\n{content}");
+        assert!(lines[0].contains("wake-timeline: sample_a"));
+        assert!(lines[1].contains("wake-timeline: sample_b"));
+    }
+
+    #[test]
+    fn last_bus_log_line_skips_wake_timeline_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(BUS_LOG_FILE),
+            "2026-01-01T00:00:00Z ERROR agent_busd: address already in use\n\
+             2026-01-01T00:00:01Z  INFO agent_busd: wake-timeline: link_down zid=abc\n\
+             2026-01-01T00:00:02Z  INFO agent_busd: wake-timeline: link_up zid=abc\n",
+        )
+        .unwrap();
+        assert_eq!(
+            last_bus_log_line(dir.path()).as_deref(),
+            Some("2026-01-01T00:00:00Z ERROR agent_busd: address already in use")
         );
     }
 }

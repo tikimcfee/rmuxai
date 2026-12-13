@@ -18,22 +18,35 @@ pub fn strip_terminal_escapes(s: &str) -> String {
     TERMINAL_ESCAPE_PATTERN.replace_all(s, "").into_owned()
 }
 
-// terminal_escape_pattern matches the escape sequences in a raw terminal
+/// If `s` starts with a terminal escape sequence (matching the exact grammar of
+/// [`strip_terminal_escapes`]), returns its byte length. Anchored at position 0
+/// so an unmatched leading ESC never scans past index 0.
+pub fn terminal_escape_len(s: &str) -> Option<usize> {
+    if !s.starts_with('\x1b') {
+        return None;
+    }
+    TERMINAL_ESCAPE_PREFIX.find(s).map(|m| m.end())
+}
+
+// TERMINAL_ESCAPE_REGEX_SRC matches the escape sequences in a raw terminal
 // stream, for terminal_lines: OSC (titles, shell integration marks), ended by
 // BEL or ST; DCS, SOS, PM, and APC, ended by ST; CSI, with its parameters,
 // intermediates, and final byte captured; and the rest, ESC plus optional
 // intermediates and a final byte (ESC 7, ESC ( B). A sequence cut off by the
 // end of the stream still matches, so a log read while the agent writes
 // doesn't leave half of one behind.
-static TERMINAL_ESCAPE_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)",
-        r"|\x1b[PX^_][^\x1b]*(?:\x1b\\|$)",
-        r"|\x1b\[([0-?]*)([ -/]*)([@-~]|$)",
-        r"|\x1b[ -/]*(?:[0-~]|$)",
-    ))
-    .unwrap()
-});
+const TERMINAL_ESCAPE_REGEX_SRC: &str = concat!(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)",
+    r"|\x1b[PX^_][^\x1b]*(?:\x1b\\|$)",
+    r"|\x1b\[([0-?]*)([ -/]*)([@-~]|$)",
+    r"|\x1b[ -/]*(?:[0-~]|$)",
+);
+
+static TERMINAL_ESCAPE_PATTERN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(TERMINAL_ESCAPE_REGEX_SRC).unwrap());
+
+static TERMINAL_ESCAPE_PREFIX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"\A(?:{TERMINAL_ESCAPE_REGEX_SRC})")).unwrap());
 
 // MAX_CURSOR_MOVE caps the spaces one cursor movement becomes, so
 // ESC [ 999999999 C can't allocate a gigabyte.

@@ -769,7 +769,8 @@ fn wait_stop_bounded(stop: &BusStop, max_wait: Duration) {
 pub fn run_bus_run(ctx: &Ctx, args: &BusRunArgs) -> anyhow::Result<()> {
     let stop = BusStop::for_signals()?;
     let args = run_settings(ctx, args, &|f| ctx.changed(f))?;
-    serve_bus(ctx, &args, None, &stop)
+    let log_path = std::path::Path::new(&ctx.cfg().bus_dir()).join(agent_bus::BUS_LOG_FILE);
+    serve_bus_with_log(ctx, &args, None, &stop, Some(&log_path))
 }
 
 /// What bus run runs with: its flags, and with --saved the saved settings
@@ -832,6 +833,20 @@ pub fn run_settings(
     Ok(args)
 }
 
+fn init_bus_run_logging(log_path: &std::path::Path) {
+    let Ok(writer) = agent_bus::SingleWriteAppendFile::open(log_path) else {
+        return;
+    };
+    // Fixed, explicit filter (never reads ambient RUST_LOG and omits bare
+    // `warn`) so `agent bus run` appends only its own `wake-timeline:` lines.
+    let filter = tracing_subscriber::EnvFilter::new("agent_bus=info,agent::cli::bus_stream=info");
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .with_writer(writer)
+        .try_init();
+}
+
 /// Serves the bus as bus run does, with agent-busd at busd (None: beside
 /// this binary, else on PATH), until stop says to.
 pub fn serve_bus(
@@ -839,6 +854,19 @@ pub fn serve_bus(
     args: &BusRunArgs,
     busd: Option<std::path::PathBuf>,
     stop: &BusStop,
+) -> anyhow::Result<()> {
+    serve_bus_with_log(ctx, args, busd, stop, None)
+}
+
+/// Like [`serve_bus`], optionally initialising `agent bus run` tracing to
+/// `log_path` (an explicit path, e.g. `<bus_dir>/bus.log`, or `None` for tests
+/// that do not want a global file subscriber).
+pub fn serve_bus_with_log(
+    ctx: &Ctx,
+    args: &BusRunArgs,
+    busd: Option<std::path::PathBuf>,
+    stop: &BusStop,
+    log_path: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
     let cfg = ctx.cfg();
     let host = cfg.host.clone();
@@ -863,10 +891,13 @@ pub fn serve_bus(
     let serve_tasks =
         task_store_wanted && args.remote_ops.iter().any(|o| o == agent_bus::OP_TASKS);
     let data_dir = std::path::PathBuf::from(agent_base::gostd::filepath::dir(&cfg.database_path));
-    // Single gate for the practice store role: both `OP_PRACTICE` and
-    // `rmux/<host>/serves/practice` are declared together iff this host has a
-    // configured local practice source and `practice` is in `--remote-ops`.
-    // Fail closed on a corrupt `practice/config.json`: neither serve nor watch.
+    // The `practice` queryable is declared whenever `practice` is in
+    // `--remote-ops`: every host answers `status` (the handler refuses
+    // snapshot reads on a host without a source). The store role's
+    // `rmux/<host>/serves/practice` token, which discovery, pull and auto-sync
+    // follow, is held iff this host also has a configured local practice
+    // source. Fail closed on a corrupt `practice/config.json`: no token, no
+    // watcher (status answers with the config error).
     let (practice_source_configured, practice_config_corrupt) =
         match agent_practice::snapshot::load_host_config(&data_dir) {
             Ok(c) => (!c.source.trim().is_empty(), false),
@@ -878,8 +909,8 @@ pub fn serve_bus(
                 (false, true)
             }
         };
-    let serve_practice = practice_source_configured
-        && args.remote_ops.iter().any(|o| o == agent_bus::OP_PRACTICE);
+    let practice_allowed = args.remote_ops.iter().any(|o| o == agent_bus::OP_PRACTICE);
+    let serve_practice = practice_source_configured && practice_allowed;
     // Check all bus Unix socket path lengths up front (`bus.sock`,
     // `stream.sock`, `control.sock`) so an overlong data dir fails immediately
     // with a clear error instead of Zenoh's bare SUN_LEN (frictions #80, #101).
@@ -896,6 +927,9 @@ pub fn serve_bus(
         remote_ops: Some(args.remote_ops.clone()),
         busd_path: busd.clone(),
     })?);
+    if let Some(path) = log_path {
+        init_bus_run_logging(path);
+    }
     cleanup_retired_mux_files(ctx);
 
     let Some(nc) = connect_own_bus(ctx, &d, stop)? else {
@@ -990,7 +1024,7 @@ pub fn serve_bus(
         .copied()
         .filter(|&op| {
             (op != agent_bus::OP_TASKS || serve_tasks)
-                && (op != agent_bus::OP_PRACTICE || serve_practice)
+                && (op != agent_bus::OP_PRACTICE || practice_allowed)
         })
         .collect();
     let rpc_handler: Arc<dyn agent_bus::Handler> = Arc::clone(&handler) as _;
@@ -1118,8 +1152,8 @@ pub fn serve_bus(
     } else {
         None
     };
-    // Says this host serves the centralized practice store (`OP_PRACTICE`):
-    // held while it runs iff `serve_practice` declared the `practice` queryable.
+    // Says this host is a practice store (`OP_PRACTICE` serves its snapshot):
+    // held while it runs iff it has a source and `practice` is allowed.
     let mut serves_practice = if serve_practice {
         Some(nc.declare_alive(&agent_bus::subject_serves(&host, agent_bus::OP_PRACTICE))?)
     } else {
@@ -2537,6 +2571,7 @@ impl BusLogMark {
         if start > from && !lines.is_empty() {
             lines.remove(0);
         }
+        lines.retain(|l| !l.contains(agent_bus::WAKE_TIMELINE_PREFIX));
         let keep = lines.len().saturating_sub(BUS_LOG_TAIL_LINES);
         let tail = lines[keep..]
             .iter()

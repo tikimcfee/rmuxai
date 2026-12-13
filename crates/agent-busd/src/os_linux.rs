@@ -132,10 +132,23 @@ async fn run_logind_listener(probe_tx: mpsc::Sender<ProbeEvent>, shutdown: Cance
                 Some(Ok(msg)) => {
                     match msg.body().deserialize::<bool>() {
                         Ok(false) => {
+                            let (probe_seq, since_probe_ms) = crate::probe::since_last_probe();
                             let _ = probe_tx.try_send(ProbeEvent::new(ProbeReason::Wake));
+                            tracing::info!(
+                                msg = "powered_on",
+                                probe_seq,
+                                since_probe_ms,
+                                "wake-timeline: os_wake"
+                            );
                         }
                         Ok(true) => {
-                            tracing::debug!("system preparing for sleep");
+                            let (probe_seq, since_probe_ms) = crate::probe::since_last_probe();
+                            tracing::info!(
+                                msg = "will_sleep",
+                                probe_seq,
+                                since_probe_ms,
+                                "wake-timeline: os_wake"
+                            );
                         }
                         Err(e) => {
                             tracing::debug!(error = %e, "ignoring malformed PrepareForSleep signal");
@@ -329,7 +342,15 @@ fn run_netlink_loop(nl_fd: OwnedFd, stop_rd: OwnedFd, probe_tx: mpsc::Sender<Pro
         }
 
         if changed {
+            let (probe_seq, since_probe_ms) = crate::probe::since_last_probe();
+            let gone_str = crate::probe::format_ip_list(&gone_addrs);
             let _ = probe_tx.try_send(ProbeEvent::network_with_gone(gone_addrs));
+            tracing::info!(
+                gone_addrs = %gone_str,
+                probe_seq,
+                since_probe_ms,
+                "wake-timeline: os_netlink"
+            );
         }
         if fatal {
             break;

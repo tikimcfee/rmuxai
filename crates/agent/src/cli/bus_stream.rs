@@ -825,29 +825,73 @@ fn handle_stream_conn(
                 }
             }
         }
-        StreamSockReq::Dial { host, service } => match tracker.open(&host, &service) {
-            Ok(opened) => {
-                if !write_ok_line(&sock, stop_rd.as_raw_fd(), stop) {
-                    drop(opened);
-                    return;
+        StreamSockReq::Dial { host, service } => {
+            let dial_start = std::time::Instant::now();
+            let (canonical, result) = tracker.open_with_host(&host, &service);
+            let open_ms = dial_start.elapsed().as_millis() as u64;
+            let since_host_up_ms = tracker.since_host_up_ms(&canonical);
+            match result {
+                Ok(opened) => {
+                    let ok_sent = write_ok_line(&sock, stop_rd.as_raw_fd(), stop);
+                    tracing::info!(
+                        host = ?opened.target_host(),
+                        service = ?service,
+                        outcome = "ok",
+                        open_ms,
+                        since_host_up_ms,
+                        code = "",
+                        "wake-timeline: stream_open"
+                    );
+                    if !ok_sent {
+                        drop(opened);
+                        return;
+                    }
+                    drop(_on_stop);
+                    drop(stop_rd);
+                    drop(stop_wr_fd);
+                    let _ = opened.run_pump(sock, leftover);
                 }
-                drop(_on_stop);
-                drop(stop_rd);
-                drop(stop_wr_fd);
-                let _ = opened.run_pump(sock, leftover);
+                Err(e) => {
+                    write_err_line(&sock, e.code, &e.message, stop_rd.as_raw_fd(), stop);
+                    tracing::info!(
+                        host = ?canonical,
+                        service = ?service,
+                        outcome = "err",
+                        open_ms,
+                        since_host_up_ms,
+                        code = e.code.as_str(),
+                        "wake-timeline: stream_open"
+                    );
+                }
             }
-            Err(e) => {
-                write_err_line(&sock, e.code, &e.message, stop_rd.as_raw_fd(), stop);
+        }
+        StreamSockReq::Probe { reason } => {
+            let probe_start = std::time::Instant::now();
+            let result = tracker.probe(&reason);
+            let probe_ms = probe_start.elapsed().as_millis() as u64;
+            match result {
+                Ok(()) => {
+                    let _ = write_ok_line(&sock, stop_rd.as_raw_fd(), stop);
+                    tracing::info!(
+                        reason = ?reason,
+                        outcome = "ok",
+                        probe_ms,
+                        code = "",
+                        "wake-timeline: stream_probe"
+                    );
+                }
+                Err(e) => {
+                    write_err_line(&sock, e.code, &e.message, stop_rd.as_raw_fd(), stop);
+                    tracing::info!(
+                        reason = ?reason,
+                        outcome = "err",
+                        probe_ms,
+                        code = e.code.as_str(),
+                        "wake-timeline: stream_probe"
+                    );
+                }
             }
-        },
-        StreamSockReq::Probe { reason } => match tracker.probe(&reason) {
-            Ok(()) => {
-                let _ = write_ok_line(&sock, stop_rd.as_raw_fd(), stop);
-            }
-            Err(e) => {
-                write_err_line(&sock, e.code, &e.message, stop_rd.as_raw_fd(), stop);
-            }
-        },
+        }
         StreamSockReq::WatchLinks => {
             serve_watch_links(sock, tracker, stop_rd.as_raw_fd(), stop);
         }
@@ -2846,5 +2890,123 @@ mod tests {
         hub_conn.close();
         leaf_d.shutdown();
         hub_d.shutdown();
+    }
+
+    #[test]
+    fn handle_stream_conn_emits_wake_timeline_stream_open_and_probe() {
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        struct BufGuard(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for BufGuard {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
+            type Writer = BufGuard;
+            fn make_writer(&'a self) -> Self::Writer {
+                BufGuard(Arc::clone(&self.0))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let tracker = LinkTracker::new("host-a", Some(dir.path().to_path_buf()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (stop_ctx, _cancel) = Context::with_cancel(&Context::background());
+        let local_streams = Arc::new(AtomicUsize::new(0));
+        let hooks = LocalStreamTestHooks::default();
+
+        let buf = BufWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(buf.clone())
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            // 1. Dial request (bus is down -> immediate deterministic error reply).
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client
+                .write_all(b"{\"op\":\"dial\",\"host\":\"host-b\",\"service\":\"termd/agents\"}\n")
+                .unwrap();
+            handle_stream_conn(
+                server,
+                dir.path(),
+                "host-a",
+                None,
+                &local_streams,
+                &tracker,
+                &stop,
+                &stop_ctx,
+                &hooks,
+            );
+            let mut reply = String::new();
+            BufReader::new(client).read_line(&mut reply).unwrap();
+            assert!(reply.contains("\"ok\":false"), "dial reply = {reply}");
+
+            // 2. Dial with embedded newline in service -> escaped, stays one line.
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client
+                .write_all(b"{\"op\":\"dial\",\"host\":\"host-b\",\"service\":\"bad\\nforged\"}\n")
+                .unwrap();
+            handle_stream_conn(
+                server,
+                dir.path(),
+                "host-a",
+                None,
+                &local_streams,
+                &tracker,
+                &stop,
+                &stop_ctx,
+                &hooks,
+            );
+            let mut reply = String::new();
+            BufReader::new(client).read_line(&mut reply).unwrap();
+            assert!(reply.contains("\"ok\":false"), "bad dial reply = {reply}");
+
+            // 3. Probe request (bus is down -> immediate deterministic error reply).
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client
+                .write_all(b"{\"op\":\"probe\",\"reason\":\"wake\"}\n")
+                .unwrap();
+            handle_stream_conn(
+                server,
+                dir.path(),
+                "host-a",
+                None,
+                &local_streams,
+                &tracker,
+                &stop,
+                &stop_ctx,
+                &hooks,
+            );
+            let mut reply = String::new();
+            BufReader::new(client).read_line(&mut reply).unwrap();
+            assert!(reply.contains("\"ok\":false"), "probe reply = {reply}");
+        });
+
+        let logged = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            logged.lines().count(),
+            3,
+            "newlines in request fields must be escaped, not split log lines:\n{logged}"
+        );
+        assert!(
+            logged.contains("wake-timeline: stream_open")
+                && logged.contains("host=\"host-b\"")
+                && logged.contains("service=\"termd/agents\"")
+                && logged.contains("service=\"bad\\nforged\"")
+                && logged.contains("outcome=\"err\""),
+            "expected stream_open lines in:\n{logged}"
+        );
+        assert!(
+            logged.contains("wake-timeline: stream_probe")
+                && logged.contains("reason=\"wake\"")
+                && logged.contains("outcome=\"err\""),
+            "expected stream_probe line in:\n{logged}"
+        );
     }
 }

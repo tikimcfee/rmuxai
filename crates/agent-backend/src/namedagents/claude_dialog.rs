@@ -16,7 +16,7 @@
 
 use std::sync::LazyLock;
 
-use agent_base::util::strip_ansi;
+use agent_base::util::strip_terminal_escapes;
 use regex::Regex;
 
 use super::claude::ClaudeBackend;
@@ -63,8 +63,12 @@ impl DialogReader for ClaudeBackend {
     /// bottom of the screen or right above the input box, under a rule whose
     /// next line is the dialog's title.
     fn dialog(&self, screen: &str) -> Option<Dialog> {
-        let stripped = strip_ansi(screen);
-        let lines: Vec<&str> = stripped.trim_end_matches('\n').split('\n').collect();
+        let owned: Vec<String> = screen
+            .trim_end_matches('\n')
+            .split('\n')
+            .map(strip_terminal_escapes)
+            .collect();
+        let lines: Vec<&str> = owned.iter().map(String::as_str).collect();
         for footer in claude_footer_candidates(&lines) {
             if !is_claude_dialog_footer(lines[footer]) {
                 continue;

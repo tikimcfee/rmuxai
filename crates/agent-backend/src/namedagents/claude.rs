@@ -33,12 +33,18 @@ pub fn new_claude_backend_with_config(cfg: ClaudeConfig) -> ClaudeBackend {
 }
 
 /// The settings every Claude agent is launched with (--settings, layered
-/// over the person's own for that session only). They turn off
-/// /auto-mode-setup, whose offer ("Teach auto mode about your
-/// environment?") comes up when a turn ends in auto mode, fires no hook, and
-/// takes the keys of the next message typed in: its Enter starts the setup
-/// wizard, which reads the person's shell history and other repos.
-pub const CLAUDE_SPAWN_SETTINGS: &str = r#"{"skillOverrides":{"auto-mode-setup":"off"}}"#;
+/// over the person's own for that session only, and carried across /restart).
+///
+/// - `env.CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY = "1"` disables Claude Code's
+///   inline feedback surveys (session quality, long-context, post-compact,
+///   memory, plugin, auto-mode, and org), which fire no hook and leave the
+///   input line covered until dismissed.
+/// - `skillOverrides["auto-mode-setup"] = "off"` turns off `/auto-mode-setup`,
+///   whose offer ("Teach auto mode about your environment?") comes up when a
+///   turn ends in auto mode, fires no hook, and takes the keys of the next
+///   message typed in: its Enter starts the setup wizard, which reads the
+///   person's shell history and other repos.
+pub const CLAUDE_SPAWN_SETTINGS: &str = r#"{"env":{"CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY":"1"},"skillOverrides":{"auto-mode-setup":"off"}}"#;
 
 /// The launch flags after which Claude Code's /restart refuses to restart
 /// the session in place ("it has restrictions a restart can't carry over
