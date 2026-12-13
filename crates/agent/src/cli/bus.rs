@@ -769,7 +769,8 @@ fn wait_stop_bounded(stop: &BusStop, max_wait: Duration) {
 pub fn run_bus_run(ctx: &Ctx, args: &BusRunArgs) -> anyhow::Result<()> {
     let stop = BusStop::for_signals()?;
     let args = run_settings(ctx, args, &|f| ctx.changed(f))?;
-    serve_bus(ctx, &args, None, &stop)
+    let log_path = std::path::Path::new(&ctx.cfg().bus_dir()).join(agent_bus::BUS_LOG_FILE);
+    serve_bus_with_log(ctx, &args, None, &stop, Some(&log_path))
 }
 
 /// What bus run runs with: its flags, and with --saved the saved settings
@@ -832,6 +833,20 @@ pub fn run_settings(
     Ok(args)
 }
 
+fn init_bus_run_logging(log_path: &std::path::Path) {
+    let Ok(writer) = agent_bus::SingleWriteAppendFile::open(log_path) else {
+        return;
+    };
+    // Fixed, explicit filter (never reads ambient RUST_LOG and omits bare
+    // `warn`) so `agent bus run` appends only its own `wake-timeline:` lines.
+    let filter = tracing_subscriber::EnvFilter::new("agent_bus=info,agent::cli::bus_stream=info");
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .with_writer(writer)
+        .try_init();
+}
+
 /// Serves the bus as bus run does, with agent-busd at busd (None: beside
 /// this binary, else on PATH), until stop says to.
 pub fn serve_bus(
@@ -839,6 +854,19 @@ pub fn serve_bus(
     args: &BusRunArgs,
     busd: Option<std::path::PathBuf>,
     stop: &BusStop,
+) -> anyhow::Result<()> {
+    serve_bus_with_log(ctx, args, busd, stop, None)
+}
+
+/// Like [`serve_bus`], optionally initialising `agent bus run` tracing to
+/// `log_path` (an explicit path, e.g. `<bus_dir>/bus.log`, or `None` for tests
+/// that do not want a global file subscriber).
+pub fn serve_bus_with_log(
+    ctx: &Ctx,
+    args: &BusRunArgs,
+    busd: Option<std::path::PathBuf>,
+    stop: &BusStop,
+    log_path: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
     let cfg = ctx.cfg();
     let host = cfg.host.clone();
@@ -899,6 +927,9 @@ pub fn serve_bus(
         remote_ops: Some(args.remote_ops.clone()),
         busd_path: busd.clone(),
     })?);
+    if let Some(path) = log_path {
+        init_bus_run_logging(path);
+    }
     cleanup_retired_mux_files(ctx);
 
     let Some(nc) = connect_own_bus(ctx, &d, stop)? else {
@@ -2520,6 +2551,7 @@ impl BusLogMark {
         if start > from && !lines.is_empty() {
             lines.remove(0);
         }
+        lines.retain(|l| !l.contains(agent_bus::WAKE_TIMELINE_PREFIX));
         let keep = lines.len().saturating_sub(BUS_LOG_TAIL_LINES);
         let tail = lines[keep..]
             .iter()

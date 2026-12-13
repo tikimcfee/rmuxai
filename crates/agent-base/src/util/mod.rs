@@ -35,7 +35,7 @@ pub use ancestors_linux::proc_ancestors;
 pub use ancestors_other::proc_ancestors;
 pub use ansi::{
     is_disallowed_identity_char, sanitize_terminal, strip_ansi, strip_terminal_escapes,
-    terminal_lines,
+    terminal_escape_len, terminal_lines,
 };
 pub use exitwatch::{ExitWatch, wait_exits};
 pub use files::{write_exec_script, write_file_atomic};

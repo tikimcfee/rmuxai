@@ -27,6 +27,43 @@ fn test_strip_ansi() {
 }
 
 #[test]
+fn test_terminal_escape_len() {
+    let cases = [
+        ("plain", "hello", None),
+        ("empty", "", None),
+        ("csi sgr", "\x1b[0;90mrest", Some(7)),
+        ("csi colon subparam", "\x1b[4:3mrest", Some(6)),
+        ("csi private", "\x1b[?2026hrest", Some(8)),
+        (
+            "osc 8 open st",
+            "\x1b]8;;file:///work/a.md\x1b\\text",
+            Some(24),
+        ),
+        ("osc 8 close st", "\x1b]8;;\x1b\\───", Some(7)),
+        ("osc bel", "\x1b]0;title\x07text", Some(10)),
+        ("dcs st", "\x1bP1$r\x1b\\text", Some(7)),
+        ("short esc", "\x1b(Btext", Some(3)),
+        (
+            "unmatched esc newline before later csi",
+            "\x1b\n\x1b[31m",
+            None,
+        ),
+        (
+            "unmatched esc non-ascii before later csi",
+            "\x1bé\x1b[31m",
+            None,
+        ),
+    ];
+    for (name, input, want) in cases {
+        assert_eq!(
+            util::terminal_escape_len(input),
+            want,
+            "{name}: terminal_escape_len({input:?})"
+        );
+    }
+}
+
+#[test]
 fn test_sanitize_terminal() {
     let tests = [
         ("plain text", "hello world", "hello world"),

@@ -16,11 +16,61 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::str::FromStr;
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use agent_bus::{
     PROBE_REASON_MANUAL, PROBE_REASON_NETWORK, PROBE_REASON_WAKE, ProbeRequest, ProbeResponse,
 };
 use zenoh_link_tls::ActiveTlsLink;
+
+/// Process-local sequence number and start timestamp of the most recent probe,
+/// guarded by one mutex for `wake-timeline:` elapsed-ms annotations in `bus.log`.
+static LAST_PROBE: OnceLock<Mutex<(u64, Option<Instant>)>> = OnceLock::new();
+
+fn last_probe_slot() -> &'static Mutex<(u64, Option<Instant>)> {
+    LAST_PROBE.get_or_init(|| Mutex::new((0, None)))
+}
+
+fn note_probe_start() -> (u64, Instant) {
+    let now = Instant::now();
+    let mut guard = last_probe_slot().lock().unwrap_or_else(|e| e.into_inner());
+    guard.0 += 1;
+    guard.1 = Some(now);
+    (guard.0, now)
+}
+
+/// Returns `(last_probe_seq, elapsed_ms_since_last_probe)` for `wake-timeline:`
+/// log correlation (`(0, None)` before the first probe).
+pub(crate) fn since_last_probe() -> (u64, Option<u64>) {
+    let guard = last_probe_slot().lock().unwrap_or_else(|e| e.into_inner());
+    (guard.0, guard.1.map(|at| at.elapsed().as_millis() as u64))
+}
+
+pub(crate) fn format_ip_list(addrs: &[IpAddr]) -> String {
+    if addrs.is_empty() {
+        return String::new();
+    }
+    addrs
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn format_active_links(links: &[ActiveTlsLink]) -> String {
+    if links.is_empty() {
+        return String::new();
+    }
+    links
+        .iter()
+        .map(|l| {
+            let dir = if l.is_outbound { "out" } else { "in" };
+            format!("{dir}:{}->{}", l.src_addr, l.dst_addr)
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
 
 /// Maximum local `probe` request payload accepted by `agent-busd`.
 const MAX_PROBE_PAYLOAD: usize = 64 * 1024;
@@ -109,18 +159,31 @@ pub fn parse_probe_request(payload: &[u8]) -> Result<ProbeEvent, String> {
 
 /// Runs one probe against `session` and the process's live TLS links.
 pub async fn run_probe(session: &zenoh::Session, host: &str, event: &ProbeEvent) -> ProbeResponse {
+    let (probe_seq, started) = note_probe_start();
+    let active_before = zenoh_link_tls::active_links().len();
+    tracing::info!(
+        probe_seq,
+        since_probe_ms = 0u64,
+        reason = event.reason.as_str(),
+        gone_addrs = %format_ip_list(&event.gone_addrs),
+        active_tls_links = active_before,
+        "wake-timeline: probe_fired"
+    );
+
     let local_ips = local_interface_ips();
     // `abort_links_matching` snapshots the link table before calling our
     // predicate, so UDP route checks never run while holding the global mutex.
     let aborted = zenoh_link_tls::abort_links_matching(|link| {
         if let Some(why) = link_is_dead(link, local_ips.as_ref(), &event.gone_addrs) {
             tracing::info!(
+                probe_seq,
+                since_probe_ms = started.elapsed().as_millis() as u64,
                 reason = event.reason.as_str(),
                 why,
                 src = %link.src_addr,
                 dst = %link.dst_addr,
                 outbound = link.is_outbound,
-                "closing stale peer TLS link on probe"
+                "wake-timeline: probe_link_closed"
             );
             true
         } else {
@@ -128,14 +191,34 @@ pub async fn run_probe(session: &zenoh::Session, host: &str, event: &ProbeEvent)
         }
     });
     let closed = aborted.closed;
+    let kept_links = zenoh_link_tls::active_links();
+    tracing::info!(
+        probe_seq,
+        since_probe_ms = started.elapsed().as_millis() as u64,
+        closed,
+        kept = kept_links.len(),
+        kept_links = %format_active_links(&kept_links),
+        "wake-timeline: probe_links_checked"
+    );
 
     // Bump redial generation ONLY for peers that are down mid-backoff or whose
     // link was closed above — never for healthy links or in-flight dials.
-    let redial_woken = zenoh_link_tls::wake_endpoints(&aborted.closed_endpoints) > 0;
+    let woken = zenoh_link_tls::wake_endpoints(&aborted.closed_endpoints);
+    let redial_woken = woken > 0;
+    tracing::info!(
+        probe_seq,
+        since_probe_ms = started.elapsed().as_millis() as u64,
+        woken,
+        closed_endpoints = %aborted.closed_endpoints.join(","),
+        "wake-timeline: backoff_woken"
+    );
 
     let linked = session.info().routers_zid().await.count();
     let has_tls_links = !zenoh_link_tls::active_links().is_empty();
     let mut transmitted = false;
+    let tx_start = Instant::now();
+    let mut tx_outcome = "skipped";
+    let mut tx_error = String::new();
     if linked > 0 || has_tls_links {
         // Stable Zenoh API: `router_subs` is keyed per exact Resource, so declaring
         // and immediately undeclaring this probe subscriber propagates DeclareSubscriber
@@ -145,14 +228,31 @@ pub async fn run_probe(session: &zenoh::Session, host: &str, event: &ProbeEvent)
         let probe_key = format!("rmux/{host}/agent/_probe/status");
         match session.declare_subscriber(&probe_key).await {
             Ok(sub) => {
-                let _ = sub.undeclare().await;
+                if let Err(e) = sub.undeclare().await {
+                    tx_outcome = "undeclare_err";
+                    tx_error = e.to_string();
+                } else {
+                    tx_outcome = "ok";
+                }
                 transmitted = true;
             }
             Err(e) => {
+                tx_outcome = "declare_err";
+                tx_error = e.to_string();
                 tracing::debug!(error = %e, "probe transmit skipped");
             }
         }
     }
+    tracing::info!(
+        probe_seq,
+        since_probe_ms = started.elapsed().as_millis() as u64,
+        outcome = tx_outcome,
+        tx_ms = tx_start.elapsed().as_millis() as u64,
+        linked,
+        has_tls_links,
+        error = %tx_error,
+        "wake-timeline: probe_tx"
+    );
 
     tracing::info!(
         reason = event.reason.as_str(),

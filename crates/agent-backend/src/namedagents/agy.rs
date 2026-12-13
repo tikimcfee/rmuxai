@@ -3,7 +3,7 @@
 use std::sync::{LazyLock, Mutex};
 
 use agent_base::gostd::{filepath, os};
-use agent_base::util::{shell_quote, strip_ansi};
+use agent_base::util::{shell_quote, strip_terminal_escapes};
 use anyhow::Context;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -403,10 +403,10 @@ impl SignInReader for AgyBackend {
     /// screen). Does not match the transient startup splash ("You are currently
     /// not signed in. / Signing in...") or quoted text above an active prompt.
     fn sign_in_prompt(&self, screen: &str) -> Option<String> {
-        let stripped = strip_ansi(screen);
-        let tail: Vec<&str> = stripped
+        let tail: Vec<String> = screen
             .lines()
-            .map(str::trim)
+            .map(strip_terminal_escapes)
+            .map(|l| l.trim().to_string())
             .filter(|l| !l.is_empty())
             .rev()
             .take(AGY_SIGN_IN_TAIL_LINES)
@@ -422,7 +422,7 @@ impl SignInReader for AgyBackend {
             return None;
         }
         let has_option = after.iter().any(|l| AGY_SIGN_IN_OPTION.is_match(l));
-        let last = after[after.len() - 1];
+        let last = after[after.len() - 1].as_str();
         let is_footer = last.contains("Navigate") && last.contains("Select");
         let last_is_menu = is_footer || AGY_SIGN_IN_OPTION.is_match(last);
         if !has_option || !last_is_menu {
@@ -770,13 +770,16 @@ pub fn agy_footer_model(screen: &str) -> Option<String> {
 /// or the screen does not end with agy's ruled footer.
 pub fn agy_footer_running_tasks(screen: &str) -> Option<usize> {
     let mut lines: Vec<&str> = screen.trim_end_matches('\n').split('\n').collect();
-    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+    while lines
+        .last()
+        .is_some_and(|l| strip_terminal_escapes(l).trim().is_empty())
+    {
         lines.pop();
     }
-    if lines.len() < 2 || !is_rule(&strip_ansi(lines[lines.len() - 2])) {
+    if lines.len() < 2 || !is_rule(&strip_terminal_escapes(lines[lines.len() - 2])) {
         return None;
     }
-    let footer = strip_ansi(lines[lines.len() - 1]);
+    let footer = strip_terminal_escapes(lines[lines.len() - 1]);
     for seg in footer.split(" · ") {
         let trimmed = seg.trim();
         if let Some(num) = trimmed.strip_suffix(" task(s)")
@@ -812,24 +815,28 @@ impl TurnEndReader for AgyBackend {
     /// "interrupted" when agy's line saying so is right above the box.
     fn at_prompt(&self, screen: &str) -> Option<String> {
         let mut lines: Vec<&str> = screen.trim_end_matches('\n').split('\n').collect();
-        while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        while lines
+            .last()
+            .is_some_and(|l| strip_terminal_escapes(l).trim().is_empty())
+        {
             lines.pop();
         }
         let (start, _) = input_box(&lines, ">", AGY_PANELS)?;
-        if lines.len() < 2 || !is_rule(&strip_ansi(lines[lines.len() - 2])) {
+        if lines.len() < 2 || !is_rule(&strip_terminal_escapes(lines[lines.len() - 2])) {
             return None;
         }
-        let footer = lines[lines.len() - 1];
+        let footer = strip_terminal_escapes(lines[lines.len() - 1]);
         let text = footer.trim_start_matches(' ');
         if !text.starts_with("? for shortcuts") && footer.len() - text.len() < AGY_FOOTER_BLANK_COLS
         {
             return None;
         }
         for i in (0..start.saturating_sub(1)).rev() {
-            if lines[i].trim().is_empty() {
+            let clean = strip_terminal_escapes(lines[i]);
+            if clean.trim().is_empty() {
                 continue;
             }
-            if lines[i].contains(AGY_INTERRUPTED) {
+            if clean.contains(AGY_INTERRUPTED) {
                 return Some("interrupted".to_string());
             }
             break;

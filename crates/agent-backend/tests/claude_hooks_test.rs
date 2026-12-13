@@ -353,6 +353,64 @@ fn test_claude_launch_command_with_session_resume() {
     );
 }
 
+/// Friction #151: CLAUDE_SPAWN_SETTINGS carries exactly the feedback-survey
+/// disable env key and auto-mode-setup override — never permissions, hooks,
+/// or workspace trust keys — and rides /restart cleanly.
+#[test]
+fn test_claude_spawn_settings_disables_feedback_surveys_only() {
+    let parsed: serde_json::Value =
+        serde_json::from_str(namedagents::CLAUDE_SPAWN_SETTINGS).expect("valid JSON");
+    let obj = parsed.as_object().expect("top-level JSON object");
+    let mut top_keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+    top_keys.sort();
+    assert_eq!(
+        top_keys,
+        vec!["env", "skillOverrides"],
+        "unexpected keys in CLAUDE_SPAWN_SETTINGS: {top_keys:?}"
+    );
+
+    let env_obj = obj["env"].as_object().expect("env object");
+    let mut env_keys: Vec<&str> = env_obj.keys().map(String::as_str).collect();
+    env_keys.sort();
+    assert_eq!(
+        env_keys,
+        vec!["CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY"],
+        "env must carry only CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY: {env_keys:?}"
+    );
+    assert_eq!(
+        env_obj["CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY"].as_str(),
+        Some("1")
+    );
+
+    let skills_obj = obj["skillOverrides"]
+        .as_object()
+        .expect("skillOverrides object");
+    let mut skill_keys: Vec<&str> = skills_obj.keys().map(String::as_str).collect();
+    skill_keys.sort();
+    assert_eq!(skill_keys, vec!["auto-mode-setup"]);
+    assert_eq!(skills_obj["auto-mode-setup"].as_str(), Some("off"));
+
+    for cmd in [
+        namedagents::new_claude_backend().launch_command(),
+        namedagents::new_claude_backend()
+            .launch_command_with_session("11111111-2222-3333-4444-555555555555"),
+    ] {
+        assert!(
+            cmd.contains(&format!(
+                "--settings '{}'",
+                namedagents::CLAUDE_SPAWN_SETTINGS
+            )),
+            "launch command missing --settings: {cmd}"
+        );
+        for blocked in namedagents::CLAUDE_RESTART_BLOCKING_FLAGS {
+            assert!(
+                !cmd.contains(blocked),
+                "launch command must not contain restart-blocking flag {blocked}: {cmd}"
+            );
+        }
+    }
+}
+
 #[test]
 fn test_registry_status() {
     let entry = |status: &str, waiting_for: &str, unknown: &str| Entry {

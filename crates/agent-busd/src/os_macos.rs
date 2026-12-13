@@ -123,8 +123,45 @@ unsafe extern "C" {
     fn nw_path_monitor_start(monitor: NwPathMonitorRef);
     fn nw_path_monitor_cancel(monitor: NwPathMonitorRef);
     fn nw_path_is_equal(path: NwPathRef, other_path: NwPathRef) -> bool;
+    fn nw_path_get_status(path: NwPathRef) -> i32;
+    fn nw_path_uses_interface_type(path: NwPathRef, interface_type: i32) -> bool;
     fn nw_retain(obj: *mut c_void) -> *mut c_void;
     fn nw_release(obj: *mut c_void);
+}
+
+/// `nw_path_status_t` values from `<Network/path.h>`.
+fn nw_path_status_str(status: i32) -> &'static str {
+    match status {
+        0 => "invalid",
+        1 => "satisfied",
+        2 => "unsatisfied",
+        3 => "satisfiable",
+        _ => "unknown",
+    }
+}
+
+/// `nw_interface_type_t` values from `<Network/interface.h>`.
+const NW_IFACE_TYPES: &[(i32, &str)] = &[
+    (1, "wifi"),
+    (3, "wired"),
+    (2, "cellular"),
+    (4, "loopback"),
+    (0, "other"),
+];
+
+fn nw_path_interfaces_str(path: NwPathRef) -> String {
+    let mut names = Vec::new();
+    for &(ty, label) in NW_IFACE_TYPES {
+        // SAFETY: `path` is a non-null valid `nw_path_t` passed to the update handler.
+        if unsafe { nw_path_uses_interface_type(path, ty) } {
+            names.push(label);
+        }
+    }
+    if names.is_empty() {
+        "none".to_string()
+    } else {
+        names.join(",")
+    }
 }
 
 /// Active OS event listeners; call [`OsListeners::stop`] on shutdown.
@@ -266,9 +303,25 @@ unsafe extern "C" fn power_callback(
                     let _ = IOAllowPowerChange(port, message_argument as isize);
                 }
             }
+            if message_type == K_IO_MESSAGE_SYSTEM_WILL_SLEEP {
+                let (probe_seq, since_probe_ms) = crate::probe::since_last_probe();
+                tracing::info!(
+                    msg = "will_sleep",
+                    probe_seq,
+                    since_probe_ms,
+                    "wake-timeline: os_wake"
+                );
+            }
         }
         K_IO_MESSAGE_SYSTEM_HAS_POWERED_ON => {
+            let (probe_seq, since_probe_ms) = crate::probe::since_last_probe();
             let _ = ctx.probe_tx.try_send(ProbeEvent::new(ProbeReason::Wake));
+            tracing::info!(
+                msg = "powered_on",
+                probe_seq,
+                since_probe_ms,
+                "wake-timeline: os_wake"
+            );
         }
         _ => {}
     }
@@ -464,21 +517,40 @@ fn start_path_monitor(probe_tx: mpsc::Sender<ProbeEvent>) -> Option<PathMonitor>
         if path.is_null() {
             return;
         }
+        // SAFETY: `path` is a non-null valid `nw_path_t` passed to the update handler.
+        let status = nw_path_status_str(unsafe { nw_path_get_status(path) });
+        let ifaces = nw_path_interfaces_str(path);
+
         let mut guard = prev_path.lock().unwrap();
-        let should_probe = match guard.as_ref() {
+        let (prev_status, should_probe) = match guard.as_ref() {
             // Skip the initial snapshot delivered immediately on `nw_path_monitor_start`.
-            None => false,
+            None => ("initial", false),
             // SAFETY: both `guard` and `path` are non-null valid `nw_path_t` objects.
-            Some(prev) => !unsafe { nw_path_is_equal(prev.0, path) },
+            Some(prev) => (
+                nw_path_status_str(unsafe { nw_path_get_status(prev.0) }),
+                !unsafe { nw_path_is_equal(prev.0, path) },
+            ),
         };
         // SAFETY: retains `path` until replaced or dropped.
         let retained = unsafe { nw_retain(path) };
         *guard = Some(RetainedNwPath(retained));
         drop(guard);
 
+        let (probe_seq, since_probe_ms) = crate::probe::since_last_probe();
         if should_probe {
             let _ = probe_tx.try_send(ProbeEvent::new(ProbeReason::Network));
         }
+
+        tracing::info!(
+            prev_status,
+            status,
+            ifaces = %ifaces,
+            changed = should_probe,
+            probing = should_probe,
+            probe_seq,
+            since_probe_ms,
+            "wake-timeline: os_path"
+        );
     });
 
     let (cancel_tx, cancel_rx) = std_mpsc::sync_channel::<()>(1);
