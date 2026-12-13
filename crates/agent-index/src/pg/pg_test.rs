@@ -1099,8 +1099,8 @@ fn work_corpus_partial_upsert_and_migration() {
         name: "u9".into(),
         title: "old entry".into(),
         seed: "old entry".into(),
-        body: "Something in `src/lib.rs` broke.".into(),
-        refs: vec!["src/lib.rs".into()],
+        body: "Something in `src/deliver.rs` broke.".into(),
+        refs: vec!["src/deliver.rs".into()],
         ..Default::default()
     };
     super::sync::sync_with(&ix.conn, pg, false, Some(&[old])).unwrap();
@@ -1115,6 +1115,11 @@ fn work_corpus_partial_upsert_and_migration() {
         .collect()
     };
     assert_eq!(ids(pg), ["friction:u9"]);
+    let friction_edges: i64 = pg
+        .query("SELECT count(*) FROM edges WHERE origin = 'friction'", &[])
+        .unwrap()[0]
+        .get(0);
+    assert_eq!(friction_edges, 1, "the old row's edge");
     // The first sync with work notes: friction rows and edges go.
     let (report, task) = work_pair(1);
     let notes = vec![
