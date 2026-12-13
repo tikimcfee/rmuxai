@@ -12,10 +12,9 @@ use agent_store::{Agent, Time};
 use super::*;
 use crate::cli::bus::bus_test::SessionName;
 use crate::cli::bus::{BusInfo, BusStartArgs, start_settings};
-use crate::cli::friction_links::friction_links_test::NoTerm;
 use crate::cli::remote::parse_target;
 use crate::cli::ssh::ssh_dest_for;
-use crate::cli::testenv::{TestBus, TestEnv, temp_dir};
+use crate::cli::testenv::{NoTerm, TestBus, TestEnv, temp_dir};
 
 /// The CLI on host "local" with a bus identity, no bus running, and
 /// restarts recorded instead of run (Go: setupBusIdentity).

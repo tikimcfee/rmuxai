@@ -1147,7 +1147,7 @@ fn fake_tok(prefix: &[&str], body: &str) -> String {
 /// Registers a test agent `name` in `env` with no termd dependency.
 fn add_store_agent(env: &TestEnv, name: &str, backend: &str) {
     env.ctx.set_termd(Arc::new(
-        crate::cli::friction_links::friction_links_test::NoTerm,
+        crate::cli::testenv::NoTerm,
     ));
     std::fs::create_dir_all(&env.cfg.log_dir).unwrap();
     env.store()
@@ -3859,7 +3859,7 @@ fn test_serve_transcript_b_v2_1_and_percent_uri_end_to_end() {
 fn env_with_session_dirs() -> (TestEnv, tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
     let mut env = plain_env();
     env.ctx.set_termd(Arc::new(
-        crate::cli::friction_links::friction_links_test::NoTerm,
+        crate::cli::testenv::NoTerm,
     ));
     let root = temp_dir("agent-rpc-sdirs-");
     let claude_dir = root.path().join("claude-projects");

@@ -26,12 +26,11 @@ use agent_termd::{Ops, Session};
 
 use super::bus_identity::{BusSettings, save_bus_settings};
 use super::decide::{format_decision_detail, format_decision_summary_line};
-use super::friction_links::friction_links_test::NoTerm;
 use super::root::{Ctx, SharedBuf, execute_ctx};
 use super::task::{format_task_detail, format_task_table};
 use super::task_route::local_holds_task_store;
 use super::task_source;
-use super::testenv::{TestEnv, busd_binary, temp_dir};
+use super::testenv::{NoTerm, TestEnv, busd_binary, temp_dir};
 
 fn words(a: &[&str]) -> Vec<String> {
     a.iter().map(|s| s.to_string()).collect()

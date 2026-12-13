@@ -5,8 +5,7 @@ use std::sync::Arc;
 
 use agent_termd::Ops as _;
 use super::*;
-use crate::cli::friction_links::friction_links_test::NoTerm;
-use crate::cli::testenv::{TestBus, TestEnv, busd_binary};
+use crate::cli::testenv::{NoTerm, TestBus, TestEnv, busd_binary};
 
 #[test]
 fn bus_answers_only_once_bus_run_serves_its_status() {

@@ -2931,7 +2931,7 @@ mod tests {
 
         let store = Arc::new(Store::open(&startup.database_path).unwrap());
         let termd: Arc<dyn agent_termd::Ops> =
-            Arc::new(crate::cli::friction_links::friction_links_test::NoTerm);
+            Arc::new(crate::cli::testenv::NoTerm);
         let svc = Arc::new(agent_service::AgentService::new(
             startup,
             store,

@@ -1,69 +1,13 @@
 //! Go: internal/cli/friction_links_test.go.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use agent_bus::{FrictionEntry, FrictionRequest, RpcServer};
 use agent_store::{FRICTION_OPEN, FRICTION_RESOLVED, FRICTION_WONTFIX, Friction};
-use agent_termd::{Ops, Session};
 
 use super::*;
 use crate::cli::friction::friction_test::{Host, agent_name};
-use crate::cli::testenv::{TestNet, wait_reachable};
-
-/// A termd that isn't there: the friction tests need the service (to serve
-/// the friction op) and no terminals.
-pub struct NoTerm;
-
-fn no_term<T>() -> anyhow::Result<T> {
-    anyhow::bail!("no termd in this test")
-}
-
-impl Ops for NoTerm {
-    fn create_session(&self, _: &str, _: &HashMap<String, String>) -> anyhow::Result<()> {
-        no_term()
-    }
-    fn create_session_in(
-        &self,
-        _: &str,
-        _: &str,
-        _: &HashMap<String, String>,
-    ) -> anyhow::Result<()> {
-        no_term()
-    }
-    fn kill_session(&self, _: &str) -> anyhow::Result<()> {
-        no_term()
-    }
-    fn respawn_pane(&self, _: &str) -> anyhow::Result<()> {
-        no_term()
-    }
-    fn session_exists(&self, _: &str) -> anyhow::Result<bool> {
-        no_term()
-    }
-    fn list_sessions(&self) -> anyhow::Result<Vec<Session>> {
-        no_term()
-    }
-    fn send_keys(&self, _: &str, _: &str) -> anyhow::Result<()> {
-        no_term()
-    }
-    fn paste_text(&self, _: &str, _: &str) -> anyhow::Result<()> {
-        no_term()
-    }
-    fn send_special_key(&self, _: &str, _: &str) -> anyhow::Result<()> {
-        no_term()
-    }
-    fn capture(&self, _: &str, _: i32) -> anyhow::Result<String> {
-        no_term()
-    }
-    fn capture_styled(&self, _: &str, _: i32) -> anyhow::Result<String> {
-        no_term()
-    }
-    /// No termd runs, so no terminals: the caller walk finishes, finding none
-    /// (an error would make every caller unverified).
-    fn pane_pids(&self) -> anyhow::Result<HashMap<i32, String>> {
-        Ok(HashMap::new())
-    }
-}
+use crate::cli::testenv::{NoTerm, TestNet, wait_reachable};
 
 /// A host in a friction test: its own store, served over the test bus while
 /// it's up (Go: frictionHost).

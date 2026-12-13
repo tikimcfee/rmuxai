@@ -6877,7 +6877,7 @@ mod tests {
         ctx.set_cfg(cfg);
         ctx.set_store(Arc::clone(&node.store));
         ctx.set_termd(Arc::new(
-            crate::cli::friction_links::friction_links_test::NoTerm,
+            crate::cli::testenv::NoTerm,
         ));
         ctx.set_bus_connect(|| {
             anyhow::bail!("bus_connect forbidden: control.sock view must borrow shared nc")
@@ -7153,7 +7153,7 @@ mod tests {
         cli_ctx.set_cfg(cli_cfg);
         cli_ctx.set_store(Arc::clone(&hub.store));
         cli_ctx.set_termd(Arc::new(
-            crate::cli::friction_links::friction_links_test::NoTerm,
+            crate::cli::testenv::NoTerm,
         ));
         let hub_bus_dir = hub.bus_dir.clone();
         cli_ctx.set_bus_connect(move || connect_local(&hub_bus_dir, "hub"));
@@ -8950,7 +8950,7 @@ mod tests {
 
         let mut env = crate::cli::testenv::TestEnv::new();
         env.ctx.set_termd(Arc::new(
-            crate::cli::friction_links::friction_links_test::NoTerm,
+            crate::cli::testenv::NoTerm,
         ));
         env.change_cfg(|c| {
             c.host = "hub".into();
