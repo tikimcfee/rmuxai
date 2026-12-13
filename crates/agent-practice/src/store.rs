@@ -66,6 +66,22 @@ pub struct BudgetsConfig {
     pub max_repo_agents_md_bytes: usize,
     #[serde(default = "default_max_start_here")]
     pub max_start_here_bytes: usize,
+    /// Per-repo overrides of `max_repo_agents_md_bytes`, keyed by canonical
+    /// repo name (`[budgets.repo_agents_md] makepad = { max_bytes, reason }`),
+    /// for repos whose AGENTS.md is owned upstream. Kept under `[budgets]`
+    /// because `BudgetsConfig` accepts unknown keys, so an older `agent`
+    /// still loads a store that carries this table.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub repo_agents_md: BTreeMap<String, RepoAgentsMdBudget>,
+}
+
+/// One `[budgets.repo_agents_md]` entry: the AGENTS.md byte cap that applies
+/// to one repo in place of `max_repo_agents_md_bytes`, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoAgentsMdBudget {
+    pub max_bytes: usize,
+    #[serde(default)]
+    pub reason: String,
 }
 
 fn default_max_always_on() -> usize {
@@ -86,6 +102,7 @@ impl Default for BudgetsConfig {
             max_always_on_bytes: default_max_always_on(),
             max_repo_agents_md_bytes: default_max_repo_agents_md(),
             max_start_here_bytes: default_max_start_here(),
+            repo_agents_md: BTreeMap::new(),
         }
     }
 }
@@ -484,6 +501,35 @@ impl PracticeStore {
                     self.manifest.store_id
                 ),
             });
+        }
+
+        // Per-repo AGENTS.md budget overrides.
+        if !self.manifest.budgets.repo_agents_md.is_empty() {
+            let known: BTreeSet<String> = self
+                .declared_repos()
+                .into_iter()
+                .map(|r| r.to_ascii_lowercase())
+                .collect();
+            for (repo, budget) in &self.manifest.budgets.repo_agents_md {
+                if budget.max_bytes == 0 {
+                    issues.push(CheckIssue {
+                        severity: IssueSeverity::Error,
+                        path: "practice.toml".into(),
+                        message: format!(
+                            "[budgets.repo_agents_md] {repo}: max_bytes must be above 0"
+                        ),
+                    });
+                }
+                if !known.contains(&repo.to_ascii_lowercase()) {
+                    issues.push(CheckIssue {
+                        severity: IssueSeverity::Warning,
+                        path: "practice.toml".into(),
+                        message: format!(
+                            "[budgets.repo_agents_md] {repo}: no repo of that name is declared in [places.*], [repos.*] or a repo: scope"
+                        ),
+                    });
+                }
+            }
         }
 
         // Harness manifest config validation.
@@ -950,10 +996,18 @@ impl PracticeStore {
 
 /// Audits a target repository for multi-harness rules and skills hygiene:
 /// - `CLAUDE.md` without `AGENTS.md` (invisible to `agy`),
-/// - `AGENTS.md` exceeding `max_agents_md_bytes` (risk of silent truncation),
+/// - `AGENTS.md` exceeding its byte cap (risk of silent truncation): the
+///   repo's `[budgets.repo_agents_md]` entry when one matches it (by name,
+///   worktree or `[repos.*].aliases`), else `max_repo_agents_md_bytes`,
 /// - siloed `.agents/skills` vs `.claude/skills`.
-pub fn check_repo(repo_dir: &Path, max_agents_md_bytes: usize) -> Vec<CheckIssue> {
+///
+/// An override that let a file over the default cap pass is reported in
+/// [`RepoCheck::notes`], never as an issue.
+pub fn check_repo(repo_dir: &Path, manifest: &PracticeManifest) -> RepoCheck {
     let mut issues = Vec::new();
+    let mut notes = Vec::new();
+    let default_cap = manifest.budgets.max_repo_agents_md_bytes;
+    let budget = repo_agents_md_budget(repo_dir, manifest);
     let agents_md = repo_dir.join("AGENTS.md");
     let claude_md = repo_dir.join("CLAUDE.md");
 
@@ -968,17 +1022,39 @@ pub fn check_repo(repo_dir: &Path, max_agents_md_bytes: usize) -> Vec<CheckIssue
         });
     }
     if has_agents {
-        if let Ok(meta) = fs::metadata(&agents_md)
-            && meta.len() as usize > max_agents_md_bytes
-        {
-            issues.push(CheckIssue {
-                severity: IssueSeverity::Error,
-                path: agents_md.display().to_string(),
-                message: format!(
-                    "AGENTS.md is {} B, exceeding {max_agents_md_bytes} B (risks silent truncation in agy's 24 KB per-file cap)",
-                    meta.len()
-                ),
-            });
+        if let Ok(meta) = fs::metadata(&agents_md) {
+            let len = meta.len() as usize;
+            match budget {
+                Some((name, b)) if len > b.max_bytes => issues.push(CheckIssue {
+                    severity: IssueSeverity::Error,
+                    path: agents_md.display().to_string(),
+                    message: format!(
+                        "AGENTS.md is {len} B, exceeding {} B allowed by practice.toml [budgets.repo_agents_md] {name} (risks silent truncation in agy's 24 KB per-file cap)",
+                        b.max_bytes
+                    ),
+                }),
+                Some((name, b)) if len > default_cap => notes.push(CheckNote {
+                    path: agents_md.display().to_string(),
+                    message: format!(
+                        "AGENTS.md is {len} B, over the default {default_cap} B; allowed up to {} B by practice.toml [budgets.repo_agents_md] {name}{}",
+                        b.max_bytes,
+                        if b.reason.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", b.reason)
+                        }
+                    ),
+                }),
+                Some(_) => {}
+                None if len > default_cap => issues.push(CheckIssue {
+                    severity: IssueSeverity::Error,
+                    path: agents_md.display().to_string(),
+                    message: format!(
+                        "AGENTS.md is {len} B, exceeding {default_cap} B (risks silent truncation in agy's 24 KB per-file cap)"
+                    ),
+                }),
+                None => {}
+            }
         }
         if !has_claude {
             issues.push(CheckIssue {
@@ -1024,7 +1100,41 @@ pub fn check_repo(repo_dir: &Path, max_agents_md_bytes: usize) -> Vec<CheckIssue
         });
     }
 
-    issues
+    RepoCheck { issues, notes }
+}
+
+/// What [`check_repo`] found: issues, and notes on budget overrides it applied.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepoCheck {
+    pub issues: Vec<CheckIssue>,
+    pub notes: Vec<CheckNote>,
+}
+
+/// An informational line from [`check_repo`]: an override it applied. Kept out
+/// of [`CheckIssue`] so [`IssueSeverity`] (also on the bus in `PracticeView`)
+/// never gains a variant older peers can't read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckNote {
+    pub path: String,
+    pub message: String,
+}
+
+/// The `[budgets.repo_agents_md]` entry (name and budget) that matches the
+/// repository at `repo_dir`, if any.
+fn repo_agents_md_budget<'m>(
+    repo_dir: &Path,
+    manifest: &'m PracticeManifest,
+) -> Option<(&'m str, &'m RepoAgentsMdBudget)> {
+    if manifest.budgets.repo_agents_md.is_empty() {
+        return None;
+    }
+    let id = crate::repo_id::resolve_repo_identity(repo_dir)?;
+    manifest
+        .budgets
+        .repo_agents_md
+        .iter()
+        .find(|(name, _)| id.matches_repo_name(name, manifest))
+        .map(|(name, b)| (name.as_str(), b))
 }
 
 fn skill_dir_names(dir: &Path) -> BTreeSet<String> {

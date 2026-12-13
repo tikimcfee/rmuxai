@@ -66,9 +66,22 @@ pub struct AppliedManifest {
     /// `apply --repo`, keyed by canonical repository root path.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub repo_overlays: BTreeMap<String, BTreeSet<String>>,
+    /// Practice version each `repo_overlays` root was last applied at, keyed
+    /// like `repo_overlays`. A separate map so files written before it load
+    /// unchanged (a root missing here reads its version from its overlay's
+    /// managed header, see [`repo_overlay_statuses`]).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub repo_overlay_vers: BTreeMap<String, u64>,
 }
 
 impl AppliedManifest {
+    /// Drops every record of repo `root` (overlays, bridges, versions).
+    fn forget_repo(&mut self, root: &str) {
+        self.repo_overlays.remove(root);
+        self.repo_bridges.remove(root);
+        self.repo_overlay_vers.remove(root);
+    }
+
     fn is_repo_bridge(&self, path: &str) -> bool {
         self.repo_bridges.values().any(|set| set.contains(path))
     }
@@ -177,6 +190,11 @@ pub enum PlanAction {
         path: String,
         reason: String,
     },
+    /// Drop applied.json's records of a repo root whose directory is gone
+    /// (its overlay files went with it, so nothing on disk changes).
+    ForgetRepo {
+        repo_root: String,
+    },
 }
 
 /// Complete dry-run or execution plan.
@@ -189,6 +207,10 @@ pub struct ApplyPlan {
     pub actions: Vec<PlanAction>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub backups: Vec<BackupRecord>,
+    /// Lines worth saying that change nothing: e.g. a recorded repo root that
+    /// couldn't be checked, so its records were kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 impl ApplyPlan {
@@ -210,6 +232,7 @@ impl ApplyPlan {
                         | PlanAction::PruneFile { .. }
                         | PlanAction::PruneSymlink { .. }
                         | PlanAction::RemoveDir { .. }
+                        | PlanAction::ForgetRepo { .. }
                 )
             })
             .count()
@@ -403,6 +426,84 @@ pub fn is_repo_overlay_applied_at(harness: &str, active: &ActivePractice, repo_d
     )
 }
 
+/// Where a [`RepoOverlayStatus::practice_ver`] came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayVerSource {
+    /// `applied.json`'s `repo_overlay_vers`, written by apply.
+    Applied,
+    /// The managed header of one of the root's overlay files (a root recorded
+    /// before apply kept versions).
+    Header,
+    /// Neither: `practice_ver` is 0.
+    Unknown,
+}
+
+/// One recorded repo overlay root, as `agent practice status` shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoOverlayStatus {
+    pub root: String,
+    pub practice_ver: u64,
+    pub ver_source: OverlayVerSource,
+    /// Applied at an older version than `active_ver`, or at an unknown one.
+    pub stale: bool,
+    /// The root's directory is gone; the next apply forgets it, unless
+    /// `parent_missing`.
+    pub missing: bool,
+    /// The root is gone and so is the directory that held it (maybe an
+    /// unmounted volume): apply keeps its records.
+    #[serde(default)]
+    pub parent_missing: bool,
+}
+
+/// Reports each `repo_overlays` root of `manifest` against the active
+/// version `active_ver` (0 when none, which marks nothing stale). Reads only
+/// the overlay files' first lines, for roots with no recorded version.
+pub fn repo_overlay_statuses(
+    manifest: &AppliedManifest,
+    active_ver: u64,
+) -> Vec<RepoOverlayStatus> {
+    manifest
+        .repo_overlays
+        .iter()
+        .map(|(root, paths)| {
+            let presence = root_presence(root);
+            let parent_missing = matches!(presence, RootPresence::GoneWithParent);
+            let missing = parent_missing || matches!(presence, RootPresence::Gone);
+            let (practice_ver, ver_source) = match manifest.repo_overlay_vers.get(root) {
+                Some(&v) => (v, OverlayVerSource::Applied),
+                None => paths
+                    .iter()
+                    .find_map(|p| managed_header_ver(Path::new(p)))
+                    .map_or((0, OverlayVerSource::Unknown), |v| {
+                        (v, OverlayVerSource::Header)
+                    }),
+            };
+            RepoOverlayStatus {
+                root: root.clone(),
+                practice_ver,
+                ver_source,
+                // A gone root is reported as gone, not also as stale.
+                stale: !missing && active_ver > 0 && practice_ver < active_ver,
+                missing,
+                parent_missing,
+            }
+        })
+        .collect()
+}
+
+/// The practice version in `path`'s managed header, when it is a regular
+/// file that starts with one.
+fn managed_header_ver(path: &Path) -> Option<u64> {
+    if !fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    let mut first = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(file), &mut first).ok()?;
+    parse_managed_header(first.trim_end()).map(|(_, ver, _)| ver)
+}
+
 fn parse_managed_header(line: &str) -> Option<(String, u64, String)> {
     let rest = line.strip_prefix(MANAGED_MARKER)?;
     let inner = rest.strip_suffix(" -->")?.trim();
@@ -506,6 +607,9 @@ pub fn plan_apply(
         }
     }
 
+    let mut notes = Vec::new();
+    plan_forget_gone_repos(&prev, &mut actions, &mut notes);
+
     Ok(ApplyPlan {
         store_id: active.meta.store_id.clone(),
         practice_ver: active.meta.practice_ver,
@@ -513,7 +617,65 @@ pub fn plan_apply(
         harnesses,
         actions,
         backups: Vec::new(),
+        notes,
     })
+}
+
+/// Plans a [`PlanAction::ForgetRepo`] for each recorded repo root (overlays or
+/// bridges) whose directory is gone: only when the OS says `NotFound` and the
+/// directory that held it still exists. A root that can't be checked, or whose
+/// parent is missing too, is kept, with a note saying why.
+fn plan_forget_gone_repos(
+    prev: &AppliedManifest,
+    actions: &mut Vec<PlanAction>,
+    notes: &mut Vec<String>,
+) {
+    let roots: BTreeSet<&String> = prev
+        .repo_overlays
+        .keys()
+        .chain(prev.repo_bridges.keys())
+        .collect();
+    for root in roots {
+        match root_presence(root) {
+            RootPresence::Present => {}
+            RootPresence::Gone => actions.push(PlanAction::ForgetRepo {
+                repo_root: root.clone(),
+            }),
+            RootPresence::GoneWithParent => notes.push(format!(
+                "kept the records of repo {root}: it is missing, but so is the directory that held it (an unmounted volume?)"
+            )),
+            RootPresence::Unknown(e) => notes.push(format!(
+                "kept the records of repo {root}: couldn't check whether it still exists ({e})"
+            )),
+        }
+    }
+}
+
+/// Whether a recorded repo root is still there: the one rule apply forgets by
+/// and status reports by.
+enum RootPresence {
+    Present,
+    /// Gone (`NotFound`) while the directory that held it exists: the repo
+    /// was removed, so apply forgets its records.
+    Gone,
+    /// Gone, and so is its parent: maybe a volume that isn't mounted now,
+    /// whose repos come back with it, so apply keeps its records.
+    GoneWithParent,
+    /// Couldn't be checked (an error other than `NotFound`); kept.
+    Unknown(std::io::Error),
+}
+
+fn root_presence(root: &str) -> RootPresence {
+    match fs::symlink_metadata(root) {
+        Ok(_) => RootPresence::Present,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match Path::new(root).parent().map(fs::symlink_metadata) {
+                Some(Ok(meta)) if meta.is_dir() => RootPresence::Gone,
+                _ => RootPresence::GoneWithParent,
+            }
+        }
+        Err(e) => RootPresence::Unknown(e),
+    }
 }
 
 /// Executes a [`plan_apply`] result on disk and writes `<data_dir>/practice/applied.json`.
@@ -732,9 +894,49 @@ pub fn execute_apply(
                     manifest.managed_files.insert(path.clone());
                 }
             }
+            PlanAction::ForgetRepo { repo_root } => {
+                manifest.forget_repo(repo_root);
+            }
             PlanAction::Blocked { .. } => unreachable!(),
         }
     }
+
+    // Every repo root this plan materialized an overlay for is now at the
+    // active version, but only when every harness was applied: a
+    // `--harness` filtered apply leaves the other harnesses' overlays where
+    // they were, so the root keeps its recorded version. A root whose overlay
+    // set emptied loses its version.
+    let all_harnesses = opts.harnesses.is_empty();
+    for action in plan.actions.iter().filter(|_| all_harnesses) {
+        let root = match action {
+            PlanAction::WriteFile {
+                repo_root: Some(root),
+                ..
+            }
+            | PlanAction::CreateSymlink {
+                repo_root: Some(root),
+                is_overlay: true,
+                ..
+            }
+            | PlanAction::Unchanged {
+                repo_root: Some(root),
+                is_overlay: true,
+                ..
+            } => root,
+            _ => continue,
+        };
+        if manifest.repo_overlays.contains_key(root) {
+            manifest
+                .repo_overlay_vers
+                .insert(root.clone(), active.meta.practice_ver);
+        }
+    }
+    let AppliedManifest {
+        repo_overlays,
+        repo_overlay_vers,
+        ..
+    } = &mut manifest;
+    repo_overlay_vers.retain(|root, _| repo_overlays.contains_key(root));
 
     if opts.applies_global() || !plan.actions.is_empty() {
         let bytes = serde_json::to_vec_pretty(&manifest)?;

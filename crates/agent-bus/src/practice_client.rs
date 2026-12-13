@@ -8,7 +8,7 @@ use agent_base::gostd::strconv::quote;
 
 use crate::client::{Conn, FLEET_TIMEOUT, RpcClient, clean_json, is_no_responders};
 use crate::contract::{
-    OP_PRACTICE, PracticeBundle, PracticeMeta, PracticeReply, PracticeRequest,
+    OP_PRACTICE, PracticeBundle, PracticeMeta, PracticeReply, PracticeRequest, PracticeStatus,
     SERVES_PRACTICE_VIEW, SERVES_ROSTER_VIEW, host_of_key, subject_serves,
 };
 use crate::runtime::Context;
@@ -147,6 +147,38 @@ impl RpcClient {
             PracticeReply::Bundle(bundle) => Ok(bundle),
             other => anyhow::bail!(
                 "unexpected {OP_PRACTICE} bundle reply from host {}: {other:?}",
+                quote(host)
+            ),
+        }
+    }
+
+    /// Asks `host` for its practice status (`OP_PRACTICE`'s `status` action),
+    /// every string in the answer sanitized and `host` set to the host asked.
+    /// Every host whose `--remote-ops` allows `practice` answers it, store or
+    /// leaf (`agent bus run` declares the queryable whenever `practice` is
+    /// allowed; only snapshot reads need a store source). When `host` doesn't allow
+    /// `practice` (its `--remote-ops`) or isn't linked, fails with
+    /// [`crate::NoRespondersError`] or [`crate::TimeoutError`] (see
+    /// [`crate::is_unanswered`]); a host whose `agent` predates the action
+    /// answers with a [`crate::RemoteError`] (its request decode failure).
+    pub fn practice_status(&self, ctx: &Context, host: &str) -> anyhow::Result<PracticeStatus> {
+        // Not `self.practice`: its no-responders hint is about store hosts.
+        let mut raw: serde_json::Value =
+            self.call(ctx, host, OP_PRACTICE, &PracticeRequest::status())?;
+        clean_json(&mut raw);
+        let reply: PracticeReply = serde_json::from_value(raw).map_err(|e| {
+            anyhow::anyhow!(
+                "malformed {OP_PRACTICE} status reply from host {}: {e}",
+                quote(host)
+            )
+        })?;
+        match reply {
+            PracticeReply::Status(mut st) => {
+                st.host = host.to_string();
+                Ok(st)
+            }
+            other => anyhow::bail!(
+                "unexpected {OP_PRACTICE} status reply from host {}: {other:?}",
                 quote(host)
             ),
         }

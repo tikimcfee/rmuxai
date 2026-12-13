@@ -1,6 +1,14 @@
 Status reports the configured practice store source, active published or
 cached revision, materialized harness versions, and any live local agents
-running an older practice revision or CLI version.
+running an older practice revision or CLI version. It lists the repo overlays
+`apply --repo` materialized, with the version each was applied at, and flags
+stale ones and ones whose directory is gone.
+
+--host HOST asks another host's bus for its status, store host or leaf (the
+`practice` op, which that host's --remote-ops must allow; a host that allows
+it shares its store source directory, applied versions, repo overlay paths
+and stale agent names). A host that doesn't allow `practice`, or isn't
+linked, doesn't answer.
 
 Usage:
   agent practice status [flags]
@@ -8,10 +16,12 @@ Usage:
 Examples:
   agent practice status
   agent practice status --json
+  agent practice status --host laptop-2
 
 Flags:
-  -h, --help   help for status
-      --json   Print status as JSON
+  -h, --help          help for status
+      --host string   Show another host's practice status over the bus
+      --json          Print status as JSON
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

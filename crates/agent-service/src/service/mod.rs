@@ -23,6 +23,7 @@ mod hook;
 mod instructions;
 mod message_lines;
 mod model;
+mod practice_status;
 mod practice_wire;
 mod resume;
 pub mod revive;
@@ -64,6 +65,7 @@ pub use message_lines::{message_line, message_preview, message_sender};
 pub use model::{
     ResolvedSpawnModel, resolve_spawn_model_and_effort, validate_effort, validate_model,
 };
+pub use practice_status::practice_status_report;
 pub use practice_wire::{
     practice_bundle_from_snapshot, practice_meta_from_snapshot, snapshot_bundle_from_wire,
     snapshot_meta_from_wire,
