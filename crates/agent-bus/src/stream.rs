@@ -2568,6 +2568,43 @@ struct LinkState {
     outgoing_rx: HashMap<(String, String), Arc<RxState>>,
 }
 
+/// Deferred `wake-timeline: host_ready` log payload returned by
+/// `LinkState::maybe_mark_ready` / `maybe_mark_down` so callers emit tracing
+/// I/O strictly after broadcasting, notifying condvars, and dropping the
+/// `LinkState` mutex.
+struct HostReadyLog {
+    host: String,
+    up: bool,
+    reason: &'static str,
+    ver: u64,
+    since_down_ms: Option<u64>,
+    since_up_ms: Option<u64>,
+}
+
+impl HostReadyLog {
+    fn emit(&self) {
+        if self.up {
+            tracing::info!(
+                host = self.host.as_str(),
+                up = true,
+                reason = "",
+                ver = self.ver,
+                since_down_ms = self.since_down_ms,
+                "wake-timeline: host_ready"
+            );
+        } else {
+            tracing::info!(
+                host = self.host.as_str(),
+                up = false,
+                reason = self.reason,
+                ver = self.ver,
+                since_up_ms = self.since_up_ms,
+                "wake-timeline: host_ready"
+            );
+        }
+    }
+}
+
 impl LinkState {
     fn new() -> Self {
         Self {
@@ -2613,7 +2650,7 @@ impl LinkState {
         }
     }
 
-    fn maybe_mark_ready(&mut self, host: &str) {
+    fn maybe_mark_ready(&mut self, host: &str) -> Option<HostReadyLog> {
         if self.alive_hosts.contains(host)
             && self.serves_stream_hosts.contains(host)
             && self.ready_hosts.insert(host.to_string())
@@ -2626,24 +2663,29 @@ impl LinkState {
                 .map(|t| t.elapsed().as_millis() as u64);
             self.last_up_at.insert(host.to_string(), Instant::now());
             let ver = self.bump_ver(host);
-            tracing::info!(
-                host,
-                up = true,
-                reason = "",
-                ver,
-                since_down_ms,
-                "wake-timeline: host_ready"
-            );
             self.broadcast(LinkFeedEvent::Link {
                 host: host.to_string(),
                 up: true,
                 reason: None,
                 ver,
             });
+            return Some(HostReadyLog {
+                host: host.to_string(),
+                up: true,
+                reason: "",
+                ver,
+                since_down_ms,
+                since_up_ms: None,
+            });
         }
+        None
     }
 
-    fn maybe_mark_down(&mut self, host: &str, explicit_reason: Option<&'static str>) {
+    fn maybe_mark_down(
+        &mut self,
+        host: &str,
+        explicit_reason: Option<&'static str>,
+    ) -> Option<HostReadyLog> {
         let reason = match explicit_reason {
             Some(r) => r,
             None => self
@@ -2668,21 +2710,22 @@ impl LinkState {
                 .map(|t| t.elapsed().as_millis() as u64);
             self.last_down_at.insert(host.to_string(), Instant::now());
             let ver = self.bump_ver(host);
-            tracing::info!(
-                host,
-                up = false,
-                reason,
-                ver,
-                since_up_ms,
-                "wake-timeline: host_ready"
-            );
             self.broadcast(LinkFeedEvent::Link {
                 host: host.to_string(),
                 up: false,
                 reason: Some(reason.to_string()),
                 ver,
             });
+            return Some(HostReadyLog {
+                host: host.to_string(),
+                up: false,
+                reason,
+                ver,
+                since_down_ms: None,
+                since_up_ms,
+            });
         }
+        None
     }
 }
 
@@ -2806,6 +2849,11 @@ impl OpenedStream {
     /// Random stream identifier (`rmux/<caller>/stream/<id>`).
     pub fn stream_id(&self) -> &str {
         &self._guard.stream_id
+    }
+
+    /// Canonical target host name resolved when opening this stream.
+    pub fn target_host(&self) -> &str {
+        &self._guard.target
     }
 
     /// Runs the non-blocking credit-windowed byte pump on the current thread
@@ -3074,14 +3122,17 @@ impl LinkTracker {
             // L5: on any dropped liveliness event, abort all active outgoing
             // streams, mark ready hosts down, and re-subscribe to resnapshot.
             if sub.take_dropped() {
-                let aborts: Vec<StreamAbort> = {
+                let (aborts, ready_logs): (Vec<StreamAbort>, Vec<HostReadyLog>) = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     if st.session_id != session_id {
                         break;
                     }
                     let ready: Vec<String> = st.ready_hosts.iter().cloned().collect();
+                    let mut logs = Vec::new();
                     for h in ready {
-                        st.maybe_mark_down(&h, Some("liveliness_dropped"));
+                        if let Some(log) = st.maybe_mark_down(&h, Some("liveliness_dropped")) {
+                            logs.push(log);
+                        }
                     }
                     st.alive_hosts.clear();
                     st.serves_stream_hosts.clear();
@@ -3089,13 +3140,18 @@ impl LinkTracker {
                     st.pending_probe_down_reason.clear();
                     st.cleared_probe_gens.clear();
                     self.state_cv.notify_all();
-                    st.outgoing
+                    let aborts = st
+                        .outgoing
                         .values()
                         .flat_map(|m| m.values().cloned())
-                        .collect()
+                        .collect();
+                    (aborts, logs)
                 };
                 for a in aborts {
                     a.trigger("liveliness_dropped");
+                }
+                for log in ready_logs {
+                    log.emit();
                 }
                 drop(sub);
                 match alive_conn.subscribe_keys(&[
@@ -3142,7 +3198,7 @@ impl LinkTracker {
                 if alive_host.eq_ignore_ascii_case(&self.own_host) {
                     continue;
                 }
-                let aborts = {
+                let (since_down_ms, ready_log, aborts) = {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     if st.session_id != session_id {
                         break;
@@ -3151,31 +3207,36 @@ impl LinkTracker {
                         .last_down_at
                         .get(alive_host)
                         .map(|t| t.elapsed().as_millis() as u64);
-                    tracing::info!(
-                        host = alive_host,
-                        key = "alive",
-                        action = if deleted { "delete" } else { "put" },
-                        since_down_ms,
-                        "wake-timeline: liveliness"
-                    );
                     if !deleted {
                         st.alive_hosts.insert(alive_host.to_string());
                         st.seen_hosts.insert(alive_host.to_string());
-                        st.maybe_mark_ready(alive_host);
+                        let ready_log = st.maybe_mark_ready(alive_host);
                         self.state_cv.notify_all();
-                        Vec::new()
+                        (since_down_ms, ready_log, Vec::new())
                     } else {
                         st.alive_hosts.remove(alive_host);
-                        st.maybe_mark_down(alive_host, None);
+                        let ready_log = st.maybe_mark_down(alive_host, None);
                         self.state_cv.notify_all();
-                        st.outgoing
+                        let aborts = st
+                            .outgoing
                             .get(alive_host)
                             .map(|m| m.values().cloned().collect())
-                            .unwrap_or_default()
+                            .unwrap_or_default();
+                        (since_down_ms, ready_log, aborts)
                     }
                 };
                 for a in aborts {
                     a.trigger("alive_delete");
+                }
+                tracing::info!(
+                    host = alive_host,
+                    key = "alive",
+                    action = if deleted { "delete" } else { "put" },
+                    since_down_ms,
+                    "wake-timeline: liveliness"
+                );
+                if let Some(log) = ready_log {
+                    log.emit();
                 }
                 continue;
             }
@@ -3185,14 +3246,39 @@ impl LinkTracker {
                 if serves_host.eq_ignore_ascii_case(&self.own_host) {
                     continue;
                 }
-                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if st.session_id != session_id {
-                    break;
-                }
-                let since_down_ms = st
-                    .last_down_at
-                    .get(serves_host)
-                    .map(|t| t.elapsed().as_millis() as u64);
+                let (since_down_ms, ready_log) = {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.session_id != session_id {
+                        break;
+                    }
+                    let since_down_ms = st
+                        .last_down_at
+                        .get(serves_host)
+                        .map(|t| t.elapsed().as_millis() as u64);
+                    let ready_log = if !deleted {
+                        st.serves_stream_hosts.insert(serves_host.to_string());
+                        st.seen_hosts.insert(serves_host.to_string());
+                        st.maybe_mark_ready(serves_host)
+                    } else {
+                        st.serves_stream_hosts.remove(serves_host);
+                        // Nit 2 + L8: if a probe armed a down reason for this host,
+                        // consume it even if `serves/stream` DELETE arrives ahead of
+                        // `alive` DELETE; otherwise report `not_ready` while `alive`
+                        // is still held, or `host_offline` if `alive` is already gone.
+                        let explicit = if st.alive_hosts.contains(serves_host) {
+                            Some(
+                                st.pending_probe_down_reason
+                                    .remove(serves_host)
+                                    .map(|(_, r)| r)
+                                    .unwrap_or("not_ready"),
+                            )
+                        } else {
+                            None
+                        };
+                        st.maybe_mark_down(serves_host, explicit)
+                    };
+                    (since_down_ms, ready_log)
+                };
                 tracing::info!(
                     host = serves_host,
                     key = "serves_stream",
@@ -3200,27 +3286,8 @@ impl LinkTracker {
                     since_down_ms,
                     "wake-timeline: liveliness"
                 );
-                if !deleted {
-                    st.serves_stream_hosts.insert(serves_host.to_string());
-                    st.seen_hosts.insert(serves_host.to_string());
-                    st.maybe_mark_ready(serves_host);
-                } else {
-                    st.serves_stream_hosts.remove(serves_host);
-                    // Nit 2 + L8: if a probe armed a down reason for this host,
-                    // consume it even if `serves/stream` DELETE arrives ahead of
-                    // `alive` DELETE; otherwise report `not_ready` while `alive`
-                    // is still held, or `host_offline` if `alive` is already gone.
-                    let explicit = if st.alive_hosts.contains(serves_host) {
-                        Some(
-                            st.pending_probe_down_reason
-                                .remove(serves_host)
-                                .map(|(_, r)| r)
-                                .unwrap_or("not_ready"),
-                        )
-                    } else {
-                        None
-                    };
-                    st.maybe_mark_down(serves_host, explicit);
+                if let Some(log) = ready_log {
+                    log.emit();
                 }
             }
         }
@@ -3515,6 +3582,23 @@ impl LinkTracker {
     }
 
     /// Opens a remote byte stream to `(raw_host, service)` following strict
+    /// B1 readiness checks and B2 open ordering, also returning the canonical
+    /// target host resolved once from `bus_dir` so callers do not re-read peer
+    /// files on disk for logging.
+    pub fn open_with_host(
+        self: &Arc<Self>,
+        raw_host: &str,
+        service: &str,
+    ) -> (String, Result<OpenedStream, StreamDialError>) {
+        let host = match &self.bus_dir {
+            Some(dir) => canonical_host(dir, &self.own_host, raw_host),
+            None => raw_host.to_string(),
+        };
+        let res = self.open_resolved(&host, service);
+        (host, res)
+    }
+
+    /// Opens a remote byte stream to `(raw_host, service)` following strict
     /// B1 readiness checks and B2 open ordering.
     ///
     /// Returns [`StreamErrorCode::Local`] if `raw_host` resolves to this bus's
@@ -3527,11 +3611,15 @@ impl LinkTracker {
         raw_host: &str,
         service: &str,
     ) -> Result<OpenedStream, StreamDialError> {
-        let host = match &self.bus_dir {
-            Some(dir) => canonical_host(dir, &self.own_host, raw_host),
-            None => raw_host.to_string(),
-        };
-        if let Err(e) = validate_host(&host) {
+        self.open_with_host(raw_host, service).1
+    }
+
+    fn open_resolved(
+        self: &Arc<Self>,
+        host: &str,
+        service: &str,
+    ) -> Result<OpenedStream, StreamDialError> {
+        if let Err(e) = validate_host(host) {
             return Err(StreamDialError::new(
                 StreamErrorCode::NoHost,
                 format!("{e:#}"),
@@ -3560,14 +3648,14 @@ impl LinkTracker {
                     "local bus is not connected",
                 ));
             };
-            if !Self::is_known_host_in_memory(&st, &host) {
+            if !Self::is_known_host_in_memory(&st, host) {
                 Err(None)
-            } else if !st.alive_hosts.contains(&host) {
+            } else if !st.alive_hosts.contains(host) {
                 Err(Some(StreamDialError::new(
                     StreamErrorCode::HostOffline,
                     format!("host {host} is offline"),
                 )))
-            } else if !st.serves_stream_hosts.contains(&host) {
+            } else if !st.serves_stream_hosts.contains(host) {
                 Err(Some(StreamDialError::new(
                     StreamErrorCode::NotReady,
                     format!("host {host} is not advertising serves/stream yet"),
@@ -3601,11 +3689,11 @@ impl LinkTracker {
 
         let caller = conn.caller().to_string();
         let stream_id = random_stream_id().map_err(|e| {
-            self.clamp_error_to_gate(&host, StreamErrorCode::BusDown, format!("{e:#}"))
+            self.clamp_error_to_gate(host, StreamErrorCode::BusDown, format!("{e:#}"))
         })?;
         let (wake_rd, wake_tx) = wake_pipe().map_err(|e| {
             self.clamp_error_to_gate(
-                &host,
+                host,
                 StreamErrorCode::BusDown,
                 format!("allocating wake pipe: {e}"),
             )
@@ -3613,10 +3701,10 @@ impl LinkTracker {
         let (abort, abort_ctx) = StreamAbort::new(&self.stop_ctx, wake_tx.clone());
         let rx_state = RxState::new(self.window, wake_tx.clone());
 
-        let c2s_key = subject_stream_data(&host, &caller, &stream_id, STREAM_DIR_C2S);
-        let s2c_key = subject_stream_data(&host, &caller, &stream_id, STREAM_DIR_S2C);
+        let c2s_key = subject_stream_data(host, &caller, &stream_id, STREAM_DIR_C2S);
+        let s2c_key = subject_stream_data(host, &caller, &stream_id, STREAM_DIR_S2C);
         let token_key = subject_stream_token(&caller, &stream_id);
-        let open_key = subject_stream_open(&host, &caller);
+        let open_key = subject_stream_open(host, &caller);
 
         // Register outgoing stream BEFORE sending open query so a target `alive`
         // DELETE or local bus drop mid-handshake cancels `abort_ctx` immediately.
@@ -3628,29 +3716,29 @@ impl LinkTracker {
                     "local bus disconnected",
                 ));
             }
-            if !st.alive_hosts.contains(&host) {
+            if !st.alive_hosts.contains(host) {
                 return Err(StreamDialError::new(
                     StreamErrorCode::HostOffline,
                     format!("host {host} went offline"),
                 ));
             }
-            if !st.serves_stream_hosts.contains(&host) {
+            if !st.serves_stream_hosts.contains(host) {
                 return Err(StreamDialError::new(
                     StreamErrorCode::NotReady,
                     format!("host {host} stopped advertising serves/stream"),
                 ));
             }
             st.outgoing
-                .entry(host.clone())
+                .entry(host.to_string())
                 .or_default()
                 .insert(stream_id.clone(), abort.clone());
             #[cfg(feature = "test-seams")]
             st.outgoing_rx
-                .insert((host.clone(), stream_id.clone()), Arc::clone(&rx_state));
+                .insert((host.to_string(), stream_id.clone()), Arc::clone(&rx_state));
             st.active_pumps += 1;
             OutgoingGuard {
                 tracker: Arc::clone(self),
-                target: host.clone(),
+                target: host.to_string(),
                 stream_id: stream_id.clone(),
                 counted_pump: true,
             }
@@ -3663,20 +3751,20 @@ impl LinkTracker {
         // BEFORE sending the open query.
         let s2c_sub =
             declare_stream_subscriber(&conn, &s2c_key, Arc::clone(&rx_state)).map_err(|e| {
-                self.clamp_error_to_gate(&host, StreamErrorCode::BusDown, format!("{e:#}"))
+                self.clamp_error_to_gate(host, StreamErrorCode::BusDown, format!("{e:#}"))
             })?;
         let c2s_pub = declare_stream_publisher(&conn, &c2s_key).map_err(|e| {
-            self.clamp_error_to_gate(&host, StreamErrorCode::BusDown, format!("{e:#}"))
+            self.clamp_error_to_gate(host, StreamErrorCode::BusDown, format!("{e:#}"))
         })?;
         let mut pub_match = PubMatch::attach(&c2s_pub, wake_tx).map_err(|e| {
-            self.clamp_error_to_gate(&host, StreamErrorCode::BusDown, format!("{e:#}"))
+            self.clamp_error_to_gate(host, StreamErrorCode::BusDown, format!("{e:#}"))
         })?;
         rx_state.notify_on_peer_terminal(pub_match.terminal_notifier());
         let stream_token = conn.declare_alive(&token_key).map_err(|e| {
-            self.clamp_error_to_gate(&host, StreamErrorCode::BusDown, format!("{e:#}"))
+            self.clamp_error_to_gate(host, StreamErrorCode::BusDown, format!("{e:#}"))
         })?;
         conn.flush_timeout(self.open_timeout).map_err(|e| {
-            self.clamp_error_to_gate(&host, StreamErrorCode::BusDown, format!("{e:#}"))
+            self.clamp_error_to_gate(host, StreamErrorCode::BusDown, format!("{e:#}"))
         })?;
 
         // B2 step 2: send one-shot open query bounded by `self.open_timeout`.
@@ -3707,7 +3795,7 @@ impl LinkTracker {
             .timeout(rem.saturating_add(OPEN_GET_TIMEOUT_MARGIN))
             .wait()
             .map_err(|e| {
-                self.clamp_error_to_gate(&host, StreamErrorCode::BusDown, format!("{e}"))
+                self.clamp_error_to_gate(host, StreamErrorCode::BusDown, format!("{e}"))
             })?;
 
         let (query_ctx, query_cancel) = Context::with_timeout(&abort_ctx, rem);
@@ -3748,13 +3836,13 @@ impl LinkTracker {
                         "local bus disconnected",
                     ));
                 }
-                if !st.alive_hosts.contains(&host) {
+                if !st.alive_hosts.contains(host) {
                     return Err(StreamDialError::new(
                         StreamErrorCode::HostOffline,
                         format!("host {host} is offline"),
                     ));
                 }
-                if !st.serves_stream_hosts.contains(&host) {
+                if !st.serves_stream_hosts.contains(host) {
                     return Err(StreamDialError::new(
                         StreamErrorCode::NotReady,
                         format!("host {host} stopped advertising serves/stream"),
@@ -3802,7 +3890,7 @@ impl LinkTracker {
             } else {
                 reply.message
             };
-            return Err(self.clamp_error_to_gate(&host, StreamErrorCode::parse(&reply.code), msg));
+            return Err(self.clamp_error_to_gate(host, StreamErrorCode::parse(&reply.code), msg));
         }
         if reply.init_window == 0 || reply.init_window > STREAM_WINDOW {
             return Err(StreamDialError::new(
@@ -5395,12 +5483,19 @@ mod wire_tests {
         let tracker = LinkTracker::new("host-a", None);
 
         tracing::subscriber::with_default(subscriber, || {
-            let mut st = tracker.state.lock().unwrap();
-            st.alive_hosts.insert("host-b".to_string());
-            st.serves_stream_hosts.insert("host-b".to_string());
-            st.maybe_mark_ready("host-b");
-            st.alive_hosts.remove("host-b");
-            st.maybe_mark_down("host-b", None);
+            let (up_log, down_log) = {
+                let mut st = tracker.state.lock().unwrap();
+                st.alive_hosts.insert("host-b".to_string());
+                st.serves_stream_hosts.insert("host-b".to_string());
+                let up_log = st.maybe_mark_ready("host-b");
+                st.alive_hosts.remove("host-b");
+                let down_log = st.maybe_mark_down("host-b", None);
+                (up_log, down_log)
+            };
+            // Lock is dropped before emitting; no log output occurred inside the lock.
+            assert!(buf.0.lock().unwrap().is_empty());
+            up_log.expect("up log").emit();
+            down_log.expect("down log").emit();
         });
 
         assert!(tracker.since_host_up_ms("host-b").is_some());

@@ -46,8 +46,8 @@ use std::time::Duration;
 use agent_bus::zconfig::{self, RouterSpec};
 use agent_bus::{
     BUS_LOG_FILE, BUS_URL_FILE, BUSD_ERR_FILE, BUSD_LINKS_FILE, BUSD_READY_FILE, DISCLAIMED_ENV,
-    LOCAL_PROBE, RuntimeOwner, load_identity, load_peers, remove_owned_runtime_files,
-    subject_local, validate_host,
+    LOCAL_PROBE, RuntimeOwner, SingleWriteAppendFile, load_identity, load_peers,
+    remove_owned_runtime_files, subject_local, validate_host,
 };
 use serde::Serialize;
 use tokio::signal::unix::{SignalKind, signal};
@@ -409,14 +409,15 @@ async fn serve_router(
             if t.is_multicast() || t.whatami() != WhatAmI::Router {
                 return;
             }
+            let zid = *t.zid();
             let (probe_seq, since_probe_ms) = probe::since_last_probe();
+            let _ = transport_tx.send(PeerEvent::RouterDelete(zid));
             tracing::info!(
-                zid = %t.zid(),
+                zid = %zid,
                 probe_seq,
                 since_probe_ms,
                 "wake-timeline: link_down"
             );
-            let _ = transport_tx.send(PeerEvent::RouterDelete(*t.zid()));
         })
         .await
         .map_err(|e| anyhow::anyhow!("declaring transport events listener: {e}"))?;
@@ -1050,63 +1051,6 @@ fn check_bus_dir(dir: &Path) -> anyhow::Result<()> {
         );
     }
     Ok(())
-}
-
-/// `MakeWriter` that buffers each formatted event and emits it in a single
-/// `write(2)` onto an `O_APPEND` file descriptor so concurrent writers
-/// (`agent-busd` and `agent bus run` sharing `bus.log`) never interleave lines.
-#[derive(Clone)]
-struct SingleWriteAppendFile {
-    file: Arc<std::fs::File>,
-}
-
-impl SingleWriteAppendFile {
-    fn open(path: &Path) -> std::io::Result<Self> {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(path)?;
-        Ok(Self {
-            file: Arc::new(file),
-        })
-    }
-}
-
-struct SingleWriteGuard {
-    file: Arc<std::fs::File>,
-    buf: Vec<u8>,
-}
-
-impl Write for SingleWriteGuard {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.buf.extend_from_slice(buf);
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl Drop for SingleWriteGuard {
-    fn drop(&mut self) {
-        if !self.buf.is_empty() {
-            let mut file_ref: &std::fs::File = &self.file;
-            let _ = file_ref.write_all(&self.buf);
-        }
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SingleWriteAppendFile {
-    type Writer = SingleWriteGuard;
-
-    fn make_writer(&'a self) -> Self::Writer {
-        SingleWriteGuard {
-            file: Arc::clone(&self.file),
-            buf: Vec::with_capacity(256),
-        }
-    }
 }
 
 fn init_logging(dir: &Path) -> anyhow::Result<()> {
@@ -2020,47 +1964,5 @@ mod tests {
             .await,
             "stalled shutdown step must time out and return false"
         );
-    }
-
-    #[test]
-    fn single_write_append_file_writes_complete_lines_with_0600_mode() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(BUS_LOG_FILE);
-        let writer = SingleWriteAppendFile::open(&path).unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "bus.log must be mode 0600");
-
-        let mut threads = Vec::new();
-        for tid in 0..4usize {
-            let w = writer.clone();
-            threads.push(std::thread::spawn(move || {
-                let subscriber = tracing_subscriber::fmt()
-                    .with_ansi(false)
-                    .with_writer(w)
-                    .finish();
-                tracing::subscriber::with_default(subscriber, || {
-                    for seq in 0..10usize {
-                        tracing::info!(tid, seq, "wake-timeline: concurrent_line");
-                    }
-                });
-            }));
-        }
-        for th in threads {
-            th.join().unwrap();
-        }
-
-        let content = std::fs::read_to_string(&path).unwrap();
-        let lines: Vec<&str> = content.lines().collect();
-        assert_eq!(
-            lines.len(),
-            40,
-            "expected 40 complete lines, got:\n{content}"
-        );
-        for line in lines {
-            assert!(
-                line.contains("wake-timeline: concurrent_line"),
-                "interleaved or malformed line: {line:?}"
-            );
-        }
     }
 }

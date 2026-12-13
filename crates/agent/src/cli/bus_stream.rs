@@ -827,21 +827,22 @@ fn handle_stream_conn(
         }
         StreamSockReq::Dial { host, service } => {
             let dial_start = std::time::Instant::now();
-            let canonical = agent_bus::canonical_host(bus_dir, own_host, &host);
-            match tracker.open(&host, &service) {
+            let (canonical, result) = tracker.open_with_host(&host, &service);
+            let open_ms = dial_start.elapsed().as_millis() as u64;
+            let since_host_up_ms = tracker.since_host_up_ms(&canonical);
+            match result {
                 Ok(opened) => {
-                    let open_ms = dial_start.elapsed().as_millis() as u64;
-                    let since_host_up_ms = tracker.since_host_up_ms(&canonical);
+                    let ok_sent = write_ok_line(&sock, stop_rd.as_raw_fd(), stop);
                     tracing::info!(
-                        host = %canonical,
-                        service = %service,
+                        host = ?opened.target_host(),
+                        service = ?service,
                         outcome = "ok",
                         open_ms,
                         since_host_up_ms,
                         code = "",
                         "wake-timeline: stream_open"
                     );
-                    if !write_ok_line(&sock, stop_rd.as_raw_fd(), stop) {
+                    if !ok_sent {
                         drop(opened);
                         return;
                     }
@@ -851,43 +852,43 @@ fn handle_stream_conn(
                     let _ = opened.run_pump(sock, leftover);
                 }
                 Err(e) => {
-                    let open_ms = dial_start.elapsed().as_millis() as u64;
-                    let since_host_up_ms = tracker.since_host_up_ms(&canonical);
+                    write_err_line(&sock, e.code, &e.message, stop_rd.as_raw_fd(), stop);
                     tracing::info!(
-                        host = %canonical,
-                        service = %service,
+                        host = ?canonical,
+                        service = ?service,
                         outcome = "err",
                         open_ms,
                         since_host_up_ms,
                         code = e.code.as_str(),
                         "wake-timeline: stream_open"
                     );
-                    write_err_line(&sock, e.code, &e.message, stop_rd.as_raw_fd(), stop);
                 }
             }
         }
         StreamSockReq::Probe { reason } => {
             let probe_start = std::time::Instant::now();
-            match tracker.probe(&reason) {
+            let result = tracker.probe(&reason);
+            let probe_ms = probe_start.elapsed().as_millis() as u64;
+            match result {
                 Ok(()) => {
+                    let _ = write_ok_line(&sock, stop_rd.as_raw_fd(), stop);
                     tracing::info!(
-                        reason = %reason,
+                        reason = ?reason,
                         outcome = "ok",
-                        probe_ms = probe_start.elapsed().as_millis() as u64,
+                        probe_ms,
                         code = "",
                         "wake-timeline: stream_probe"
                     );
-                    let _ = write_ok_line(&sock, stop_rd.as_raw_fd(), stop);
                 }
                 Err(e) => {
+                    write_err_line(&sock, e.code, &e.message, stop_rd.as_raw_fd(), stop);
                     tracing::info!(
-                        reason = %reason,
+                        reason = ?reason,
                         outcome = "err",
-                        probe_ms = probe_start.elapsed().as_millis() as u64,
+                        probe_ms,
                         code = e.code.as_str(),
                         "wake-timeline: stream_probe"
                     );
-                    write_err_line(&sock, e.code, &e.message, stop_rd.as_raw_fd(), stop);
                 }
             }
         }
@@ -2946,7 +2947,27 @@ mod tests {
             BufReader::new(client).read_line(&mut reply).unwrap();
             assert!(reply.contains("\"ok\":false"), "dial reply = {reply}");
 
-            // 2. Probe request (bus is down -> immediate deterministic error reply).
+            // 2. Dial with embedded newline in service -> escaped, stays one line.
+            let (mut client, server) = UnixStream::pair().unwrap();
+            client
+                .write_all(b"{\"op\":\"dial\",\"host\":\"host-b\",\"service\":\"bad\\nforged\"}\n")
+                .unwrap();
+            handle_stream_conn(
+                server,
+                dir.path(),
+                "host-a",
+                None,
+                &local_streams,
+                &tracker,
+                &stop,
+                &stop_ctx,
+                &hooks,
+            );
+            let mut reply = String::new();
+            BufReader::new(client).read_line(&mut reply).unwrap();
+            assert!(reply.contains("\"ok\":false"), "bad dial reply = {reply}");
+
+            // 3. Probe request (bus is down -> immediate deterministic error reply).
             let (mut client, server) = UnixStream::pair().unwrap();
             client
                 .write_all(b"{\"op\":\"probe\",\"reason\":\"wake\"}\n")
@@ -2968,16 +2989,22 @@ mod tests {
         });
 
         let logged = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            logged.lines().count(),
+            3,
+            "newlines in request fields must be escaped, not split log lines:\n{logged}"
+        );
         assert!(
             logged.contains("wake-timeline: stream_open")
-                && logged.contains("host=host-b")
-                && logged.contains("service=termd/agents")
+                && logged.contains("host=\"host-b\"")
+                && logged.contains("service=\"termd/agents\"")
+                && logged.contains("service=\"bad\\nforged\"")
                 && logged.contains("outcome=\"err\""),
-            "expected stream_open line in:\n{logged}"
+            "expected stream_open lines in:\n{logged}"
         );
         assert!(
             logged.contains("wake-timeline: stream_probe")
-                && logged.contains("reason=wake")
+                && logged.contains("reason=\"wake\"")
                 && logged.contains("outcome=\"err\""),
             "expected stream_probe line in:\n{logged}"
         );

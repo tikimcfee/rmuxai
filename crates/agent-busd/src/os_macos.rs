@@ -295,6 +295,14 @@ unsafe extern "C" fn power_callback(
     let ctx = unsafe { &*(refcon as *const PowerContext) };
     match message_type {
         K_IO_MESSAGE_CAN_SYSTEM_SLEEP | K_IO_MESSAGE_SYSTEM_WILL_SLEEP => {
+            let port = ctx.root_port.load(Ordering::Acquire);
+            if port != 0 {
+                // Must acknowledge immediately or macOS stalls sleep for 30 s.
+                // SAFETY: `port` is the active `IORegisterForSystemPower` root port.
+                unsafe {
+                    let _ = IOAllowPowerChange(port, message_argument as isize);
+                }
+            }
             if message_type == K_IO_MESSAGE_SYSTEM_WILL_SLEEP {
                 let (probe_seq, since_probe_ms) = crate::probe::since_last_probe();
                 tracing::info!(
@@ -304,24 +312,16 @@ unsafe extern "C" fn power_callback(
                     "wake-timeline: os_wake"
                 );
             }
-            let port = ctx.root_port.load(Ordering::Acquire);
-            if port != 0 {
-                // Must acknowledge immediately or macOS stalls sleep for 30 s.
-                // SAFETY: `port` is the active `IORegisterForSystemPower` root port.
-                unsafe {
-                    let _ = IOAllowPowerChange(port, message_argument as isize);
-                }
-            }
         }
         K_IO_MESSAGE_SYSTEM_HAS_POWERED_ON => {
             let (probe_seq, since_probe_ms) = crate::probe::since_last_probe();
+            let _ = ctx.probe_tx.try_send(ProbeEvent::new(ProbeReason::Wake));
             tracing::info!(
                 msg = "powered_on",
                 probe_seq,
                 since_probe_ms,
                 "wake-timeline: os_wake"
             );
-            let _ = ctx.probe_tx.try_send(ProbeEvent::new(ProbeReason::Wake));
         }
         _ => {}
     }
@@ -537,6 +537,10 @@ fn start_path_monitor(probe_tx: mpsc::Sender<ProbeEvent>) -> Option<PathMonitor>
         drop(guard);
 
         let (probe_seq, since_probe_ms) = crate::probe::since_last_probe();
+        if should_probe {
+            let _ = probe_tx.try_send(ProbeEvent::new(ProbeReason::Network));
+        }
+
         tracing::info!(
             prev_status,
             status,
@@ -547,10 +551,6 @@ fn start_path_monitor(probe_tx: mpsc::Sender<ProbeEvent>) -> Option<PathMonitor>
             since_probe_ms,
             "wake-timeline: os_path"
         );
-
-        if should_probe {
-            let _ = probe_tx.try_send(ProbeEvent::new(ProbeReason::Network));
-        }
     });
 
     let (cancel_tx, cancel_rx) = std_mpsc::sync_channel::<()>(1);

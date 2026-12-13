@@ -16,7 +16,6 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
@@ -26,28 +25,26 @@ use agent_bus::{
 use zenoh_link_tls::ActiveTlsLink;
 
 /// Process-local sequence number and start timestamp of the most recent probe,
-/// used only for `wake-timeline:` elapsed-ms annotations in `bus.log`.
-static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
-static LAST_PROBE: OnceLock<Mutex<Option<(u64, Instant)>>> = OnceLock::new();
+/// guarded by one mutex for `wake-timeline:` elapsed-ms annotations in `bus.log`.
+static LAST_PROBE: OnceLock<Mutex<(u64, Option<Instant>)>> = OnceLock::new();
 
-fn last_probe_slot() -> &'static Mutex<Option<(u64, Instant)>> {
-    LAST_PROBE.get_or_init(|| Mutex::new(None))
+fn last_probe_slot() -> &'static Mutex<(u64, Option<Instant>)> {
+    LAST_PROBE.get_or_init(|| Mutex::new((0, None)))
 }
 
 fn note_probe_start() -> (u64, Instant) {
-    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     let now = Instant::now();
-    *last_probe_slot().lock().unwrap_or_else(|e| e.into_inner()) = Some((seq, now));
-    (seq, now)
+    let mut guard = last_probe_slot().lock().unwrap_or_else(|e| e.into_inner());
+    guard.0 += 1;
+    guard.1 = Some(now);
+    (guard.0, now)
 }
 
 /// Returns `(last_probe_seq, elapsed_ms_since_last_probe)` for `wake-timeline:`
 /// log correlation (`(0, None)` before the first probe).
 pub(crate) fn since_last_probe() -> (u64, Option<u64>) {
-    match *last_probe_slot().lock().unwrap_or_else(|e| e.into_inner()) {
-        Some((seq, at)) => (seq, Some(at.elapsed().as_millis() as u64)),
-        None => (0, None),
-    }
+    let guard = last_probe_slot().lock().unwrap_or_else(|e| e.into_inner());
+    (guard.0, guard.1.map(|at| at.elapsed().as_millis() as u64))
 }
 
 pub(crate) fn format_ip_list(addrs: &[IpAddr]) -> String {
