@@ -3280,7 +3280,7 @@ pub struct SearchArgs {
         long = "corpus",
         value_name = "string",
         default_value = "",
-        help = "pg store: only these corpora, comma-separated: code, prose, memory, friction, session, pasted (default: all of them, grouped, pasted shown only when it matched; code and prose for a --kind)"
+        help = "pg store: only these corpora, comma-separated: code, prose, memory, work (reports and closed tasks; friction is its old name), session, pasted (default: all of them, grouped, pasted shown only when it matched; code and prose for a --kind)"
     )]
     pub corpus: String,
     #[arg(
@@ -3678,6 +3678,155 @@ pub(crate) fn search_notes(
 /// A pg search, by the warm process when it is up (and runs this build
 /// under this configuration), else cold in this process, through the same
 /// code.
+/// How many work items intake shows under "Seen before:".
+pub(crate) const SEEN_BEFORE: usize = 3;
+
+/// A work item intake found like the one being filed: its id, its state
+/// label (`DONE:commit`) and its seed (problem and fix).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SeenBefore {
+    pub id: String,
+    pub state: String,
+    pub seed: String,
+}
+
+/// Up to [`SEEN_BEFORE`] work items like `title` (and `error`, a failed
+/// command's error), `exclude` (the item just filed) left out, from this
+/// host's index: its server when it answers, else a lexical search of the
+/// pg store here (no embedder, no reranker: quick). An error when this host
+/// has no index, or the search fails.
+pub(crate) fn seen_before(
+    ctx: &Ctx,
+    title: &str,
+    error: &str,
+    exclude: &str,
+) -> anyhow::Result<Vec<SeenBefore>> {
+    use agent_index::pg::{serve, side};
+    let cfg = load_config("")?.config;
+    let mut query = title.trim().to_string();
+    let error = error.trim();
+    if !error.is_empty() {
+        query = format!("{query} {}", agent_index::extract::clip(error, 200));
+    }
+    let req = serve::Request {
+        query,
+        limit: SEEN_BEFORE + 1,
+        corpus: side::WORK.to_string(),
+        who: std::env::var("AGENT_NAME").unwrap_or_default(),
+        fingerprint: cfg.fingerprint(),
+        build: serve::build_id(),
+        ..Default::default()
+    };
+    let socket = serve_socket(ctx, &cfg);
+    let r = if socket.exists() {
+        serve::ask(&socket, &req, std::time::Duration::from_secs(10))?
+    } else if cfg.wants_pg("")? {
+        let (url, schema) = pg_target(&cfg)?;
+        let pg = Pg::connect_with(&url, &schema, cfg.clone())?;
+        serve::answer(&pg, &req, None, None)?
+    } else {
+        anyhow::bail!("no index on this host");
+    };
+    let Some(result) = r.result else {
+        anyhow::bail!("the search gave no result");
+    };
+    let hits = match &result.groups {
+        Some(groups) => groups
+            .iter()
+            .filter(|g| g.corpus == side::WORK)
+            .flat_map(|g| g.hits.iter())
+            .collect::<Vec<_>>(),
+        None => result.hits.iter().collect(),
+    };
+    let skip = side::work_id(exclude);
+    Ok(hits
+        .into_iter()
+        .filter(|h| h.corpus == side::WORK && h.id != skip)
+        .take(SEEN_BEFORE)
+        .map(|h| {
+            let state = h
+                .title
+                .strip_prefix('[')
+                .and_then(|t| t.split_once(']'))
+                .map(|(s, _)| s.to_string())
+                .unwrap_or_default();
+            SeenBefore {
+                id: h.id.strip_prefix("work:").unwrap_or(&h.id).to_string(),
+                state,
+                seed: h.summary.clone(),
+            }
+        })
+        .collect())
+}
+
+/// Intake's "Seen before:" on stdout: up to three work items like the one
+/// being filed, one line each; or, when there is no index here or it
+/// fails, one line on stderr. Never fails the command; `-q` leaves it out
+/// (and so do callers printing `--json`).
+pub(crate) fn print_seen_before(ctx: &Ctx, title: &str, error: &str, exclude: &str) {
+    if ctx.quiet() {
+        return;
+    }
+    match seen_before(ctx, title, error, exclude) {
+        Ok(seen) if seen.is_empty() => {}
+        Ok(seen) => {
+            let mut out = String::from("Seen before:\n");
+            for s in &seen {
+                let _ = writeln!(
+                    out,
+                    "  {} [{}] {}",
+                    super::task_route::clean_line(&s.id),
+                    super::task_route::clean_line(&s.state),
+                    agent_index::extract::clip(&super::task_route::clean_line(&s.seed), 160)
+                );
+            }
+            let _ = ctx.write_out(&out);
+        }
+        Err(e) => {
+            let _ = writeln!(
+                ctx.err(),
+                "Seen before: not searched ({}).",
+                super::task_route::clean_line(&format!("{e:#}"))
+            );
+        }
+    }
+}
+
+/// [`print_seen_before`] for a task named by id (`spawn --task-id`): its
+/// title and error read from the task store first; one line on stderr when
+/// that fails.
+pub(crate) fn print_seen_before_task(ctx: &Ctx, task_id: &str) {
+    if ctx.quiet() {
+        return;
+    }
+    match super::task_route::call_task_op(
+        ctx,
+        "",
+        Some(task_id),
+        agent_bus::TaskAction::Show {
+            id: task_id.to_string(),
+        },
+        None,
+    ) {
+        Ok(agent_bus::TaskReply::Detail(d)) => {
+            let error = super::friction::parse_attached_command(&d.item.error_signature)
+                .map(|c| c.error)
+                .unwrap_or_else(|| d.item.error_signature.clone());
+            print_seen_before(ctx, &d.item.title, &error, &d.item.id);
+        }
+        Ok(_) => {
+            let _ = writeln!(ctx.err(), "Seen before: not searched (no task {task_id}).");
+        }
+        Err(e) => {
+            let _ = writeln!(
+                ctx.err(),
+                "Seen before: not searched (reading task {task_id}: {}).",
+                super::task_route::clean_line(&format!("{e:#}"))
+            );
+        }
+    }
+}
+
 pub(crate) fn pg_answer(
     ctx: &Ctx,
     cfg: &agent_index::config::Config,

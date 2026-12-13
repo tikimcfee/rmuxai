@@ -110,7 +110,11 @@ pub const CREATE: Doc = Doc {
 `--resolves R` links it to report R (repeatable): R closes once every task that
 resolves it is done. Dependencies (`--depends`) must already exist and may not
 form a cycle. Priority ranges from 0 (highest) to 3 (lowest), defaulting to 2.
-`agent task add` is the same command."#,
+`agent task add` is the same command.
+
+Once created, it lists up to three work items like it from this host's index
+(its work corpus: reports and closed tasks) under "Seen before:"; -q and
+--json leave it out."#,
     example: r#"  agent task create "Wall phase 4: edges" --source glyph3d-rs --targets laptop --json
   agent task create "Takeover fix" --parent hub-t1 --depends hub-t2 --priority 1
   agent task add "Fix the scan cap" --resolves hub-t31 --claim"#,
@@ -242,7 +246,9 @@ pub fn run_create(ctx: &Ctx, args: &CreateArgs) -> anyhow::Result<()> {
         item.state.as_str(),
         item.priority,
         clean_line(&item.title),
-    ))
+    ))?;
+    super::index::print_seen_before(ctx, &item.title, &item.error_signature, &item.id);
+    Ok(())
 }
 
 // `agent task claim`

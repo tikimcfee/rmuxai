@@ -19,7 +19,9 @@ use super::super::root::{Ctx, run_words};
 use super::super::testenv::{TestBus, TestEnv};
 use super::super::wait::WAIT_TIMEOUT_EXIT_CODE;
 use super::super::watch::INTERRUPT_TESTS;
-use super::{TaskWatchEvent, TaskWatchOptions, run_task_watch_with_ready};
+use super::{
+    TaskChange, TaskWatchEvent, TaskWatchOptions, follow_task_changes, run_task_watch_with_ready,
+};
 
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -406,6 +408,97 @@ fn wait_task_multi_all_vs_any_and_flag_validation() {
     assert_eq!(ev.item.state, TaskState::Blocked);
 
     h.stop();
+}
+
+/// Runs `follow_task_changes` on a thread, handing what it sees to the
+/// returned channel until `stop_at` is seen (its `on` then says stop).
+fn follow_until(
+    control_sock: std::path::PathBuf,
+    connect: crate::cli::root::BusConnector,
+    stop_at: String,
+) -> (
+    mpsc::Receiver<TaskChange>,
+    std::thread::JoinHandle<anyhow::Result<()>>,
+) {
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        follow_task_changes(&control_sock, &connect, &mut |c| {
+            let done = c == TaskChange::Id(stop_at.clone());
+            let _ = tx.send(c);
+            !done
+        })
+    });
+    (rx, handle)
+}
+
+/// The index watcher's work feed over control.sock: `All` once subscribed
+/// (the barrier), then each changed item's id, with no bus.sock dial; it
+/// returns when its `on` says stop.
+#[test]
+fn follow_task_changes_over_control_sock_names_each_changed_item() {
+    let Some(h) = ControlTestHarness::start() else {
+        return;
+    };
+    let sock = control_socket_path(std::path::Path::new(&h.cfg.bus_dir()));
+    let forbidden: crate::cli::root::BusConnector =
+        Arc::new(|| anyhow::bail!("bus_connect forbidden when control.sock is up"));
+    let t1 = create_task(&h.svc, "Before the feed", "rmuxai", "");
+    let (rx, handle) = follow_until(sock, forbidden, t1.clone());
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        TaskChange::All,
+        "subscribed"
+    );
+    move_task(&h.svc, &t1, TaskState::Active);
+    let mut seen = Vec::new();
+    loop {
+        let c = rx.recv_timeout(WAIT).expect("the change event");
+        let last = c == TaskChange::Id(t1.clone());
+        seen.push(c);
+        if last {
+            break;
+        }
+    }
+    handle.join().unwrap().unwrap();
+    assert!(seen.contains(&TaskChange::Id(t1)), "{seen:?}");
+    h.stop();
+}
+
+/// The same feed over bus.sock when control.sock is absent.
+#[test]
+fn follow_task_changes_falls_back_to_bus_sock() {
+    let Some(bus) = TestBus::start_as("hub") else {
+        return;
+    };
+    let mut env = TestEnv::new();
+    env.ctx.set_termd(Arc::new(NoopTerm) as Arc<dyn Ops>);
+    env.change_cfg(|c| {
+        c.host = "hub".into();
+    });
+    let bus_dir_env = bus.dir.path().to_string_lossy().into_owned();
+    env.ctx
+        .set_bus_connect(move || agent_bus::connect_local(&bus_dir_env, "hub"));
+    let svc = Arc::clone(env.ctx.service().unwrap());
+    let _ = env.ctx.store().unwrap().task_meta("hub");
+    let handler = Arc::new(bus_handler_with_restart_and_version(&env.ctx, None, None).unwrap());
+    let rpc = serve_rpc(&bus.conn, "hub", handler, ALL_OPS).unwrap();
+    let t1 = create_task(&svc, "Fallback feed task", "rmuxai", "");
+    let sock = control_socket_path(std::path::Path::new(&env.ctx.cfg().bus_dir()));
+    assert!(!sock.exists(), "no control.sock here");
+    let (rx, handle) = follow_until(sock, env.ctx.bus_connector(), t1.clone());
+    assert_eq!(
+        rx.recv_timeout(WAIT).unwrap(),
+        TaskChange::All,
+        "subscribed"
+    );
+    move_task(&svc, &t1, TaskState::Active);
+    loop {
+        if rx.recv_timeout(WAIT).expect("the change event") == TaskChange::Id(t1.clone()) {
+            break;
+        }
+    }
+    handle.join().unwrap().unwrap();
+    rpc.stop();
 }
 
 #[test]

@@ -6,6 +6,10 @@ resolves it is done. Dependencies (`--depends`) must already exist and may not
 form a cycle. Priority ranges from 0 (highest) to 3 (lowest), defaulting to 2.
 `agent task add` is the same command.
 
+Once created, it lists up to three work items like it from this host's index
+(its work corpus: reports and closed tasks) under "Seen before:"; -q and
+--json leave it out.
+
 Usage:
   agent task create <title> [flags]
 

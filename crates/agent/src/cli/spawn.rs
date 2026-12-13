@@ -184,7 +184,9 @@ plus any open, active, or blocked tasks owned by name@host, with
 their head revision and line (or a one-line note if no task store
 is reachable). --task-id works on remote spawns too. It is distinct from
 --brief (and the hidden legacy --task alias), which loads a stored prompt
-snippet from agent brief."#,
+snippet from agent brief. A local spawn with --task-id then lists up to three
+work items like the task from this host's index under "Seen before:" (-q
+leaves it out)."#,
     example: r#"  agent spawn researcher --backend claude
   agent spawn researcher --backend claude --brief research-auth
   agent spawn builder --backend claude --task-id hub-t1
@@ -631,6 +633,9 @@ fn spawn_as(
         out.push('\n');
     }
     ctx.write_out(&out)?;
+    if !task_id.is_empty() {
+        super::index::print_seen_before_task(ctx, &task_id);
+    }
     if args.attach {
         return attach_session(
             ctx,

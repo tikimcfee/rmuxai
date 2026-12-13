@@ -1022,18 +1022,25 @@ fn work_note_shape() {
     );
     assert_eq!(r.refs, ["src/deliver.rs"]);
     let t = work_note(&task, &[]);
-    assert_eq!(t.title, "[DONE:commit] hub-t2 (alpha): read the wombat flag");
+    assert_eq!(
+        t.title,
+        "[DONE:commit] hub-t2 (alpha): read the wombat flag"
+    );
     assert_eq!(
         t.seed,
         "Problem: read the wombat flag. Fix: deliver reads the flag now (0123456789ab)"
     );
-    assert!(t.status.starts_with("done, task, commit, by "), "{}", t.status);
+    assert!(
+        t.status.starts_with("done, task, commit, by "),
+        "{}",
+        t.status
+    );
     let edge = (
         "work:hub-t2".to_string(),
         "work:hub-t1".to_string(),
         "resolves".to_string(),
     );
-    assert_eq!(r.note_edges, [edge.clone()]);
+    assert_eq!(r.note_edges, std::slice::from_ref(&edge));
     assert_eq!(t.note_edges, [edge]);
     // A cancelled item without an outcome, and the legacy record and notes.
     let old = WorkItem {
@@ -1052,8 +1059,15 @@ fn work_note_shape() {
     };
     let o = work_note(&old, &[]);
     assert!(o.title.starts_with("[CANCELLED] hub-t7: "), "{}", o.title);
-    assert!(o.body.contains("friction:hub#12") && o.body.contains("hub-ab12"), "{}", o.body);
-    assert!(o.body.contains("Note by lead@hub 2026-12-01: seen again with --next"));
+    assert!(
+        o.body.contains("friction:hub#12") && o.body.contains("hub-ab12"),
+        "{}",
+        o.body
+    );
+    assert!(
+        o.body
+            .contains("Note by lead@hub 2026-12-01: seen again with --next")
+    );
     // The version is part of the key; the text alone isn't all of it.
     let (report2, _) = work_pair(2);
     assert_ne!(work_note(&report2, &[]).key, r.key);
@@ -1148,16 +1162,18 @@ fn work_corpus_partial_upsert_and_migration() {
     report2.outcome = "commit".into();
     report2.resolution = "fixed by hub-t2".into();
     let n = super::side::work_note(&report2, &projects);
-    let rep =
-        super::sync::sync_side_ids(pg, "work", &[n], &["work:hub-t1".to_string()]).unwrap();
+    let rep = super::sync::sync_side_ids(pg, "work", &[n], &["work:hub-t1".to_string()]).unwrap();
     assert_eq!((rep.written, rep.deleted), (1, 0), "{rep:?}");
     assert!(row(pg, "work:hub-t1").0.ends_with("Fix: fixed by hub-t2"));
-    assert_eq!(row(pg, "work:hub-t2"), t2_before, "the other row is untouched");
+    assert_eq!(
+        row(pg, "work:hub-t2"),
+        t2_before,
+        "the other row is untouched"
+    );
     assert_eq!(edges(pg), both, "its edges came back from its own note");
     // The same note again writes nothing.
     let n = super::side::work_note(&report2, &projects);
-    let rep =
-        super::sync::sync_side_ids(pg, "work", &[n], &["work:hub-t1".to_string()]).unwrap();
+    let rep = super::sync::sync_side_ids(pg, "work", &[n], &["work:hub-t1".to_string()]).unwrap();
     assert_eq!((rep.written, rep.deleted), (0, 0), "{rep:?}");
     // The task reopened (out of the corpus): its row and edge go.
     let rep = super::sync::sync_side_ids(pg, "work", &[], &["work:hub-t2".to_string()]).unwrap();
@@ -1271,10 +1287,7 @@ fn side_corpora_and_groups() {
             .unwrap();
     let groups = g.groups.as_ref().unwrap();
     let names: Vec<&str> = groups.iter().map(|g| g.corpus.as_str()).collect();
-    assert_eq!(
-        names,
-        vec!["code", "prose", "memory", "work", "session"]
-    );
+    assert_eq!(names, vec!["code", "prose", "memory", "work", "session"]);
     assert_eq!(groups[2].hits[0].id, "memory:alpha/feedback_quokka.md");
     assert!(groups[3].hits.is_empty() && groups[3].note.is_some());
     let flat =

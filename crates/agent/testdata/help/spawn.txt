@@ -150,7 +150,9 @@ plus any open, active, or blocked tasks owned by name@host, with
 their head revision and line (or a one-line note if no task store
 is reachable). --task-id works on remote spawns too. It is distinct from
 --brief (and the hidden legacy --task alias), which loads a stored prompt
-snippet from agent brief.
+snippet from agent brief. A local spawn with --task-id then lists up to three
+work items like the task from this host's index under "Seen before:" (-q
+leaves it out).
 
 Usage:
   agent spawn <name>[@host] [task-file] [flags]

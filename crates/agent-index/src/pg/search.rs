@@ -1010,10 +1010,7 @@ pub fn search_grouped(
         match &mut out {
             Some(main) => {
                 for (k, v) in r.ms {
-                    *main
-                        .ms
-                        .entry(format!("{k} (memory, work)"))
-                        .or_insert(0.0) += v;
+                    *main.ms.entry(format!("{k} (memory, work)")).or_insert(0.0) += v;
                 }
                 main.absent.retain(|t| r.absent.contains(t));
                 for m in r.mapping {

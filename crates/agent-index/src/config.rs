@@ -1326,8 +1326,15 @@ mod tests {
         assert_ne!(c.fingerprint(), d.fingerprint());
         assert!(Config::parse("[search]\nrrf = 30\n").is_err());
         // [cross] at its defaults keeps the fingerprint the defaults had
-        // before it existed; a value in it is a new one.
-        assert_eq!(d.fingerprint(), "1f3078a48f47");
+        // before it existed (since S2's `work` corpus took `friction`'s
+        // reranker depth); a value in it is a new one.
+        assert_eq!(d.fingerprint(), "3b32ec4dc231");
+        // A `friction` table is the work corpus's.
+        let c = Config::parse("[corpora.friction]\nlimit = 7\n[reranker.depth]\nfriction = 4\n")
+            .unwrap();
+        assert_eq!(c.corpus_group("work").0, 7);
+        assert_eq!(c.reranker.depth.get("work"), Some(&4));
+        assert!(!c.corpora.contains_key("friction"));
         let c = Config::parse("[cross]\nslots = true\n").unwrap();
         assert_ne!(c.fingerprint(), d.fingerprint());
         assert!(Config::parse("[cross]\nslot_cap = 2\n").is_err());

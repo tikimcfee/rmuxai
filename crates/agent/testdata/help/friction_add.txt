@@ -9,6 +9,11 @@ If the summary is close to an open report's on the hub, add doesn't file:
 it lists the matches and exits 3. "agent friction +1 ID" adds your vote to
 one of them; --new files yours anyway.
 
+Once filed, add lists up to three work items like it from this host's
+index (agent index, its work corpus: reports and closed tasks, with how
+they were fixed) under "Seen before:". With no index here it says so in
+one line and goes on; -q and --json leave it out.
+
 When the hub task store is unreachable, add queues the report in this host's
 local outbox and exits 0; it is delivered automatically when the hub is back.
 

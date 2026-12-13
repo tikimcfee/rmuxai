@@ -183,7 +183,12 @@ pub fn answer(
         corpora: {
             // `friction` is the work corpus's old name.
             let mut cs: Vec<String> = Vec::new();
-            for c in req.corpus.split(',').map(str::trim).filter(|c| !c.is_empty()) {
+            for c in req
+                .corpus
+                .split(',')
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+            {
                 let c = crate::config::corpus_name(c).to_string();
                 if !cs.contains(&c) {
                     cs.push(c);

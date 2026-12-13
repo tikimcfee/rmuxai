@@ -1366,7 +1366,11 @@ mod tests {
         let bound = Duration::from_secs(20);
         // The catch-up tidy: the socket is bound and the feed started first.
         tidied.recv_timeout(bound).expect("the catch-up tidy");
-        assert_eq!(works.recv_timeout(bound).unwrap(), ["hub-t1"], "the feed's item");
+        assert_eq!(
+            works.recv_timeout(bound).unwrap(),
+            ["hub-t1"],
+            "the feed's item"
+        );
         // A line on the socket.
         let ask_work = |ids: &[&str]| {
             ask(

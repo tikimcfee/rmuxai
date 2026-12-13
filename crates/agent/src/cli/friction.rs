@@ -337,6 +337,11 @@ If the summary is close to an open report's on the hub, add doesn't file:
 it lists the matches and exits 3. "agent friction +1 ID" adds your vote to
 one of them; --new files yours anyway.
 
+Once filed, add lists up to three work items like it from this host's
+index (agent index, its work corpus: reports and closed tasks, with how
+they were fixed) under "Seen before:". With no index here it says so in
+one line and goes on; -q and --json leave it out.
+
 When the hub task store is unreachable, add queues the report in this host's
 local outbox and exits 0; it is delivered automatically when the hub is back."#,
     example: r#"  agent friction add "send's help doesn't say the message is typed into the terminal" --kind help
@@ -584,6 +589,7 @@ pub(crate) fn add_report(
         ..Default::default()
     };
 
+    let attached_error = attached.as_ref().map(|c| c.error.clone()).unwrap_or_default();
     match call_task_op(ctx, "", None, TaskAction::Create(req.clone()), None) {
         Ok(TaskReply::Item(item)) => {
             if args.json {
@@ -595,13 +601,17 @@ pub(crate) fn add_report(
                     args.kind,
                     describe_attached(attached.as_ref())
                 ))?;
+                super::index::print_seen_before(ctx, &item.title, &attached_error, &item.id);
             }
             Ok(Some(item))
         }
         Ok(other) => anyhow::bail!("unexpected task create reply: {other:?}"),
         Err(err) if is_store_unreachable(&err) => {
-            let queued = queue_if_unreachable(ctx, &OutboxAction::Create(req), err)?;
+            let queued = queue_if_unreachable(ctx, &OutboxAction::Create(req.clone()), err)?;
             print_queued(ctx, &queued, args.json)?;
+            if !args.json {
+                super::index::print_seen_before(ctx, &req.title, &attached_error, "");
+            }
             Ok(None)
         }
         Err(err) => Err(err),

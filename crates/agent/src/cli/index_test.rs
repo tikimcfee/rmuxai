@@ -178,16 +178,20 @@ fn index_root_crawl_search_show_tree() {
     assert!(out.starts_with("Removed root @dev ") && out.contains("2 projects found under it: alpha, beta."), "{out}");
 }
 
+/// The work corpus from the task store: every report (an imported one keeps
+/// its legacy record in its text), closed tasks only, human notes only
+/// (no transitions or claims), the task → report link as a note edge; read
+/// by id, an item out of the corpus gives nothing.
 #[test]
-fn index_friction_corpus_reads_hub_reports_and_preserves_doc_ids() {
+fn index_work_corpus_reads_reports_closed_tasks_and_human_notes() {
     let env = TestEnv::new();
     let store = env.store();
 
-    // 1. Legacy imported friction keeps its legacy uid in friction:<uid>.
+    // 1. An imported report keeps its legacy record in its text.
     let mut meta = std::collections::BTreeMap::new();
     meta.insert("legacy_uid".into(), serde_json::json!("hub-ab12cd34ef56"));
     meta.insert("friction_kind".into(), serde_json::json!("error"));
-    meta.insert("cwd".into(), serde_json::json!("/work/alpha"));
+    meta.insert("cwd".into(), serde_json::json!("/home/user/alpha"));
     let cmd_json = serde_json::to_string(&agent_store::AttachedCommand {
         args: vec!["wait".into(), "x".into()],
         exit_code: 1,
@@ -256,38 +260,114 @@ fn index_friction_corpus_reads_hub_reports_and_preserves_doc_ids() {
         )
         .unwrap();
 
-    let projects = vec![("alpha".to_string(), "/work/alpha".to_string())];
-    let notes = super::report_friction_notes_from_store(store, &projects).unwrap();
-    assert_eq!(notes.len(), 2);
+    // 4. A done task that resolves the v3 report, with a human note, a
+    //    transition and a claim.
+    let done = store
+        .create_task_item(
+            "hub",
+            &agent_store::task_items::NewTaskItem {
+                title: "make the wombat flag work".into(),
+                body: "See `src/deliver.rs`.".into(),
+                source: "rmuxai".into(),
+                created_by: "lead@hub".into(),
+                kind: "task".into(),
+                resolves: vec!["hub-t2".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for (kind, body) in [
+        ("note", "the flag was read before the config"),
+        ("transition", "open -> active"),
+        ("claim", "claimed by worker@hub"),
+    ] {
+        store
+            .add_task_note(
+                &done.id,
+                None,
+                &agent_store::task_items::NewTaskNote {
+                    kind: kind.into(),
+                    author: "worker@hub".into(),
+                    body: body.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    store
+        .mutate_task_item(&done.id, None, |c| {
+            c.item.state = "done".into();
+            c.item.outcome = "commit".into();
+            c.item.resolution = "deliver reads the flag after the config".into();
+            c.item.landed_rev = "0123456789abcdef".into();
+            Ok(())
+        })
+        .unwrap();
 
-    let legacy = notes
-        .iter()
-        .find(|n| n.id == "friction:hub-ab12cd34ef56")
-        .expect("legacy doc id preserved");
-    assert_eq!(legacy.corpus, "friction");
-    assert_eq!(legacy.project, "alpha");
+    let projects = vec![("alpha".to_string(), "/home/user/alpha".to_string())];
+    let notes = super::work_notes_from_store(store, &projects, None).unwrap();
+    let ids: Vec<&str> = notes.iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids.len(), 3, "{ids:?}");
+    assert!(!ids.contains(&"work:hub-t3"), "an open task is left out: {ids:?}");
+
+    let legacy = notes.iter().find(|n| n.id == "work:hub-t1").expect("the imported report");
+    assert_eq!((legacy.corpus.as_str(), legacy.kind.as_str()), ("work", "report"));
+    assert_eq!(legacy.project, "alpha", "from the import note's cwd");
+    assert!(legacy.title.starts_with("[DONE:note] hub-t1 (rmuxai): "), "{}", legacy.title);
     assert!(legacy.body.contains("timeout waiting for idle"), "{}", legacy.body);
-    assert!(legacy.body.contains("fixed in abc1234"), "{}", legacy.body);
-    assert!(legacy.status.starts_with("resolved, error,"), "{}", legacy.status);
+    assert!(legacy.seed.ends_with("Fix: fixed in abc1234"), "{}", legacy.seed);
+    assert!(
+        legacy.body.contains("friction:hub#12") && legacy.body.contains("hub-ab12cd34ef56"),
+        "the legacy record is searchable: {}",
+        legacy.body
+    );
 
-    let fresh = notes
-        .iter()
-        .find(|n| n.id == "friction:hub-t2")
-        .expect("new v3 report doc id");
-    assert_eq!(fresh.corpus, "friction");
-    assert!(fresh.body.contains("repro steps"), "{}", fresh.body);
-    assert!(fresh.body.contains("raw error text"), "{}", fresh.body);
-    assert!(fresh.status.starts_with("open, bug,"), "{}", fresh.status);
+    let fresh = notes.iter().find(|n| n.id == "work:hub-t2").expect("the v3 report");
+    // Closed by the store when the task that resolves it was done.
+    assert!(fresh.title.starts_with("[DONE:"), "{}", fresh.title);
+    assert!(fresh.body.contains("repro steps") && fresh.body.contains("raw error text"));
+    assert!(!fresh.body.contains("Kind: bug"), "the kind header is left out: {}", fresh.body);
+
+    let task = notes.iter().find(|n| n.id == format!("work:{}", done.id)).expect("the done task");
+    assert_eq!(
+        task.seed,
+        "Problem: make the wombat flag work. See `src/deliver.rs`. Fix: deliver reads the flag after the config (0123456789ab)"
+    );
+    assert!(task.body.contains("the flag was read before the config"), "{}", task.body);
+    assert!(
+        !task.body.contains("open -> active") && !task.body.contains("claimed by"),
+        "human notes only: {}",
+        task.body
+    );
+    let edge = (
+        format!("work:{}", done.id),
+        "work:hub-t2".to_string(),
+        "resolves".to_string(),
+    );
+    assert_eq!(task.note_edges, std::slice::from_ref(&edge));
+    assert_eq!(fresh.note_edges, [edge]);
+
+    // By id: an open task gives nothing; a report gives its note.
+    let by_id = |ids: &[&str]| -> Vec<String> {
+        let ids: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
+        super::work_notes_from_store(store, &projects, Some(&ids))
+            .unwrap()
+            .into_iter()
+            .map(|n| n.id)
+            .collect()
+    };
+    assert!(by_id(&["hub-t3"]).is_empty());
+    assert_eq!(by_id(&["hub-t2", "hub-t9"]), ["work:hub-t2"]);
 }
 
-/// V5: on a leaf host, a hub error during index friction sync logs the failure
-/// and emits `keep: true` placeholders for every existing friction row so the
-/// corpus is never wiped; when the hub is reachable, remote doc IDs and
-/// metadata match the hub's local store read identically for both imported
-/// legacy reports (`legacy_uid`) and new v3 reports (`item_id`).
+/// On a leaf host, a hub error during the index's work read logs the
+/// failure and keeps every row the corpus has (`work`, and `friction` ones
+/// from before S2), so it is never wiped; when the hub is reachable, the
+/// leaf's notes (one list, no notes read) have the hub's ids, titles and
+/// seeds.
 #[test]
-fn leaf_index_sync_keeps_friction_corpus_on_hub_error_and_matches_hub_doc_ids() {
-    // 1. Unreachable hub -> `collect_leaf_friction_notes` logs error and emits `keep: true`.
+fn leaf_index_sync_keeps_work_corpus_on_hub_error_and_matches_hub_doc_ids() {
+    // 1. Unreachable hub -> `collect_leaf_work_notes` logs error and emits `keep: true`.
     let leaf = TestEnv::new();
     leaf.no_bus();
     std::fs::create_dir_all(leaf.ctx.cfg().bus_dir()).unwrap();
@@ -301,21 +381,21 @@ fn leaf_index_sync_keeps_friction_corpus_on_hub_error_and_matches_hub_doc_ids() 
         },
     )
     .unwrap();
-    let projects = vec![("alpha".to_string(), "/work/alpha".to_string())];
-    let kept = super::collect_leaf_friction_notes(&leaf.ctx, &projects, || {
+    let projects = vec![("alpha".to_string(), "/home/user/alpha".to_string())];
+    let kept = super::collect_leaf_work_notes(&leaf.ctx, &projects, || {
         Ok(vec![
             "friction:hub-ab12cd34ef56".to_string(),
-            "friction:hub-t2".to_string(),
+            "work:hub-t2".to_string(),
         ])
     })
     .unwrap();
     assert_eq!(kept.len(), 2);
-    assert!(kept.iter().all(|n| n.keep && n.corpus == "friction"));
+    assert!(kept.iter().all(|n| n.keep));
     let kept_ids: Vec<&str> = kept.iter().map(|n| n.id.as_str()).collect();
-    assert_eq!(kept_ids, ["friction:hub-ab12cd34ef56", "friction:hub-t2"]);
+    assert_eq!(kept_ids, ["friction:hub-ab12cd34ef56", "work:hub-t2"]);
     let err_log = leaf.take_err();
     assert!(
-        err_log.contains("keeping existing friction corpus"),
+        err_log.contains("keeping the work corpus as it is"),
         "expected logged notice on hub error, got: {err_log:?}"
     );
 
@@ -372,7 +452,7 @@ fn leaf_index_sync_keeps_friction_corpus_on_hub_error_and_matches_hub_doc_ids() 
     let mut meta = std::collections::BTreeMap::new();
     meta.insert("legacy_uid".into(), serde_json::json!("hub-ab12cd34ef56"));
     meta.insert("kind".into(), serde_json::json!("error"));
-    meta.insert("cwd".into(), serde_json::json!("/work/alpha"));
+    meta.insert("cwd".into(), serde_json::json!("/home/user/alpha"));
     meta.insert("accept_note".into(), serde_json::json!("investigating"));
     hub_store
         .apply_outbox_import_legacy(&agent_store::LegacyImportInput {
@@ -473,8 +553,8 @@ fn leaf_index_sync_keeps_friction_corpus_on_hub_error_and_matches_hub_doc_ids() 
         .ctx
         .set_bus_connect(move || agent_bus::connect_local(&leaf_bus_cl, "laptop-2"));
 
-    let hub_notes = super::report_friction_notes_from_store(&hub_store, &projects).unwrap();
-    let leaf_notes = super::remote_friction_notes(&leaf_env.ctx, &projects).unwrap();
+    let hub_notes = super::work_notes_from_store(&hub_store, &projects, None).unwrap();
+    let leaf_notes = super::remote_work_notes(&leaf_env.ctx, &projects, None).unwrap();
 
     let by_id = |notes: &[agent_index::pg::sync::SideNote]| -> std::collections::BTreeMap<String, (String, String, String)> {
         notes
@@ -482,19 +562,18 @@ fn leaf_index_sync_keeps_friction_corpus_on_hub_error_and_matches_hub_doc_ids() 
             .map(|n| {
                 (
                     n.id.clone(),
-                    (n.project.clone(), n.status.clone(), n.body.clone()),
+                    (n.title.clone(), n.seed.clone(), n.status.clone()),
                 )
             })
             .collect()
     };
     let h_map = by_id(&hub_notes);
     let l_map = by_id(&leaf_notes);
-    assert_eq!(
-        h_map.keys().collect::<Vec<_>>(),
-        ["friction:hub-ab12cd34ef56", "friction:hub-t2"]
-    );
-    assert_eq!(
-        l_map, h_map,
-        "leaf and hub index friction notes must match identically"
-    );
+    assert_eq!(h_map.keys().collect::<Vec<_>>(), ["work:hub-t1", "work:hub-t2"]);
+    assert_eq!(l_map, h_map, "the leaf's notes read as the hub's");
+    // By id over the bus: one show each, an id the hub doesn't have gives none.
+    let ids = vec!["hub-t2".to_string(), "hub-t99".to_string()];
+    let one = super::remote_work_notes(&leaf_env.ctx, &projects, Some(&ids)).unwrap();
+    assert_eq!(by_id(&one).keys().collect::<Vec<_>>(), ["work:hub-t2"]);
+    assert_eq!(by_id(&one)["work:hub-t2"], h_map["work:hub-t2"]);
 }

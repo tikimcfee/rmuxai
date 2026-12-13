@@ -287,6 +287,110 @@ fn friction_add_over_hub_and_similarity_exit_3() {
     );
 }
 
+/// A fake index server at `sock`: answers one search with these hits (id,
+/// corpus, title, seed) and hands back the request it got.
+fn fake_index_server(
+    sock: std::path::PathBuf,
+    hits: Vec<(&'static str, &'static str, &'static str, &'static str)>,
+) -> std::thread::JoinHandle<agent_index::pg::serve::Request> {
+    use std::io::{BufRead, Write};
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    std::thread::spawn(move || {
+        let (conn, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(&conn).read_line(&mut line).unwrap();
+        let req: agent_index::pg::serve::Request = serde_json::from_str(&line).unwrap();
+        let mut result = agent_index::remote::empty_result(&req.query);
+        result.hits = hits
+            .into_iter()
+            .map(|(id, corpus, title, seed)| agent_index::query::Hit {
+                id: id.into(),
+                corpus: corpus.into(),
+                title: title.into(),
+                summary: seed.into(),
+                ..Default::default()
+            })
+            .collect();
+        let resp = agent_index::pg::serve::Response {
+            result: Some(result),
+            limit: req.limit,
+            ..Default::default()
+        };
+        let mut out = serde_json::to_vec(&resp).unwrap();
+        out.push(b'\n');
+        (&conn).write_all(&out).unwrap();
+        req
+    })
+}
+
+/// Intake: `friction add` prints up to three work items from this host's
+/// index under "Seen before:" (the one just filed, and other corpora, left
+/// out), searching by the summary and the attached error; with no index
+/// here it says so in one line on stderr and files as before; `--json` and
+/// `-q` leave it out.
+#[test]
+fn friction_add_prints_seen_before_from_the_index() {
+    let _env = agent_name("lead");
+    let mut h = Host::new("local");
+
+    // No index on this host: one line on stderr, the same output and exit.
+    let out = h.must(&["friction", "add", "wombat flag ignored", "--kind", "bug"]);
+    assert_eq!(out, "Filed report local-t1 (bug).\n");
+    assert!(
+        h.stderr()
+            .contains("Seen before: not searched (no index on this host)."),
+        "{}",
+        h.stderr()
+    );
+
+    // A fake index server at this host's socket.
+    let sock = agent_index::pg::serve::default_socket(&agent_index::path_beside(
+        &h.env.ctx.cfg().database_path,
+    ));
+    let server = fake_index_server(
+        sock.clone(),
+        vec![
+            (
+                "work:local-t2",
+                "work",
+                "[OPEN:report] local-t2 (rmuxai): wombat flag still ignored",
+                "Problem: wombat flag still ignored.",
+            ),
+            (
+                "work:hub-t7",
+                "work",
+                "[DONE:commit] hub-t7 (rmuxai): read the wombat flag",
+                "Problem: read the wombat flag. Fix: deliver reads it now (0123456789ab)",
+            ),
+            ("alpha:src/deliver.rs", "code", "deliver.rs", "Delivery."),
+            (
+                "work:local-t1",
+                "work",
+                "[OPEN:report] local-t1 (rmuxai): wombat flag ignored",
+                "Problem: wombat flag ignored.",
+            ),
+        ],
+    );
+    let out = h.must(&["friction", "add", "wombat flag still ignored", "--new"]);
+    let req = server.join().unwrap();
+    assert_eq!(req.corpus, "work");
+    assert_eq!(req.query, "wombat flag still ignored");
+    assert_eq!(
+        out,
+        "Filed report local-t2 (other).\nSeen before:\n  hub-t7 [DONE:commit] Problem: read the wombat flag. Fix: deliver reads it now (0123456789ab)\n  local-t1 [OPEN:report] Problem: wombat flag ignored.\n"
+    );
+
+    // --json and -q: nothing searched (the server would answer only once,
+    // and a second search would say so on stderr).
+    std::fs::remove_file(&sock).unwrap();
+    let before = h.stderr();
+    let out = h.must(&["friction", "add", "a json report", "--new", "--json"]);
+    assert!(!out.contains("Seen before"), "{out}");
+    let out = h.must(&["-q", "friction", "add", "a quiet report", "--new"]);
+    assert_eq!(out, "Filed report local-t4 (other).\n");
+    assert_eq!(h.stderr(), before, "nothing on stderr either");
+}
+
 #[test]
 fn friction_add_kind_help_lists_the_kinds() {
     let cmd = <FrictionAddArgs as clap::Args>::augment_args(clap::Command::new("add"));
