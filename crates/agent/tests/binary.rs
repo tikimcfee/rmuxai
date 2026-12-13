@@ -805,7 +805,7 @@ fn run_slot_cli_rejects_reentrant_nested_slot() {
 }
 
 /// M4: `--slot` combined with `--task` runs `pre_sample` *after* acquiring the
-/// slot (not before waiting) and completes the `review -> green` transition
+/// slot (not before waiting) and stamps the task's check badge
 /// (zero sleeps, FIFO + stderr line barriers).
 #[test]
 fn run_slot_cli_with_task_samples_after_slot_acquire() {
@@ -899,8 +899,6 @@ fn run_slot_cli_with_task_samples_after_slot_acquire() {
             &sha,
             "--cwd",
             repo.to_str().unwrap(),
-            "--state",
-            "review",
         ],
     );
     assert_eq!(o.code, 0, "update failed: {}", o.stderr);
@@ -959,7 +957,7 @@ fn run_slot_cli_with_task_samples_after_slot_acquire() {
 
     // Clean up the dirty file WHILE `c2` is waiting on the slot. If `pre_sample`
     // ran before slot acquisition, it would have captured `local_changes = 1`
-    // and prevented `review -> green`.
+    // and prevented the check badge.
     std::fs::remove_file(&dirty_marker).unwrap();
     std::fs::write(&release_fifo, "go\n").unwrap();
 
@@ -975,8 +973,8 @@ fn run_slot_cli_with_task_samples_after_slot_acquire() {
     let show = b.run(&["task", "show", &id, "--json"]);
     assert_eq!(show.code, 0, "{}", show.stderr);
     let detail: serde_json::Value = serde_json::from_str(&show.stdout).unwrap();
-    assert_eq!(detail["state"], "green", "task detail = {detail}");
-    assert_eq!(detail["green_revision"], sha);
+    assert_eq!(detail["state"], "active", "task detail = {detail}");
+    assert_eq!(detail["check_rev"], sha);
 }
 
 /// M4: invalid `run.slots` values in `<data dir>/config.json` (`0`, `65`, `"2"`)
@@ -1735,8 +1733,6 @@ fn task_source_ignores_caller_git_env_vars() {
             &real_sha,
             "--cwd",
             real_repo.to_str().unwrap(),
-            "--state",
-            "review",
         ],
     );
     assert_eq!(
@@ -1756,7 +1752,7 @@ fn task_source_ignores_caller_git_env_vars() {
     );
 
     // 2. `agent run --task --dir <real_repo>` ignores poisoned GIT_* env, samples `real_sha`
-    // cleanly (NOT decoy_sha / decoy dirty tree), and moves the task review -> green!
+    // cleanly (NOT decoy_sha / decoy dirty tree), and stamps the task's check badge at it.
     let o = b.run_as(
         &b.work(),
         &poisoned_env,
@@ -1779,8 +1775,8 @@ fn task_source_ignores_caller_git_env_vars() {
     );
     let o = b.run(&["--backend-config", cfg_str, "task", "show", &id, "--json"]);
     let show: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
-    assert_eq!(show["state"], "green", "task detail = {show}");
-    assert_eq!(show["green_revision"], real_sha);
+    assert_eq!(show["state"], "active", "task detail = {show}");
+    assert_eq!(show["check_rev"], real_sha);
 }
 
 #[test]

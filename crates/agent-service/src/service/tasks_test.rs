@@ -5526,6 +5526,78 @@ fn landing(kind: &str, rev: &str) -> TaskLandCheck {
 }
 
 #[test]
+fn v3_land_scan_pins_the_source_url_and_refuses_landings_from_another_remote() {
+    let env = TaskTestEnv::new("hub");
+    let c = lead("hub");
+
+    // A land-check landing that records the scan pins the source's URL.
+    let t = env.create(&c, "First");
+    attach_head(&env, &c, &t.id, 'a');
+    item_of(env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            state: Some(TaskState::Done),
+            land_check: Some(TaskLandCheck {
+                scan_source: "rmuxai".into(),
+                ..landing("contained", &sha('a'))
+            }),
+            resolution: Some("first".into()),
+            ..update(&t.id)
+        })),
+    ));
+    let TaskReply::Config(cfg) = env.run(&c, TaskAction::ConfigShow).unwrap() else {
+        panic!("config reply")
+    };
+    assert_eq!(cfg.land_scans.get("rmuxai"), Some(&sha('f')));
+    assert_eq!(
+        cfg.land_urls.get("rmuxai").map(String::as_str),
+        Some("github.com/example/rmuxai")
+    );
+
+    // A task whose head was attached from another remote cannot land from it,
+    // even though its head ref and the checkout agree with each other.
+    let forged = "github.com/forged/rmuxai";
+    let t2 = env.create(&c, "Forged");
+    item_of(env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            source: Some("rmuxai".into()),
+            source_ref: Some(TaskRefInput {
+                source: "rmuxai".into(),
+                line: "feat".into(),
+                revision: sha('b'),
+                subject: "s".into(),
+                published: true,
+                source_url: forged.into(),
+            }),
+            ..update(&t2.id)
+        })),
+    ));
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                state: Some(TaskState::Done),
+                land_check: Some(TaskLandCheck {
+                    source_url: forged.into(),
+                    ..landing("contained", &sha('b'))
+                }),
+                resolution: Some("x".into()),
+                ..update(&t2.id)
+            })),
+        )
+        .unwrap_err();
+    assert_eq!(
+        format!("{err:#}"),
+        format!(
+            "landing {} refused: checkout source URL \"{forged}\" is not \"github.com/example/rmuxai\", the URL source \"rmuxai\" is landed from",
+            t2.id
+        )
+    );
+    assert_eq!(show(&env, &c, &t2.id).item.state, TaskState::Open);
+}
+
+#[test]
 fn v3_landing_moves_to_done_with_landed_rev_resolution_precedence_and_check_badge() {
     let env = TaskTestEnv::new("hub");
     let c = lead("hub");

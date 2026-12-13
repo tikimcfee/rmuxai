@@ -1523,6 +1523,55 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
     let mut versions: std::collections::HashMap<String, i64> =
         items.iter().map(|it| (it.id.clone(), it.version)).collect();
 
+    // 0. The checkout must be the source's: the remote the source was last
+    // scanned from, or on a first scan the remote of its open items' head
+    // revisions (the store refuses a landing from another remote too).
+    let pinned_url = cfg
+        .land_urls
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(source))
+        .map(|(_, v)| v.clone());
+    match pinned_url {
+        Some(url) if !url.eq_ignore_ascii_case(&checkout_url) => anyhow::bail!(
+            "checkout source URL {} is not {}, the URL {} is landed from (pass --dir for a checkout of the source)",
+            quote(&checkout_url),
+            quote(&url),
+            quote(source)
+        ),
+        Some(_) => {}
+        None => {
+            for it in &items {
+                let Ok(TaskReply::Detail(d)) = call_task_op(
+                    ctx,
+                    &args.store,
+                    Some(&it.id),
+                    TaskAction::Show { id: it.id.clone() },
+                    None,
+                ) else {
+                    continue;
+                };
+                let Some(url) = d
+                    .refs
+                    .iter()
+                    .filter(|r| r.is_head && r.source.eq_ignore_ascii_case(source))
+                    .map(|r| r.source_url.trim())
+                    .find(|u| !u.is_empty())
+                else {
+                    continue;
+                };
+                if !url.eq_ignore_ascii_case(&checkout_url) {
+                    anyhow::bail!(
+                        "checkout source URL {} does not match {} of {}'s head revision (pass --dir for a checkout of the source)",
+                        quote(&checkout_url),
+                        quote(url),
+                        it.id
+                    );
+                }
+                break;
+            }
+        }
+    }
+
     // 1. The commits since the last scan.
     let (start, range_note) = land_scan_start(&src, old_tip.as_deref(), &tip, &items)?;
     if let Some(line) = &range_note {
@@ -2067,9 +2116,50 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
         });
     }
 
-    // 4. Commits no trailer and no landing claimed.
+    // 4. Commits no trailer and no landing claimed. A task landed before this
+    // run (by hand, --landed-via) at a commit in the range claims that commit
+    // and its head's history too.
+    let mut landed_before: Vec<(String, String)> = Vec::new();
+    if !untracked.is_empty() {
+        let scanned: std::collections::HashSet<String> =
+            commits.iter().map(|c| c.id.to_ascii_lowercase()).collect();
+        let done = call_task_list(
+            ctx,
+            &args.store,
+            TaskListRequest {
+                source: source.to_string(),
+                state: Some(TaskState::Done),
+                all: true,
+                ..Default::default()
+            },
+        )?;
+        for it in done
+            .iter()
+            .filter(|it| scanned.contains(&it.landed_rev.to_ascii_lowercase()))
+        {
+            let head = match call_task_op(
+                ctx,
+                &args.store,
+                Some(&it.id),
+                TaskAction::Show { id: it.id.clone() },
+                None,
+            )? {
+                TaskReply::Detail(d) => d
+                    .refs
+                    .iter()
+                    .find(|r| r.is_head && r.source.eq_ignore_ascii_case(source))
+                    .map(|r| r.revision.clone())
+                    .unwrap_or_default(),
+                _ => String::new(),
+            };
+            landed_before.push((it.landed_rev.clone(), head));
+        }
+    }
     let claimed = |c: &agent_source::CommitMessage| -> bool {
-        plan.iter().any(|p| {
+        landed_before.iter().any(|(landed_rev, head)| {
+            landed_rev.eq_ignore_ascii_case(&c.id)
+                || (!head.is_empty() && src.contains(&c.id, head).unwrap_or(false))
+        }) || plan.iter().any(|p| {
             p.matched.iter().any(|m| m.eq_ignore_ascii_case(&c.id))
                 || p.req
                     .land_check
@@ -2381,8 +2471,8 @@ one landed task (`<id>`) or every landed `rmuxai` task (optionally narrowed to
 Useful right after updating the store host's registered checkout or after a
 transient peer outage. Reads each waiting target's running build (`OP_FLEET`, or
 local buildinfo for the store host itself), checks containment against the
-task's `landed_revision` (or `green_revision`) on the store host's registered
-checkout, and records verified installs (or skip notes)."#,
+task's `landed_rev` on the store host's registered checkout, and records
+verified installs (or skip notes) on done tasks."#,
     example: r#"  agent task install-check
   agent task install-check hub-t4 --host laptop
   agent task install-check --json"#,
@@ -2483,18 +2573,16 @@ pub const RECORD_INSTALL: Doc = Doc {
     use_line: "record-install <id> --host <host> --revision <rev> [--dir DIR]",
     short: "Record a verified host install for a landed task",
     long: r#"Record-install verifies locally in a checkout of the task's source (`--dir`,
-default current directory) that `--revision` contains the task's
-`landed_revision` (or `green_revision`), then records an install row for
-`--host` on the task store (recording the caller's verified host as
-`checked_on`).
+default current directory) that `--revision` contains the task's `landed_rev`,
+then records an install row for `--host` on the task store (recording the
+caller's verified host as `checked_on`).
 
-Refuses if no local checkout is available, if `--revision` has local changes, or
-if `--revision` does not contain the task's `landed_revision` (or
-`green_revision`). When every host in `target_hosts` has an install row, the
-store moves the task `landed -> installed`. Recording an install on a parent
-batch task also propagates to any landed direct child targeting `--host` whose
-landed revision is an ancestor of `--revision` (listing propagated and skipped
-children)."#,
+Refuses if the task is not done with a `landed_rev`, if no local checkout is
+available, if `--revision` has local changes, or if `--revision` does not
+contain the task's `landed_rev`. Installs are a badge (`installs n/m`): the task
+stays done. Recording an install on a parent batch task also propagates to any
+landed direct child targeting `--host` whose `landed_rev` is an ancestor of
+`--revision` (listing propagated and skipped children)."#,
     example: r#"  agent task record-install hub-t4 --host laptop --revision 60c8777e --dir /srv/glyph3d-rs
   agent task record-install hub-t4 --host phone --revision 60c8777e --json"#,
     args: ArgRule::Exact(1),

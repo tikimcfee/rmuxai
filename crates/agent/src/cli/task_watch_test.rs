@@ -122,7 +122,7 @@ fn create_task(
 
 fn move_task(svc: &agent_service::AgentService, id: &str, state: TaskState) {
     let caller = TaskCaller::local("hub", "lead", None);
-    if state == TaskState::InProgress {
+    if state == TaskState::Active {
         svc.tasks(
             &caller,
             TaskRequest::new(TaskAction::Claim(TaskClaimRequest {
@@ -138,6 +138,10 @@ fn move_task(svc: &agent_service::AgentService, id: &str, state: TaskState) {
         TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
             id: id.into(),
             state: Some(state),
+            // Closing needs a resolution; other moves ignore it.
+            resolution: state
+                .is_terminal()
+                .then(|| "closed by the watch test".to_string()),
             ..Default::default()
         }))),
     )
@@ -239,8 +243,8 @@ fn task_watch_uses_control_sock_with_zero_bus_dials_and_wakes_on_transition() {
 
     let t_other = create_task(&h.svc, "Other source task", "glyph3d-rs", "");
     let t_want = create_task(&h.svc, "Target rmuxai task", "rmuxai", "");
-    move_task(&h.svc, &t_other, TaskState::InProgress);
-    move_task(&h.svc, &t_want, TaskState::InProgress);
+    move_task(&h.svc, &t_other, TaskState::Active);
+    move_task(&h.svc, &t_want, TaskState::Active);
 
     let (watch_ctx, out_buf) = make_watcher_ctx(h.cfg.clone());
     // Prove zero bus.sock dials: control.sock serves both events_subscribe and OP_TASKS!
@@ -249,7 +253,7 @@ fn task_watch_uses_control_sock_with_zero_bus_dials_and_wakes_on_transition() {
     let (ready_tx, ready_rx) = mpsc::channel();
     let opts = TaskWatchOptions {
         source: "rmuxai".into(),
-        states: vec![TaskState::Review],
+        states: vec![TaskState::Blocked],
         timeout: WAIT,
         json: true,
         ..Default::default()
@@ -261,9 +265,9 @@ fn task_watch_uses_control_sock_with_zero_bus_dials_and_wakes_on_transition() {
         .expect("task watch subscribed and snapshotted");
 
     // Non-matching source transition must NOT wake the watcher.
-    move_task(&h.svc, &t_other, TaskState::Review);
-    // Matching rmuxai task transitions in_progress -> review -> wakes watcher immediately.
-    move_task(&h.svc, &t_want, TaskState::Review);
+    move_task(&h.svc, &t_other, TaskState::Blocked);
+    // Matching rmuxai task transitions active -> blocked -> wakes watcher immediately.
+    move_task(&h.svc, &t_want, TaskState::Blocked);
 
     handle.join().unwrap().unwrap();
     let out = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
@@ -271,8 +275,8 @@ fn task_watch_uses_control_sock_with_zero_bus_dials_and_wakes_on_transition() {
     assert_eq!(lines.len(), 1, "expected exactly 1 JSON event, got:\n{out}");
     let ev: TaskWatchEvent = serde_json::from_str(lines[0]).unwrap();
     assert_eq!(ev.item.id, t_want);
-    assert_eq!(ev.from_state, Some(TaskState::InProgress));
-    assert_eq!(ev.item.state, TaskState::Review);
+    assert_eq!(ev.from_state, Some(TaskState::Active));
+    assert_eq!(ev.item.state, TaskState::Blocked);
 
     // Without `--next`, an already-matching task returns immediately.
     let (immediate_ctx, imm_buf) = make_watcher_ctx(h.cfg.clone());
@@ -282,7 +286,7 @@ fn task_watch_uses_control_sock_with_zero_bus_dials_and_wakes_on_transition() {
         &immediate_ctx,
         &TaskWatchOptions {
             ids: vec![t_want.clone()],
-            states: vec![TaskState::Review],
+            states: vec![TaskState::Blocked],
             timeout: WAIT,
             json: true,
             ..Default::default()
@@ -294,7 +298,7 @@ fn task_watch_uses_control_sock_with_zero_bus_dials_and_wakes_on_transition() {
     let imm_ev: TaskWatchEvent = serde_json::from_str(imm_out.trim()).unwrap();
     assert_eq!(imm_ev.item.id, t_want);
     assert_eq!(imm_ev.from_state, None);
-    assert_eq!(imm_ev.item.state, TaskState::Review);
+    assert_eq!(imm_ev.item.state, TaskState::Blocked);
 
     // With `--next`, an already-matching task is ignored and a short timeout exits 2.
     let (next_ctx, _next_buf) = make_watcher_ctx(h.cfg.clone());
@@ -304,7 +308,7 @@ fn task_watch_uses_control_sock_with_zero_bus_dials_and_wakes_on_transition() {
         &next_ctx,
         &TaskWatchOptions {
             ids: vec![t_want.clone()],
-            states: vec![TaskState::Review],
+            states: vec![TaskState::Blocked],
             next: true,
             timeout: Duration::from_millis(80),
             ..Default::default()
@@ -326,14 +330,14 @@ fn wait_task_multi_all_vs_any_and_flag_validation() {
 
     let t1 = create_task(&h.svc, "Child 1", "rmuxai", "");
     let t2 = create_task(&h.svc, "Child 2", "rmuxai", "");
-    move_task(&h.svc, &t1, TaskState::InProgress);
-    move_task(&h.svc, &t2, TaskState::InProgress);
+    move_task(&h.svc, &t1, TaskState::Active);
+    move_task(&h.svc, &t2, TaskState::Active);
 
     // 1. Flag validation on `agent wait`: cannot mix `--task` with positional agent names or `--interval`.
     let (mut bad_ctx, _) = make_watcher_ctx(h.cfg.clone());
     let mix_err = run_words(
         &mut bad_ctx,
-        &["wait", "worker", "--task", &t1, "--for", "review"],
+        &["wait", "worker", "--task", &t1, "--for", "blocked"],
     )
     .unwrap_err();
     assert!(
@@ -342,22 +346,37 @@ fn wait_task_multi_all_vs_any_and_flag_validation() {
     );
     let interval_err = run_words(
         &mut bad_ctx,
-        &["wait", "--task", &t1, "--for", "review", "--interval", "1s"],
+        &[
+            "wait",
+            "--task",
+            &t1,
+            "--for",
+            "blocked",
+            "--interval",
+            "1s",
+        ],
     )
     .unwrap_err();
     assert!(
         format!("{interval_err:#}").contains("--interval is not used with --task"),
         "{interval_err:#}"
     );
+    // Pre-v3 states are refused with the one schema-v3 hint.
+    let old_state_err =
+        run_words(&mut bad_ctx, &["wait", "--task", &t1, "--for", "review"]).unwrap_err();
+    assert!(
+        format!("{old_state_err:#}").contains(agent_bus::TASK_PRE_V3_STATE_HINT),
+        "{old_state_err:#}"
+    );
 
-    // 2. Multi-task `wait_all = true` (`agent wait --task t1 --task t2 --for review`):
-    //    waits until BOTH reach `review`, printing each as it arrives.
+    // 2. Multi-task `wait_all = true` (`agent wait --task t1 --task t2 --for blocked`):
+    //    waits until BOTH reach `blocked`, printing each as it arrives.
     let (wait_ctx, out_buf) = make_watcher_ctx(h.cfg.clone());
     wait_ctx.set_bus_connect(|| anyhow::bail!("bus_connect forbidden"));
     let (ready_tx, ready_rx) = mpsc::channel();
     let opts = TaskWatchOptions {
         ids: vec![t1.clone(), t2.clone()],
-        states: vec![TaskState::Review],
+        states: vec![TaskState::Blocked],
         wait_all: true,
         timeout: WAIT,
         ..Default::default()
@@ -365,32 +384,26 @@ fn wait_task_multi_all_vs_any_and_flag_validation() {
     let handle = std::thread::spawn(move || run_task_watch_with_ready(&wait_ctx, &opts, ready_tx));
 
     ready_rx.recv_timeout(WAIT).unwrap();
-    move_task(&h.svc, &t1, TaskState::Review);
-    move_task(&h.svc, &t2, TaskState::Review);
+    move_task(&h.svc, &t1, TaskState::Blocked);
+    move_task(&h.svc, &t2, TaskState::Blocked);
 
     handle.join().unwrap().unwrap();
     let out = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
-    assert!(
-        out.contains(&format!("{t1}: in_progress -> review")),
-        "{out}"
-    );
-    assert!(
-        out.contains(&format!("{t2}: in_progress -> review")),
-        "{out}"
-    );
+    assert!(out.contains(&format!("{t1}: active -> blocked")), "{out}");
+    assert!(out.contains(&format!("{t2}: active -> blocked")), "{out}");
 
-    // 3. `agent wait --task t1 --for review --json` CLI path returns immediately.
+    // 3. `agent wait --task t1 --for blocked --json` CLI path returns immediately.
     let (mut cli_ctx, cli_buf) = make_watcher_ctx(h.cfg.clone());
     cli_ctx.set_bus_connect(|| anyhow::bail!("bus_connect forbidden"));
     run_words(
         &mut cli_ctx,
-        &["wait", "--task", &t1, "--for", "review", "--json"],
+        &["wait", "--task", &t1, "--for", "blocked", "--json"],
     )
     .unwrap();
     let cli_out = String::from_utf8(cli_buf.lock().unwrap().clone()).unwrap();
     let ev: TaskWatchEvent = serde_json::from_str(cli_out.trim()).unwrap();
     assert_eq!(ev.item.id, t1);
-    assert_eq!(ev.item.state, TaskState::Review);
+    assert_eq!(ev.item.state, TaskState::Blocked);
 
     h.stop();
 }
@@ -417,7 +430,7 @@ fn task_watch_falls_back_to_bus_sock_when_control_sock_is_absent() {
 
     // Note: no ControlServer started, so `<bus_dir>/control.sock` does not exist.
     let t_id = create_task(&svc, "Fallback watch task", "rmuxai", "");
-    move_task(&svc, &t_id, TaskState::InProgress);
+    move_task(&svc, &t_id, TaskState::Active);
 
     let (watch_ctx, out_buf) = make_watcher_ctx(cfg);
     let bus_dir_watch = bus.dir.path().to_string_lossy().into_owned();
@@ -425,7 +438,7 @@ fn task_watch_falls_back_to_bus_sock_when_control_sock_is_absent() {
     let (ready_tx, ready_rx) = mpsc::channel();
     let opts = TaskWatchOptions {
         ids: vec![t_id.clone()],
-        states: vec![TaskState::Review],
+        states: vec![TaskState::Blocked],
         store: "hub".into(),
         timeout: WAIT,
         json: true,
@@ -434,14 +447,14 @@ fn task_watch_falls_back_to_bus_sock_when_control_sock_is_absent() {
     let handle = std::thread::spawn(move || run_task_watch_with_ready(&watch_ctx, &opts, ready_tx));
 
     ready_rx.recv_timeout(WAIT).expect("fallback watcher ready");
-    move_task(&svc, &t_id, TaskState::Review);
+    move_task(&svc, &t_id, TaskState::Blocked);
 
     handle.join().unwrap().unwrap();
     let out = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
     let ev: TaskWatchEvent = serde_json::from_str(out.trim()).unwrap();
     assert_eq!(ev.item.id, t_id);
-    assert_eq!(ev.from_state, Some(TaskState::InProgress));
-    assert_eq!(ev.item.state, TaskState::Review);
+    assert_eq!(ev.from_state, Some(TaskState::Active));
+    assert_eq!(ev.item.state, TaskState::Blocked);
 
     rpc.stop();
 }
@@ -571,7 +584,7 @@ fn task_watch_survives_sigwinch_eintr_on_control_sock_and_cancel_poll() {
         return;
     };
     let t_id = create_task(&h.svc, "SIGWINCH target", "rmuxai", "");
-    move_task(&h.svc, &t_id, TaskState::InProgress);
+    move_task(&h.svc, &t_id, TaskState::Active);
 
     let (watch_ctx, out_buf) = make_watcher_ctx(h.cfg.clone());
     watch_ctx.set_bus_connect(|| anyhow::bail!("bus_connect forbidden"));
@@ -581,7 +594,7 @@ fn task_watch_survives_sigwinch_eintr_on_control_sock_and_cancel_poll() {
     let watch_done_cl = Arc::clone(&watch_done);
     let opts = TaskWatchOptions {
         ids: vec![t_id.clone()],
-        states: vec![TaskState::Review],
+        states: vec![TaskState::Blocked],
         timeout: WAIT,
         json: true,
         ..Default::default()
@@ -611,13 +624,13 @@ fn task_watch_survives_sigwinch_eintr_on_control_sock_and_cancel_poll() {
     );
 
     // Real transition wakes the watcher and emits the JSON event.
-    move_task(&h.svc, &t_id, TaskState::Review);
+    move_task(&h.svc, &t_id, TaskState::Blocked);
     handle.join().unwrap().unwrap();
     let out = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
     let ev: TaskWatchEvent = serde_json::from_str(out.trim()).unwrap();
     assert_eq!(ev.item.id, t_id);
-    assert_eq!(ev.from_state, Some(TaskState::InProgress));
-    assert_eq!(ev.item.state, TaskState::Review);
+    assert_eq!(ev.from_state, Some(TaskState::Active));
+    assert_eq!(ev.item.state, TaskState::Blocked);
 
     h.stop();
 }
@@ -661,13 +674,13 @@ fn task_watch_control_sock_survives_reconnect_before_serves_tasks_and_write_time
         // 2) EventsSubscribe
         let id = read_req_id(&mut reader);
         write_json(&mut writer, &serde_json::json!({"id": id, "ok": true}));
-        // 3) Initial snapshot -> task is in_progress
+        // 3) Initial snapshot -> task is active
         let id = read_req_id(&mut reader);
-        let item_ip = agent_bus::TaskItem {
+        let item_active = agent_bus::TaskItem {
             id: "hub-t9".into(),
             title: "Reconnect test".into(),
             source: "rmuxai".into(),
-            state: TaskState::InProgress,
+            state: TaskState::Active,
             version: 1,
             ..Default::default()
         };
@@ -676,7 +689,7 @@ fn task_watch_control_sock_survives_reconnect_before_serves_tasks_and_write_time
             &serde_json::json!({
                 "id": id,
                 "ok": true,
-                "data": TaskReply::Items(vec![item_ip]),
+                "data": TaskReply::Items(vec![item_active]),
             }),
         );
         // 4) Emit Connected { reason: "reconnected" } before serves/tasks returns
@@ -700,7 +713,7 @@ fn task_watch_control_sock_survives_reconnect_before_serves_tasks_and_write_time
                 "error": "no host currently advertises serves/tasks",
             }),
         );
-        // 6) Emit Alive { up: true } -> watcher resyncs and sees `green`
+        // 6) Emit Alive { up: true } -> watcher resyncs and sees `done`
         let alive = agent_wire::ControlEvent {
             ev: agent_wire::CONTROL_EV_BUS.into(),
             bus_instance: "inst1".into(),
@@ -713,11 +726,11 @@ fn task_watch_control_sock_survives_reconnect_before_serves_tasks_and_write_time
         };
         write_json(&mut writer, &serde_json::to_value(alive).unwrap());
         let id = read_req_id(&mut reader);
-        let item_green = agent_bus::TaskItem {
+        let item_done = agent_bus::TaskItem {
             id: "hub-t9".into(),
             title: "Reconnect test".into(),
             source: "rmuxai".into(),
-            state: TaskState::Green,
+            state: TaskState::Done,
             version: 2,
             ..Default::default()
         };
@@ -726,7 +739,7 @@ fn task_watch_control_sock_survives_reconnect_before_serves_tasks_and_write_time
             &serde_json::json!({
                 "id": id,
                 "ok": true,
-                "data": TaskReply::Items(vec![item_green]),
+                "data": TaskReply::Items(vec![item_done]),
             }),
         );
     });
@@ -738,7 +751,7 @@ fn task_watch_control_sock_survives_reconnect_before_serves_tasks_and_write_time
         &watch_ctx,
         &TaskWatchOptions {
             source: "rmuxai".into(),
-            states: vec![TaskState::Green],
+            states: vec![TaskState::Done],
             timeout: WAIT,
             json: true,
             ..Default::default()
@@ -751,8 +764,8 @@ fn task_watch_control_sock_survives_reconnect_before_serves_tasks_and_write_time
     let out = String::from_utf8(out_buf.lock().unwrap().clone()).unwrap();
     let ev: TaskWatchEvent = serde_json::from_str(out.trim()).unwrap();
     assert_eq!(ev.item.id, "hub-t9");
-    assert_eq!(ev.from_state, Some(TaskState::InProgress));
-    assert_eq!(ev.item.state, TaskState::Green);
+    assert_eq!(ev.from_state, Some(TaskState::Active));
+    assert_eq!(ev.item.state, TaskState::Done);
 
     // 2. L7: `send_op` write timeout when deadline expires returns exit code 2
     //    (`WAIT_TIMEOUT_EXIT_CODE`), not plain exit 1.

@@ -1587,6 +1587,14 @@ pub struct TaskConfigReply {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub land_scans: BTreeMap<String, String>,
+    /// The source URL each source was last scanned from (schema v3); a run
+    /// from another remote refuses.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub land_urls: BTreeMap<String, String>,
 }
 
 /// Request payload for `friction +1` (a vote on a report, schema v3).

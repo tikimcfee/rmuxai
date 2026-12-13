@@ -948,10 +948,10 @@ mod tests {
 
     #[test]
     fn practice_proposal_gating_uses_feature_not_schema_bump() {
-        assert_eq!(TASK_SCHEMA_VERSION, 2);
-        let legacy_v2 = TaskStoreInfo {
+        assert_eq!(TASK_SCHEMA_VERSION, 3);
+        let v3_without_feature = TaskStoreInfo {
             store_host: "hub".into(),
-            schema_version: 2,
+            schema_version: 3,
             features: Vec::new(),
             ..Default::default()
         };
@@ -959,24 +959,36 @@ mod tests {
             include_closed: false,
             limit_closed: 0,
         };
-        let err = check_store_info_for_action(&legacy_v2, Some("hub"), &list_proposals)
-            .expect_err("v2 store without practice_proposals feature must refuse proposal actions");
+        let err = check_store_info_for_action(&v3_without_feature, Some("hub"), &list_proposals)
+            .expect_err(
+                "a store without the practice_proposals feature must refuse proposal actions",
+            );
         let msg = format!("{err:#}");
         assert!(msg.contains(TASK_FEATURE_PRACTICE_PROPOSALS), "{msg}");
 
-        // Neutral v2 task actions continue to work on the same v2 store.
-        let v2_task_action = TaskAction::ConfigRmSource {
+        // Task actions work on the same store.
+        let task_action = TaskAction::ConfigRmSource {
             source: "demo".into(),
         };
-        check_store_info_for_action(&legacy_v2, Some("hub"), &v2_task_action)
-            .expect("v2 neutral action must succeed on v2 store");
+        check_store_info_for_action(&v3_without_feature, Some("hub"), &task_action)
+            .expect("a task action must succeed on a v3 store");
 
         // Once the store advertises the feature, proposal actions pass.
         let with_feat = TaskStoreInfo {
             features: vec![TASK_FEATURE_PRACTICE_PROPOSALS.to_string()],
-            ..legacy_v2
+            ..v3_without_feature.clone()
         };
         check_store_info_for_action(&with_feat, Some("hub"), &list_proposals)
-            .expect("v2 store advertising practice_proposals must allow proposal actions");
+            .expect("a store advertising practice_proposals must allow proposal actions");
+
+        // A pre-v3 store refuses every action but Info, with the one refusal text.
+        let v2 = TaskStoreInfo {
+            schema_version: 2,
+            ..with_feat
+        };
+        let err = check_store_info_for_action(&v2, Some("hub"), &task_action).unwrap_err();
+        assert_eq!(format!("{err:#}"), agent_bus::pre_v3_store_refusal("hub"));
+        check_store_info_for_action(&v2, Some("hub"), &TaskAction::Info)
+            .expect("Info is answered by any store");
     }
 }

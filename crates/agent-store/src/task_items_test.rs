@@ -1355,9 +1355,10 @@ fn mark_task_artifacts_cleaned_by_ref_and_case_insensitive_filters() {
         )
         .unwrap();
 
-    // Move t_landed to landed and t_other to done.
+    // Land t_landed and move t_other to done.
     s.mutate_task_item(&t_landed.id, None, |m| {
-        m.item.state = "landed".into();
+        m.item.state = "done".into();
+        m.item.landed_rev = "a".repeat(40);
         Ok(())
     })
     .unwrap();
@@ -2169,6 +2170,17 @@ fn concurrent_v2_openers_migrate_once() {
         for (i, res) in results.into_iter().enumerate() {
             res.unwrap_or_else(|e| panic!("round {round} opener {i} failed: {e:#}"));
         }
+        // A late opener that migrated again would fail on the dropped tables
+        // and leave its error behind.
+        let migration_errors: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM task_meta WHERE key = 'v3_migration_error'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(migration_errors, 0, "round {round}: one migration ran");
         let s = Store::open(&path).unwrap();
         for id in ["hub-t1", "hub-t5", "hub-t13"] {
             let d = s.get_task_detail(id).unwrap().unwrap();

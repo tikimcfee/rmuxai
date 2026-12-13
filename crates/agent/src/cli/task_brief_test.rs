@@ -273,7 +273,8 @@ fn spawn_with_task_id_registers_artifacts_and_writes_assigned_work_briefing() {
         .unwrap();
     env.store()
         .mutate_task_item(&owned_landed.id, None, |m| {
-            m.item.state = "landed".into();
+            m.item.state = "done".into();
+            m.item.landed_rev = "a".repeat(40);
             Ok(())
         })
         .unwrap();
@@ -1178,14 +1179,7 @@ fn task_artifacts_landed_uncleaned_with_host_source_kind_filters_and_json() {
     };
 
     // Non-landed / cancelled states (must be excluded by --landed).
-    for st in [
-        "open",
-        "in_progress",
-        "review",
-        "green",
-        "blocked",
-        "cancelled",
-    ] {
+    for st in ["open", "active", "blocked", "cancelled"] {
         make(
             &format!("Item {st}"),
             st,
@@ -1198,10 +1192,10 @@ fn task_artifacts_landed_uncleaned_with_host_source_kind_filters_and_json() {
         );
     }
 
-    // Shipped states included by --landed: landed, installed, done.
+    // Done tasks are included by --landed, landed or not.
     let id_landed = make(
         "Landed alpha",
-        "landed",
+        "done",
         "alpha",
         &[
             (TaskArtifactKind::Checkout, "hub", &wt_str),
@@ -1211,7 +1205,7 @@ fn task_artifacts_landed_uncleaned_with_host_source_kind_filters_and_json() {
     );
     let id_installed = make(
         "Installed alpha",
-        "installed",
+        "done",
         "alpha",
         &[(TaskArtifactKind::Checkout, "laptop", "/var/tmp/wt-inst")],
     );
@@ -1246,7 +1240,7 @@ fn task_artifacts_landed_uncleaned_with_host_source_kind_filters_and_json() {
     ]);
     res.unwrap();
 
-    // 1. `--landed --uncleaned --json` returns only the 5 uncleaned artifacts of landed/installed/done.
+    // 1. `--landed --uncleaned --json` returns only the 5 uncleaned artifacts of done tasks.
     let (json, res) = env.run(&["task", "artifacts", "--landed", "--uncleaned", "--json"]);
     res.unwrap();
     let landed_uncleaned: Vec<TaskArtifact> = serde_json::from_str(&json).unwrap();
@@ -1961,6 +1955,11 @@ fn slow_store_budget_short_circuits_brief_and_cleanup_stops_after_unreachable() 
     let show_calls_h = Arc::clone(&show_calls);
     let mark_calls_h = Arc::clone(&mark_calls);
     let flaky_handler = Arc::new(TasksOnlyHandler(move |req: TaskRequest| match req.action {
+        TaskAction::Info => Ok(TaskReply::Info(agent_bus::TaskStoreInfo {
+            store_host: "hub".into(),
+            schema_version: agent_bus::TASK_SCHEMA_VERSION,
+            ..Default::default()
+        })),
         TaskAction::List(_) => Ok(TaskReply::Items(
             (1..=4)
                 .map(|i| agent_bus::TaskItem {
