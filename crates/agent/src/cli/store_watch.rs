@@ -2152,7 +2152,9 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use agent_store::task_items::NewTaskItem;
-    use agent_store::{CommandRecord, OutboxVoteInput, Store, StoreSeqReader, StoreWriteBarrier, Time};
+    use agent_store::{
+        CommandRecord, OutboxVoteInput, Store, StoreSeqReader, StoreWriteBarrier, Time,
+    };
 
     use super::{StoreBackstopStatus, StoreFileWatcher, read_bus_snapshot, wal_path_for};
 
@@ -2937,8 +2939,7 @@ mod tests {
         startup.quiet = true; // simulate `-q` passed at bus startup
 
         let store = Arc::new(Store::open(&startup.database_path).unwrap());
-        let termd: Arc<dyn agent_termd::Ops> =
-            Arc::new(crate::cli::testenv::NoTerm);
+        let termd: Arc<dyn agent_termd::Ops> = Arc::new(crate::cli::testenv::NoTerm);
         let svc = Arc::new(agent_service::AgentService::new(
             startup,
             store,

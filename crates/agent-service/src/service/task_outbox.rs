@@ -246,9 +246,9 @@ impl AgentService {
         let link_at = StoreTime::now();
         for (dup_item_id, source, target_uid) in pending_dups {
             let target_key = format!("{}:{}", source.as_str(), target_uid);
-            if let Ok(Some(target_id)) = self
-                .storage
-                .link_legacy_duplicate_by_idem_key(&dup_item_id, &target_key, &link_at)
+            if let Ok(Some(target_id)) =
+                self.storage
+                    .link_legacy_duplicate_by_idem_key(&dup_item_id, &target_key, &link_at)
             {
                 changed_ids.insert(dup_item_id);
                 changed_ids.insert(target_id);
@@ -364,12 +364,7 @@ impl AgentService {
                     validate_agent(a)?;
                     let ch = self.outbox_canonical_host(store_host, h);
                     validate_host(&ch)?;
-                    (
-                        format!("{a}@{ch}"),
-                        ch,
-                        a.to_string(),
-                        created_by.clone(),
-                    )
+                    (format!("{a}@{ch}"), ch, a.to_string(), created_by.clone())
                 };
 
                 let out = self
@@ -530,7 +525,10 @@ impl AgentService {
                 "resolved" => (
                     "done".to_string(),
                     "note".to_string(),
-                    fallback_resolution(&rec.resolution, "closed before v3; no resolution recorded"),
+                    fallback_resolution(
+                        &rec.resolution,
+                        "closed before v3; no resolution recorded",
+                    ),
                     String::new(),
                     closed_ts,
                     None,
@@ -538,7 +536,10 @@ impl AgentService {
                 "wontfix" => (
                     "done".to_string(),
                     "wontfix".to_string(),
-                    fallback_resolution(&rec.resolution, "closed before v3; no resolution recorded"),
+                    fallback_resolution(
+                        &rec.resolution,
+                        "closed before v3; no resolution recorded",
+                    ),
                     String::new(),
                     closed_ts,
                     None,
@@ -632,7 +633,10 @@ impl AgentService {
         );
         import_note_meta.insert("legacy_uid".into(), Value::String(uid.to_string()));
         import_note_meta.insert("legacy_ref".into(), Value::String(legacy_ref.clone()));
-        import_note_meta.insert("legacy_status".into(), Value::String(status_raw.to_string()));
+        import_note_meta.insert(
+            "legacy_status".into(),
+            Value::String(status_raw.to_string()),
+        );
         if !rec.resolved_by.trim().is_empty() {
             import_note_meta.insert(
                 "resolved_by".into(),

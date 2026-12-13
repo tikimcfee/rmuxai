@@ -20,8 +20,7 @@ use agent_bus::{
 };
 use agent_discovery::{Overrides as DiscoveryOverrides, dirs as discovery_dirs, new_index};
 use agent_service::{
-    AGENT_STATUS_ENDED, AGENT_STATUS_UNKNOWN, AGENT_STATUS_WAITING, AgentService, FleetFn,
-    one_line,
+    AGENT_STATUS_ENDED, AGENT_STATUS_UNKNOWN, AGENT_STATUS_WAITING, AgentService, FleetFn, one_line,
 };
 use agent_store::task_items::TaskItemFilter;
 use agent_store::{Agent, AgentEvent, Store, Time as StoreTime};

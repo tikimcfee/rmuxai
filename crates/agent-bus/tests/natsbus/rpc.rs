@@ -7,13 +7,12 @@ use std::time::{Duration, Instant};
 use agent_bus::{
     ALL_OPS, AgentRef, Caller, CaptureRequest, CaptureResponse, Context, DEFAULT_REMOTE_OPS,
     FRICTION_GET, FRICTION_LINK, FRICTION_LIST, FRICTION_RESOLVE, FRICTION_UNLINK, FrictionEntry,
-    FrictionRef, FrictionRequest,
-    KeysRequest, KeysResponse, LogsRequest, MAX_TRANSCRIPT_IN_FLIGHT, MAX_TRANSCRIPT_REPLY,
-    OP_CAPTURE, OP_FRICTION, OP_KEYS, OP_LIST, OP_RESPOND, OP_SEND, OP_SPAWN, OP_STATE, OP_STATUS,
-    OP_TRANSCRIPT, RESPONSE_DENY, RPCResponse, RemoteError, RespondRequest, ResumeRequest,
-    ResumeResponse, RpcClient, RpcServer, SendRequest, SpawnRequest, SpawnResponse, StateRequest,
-    StatusRequest, StatusResponse, TranscriptRequest, TranscriptResponse, connect_local,
-    is_no_responders, serve_rpc, subject_rpc_from,
+    FrictionRef, FrictionRequest, KeysRequest, KeysResponse, LogsRequest, MAX_TRANSCRIPT_IN_FLIGHT,
+    MAX_TRANSCRIPT_REPLY, OP_CAPTURE, OP_FRICTION, OP_KEYS, OP_LIST, OP_RESPOND, OP_SEND, OP_SPAWN,
+    OP_STATE, OP_STATUS, OP_TRANSCRIPT, RESPONSE_DENY, RPCResponse, RemoteError, RespondRequest,
+    ResumeRequest, ResumeResponse, RpcClient, RpcServer, SendRequest, SpawnRequest, SpawnResponse,
+    StateRequest, StatusRequest, StatusResponse, TranscriptRequest, TranscriptResponse,
+    connect_local, is_no_responders, serve_rpc, subject_rpc_from,
 };
 
 use crate::common::{self, FakeRpc, LAZY_DELAY, RecordedReq, TestBus};
@@ -1056,7 +1055,8 @@ fn test_rpc_friction_is_refused_with_moved_message() {
         return;
     };
     let ctx = Context::background();
-    let want = "friction moved to the hub task store; upgrade agent here, then run agent friction list";
+    let want =
+        "friction moved to the hub task store; upgrade agent here, then run agent friction list";
     for action in [
         FRICTION_GET,
         FRICTION_LIST,
@@ -1077,10 +1077,7 @@ fn test_rpc_friction_is_refused_with_moved_message() {
             ..Default::default()
         };
         let err = client.friction(&ctx, "h1", req).unwrap_err();
-        assert!(
-            format!("{err:#}").contains(want),
-            "{action}: {err:#}"
-        );
+        assert!(format!("{err:#}").contains(want), "{action}: {err:#}");
     }
     assert_eq!(fake.last(), None);
 }

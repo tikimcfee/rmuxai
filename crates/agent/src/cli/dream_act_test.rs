@@ -122,9 +122,7 @@ fn a_run_works_within_its_scope() {
         ],
     );
     assert!(
-        out.starts_with(
-            "Started act run #1 (scope commit) on friction:local-t1: agent act-1 in "
-        ),
+        out.starts_with("Started act run #1 (scope commit) on friction:local-t1: agent act-1 in "),
         "{out}"
     );
     let r = env.store().get_act_run(1).unwrap().unwrap();
@@ -280,7 +278,10 @@ fn an_ask_run_changes_nothing_and_a_branch_run_lands() {
     let app = repo(&tmp.path().join("app"));
     run(&mut env, &["dream", "scope", "add", &app]);
     let f = file_report(&env, "a question");
-    run(&mut env, &["dream", "act", "start", &f.id, "--scope", "ask"]);
+    run(
+        &mut env,
+        &["dream", "act", "start", &f.id, "--scope", "ask"],
+    );
     be(&mut env, "act-1");
     assert!(run_err(&mut env, &["dream", "act", "check"]).contains("needs fix"));
     assert!(

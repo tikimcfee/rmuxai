@@ -164,9 +164,27 @@ fn outbox_drains_on_serves_tasks_liveliness_put_and_isolates_refusals() {
     let k2 = new_outbox_idem_key("laptop-2");
     let k3 = new_outbox_idem_key("laptop-2");
     assert!(k1.starts_with("laptop-2-") && k1.len() == "laptop-2-".len() + 16);
-    let seq1 = append_report(&bus.leaf_store, &k1, "lead@laptop-2", "first report", TaskKind::Report);
-    let seq2 = append_report(&bus.leaf_store, &k2, "lead@laptop-2", "bad task", TaskKind::Task);
-    let seq3 = append_report(&bus.leaf_store, &k3, "lead@laptop-2", "third report", TaskKind::Report);
+    let seq1 = append_report(
+        &bus.leaf_store,
+        &k1,
+        "lead@laptop-2",
+        "first report",
+        TaskKind::Report,
+    );
+    let seq2 = append_report(
+        &bus.leaf_store,
+        &k2,
+        "lead@laptop-2",
+        "bad task",
+        TaskKind::Task,
+    );
+    let seq3 = append_report(
+        &bus.leaf_store,
+        &k3,
+        "lead@laptop-2",
+        "third report",
+        TaskKind::Report,
+    );
     assert!(seq1 < seq2 && seq2 < seq3);
 
     // Kick while hub is still unreachable -> entries remain pending.
@@ -189,7 +207,12 @@ fn outbox_drains_on_serves_tasks_liveliness_put_and_isolates_refusals() {
         "OutboxWatcher did not drain after serves/tasks liveliness put"
     );
 
-    assert!(bus.leaf_store.list_pending_task_outbox().unwrap().is_empty());
+    assert!(
+        bus.leaf_store
+            .list_pending_task_outbox()
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         bus.leaf_store.count_task_outbox().unwrap(),
         TaskOutboxCounts {
@@ -206,7 +229,10 @@ fn outbox_drains_on_serves_tasks_liveliness_put_and_isolates_refusals() {
     assert_eq!(t2.title, "third report");
 
     // Refused entry is visible in `list_task_outbox_waiting_and_refused` with detail.
-    let shown = bus.leaf_store.list_task_outbox_waiting_and_refused().unwrap();
+    let shown = bus
+        .leaf_store
+        .list_task_outbox_waiting_and_refused()
+        .unwrap();
     assert_eq!(shown.len(), 1);
     assert_eq!(shown[0].entry.seq, seq2);
     let ack = shown[0].ack.as_ref().unwrap();
@@ -269,7 +295,13 @@ fn outbox_transport_failure_leaves_pending_and_control_kick_wakes_drain() {
     });
 
     let k1 = new_outbox_idem_key("laptop-2");
-    append_report(&bus.leaf_store, &k1, "lead@laptop-2", "deferred report", TaskKind::Report);
+    append_report(
+        &bus.leaf_store,
+        &k1,
+        "lead@laptop-2",
+        "deferred report",
+        TaskKind::Report,
+    );
 
     let watcher = OutboxWatcher::start_leaf_with(
         bus.leaf_conn.clone(),
@@ -300,11 +332,12 @@ fn outbox_transport_failure_leaves_pending_and_control_kick_wakes_drain() {
 
     // Wire a real control.sock server on the leaf with `set_outbox_kick`.
     let leaf_handler = Arc::new(new_rpc_handler(Arc::clone(&bus.hub_service)));
-    let leaf_rpc = Arc::new(serve_rpc::<&str>(&bus.leaf_conn, "laptop-2", leaf_handler, &[]).unwrap());
+    let leaf_rpc =
+        Arc::new(serve_rpc::<&str>(&bus.leaf_conn, "laptop-2", leaf_handler, &[]).unwrap());
     let host_ver = Arc::new(agent_bus::HostVersionState::new());
     let funnel = agent_bus::HostVersionFunnel::start(
         &bus.leaf_conn,
-        "laptop-2".into(),
+        "laptop-2",
         Arc::clone(&host_ver),
         None,
     )
@@ -357,9 +390,18 @@ fn outbox_transport_failure_leaves_pending_and_control_kick_wakes_drain() {
         watcher.wait_applied(1, WAIT_TIMEOUT),
         "control.sock outbox_appended kick did not wake OutboxWatcher"
     );
-    assert!(bus.leaf_store.list_pending_task_outbox().unwrap().is_empty());
+    assert!(
+        bus.leaf_store
+            .list_pending_task_outbox()
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
-        bus.hub_store.get_task_item("hub-t1").unwrap().unwrap().title,
+        bus.hub_store
+            .get_task_item("hub-t1")
+            .unwrap()
+            .unwrap()
+            .title,
         "deferred report"
     );
 
@@ -390,7 +432,13 @@ fn outbox_drains_at_start_when_hub_already_live() {
     });
 
     let k = new_outbox_idem_key("laptop-2");
-    append_report(&bus.leaf_store, &k, "lead@laptop-2", "boot drain", TaskKind::Report);
+    append_report(
+        &bus.leaf_store,
+        &k,
+        "lead@laptop-2",
+        "boot drain",
+        TaskKind::Report,
+    );
 
     let watcher = OutboxWatcher::start_leaf(
         bus.leaf_conn.clone(),
@@ -400,9 +448,18 @@ fn outbox_drains_at_start_when_hub_already_live() {
     )
     .unwrap();
     assert!(watcher.wait_applied(1, WAIT_TIMEOUT));
-    assert!(bus.leaf_store.list_pending_task_outbox().unwrap().is_empty());
+    assert!(
+        bus.leaf_store
+            .list_pending_task_outbox()
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
-        bus.hub_store.get_task_item("hub-t1").unwrap().unwrap().title,
+        bus.hub_store
+            .get_task_item("hub-t1")
+            .unwrap()
+            .unwrap()
+            .title,
         "boot drain"
     );
     watcher.stop();
@@ -427,7 +484,12 @@ fn hub_local_drain_acks_errors_refused_and_continues() {
 
     // Entry 1: malformed JSON
     let s1 = store
-        .append_task_outbox("hub-0000000000000001", "{not json", "lead@hub", &Time::now())
+        .append_task_outbox(
+            "hub-0000000000000001",
+            "{not json",
+            "lead@hub",
+            &Time::now(),
+        )
         .unwrap();
     // Entry 2: domain refusal (vote on missing report)
     let s2 = store
@@ -443,7 +505,13 @@ fn hub_local_drain_acks_errors_refused_and_continues() {
         )
         .unwrap();
     // Entry 3: valid report
-    let s3 = append_report(&store, "hub-0000000000000003", "lead@hub", "survives", TaskKind::Report);
+    let s3 = append_report(
+        &store,
+        "hub-0000000000000003",
+        "lead@hub",
+        "survives",
+        TaskKind::Report,
+    );
     assert!(s1 < s2 && s2 < s3);
 
     OutboxWatcher::drain_local_at_start("hub", &svc, &stderr_log());
@@ -512,22 +580,49 @@ fn cli_queue_output_task_outbox_command_and_fleet_outbox_line() {
     assert!(res.is_err());
 
     // Add a refused entry and check `agent task outbox` text and JSON.
-    let seq2 = append_report(env.store(), "laptop-2-deadbeef00000001", "lead@laptop-2", "bad", TaskKind::Task);
+    let seq2 = append_report(
+        env.store(),
+        "laptop-2-deadbeef00000001",
+        "lead@laptop-2",
+        "bad",
+        TaskKind::Task,
+    );
     env.store()
-        .ack_task_outbox(seq2, OUTBOX_ACK_REFUSED, "", "outbox create only accepts kind=report", &Time::now())
+        .ack_task_outbox(
+            seq2,
+            OUTBOX_ACK_REFUSED,
+            "",
+            "outbox create only accepts kind=report",
+            &Time::now(),
+        )
         .unwrap();
     // Add an applied entry -> must be hidden by `agent task outbox`.
-    let seq3 = append_report(env.store(), "laptop-2-deadbeef00000002", "lead@laptop-2", "done", TaskKind::Report);
+    let seq3 = append_report(
+        env.store(),
+        "laptop-2-deadbeef00000002",
+        "lead@laptop-2",
+        "done",
+        TaskKind::Report,
+    );
     env.store()
         .ack_task_outbox(seq3, OUTBOX_ACK_APPLIED, "hub-t1", "", &Time::now())
         .unwrap();
 
     let (out, res) = env.run(&["task", "outbox"]);
     res.unwrap();
-    assert!(out.contains("Local task outbox (1 waiting, 1 refused):"), "{out}");
+    assert!(
+        out.contains("Local task outbox (1 waiting, 1 refused):"),
+        "{out}"
+    );
     assert!(out.contains("waiting"), "{out}");
-    assert!(out.contains("refused: outbox create only accepts kind=report"), "{out}");
-    assert!(!out.contains("deadbeef00000002"), "applied entry must be omitted:\n{out}");
+    assert!(
+        out.contains("refused: outbox create only accepts kind=report"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("deadbeef00000002"),
+        "applied entry must be omitted:\n{out}"
+    );
 
     let (jout, res) = env.run(&["task", "outbox", "--json"]);
     res.unwrap();
@@ -537,8 +632,14 @@ fn cli_queue_output_task_outbox_command_and_fleet_outbox_line() {
     assert_eq!(rows[1]["status"], "refused");
 
     // `agent fleet` outbox rendering: only non-zero parts shown.
-    assert_eq!(agent_fleet::fleet::format_outbox_line(0, 2), "outbox: 2 waiting");
-    assert_eq!(agent_fleet::fleet::format_outbox_line(1, 0), "outbox: 1 refused");
+    assert_eq!(
+        agent_fleet::fleet::format_outbox_line(0, 2),
+        "outbox: 2 waiting"
+    );
+    assert_eq!(
+        agent_fleet::fleet::format_outbox_line(1, 0),
+        "outbox: 1 refused"
+    );
     assert_eq!(
         agent_fleet::fleet::format_outbox_line(1, 2),
         "outbox: 1 refused, 2 waiting"

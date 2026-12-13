@@ -298,7 +298,9 @@ fn hub_outbox_apply_vote_import_and_replay_idempotency() {
             created_at: Some(t1),
         })
         .unwrap();
-    assert!(matches!(v_res, OutboxApplyStoreOutcome::Applied { ref item_id } if item_id == "hub-t1"));
+    assert!(
+        matches!(v_res, OutboxApplyStoreOutcome::Applied { ref item_id } if item_id == "hub-t1")
+    );
     assert_eq!(s.get_task_item("hub-t1").unwrap().unwrap().version, 1);
 
     // Note on missing item returns typed not-found error.
@@ -387,7 +389,9 @@ fn hub_outbox_apply_vote_import_and_replay_idempotency() {
             created_at: Some(t1),
         })
         .unwrap();
-    assert!(matches!(v_dup, OutboxApplyStoreOutcome::Applied { ref item_id } if item_id == &orig_id));
+    assert!(
+        matches!(v_dup, OutboxApplyStoreOutcome::Applied { ref item_id } if item_id == &orig_id)
+    );
 
     // Effective vote count on orig = 1 own + 1 redirected + (1 dup vote + 1 dup filing) = 4.
     let counts = s.list_report_vote_counts().unwrap();

@@ -55,11 +55,10 @@ use agent_wire::{
     CAP_PRACTICE, CAP_ROSTER, CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS,
     CONTROL_EV_BUS, CONTROL_EV_CLOSING, ControlClosingEvent, ControlEvent, ControlHelloData,
     ControlHostResult, ControlOp, ControlRequest, ControlResponse, DEFAULT_VIEW_SESSIONS,
-    DEFAULT_VIEW_USAGE_BUDGET_MS, KindedEvent, ManageBackupRequest,
-    ManagePruneRequest, ManageTrackRequest, ManageUntrackRequest, ManageViewRequest,
-    OP_FRICTION_RESOLVE, OP_MANAGE_BACKUP, OP_MANAGE_PRUNE, OP_MANAGE_TRACK, OP_MANAGE_UNTRACK,
-    OP_OUTBOX_APPENDED, OP_PRACTICE_EDIT, OP_PRACTICE_PROPOSAL_ANSWER, OP_PRACTICE_PROPOSE,
-    OP_SPAWN, OP_VIEW,
+    DEFAULT_VIEW_USAGE_BUDGET_MS, KindedEvent, ManageBackupRequest, ManagePruneRequest,
+    ManageTrackRequest, ManageUntrackRequest, ManageViewRequest, OP_FRICTION_RESOLVE,
+    OP_MANAGE_BACKUP, OP_MANAGE_PRUNE, OP_MANAGE_TRACK, OP_MANAGE_UNTRACK, OP_OUTBOX_APPENDED,
+    OP_PRACTICE_EDIT, OP_PRACTICE_PROPOSAL_ANSWER, OP_PRACTICE_PROPOSE, OP_SPAWN, OP_VIEW,
     PracticeEditRequest, PracticeProposalAnswerRequest, PracticeProposeRequest, SpawnRequest,
     SpawnResponse,
 };
@@ -6883,9 +6882,7 @@ mod tests {
         ctx.base_cfg = Some(cfg.clone());
         ctx.set_cfg(cfg);
         ctx.set_store(Arc::clone(&node.store));
-        ctx.set_termd(Arc::new(
-            crate::cli::testenv::NoTerm,
-        ));
+        ctx.set_termd(Arc::new(crate::cli::testenv::NoTerm));
         ctx.set_bus_connect(|| {
             anyhow::bail!("bus_connect forbidden: control.sock view must borrow shared nc")
         });
@@ -7136,9 +7133,7 @@ mod tests {
         cli_ctx.base_cfg = Some(cli_cfg.clone());
         cli_ctx.set_cfg(cli_cfg);
         cli_ctx.set_store(Arc::clone(&hub.store));
-        cli_ctx.set_termd(Arc::new(
-            crate::cli::testenv::NoTerm,
-        ));
+        cli_ctx.set_termd(Arc::new(crate::cli::testenv::NoTerm));
         let hub_bus_dir = hub.bus_dir.clone();
         cli_ctx.set_bus_connect(move || connect_local(&hub_bus_dir, "hub"));
         // Seed bus settings so CLI `local_holds_task_store` sees hub as task store.
@@ -8224,8 +8219,6 @@ mod tests {
         srv.stop();
     }
 
-
-
     #[test]
     fn control_sock_events_unsubscribe_stops_events_preserves_focus_and_allows_resubscribe() {
         let busd = require_busd();
@@ -8532,9 +8525,7 @@ mod tests {
         let node = ControlTestNode::start_single("hub", busd);
 
         let mut env = crate::cli::testenv::TestEnv::new();
-        env.ctx.set_termd(Arc::new(
-            crate::cli::testenv::NoTerm,
-        ));
+        env.ctx.set_termd(Arc::new(crate::cli::testenv::NoTerm));
         env.change_cfg(|c| {
             c.host = "hub".into();
         });

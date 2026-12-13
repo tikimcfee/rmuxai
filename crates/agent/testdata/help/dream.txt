@@ -9,10 +9,9 @@ A project dream's Claude agent, dream-<id>, reads them and writes back
 only through agent dream's own verbs: it consolidates memory and keeps a
 diary. The global dream is two agents and code: a synthesizer,
 dream-<id>-synth, proposes a change set (memory changes, and friction
-triage: duplicates, links, accepting what is clearly real; never resolving
-an entry as fixed) as ideas; a critic on the other model, dream-<id>-critic,
-checks each against the primary sources it cites; and code applies the
-approved ones and commits.
+triage: duplicates; never resolving a report as fixed) as ideas; a critic on the
+other model, dream-<id>-critic, checks each against the primary sources it
+cites; and code applies the approved ones and commits.
 
 Dreaming is opt-in by directory: only sessions run in a directory of the
 dream scope (or below one) are reviewed, with their memory and commits;
@@ -30,7 +29,7 @@ People (or a timer) run these:
 
 A dream's agents run these, on their own open dream only:
 
-  a project dream's agent: note, commit, abandon, friction dup|link|accept,
+  a project dream's agent: note, commit, abandon, friction dup,
     limitation, roster note, memory put|remove
   the global dream's synthesizer: idea, done (and note, abandon, limitation)
   the global dream's critic: judge, done (and note, abandon, limitation)
@@ -67,7 +66,7 @@ Available Commands:
   note        Add a line to your dream's diary
   commit      Finish your dream: what it was given counts as reviewed
   abandon     Give up your dream: its items wait for the next one
-  friction    Triage friction for your dream: duplicates, links, accepting
+  friction    Triage friction reports for your dream: duplicates
   limitation  File friction about dreaming itself
   finding     File a finding: something wrong with the system as it is now (a dream's agent)
   read        Read any file (secrets redacted) or list any directory (a dream's agent)

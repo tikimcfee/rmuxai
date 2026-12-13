@@ -856,7 +856,7 @@ fn build_report_filter(
     } else {
         let h = host.trim();
         validate_host(h)?;
-        agent_bus::canonical_host(&ctx.cfg().bus_dir(), &local_verified_host(ctx), h)
+        agent_bus::canonical_host(ctx.cfg().bus_dir(), &local_verified_host(ctx), h)
     };
     let include_closed = if status_arg == "all" {
         true

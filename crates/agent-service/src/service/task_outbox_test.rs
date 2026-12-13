@@ -130,7 +130,10 @@ fn service_vote_appends_vote_note_and_enforces_rules() {
             })),
         )
         .unwrap_err();
-    assert!(format!("{err:#}").contains("verified caller host"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("verified caller host"),
+        "{err:#}"
+    );
 
     // Missing id returns typed TaskNotFoundError.
     let err = svc
@@ -186,7 +189,10 @@ fn service_vote_appends_vote_note_and_enforces_rules() {
     assert_eq!(votes[0].author, "lead@laptop-2");
     assert_eq!(votes[0].body, "same on laptop-2");
     assert_eq!(
-        votes[0].meta.get("error_signature").and_then(|v| v.as_str()),
+        votes[0]
+            .meta
+            .get("error_signature")
+            .and_then(|v| v.as_str()),
         Some(r#"{"args":["wait"],"exit_code":1}"#)
     );
 }
@@ -207,7 +213,10 @@ fn service_outbox_apply_enforces_host_vouching_isolates_refusals_and_replays() {
             })),
         )
         .unwrap_err();
-    assert!(format!("{err:#}").contains("verified caller host"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("verified caller host"),
+        "{err:#}"
+    );
 
     // Batch with:
     // 1. forged created_by host -> Refused
@@ -282,7 +291,9 @@ fn service_outbox_apply_enforces_host_vouching_isolates_refusals_and_replays() {
     assert_eq!(res.len(), 5);
     assert_eq!(res[0].outcome, OutboxOutcome::Refused);
     assert!(
-        res[0].detail.contains("does not match verified caller host"),
+        res[0]
+            .detail
+            .contains("does not match verified caller host"),
         "{:?}",
         res[0]
     );
@@ -487,7 +498,10 @@ fn service_outbox_import_legacy_maps_all_statuses_preserves_timestamps_and_links
     assert_eq!(f1.item.state, TaskState::Open);
     assert_eq!(f1.item.source, "rmuxai");
     assert_eq!(f1.item.origin_host, "laptop-2");
-    assert_eq!(f1.item.error_signature, r#"{"args":["wait"],"exit_code":1}"#);
+    assert_eq!(
+        f1.item.error_signature,
+        r#"{"args":["wait"],"exit_code":1}"#
+    );
     assert_eq!(
         f1.item.created_at,
         BusTime::date_utc(2026, 11, 1, 10, 0, 0, 0)
@@ -504,7 +518,10 @@ fn service_outbox_import_legacy_maps_all_statuses_preserves_timestamps_and_links
         .iter()
         .find(|n| n.kind == TaskNoteKind::Import)
         .expect("import note");
-    assert_eq!(imp_note.meta.get("kind").and_then(|v| v.as_str()), Some("bug"));
+    assert_eq!(
+        imp_note.meta.get("kind").and_then(|v| v.as_str()),
+        Some("bug")
+    );
     assert_eq!(
         imp_note.meta.get("practice_path").and_then(|v| v.as_str()),
         Some("rules/30.md")

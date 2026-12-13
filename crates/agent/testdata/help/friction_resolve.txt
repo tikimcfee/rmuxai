@@ -1,33 +1,25 @@
-Resolve closes an open or accepted entry, recording who closed it:
+Resolve closes an open or active friction report in the hub task store:
 
-  --note TEXT              fixed; the note says how (a commit, a command)
-  --wontfix --note TEXT    not going to change; the note says why
-  --dup OTHER_ID           the same as another entry here, whose votes
-                           then include this one's (and which takes over
-                           its links to other hosts)
-
-Fixed or won't fix, it closes the entries linked to it on other hosts the
-same way, over the agent bus, and theirs in turn; --only closes just this
-one. A host that can't be reached is listed with what to run: once its bus
-answers, --linked passes a closed entry's resolution on to its linked
-entries still open.
+  --resolution TEXT              fixed; says how (a commit, a command); --note is an alias
+  --wontfix --resolution TEXT    not going to change; says why
+  --dup OTHER_ID                 duplicates another report (linked as duplicate)
+  --if-version N                 close only if the report is still at version N
 
 Usage:
-  agent friction resolve <id> (--note TEXT | --wontfix --note TEXT | --dup OTHER_ID | --linked) [flags]
+  agent friction resolve <id> (--resolution TEXT | --wontfix --resolution TEXT | --dup OTHER_ID) [flags]
 
 Examples:
-  agent friction resolve 12 --note "wait names the last status (abc1234)"
-  agent friction resolve 13 --wontfix --note "keys is raw by design; use send"
-  agent friction resolve 14 --dup 12
-  agent friction resolve 12 --linked
+  agent friction resolve t301 --resolution "wait names the last status (abc1234)"
+  agent friction resolve t302 --wontfix --resolution "keys is raw by design; use send"
+  agent friction resolve t303 --dup t301
 
 Flags:
-      --dup string    Close it as a duplicate of this entry
-  -h, --help          help for resolve
-      --linked        Pass a closed entry's resolution on to its linked entries
-      --note string   How it was fixed, or why it won't be
-      --only          Resolve only this entry, not its linked entries on other hosts
-      --wontfix       Close it as won't fix
+      --dup ID              Close it as a duplicate of this report
+  -h, --help                help for resolve
+      --if-version N        Apply only if the report is at version N
+      --json                Print the closed report as JSON
+      --resolution string   How it was fixed, or why it won't be (alias: --note)
+      --wontfix             Close it as won't fix
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

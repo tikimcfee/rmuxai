@@ -186,9 +186,9 @@ pub(crate) fn queue_outbox_action(
     let idem_key = new_outbox_idem_key(&host);
     let created_by = local_outbox_created_by(ctx, &host);
     let action_json = serde_json::to_string(action)?;
-    let seq = ctx
-        .store()?
-        .append_task_outbox(&idem_key, &action_json, &created_by, &Time::now())?;
+    let seq =
+        ctx.store()?
+            .append_task_outbox(&idem_key, &action_json, &created_by, &Time::now())?;
     kick_local_outbox(ctx);
     Ok(QueuedOutboxReply {
         queued: true,
@@ -311,7 +311,10 @@ pub fn run_outbox(ctx: &Ctx, args: &OutboxArgs) -> anyhow::Result<()> {
     }
 
     let waiting = rows.iter().filter(|r| r.status == "waiting").count();
-    let refused = rows.iter().filter(|r| r.status == OUTBOX_ACK_REFUSED).count();
+    let refused = rows
+        .iter()
+        .filter(|r| r.status == OUTBOX_ACK_REFUSED)
+        .count();
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -323,12 +326,7 @@ pub fn run_outbox(ctx: &Ctx, args: &OutboxArgs) -> anyhow::Result<()> {
         .max()
         .unwrap_or(3)
         .max(3);
-    let op_w = rows
-        .iter()
-        .map(|r| r.op.len())
-        .max()
-        .unwrap_or(2)
-        .max(2);
+    let op_w = rows.iter().map(|r| r.op.len()).max().unwrap_or(2).max(2);
     let key_w = rows
         .iter()
         .map(|r| r.idem_key.len())

@@ -1,16 +1,20 @@
-Unlink removes a link that link made, on both hosts: the entries are no
-longer the same problem, and resolving one leaves the other open. If the
-other host can't be reached, unlink removes this host's half and says
-what to run there.
+Outbox shows entries queued locally while the hub task store was unreachable
+(reports, votes, and note appends), together with any entry the hub refused.
+Applied entries are omitted.
+
+Entries are delivered automatically in sequence order by `agent bus run`
+whenever the hub's task store becomes reachable.
 
 Usage:
-  agent friction unlink <id> <id@host> [flags]
+  agent task outbox [flags]
 
 Examples:
-  agent friction unlink 4 34@workstation
+  agent task outbox
+  agent task outbox --json
 
 Flags:
-  -h, --help   help for unlink
+  -h, --help   help for outbox
+      --json   Print waiting and refused entries as JSON
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

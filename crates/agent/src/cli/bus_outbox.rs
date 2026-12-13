@@ -128,7 +128,11 @@ impl OutboxWatcher {
     /// Starts the watcher on the hub host (drains locally on `outbox_appended`
     /// kicks; initial drain runs synchronously via [`Self::drain_local_at_start`]
     /// before `serves/tasks` is declared).
-    pub fn start_hub(own_host: String, service: Arc<AgentService>, log: Log) -> anyhow::Result<Self> {
+    pub fn start_hub(
+        own_host: String,
+        service: Arc<AgentService>,
+        log: Log,
+    ) -> anyhow::Result<Self> {
         let store = Arc::clone(service.storage());
         let (ctx, cancel) = Context::with_cancel(&Context::background());
         let (worker_tx, worker_rx) = mpsc::channel();
@@ -481,7 +485,9 @@ impl Inner {
             let pending = match self.store.list_pending_task_outbox() {
                 Ok(rows) => rows,
                 Err(e) => {
-                    (self.log)(&format!("agent bus: outbox watcher failed reading pending entries: {e:#}"));
+                    (self.log)(&format!(
+                        "agent bus: outbox watcher failed reading pending entries: {e:#}"
+                    ));
                     return;
                 }
             };
@@ -787,10 +793,11 @@ fn drain_local_once(
                 let mut n_refused = 0usize;
                 let mut acks = Vec::with_capacity(valid_rows.len());
                 let now = Time::now();
-                for (row, entry) in valid_rows.iter().zip(entries.into_iter()) {
-                    let single_req = TaskRequest::new(TaskAction::OutboxApply(OutboxApplyRequest {
-                        entries: vec![entry],
-                    }));
+                for (row, entry) in valid_rows.iter().zip(entries) {
+                    let single_req =
+                        TaskRequest::new(TaskAction::OutboxApply(OutboxApplyRequest {
+                            entries: vec![entry],
+                        }));
                     match service.tasks(&caller, single_req) {
                         Ok(TaskReply::OutboxApplied(mut res)) if res.len() == 1 => {
                             let r = res.remove(0);

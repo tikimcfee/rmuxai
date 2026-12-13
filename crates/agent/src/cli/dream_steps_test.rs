@@ -640,7 +640,12 @@ fn a_global_dream_proposes_judges_applies_and_commits() {
         FACT.replace("CITES", "friction:local-t1"),
         "what the critic judged is what was written"
     );
-    let f = g.env.store().get_task_item(&g.dup_target.id).unwrap().unwrap();
+    let f = g
+        .env
+        .store()
+        .get_task_item(&g.dup_target.id)
+        .unwrap()
+        .unwrap();
     assert_eq!(f.state, "done");
     assert!(d.diary.contains("idea #1 memory put"), "{}", d.diary);
     assert!(
@@ -652,7 +657,8 @@ fn a_global_dream_proposes_judges_applies_and_commits() {
         d.diary
     );
     assert!(
-        d.diary.contains("applied: closed friction local-t2 as a duplicate of local-t1"),
+        d.diary
+            .contains("applied: closed friction local-t2 as a duplicate of local-t1"),
         "{}",
         d.diary
     );
@@ -1199,7 +1205,8 @@ fn a_version_conflict_skips_the_idea_and_the_rest_applies() {
         d.diary
     );
     assert!(
-        d.diary.contains("idea #2 friction dup local-t2 local-t1") && d.diary.contains("rejected by"),
+        d.diary.contains("idea #2 friction dup local-t2 local-t1")
+            && d.diary.contains("rejected by"),
         "{}",
         d.diary
     );
@@ -1209,7 +1216,12 @@ fn a_version_conflict_skips_the_idea_and_the_rest_applies() {
         "left as someone left it"
     );
     assert_ne!(
-        g.env.store().get_task_item("local-t2").unwrap().unwrap().state,
+        g.env
+            .store()
+            .get_task_item("local-t2")
+            .unwrap()
+            .unwrap()
+            .state,
         "done"
     );
 }
@@ -1289,7 +1301,12 @@ fn applied_ideas_that_break_the_guards_are_put_back() {
         "put back"
     );
     assert_ne!(
-        g.env.store().get_task_item("local-t2").unwrap().unwrap().state,
+        g.env
+            .store()
+            .get_task_item("local-t2")
+            .unwrap()
+            .unwrap()
+            .state,
         "done",
         "nothing applied"
     );
@@ -1350,7 +1367,12 @@ fn friction_applies_after_the_memory_changes_pass() {
     );
     assert!(std::path::Path::new(&machine).join("build.md").exists());
     assert_eq!(
-        g.env.store().get_task_item("local-t2").unwrap().unwrap().state,
+        g.env
+            .store()
+            .get_task_item("local-t2")
+            .unwrap()
+            .unwrap()
+            .state,
         "done"
     );
     let d = g.env.store().get_dream(id).unwrap().unwrap();
@@ -1414,7 +1436,12 @@ fn run_picks_up_a_step_left_undone() {
     let critic = ws.iter().find(|w| w.role == ROLE_CRITIC).unwrap();
     assert_eq!(critic.status, WORKER_FAILED);
     assert_ne!(
-        g.env.store().get_task_item("local-t2").unwrap().unwrap().state,
+        g.env
+            .store()
+            .get_task_item("local-t2")
+            .unwrap()
+            .unwrap()
+            .state,
         "done",
         "nothing applied"
     );

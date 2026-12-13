@@ -49,6 +49,7 @@ task watch
 task artifacts
 task export
 task import
+task outbox
 task config
 task config show
 task config checks
@@ -83,12 +84,8 @@ friction add
 friction +1
 friction list
 friction show
-friction accept
 friction resolve
 friction export
-friction link
-friction unlink
-friction links
 history
 version
 session
@@ -145,8 +142,6 @@ dream commit
 dream abandon
 dream friction
 dream friction dup
-dream friction link
-dream friction accept
 dream limitation
 dream finding
 dream read
