@@ -3913,7 +3913,7 @@ impl Store {
             args.push(filter.item_id.clone().into());
         }
         if filter.landed {
-            q += " AND t.state IN ('landed', 'installed', 'done')";
+            q += " AND t.state = 'done'";
         }
         if filter.uncleaned {
             q += " AND a.cleaned_at = ''";
