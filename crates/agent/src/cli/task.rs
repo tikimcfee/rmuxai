@@ -1435,7 +1435,7 @@ fn land_scan_start(
 /// The value counts only when every token is an id (git also reads a prose
 /// last paragraph of `Key: value` lines as trailers): otherwise the error
 /// names the first token that is not.
-fn trailer_task_ids(value: &str, store_host: &str) -> Result<Vec<String>, String> {
+pub(crate) fn trailer_task_ids(value: &str, store_host: &str) -> Result<Vec<String>, String> {
     value
         .split(|c: char| c == ',' || c.is_whitespace())
         .map(str::trim)

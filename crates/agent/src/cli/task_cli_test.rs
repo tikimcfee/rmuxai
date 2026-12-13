@@ -7904,3 +7904,23 @@ fn short_ids_work_in_show_update_claim_block_and_done_on_the_one_store() {
     assert_eq!(item.state, TaskState::Done);
     assert_eq!(item.resolution, "closed by its short id");
 }
+
+#[test]
+fn trailer_ids_expand_short_ids_against_the_store_host_and_need_every_token_an_id() {
+    use super::task::trailer_task_ids;
+    assert_eq!(
+        trailer_task_ids("t12, laptop-t3", "hub"),
+        Ok(vec!["hub-t12".to_string(), "laptop-t3".to_string()])
+    );
+    assert_eq!(
+        trailer_task_ids("t12 t13", "hub"),
+        Ok(vec!["hub-t12".to_string(), "hub-t13".to_string()])
+    );
+    // A prose value (L5): nothing counts, and the first non-id is named.
+    let err = trailer_task_ids("t12 was the wrong approach", "hub").unwrap_err();
+    assert!(err.starts_with("was is not a task id"), "{err}");
+    assert!(
+        trailer_task_ids("t12", "").is_err(),
+        "no store host, no expansion"
+    );
+}
