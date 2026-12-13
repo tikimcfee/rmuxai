@@ -1355,9 +1355,10 @@ fn mark_task_artifacts_cleaned_by_ref_and_case_insensitive_filters() {
         )
         .unwrap();
 
-    // Move t_landed to landed and t_other to done.
+    // Land t_landed and move t_other to done.
     s.mutate_task_item(&t_landed.id, None, |m| {
-        m.item.state = "landed".into();
+        m.item.state = "done".into();
+        m.item.landed_rev = "a".repeat(40);
         Ok(())
     })
     .unwrap();
