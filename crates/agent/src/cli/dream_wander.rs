@@ -10,11 +10,13 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use agent_store::{DREAM_KIND_GLOBAL, Dream, FINDING_FIXED, FindingFilter, FrictionFilter};
+use agent_bus::{TaskOutcome, TaskState};
+use agent_store::{DREAM_KIND_GLOBAL, Dream, FINDING_FIXED, FindingFilter};
 use chrono::{DateTime, Utc};
 
 use agent_dream::gather::{self, Gathered};
 
+use super::dream::list_reports_for_dream;
 use super::root::Ctx;
 
 /// How many of each a global dream's wander picks (a project dream's, in
@@ -238,17 +240,23 @@ pub(crate) fn format(ctx: &Ctx, d: &Dream, g: &Gathered, projects: &[String]) ->
     }
 
     if global && let Ok(store) = ctx.store() {
-        // Closed friction: was it really fixed?
-        if let Ok(all) = store.list_friction(&FrictionFilter::default()) {
-            let closed: Vec<(i64, String)> = all
+        // Closed friction reports: was it really fixed?
+        if let Ok(all) = list_reports_for_dream(ctx, true) {
+            let closed: Vec<(String, String)> = all
                 .into_iter()
-                .filter(|f| f.status == agent_store::FRICTION_RESOLVED)
-                .map(|f| (f.id, f.summary))
+                .filter(|f| {
+                    f.state == TaskState::Done
+                        && !matches!(
+                            f.outcome,
+                            Some(TaskOutcome::Wontfix | TaskOutcome::Duplicate)
+                        )
+                })
+                .map(|f| (f.id, f.title))
                 .collect();
             for (id, summary) in rng.pick(&closed, CLOSED_FRICTION) {
                 let _ = writeln!(
                     b,
-                    "- friction #{id}, resolved: {} (does it still hold?)\n  read: `agent friction show {id}`",
+                    "- friction {id}, resolved: {} (does it still hold?)\n  read: `agent friction show {id}`",
                     gather::one_line(&summary, 100)
                 );
             }

@@ -9,7 +9,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use agent_bus::Context;
+use agent_bus::{
+    Context, TaskAction, TaskItem, TaskKind, TaskListRequest, TaskOutcome, TaskReply, TaskState,
+};
 use agent_dream::gather::{
     self, CommitIn, Cursor, DreamIn, FrictionIn, Gathered, HandoffIn, Item, KINDS, MemoryIn,
     SessionIn, Sources,
@@ -17,24 +19,25 @@ use agent_dream::gather::{
 use agent_fleet::handoff::STATE_KEY_HANDOFF;
 use agent_manage::SessionState;
 use agent_service::SpawnOptions;
+use agent_store::task_items::{TaskItemFilter, TaskItemRow};
 use agent_store::{
     DREAM_COMMITTED, DREAM_KIND_GLOBAL, DREAM_OPEN, Dream, DreamItem, DreamOf, DreamWorker,
-    FRICTION_ACCEPTED, FRICTION_OPEN, Friction, FrictionFilter, ROLE_CRITIC, ROLE_DREAMER,
-    ROLE_GENERATOR, ROLE_SWEEPER, StateEntry, Time, gojson,
+    ROLE_CRITIC, ROLE_DREAMER, ROLE_GENERATOR, ROLE_SWEEPER, StateEntry, Time, gojson,
+    parse_task_id,
 };
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use super::command::{ArgRule, Def, Doc};
+use super::dream_memory::snapshot_dir_for;
 use super::friction::friction_similar::similar_friction;
 use super::friction::{
-    FrictionAcceptArgs, FrictionAddArgs, FrictionResolveArgs, get_friction, run_friction_accept,
-    run_friction_add, run_friction_resolve, stamp,
+    FrictionAddArgs, FrictionResolveArgs, add_report, parse_friction_id, report_compat_status,
+    report_kind, run_friction_resolve, stamp,
 };
-use super::friction_links::{FrictionLinkArgs, run_friction_link};
-use super::dream_memory::snapshot_dir_for;
 use super::history::clip;
 use super::root::Ctx;
+use super::task_route::{call_task_op, is_store_unreachable, is_task_not_found};
 use agent_dream::{evidence, memory, review};
 use agent_source::{GitSource, Source as _};
 use anyhow::Context as _;
@@ -63,10 +66,9 @@ A project dream's Claude agent, dream-<id>, reads them and writes back
 only through agent dream's own verbs: it consolidates memory and keeps a
 diary. The global dream is two agents and code: a synthesizer,
 dream-<id>-synth, proposes a change set (memory changes, and friction
-triage: duplicates, links, accepting what is clearly real; never resolving
-an entry as fixed) as ideas; a critic on the other model, dream-<id>-critic,
-checks each against the primary sources it cites; and code applies the
-approved ones and commits.
+triage: duplicates; never resolving a report as fixed) as ideas; a critic on the
+other model, dream-<id>-critic, checks each against the primary sources it
+cites; and code applies the approved ones and commits.
 
 Dreaming is opt-in by directory: only sessions run in a directory of the
 dream scope (or below one) are reviewed, with their memory and commits;
@@ -84,7 +86,7 @@ People (or a timer) run these:
 
 A dream's agents run these, on their own open dream only:
 
-  a project dream's agent: note, commit, abandon, friction dup|link|accept,
+  a project dream's agent: note, commit, abandon, friction dup,
     limitation, roster note, memory put|remove
   the global dream's synthesizer: idea, done (and note, abandon, limitation)
   the global dream's critic: judge, done (and note, abandon, limitation)
@@ -382,16 +384,127 @@ fn mtime_nanos(md: &std::fs::Metadata) -> i64 {
         .unwrap_or_default()
 }
 
-/// A friction entry as gather sees it.
-fn friction_in(f: &Friction) -> FrictionIn {
+fn row_to_task_item(r: TaskItemRow) -> TaskItem {
+    let state = r.state.parse().unwrap_or(TaskState::Open);
+    let outcome = if r.outcome.is_empty() {
+        None
+    } else {
+        r.outcome.parse::<TaskOutcome>().ok()
+    };
+    TaskItem {
+        id: r.id,
+        title: r.title,
+        body: r.body,
+        state,
+        source: r.source,
+        owner: r.owner,
+        created_by: r.created_by,
+        created_at: agent_wire::Time(r.created_at.0),
+        updated_at: agent_wire::Time(r.updated_at.0),
+        closed_at: agent_wire::Time(r.closed_at.0),
+        version: r.version,
+        kind: TaskKind::Report,
+        resolution: r.resolution,
+        outcome,
+        error_signature: r.error_signature,
+        origin_host: r.origin_host,
+        legacy_ref: r.legacy_ref,
+        ..Default::default()
+    }
+}
+
+/// Lists hub reports (`kind=report`) for dreaming, falling back to local store
+/// report rows when the task store is unreachable (e.g. offline/hermetic tests).
+pub(crate) fn list_reports_for_dream(ctx: &Ctx, all: bool) -> anyhow::Result<Vec<TaskItem>> {
+    match call_task_op(
+        ctx,
+        "",
+        None,
+        TaskAction::List(TaskListRequest {
+            kind: Some(TaskKind::Report),
+            all,
+            ..Default::default()
+        }),
+        None,
+    ) {
+        Ok(TaskReply::Items(items)) => Ok(items),
+        Ok(other) => anyhow::bail!("unexpected task list reply: {other:?}"),
+        Err(err) if is_store_unreachable(&err) => {
+            let rows = ctx.store()?.list_task_items(&TaskItemFilter {
+                kind: "report".to_string(),
+                all,
+                ..Default::default()
+            })?;
+            Ok(rows.into_iter().map(row_to_task_item).collect())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Looks up one report by report ID (`hub-t1`, `t1`) or legacy ref (`1`, `13@host`).
+pub(crate) fn lookup_report_for_dream(ctx: &Ctx, raw: &str) -> anyhow::Result<Option<TaskItem>> {
+    let trimmed = raw.trim();
+    // Fast local path: if this host's store already holds the report (hub or
+    // offline test), return it without dialing the bus.
+    if let Ok(store) = ctx.store() {
+        if let Some(r) = store.get_task_item(trimmed)?
+            && r.kind == "report"
+        {
+            return Ok(Some(row_to_task_item(r)));
+        }
+        if let Some(id) = store.find_item_id_by_legacy_ref(trimmed)?
+            && let Some(r) = store.get_task_item(&id)?
+            && r.kind == "report"
+        {
+            return Ok(Some(row_to_task_item(r)));
+        }
+    }
+    let parsed = match parse_friction_id(ctx, trimmed) {
+        Ok(p) => p.wire_id,
+        Err(_) => trimmed.to_string(),
+    };
+    match call_task_op(
+        ctx,
+        "",
+        Some(&parsed),
+        TaskAction::Show { id: parsed.clone() },
+        None,
+    ) {
+        Ok(TaskReply::Detail(d)) if d.item.kind == TaskKind::Report => Ok(Some(d.item)),
+        Ok(TaskReply::Detail(_)) => Ok(None),
+        Ok(other) => anyhow::bail!("unexpected task show reply: {other:?}"),
+        Err(err) if is_task_not_found(&err, &parsed) => Ok(None),
+        Err(err) if is_store_unreachable(&err) => {
+            let store = ctx.store()?;
+            if let Some(r) = store.get_task_item(&parsed)?
+                && r.kind == "report"
+            {
+                return Ok(Some(row_to_task_item(r)));
+            }
+            if let Some(id) = store.find_item_id_by_legacy_ref(&parsed)?
+                && let Some(r) = store.get_task_item(&id)?
+                && r.kind == "report"
+            {
+                return Ok(Some(row_to_task_item(r)));
+            }
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// A report as gather sees it.
+fn report_in(f: &TaskItem, votes: i64) -> FrictionIn {
+    let seq = parse_task_id(&f.id).map(|(_, n)| n).unwrap_or(0);
+    let updated_at = Time(f.updated_at.0).utc().format_rfc3339_nano();
     FrictionIn {
-        id: f.id,
-        uid: f.uid.clone(),
-        status: f.status.clone(),
-        kind: f.kind.clone(),
-        summary: f.summary.clone(),
-        updated_at: f.updated_at.utc().format_rfc3339_nano(),
-        votes: f.votes,
+        id: seq,
+        uid: f.id.clone(),
+        status: report_compat_status(f.state, f.outcome).to_string(),
+        kind: report_kind(f, None),
+        summary: f.title.clone(),
+        updated_at,
+        votes,
     }
 }
 
@@ -493,11 +606,16 @@ impl Sources for HostSources<'_> {
     }
 
     fn friction(&self) -> anyhow::Result<Vec<FrictionIn>> {
-        let all = self
+        let all = list_reports_for_dream(self.ctx, true)?;
+        let votes = self
             .ctx
-            .store()?
-            .list_friction(&FrictionFilter::default())?;
-        Ok(all.iter().map(friction_in).collect())
+            .store()
+            .and_then(|s| s.list_report_vote_counts())
+            .unwrap_or_default();
+        Ok(all
+            .iter()
+            .map(|f| report_in(f, votes.get(&f.id).copied().unwrap_or(0)))
+            .collect())
     }
 
     fn handoffs(&self) -> anyhow::Result<Vec<HandoffIn>> {
@@ -2740,20 +2858,16 @@ pub fn run_show(ctx: &Ctx, args: &ShowArgs) -> anyhow::Result<()> {
 
 pub const FRICTION: Doc = Doc {
     use_line: "friction",
-    short: "Triage friction for your dream: duplicates, links, accepting",
-    long: r#"The dream agent's friction triage. It never resolves an entry as fixed:
+    short: "Triage friction reports for your dream: duplicates",
+    long: r#"The dream agent's friction triage. It never resolves a report as fixed:
 that is for the people working on the tool.
 
-  dup <id> <original>     close an entry as a duplicate of another here
-  link <id> <id@host>     link an entry to the same problem on another host
-  accept <id>             accept an open entry: it is clearly real
+  dup <id> <original>     close a report as a duplicate of another
 
-Each records the entries it changed in the dream as it left them, so the
+Each records the reports it changed in the dream as it left them, so the
 next dream doesn't take its own triage for news. Only a dream's own agent
-runs them."#,
-    example: r#"  agent dream friction dup 14 12
-  agent dream friction link 12 34@hub --note "same trust prompt"
-  agent dream friction accept 12 --note "three sessions hit it""#,
+runs it."#,
+    example: r#"  agent dream friction dup t302 t301"#,
     args: ArgRule::Any,
     ..Doc::DEFAULT
 };
@@ -2820,27 +2934,25 @@ pub fn run_roster_note(ctx: &Ctx, args: &super::roster::RosterNoteArgs) -> anyho
 }
 
 pub fn friction_def() -> Def {
-    Def::group(
-        &FRICTION,
-        vec![friction_dup_def(), friction_link_def(), friction_accept_def()],
-    )
+    Def::group(&FRICTION, vec![friction_dup_def()])
 }
 
-/// Records friction entries in dream d at their fingerprint now.
-fn record_friction(ctx: &Ctx, d: &Dream, ids: &[i64]) -> anyhow::Result<()> {
+/// Records friction reports in dream d at their fingerprint now.
+fn record_friction_reports(ctx: &Ctx, d: &Dream, ids: &[&str]) -> anyhow::Result<()> {
     let store = ctx.store()?;
+    let votes = store.list_report_vote_counts().unwrap_or_default();
     for id in ids {
-        let Some(f) = store.get_friction(*id)? else {
+        let Some(f) = lookup_report_for_dream(ctx, id)? else {
             continue;
         };
-        let fi = friction_in(&f);
+        let fi = report_in(&f, votes.get(&f.id).copied().unwrap_or(0));
         store.set_dream_item(
             d.id,
             &DreamItem {
                 kind: gather::KIND_FRICTION.to_string(),
-                key: f.uid.clone(),
+                key: f.id.clone(),
                 fingerprint: fi.fingerprint(),
-                summary: format!("#{} {}: {}", f.id, f.kind, clip(&f.summary, 100)),
+                summary: format!("{} {}: {}", f.id, fi.kind, clip(&f.title, 100)),
                 read: format!("agent friction show {}", f.id),
             },
         )?;
@@ -2850,10 +2962,10 @@ fn record_friction(ctx: &Ctx, d: &Dream, ids: &[i64]) -> anyhow::Result<()> {
 
 pub const FRICTION_DUP: Doc = Doc {
     use_line: "dup <id> <original-id>",
-    short: "Close a friction entry as a duplicate of another",
-    long: r#"Dup closes an open or accepted entry as a duplicate of another entry on
-this host, whose votes then include its own (agent friction resolve --dup)."#,
-    example: "  agent dream friction dup 14 12",
+    short: "Close a friction report as a duplicate of another",
+    long: r#"Dup closes an open or active report as a duplicate of another report
+in the hub task store (agent friction resolve --dup)."#,
+    example: "  agent dream friction dup t302 t301",
     args: ArgRule::Exact(2),
     ..Doc::DEFAULT
 };
@@ -2875,7 +2987,7 @@ pub fn run_friction_dup(ctx: &Ctx, args: &FrictionDupArgs) -> anyhow::Result<()>
     triage_dup(ctx, &d, &args.args[0], &args.args[1], &args.note)
 }
 
-/// Closes entry `id` as a duplicate of `original` for dream d, recording
+/// Closes report `id` as a duplicate of `original` for dream d, recording
 /// both as the dream left them: the dup verb, and an approved idea.
 pub(crate) fn triage_dup(
     ctx: &Ctx,
@@ -2884,81 +2996,18 @@ pub(crate) fn triage_dup(
     original: &str,
     note: &str,
 ) -> anyhow::Result<()> {
-    let f = get_friction(ctx, id)?;
-    let o = get_friction(ctx, original)?;
     run_friction_resolve(
         ctx,
         &FrictionResolveArgs {
             dup: original.to_string(),
-            linked: false,
-            note: note.to_string(),
-            only: false,
+            resolution: note.to_string(),
             wontfix: false,
+            if_version: None,
+            json: false,
             args: vec![id.to_string()],
         },
     )?;
-    // The original may be a duplicate itself: resolve points at its original.
-    let target = ctx.store()?.get_friction(f.id)?.map(|f| f.duplicate_of).unwrap_or(o.id);
-    record_friction(ctx, d, &[f.id, o.id, target])
-}
-
-pub const FRICTION_LINK: Doc = Doc {
-    use_line: "link <id> <id@host>",
-    short: "Link a friction entry to the same problem on another host",
-    long: r#"Link joins an entry here to the same problem filed on another host (agent
-friction link): both stay open, and resolving either resolves both."#,
-    example: "  agent dream friction link 12 34@hub",
-    args: ArgRule::Exact(2),
-    ..Doc::DEFAULT
-};
-
-pub fn friction_link_def() -> Def {
-    leaf!(FRICTION_LINK, FrictionLinkArgs, run_dream_friction_link)
-}
-
-pub fn run_dream_friction_link(ctx: &Ctx, args: &FrictionLinkArgs) -> anyhow::Result<()> {
-    let d = own_worker(ctx, "friction link", DREAMER)?.0;
-    triage_link(ctx, &d, args)
-}
-
-/// Links an entry to one on another host for dream d (the link verb, and
-/// an approved idea).
-pub(crate) fn triage_link(ctx: &Ctx, d: &Dream, args: &FrictionLinkArgs) -> anyhow::Result<()> {
-    let f = get_friction(ctx, &args.args[0])?;
-    run_friction_link(ctx, args)?;
-    let id = if f.duplicate_of != 0 { f.duplicate_of } else { f.id };
-    record_friction(ctx, d, &[id])
-}
-
-pub const FRICTION_ACCEPT: Doc = Doc {
-    use_line: "accept <id>",
-    short: "Accept an open friction entry",
-    long: r#"Accept marks an open entry as accepted: it is clearly real and worth fixing
-(agent friction accept). Say why with --note."#,
-    example: r#"  agent dream friction accept 12 --note "three sessions hit it""#,
-    args: ArgRule::Exact(1),
-    ..Doc::DEFAULT
-};
-
-pub fn friction_accept_def() -> Def {
-    leaf!(FRICTION_ACCEPT, FrictionAcceptArgs, run_dream_friction_accept)
-}
-
-pub fn run_dream_friction_accept(ctx: &Ctx, args: &FrictionAcceptArgs) -> anyhow::Result<()> {
-    let d = own_worker(ctx, "friction accept", DREAMER)?.0;
-    triage_accept(ctx, &d, args)
-}
-
-/// Accepts an open entry for dream d (the accept verb, and an approved
-/// idea).
-pub(crate) fn triage_accept(
-    ctx: &Ctx,
-    d: &Dream,
-    args: &FrictionAcceptArgs,
-) -> anyhow::Result<()> {
-    let f = get_friction(ctx, &args.args[0])?;
-    run_friction_accept(ctx, args)?;
-    record_friction(ctx, d, &[f.id])
+    record_friction_reports(ctx, d, &[id, original])
 }
 
 // `agent dream limitation`
@@ -2966,10 +3015,10 @@ pub(crate) fn triage_accept(
 pub const LIMITATION: Doc = Doc {
     use_line: "limitation \"summary\"",
     short: "File friction about dreaming itself",
-    long: r#"Limitation files a friction entry (kind other) about what got in the way of
+    long: r#"Limitation files a friction report (kind other) about what got in the way of
 dreaming: a verb that was missing, an item that couldn't be read. If the
-summary is close to an open or accepted entry's, it files nothing and
-names that entry. Only a dream's own agent runs it."#,
+summary is close to an open report's, it files nothing and names that report.
+Only a dream's own agent runs it."#,
     example: r#"  agent dream limitation "no way to read a subagent's transcript from the digest""#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
@@ -2992,17 +3041,13 @@ pub fn run_limitation(ctx: &Ctx, args: &LimitationArgs) -> anyhow::Result<()> {
     // first agent, the synthesizer.
     let (d, w) = own_worker(ctx, "limitation", ANY_ROLE)?;
     let summary = args.args[0].trim().to_string();
-    let store = ctx.store()?;
-    let open = store.list_friction(&FrictionFilter {
-        statuses: vec![FRICTION_OPEN.to_string(), FRICTION_ACCEPTED.to_string()],
-        ..Default::default()
-    })?;
+    let open = list_reports_for_dream(ctx, false)?;
     if let Some(f) = similar_friction(&summary, &open).first() {
         return ctx.write_out(&format!(
-            "Not filed: it looks like #{} ({}): {}\n",
+            "Not filed: it looks like {} ({}): {}\n",
             f.id,
-            f.kind,
-            clip(&f.summary, 100)
+            report_kind(f, None),
+            clip(&f.title, 100)
         ));
     }
     let mut detail = args.detail.trim().to_string();
@@ -3010,7 +3055,7 @@ pub fn run_limitation(ctx: &Ctx, args: &LimitationArgs) -> anyhow::Result<()> {
         detail += "\n\n";
     }
     detail += &format!("Filed by dream #{} ({}).", d.id, w.agent);
-    run_friction_add(
+    if let Some(item) = add_report(
         ctx,
         &FrictionAddArgs {
             detail,
@@ -3019,11 +3064,13 @@ pub fn run_limitation(ctx: &Ctx, args: &LimitationArgs) -> anyhow::Result<()> {
             new: true,
             no_command: true,
             practice: String::new(),
+            json: false,
             args: vec![summary],
         },
-    )?;
-    let id = store.last_friction_id()?;
-    record_friction(ctx, &d, &[id])
+    )? {
+        record_friction_reports(ctx, &d, &[&item.id])?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

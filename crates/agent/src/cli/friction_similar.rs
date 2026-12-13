@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::sync::LazyLock;
 
-use agent_store::Friction;
+use agent_bus::TaskItem;
 
 // A summary looks like another if they share at least SIMILAR_MIN_SHARED
 // words and their Dice coefficient (shared words over average word count)
@@ -81,13 +81,13 @@ pub fn command_words(words: &HashSet<String>) -> HashSet<String> {
         .collect()
 }
 
-/// The entries whose summaries look like summary, closest first, at most
+/// The reports whose titles look like summary, closest first, at most
 /// SIMILAR_MAX.
-pub fn similar_friction<'a>(summary: &str, entries: &'a [Friction]) -> Vec<&'a Friction> {
+pub fn similar_friction<'a>(summary: &str, entries: &'a [TaskItem]) -> Vec<&'a TaskItem> {
     let words = summary_words(summary);
-    let mut matches: Vec<(&Friction, f64)> = entries
+    let mut matches: Vec<(&TaskItem, f64)> = entries
         .iter()
-        .map(|f| (f, summary_similarity(&words, &summary_words(&f.summary))))
+        .map(|f| (f, summary_similarity(&words, &summary_words(&f.title))))
         .filter(|(_, score)| *score >= SIMILAR_MIN_SCORE)
         .collect();
     // A stable sort, closest first.

@@ -55,7 +55,7 @@ use agent_wire::{
     CAP_PRACTICE, CAP_ROSTER, CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS,
     CONTROL_EV_BUS, CONTROL_EV_CLOSING, ControlClosingEvent, ControlEvent, ControlHelloData,
     ControlHostResult, ControlOp, ControlRequest, ControlResponse, DEFAULT_VIEW_SESSIONS,
-    DEFAULT_VIEW_USAGE_BUDGET_MS, FrictionResolveRequest, KindedEvent, ManageBackupRequest,
+    DEFAULT_VIEW_USAGE_BUDGET_MS, KindedEvent, ManageBackupRequest,
     ManagePruneRequest, ManageTrackRequest, ManageUntrackRequest, ManageViewRequest,
     OP_FRICTION_RESOLVE, OP_MANAGE_BACKUP, OP_MANAGE_PRUNE, OP_MANAGE_TRACK, OP_MANAGE_UNTRACK,
     OP_OUTBOX_APPENDED, OP_PRACTICE_EDIT, OP_PRACTICE_PROPOSAL_ANSWER, OP_PRACTICE_PROPOSE,
@@ -3486,6 +3486,16 @@ fn dispatch_local_only_response(
             data: None,
         };
     }
+    if rpc == OP_FRICTION_RESOLVE {
+        return ControlResponse {
+            id,
+            ok: false,
+            bus_instance,
+            host_ver,
+            error: super::friction::FRICTION_MOVED_REFUSAL.to_string(),
+            data: None,
+        };
+    }
     let Some(share) = shared.ctx_share.as_ref() else {
         return ControlResponse {
             id,
@@ -3754,38 +3764,7 @@ fn run_local_only_op(
                 .map_err(|e| format!("encoding {OP_MANAGE_UNTRACK} reply: {e}"))?;
             Ok(Some(raw))
         }
-        OP_FRICTION_RESOLVE => {
-            let req: FrictionResolveRequest = if payload_bytes.is_empty() {
-                FrictionResolveRequest::default()
-            } else {
-                serde_json::from_slice(payload_bytes)
-                    .map_err(|e| format!("malformed {OP_FRICTION_RESOLVE} request: {e}"))?
-            };
-            match super::friction::exec_friction_resolve(
-                &qctx,
-                &req,
-                Some((&shared.nc, ctx, &shared.own_host)),
-            ) {
-                Ok(resp) => {
-                    if !req.linked || !resp.peers.is_empty() {
-                        shared.rpc.invalidate_manage_cache();
-                    }
-                    let raw = serde_json::value::to_raw_value(&resp)
-                        .map_err(|e| format!("encoding {OP_FRICTION_RESOLVE} reply: {e}"))?;
-                    Ok(Some(raw))
-                }
-                Err(super::friction::FrictionResolveError::Partial { err, mut response }) => {
-                    shared.rpc.invalidate_manage_cache();
-                    let message = format!("{err:#}");
-                    response.error = message.clone();
-                    let data = serde_json::value::to_raw_value(&response).ok();
-                    Err(LocalOpError { message, data })
-                }
-                Err(super::friction::FrictionResolveError::Fatal(err)) => {
-                    Err(format!("{err:#}").into())
-                }
-            }
-        }
+        OP_FRICTION_RESOLVE => Err(super::friction::FRICTION_MOVED_REFUSAL.to_string().into()),
         OP_PRACTICE_EDIT => {
             let slice = if payload_bytes.is_empty() {
                 b"{}".as_slice()
@@ -8119,47 +8098,14 @@ mod tests {
     }
 
     #[test]
-    fn control_sock_friction_resolve_resolves_local_and_propagates_to_linked_peer() {
+    fn control_sock_friction_resolve_is_refused_with_moved_message() {
         let busd = require_busd();
-        let (hub, leaf) = start_two_node_pair(busd);
+        let node = ControlTestNode::start_single("hub", busd);
 
-        // Seed a local friction entry on hub linked to #9@laptop.
-        let now = agent_store::Time::now();
-        let mut f = agent_store::Friction {
-            uid: "hub-f001".into(),
-            host: "hub".into(),
-            filed_by: "user".into(),
-            cwd: "/tmp".into(),
-            build: "dev".into(),
-            created_at: now,
-            updated_at: now,
-            kind: "bug".into(),
-            summary: "local friction with peer link".into(),
-            status: agent_store::FRICTION_OPEN.into(),
-            votes: 1,
-            ..Default::default()
-        };
-        hub.store.add_friction(&mut f).unwrap();
-        let mut link = agent_store::FrictionLink {
-            friction_id: f.id,
-            peer_host: "laptop".into(),
-            peer_id: 9,
-            peer_uid: "laptop-f009".into(),
-            linked_by: "user".into(),
-            linked_at: now,
-            confirmed_at: now,
-            peer_status: agent_store::FRICTION_OPEN.into(),
-            peer_summary: "same bug on laptop".into(),
-            peer_votes: 1,
-            peer_checked_at: now,
-            ..Default::default()
-        };
-        hub.store.add_friction_link(&mut link).unwrap();
-
-        let sock_path = control_socket_path(&hub.bus_dir);
-        let lock_path = control_lock_path(&hub.bus_dir);
-        let mut cfg = hub.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES);
-        cfg.ctx_share = Some(node_ctx_share(&hub));
+        let sock_path = control_socket_path(&node.bus_dir);
+        let lock_path = control_lock_path(&node.bus_dir);
+        let mut cfg = node.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES);
+        cfg.ctx_share = Some(node_ctx_share(&node));
         let mut srv = ControlServer::start_with_lock(&sock_path, Some(&lock_path), cfg).unwrap();
 
         let (mut w, mut r) = connect_client(&sock_path);
@@ -8167,80 +8113,19 @@ mod tests {
             &mut w,
             &ControlRequest {
                 id: 1,
-                op: ControlOp::EventsSubscribe {
-                    hosts: vec!["hub".into()],
-                },
-            },
-        );
-        let sub_resp = read_response(&mut r, "events_subscribe");
-        assert!(sub_resp.ok);
-        let ver0 = sub_resp.host_ver;
-
-        // Resolve over hub's control.sock (with bus_connect forbidden): must
-        // resolve locally AND propagate over borrowed nc to laptop#9.
-        send_req(
-            &mut w,
-            &ControlRequest {
-                id: 2,
                 op: ControlOp::Rpc {
                     target: String::new(),
                     rpc: OP_FRICTION_RESOLVE.into(),
                     payload: Some(serde_json::json!({
-                        "id": f.id,
-                        "note": "fixed in stage 5c",
+                        "id": 1,
+                        "note": "fixed",
                     })),
                 },
             },
         );
-        let mut res_resp: Option<ControlResponse> = None;
-        let mut res_ev: Option<ControlEvent> = None;
-        while res_resp.is_none() || res_ev.is_none() {
-            let v = read_json(&mut r, "friction_resolve resp/event");
-            if v.get("ev").and_then(|x| x.as_str()) == Some(CONTROL_EV_BUS) {
-                let ev: ControlEvent = serde_json::from_value(v).unwrap();
-                if matches!(&ev.event, KindedEvent::Changed(c) if c.what == CHANGED_FRICTION)
-                    && ev.host_ver > ver0
-                {
-                    res_ev = Some(ev);
-                }
-            } else if v.get("id").and_then(|x| x.as_u64()) == Some(2) {
-                res_resp = Some(serde_json::from_value(v).unwrap());
-            }
-        }
-        let resp = res_resp.unwrap();
-        assert!(resp.ok, "{resp:?}");
-        let fr: agent_wire::FrictionResolveResponse =
-            serde_json::from_str(resp.data.unwrap().get()).unwrap();
-        assert_eq!(fr.entry.id, f.id);
-        assert_eq!(fr.entry.status, agent_store::FRICTION_RESOLVED);
-        assert_eq!(fr.entry.resolution, "fixed in stage 5c");
-        assert_eq!(fr.entry.resolved_by, "user");
-        assert_eq!(
-            fr.peers,
-            vec![agent_wire::FrictionPeerResult {
-                host: "laptop".into(),
-                id: 9,
-                outcome: agent_wire::FrictionPeerOutcome::Resolved,
-                detail: String::new(),
-            }]
-        );
-        assert!(fr.left.is_empty(), "expected no left peers: {:?}", fr.left);
-        assert!(fr.error.is_empty());
-        assert!(
-            fr.output.contains("Resolved #9@laptop too."),
-            "linked peer resolution missing from output: {}",
-            fr.output
-        );
-        assert_eq!(
-            leaf.handler.friction_resolves.load(Ordering::SeqCst),
-            1,
-            "linked peer must receive FRICTION_RESOLVE over live bus"
-        );
-        assert!(res_ev.unwrap().host_ver > ver0);
-
-        let stored = hub.store.get_friction(f.id).unwrap().unwrap();
-        assert_eq!(stored.status, agent_store::FRICTION_RESOLVED);
-        assert_eq!(stored.resolved_by, "user");
+        let resp = read_response(&mut r, "friction_resolve refusal");
+        assert!(!resp.ok, "{resp:?}");
+        assert_eq!(resp.error, super::super::friction::FRICTION_MOVED_REFUSAL);
 
         drop(w);
         drop(r);
@@ -8339,319 +8224,7 @@ mod tests {
         srv.stop();
     }
 
-    #[test]
-    fn control_sock_friction_resolve_edge_cases_peer_down_linked_retry_and_partial_error() {
-        let busd = require_busd();
-        let hub_dir = short_tempdir();
-        let hub_bus = hub_dir.path().join("bus");
-        std::fs::create_dir_all(&hub_bus).unwrap();
-        std::fs::set_permissions(&hub_bus, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let leaf_dir = short_tempdir();
-        let leaf_bus = leaf_dir.path().join("bus");
-        std::fs::create_dir_all(&leaf_bus).unwrap();
-        std::fs::set_permissions(&leaf_bus, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-        let hub_id = init_identity(&hub_bus, "hub").unwrap();
-        let leaf_id = init_identity(&leaf_bus, "laptop").unwrap();
-        trust_peer(&hub_bus, leaf_id.public_bundle("")).unwrap();
-
-        let hub_d = start_daemon(DaemonConfig {
-            dir: hub_bus.clone(),
-            host: "hub".into(),
-            leaf_listen: "127.0.0.1:0".into(),
-            remote_ops: None,
-            busd_path: Some(busd.clone()),
-        })
-        .unwrap();
-        let hub_leaf_addr = hub_d.leaf_addr().to_string();
-        let hub = ControlTestNode::finish(hub_dir, hub_bus, hub_d, "hub", ALL_OPS, false);
-
-        let now = agent_store::Time::now();
-        let seed_entry = |uid: &str, summary: &str, with_laptop_link: bool| -> i64 {
-            let mut f = agent_store::Friction {
-                uid: uid.into(),
-                host: "hub".into(),
-                filed_by: "user".into(),
-                cwd: "/tmp".into(),
-                build: "dev".into(),
-                created_at: now,
-                updated_at: now,
-                kind: "bug".into(),
-                summary: summary.into(),
-                status: agent_store::FRICTION_OPEN.into(),
-                votes: 1,
-                ..Default::default()
-            };
-            hub.store.add_friction(&mut f).unwrap();
-            if with_laptop_link {
-                let mut link = agent_store::FrictionLink {
-                    friction_id: f.id,
-                    peer_host: "laptop".into(),
-                    peer_id: 9,
-                    peer_uid: "laptop-f009".into(),
-                    linked_by: "user".into(),
-                    linked_at: now,
-                    confirmed_at: now,
-                    peer_status: agent_store::FRICTION_OPEN.into(),
-                    peer_summary: "same bug on laptop".into(),
-                    peer_votes: 1,
-                    peer_checked_at: now,
-                    ..Default::default()
-                };
-                hub.store.add_friction_link(&mut link).unwrap();
-            }
-            f.id
-        };
-
-        let id_only = seed_entry("hub-f101", "only local", true);
-        let id_wontfix = seed_entry("hub-f102", "wontfix item", false);
-        let id_partial = seed_entry("hub-f103", "partial propagation error", true);
-        let id_retry = seed_entry("hub-f104", "peer down then retry", true);
-
-        let sock_path = control_socket_path(&hub.bus_dir);
-        let lock_path = control_lock_path(&hub.bus_dir);
-        let mut cfg = hub.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES);
-        cfg.ctx_share = Some(node_ctx_share(&hub));
-        let mut srv = ControlServer::start_with_lock(&sock_path, Some(&lock_path), cfg).unwrap();
-
-        let (mut w, mut r) = connect_client(&sock_path);
-
-        // 1. L7: empty note is refused.
-        send_req(
-            &mut w,
-            &ControlRequest {
-                id: 1,
-                op: ControlOp::Rpc {
-                    target: String::new(),
-                    rpc: OP_FRICTION_RESOLVE.into(),
-                    payload: Some(serde_json::json!({"id": id_only, "note": "   "})),
-                },
-            },
-        );
-        let resp = read_response(&mut r, "empty note");
-        assert!(!resp.ok);
-        assert!(resp.error.contains("--note"), "{}", resp.error);
-
-        // 2. L7: `only: true` resolves locally without contacting linked peers.
-        send_req(
-            &mut w,
-            &ControlRequest {
-                id: 2,
-                op: ControlOp::Rpc {
-                    target: String::new(),
-                    rpc: OP_FRICTION_RESOLVE.into(),
-                    payload: Some(serde_json::json!({
-                        "id": id_only,
-                        "note": "local only",
-                        "only": true
-                    })),
-                },
-            },
-        );
-        let resp = read_response(&mut r, "only: true");
-        assert!(resp.ok, "{resp:?}");
-        let fr: agent_wire::FrictionResolveResponse =
-            serde_json::from_str(resp.data.unwrap().get()).unwrap();
-        assert_eq!(fr.entry.status, agent_store::FRICTION_RESOLVED);
-        assert!(fr.peers.is_empty());
-        assert!(fr.left.is_empty());
-
-        // 3. L7: already closed entry is refused.
-        send_req(
-            &mut w,
-            &ControlRequest {
-                id: 3,
-                op: ControlOp::Rpc {
-                    target: String::new(),
-                    rpc: OP_FRICTION_RESOLVE.into(),
-                    payload: Some(serde_json::json!({"id": id_only, "note": "again"})),
-                },
-            },
-        );
-        let resp = read_response(&mut r, "already closed");
-        assert!(!resp.ok);
-        assert!(resp.error.contains("already closed"), "{}", resp.error);
-
-        // 4. L7: `wontfix: true` closes as wontfix.
-        send_req(
-            &mut w,
-            &ControlRequest {
-                id: 4,
-                op: ControlOp::Rpc {
-                    target: String::new(),
-                    rpc: OP_FRICTION_RESOLVE.into(),
-                    payload: Some(serde_json::json!({
-                        "id": id_wontfix,
-                        "note": "not a bug",
-                        "wontfix": true
-                    })),
-                },
-            },
-        );
-        let resp = read_response(&mut r, "wontfix");
-        assert!(resp.ok, "{resp:?}");
-        let fr: agent_wire::FrictionResolveResponse =
-            serde_json::from_str(resp.data.unwrap().get()).unwrap();
-        assert_eq!(fr.entry.status, agent_store::FRICTION_WONTFIX);
-        assert!(fr.output.contains("as wontfix"), "{}", fr.output);
-
-        // 5. L1: propagation error after local resolve returns ok: false + error
-        //    AND data carrying the partial structured FrictionResolveResponse.
-        super::super::friction_links::set_resolve_linked_test_err(Some(
-            "simulated propagation failure".into(),
-        ));
-        send_req(
-            &mut w,
-            &ControlRequest {
-                id: 5,
-                op: ControlOp::Rpc {
-                    target: String::new(),
-                    rpc: OP_FRICTION_RESOLVE.into(),
-                    payload: Some(serde_json::json!({
-                        "id": id_partial,
-                        "note": "fixed locally before failure"
-                    })),
-                },
-            },
-        );
-        let resp = read_response(&mut r, "partial propagation error");
-        assert!(!resp.ok, "propagation error must set ok: false");
-        assert!(
-            resp.error.contains("simulated propagation failure"),
-            "{}",
-            resp.error
-        );
-        let partial: agent_wire::FrictionResolveResponse =
-            serde_json::from_str(resp.data.expect("partial data must be preserved").get()).unwrap();
-        assert_eq!(partial.entry.id, id_partial);
-        assert_eq!(partial.entry.status, agent_store::FRICTION_RESOLVED);
-        assert!(partial.error.contains("simulated propagation failure"));
-        assert!(partial.output.contains("Resolved friction #"));
-        assert_eq!(
-            hub.store.get_friction(id_partial).unwrap().unwrap().status,
-            agent_store::FRICTION_RESOLVED
-        );
-
-        // 6. M2: peer down -> returns Unreachable in `peers` and peer in `left`.
-        send_req(
-            &mut w,
-            &ControlRequest {
-                id: 6,
-                op: ControlOp::Rpc {
-                    target: String::new(),
-                    rpc: OP_FRICTION_RESOLVE.into(),
-                    payload: Some(serde_json::json!({
-                        "id": id_retry,
-                        "note": "fixed while laptop offline"
-                    })),
-                },
-            },
-        );
-        let resp = read_response(&mut r, "peer down resolve");
-        assert!(resp.ok, "{resp:?}");
-        let fr: agent_wire::FrictionResolveResponse =
-            serde_json::from_str(resp.data.unwrap().get()).unwrap();
-        assert_eq!(fr.entry.status, agent_store::FRICTION_RESOLVED);
-        assert_eq!(fr.peers.len(), 1);
-        assert_eq!(fr.peers[0].host, "laptop");
-        assert_eq!(fr.peers[0].id, 9);
-        assert_eq!(
-            fr.peers[0].outcome,
-            agent_wire::FrictionPeerOutcome::Unreachable
-        );
-        assert_eq!(
-            fr.left,
-            vec![agent_wire::FrictionRef {
-                host: "laptop".into(),
-                id: 9,
-                uid: "laptop-f009".into(),
-            }]
-        );
-
-        // `linked: true` with note is rejected.
-        send_req(
-            &mut w,
-            &ControlRequest {
-                id: 7,
-                op: ControlOp::Rpc {
-                    target: String::new(),
-                    rpc: OP_FRICTION_RESOLVE.into(),
-                    payload: Some(serde_json::json!({
-                        "id": id_retry,
-                        "note": "not allowed",
-                        "linked": true
-                    })),
-                },
-            },
-        );
-        let resp = read_response(&mut r, "linked with note");
-        assert!(!resp.ok);
-        assert!(resp.error.contains("--linked"), "{}", resp.error);
-
-        // Now bring `laptop` online and wait deterministically for its OP_FRICTION
-        // queryable to reach `hub`.
-        trust_peer(
-            &leaf_bus,
-            hub_id.public_bundle(&format!("tls://{hub_leaf_addr}")),
-        )
-        .unwrap();
-        let leaf_d = start_daemon(DaemonConfig {
-            dir: leaf_bus.clone(),
-            host: "laptop".into(),
-            leaf_listen: String::new(),
-            remote_ops: None,
-            busd_path: Some(busd),
-        })
-        .unwrap();
-        let leaf = ControlTestNode::finish(leaf_dir, leaf_bus, leaf_d, "laptop", ALL_OPS, true);
-        hub.nc
-            .wait_queryable(
-                &agent_bus::subject_rpc_from("laptop", agent_wire::OP_FRICTION, "hub"),
-                TEST_TIMEOUT,
-            )
-            .expect("laptop friction queryable on hub");
-
-        // Retry with `linked: true` -> resolves laptop#9 and clears `left`.
-        send_req(
-            &mut w,
-            &ControlRequest {
-                id: 8,
-                op: ControlOp::Rpc {
-                    target: String::new(),
-                    rpc: OP_FRICTION_RESOLVE.into(),
-                    payload: Some(serde_json::json!({
-                        "id": id_retry,
-                        "linked": true
-                    })),
-                },
-            },
-        );
-        let resp = read_response(&mut r, "linked retry");
-        assert!(resp.ok, "{resp:?}");
-        let fr: agent_wire::FrictionResolveResponse =
-            serde_json::from_str(resp.data.unwrap().get()).unwrap();
-        assert_eq!(fr.entry.id, id_retry);
-        assert_eq!(
-            fr.peers,
-            vec![agent_wire::FrictionPeerResult {
-                host: "laptop".into(),
-                id: 9,
-                outcome: agent_wire::FrictionPeerOutcome::Resolved,
-                detail: String::new(),
-            }]
-        );
-        assert!(
-            fr.left.is_empty(),
-            "left must be empty after retry: {:?}",
-            fr.left
-        );
-        assert_eq!(leaf.handler.friction_resolves.load(Ordering::SeqCst), 1);
-
-        drop(w);
-        drop(r);
-        srv.stop();
-    }
 
     #[test]
     fn control_sock_events_unsubscribe_stops_events_preserves_focus_and_allows_resubscribe() {

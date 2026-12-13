@@ -1,26 +1,40 @@
-//! Go: internal/cli/friction_test.go.
+//! Tests for `agent friction` over schema-v3 `OP_TASKS` and the local outbox.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use agent_store::{CommandRecord, Friction, Time};
+use agent_bus::{
+    OutboxAction, TaskDetail, TaskItem, TaskKind, TaskNoteKind, TaskOutcome, TaskState,
+};
+use agent_store::task_items::{NewTaskItem, TaskItemFilter};
+use agent_store::{CommandRecord, LegacyImportInput, Time};
 use agent_termd::testing::EnvGuard;
 use chrono::TimeDelta;
 
 use super::friction_similar::{SIMILAR_MIN_SCORE, summary_similarity, summary_words};
 use super::*;
+use crate::cli::bus_identity::{BusSettings, save_bus_settings};
 use crate::cli::exit::exit_code;
 use crate::cli::root::execute_ctx;
-use crate::cli::testenv::{TestEnv, test_config};
+use crate::cli::testenv::{NoTerm, TestEnv, test_config};
 
-/// A CLI on host with a store of its own, as a test runs it (Go: setupStore,
-/// or a frictionHost's cfg and store).
+/// A CLI host configured as either a local hub task store or an offline leaf.
 pub struct Host {
     pub env: TestEnv,
 }
 
 impl Host {
+    /// Local hub host (task store enabled in saved bus settings, bus down).
     pub fn new(host: &str) -> Host {
+        Self::with_mode(host, true)
+    }
+
+    /// Offline leaf host (does not hold task store, bus down -> unreachable).
+    pub fn leaf(host: &str) -> Host {
+        Self::with_mode(host, false)
+    }
+
+    fn with_mode(host: &str, holds_task_store: bool) -> Host {
         let mut env = TestEnv::new();
         let mut cfg = test_config(env.dir.path());
         cfg.host = host.to_string();
@@ -30,13 +44,30 @@ impl Host {
         ctx.base_cfg = Some(cfg.clone());
         ctx.set_cfg(cfg);
         ctx.set_store(store);
-        // The caller is AGENT_NAME's, whatever processes this test runs under.
+        ctx.set_termd(Arc::new(NoTerm));
         ctx.set_caller_chain(|| Ok(Vec::new()));
+        ctx.set_bus_connect(|| Err(anyhow::Error::new(agent_bus::ErrNoBus)));
         env.ctx = ctx;
+
+        if holds_task_store {
+            std::fs::create_dir_all(env.ctx.cfg().bus_dir()).unwrap();
+            save_bus_settings(
+                &env.ctx,
+                &BusSettings {
+                    listen: "127.0.0.1:7422".into(),
+                    remote_ops: agent_bus::DEFAULT_REMOTE_OPS
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect(),
+                    task_store: None,
+                    non_agent_namespaces: None,
+                },
+            )
+            .unwrap();
+        }
         Host { env }
     }
 
-    /// Runs "agent args..." here: its stdout, and its error (Go: runAgent).
     pub fn on(&mut self, args: &[&str]) -> (String, anyhow::Result<()>) {
         self.env.out.clear();
         self.env.ctx.hinted.store(false, Ordering::Relaxed);
@@ -45,7 +76,6 @@ impl Host {
         (self.env.take_out(), res)
     }
 
-    /// on, which must succeed (Go: mustRun).
     pub fn must(&mut self, args: &[&str]) -> String {
         let (out, res) = self.on(args);
         if let Err(e) = res {
@@ -58,7 +88,6 @@ impl Host {
         out
     }
 
-    /// The error of on, which must fail.
     pub fn err(&mut self, args: &[&str]) -> String {
         match self.on(args).1 {
             Ok(()) => panic!("agent {}: no error", args.join(" ")),
@@ -66,32 +95,22 @@ impl Host {
         }
     }
 
-    pub fn entry(&self, id: i64) -> Friction {
-        self.env
-            .store()
-            .get_friction(id)
-            .unwrap()
-            .unwrap_or_else(|| panic!("on {}: no #{id}", self.env.cfg.host))
-    }
-
     pub fn stderr(&self) -> String {
         self.env.err.contents()
     }
 }
 
-/// Holds the environment lock with AGENT_NAME set to name ("" unsets it)
-/// (Go: t.Setenv("AGENT_NAME", ...)).
+/// Holds the environment lock with AGENT_NAME set to `name` (`""` unsets it)
+/// and clears `CLAUDECODE` / `AI_AGENT` for hermeticity.
 pub fn agent_name(name: &str) -> EnvGuard {
-    // Isolated first: isolate's first run takes this lock too, so a test
-    // holding it while another test's isolate waits for it would deadlock.
     crate::cli::testenv::isolate();
     let mut g = EnvGuard::lock();
     g.set("AGENT_NAME", name);
+    g.set("CLAUDECODE", "");
+    g.set("AI_AGENT", "");
     g
 }
 
-/// Records a failed command by agent ("" for a person, in this directory)
-/// (Go: logFailure).
 fn log_failure(h: &Host, agent: &str, args: &[&str]) {
     let cwd = if agent.is_empty() {
         agent_base::gostd::os::getwd().unwrap()
@@ -114,8 +133,6 @@ fn log_failure(h: &Host, agent: &str, args: &[&str]) {
 
 #[test]
 fn summary_similarity_with_help() {
-    // "help" is one of the root's commands, but no command word: summaries
-    // that name only help aren't about the same command.
     let score = summary_similarity(
         &summary_words("help for wait is confusing"),
         &summary_words("help for send is confusing"),
@@ -124,7 +141,67 @@ fn summary_similarity_with_help() {
 }
 
 #[test]
-fn friction_add() {
+fn parse_friction_id_cases() {
+    let _env = agent_name("");
+    let h = Host::new("workstation");
+    let bus_dir_str = h.env.ctx.cfg().bus_dir();
+    let bus_dir = bus_dir_str.as_str();
+
+    // Bare number and #number always map to friction:<this host>#<n>, never tN.
+    let p = parse_friction_id_with_host(bus_dir, "workstation", "150").unwrap();
+    assert_eq!(p.wire_id, "friction:workstation#150");
+    assert_eq!(p.legacy_friction, Some(("workstation".into(), 150)));
+
+    let p = parse_friction_id_with_host(bus_dir, "workstation", "#42").unwrap();
+    assert_eq!(p.wire_id, "friction:workstation#42");
+    assert_eq!(p.legacy_friction, Some(("workstation".into(), 42)));
+
+    // Remote legacy N@HOST and #N@HOST.
+    let p = parse_friction_id_with_host(bus_dir, "workstation", "13@laptop-2").unwrap();
+    assert_eq!(p.wire_id, "friction:laptop-2#13");
+    assert_eq!(p.legacy_friction, Some(("laptop-2".into(), 13)));
+
+    let p = parse_friction_id_with_host(bus_dir, "workstation", "#2@laptop-2").unwrap();
+    assert_eq!(p.wire_id, "friction:laptop-2#2");
+    assert_eq!(p.legacy_friction, Some(("laptop-2".into(), 2)));
+
+    // This host in any case canonicalizes to local_host.
+    let p = parse_friction_id_with_host(bus_dir, "workstation", "1@WORKSTATION").unwrap();
+    assert_eq!(p.wire_id, "friction:workstation#1");
+    assert_eq!(p.legacy_friction, Some(("workstation".into(), 1)));
+
+    // Short and canonical task report ids pass straight through.
+    let p = parse_friction_id_with_host(bus_dir, "workstation", "t301").unwrap();
+    assert_eq!(p.wire_id, "t301");
+    assert_eq!(p.legacy_friction, None);
+
+    let p = parse_friction_id_with_host(bus_dir, "workstation", "workstation-t301").unwrap();
+    assert_eq!(p.wire_id, "workstation-t301");
+    assert_eq!(p.legacy_friction, None);
+
+    // Explicit legacy ref.
+    let p = parse_friction_id_with_host(bus_dir, "workstation", "friction:laptop-2#9").unwrap();
+    assert_eq!(p.wire_id, "friction:laptop-2#9");
+    assert_eq!(p.legacy_friction, Some(("laptop-2".into(), 9)));
+
+    // Invalid host in N@HOST (moved from friction_links_test).
+    let err = format!(
+        "{:#}",
+        parse_friction_id_with_host(bus_dir, "workstation", "1@h.1").unwrap_err()
+    );
+    assert!(err.contains("invalid host name"), "{err}");
+
+    // Bad ids rejected cleanly.
+    for bad in ["", "twelve", "0", "#0", "-1", "t0", "t01", "0@laptop-2"] {
+        assert!(
+            parse_friction_id_with_host(bus_dir, "workstation", bad).is_err(),
+            "expected {bad:?} to be rejected"
+        );
+    }
+}
+
+#[test]
+fn friction_add_over_hub_and_similarity_exit_3() {
     let _env = agent_name("lead");
     let mut h = Host::new("local");
 
@@ -137,21 +214,18 @@ fn friction_add() {
         "--detail",
         " more ",
     ]);
-    assert_eq!(out, "Filed friction #1 (error).\n");
-    let f = h.entry(1);
-    assert!(
-        f.filed_by == "lead"
-            && f.kind == "error"
-            && f.detail == "more"
-            && f.status == "open"
-            && f.host == "local"
-            && !f.build.is_empty()
-            && f.uid.starts_with("local-")
-            && f.uid.len() == "local-".len() + 12
-            && f.command.is_none(),
-        "filed {f:?}"
-    );
+    assert_eq!(out, "Filed report local-t1 (error).\n");
 
+    let row = h.env.store().get_task_item("local-t1").unwrap().unwrap();
+    assert_eq!(row.kind, "report");
+    assert_eq!(row.source, "rmuxai");
+    assert_eq!(row.origin_host, "local");
+    assert_eq!(row.created_by, "lead@local");
+    assert_eq!(row.state, "open");
+    assert_eq!(parse_report_body(&row.body), (Some("error"), None, "more"));
+    assert!(row.error_signature.is_empty());
+
+    // Similar open report exits 3 without filing.
     let (out, res) = h.on(&[
         "friction",
         "add",
@@ -160,20 +234,24 @@ fn friction_add() {
     let err = res.expect_err("a similar summary was filed");
     let msg = format!("{err:#}");
     assert_eq!(exit_code(&err), FRICTION_SIMILAR_EXIT_CODE, "{msg}");
-    assert!(msg.contains("agent friction +1 1") && msg.contains("--new"), "{msg}");
-    assert!(out.contains("#1 error +0 wait --timeout"), "printed {out:?}");
+    assert!(
+        msg.contains("agent friction +1 local-t1") && msg.contains("--new"),
+        "{msg}"
+    );
+    assert!(out.contains("local-t1 error wait --timeout"), "printed {out:?}");
 
+    // --new overrides similarity refusal.
     let out = h.must(&[
         "friction",
         "add",
         "wait timeout doesn't say the last status it saw",
         "--new",
     ]);
-    assert_eq!(out, "Filed friction #2 (other).\n");
+    assert_eq!(out, "Filed report local-t2 (other).\n");
 
-    // The kinds new in the Rust build.
+    // All newer kinds are accepted.
     for kind in ["brief", "handover", "skill"] {
-        let summary = format!("a {kind} entry, number {kind}");
+        let summary = format!("a {kind} report, number {kind}");
         let out = h.must(&["friction", "add", &summary, "--kind", kind, "--new"]);
         assert!(out.ends_with(&format!("({kind}).\n")), "{out}");
     }
@@ -186,7 +264,16 @@ fn friction_add() {
     ] {
         h.err(args);
     }
-    assert_eq!(h.env.store().last_friction_id().unwrap(), 5, "refused adds filed entries");
+    let items = h
+        .env
+        .store()
+        .list_task_items(&TaskItemFilter {
+            kind: "report".into(),
+            all: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(items.len(), 5, "refused adds filed entries");
     assert_eq!(
         h.err(&["friction", "add", "x", "--kind", "skil"]),
         r#"unknown kind "skil"; did you mean skill? (want other, help, error, missing, bug, docs, brief, handover, skill)"#
@@ -207,208 +294,468 @@ fn friction_add_kind_help_lists_the_kinds() {
 }
 
 #[test]
-fn friction_attaches_the_last_failed_command() {
+fn friction_attaches_last_failed_command_into_error_signature() {
     let mut env = agent_name("lead");
     let mut h = Host::new("local");
     log_failure(&h, "lead", &["wait", "helper", "--for", "idel"]);
-    log_failure(&h, "other", &["send", "x", "hi"]); // someone else's
-    log_failure(&h, "lead", &["friction", "add", "something"]); // friction's own refusal
+    log_failure(&h, "other", &["send", "x", "hi"]);
+    log_failure(&h, "lead", &["friction", "add", "something"]);
 
     let out = h.must(&["friction", "add", "wait --for takes no typos"]);
     assert_eq!(
         out,
-        "Filed friction #1 (other), with your failed command from just now: agent wait helper --for idel (exit 1).\n"
+        "Filed report local-t1 (other), with your failed command from just now: agent wait helper --for idel (exit 1).\n"
     );
-    let f = h.entry(1);
-    let c = f.command.expect("an attached command");
-    assert_eq!(c.args.join(" "), "wait helper --for idel");
-    assert_eq!(c.error, "it failed");
+    let row = h.env.store().get_task_item("local-t1").unwrap().unwrap();
+    let attached = parse_attached_command(&row.error_signature).expect("attached command JSON");
+    assert_eq!(attached.args.join(" "), "wait helper --for idel");
+    assert_eq!(attached.error, "it failed");
 
-    let out = h.must(&["friction", "+1", "1", "--no-command"]);
-    assert_eq!(out, "Voted on friction #1 (other, now +1).\n");
+    let out = h.must(&["friction", "+1", "local-t1", "--no-command"]);
+    assert_eq!(out, "Voted on report local-t1 (now +1).\n");
 
-    // A person's failures count from the same directory only.
+    // Person's failures attach from the same cwd only.
     env.set("AGENT_NAME", "");
-    let out = h.must(&["friction", "+1", "#1", "me too"]);
-    assert_eq!(out, "Voted on friction #1 (other, now +2).\n", "want nothing attached");
+    let out = h.must(&["friction", "+1", "local-t1", "me too"]);
+    assert_eq!(out, "Voted on report local-t1 (now +2).\n");
+
     log_failure(&h, "", &["list", "--host", "nowhere"]);
-    let out = h.must(&["friction", "+1", "1"]);
+    let out = h.must(&["friction", "+1", "local-t1"]);
     assert!(
         out.contains("agent list --host nowhere (exit 1)"),
-        "person's +1 printed {out:?}, want their failure from this directory attached"
+        "person's +1 printed {out:?}"
     );
-    let votes = h.env.store().list_friction_votes(1).unwrap();
-    assert_eq!(votes.len(), 3);
-    assert_eq!(votes[1].voter, "user");
-    assert_eq!(votes[1].note, "me too");
+
+    // Show renders attached command and votes.
+    let shown = h.must(&["friction", "show", "local-t1"]);
+    assert!(shown.contains("Command: agent wait helper --for idel"), "{shown}");
+    assert!(shown.contains("+3 (v1)"), "{shown}");
+    assert!(shown.contains("Votes:\n"), "{shown}");
+    assert!(shown.contains("me too"), "{shown}");
+    assert!(shown.contains("agent list --host nowhere"), "{shown}");
+
+    let detail: TaskDetail =
+        serde_json::from_str(&h.must(&["friction", "show", "local-t1", "--json"])).unwrap();
+    let vote_notes: Vec<_> = detail
+        .notes
+        .iter()
+        .filter(|n| n.kind == TaskNoteKind::Vote)
+        .collect();
+    assert_eq!(vote_notes.len(), 3);
+    assert_eq!(vote_notes[1].author, "person@local");
+    assert_eq!(vote_notes[1].body, "me too");
 }
 
 #[test]
-fn friction_lifecycle() {
-    let _env = agent_name("");
+fn friction_vote_redirects_duplicate_and_checks_if_version() {
+    let _env = agent_name("lead");
     let mut h = Host::new("local");
+
+    h.must(&["friction", "add", "original problem", "--kind", "bug"]);
+    h.must(&["friction", "add", "duplicate problem", "--new"]);
+
+    // Link local-t2 -> duplicate of local-t1 and close local-t2 via outbox import/SQL
+    // (direct link + state so this test doesn't depend on lane A's tasks_done).
+    h.env
+        .store()
+        .apply_outbox_import_legacy(&LegacyImportInput {
+            store_host: "local".into(),
+            idem_key: "friction:dup-seed".into(),
+            legacy_ref: "friction:local#99".into(),
+            title: "imported dup".into(),
+            body: String::new(),
+            state: "done".into(),
+            outcome: "duplicate".into(),
+            resolution: "same as local-t1".into(),
+            source: "rmuxai".into(),
+            owner: String::new(),
+            claim_host: String::new(),
+            claim_agent: String::new(),
+            claimed_at: None,
+            error_signature: String::new(),
+            origin_host: "local".into(),
+            created_by: "lead@local".into(),
+            created_at: Time::now(),
+            updated_at: Time::now(),
+            closed_at: Some(Time::now()),
+            import_note_author: "lead@local".into(),
+            import_note_body: "imported".into(),
+            import_note_meta: Default::default(),
+            votes: vec![],
+        })
+        .unwrap();
+    // Link local-t3 as duplicate of local-t4 using the store helper.
+    h.env
+        .store()
+        .apply_outbox_import_legacy(&LegacyImportInput {
+            store_host: "local".into(),
+            idem_key: "friction:orig-seed".into(),
+            legacy_ref: "friction:local#98".into(),
+            title: "imported orig".into(),
+            body: String::new(),
+            state: "open".into(),
+            outcome: String::new(),
+            resolution: String::new(),
+            source: "rmuxai".into(),
+            owner: String::new(),
+            claim_host: String::new(),
+            claim_agent: String::new(),
+            claimed_at: None,
+            error_signature: String::new(),
+            origin_host: "local".into(),
+            created_by: "lead@local".into(),
+            created_at: Time::now(),
+            updated_at: Time::now(),
+            closed_at: None,
+            import_note_author: "lead@local".into(),
+            import_note_body: "imported".into(),
+            import_note_meta: Default::default(),
+            votes: vec![],
+        })
+        .unwrap();
+    assert!(
+        h.env
+            .store()
+            .link_legacy_duplicate_by_idem_key("local-t3", "friction:orig-seed", &Time::now())
+            .unwrap()
+            .is_some()
+    );
+
+    // Voting on duplicate local-t3 redirects to local-t4.
+    let out = h.must(&["friction", "+1", "local-t3", "same here"]);
+    assert_eq!(
+        out,
+        "Voted on report local-t4 (now +1; local-t3 is a duplicate of it).\n"
+    );
+
+    // Wrong --if-version fails without recording a vote.
+    let before = h
+        .env
+        .store()
+        .list_report_vote_counts()
+        .unwrap()
+        .get("local-t4")
+        .copied()
+        .unwrap_or(0);
+    let err = h.err(&["friction", "+1", "local-t4", "--if-version", "99"]);
+    assert!(err.contains("version"), "{err}");
+    let after = h
+        .env
+        .store()
+        .list_report_vote_counts()
+        .unwrap()
+        .get("local-t4")
+        .copied()
+        .unwrap_or(0);
+    assert_eq!(after, before);
+
+    // Matching --if-version succeeds.
+    let out = h.must(&["friction", "+1", "local-t4", "--if-version", "1"]);
+    assert_eq!(out, "Voted on report local-t4 (now +2).\n");
+}
+
+#[test]
+fn friction_list_host_filters_not_found_and_export() {
+    let _env = agent_name("lead");
+    let mut h = Host::new("local");
+
+    // Empty box prints guidance + hint.
+    assert_eq!(
+        h.must(&["friction", "list"]),
+        "No friction reports filed yet.\n"
+    );
+    assert!(
+        h.stderr()
+            .starts_with(r#"hint: if agent gets in your way, file it: agent friction add "what happened""#),
+        "stderr = {:?}",
+        h.stderr()
+    );
+
+    // Seed reports from two origin_hosts (local and laptop-2).
     h.must(&[
         "friction",
         "add",
-        "send's help doesn't say it types into the terminal",
+        "local help gap",
         "--kind",
         "help",
+        "--detail",
+        "missing flag note",
     ]);
-    h.must(&[
+    h.env
+        .store()
+        .create_task_item(
+            "local",
+            &NewTaskItem {
+                title: "spawn hangs on laptop-2".into(),
+                body: "Kind: bug".into(),
+                source: "rmuxai".into(),
+                created_by: "worker@laptop-2".into(),
+                kind: "report".into(),
+                origin_host: "laptop-2".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // --host filters origin_host.
+    let out = h.must(&["friction", "list", "--host", "laptop-2"]);
+    assert!(out.contains("spawn hangs on laptop-2"), "{out}");
+    assert!(!out.contains("local help gap"), "{out}");
+
+    let out = h.must(&["friction", "list", "--host", "LOCAL"]);
+    assert!(out.contains("local help gap"), "{out}");
+    assert!(!out.contains("spawn hangs on laptop-2"), "{out}");
+
+    // --by and --kind filters (including JSON).
+    let out = h.must(&["friction", "list", "--host", "laptop-2", "--by", "nobody"]);
+    assert!(out.contains("No matching reports from host laptop-2"), "{out}");
+
+    let listed: Vec<TaskItem> =
+        serde_json::from_str(&h.must(&["friction", "list", "--kind", "help", "--json"])).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, "local-t1");
+
+    // Validation errors (moved from friction_links_test:824-994).
+    let err = h.err(&["friction", "list", "--host", "laptop-2", "--status", "opne"]);
+    assert!(err.contains(r#"unknown status "opne""#), "{err}");
+    let err = h.err(&["friction", "list", "--host", "laptop-2", "--kind", "bgu"]);
+    assert!(err.contains(r#"unknown kind "bgu""#), "{err}");
+    let err = h.err(&["friction", "list", "--all", "--status", "open"]);
+    assert!(err.contains("--all means --status all"), "{err}");
+    for args in [
+        &["friction", "list", "--host", "h.1"][..],
+        &["friction", "show", "1@h.1"][..],
+    ] {
+        let err = h.err(args);
+        assert!(err.contains("invalid host name"), "{args:?}: {err}");
+    }
+
+    // Exact §4 not-found message for bare legacy numbers and N@HOST.
+    assert_eq!(
+        h.err(&["friction", "show", "150"]),
+        "no friction #150 from local; reports now have ids like t301 (agent friction list)"
+    );
+    assert_eq!(
+        h.err(&["friction", "show", "13@laptop-2"]),
+        "no friction #13 from laptop-2; reports now have ids like t301 (agent friction list)"
+    );
+
+    // Export renders Markdown without Accepted heading or cross-host links.
+    let export = h.must(&["friction", "export"]);
+    assert!(export.contains("# Friction reports (fleet)"), "{export}");
+    assert!(export.contains("## Open"), "{export}");
+    assert!(export.contains("local help gap"), "{export}");
+    assert!(!export.contains("## Accepted"), "{export}");
+}
+
+#[test]
+fn friction_resolve_request_building_and_execution() {
+    let _env = agent_name("lead");
+    let mut h = Host::new("local");
+
+    // Validation errors.
+    let err = h.err(&["friction", "resolve", "local-t1"]);
+    assert!(err.contains("--resolution"), "{err}");
+    let err = h.err(&["friction", "resolve", "local-t1", "--dup", "local-t1"]);
+    assert!(err.contains("itself"), "{err}");
+
+    // Request builder checks (--note alias, --wontfix, --dup, --if-version).
+    let (_, req) = build_resolve_request(
+        &h.env.ctx,
+        &FrictionResolveArgs {
+            dup: String::new(),
+            resolution: "fixed in abc1234".into(),
+            wontfix: false,
+            if_version: Some(3),
+            json: false,
+            args: vec!["local-t1".into()],
+        },
+    )
+    .unwrap();
+    assert_eq!(req.outcome, Some(TaskOutcome::Note));
+    assert_eq!(req.resolution, "fixed in abc1234");
+    assert_eq!(req.expected_version, Some(3));
+
+    let (_, req) = build_resolve_request(
+        &h.env.ctx,
+        &FrictionResolveArgs {
+            dup: String::new(),
+            resolution: "by design".into(),
+            wontfix: true,
+            if_version: None,
+            json: false,
+            args: vec!["13@laptop-2".into()],
+        },
+    )
+    .unwrap();
+    assert_eq!(req.id, "friction:laptop-2#13");
+    assert_eq!(req.outcome, Some(TaskOutcome::Wontfix));
+
+    let (_, req) = build_resolve_request(
+        &h.env.ctx,
+        &FrictionResolveArgs {
+            dup: "local-t1".into(),
+            resolution: String::new(),
+            wontfix: false,
+            if_version: None,
+            json: false,
+            args: vec!["local-t2".into()],
+        },
+    )
+    .unwrap();
+    assert_eq!(req.outcome, Some(TaskOutcome::Duplicate));
+    assert_eq!(req.duplicate_of, "local-t1");
+    assert_eq!(req.resolution, "duplicate of local-t1");
+
+    // End-to-end execution with --note alias against a claimed report.
+    h.must(&["friction", "add", "resolvable bug", "--kind", "bug"]);
+    h.env
+        .store()
+        .claim_task_item(
+            "local-t1",
+            "lead@local",
+            "local",
+            "lead",
+            "",
+            true,
+            true,
+            None,
+            "lead@local",
+        )
+        .unwrap();
+    let out = h.must(&["friction", "resolve", "local-t1", "--note", "fixed in abc"]);
+    assert!(out.starts_with("Resolved report local-t1 (v"), "{out}");
+    assert_eq!(
+        h.env.store().get_task_item("local-t1").unwrap().unwrap().state,
+        "done"
+    );
+}
+
+#[test]
+fn friction_queues_in_outbox_when_unreachable_and_if_version_refuses() {
+    let _env = agent_name("worker");
+    let mut leaf = Host::leaf("laptop-2");
+
+    // 1. friction add queues durably with exact §5 text and exit 0.
+    let out = leaf.must(&[
         "friction",
         "add",
-        "no way to wait for several agents at once",
+        "offline report one",
         "--kind",
-        "missing",
+        "bug",
     ]);
-    h.must(&["friction", "add", "wait for many agents", "--new"]);
-    h.must(&["friction", "+1", "3"]);
+    assert!(
+        out.starts_with("Hub task store unreachable ("),
+        "unexpected queued output: {out:?}"
+    );
+    assert!(out.contains("queued as outbox #1 (laptop-2-"), "{out}");
+    assert!(
+        out.contains("It is sent when the hub is back: agent task outbox shows what is waiting.\n"),
+        "{out}"
+    );
 
-    assert_eq!(
-        h.must(&["friction", "accept", "1", "--note", "soon"]),
-        "Accepted friction #1 (help): send's help doesn't say it types into the terminal\n"
+    // 2. friction add --json prints exact §5 JSON receipt.
+    let json_out = leaf.must(&["friction", "add", "offline report two", "--json"]);
+    let receipt: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(receipt["queued"], true);
+    assert_eq!(receipt["outbox_seq"], 2);
+    let key = receipt["idem_key"].as_str().unwrap();
+    assert!(
+        key.starts_with("laptop-2-") && key.len() == "laptop-2-".len() + 16,
+        "bad idem_key {key:?}"
     );
-    let e = h.err(&["friction", "accept", "1"]);
-    assert!(e.contains("already accepted (by user)"), "accepting twice: {e}");
-    assert_eq!(
-        h.must(&["friction", "resolve", "3", "--dup", "2"]),
-        "Closed friction #3 as a duplicate of #2 (now +2).\n"
-    );
-    // A vote on the duplicate goes to the original.
-    assert_eq!(
-        h.must(&["friction", "+1", "3"]),
-        "Voted on friction #2 (missing, now +3; #3 is a duplicate of it).\n"
-    );
-    let e = h.err(&["friction", "resolve", "1"]);
-    assert!(e.contains("--note is required"), "{e}");
-    let e = h.err(&["friction", "resolve", "2", "--dup", "3"]);
-    assert!(e.contains("itself"), "{e}");
-    assert_eq!(
-        h.must(&["friction", "resolve", "1", "--note", "send's help says so (abc1234)"]),
-        "Resolved friction #1 (help).\n"
-    );
-    assert_eq!(
-        h.must(&["friction", "resolve", "2", "--wontfix", "--note", "use a loop"]),
-        "Closed friction #2 (missing) as wontfix.\n"
-    );
-    let e = h.err(&["friction", "resolve", "1", "--note", "again"]);
-    assert!(e.contains("already closed as resolved (by user)"), "{e}");
-    let e = h.err(&["friction", "+1", "1"]);
-    assert!(e.contains("closed as resolved"), "{e}");
+    assert!(!receipt["reason"].as_str().unwrap().is_empty());
 
-    assert_eq!(
-        h.must(&["friction", "list"]),
-        "No open or accepted entries (3 entries in all: agent friction list --status all).\n"
+    // 3. friction +1 without --if-version queues in outbox.
+    let vote_out = leaf.must(&["friction", "+1", "hub-t5", "hit it offline"]);
+    assert!(vote_out.contains("queued as outbox #3 (laptop-2-"), "{vote_out}");
+
+    // 4. friction +1 WITH --if-version MUST NOT queue (fails with unreachable).
+    let err = leaf.err(&["friction", "+1", "hub-t5", "--if-version", "2"]);
+    assert!(
+        err.contains("no task store reachable") || err.contains("serves/tasks"),
+        "{err}"
     );
-    let e = h.err(&["friction", "list", "--kind", "halp"]);
-    assert!(e.contains(r#"unknown kind "halp"; did you mean help?"#), "{e}");
-    let out = h.must(&["friction", "list", "--status", "all"]);
-    let lines: Vec<&str> = out.trim().split('\n').collect();
-    assert!(lines.len() == 4 && lines[1].starts_with("#2 wontfix"), "list --status all printed:\n{out}");
-    // --all is --status all, as task list and decide list spell it.
-    assert_eq!(h.must(&["friction", "list", "--all"]), out);
-    let e = h.err(&["friction", "list", "--all", "--status", "open"]);
-    assert!(e.contains("--all means --status all"), "{e}");
-    let e = h.err(&["friction", "list", "--status", "closed"]);
-    assert!(e.contains(r#"unknown status "closed""#), "{e}");
 
-    let export = h.must(&["friction", "export"]);
-    for want in [
-        "# Friction on local",
-        "## Resolved\n\n### #1 send's help",
-        "Resolved by user",
-        ": send's help says so (abc1234).",
-        "## Won't fix",
-        "## Duplicates\n\n### #3",
-    ] {
-        assert!(export.contains(want), "export lacks {want:?}:\n{export}");
-    }
-    assert!(!export.contains("## Open"), "export has an empty section:\n{export}");
+    // 5. friction resolve MUST NOT queue (fails with unreachable).
+    let err = leaf.err(&["friction", "resolve", "hub-t5", "--resolution", "fixed"]);
+    assert!(
+        err.contains("no task store reachable") || err.contains("serves/tasks"),
+        "{err}"
+    );
 
-    let show = h.must(&["friction", "show", "2"]);
-    for want in [
-        "#2 missing, wontfix, +3: no way",
-        "Won't fix, by user",
-        "Votes:\n",
-        "Duplicates:\n  #3 +1 by user: wait for many agents",
-    ] {
-        assert!(show.contains(want), "show lacks {want:?}:\n{show}");
-    }
+    // Verify exact outbox contents (3 pending entries, not 4 or 5).
+    let pending = leaf.env.store().list_pending_task_outbox().unwrap();
+    assert_eq!(pending.len(), 3);
+    assert!(matches!(
+        serde_json::from_str::<OutboxAction>(&pending[0].action).unwrap(),
+        OutboxAction::Create(_)
+    ));
+    assert!(matches!(
+        serde_json::from_str::<OutboxAction>(&pending[2].action).unwrap(),
+        OutboxAction::Vote(_)
+    ));
+
+    // `agent task outbox` shows the 3 waiting entries.
+    let ob_out = leaf.must(&["task", "outbox"]);
+    assert!(
+        ob_out.contains("Local task outbox (3 waiting, 0 refused):"),
+        "{ob_out}"
+    );
+    assert!(ob_out.contains("offline report one"), "{ob_out}");
+    assert!(ob_out.contains("+1 hub-t5: hit it offline"), "{ob_out}");
 }
 
 #[test]
-fn friction_id_errors() {
+fn friction_accept_prints_hint_error_and_unknown_suggests() {
     let _env = agent_name("");
     let mut h = Host::new("local");
-    let e = h.err(&["friction", "show", "1"]);
-    assert!(e.contains("nothing has been filed"), "{e}");
-    h.must(&["friction", "add", "x y z"]);
-    assert_eq!(
-        h.err(&["friction", "show", "99"]),
-        "no friction #99 (latest is #1); agent friction list --status all lists them"
-    );
-    let e = h.err(&["friction", "show", "twelve"]);
-    assert!(e.contains("ids are numbers"), "{e}");
-}
 
-// An empty box says so, and how to file; an unknown subcommand suggests one.
-#[test]
-fn friction_list_on_an_empty_box() {
-    let _env = agent_name("");
-    let mut h = Host::new("local");
-    assert_eq!(
-        h.must(&["friction", "list"]),
-        "The friction box on host local is empty.\n"
-    );
-    let hints = h.stderr();
+    let err = h.err(&["friction", "accept", "12"]);
+    assert!(err.contains("agent task claim ID"), "{err}");
+
+    let err = h.err(&["friction", "lst"]);
     assert!(
-        hints.starts_with(r#"hint: if agent gets in your way, file it: agent friction add "what happened""#),
-        "hints = {hints:?}"
-    );
-    let e = h.err(&["friction", "lst"]);
-    assert!(
-        e.contains(r#"unknown command "lst" for "agent friction"; did you mean list?"#),
-        "{e}"
+        err.contains(r#"unknown command "lst" for "agent friction"; did you mean list?"#),
+        "{err}"
     );
 }
 
 #[test]
-fn format_friction_list_columns() {
+fn format_report_list_columns() {
     let now = Time::date_utc(2026, 10, 24, 14, 0, 0, 0);
     let mut entries = vec![
-        Friction {
-            id: 12,
-            kind: "help".into(),
-            votes: 3,
-            created_at: now - TimeDelta::hours(2),
-            filed_by: "lead".into(),
-            summary: "a".into(),
-            status: "open".into(),
+        TaskItem {
+            id: "hub-t12".into(),
+            title: "a".into(),
+            state: TaskState::Open,
+            origin_host: "hub".into(),
+            created_by: "lead@hub".into(),
+            created_at: agent_wire::Time((now - TimeDelta::hours(2)).0),
+            kind: TaskKind::Report,
             ..Default::default()
         },
-        Friction {
-            id: 9,
-            kind: "missing".into(),
-            votes: 0,
-            created_at: now - TimeDelta::hours(72),
-            filed_by: "user".into(),
-            summary: "b".into(),
-            status: "open".into(),
+        TaskItem {
+            id: "hub-t9".into(),
+            title: "b".into(),
+            state: TaskState::Open,
+            origin_host: "laptop-2".into(),
+            created_by: "person@laptop-2".into(),
+            created_at: agent_wire::Time((now - TimeDelta::hours(72)).0),
+            kind: TaskKind::Report,
             ..Default::default()
         },
     ];
-    let none = std::collections::HashMap::new();
-    let want = "ID  KIND    VOTES  AGE BY   SUMMARY
-#12 help       +3   2h lead a
-#9  missing    +0   3d user b
-";
-    assert_eq!(format_friction_list(&entries, &none, &now), want, "all open");
-    entries[1].status = "accepted".into();
-    let want = "ID  STATUS    KIND    VOTES  AGE BY   SUMMARY
-#12           help       +3   2h lead a
-#9  accepted  missing    +0   3d user b
-";
-    assert_eq!(format_friction_list(&entries, &none, &now), want, "one accepted");
+    let rendered = format_report_list(&entries, &now);
+    assert!(rendered.starts_with("ID      HOST     "), "{rendered}");
+    assert!(!rendered.contains("STATE"), "{rendered}");
+    assert!(rendered.contains("hub-t12 hub        2h lead@hub        a"), "{rendered}");
+
+    entries[1].state = TaskState::Done;
+    entries[1].outcome = Some(TaskOutcome::Wontfix);
+    let rendered = format_report_list(&entries, &now);
+    assert!(rendered.contains("STATE"), "{rendered}");
+    assert!(rendered.contains("done/wontfix"), "{rendered}");
 }
 
 #[test]

@@ -89,7 +89,6 @@ mod dream_state;
 mod dream_steps;
 mod focus_client;
 // `agent index search` across hosts, and the bus's `index` op.
-mod friction_links;
 mod index_remote;
 mod orient;
 mod resume_all;

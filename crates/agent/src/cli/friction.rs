@@ -1,69 +1,78 @@
-//! `agent friction`, `agent friction add`, `agent friction +1`, `agent friction list`, `agent friction show`, `agent friction accept`, `agent friction resolve`, `agent friction export` (Go: internal/cli/friction.go).
-use std::collections::HashMap;
+//! `agent friction`, `agent friction add`, `agent friction +1`, `agent friction list`,
+//! `agent friction show`, `agent friction resolve`, `agent friction export`.
+//!
+//! Schema v3 stores friction entries as `kind = report` work items in the hub
+//! task store (`OP_TASKS`). When the hub is unreachable, `add` and `+1` (without
+//! `--if-version`) queue durably in the host's local task outbox.
+
 use std::fmt::Write as _;
 use std::io::Read as _;
 
 use agent_base::gostd::{os, strconv};
-use agent_base::util::{self, shell_join};
-use agent_buildinfo as buildinfo;
-use agent_bus::{Conn, Context};
-use agent_service::{friction_entry_of, friction_is_open};
-use agent_store::{
-    AttachedCommand, CommandFilter, FRICTION_ACCEPTED, FRICTION_DUPLICATE, FRICTION_OPEN,
-    FRICTION_RESOLVED, FRICTION_WONTFIX, Friction, FrictionFilter, FrictionLink, FrictionVote,
-    Time, gojson,
+use agent_base::util::{self, sanitize_terminal, shell_join};
+use agent_bus::{
+    OutboxAction, TaskAction, TaskCreateRequest, TaskDetail, TaskDoneRequest, TaskItem, TaskKind,
+    TaskLinkKind, TaskListRequest, TaskNoteKind, TaskOutcome, TaskReply, TaskState,
+    TaskVoteRequest, validate_host,
 };
-use agent_wire::{FrictionResolveRequest, FrictionResolveResponse};
+use agent_store::{AttachedCommand, CommandFilter, Time};
 use chrono::TimeDelta;
-use serde::Serialize;
 
 use super::command::{ArgRule, Def, Doc};
 use super::exit::ExitError;
-use super::friction_links::{
-    LinkView, format_export_links, format_friction_links, format_link_marker, links_of,
-    resolve_linked_live,
-};
 use super::history::clip;
 use super::root::{self, Ctx};
+use super::task_outbox::{print_queued, queue_if_unreachable};
+use super::task_route::{
+    call_task_op, clean_inline_multiline, clean_line, is_store_unreachable, is_task_not_found,
+    local_verified_host,
+};
 
 #[path = "friction_similar.rs"]
 pub mod friction_similar;
-#[path = "friction_remote.rs"]
-pub mod friction_remote;
 use friction_similar::similar_friction;
 
-/// The kinds an entry can have; the first is the default for none given.
-/// brief, handover and skill are new in the Rust build (docs/FLEET.md).
+/// The kinds a friction report can have; the first is the default for none given.
 pub const FRICTION_KINDS: &[&str] = &[
     "other", "help", "error", "missing", "bug", "docs", "brief", "handover", "skill",
 ];
 
-/// The statuses in lifecycle order; export groups by them.
-pub const FRICTION_STATUSES: &[&str] = &[
-    FRICTION_OPEN,
-    FRICTION_ACCEPTED,
-    FRICTION_RESOLVED,
-    FRICTION_WONTFIX,
-    FRICTION_DUPLICATE,
+/// Valid `--status` filter values for `agent friction list` and `export`.
+pub const FRICTION_FILTER_STATUSES: &[&str] = &[
+    "open",
+    "active",
+    "blocked",
+    "done",
+    "cancelled",
+    "resolved",
+    "wontfix",
+    "duplicate",
+    "accepted",
 ];
 
 /// add's exit code when it doesn't file because the summary looks like an
-/// open entry's.
+/// open report's.
 pub const FRICTION_SIMILAR_EXIT_CODE: i32 = 3;
 
 /// How far back add and +1 look for the caller's failed command.
 const FRICTION_ATTACH_WINDOW: TimeDelta = TimeDelta::minutes(15);
+
+/// Maximum short task sequence accepted in `t<N>`.
+const MAX_SHORT_TASK_SEQ: i64 = 1_000_000_000;
+
+/// Exact refusal returned by legacy `OP_FRICTION` and `OP_FRICTION_RESOLVE`
+/// handlers in schema v3.
+pub const FRICTION_MOVED_REFUSAL: &str =
+    "friction moved to the hub task store; upgrade agent here, then run agent friction list";
 
 // `agent friction`
 
 pub const DOC: Doc = Doc {
     use_line: "friction",
     short: "File what got in your way using agent, and read what others filed",
-    long: r#"Friction is this host's box of what got in the way of using agent. If agent
-confuses you, gets in your way, or lacks something you need, file it, then
-carry on with your work. The people working on the tool fix what's filed
-and resolve the entries, so resolved entries record what changed and who
-asked.
+    long: r#"Friction files and reads fleet-wide reports stored as kind=report items in
+the hub task store. If agent confuses you, gets in your way, or lacks
+something you need, file it, then carry on with your work.
 
 Kinds (--kind): help (a command's help confused you or left something out),
 error (an error that didn't say what went wrong or what to do), missing (a
@@ -71,28 +80,22 @@ feature you needed), bug, docs (README, briefing), brief (a brief was
 unclear), handover (a handover lost something), skill (the skill or
 briefing misled), other (the default).
 
-Lifecycle: open -> accepted (someone means to fix it) -> resolved (fixed;
-the note says how), wontfix, or duplicate (its votes count toward the
-original).
+Check "agent friction list" first, and +1 a report that's already there.
+add won't file a summary close to an open report's: it lists the matches and
+exits 3, and --new files it anyway. add and +1 attach your last failed agent
+command from the past 15 minutes; --no-command skips it. When the hub task
+store is unreachable, add and +1 (without --if-version) queue locally and
+drain when the hub is back ("agent task outbox").
 
-Check "agent friction list" first, and +1 an entry that's already there.
-add won't file a summary close to an open or accepted entry's: it lists
-the matches and exits 3, and --new files it anyway. add and +1 attach your
-last failed agent command from the past 15 minutes; --no-command skips it.
-
-Each host has its own box. The same problem filed on two hosts is linked
-with "agent friction link 4 34@workstation": both entries stay open and count
-their own votes, show and list name the other, and resolving either
-resolves both, over the agent bus. "agent friction links" checks every link
-and says which have gone stale (one end resolved without the other, a
-missing entry, a host that doesn't answer), with what to run."#,
+IDs are task report ids (like t301 or workstation-t301). Pre-v3 legacy
+numbers also resolve: 150 means friction:<this host>#150 and 13@laptop-2
+means friction:laptop-2#13."#,
     example: r#"  agent friction list
   agent friction add "wait --timeout doesn't say what status it last saw" --kind error
-  agent friction +1 12 "hit it again with --next"
-  agent friction show 12
-  agent friction link 12 34@workstation
-  agent friction resolve 12 --note "wait names the last status (abc1234)"
-  agent friction links --dangling"#,
+  agent friction +1 t301 "hit it again with --next"
+  agent friction show t301
+  agent friction show 13@laptop-2
+  agent friction resolve t301 --resolution "wait names the last status (abc1234)""#,
     args: ArgRule::Any,
     ..Doc::DEFAULT
 };
@@ -105,31 +108,281 @@ pub fn def() -> Def {
             friction_vote_def(),
             friction_list_def(),
             friction_show_def(),
-            friction_accept_def(),
             friction_resolve_def(),
             friction_export_def(),
-            super::friction_links::friction_link_def(),
-            super::friction_links::friction_unlink_def(),
-            super::friction_links::def(),
         ],
     )
+}
+
+/// Parsed friction ID ready to send to the hub task store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedFrictionId {
+    /// ID string passed to `OP_TASKS` (e.g. `t301`, `hub-t301`,
+    /// `friction:workstation#150`, `friction:laptop-2#13`).
+    pub wire_id: String,
+    /// When the caller named a legacy friction number (`150`, `#150`,
+    /// `13@laptop-2`, or `friction:host#13`), holds `(host, number)` for the
+    /// exact schema-v3 not-found message.
+    pub legacy_friction: Option<(String, i64)>,
+}
+
+/// Parses a friction ID argument (`t301`, `hub-t301`, `150`, `#150`,
+/// `13@laptop-2`, `#13@laptop-2`, `friction:host#n`, `finding:host#n`) into
+/// the wire ID sent to `OP_TASKS`.
+///
+/// A bare number is always a legacy friction number on this host (never `tN`).
+pub(crate) fn parse_friction_id(ctx: &Ctx, arg: &str) -> anyhow::Result<ParsedFrictionId> {
+    let local_host = local_verified_host(ctx);
+    parse_friction_id_with_host(&ctx.cfg().bus_dir(), &local_host, arg)
+}
+
+pub(crate) fn parse_friction_id_with_host(
+    bus_dir: &str,
+    local_host: &str,
+    arg: &str,
+) -> anyhow::Result<ParsedFrictionId> {
+    let raw = arg.trim();
+    if raw.is_empty() {
+        anyhow::bail!(
+            "{} isn't a friction id: pass a report id like t301 or a legacy number like 150 or 13@laptop-2 (agent friction list shows them)",
+            strconv::quote(arg)
+        );
+    }
+
+    if let Some(rest) = raw.strip_prefix("friction:") {
+        let legacy = rest.rsplit_once('#').and_then(|(h, n_str)| {
+            let n: i64 = n_str.parse().ok().filter(|n| *n >= 1)?;
+            validate_host(h).ok()?;
+            Some((h.to_string(), n))
+        });
+        return Ok(ParsedFrictionId {
+            wire_id: raw.to_string(),
+            legacy_friction: legacy,
+        });
+    }
+    if raw.starts_with("finding:") {
+        return Ok(ParsedFrictionId {
+            wire_id: raw.to_string(),
+            legacy_friction: None,
+        });
+    }
+
+    if let Some((num_part, host_part)) = raw.split_once('@') {
+        let n = parse_positive_friction_num(num_part).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{} isn't a friction id: remote legacy ids look like 13@laptop-2 (agent friction list shows report ids)",
+                strconv::quote(arg)
+            )
+        })?;
+        validate_host(host_part)?;
+        let canon = agent_bus::canonical_host(bus_dir, local_host, host_part);
+        return Ok(ParsedFrictionId {
+            wire_id: format!("friction:{canon}#{n}"),
+            legacy_friction: Some((canon, n)),
+        });
+    }
+
+    if let Some(n) = parse_positive_friction_num(raw) {
+        return Ok(ParsedFrictionId {
+            wire_id: format!("friction:{local_host}#{n}"),
+            legacy_friction: Some((local_host.to_string(), n)),
+        });
+    }
+
+    if is_short_task_id(raw) || agent_store::parse_task_id(raw).is_ok() {
+        return Ok(ParsedFrictionId {
+            wire_id: raw.to_string(),
+            legacy_friction: None,
+        });
+    }
+
+    anyhow::bail!(
+        "{} isn't a friction id: pass a report id like t301 or a legacy number like 150 or 13@laptop-2 (agent friction list shows them)",
+        strconv::quote(arg)
+    )
+}
+
+fn parse_positive_friction_num(s: &str) -> Option<i64> {
+    let s = s.strip_prefix('#').unwrap_or(s);
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<i64>().ok().filter(|n| *n >= 1)
+}
+
+fn is_short_task_id(s: &str) -> bool {
+    let Some(seq_str) = s.strip_prefix('t') else {
+        return false;
+    };
+    if seq_str.is_empty() || !seq_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    seq_str
+        .parse::<i64>()
+        .ok()
+        .is_some_and(|seq| (1..=MAX_SHORT_TASK_SEQ).contains(&seq) && seq.to_string() == seq_str)
+}
+
+/// Replaces a store "task not found" error for a legacy friction ref with the
+/// exact schema-v3 message.
+pub(crate) fn translate_legacy_not_found(
+    parsed: &ParsedFrictionId,
+    err: anyhow::Error,
+) -> anyhow::Error {
+    if let Some((host, num)) = &parsed.legacy_friction
+        && is_task_not_found(&err, &parsed.wire_id)
+    {
+        return anyhow::anyhow!(
+            "no friction #{num} from {host}; reports now have ids like t301 (agent friction list)"
+        );
+    }
+    err
+}
+
+/// Encodes optional friction `--kind` (when non-default) and `--practice`
+/// path as clean leading header lines above `detail`.
+pub(crate) fn encode_report_body(kind: &str, practice_path: &str, detail: &str) -> String {
+    let mut headers = Vec::new();
+    let kind = kind.trim();
+    if !kind.is_empty() && kind != "other" {
+        headers.push(format!("Kind: {kind}"));
+    }
+    let practice = practice_path.trim();
+    if !practice.is_empty() {
+        headers.push(format!("Practice: {practice}"));
+    }
+    let detail = detail.trim();
+    if headers.is_empty() {
+        detail.to_string()
+    } else if detail.is_empty() {
+        headers.join("\n")
+    } else {
+        format!("{}\n\n{detail}", headers.join("\n"))
+    }
+}
+
+/// Extracts optional leading `Kind:` / `Practice:` headers written by
+/// [`encode_report_body`], returning `(kind, practice_path, remaining_detail)`.
+pub(crate) fn parse_report_body(body: &str) -> (Option<&str>, Option<&str>, &str) {
+    let mut kind: Option<&str> = None;
+    let mut practice: Option<&str> = None;
+    let mut rest = body;
+    loop {
+        let (line, after) = match rest.split_once('\n') {
+            Some((l, a)) => (l.trim_end_matches('\r'), a),
+            None => (rest.trim_end_matches('\r'), ""),
+        };
+        if let Some(v) = line.strip_prefix("Kind: ")
+            && kind.is_none()
+            && FRICTION_KINDS.contains(&v.trim())
+        {
+            kind = Some(v.trim());
+            rest = after;
+            continue;
+        }
+        if let Some(v) = line.strip_prefix("Practice: ")
+            && practice.is_none()
+            && !v.trim().is_empty()
+        {
+            practice = Some(v.trim());
+            rest = after;
+            continue;
+        }
+        break;
+    }
+    if kind.is_some() || practice.is_some() {
+        rest = rest.strip_prefix('\r').unwrap_or(rest);
+        rest = rest.strip_prefix('\n').unwrap_or(rest);
+    }
+    (kind, practice, rest.trim())
+}
+
+/// Maps a schema-v3 report item's `(state, outcome)` back to the legacy
+/// friction status string (`open`, `resolved`, `wontfix`, `duplicate`).
+pub(crate) fn report_compat_status(state: TaskState, outcome: Option<TaskOutcome>) -> &'static str {
+    match state {
+        TaskState::Done => match outcome {
+            Some(TaskOutcome::Wontfix) => "wontfix",
+            Some(TaskOutcome::Duplicate) => "duplicate",
+            _ => "resolved",
+        },
+        TaskState::Cancelled => "wontfix",
+        _ => "open",
+    }
+}
+
+/// Returns the effective friction kind of a report (`import` note meta takes
+/// precedence, then leading `Kind:` header in `body`, else `"other"`).
+pub(crate) fn report_kind(item: &TaskItem, notes: Option<&[agent_bus::TaskNote]>) -> String {
+    if let Some(notes) = notes {
+        for n in notes {
+            if n.kind == TaskNoteKind::Import
+                && let Some(k) = n.meta.get("friction_kind").and_then(|v| v.as_str())
+                && !k.trim().is_empty()
+            {
+                return k.trim().to_string();
+            }
+        }
+    }
+    if let (Some(k), _, _) = parse_report_body(&item.body) {
+        return k.to_string();
+    }
+    "other".to_string()
+}
+
+/// Returns the effective practice path of a report (`import` note meta takes
+/// precedence, then leading `Practice:` header in `body`).
+pub(crate) fn report_practice_path(
+    item: &TaskItem,
+    notes: Option<&[agent_bus::TaskNote]>,
+) -> String {
+    if let Some(notes) = notes {
+        for n in notes {
+            if n.kind == TaskNoteKind::Import
+                && let Some(p) = n.meta.get("practice_path").and_then(|v| v.as_str())
+                && !p.trim().is_empty()
+            {
+                return p.trim().to_string();
+            }
+        }
+    }
+    if let (_, Some(p), _) = parse_report_body(&item.body) {
+        return p.to_string();
+    }
+    String::new()
+}
+
+/// Parses `error_signature` as an [`AttachedCommand`] when it is JSON of one.
+pub(crate) fn parse_attached_command(error_signature: &str) -> Option<AttachedCommand> {
+    let trimmed = error_signature.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let c: AttachedCommand = serde_json::from_str(trimmed).ok()?;
+    if c.args.is_empty() && c.error.is_empty() {
+        return None;
+    }
+    Some(c)
 }
 
 // `agent friction add`
 
 pub const FRICTION_ADD: Doc = Doc {
     use_line: "add \"summary\"",
-    short: "File a friction entry",
-    long: r#"Add files a friction entry: a one-line summary of what got in your way,
-optionally with a kind and more detail.
+    short: "File a friction report in the hub task store",
+    long: r#"Add files a friction report (kind=report) in the hub task store: a one-line
+summary of what got in your way, optionally with a kind and more detail.
 
 If your last failed agent command (same AGENT_NAME, or for a person, same
-directory) ran in the past 15 minutes, it's copied into the entry, and add
-says so; --no-command skips it.
+directory) ran in the past 15 minutes, it's attached in error_signature, and
+add says so; --no-command skips it.
 
-If the summary is close to an open or accepted entry's, add doesn't file:
+If the summary is close to an open report's on the hub, add doesn't file:
 it lists the matches and exits 3. "agent friction +1 ID" adds your vote to
-one of them; --new files yours anyway."#,
+one of them; --new files yours anyway.
+
+When the hub task store is unreachable, add queues the report in this host's
+local outbox and exits 0; it is delivered automatically when the hub is back."#,
     example: r#"  agent friction add "send's help doesn't say the message is typed into the terminal" --kind help
   agent friction add "no way to wait for several agents at once" --kind missing --detail "..."
   agent friction add "status says unknown for aider agents" --kind bug --detail-file notes.md --new"#,
@@ -158,7 +411,7 @@ pub struct FrictionAddArgs {
         help = "Kind: other, help, error, missing, bug, docs, brief, handover, skill",
     )]
     pub kind: String,
-    #[arg(long = "new", help = "File even if it looks like an open entry")]
+    #[arg(long = "new", help = "File even if it looks like an open report")]
     pub new: bool,
     #[arg(long = "no-command", help = "Don't attach your last failed command")]
     pub no_command: bool,
@@ -166,9 +419,11 @@ pub struct FrictionAddArgs {
         long = "practice",
         value_name = "string",
         default_value = "",
-        help = "Optional practice store file path cited by this entry (e.g. rules/10-how-to-work.md)"
+        help = "Optional practice store file path cited by this report (e.g. rules/10-how-to-work.md)"
     )]
     pub practice: String,
+    #[arg(long = "json", help = "Print the created report (or queued outbox receipt) as JSON")]
+    pub json: bool,
     /// The positional arguments, checked against FRICTION_ADD.args.
     #[arg(hide = true)]
     pub args: Vec<String>,
@@ -178,8 +433,8 @@ pub fn friction_add_def() -> Def {
     leaf!(FRICTION_ADD, FrictionAddArgs, run_friction_add)
 }
 
-/// Who is running the command, as friction records it: the agent's name, or
-/// "user" for a person; and the agent's recorded parent (Go: frictionCaller).
+/// Who is running the command, as friction/roster record it: the agent's name,
+/// or "user" for a person; and the agent's recorded parent (Go: frictionCaller).
 pub fn friction_caller(ctx: &Ctx) -> (String, String) {
     let name = ctx.caller_agent();
     if name.is_empty() {
@@ -192,20 +447,10 @@ pub fn friction_caller(ctx: &Ctx) -> (String, String) {
     (name, parent)
 }
 
-/// An id unique across hosts, so boxes can be merged (Go: newFrictionUID).
-fn new_friction_uid(host: &str) -> String {
-    let mut b = [0u8; 6];
-    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-        let _ = f.read_exact(&mut b);
-    }
-    let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    format!("{host}-{hex}")
-}
-
 /// The caller's newest failed agent command from the past
 /// FRICTION_ATTACH_WINDOW (by AGENT_NAME, or for a person, by directory), or
 /// None. Friction's own commands don't count: add exits non-zero when it
-/// doesn't file (Go: lastFailedCommand).
+/// doesn't file.
 fn last_failed_command(ctx: &Ctx, no_command: bool) -> Option<AttachedCommand> {
     if no_command {
         return None;
@@ -259,7 +504,13 @@ fn describe_attached(c: Option<&AttachedCommand>) -> String {
     )
 }
 
-pub fn run_friction_add(ctx: &Ctx, args: &FrictionAddArgs) -> anyhow::Result<()> {
+/// Creates a friction report in the hub task store (or queues it in the local
+/// outbox when the hub is unreachable) and returns the created `TaskItem` if
+/// applied immediately (`None` when queued).
+pub(crate) fn add_report(
+    ctx: &Ctx,
+    args: &FrictionAddArgs,
+) -> anyhow::Result<Option<TaskItem>> {
     let summary = args.args[0].trim().to_string();
     if summary.is_empty() {
         anyhow::bail!("the summary is empty: say in one line what got in your way");
@@ -299,64 +550,94 @@ pub fn run_friction_add(ctx: &Ctx, args: &FrictionAddArgs) -> anyhow::Result<()>
         detail = String::from_utf8_lossy(&data).into_owned();
     }
     let detail = detail.trim().to_string();
-    let store = ctx.store()?;
 
     if !args.new {
-        let open = store.list_friction(&FrictionFilter {
-            statuses: vec![FRICTION_OPEN.to_string(), FRICTION_ACCEPTED.to_string()],
-            ..Default::default()
-        })?;
-        let similar = similar_friction(&summary, &open);
-        if !similar.is_empty() {
-            let mut out = String::from("Similar entries:\n");
-            for f in &similar {
-                let _ = writeln!(
-                    out,
-                    "  #{} {} +{} {}",
-                    f.id,
-                    f.kind,
-                    f.votes,
-                    clip(&f.summary, 100)
-                );
+        match call_task_op(
+            ctx,
+            "",
+            None,
+            TaskAction::List(TaskListRequest {
+                kind: Some(TaskKind::Report),
+                all: false,
+                ..Default::default()
+            }),
+            None,
+        ) {
+            Ok(TaskReply::Items(open)) => {
+                let similar = similar_friction(&summary, &open);
+                if !similar.is_empty() {
+                    let mut out = String::from("Similar reports:\n");
+                    for f in &similar {
+                        let k = report_kind(f, None);
+                        let _ = writeln!(
+                            out,
+                            "  {} {} {}",
+                            clean_line(&f.id),
+                            k,
+                            clip(&clean_line(&f.title), 100)
+                        );
+                    }
+                    ctx.write_out(&out)?;
+                    let id = clean_line(&similar[0].id);
+                    return Err(anyhow::Error::new(ExitError::new(
+                        FRICTION_SIMILAR_EXIT_CODE,
+                        anyhow::anyhow!(
+                            "not filed: it looks like {id}; if it's the same, agent friction +1 {id} \"your note\"; if not, re-run with --new"
+                        ),
+                    )));
+                }
             }
-            ctx.write_out(&out)?;
-            let id = similar[0].id;
-            return Err(anyhow::Error::new(ExitError::new(
-                FRICTION_SIMILAR_EXIT_CODE,
-                anyhow::anyhow!(
-                    "not filed: it looks like #{id}; if it's the same, agent friction +1 {id} \"your note\"; if not, re-run with --new"
-                ),
-            )));
+            Ok(other) => anyhow::bail!("unexpected task list reply: {other:?}"),
+            Err(err) if is_store_unreachable(&err) => {
+                // Skip similarity check when hub is unreachable; create below
+                // will queue the entry into the local outbox.
+            }
+            Err(err) => return Err(err),
         }
     }
 
-    let (who, parent) = friction_caller(ctx);
-    let now = Time::now();
-    let mut f = Friction {
-        uid: new_friction_uid(&ctx.cfg().host),
-        host: ctx.cfg().host.clone(),
-        filed_by: who,
-        parent,
-        cwd: os::getwd().unwrap_or_default(),
-        build: buildinfo::id(),
-        created_at: now,
-        updated_at: now,
-        kind: args.kind.clone(),
-        summary,
-        detail,
-        command: last_failed_command(ctx, args.no_command),
-        status: FRICTION_OPEN.to_string(),
-        practice_path,
+    let attached = last_failed_command(ctx, args.no_command);
+    let error_signature = match &attached {
+        Some(c) => serde_json::to_string(c)?,
+        None => String::new(),
+    };
+    let req = TaskCreateRequest {
+        title: summary,
+        body: encode_report_body(&args.kind, &practice_path, &detail),
+        source: "rmuxai".to_string(),
+        kind: TaskKind::Report,
+        error_signature,
+        origin_host: local_verified_host(ctx),
         ..Default::default()
     };
-    store.add_friction(&mut f)?;
-    ctx.publish_changed(agent_bus::CHANGED_FRICTION, &f.id.to_string());
-    ctx.write_out(&format!(
-        "Filed friction #{} ({}){}.\n",
-        f.id,
-        f.kind,
-        describe_attached(f.command.as_ref())
-    ))
+
+    match call_task_op(ctx, "", None, TaskAction::Create(req.clone()), None) {
+        Ok(TaskReply::Item(item)) => {
+            if args.json {
+                ctx.print_json(&item)?;
+            } else {
+                ctx.write_out(&format!(
+                    "Filed report {} ({}){}.\n",
+                    clean_line(&item.id),
+                    args.kind,
+                    describe_attached(attached.as_ref())
+                ))?;
+            }
+            Ok(Some(item))
+        }
+        Ok(other) => anyhow::bail!("unexpected task create reply: {other:?}"),
+        Err(err) if is_store_unreachable(&err) => {
+            let queued = queue_if_unreachable(ctx, &OutboxAction::Create(req), err)?;
+            print_queued(ctx, &queued, args.json)?;
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub fn run_friction_add(ctx: &Ctx, args: &FrictionAddArgs) -> anyhow::Result<()> {
+    add_report(ctx, args)?;
+    Ok(())
 }
 
 // `agent friction +1`
@@ -364,12 +645,16 @@ pub fn run_friction_add(ctx: &Ctx, args: &FrictionAddArgs) -> anyhow::Result<()>
 pub const FRICTION_VOTE: Doc = Doc {
     use_line: "+1 <id> [\"note\"]",
     aliases: &["vote"],
-    short: "Add your vote to a friction entry",
-    long: r#"+1 records that an entry got in your way too, with an optional note, and
+    short: "Add your vote to a friction report",
+    long: r#"+1 records that a report got in your way too, with an optional note, and
 your last failed agent command from the past 15 minutes (--no-command skips
-it). A vote on a duplicate goes to its original."#,
-    example: r#"  agent friction +1 12
-  agent friction +1 12 "same with --next""#,
+it). A vote on a duplicate goes to its original.
+
+When the hub task store is unreachable and --if-version is not given, +1
+queues locally in the host's task outbox and drains when the hub is back."#,
+    example: r#"  agent friction +1 t301
+  agent friction +1 t301 "same with --next"
+  agent friction +1 13@laptop-2 --if-version 2"#,
     args: ArgRule::Range(1, 2),
     ..Doc::DEFAULT
 };
@@ -379,6 +664,15 @@ it). A vote on a duplicate goes to its original."#,
 pub struct FrictionVoteArgs {
     #[arg(long = "no-command", help = "Don't attach your last failed command")]
     pub no_command: bool,
+    #[arg(
+        long = "if-version",
+        alias = "version",
+        value_name = "N",
+        help = "Apply only if the report is at version N (never queued when hub is unreachable)"
+    )]
+    pub if_version: Option<i64>,
+    #[arg(long = "json", help = "Print the updated report (or queued outbox receipt) as JSON")]
+    pub json: bool,
     /// The positional arguments, checked against FRICTION_VOTE.args.
     #[arg(hide = true)]
     pub args: Vec<String>,
@@ -389,69 +683,87 @@ pub fn friction_vote_def() -> Def {
 }
 
 pub fn run_friction_vote(ctx: &Ctx, args: &FrictionVoteArgs) -> anyhow::Result<()> {
-    let mut f = get_friction(ctx, &args.args[0])?;
-    let mut dup_note = String::new();
-    if f.status == FRICTION_DUPLICATE {
-        dup_note = format!("; #{} is a duplicate of it", f.id);
-        f = get_friction(ctx, &f.duplicate_of.to_string())?;
-    }
-    if f.status == FRICTION_RESOLVED || f.status == FRICTION_WONTFIX {
-        anyhow::bail!(
-            "friction #{} is closed as {} by {} ({}){dup_note}; if it still gets in your way, file it again with agent friction add",
-            f.id,
-            f.status,
-            f.resolved_by,
-            clip(&f.resolution, 80)
-        );
-    }
-
-    let (who, parent) = friction_caller(ctx);
-    let mut v = FrictionVote {
-        friction_id: f.id,
-        uid: new_friction_uid(&ctx.cfg().host),
-        host: ctx.cfg().host.clone(),
-        voter: who,
-        parent,
-        build: buildinfo::id(),
-        created_at: Time::now(),
-        command: last_failed_command(ctx, args.no_command),
-        ..Default::default()
+    let parsed = parse_friction_id(ctx, &args.args[0])?;
+    let attached = last_failed_command(ctx, args.no_command);
+    let error_signature = match &attached {
+        Some(c) => serde_json::to_string(c)?,
+        None => String::new(),
     };
-    if let Some(note) = args.args.get(1) {
-        v.note = note.trim().to_string();
+    let note = args
+        .args
+        .get(1)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let req = TaskVoteRequest {
+        id: parsed.wire_id.clone(),
+        note,
+        error_signature,
+        expected_version: args.if_version,
+    };
+
+    match call_task_op(
+        ctx,
+        "",
+        Some(&parsed.wire_id),
+        TaskAction::Vote(req.clone()),
+        None,
+    ) {
+        Ok(TaskReply::Detail(detail)) => {
+            if args.json {
+                return ctx.print_json(&detail);
+            }
+            let votes = detail
+                .notes
+                .iter()
+                .filter(|n| n.kind == TaskNoteKind::Vote)
+                .count();
+            let redirected = detail
+                .item
+                .links
+                .iter()
+                .find(|l| {
+                    l.kind == TaskLinkKind::Duplicate
+                        && l.report_id == detail.item.id
+                        && (l.task_id == parsed.wire_id
+                            || l.task_id.ends_with(&format!("-{}", parsed.wire_id)))
+                })
+                .map(|l| format!("; {} is a duplicate of it", clean_line(&l.task_id)))
+                .or_else(|| {
+                    (parsed.legacy_friction.is_none()
+                        && detail.item.id != parsed.wire_id
+                        && !detail.item.id.ends_with(&format!("-{}", parsed.wire_id)))
+                    .then(|| format!("; {} is a duplicate of it", clean_line(&parsed.wire_id)))
+                })
+                .unwrap_or_default();
+            ctx.write_out(&format!(
+                "Voted on report {} (now +{votes}{redirected}){}.\n",
+                clean_line(&detail.item.id),
+                describe_attached(attached.as_ref())
+            ))
+        }
+        Ok(other) => anyhow::bail!("unexpected task vote reply: {other:?}"),
+        Err(err) if args.if_version.is_none() && is_store_unreachable(&err) => {
+            let queued = queue_if_unreachable(ctx, &OutboxAction::Vote(req), err)?;
+            print_queued(ctx, &queued, args.json)
+        }
+        Err(err) => Err(translate_legacy_not_found(&parsed, err)),
     }
-    ctx.store()?.add_friction_vote(&mut v)?;
-    ctx.publish_changed(agent_bus::CHANGED_FRICTION, &f.id.to_string());
-    ctx.write_out(&format!(
-        "Voted on friction #{} ({}, now +{}{dup_note}){}.\n",
-        f.id,
-        f.kind,
-        f.votes + 1,
-        describe_attached(v.command.as_ref())
-    ))
 }
 
 // `agent friction list`
 
 pub const FRICTION_LIST: Doc = Doc {
     use_line: "list",
-    short: "List friction entries",
-    long: r#"List shows friction entries, one line each: id, status (unless open), kind,
-votes, age, who filed it, and the summary. Most votes first, then newest.
-By default it lists open and accepted entries.
+    short: "List friction reports from the hub task store",
+    long: r#"List shows friction reports (kind=report) from the hub task store, one line
+each: id, state (unless all open), host, age, who filed it, and the summary.
+By default it lists non-terminal reports; --all includes closed ones.
 
-An entry linked to the same problem on another host ends with the links,
-checked over the bus: [= #34@workstation], and a stale one is flagged, e.g.
-[= #34@workstation !out of step] (agent friction show says what to run).
-
---status takes open, accepted, resolved, wontfix, duplicate, or all, or
-several separated by commas.
-
---host lists another host's entries, read over the bus, with the same
-filters; their links are what that host records, not checked from here.
-A host whose agent predates it says so."#,
+--host filters reports by the host they were filed from (origin_host).
+--status takes open, active, blocked, done, cancelled, resolved, wontfix,
+duplicate, all, or several separated by commas."#,
     example: r#"  agent friction list
-  agent friction list --status all --kind help
+  agent friction list --all --kind help
   agent friction list --by lead --json
   agent friction list --host laptop-2"#,
     args: ArgRule::None,
@@ -461,18 +773,20 @@ A host whose agent predates it says so."#,
 /// The flags and arguments of `agent friction list`.
 #[derive(clap::Args, Debug, Clone)]
 pub struct FrictionListArgs {
+    #[arg(long = "all", help = "Include closed reports (done and cancelled)")]
+    pub all: bool,
     #[arg(
         long = "by",
         value_name = "string",
         default_value = "",
-        help = "Only entries filed by this agent (\"user\" for people)",
+        help = "Only reports filed by this agent (\"user\" for people)",
     )]
     pub by: String,
     #[arg(
         long = "host",
         value_name = "string",
         default_value = "",
-        help = "List another host's entries, over the bus"
+        help = "Only reports filed from this host (origin_host)"
     )]
     pub host: String,
     #[arg(long = "json", help = "Print as JSON")]
@@ -483,12 +797,9 @@ pub struct FrictionListArgs {
         long = "status",
         value_name = "string",
         default_value = "",
-        help = "open, accepted, resolved, wontfix, duplicate, all; comma-separated (default: list open,accepted; export all)",
+        help = "open, active, blocked, done, cancelled, resolved, wontfix, duplicate, all; comma-separated",
     )]
     pub status: String,
-    /// `--status all`, as task list and decide list spell it.
-    #[arg(long = "all", hide = true)]
-    pub all: bool,
     /// The positional arguments, checked against FRICTION_LIST.args.
     #[arg(hide = true)]
     pub args: Vec<String>,
@@ -498,26 +809,26 @@ pub fn friction_list_def() -> Def {
     leaf!(FRICTION_LIST, FrictionListArgs, run_friction_list)
 }
 
-/// The flags list and export share (Go: frictionStatus, frictionKind,
-/// frictionBy).
-struct ListFilter<'a> {
-    status: &'a str,
-    kind: &'a str,
-    by: &'a str,
+/// Validated filter options shared by `list` and `export`.
+struct ReportFilter {
+    statuses: Vec<String>,
+    include_closed: bool,
+    kind: String,
+    by: String,
+    origin_host: String,
 }
 
-/// An entry as list --json prints it.
-#[derive(Serialize)]
-struct FrictionListEntry<'a> {
-    #[serde(flatten)]
-    friction: &'a Friction,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    links: Option<&'a Vec<LinkView>>,
-}
-
-pub fn run_friction_list(ctx: &Ctx, args: &FrictionListArgs) -> anyhow::Result<()> {
-    let status = if args.all {
-        let given = args.status.trim();
+fn build_report_filter(
+    ctx: &Ctx,
+    all: bool,
+    status: &str,
+    kind: &str,
+    by: &str,
+    host: &str,
+    default_all: bool,
+) -> anyhow::Result<ReportFilter> {
+    let status_arg = if all {
+        let given = status.trim();
         if !given.is_empty() && given != "all" {
             anyhow::bail!(
                 "--all means --status all: pass one of --all or --status {}",
@@ -526,93 +837,188 @@ pub fn run_friction_list(ctx: &Ctx, args: &FrictionListArgs) -> anyhow::Result<(
         }
         "all"
     } else {
-        args.status.as_str()
+        status.trim()
     };
-    let filter = ListFilter {
-        status,
-        kind: &args.kind,
-        by: &args.by,
+    let statuses = if status_arg.is_empty() {
+        Vec::new()
+    } else {
+        parse_friction_statuses(status_arg)?
     };
-    if !args.host.is_empty()
-        && let Some(host) = friction_remote::other_host(ctx, &args.host)?
-    {
-        // Checked here, so a typo gets this host's suggestions, and sent as
-        // this host reads it: "all" for every status, as `--status ,` is.
-        let statuses = parse_friction_statuses(status)?;
-        if !args.kind.is_empty() && !FRICTION_KINDS.contains(&args.kind.as_str()) {
-            return Err(unknown_choice("kind", &args.kind, FRICTION_KINDS));
-        }
-        let status = if status.trim().is_empty() {
-            String::new()
-        } else if statuses.is_empty() {
-            "all".to_string()
-        } else {
-            statuses.join(",")
-        };
-        let remote = friction_remote::RemoteListFilter {
-            status: &status,
-            kind: &args.kind,
-            by: &args.by,
-        };
-        return friction_remote::run_remote_list(ctx, &host, &remote, args.json);
+    if !kind.is_empty() && !FRICTION_KINDS.contains(&kind) {
+        return Err(unknown_choice("kind", kind, FRICTION_KINDS));
     }
-    let entries = list_friction(ctx, &filter, Some(&[FRICTION_OPEN, FRICTION_ACCEPTED]))?;
-    let links = links_of(ctx, &entries)?;
-    if args.json {
-        let listed: Vec<FrictionListEntry> = entries
-            .iter()
-            .map(|f| FrictionListEntry {
-                friction: f,
-                links: links.get(&f.id),
-            })
-            .collect();
-        return ctx.write_out(&format!("{}\n", gojson::marshal(&listed)?));
-    }
-    if entries.is_empty() {
-        let all = ctx.store()?.list_friction(&FrictionFilter::default())?;
-        if all.is_empty() {
-            ctx.write_out(&format!(
-                "The friction box on host {} is empty.\n",
-                ctx.cfg().host
-            ))?;
-            ctx.hint(
-                r#"if agent gets in your way, file it: agent friction add "what happened" --kind help|error|missing|bug|docs"#,
-            );
-            return Ok(());
-        }
-        let in_all = if all.len() == 1 {
-            "1 entry in all".to_string()
-        } else {
-            format!("{} entries in all", all.len())
-        };
-        return ctx.write_out(&format!(
-            "No {} ({in_all}: agent friction list --status all).\n",
-            describe_friction_filter(&filter)
-        ));
-    }
-    ctx.write_out(&format_friction_list(&entries, &links, &Time::now()))
+    let origin_host = if host.trim().is_empty() {
+        String::new()
+    } else {
+        let h = host.trim();
+        validate_host(h)?;
+        agent_bus::canonical_host(&ctx.cfg().bus_dir(), &local_verified_host(ctx), h)
+    };
+    let include_closed = if status_arg == "all" {
+        true
+    } else if !statuses.is_empty() {
+        statuses.iter().any(|s| {
+            matches!(
+                s.as_str(),
+                "done" | "cancelled" | "resolved" | "wontfix" | "duplicate"
+            )
+        })
+    } else {
+        default_all
+    };
+    Ok(ReportFilter {
+        statuses,
+        include_closed,
+        kind: kind.to_string(),
+        by: by.trim().to_string(),
+        origin_host,
+    })
 }
 
-/// Names the entries list's flags select, e.g. "open or accepted help entries
-/// filed by lead".
-fn describe_friction_filter(f: &ListFilter) -> String {
-    let statuses = if f.status.is_empty() {
-        "open or accepted".to_string()
-    } else {
-        let parts: Vec<&str> = f.status.split(',').collect();
-        util::or_list(&parts, None)
+fn report_matches_status(item: &TaskItem, want: &str) -> bool {
+    match want {
+        "open" => item.state == TaskState::Open,
+        "active" | "accepted" => {
+            item.state == TaskState::Active || item.state == TaskState::InProgress
+        }
+        "blocked" => item.state == TaskState::Blocked,
+        "done" => item.state == TaskState::Done,
+        "cancelled" => item.state == TaskState::Cancelled,
+        "resolved" => {
+            item.state == TaskState::Done
+                && !matches!(
+                    item.outcome,
+                    Some(TaskOutcome::Wontfix | TaskOutcome::Duplicate)
+                )
+        }
+        "wontfix" => {
+            (item.state == TaskState::Done && item.outcome == Some(TaskOutcome::Wontfix))
+                || item.state == TaskState::Cancelled
+        }
+        "duplicate" => {
+            item.state == TaskState::Done && item.outcome == Some(TaskOutcome::Duplicate)
+        }
+        _ => false,
+    }
+}
+
+fn report_matches_by(created_by: &str, want: &str) -> bool {
+    if want.is_empty() {
+        return true;
+    }
+    if created_by.eq_ignore_ascii_case(want) {
+        return true;
+    }
+    let actor = created_by.split_once('@').map_or(created_by, |(a, _)| a);
+    if actor.eq_ignore_ascii_case(want) {
+        return true;
+    }
+    // Historical `--by user` matches person@<host> as well as legacy user@<host>.
+    if want.eq_ignore_ascii_case("user") && actor.eq_ignore_ascii_case("person") {
+        return true;
+    }
+    false
+}
+
+fn query_reports(ctx: &Ctx, filter: &ReportFilter) -> anyhow::Result<Vec<TaskItem>> {
+    let reply = call_task_op(
+        ctx,
+        "",
+        None,
+        TaskAction::List(TaskListRequest {
+            kind: Some(TaskKind::Report),
+            origin_host: filter.origin_host.clone(),
+            all: filter.include_closed,
+            ..Default::default()
+        }),
+        None,
+    )?;
+    let TaskReply::Items(mut items) = reply else {
+        anyhow::bail!("unexpected task list reply: {reply:?}");
     };
-    let mut s = statuses + " ";
-    if !f.kind.is_empty() {
-        s += f.kind;
-        s += " ";
+    items.retain(|it| {
+        if !filter.statuses.is_empty()
+            && !filter.statuses.iter().any(|s| report_matches_status(it, s))
+        {
+            return false;
+        }
+        if !filter.kind.is_empty() && report_kind(it, None) != filter.kind {
+            return false;
+        }
+        if !filter.by.is_empty() && !report_matches_by(&it.created_by, &filter.by) {
+            return false;
+        }
+        true
+    });
+    // Newest first.
+    items.sort_by(|a, b| {
+        b.created_at
+            .0
+            .cmp(&a.created_at.0)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    Ok(items)
+}
+
+pub fn run_friction_list(ctx: &Ctx, args: &FrictionListArgs) -> anyhow::Result<()> {
+    let filter = build_report_filter(
+        ctx,
+        args.all,
+        &args.status,
+        &args.kind,
+        &args.by,
+        &args.host,
+        false,
+    )?;
+    let items = query_reports(ctx, &filter)?;
+    if args.json {
+        return ctx.print_json(&items);
     }
-    s += "entries";
-    if !f.by.is_empty() {
-        s += " filed by ";
-        s += f.by;
+    if items.is_empty() {
+        let filtered = !filter.statuses.is_empty()
+            || !filter.kind.is_empty()
+            || !filter.by.is_empty()
+            || !filter.origin_host.is_empty();
+        if !filtered && !filter.include_closed {
+            let all_count = match call_task_op(
+                ctx,
+                "",
+                None,
+                TaskAction::List(TaskListRequest {
+                    kind: Some(TaskKind::Report),
+                    all: true,
+                    ..Default::default()
+                }),
+                None,
+            ) {
+                Ok(TaskReply::Items(all)) => all.len(),
+                _ => 0,
+            };
+            if all_count == 0 {
+                ctx.write_out("No friction reports filed yet.\n")?;
+                ctx.hint(
+                    r#"if agent gets in your way, file it: agent friction add "what happened" --kind help|error|missing|bug|docs"#,
+                );
+                return Ok(());
+            }
+            let in_all = if all_count == 1 {
+                "1 report in all".to_string()
+            } else {
+                format!("{all_count} reports in all")
+            };
+            return ctx.write_out(&format!(
+                "No open reports ({in_all}: agent friction list --all).\n"
+            ));
+        }
+        if !filter.origin_host.is_empty() {
+            return ctx.write_out(&format!(
+                "No matching reports from host {} (try agent friction list --all --host {}).\n",
+                filter.origin_host, filter.origin_host
+            ));
+        }
+        return ctx.write_out("No matching reports (try agent friction list --all).\n");
     }
-    s
+    ctx.write_out(&format_report_list(&items, &Time::now()))
 }
 
 /// The error for a flag value that isn't one of choices, suggesting close
@@ -634,33 +1040,7 @@ pub fn unknown_choice(what: &str, value: &str, choices: &[&str]) -> anyhow::Erro
     )
 }
 
-/// The entries the list and export flags select, with these statuses if
-/// --status isn't given (None: all).
-fn list_friction(
-    ctx: &Ctx,
-    f: &ListFilter,
-    default_statuses: Option<&[&str]>,
-) -> anyhow::Result<Vec<Friction>> {
-    let mut statuses: Vec<String> = default_statuses
-        .unwrap_or_default()
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    if !f.status.is_empty() {
-        statuses = parse_friction_statuses(f.status)?;
-    }
-    if !f.kind.is_empty() && !FRICTION_KINDS.contains(&f.kind) {
-        return Err(unknown_choice("kind", f.kind, FRICTION_KINDS));
-    }
-    ctx.store()?.list_friction(&FrictionFilter {
-        statuses,
-        kind: f.kind.to_string(),
-        filed_by: f.by.to_string(),
-        ..Default::default()
-    })
-}
-
-/// Reads a comma-separated --status; "all" is every status (empty).
+/// Reads a comma-separated `--status`; "all" is every status (empty vec).
 fn parse_friction_statuses(s: &str) -> anyhow::Result<Vec<String>> {
     let mut statuses = Vec::new();
     for part in s.split(',') {
@@ -671,10 +1051,10 @@ fn parse_friction_statuses(s: &str) -> anyhow::Result<Vec<String>> {
         if part == "all" {
             return Ok(Vec::new());
         }
-        if FRICTION_STATUSES.contains(&part) {
+        if FRICTION_FILTER_STATUSES.contains(&part) {
             statuses.push(part.to_string());
         } else {
-            let mut choices = FRICTION_STATUSES.to_vec();
+            let mut choices = FRICTION_FILTER_STATUSES.to_vec();
             choices.push("all");
             return Err(unknown_choice("status", part, &choices));
         }
@@ -682,51 +1062,65 @@ fn parse_friction_statuses(s: &str) -> anyhow::Result<Vec<String>> {
     Ok(statuses)
 }
 
-/// Renders entries one per line under a header, with their links (by entry
-/// id) after the summary. The STATUS column only appears if some entry isn't
-/// open.
-pub fn format_friction_list(
-    entries: &[Friction],
-    links: &HashMap<i64, Vec<LinkView>>,
-    now: &Time,
-) -> String {
-    format_friction_rows(entries, |f| format_link_marker(links.get(&f.id)), now)
+fn state_label(item: &TaskItem) -> String {
+    match (item.state, item.outcome) {
+        (TaskState::Done, Some(TaskOutcome::Wontfix)) => "done/wontfix".to_string(),
+        (TaskState::Done, Some(TaskOutcome::Duplicate)) => "done/duplicate".to_string(),
+        (s, _) => s.as_str().to_string(),
+    }
 }
 
-/// format_friction_list's table, with each entry's link marker from `marker`.
-pub fn format_friction_rows(
-    entries: &[Friction],
-    marker: impl Fn(&Friction) -> String,
-    now: &Time,
-) -> String {
+/// Renders reports one per line under a header. The STATE column only appears
+/// if some report isn't `open`.
+pub fn format_report_list(entries: &[TaskItem], now: &Time) -> String {
     let mut id_w = "ID".len();
+    let mut state_w = "STATE".len();
+    let mut host_w = "HOST".len();
     let mut by_w = "BY".len();
-    let mut show_status = false;
+    let mut show_state = false;
+    let mut show_host = false;
     for f in entries {
-        id_w = id_w.max(format!("#{}", f.id).len());
-        by_w = by_w.max(f.filed_by.len());
-        show_status = show_status || f.status != FRICTION_OPEN;
+        id_w = id_w.max(clean_line(&f.id).len());
+        let st = state_label(f);
+        if f.state != TaskState::Open {
+            show_state = true;
+            state_w = state_w.max(st.len());
+        }
+        let h = clean_line(&f.origin_host);
+        if !h.is_empty() {
+            show_host = true;
+            host_w = host_w.max(h.len());
+        }
+        by_w = by_w.max(clean_line(&f.created_by).len());
     }
     let mut b = String::new();
-    let mut row = |id: &str, status: &str, kind: &str, votes: &str, age: &str, by: &str, summary: &str| {
+    let mut row = |id: &str, state: &str, host: &str, age_s: &str, by: &str, title: &str| {
         let _ = write!(b, "{id:<id_w$} ");
-        if show_status {
-            let _ = write!(b, "{status:<9} ");
+        if show_state {
+            let _ = write!(b, "{state:<state_w$} ");
         }
-        let _ = writeln!(b, "{kind:<7} {votes:>5} {age:>4} {by:<by_w$} {summary}");
+        if show_host {
+            let _ = write!(b, "{host:<host_w$} ");
+        }
+        let _ = writeln!(b, "{age_s:>4} {by:<by_w$} {title}");
     };
-    row("ID", "STATUS", "KIND", "VOTES", "AGE", "BY", "SUMMARY");
+    row("ID", "STATE", "HOST", "AGE", "BY", "SUMMARY");
     for f in entries {
-        let status = if f.status == FRICTION_OPEN { "" } else { f.status.as_str() };
-        let summary = clip(&f.summary, 100) + &marker(f);
+        let st = if f.state == TaskState::Open {
+            String::new()
+        } else {
+            state_label(f)
+        };
+        let host = clean_line(&f.origin_host);
+        let by = clean_line(&f.created_by);
+        let title = clip(&clean_line(&f.title), 100);
         row(
-            &format!("#{}", f.id),
-            status,
-            &f.kind,
-            &format!("+{}", f.votes),
-            &age(*now - f.created_at),
-            &f.filed_by,
-            &summary,
+            &clean_line(&f.id),
+            &st,
+            &host,
+            &age(*now - Time(f.created_at.0)),
+            &by,
+            &title,
         );
     }
     b
@@ -749,24 +1143,17 @@ pub fn age(d: TimeDelta) -> String {
 
 pub const FRICTION_SHOW: Doc = Doc {
     use_line: "show <id>",
-    short: "Show everything about a friction entry",
-    long: r##"Show prints a friction entry in full: who filed it, where, and with which
-build, its detail, attached command, votes, duplicates, and resolution.
+    short: "Show everything about a friction report",
+    long: r#"Show prints a friction report in full: who filed it, from which host, its
+detail, attached failed command (error_signature), votes, linked tasks and
+duplicates, and resolution.
 
-Its links to the same problem on other hosts are checked over the bus and
-listed with that entry's kind (in parentheses), status and votes there, e.g.
-"#34@workstation (bug) open, +2 there: ...". A link that has gone stale is
-flagged with "!" and what to run: out of step (one end closed, the other
-open), one-sided (the other host has no link back), not found (no such
-entry there, or a different one under its id), or unreachable (what was
-last seen).
-
-An id written N@HOST shows another host's entry #N, read over the bus: its
-summary, status, vote count, filer, resolution and links there (its
-detail, attached command and who voted stay on that host)."##,
-    example: r#"  agent friction show 12
-  agent friction show 12 --json
-  agent friction show 34@laptop-2"#,
+ID can be a report id (t301, workstation-t301) or a pre-v3 legacy number
+(150 for this host's friction #150, or 13@laptop-2 for laptop-2's #13)."#,
+    example: r#"  agent friction show t301
+  agent friction show t301 --json
+  agent friction show 150
+  agent friction show 13@laptop-2"#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
 };
@@ -785,145 +1172,189 @@ pub fn friction_show_def() -> Def {
     leaf!(FRICTION_SHOW, FrictionShowArgs, run_friction_show)
 }
 
-/// Everything show prints about an entry.
-#[derive(Serialize)]
-pub struct FrictionDetails {
-    #[serde(flatten)]
-    pub friction: Friction,
-    pub vote_list: Vec<FrictionVote>,
-    pub duplicates: Vec<Friction>,
-    /// Its links to the same problem on other hosts, checked.
-    pub links: Vec<LinkView>,
-}
-
 pub fn run_friction_show(ctx: &Ctx, args: &FrictionShowArgs) -> anyhow::Result<()> {
-    let mut arg = args.args[0].as_str();
-    if let Some((id, host)) = friction_remote::split_remote_id(arg)? {
-        match friction_remote::other_host(ctx, host)? {
-            Some(host) => return friction_remote::run_remote_show(ctx, id, &host, args.json),
-            // This host's own entry, written N@HOST.
-            None => arg = arg.split_once('@').map_or(arg, |(n, _)| n),
-        }
-    }
-    let f = get_friction(ctx, arg)?;
-    let store = ctx.store()?;
-    let vote_list = store.list_friction_votes(f.id)?;
-    let duplicates = store.list_friction(&FrictionFilter {
-        duplicate_of: f.id,
-        ..Default::default()
-    })?;
-    let mut links = links_of(ctx, std::slice::from_ref(&f))?;
-    let d = FrictionDetails {
-        links: links.remove(&f.id).unwrap_or_default(),
-        friction: f,
-        vote_list,
-        duplicates,
+    let parsed = parse_friction_id(ctx, &args.args[0])?;
+    let reply = call_task_op(
+        ctx,
+        "",
+        Some(&parsed.wire_id),
+        TaskAction::Show {
+            id: parsed.wire_id.clone(),
+        },
+        None,
+    )
+    .map_err(|e| translate_legacy_not_found(&parsed, e))?;
+    let TaskReply::Detail(detail) = reply else {
+        anyhow::bail!("unexpected task show reply: {reply:?}");
     };
     if args.json {
-        return ctx.write_out(&format!("{}\n", gojson::marshal(&d)?));
+        return ctx.print_json(&detail);
     }
-    ctx.write_out(&format_friction_show(&d))
+    ctx.write_out(&format_report_show(&detail))
 }
 
-fn format_friction_show(d: &FrictionDetails) -> String {
-    let f = &d.friction;
+pub fn format_report_show(d: &TaskDetail) -> String {
+    let item = &d.item;
+    let votes: Vec<_> = d
+        .notes
+        .iter()
+        .filter(|n| n.kind == TaskNoteKind::Vote)
+        .collect();
+    let kind = report_kind(item, Some(&d.notes));
+    let practice = report_practice_path(item, Some(&d.notes));
+    let (_, _, clean_detail) = parse_report_body(&item.body);
+
     let mut b = String::new();
-    let _ = writeln!(b, "#{} {}, {}, +{}: {}", f.id, f.kind, f.status, f.votes, f.summary);
+    let legacy_suffix = if item.legacy_ref.is_empty() {
+        String::new()
+    } else {
+        format!(" [{}]", clean_line(&item.legacy_ref))
+    };
     let _ = writeln!(
         b,
-        "Filed by {}{} on {}, {}, build {}, in {}",
-        f.filed_by,
-        parent_note(&f.parent),
-        f.host,
-        stamp(&f.created_at),
-        f.build,
-        f.cwd
+        "{} {}, {}, +{} (v{}){}: {}",
+        clean_line(&item.id),
+        kind,
+        state_label(item),
+        votes.len(),
+        item.version,
+        legacy_suffix,
+        clean_line(&item.title)
     );
-    if !f.practice_path.is_empty() {
-        let _ = writeln!(b, "Practice: {}", f.practice_path);
+    let host_part = if item.origin_host.is_empty() {
+        String::new()
+    } else {
+        format!(" on {}", clean_line(&item.origin_host))
+    };
+    let source_part = if item.source.is_empty() {
+        String::new()
+    } else {
+        format!(", source {}", clean_line(&item.source))
+    };
+    let _ = writeln!(
+        b,
+        "Filed by {}{host_part}, {}{source_part}",
+        clean_line(&item.created_by),
+        stamp(&Time(item.created_at.0)),
+    );
+    if !item.owner.is_empty() {
+        let _ = writeln!(b, "Owner: {}", clean_line(&item.owner));
     }
-    if let Some(c) = &f.command {
-        let _ = writeln!(b, "Command: {}", format_attached(c, None));
+    if !practice.is_empty() {
+        let _ = writeln!(b, "Practice: {}", clean_line(&practice));
     }
-    if !f.detail.is_empty() {
-        let _ = write!(b, "\n{}\n\n", f.detail);
-    }
-    if !f.accepted_by.is_empty() {
-        let _ = writeln!(
-            b,
-            "Accepted by {}, {}{}",
-            f.accepted_by,
-            stamp(&f.accepted_at),
-            note_part(&f.accept_note)
-        );
-    }
-    match f.status.as_str() {
-        FRICTION_RESOLVED => {
+    if !item.error_signature.is_empty() {
+        if let Some(c) = parse_attached_command(&item.error_signature) {
+            let _ = writeln!(b, "Command: {}", format_attached(&c, None));
+        } else {
             let _ = writeln!(
                 b,
-                "Resolved by {}, {}{}",
-                f.resolved_by,
-                stamp(&f.resolved_at),
-                note_part(&f.resolution)
+                "Error: {}",
+                clean_inline_multiline(&item.error_signature, "       ")
             );
         }
-        FRICTION_WONTFIX => {
-            let _ = writeln!(
-                b,
-                "Won't fix, by {}, {}{}",
-                f.resolved_by,
-                stamp(&f.resolved_at),
-                note_part(&f.resolution)
-            );
-        }
-        FRICTION_DUPLICATE => {
-            let _ = writeln!(
-                b,
-                "Duplicate of #{}, by {}, {}{}",
-                f.duplicate_of,
-                f.resolved_by,
-                stamp(&f.resolved_at),
-                note_part(&f.resolution)
-            );
-        }
-        _ => {}
     }
-    if !d.vote_list.is_empty() {
-        b.push_str("Votes:\n");
-        for v in &d.vote_list {
-            let _ = writeln!(
-                b,
-                "  {} {}{}, build {}{}",
-                stamp(&v.created_at),
-                v.voter,
-                parent_note(&v.parent),
-                v.build,
-                note_part(&v.note)
-            );
-            if let Some(c) = &v.command {
-                let _ = writeln!(b, "    command: {}", format_attached(c, None));
+    if !clean_detail.is_empty() {
+        let _ = write!(b, "\n{}\n\n", sanitize_terminal(clean_detail));
+    }
+    if !item.resolution.is_empty() || item.state.is_terminal() {
+        let closed_at = if item.closed_at.is_zero() {
+            String::new()
+        } else {
+            format!(", {}", stamp(&Time(item.closed_at.0)))
+        };
+        let res = clean_inline_multiline(&item.resolution, "  ");
+        match item.outcome {
+            Some(TaskOutcome::Wontfix) => {
+                let _ = writeln!(b, "Won't fix{closed_at}{}", note_part(&res));
+            }
+            Some(TaskOutcome::Duplicate) => {
+                let orig = item
+                    .links
+                    .iter()
+                    .find(|l| l.kind == TaskLinkKind::Duplicate && l.task_id == item.id)
+                    .map(|l| clean_line(&l.report_id))
+                    .unwrap_or_default();
+                if orig.is_empty() {
+                    let _ = writeln!(b, "Duplicate{closed_at}{}", note_part(&res));
+                } else {
+                    let _ = writeln!(b, "Duplicate of {orig}{closed_at}{}", note_part(&res));
+                }
+            }
+            Some(o) => {
+                let _ = writeln!(b, "Resolved ({}{closed_at}){}", o.as_str(), note_part(&res));
+            }
+            None if item.state == TaskState::Cancelled => {
+                let _ = writeln!(b, "Cancelled{closed_at}{}", note_part(&res));
+            }
+            None => {
+                let _ = writeln!(b, "Resolved{closed_at}{}", note_part(&res));
             }
         }
     }
-    if !d.duplicates.is_empty() {
+
+    let resolving_tasks: Vec<String> = item
+        .links
+        .iter()
+        .filter(|l| l.kind == TaskLinkKind::Resolves && l.report_id == item.id)
+        .map(|l| clean_line(&l.task_id))
+        .collect();
+    if !resolving_tasks.is_empty() {
+        let _ = writeln!(b, "Resolved by tasks: {}", resolving_tasks.join(", "));
+    }
+
+    let duplicates: Vec<String> = item
+        .links
+        .iter()
+        .filter(|l| l.kind == TaskLinkKind::Duplicate && l.report_id == item.id)
+        .map(|l| clean_line(&l.task_id))
+        .collect();
+    if !duplicates.is_empty() {
         b.push_str("Duplicates:\n");
-        for dup in &d.duplicates {
+        for dup in &duplicates {
+            let _ = writeln!(b, "  {dup}");
+        }
+    }
+
+    if !votes.is_empty() {
+        b.push_str("Votes:\n");
+        for v in &votes {
             let _ = writeln!(
                 b,
-                "  #{} +{} by {}: {}",
-                dup.id, dup.votes, dup.filed_by, dup.summary
+                "  {} {}{}",
+                stamp(&Time(v.created_at.0)),
+                clean_line(&v.author),
+                note_part(&clean_inline_multiline(&v.body, "    "))
+            );
+            if let Some(sig) = v.meta.get("error_signature").and_then(|s| s.as_str()) {
+                if let Some(c) = parse_attached_command(sig) {
+                    let _ = writeln!(b, "    command: {}", format_attached(&c, None));
+                } else if !sig.trim().is_empty() {
+                    let _ = writeln!(b, "    error: {}", clean_line(sig));
+                }
+            }
+        }
+    }
+
+    let other_notes: Vec<_> = d
+        .notes
+        .iter()
+        .filter(|n| n.kind != TaskNoteKind::Vote && !n.body.trim().is_empty())
+        .collect();
+    if !other_notes.is_empty() {
+        b.push_str("Notes:\n");
+        for n in other_notes {
+            let _ = writeln!(
+                b,
+                "  {} [{}] {}: {}",
+                stamp(&Time(n.created_at.0)),
+                n.kind.as_str(),
+                clean_line(&n.author),
+                clean_inline_multiline(&n.body, "    ")
             );
         }
     }
-    b.push_str(&format_friction_links(f, &d.links));
     b
-}
-
-pub fn parent_note(parent: &str) -> String {
-    if parent.is_empty() {
-        return String::new();
-    }
-    format!(" (helper of {parent})")
 }
 
 pub fn note_part(note: &str) -> String {
@@ -949,103 +1380,25 @@ fn format_attached(c: &AttachedCommand, code: Option<fn(&str) -> String>) -> Str
     let mut s = format!("{line} (exit {}, {})", c.exit_code, stamp(&c.at));
     if !c.error.is_empty() {
         s += ": ";
-        s += &c.error;
+        s += &clean_line(&c.error);
     }
     s
-}
-
-// `agent friction accept`
-
-pub const FRICTION_ACCEPT: Doc = Doc {
-    use_line: "accept <id>",
-    short: "Mark an open friction entry as accepted",
-    long: r#"Accept marks an open entry as accepted: someone means to fix it. It records
-who accepted it, and an optional note."#,
-    example: r#"  agent friction accept 12 --note "will fold into the wait rework""#,
-    args: ArgRule::Exact(1),
-    ..Doc::DEFAULT
-};
-
-/// The flags and arguments of `agent friction accept`.
-#[derive(clap::Args, Debug, Clone)]
-pub struct FrictionAcceptArgs {
-    #[arg(
-        long = "note",
-        value_name = "string",
-        default_value = "",
-        help = "Why, or what the plan is",
-    )]
-    pub note: String,
-    /// The positional arguments, checked against FRICTION_ACCEPT.args.
-    #[arg(hide = true)]
-    pub args: Vec<String>,
-}
-
-pub fn friction_accept_def() -> Def {
-    leaf!(FRICTION_ACCEPT, FrictionAcceptArgs, run_friction_accept)
-}
-
-pub fn run_friction_accept(ctx: &Ctx, args: &FrictionAcceptArgs) -> anyhow::Result<()> {
-    let mut f = get_friction(ctx, &args.args[0])?;
-    if f.status != FRICTION_OPEN {
-        anyhow::bail!(
-            "friction #{} is already {}{}; accept takes open entries",
-            f.id,
-            f.status,
-            by_whom(&f)
-        );
-    }
-    let now = Time::now();
-    f.status = FRICTION_ACCEPTED.to_string();
-    f.updated_at = now;
-    f.accepted_by = friction_caller(ctx).0;
-    f.accepted_at = now;
-    f.accept_note = args.note.trim().to_string();
-    ctx.store()?.update_friction(&f)?;
-    ctx.publish_changed(agent_bus::CHANGED_FRICTION, &f.id.to_string());
-    ctx.write_out(&format!(
-        "Accepted friction #{} ({}): {}\n",
-        f.id,
-        f.kind,
-        clip(&f.summary, 100)
-    ))
-}
-
-/// Says who moved f to its status, e.g. " (by lead)", if anyone did.
-fn by_whom(f: &Friction) -> String {
-    let by = if f.status == FRICTION_ACCEPTED {
-        &f.accepted_by
-    } else {
-        &f.resolved_by
-    };
-    if by.is_empty() {
-        return String::new();
-    }
-    format!(" (by {by})")
 }
 
 // `agent friction resolve`
 
 pub const FRICTION_RESOLVE: Doc = Doc {
-    use_line: "resolve <id> (--note TEXT | --wontfix --note TEXT | --dup OTHER_ID | --linked)",
-    short: "Close a friction entry: fixed, won't fix, or duplicate",
-    long: r#"Resolve closes an open or accepted entry, recording who closed it:
+    use_line: "resolve <id> (--resolution TEXT | --wontfix --resolution TEXT | --dup OTHER_ID)",
+    short: "Close a friction report: fixed, won't fix, or duplicate",
+    long: r#"Resolve closes an open or active friction report in the hub task store:
 
-  --note TEXT              fixed; the note says how (a commit, a command)
-  --wontfix --note TEXT    not going to change; the note says why
-  --dup OTHER_ID           the same as another entry here, whose votes
-                           then include this one's (and which takes over
-                           its links to other hosts)
-
-Fixed or won't fix, it closes the entries linked to it on other hosts the
-same way, over the agent bus, and theirs in turn; --only closes just this
-one. A host that can't be reached is listed with what to run: once its bus
-answers, --linked passes a closed entry's resolution on to its linked
-entries still open."#,
-    example: r#"  agent friction resolve 12 --note "wait names the last status (abc1234)"
-  agent friction resolve 13 --wontfix --note "keys is raw by design; use send"
-  agent friction resolve 14 --dup 12
-  agent friction resolve 12 --linked"#,
+  --resolution TEXT              fixed; says how (a commit, a command); --note is an alias
+  --wontfix --resolution TEXT    not going to change; says why
+  --dup OTHER_ID                 duplicates another report (linked as duplicate)
+  --if-version N                 close only if the report is still at version N"#,
+    example: r#"  agent friction resolve t301 --resolution "wait names the last status (abc1234)"
+  agent friction resolve t302 --wontfix --resolution "keys is raw by design; use send"
+  agent friction resolve t303 --dup t301"#,
     args: ArgRule::Exact(1),
     exclusive: &[&["wontfix", "dup"]],
     ..Doc::DEFAULT
@@ -1056,24 +1409,30 @@ entries still open."#,
 pub struct FrictionResolveArgs {
     #[arg(
         long = "dup",
-        value_name = "string",
+        value_name = "ID",
         default_value = "",
-        help = "Close it as a duplicate of this entry",
+        help = "Close it as a duplicate of this report",
     )]
     pub dup: String,
-    #[arg(long = "linked", help = "Pass a closed entry's resolution on to its linked entries")]
-    pub linked: bool,
     #[arg(
-        long = "note",
+        long = "resolution",
+        alias = "note",
         value_name = "string",
         default_value = "",
-        help = "How it was fixed, or why it won't be",
+        help = "How it was fixed, or why it won't be (alias: --note)",
     )]
-    pub note: String,
-    #[arg(long = "only", help = "Resolve only this entry, not its linked entries on other hosts")]
-    pub only: bool,
+    pub resolution: String,
     #[arg(long = "wontfix", help = "Close it as won't fix")]
     pub wontfix: bool,
+    #[arg(
+        long = "if-version",
+        alias = "version",
+        value_name = "N",
+        help = "Apply only if the report is at version N"
+    )]
+    pub if_version: Option<i64>,
+    #[arg(long = "json", help = "Print the closed report as JSON")]
+    pub json: bool,
     /// The positional arguments, checked against FRICTION_RESOLVE.args.
     #[arg(hide = true)]
     pub args: Vec<String>,
@@ -1083,366 +1442,93 @@ pub fn friction_resolve_def() -> Def {
     leaf!(FRICTION_RESOLVE, FrictionResolveArgs, run_friction_resolve)
 }
 
+pub(crate) fn build_resolve_request(
+    ctx: &Ctx,
+    args: &FrictionResolveArgs,
+) -> anyhow::Result<(ParsedFrictionId, TaskDoneRequest)> {
+    let parsed = parse_friction_id(ctx, &args.args[0])?;
+    let mut resolution = args.resolution.trim().to_string();
+    let dup_id = if args.dup.trim().is_empty() {
+        String::new()
+    } else {
+        let dup = parse_friction_id(ctx, &args.dup)?;
+        if dup.wire_id == parsed.wire_id {
+            anyhow::bail!("report {} can't be a duplicate of itself", parsed.wire_id);
+        }
+        dup.wire_id
+    };
+
+    if dup_id.is_empty() && resolution.is_empty() {
+        anyhow::bail!(
+            "--resolution (or --note) is required: say how it was fixed, or with --wontfix, why it won't be (or close it with --dup ID)"
+        );
+    }
+    if !dup_id.is_empty() && resolution.is_empty() {
+        resolution = format!("duplicate of {dup_id}");
+    }
+
+    let outcome = if args.wontfix {
+        Some(TaskOutcome::Wontfix)
+    } else if !dup_id.is_empty() {
+        Some(TaskOutcome::Duplicate)
+    } else {
+        Some(TaskOutcome::Note)
+    };
+
+    let req = TaskDoneRequest {
+        id: parsed.wire_id.clone(),
+        note: resolution.clone(),
+        force_reason: String::new(),
+        resolution,
+        outcome,
+        duplicate_of: dup_id,
+        expected_version: args.if_version,
+    };
+    Ok((parsed, req))
+}
+
 pub fn run_friction_resolve(ctx: &Ctx, args: &FrictionResolveArgs) -> anyhow::Result<()> {
-    let note = args.note.trim().to_string();
-    if args.linked {
-        if !note.is_empty() || args.wontfix || !args.dup.is_empty() || args.only {
-            anyhow::bail!(
-                "--linked takes no --note, --wontfix, --dup or --only: it passes the entry's own resolution on to its linked entries"
-            );
-        }
-        let f = get_friction(ctx, &args.args[0])?;
-        let req = FrictionResolveRequest {
-            id: f.id,
-            note: String::new(),
-            wontfix: false,
-            only: false,
-            linked: true,
-        };
-        return match exec_friction_resolve_with_sink(ctx, &req, None, |s| ctx.write_out(s)) {
-            Ok(_) => Ok(()),
-            Err(FrictionResolveError::Fatal(e) | FrictionResolveError::Partial { err: e, .. }) => {
-                Err(e)
-            }
-        };
-    }
-    if args.dup.is_empty() {
-        if note.is_empty() {
-            anyhow::bail!(
-                "--note is required: say how it was fixed, or with --wontfix, why it won't be (or close it with --dup ID)"
-            );
-        }
-        let f = get_friction(ctx, &args.args[0])?;
-        let req = FrictionResolveRequest {
-            id: f.id,
-            note,
-            wontfix: args.wontfix,
-            only: args.only,
-            linked: false,
-        };
-        return match exec_friction_resolve_with_sink(ctx, &req, None, |s| ctx.write_out(s)) {
-            Ok(_) => Ok(()),
-            Err(FrictionResolveError::Fatal(e) | FrictionResolveError::Partial { err: e, .. }) => {
-                Err(e)
-            }
-        };
-    }
-    let mut f = get_friction(ctx, &args.args[0])?;
-    if f.status != FRICTION_OPEN && f.status != FRICTION_ACCEPTED {
-        anyhow::bail!(
-            "friction #{} is already closed as {}{}",
-            f.id,
-            f.status,
-            by_whom(&f)
-        );
-    }
-
-    let mut o = get_friction(ctx, &args.dup)?;
-    // Duplicates stay one level deep: point at the original's original.
-    if o.status == FRICTION_DUPLICATE {
-        o = get_friction(ctx, &o.duplicate_of.to_string())?;
-    }
-    if o.id == f.id {
-        anyhow::bail!("friction #{} can't be a duplicate of itself", f.id);
-    }
-
-    let store = ctx.store()?;
-    let had_links = !store.list_friction_links(f.id)?.is_empty();
-
-    let now = Time::now();
-    f.updated_at = now;
-    f.resolved_at = now;
-    f.resolution = note;
-    f.resolved_by = friction_caller(ctx).0;
-    f.status = FRICTION_DUPLICATE.to_string();
-    f.duplicate_of = o.id;
-    store.update_friction(&f)?;
-    ctx.publish_changed(agent_bus::CHANGED_FRICTION, &f.id.to_string());
-
-    let votes = match store.get_friction(o.id) {
-        Ok(Some(updated)) => updated.votes,
-        _ => o.votes,
+    let (parsed, req) = build_resolve_request(ctx, args)?;
+    let dup_target = req.duplicate_of.clone();
+    let reply = call_task_op(
+        ctx,
+        "",
+        Some(&parsed.wire_id),
+        TaskAction::Done(req),
+        None,
+    )
+    .map_err(|e| translate_legacy_not_found(&parsed, e))?;
+    let TaskReply::Item(item) = reply else {
+        anyhow::bail!("unexpected task done reply: {reply:?}");
     };
-    let mut out = format!(
-        "Closed friction #{} as a duplicate of #{} (now +{votes}).\n",
-        f.id, o.id
-    );
-    if had_links {
-        let _ = writeln!(out, "Its links to other hosts' entries moved to #{}.", o.id);
+    if args.json {
+        return ctx.print_json(&item);
     }
-    ctx.write_out(&out)
-}
-
-/// Error returned by [`exec_friction_resolve`]: either a pre-mutation failure
-/// (`Fatal`) or a propagation failure after the local resolve / earlier peers
-/// already ran (`Partial`, preserving everything already done).
-pub(crate) enum FrictionResolveError {
-    Fatal(anyhow::Error),
-    Partial {
-        err: anyhow::Error,
-        response: Box<FrictionResolveResponse>,
-    },
-}
-
-/// Shared buffered entry point for the local-only `control.sock`
-/// `friction_resolve` op (supports both normal resolve and `linked` retry).
-pub(crate) fn exec_friction_resolve(
-    ctx: &Ctx,
-    req: &FrictionResolveRequest,
-    live_bus: Option<(&Conn, &Context, &str)>,
-) -> Result<FrictionResolveResponse, FrictionResolveError> {
-    let mut output = String::new();
-    match exec_friction_resolve_with_sink(ctx, req, live_bus, |s| {
-        output.push_str(s);
-        Ok(())
-    }) {
-        Ok(mut resp) => {
-            resp.output = output;
-            Ok(resp)
-        }
-        Err(FrictionResolveError::Partial { err, mut response }) => {
-            response.output = output;
-            Err(FrictionResolveError::Partial { err, response })
-        }
-        Err(FrictionResolveError::Fatal(e)) => Err(FrictionResolveError::Fatal(e)),
-    }
-}
-
-/// Shared streaming implementation of `agent friction resolve` (normal and
-/// `--linked`) and `control.sock`'s `friction_resolve` op.
-fn exec_friction_resolve_with_sink(
-    ctx: &Ctx,
-    req: &FrictionResolveRequest,
-    live_bus: Option<(&Conn, &Context, &str)>,
-    mut emit: impl FnMut(&str) -> anyhow::Result<()>,
-) -> Result<FrictionResolveResponse, FrictionResolveError> {
-    let note = req.note.trim().to_string();
-    if req.linked {
-        if !note.is_empty() || req.wontfix || req.only {
-            return Err(FrictionResolveError::Fatal(anyhow::anyhow!(
-                "--linked takes no --note, --wontfix, --dup or --only: it passes the entry's own resolution on to its linked entries"
-            )));
-        }
-        if req.id < 1 {
-            return Err(FrictionResolveError::Fatal(anyhow::anyhow!(
-                "{} isn't a friction id: ids are numbers, like 12 or #12 (agent friction list shows them)",
-                strconv::quote(&req.id.to_string())
-            )));
-        }
-        let f = get_friction(ctx, &req.id.to_string()).map_err(FrictionResolveError::Fatal)?;
-        if f.status == FRICTION_DUPLICATE {
-            return Err(FrictionResolveError::Fatal(anyhow::anyhow!(
-                "friction #{} is a duplicate of #{}, which holds its links: agent friction resolve {} --linked",
-                f.id,
-                f.duplicate_of,
-                f.duplicate_of
-            )));
-        }
-        if friction_is_open(&f.status) {
-            return Err(FrictionResolveError::Fatal(anyhow::anyhow!(
-                "friction #{} is still {}: agent friction resolve {} --note \"...\" resolves it and its linked entries",
-                f.id,
-                f.status,
-                f.id
-            )));
-        }
-        let store = ctx.store().map_err(FrictionResolveError::Fatal)?;
-        let links = store
-            .list_friction_links(f.id)
-            .map_err(FrictionResolveError::Fatal)?;
-        if links.is_empty() {
-            return Err(FrictionResolveError::Fatal(anyhow::anyhow!(
-                "friction #{} has no links to other hosts' entries (agent friction link {} ID@HOST makes one)",
-                f.id,
-                f.id
-            )));
-        }
-        let own_host = live_bus
-            .map(|(_, _, h)| h.to_string())
-            .unwrap_or_else(|| ctx.cfg().host.clone());
-        let mut peers = Vec::new();
-        let mut left = Vec::new();
-        let prop_res = resolve_linked_live(ctx, &f, live_bus, &mut peers, &mut left, &mut emit);
-        let entry = friction_entry_of(store, &own_host, &f)
-            .unwrap_or_else(|_| fallback_friction_entry(&own_host, &f));
-        return match prop_res {
-            Ok(()) => Ok(FrictionResolveResponse {
-                entry,
-                peers,
-                left,
-                error: String::new(),
-                output: String::new(),
-            }),
-            Err(err) => Err(FrictionResolveError::Partial {
-                response: Box::new(FrictionResolveResponse {
-                    entry,
-                    peers,
-                    left,
-                    error: format!("{err:#}"),
-                    output: String::new(),
-                }),
-                err,
-            }),
-        };
-    }
-
-    if note.is_empty() {
-        return Err(FrictionResolveError::Fatal(anyhow::anyhow!(
-            "--note is required: say how it was fixed, or with --wontfix, why it won't be (or close it with --dup ID)"
-        )));
-    }
-    if req.id < 1 {
-        return Err(FrictionResolveError::Fatal(anyhow::anyhow!(
-            "{} isn't a friction id: ids are numbers, like 12 or #12 (agent friction list shows them)",
-            strconv::quote(&req.id.to_string())
-        )));
-    }
-    let mut f = get_friction(ctx, &req.id.to_string()).map_err(FrictionResolveError::Fatal)?;
-    if f.status != FRICTION_OPEN && f.status != FRICTION_ACCEPTED {
-        return Err(FrictionResolveError::Fatal(anyhow::anyhow!(
-            "friction #{} is already closed as {}{}",
-            f.id,
-            f.status,
-            by_whom(&f)
-        )));
-    }
-
-    let store = ctx.store().map_err(FrictionResolveError::Fatal)?;
-    let own_host = live_bus
-        .map(|(_, _, h)| h.to_string())
-        .unwrap_or_else(|| ctx.cfg().host.clone());
-    let now = Time::now();
-    f.updated_at = now;
-    f.resolved_at = now;
-    f.resolution = note;
-    f.resolved_by = if live_bus.is_some() {
-        "user".to_string()
+    let id = clean_line(&item.id);
+    if args.wontfix {
+        ctx.write_out(&format!("Closed report {id} as wontfix (v{}).\n", item.version))
+    } else if !dup_target.is_empty() {
+        ctx.write_out(&format!(
+            "Closed report {id} as a duplicate of {} (v{}).\n",
+            clean_line(&dup_target),
+            item.version
+        ))
     } else {
-        friction_caller(ctx).0
-    };
-    f.status = if req.wontfix {
-        FRICTION_WONTFIX.to_string()
-    } else {
-        FRICTION_RESOLVED.to_string()
-    };
-    store
-        .update_friction(&f)
-        .map_err(FrictionResolveError::Fatal)?;
-    if let Some((nc, _, _)) = live_bus {
-        super::root::publish_changed_on(
-            nc,
-            &own_host,
-            agent_bus::CHANGED_FRICTION,
-            &f.id.to_string(),
-        );
-    } else {
-        ctx.publish_changed(agent_bus::CHANGED_FRICTION, &f.id.to_string());
+        ctx.write_out(&format!("Resolved report {id} (v{}).\n", item.version))
     }
-
-    let line = if f.status == FRICTION_WONTFIX {
-        format!("Closed friction #{} ({}) as wontfix.\n", f.id, f.kind)
-    } else {
-        format!("Resolved friction #{} ({}).\n", f.id, f.kind)
-    };
-    if let Err(err) = emit(&line) {
-        let entry = friction_entry_of(store, &own_host, &f)
-            .unwrap_or_else(|_| fallback_friction_entry(&own_host, &f));
-        return Err(FrictionResolveError::Partial {
-            response: Box::new(FrictionResolveResponse {
-                entry,
-                peers: Vec::new(),
-                left: Vec::new(),
-                error: format!("{err:#}"),
-                output: String::new(),
-            }),
-            err,
-        });
-    }
-
-    let mut peers = Vec::new();
-    let mut left = Vec::new();
-    if !req.only
-        && let Err(err) = resolve_linked_live(ctx, &f, live_bus, &mut peers, &mut left, &mut emit)
-    {
-        let entry = friction_entry_of(store, &own_host, &f)
-            .unwrap_or_else(|_| fallback_friction_entry(&own_host, &f));
-        return Err(FrictionResolveError::Partial {
-            response: Box::new(FrictionResolveResponse {
-                entry,
-                peers,
-                left,
-                error: format!("{err:#}"),
-                output: String::new(),
-            }),
-            err,
-        });
-    }
-    let entry = friction_entry_of(store, &own_host, &f)
-        .unwrap_or_else(|_| fallback_friction_entry(&own_host, &f));
-    Ok(FrictionResolveResponse {
-        entry,
-        peers,
-        left,
-        error: String::new(),
-        output: String::new(),
-    })
-}
-
-fn fallback_friction_entry(host: &str, f: &Friction) -> agent_wire::FrictionEntry {
-    agent_wire::FrictionEntry {
-        host: host.to_string(),
-        id: f.id,
-        uid: f.uid.clone(),
-        summary: f.summary.clone(),
-        kind: f.kind.clone(),
-        status: f.status.clone(),
-        votes: f.votes,
-        filed_by: f.filed_by.clone(),
-        resolved_by: f.resolved_by.clone(),
-        resolution: f.resolution.clone(),
-        created_at: agent_wire::Time(f.created_at.0),
-        resolved_at: agent_wire::Time(f.resolved_at.0),
-        ..Default::default()
-    }
-}
-
-/// Reads the entry an id argument ("12" or "#12") names, or says why it
-/// can't.
-pub fn get_friction(ctx: &Ctx, arg: &str) -> anyhow::Result<Friction> {
-    let id = arg
-        .strip_prefix('#')
-        .unwrap_or(arg)
-        .parse::<i64>()
-        .ok()
-        .filter(|id| *id >= 1);
-    let Some(id) = id else {
-        anyhow::bail!(
-            "{} isn't a friction id: ids are numbers, like 12 or #12 (agent friction list shows them)",
-            strconv::quote(arg)
-        );
-    };
-    let store = ctx.store()?;
-    if let Some(f) = store.get_friction(id)? {
-        return Ok(f);
-    }
-    let last = store.last_friction_id()?;
-    if last == 0 {
-        anyhow::bail!("no friction #{id}: nothing has been filed on this host yet");
-    }
-    anyhow::bail!("no friction #{id} (latest is #{last}); agent friction list --status all lists them")
 }
 
 // `agent friction export`
 
 pub const FRICTION_EXPORT: Doc = Doc {
     use_line: "export",
-    short: "Write the friction box as Markdown",
-    long: r#"Export writes friction entries as Markdown to stdout, one section per
-entry, grouped by status. The resolved section is the tool's record of what
-changed and who asked. By default it writes every entry; --status as for
-list."#,
+    short: "Write friction reports as Markdown",
+    long: r#"Export writes friction reports from the hub task store as Markdown to stdout,
+one section per report, grouped by state/outcome. By default it writes every
+report; --status, --host, --kind and --by filter as for list."#,
     example: r#"  agent friction export
-  agent friction export --status resolved"#,
+  agent friction export --status resolved
+  agent friction export --host laptop-2"#,
     args: ArgRule::None,
     ..Doc::DEFAULT
 };
@@ -1454,16 +1540,23 @@ pub struct FrictionExportArgs {
         long = "by",
         value_name = "string",
         default_value = "",
-        help = "Only entries filed by this agent (\"user\" for people)",
+        help = "Only reports filed by this agent (\"user\" for people)",
     )]
     pub by: String,
+    #[arg(
+        long = "host",
+        value_name = "string",
+        default_value = "",
+        help = "Only reports filed from this host (origin_host)"
+    )]
+    pub host: String,
     #[arg(long = "kind", value_name = "string", default_value = "", help = "Only this kind")]
     pub kind: String,
     #[arg(
         long = "status",
         value_name = "string",
         default_value = "",
-        help = "open, accepted, resolved, wontfix, duplicate, all; comma-separated (default: list open,accepted; export all)",
+        help = "open, active, blocked, done, cancelled, resolved, wontfix, duplicate, all; comma-separated (default: all)",
     )]
     pub status: String,
     /// The positional arguments, checked against FRICTION_EXPORT.args.
@@ -1476,18 +1569,22 @@ pub fn friction_export_def() -> Def {
 }
 
 pub fn run_friction_export(ctx: &Ctx, args: &FrictionExportArgs) -> anyhow::Result<()> {
-    let filter = ListFilter {
-        status: &args.status,
-        kind: &args.kind,
-        by: &args.by,
+    let filter = build_report_filter(
+        ctx,
+        false,
+        &args.status,
+        &args.kind,
+        &args.by,
+        &args.host,
+        true,
+    )?;
+    let entries = query_reports(ctx, &filter)?;
+    let scope = if filter.origin_host.is_empty() {
+        "fleet".to_string()
+    } else {
+        filter.origin_host
     };
-    let entries = list_friction(ctx, &filter, None)?;
-    let links = ctx.store()?.list_friction_links(0)?;
-    let mut by_entry: HashMap<i64, Vec<FrictionLink>> = HashMap::new();
-    for l in links {
-        by_entry.entry(l.friction_id).or_default().push(l);
-    }
-    ctx.write_out(&format_friction_export(&entries, &by_entry, &ctx.cfg().host))
+    ctx.write_out(&format_report_export(&entries, &scope))
 }
 
 /// Wraps s in a code span, with a fence of more backticks than s has in a
@@ -1505,97 +1602,89 @@ pub fn markdown_code(s: &str) -> String {
     format!("{fence}{s}{fence}")
 }
 
-fn friction_status_heading(status: &str) -> &'static str {
-    match status {
-        FRICTION_OPEN => "Open",
-        FRICTION_ACCEPTED => "Accepted",
-        FRICTION_RESOLVED => "Resolved",
-        FRICTION_WONTFIX => "Won't fix",
-        FRICTION_DUPLICATE => "Duplicates",
-        _ => "",
+fn export_bucket(item: &TaskItem) -> &'static str {
+    match (item.state, item.outcome) {
+        (TaskState::Open, _) => "Open",
+        (TaskState::Active | TaskState::InProgress, _) => "Active",
+        (TaskState::Blocked, _) => "Blocked",
+        (TaskState::Done, Some(TaskOutcome::Wontfix)) => "Won't fix",
+        (TaskState::Done, Some(TaskOutcome::Duplicate)) => "Duplicates",
+        (TaskState::Done, _) => "Resolved",
+        (TaskState::Cancelled, _) => "Cancelled",
+        _ => "Active",
     }
 }
 
-/// Renders entries as Markdown, a section per status in lifecycle order,
-/// keeping the entries' order within each, with their links (by entry id) as
-/// last seen.
-pub fn format_friction_export(
-    entries: &[Friction],
-    links: &HashMap<i64, Vec<FrictionLink>>,
-    host: &str,
-) -> String {
+/// Renders reports as Markdown, grouped by lifecycle section.
+pub fn format_report_export(entries: &[TaskItem], scope: &str) -> String {
     let mut b = String::new();
-    let _ = writeln!(b, "# Friction on {host}");
+    let _ = writeln!(b, "# Friction reports ({scope})");
     if entries.is_empty() {
         b.push_str("\nNo entries.\n");
+        return b;
     }
-    for status in FRICTION_STATUSES {
-        let group: Vec<&Friction> = entries.iter().filter(|f| f.status == *status).collect();
+    const SECTIONS: &[&str] = &[
+        "Open",
+        "Active",
+        "Blocked",
+        "Resolved",
+        "Won't fix",
+        "Duplicates",
+        "Cancelled",
+    ];
+    for section in SECTIONS {
+        let group: Vec<&TaskItem> = entries
+            .iter()
+            .filter(|f| export_bucket(f) == *section)
+            .collect();
         if group.is_empty() {
             continue;
         }
-        let _ = writeln!(b, "\n## {}", friction_status_heading(status));
+        let _ = writeln!(b, "\n## {section}");
         for f in group {
-            let _ = write!(b, "\n### #{} {}\n\n", f.id, f.summary);
+            let kind = report_kind(f, None);
+            let practice = report_practice_path(f, None);
+            let (_, _, clean_detail) = parse_report_body(&f.body);
+            let _ = write!(b, "\n### {} {}\n\n", f.id, f.title);
+            let host_part = if f.origin_host.is_empty() {
+                String::new()
+            } else {
+                format!(" on {}", f.origin_host)
+            };
             let _ = writeln!(
                 b,
-                "{}, +{}. Filed by {}{}, {}, build {}.",
-                f.kind,
-                f.votes,
-                f.filed_by,
-                parent_note(&f.parent),
-                stamp(&f.created_at),
-                f.build
+                "{kind}. Filed by {}{host_part}, {}.",
+                f.created_by,
+                stamp(&Time(f.created_at.0))
             );
-            if !f.accepted_by.is_empty() {
-                let _ = writeln!(
-                    b,
-                    "Accepted by {}, {}{}.",
-                    f.accepted_by,
-                    stamp(&f.accepted_at),
-                    note_part(&f.accept_note)
-                );
-            }
-            match f.status.as_str() {
-                FRICTION_RESOLVED => {
-                    let _ = writeln!(
-                        b,
-                        "Resolved by {}, {}{}.",
-                        f.resolved_by,
-                        stamp(&f.resolved_at),
-                        note_part(&f.resolution)
-                    );
+            if !f.resolution.is_empty() {
+                let closed = if f.closed_at.is_zero() {
+                    String::new()
+                } else {
+                    format!(" ({})", stamp(&Time(f.closed_at.0)))
+                };
+                match f.outcome {
+                    Some(TaskOutcome::Wontfix) => {
+                        let _ = writeln!(b, "Won't fix{closed}: {}.", f.resolution);
+                    }
+                    Some(TaskOutcome::Duplicate) => {
+                        let _ = writeln!(b, "Duplicate{closed}: {}.", f.resolution);
+                    }
+                    _ => {
+                        let _ = writeln!(b, "Resolved{closed}: {}.", f.resolution);
+                    }
                 }
-                FRICTION_WONTFIX => {
-                    let _ = writeln!(
-                        b,
-                        "Won't fix ({}, {}){}.",
-                        f.resolved_by,
-                        stamp(&f.resolved_at),
-                        note_part(&f.resolution)
-                    );
-                }
-                FRICTION_DUPLICATE => {
-                    let _ = writeln!(
-                        b,
-                        "Duplicate of #{} ({}, {}){}.",
-                        f.duplicate_of,
-                        f.resolved_by,
-                        stamp(&f.resolved_at),
-                        note_part(&f.resolution)
-                    );
-                }
-                _ => {}
             }
-            b.push_str(&format_export_links(links.get(&f.id)));
-            if !f.practice_path.is_empty() {
-                let _ = writeln!(b, "Practice: {}", f.practice_path);
+            if !practice.is_empty() {
+                let _ = writeln!(b, "Practice: {practice}");
             }
-            if let Some(c) = &f.command {
-                let _ = writeln!(b, "\nCommand: {}", format_attached(c, Some(markdown_code)));
+            if let Some(c) = parse_attached_command(&f.error_signature) {
+                let _ = writeln!(b, "\nCommand: {}", format_attached(&c, Some(markdown_code)));
+            } else if !f.error_signature.is_empty() {
+                let _ = writeln!(b, "\nError: {}", f.error_signature);
             }
-            if !f.detail.is_empty() {
-                let _ = writeln!(b, "\n{}", f.detail);
+            if !clean_detail.is_empty() {
+                let _ = writeln!(b, "\n{clean_detail}");
             }
         }
     }
