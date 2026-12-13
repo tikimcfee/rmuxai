@@ -83,6 +83,7 @@ pub fn def() -> Def {
             ready_def(),
             show_def(),
             super::task_watch::watch_def(),
+            super::task_outbox::outbox_def(),
             artifacts_def(),
             export_def(),
             import_def(),

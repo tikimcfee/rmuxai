@@ -33,8 +33,8 @@ use agent_store::{
 };
 use agent_wire::{
     AgentRow, ClientFocus, DEPARTED_LIMIT, DataReport, FleetAgent, FleetFinding, FleetFriction,
-    FleetHandoff, FleetHost, FleetJob, FleetReport, FocusEvent, FrictionRow, HistoryRow, HostView,
-    LlmUsage, MESSAGE_LINES_KEPT, MessageLine, SessionRow, Slice,
+    FleetHandoff, FleetHost, FleetJob, FleetOutbox, FleetReport, FocusEvent, FrictionRow,
+    HistoryRow, HostView, LlmUsage, MESSAGE_LINES_KEPT, MessageLine, SessionRow, Slice,
 };
 use anyhow::Result;
 
@@ -134,6 +134,7 @@ pub struct CanonicalHost {
     pub practice_ver: u64,
     pub practice_applied_ver: u64,
     pub practice_drift: bool,
+    pub outbox: Option<FleetOutbox>,
 }
 
 impl CanonicalHost {
@@ -176,6 +177,7 @@ impl CanonicalHost {
             history: self.history,
             data: None,
             llm_usage: None,
+            outbox: self.outbox,
         }
     }
 
@@ -297,6 +299,7 @@ pub fn build_host_snapshot(
     let mut friction_summary = None;
     let mut report = None;
     let mut findings = Vec::new();
+    let mut outbox = None;
 
     if opts.include_fleet_meta {
         let mut transcripts_by_agent: HashMap<String, String> = HashMap::new();
@@ -364,6 +367,14 @@ pub fn build_host_snapshot(
                 owner: f.owner,
             })
             .collect();
+
+        let ob = store.count_task_outbox()?;
+        if ob.waiting > 0 || ob.refused > 0 {
+            outbox = Some(FleetOutbox {
+                waiting: ob.waiting,
+                refused: ob.refused,
+            });
+        }
     }
 
     let friction_rows = if opts.include_friction_rows {
@@ -409,6 +420,7 @@ pub fn build_host_snapshot(
         practice_ver,
         practice_applied_ver,
         practice_drift,
+        outbox,
     })
 }
 
@@ -748,6 +760,7 @@ fn collect_friction_rows(store: &Store) -> Result<Vec<FrictionRow>> {
             links: links.remove(&f.id).unwrap_or_default(),
             resolution: f.resolution,
             practice_path: f.practice_path,
+            item_id: String::new(),
         })
         .collect())
 }

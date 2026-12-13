@@ -51,6 +51,8 @@ mod bus_identity;
 pub mod bus_installs;
 // bus run's event-driven practice store sync watcher (runs on leaf hosts).
 pub mod bus_practice;
+// bus run's event-driven local task outbox delivery watcher (runs on every host).
+pub mod bus_outbox;
 // bus run's event-driven turn-boundary restart controller (`OP_RESTART`).
 pub mod bus_restart;
 mod bus_sock;
@@ -92,6 +94,7 @@ mod spawn_pick;
 mod ssh;
 mod store_watch;
 mod task_brief;
+mod task_outbox;
 mod task_route;
 mod task_source;
 mod task_watch;
@@ -100,6 +103,8 @@ mod task_watch;
 mod adopt_test;
 #[cfg(test)]
 mod bus_events_test;
+#[cfg(test)]
+mod bus_outbox_test;
 #[cfg(test)]
 mod bus_practice_test;
 #[cfg(test)]

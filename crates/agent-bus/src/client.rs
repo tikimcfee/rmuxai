@@ -2576,6 +2576,7 @@ fn clean_friction_row(f: &mut agent_wire::FrictionRow) {
         links,
         resolution,
         practice_path,
+        item_id,
     } = f;
     assert_clean_scalar(id);
     sanitize_terminal_in_place(kind);
@@ -2588,6 +2589,7 @@ fn clean_friction_row(f: &mut agent_wire::FrictionRow) {
     clean_vec_string(links);
     sanitize_terminal_in_place(resolution);
     sanitize_terminal_in_place(practice_path);
+    sanitize_terminal_in_place(item_id);
 }
 
 fn clean_history_row(h: &mut agent_wire::HistoryRow) {
@@ -3292,6 +3294,7 @@ pub(crate) fn clean_fleet_host(h: &mut FleetHost) {
         history,
         data,
         llm_usage,
+        outbox,
     } = h;
     sanitize_terminal_in_place(host);
     sanitize_terminal_in_place(bus_instance);
@@ -3349,6 +3352,10 @@ pub(crate) fn clean_fleet_host(h: &mut FleetHost) {
     }
     if let Some(u) = llm_usage {
         clean_llm_usage(u);
+    }
+    if let Some(agent_wire::FleetOutbox { waiting, refused }) = outbox {
+        assert_clean_scalar(waiting);
+        assert_clean_scalar(refused);
     }
 }
 
@@ -3949,6 +3956,7 @@ mod tests {
             links: vec![dirty("1@peer")],
             resolution: dirty("fixed"),
             practice_path: dirty("rules/AGENTS.md"),
+            item_id: dirty("hub-t9"),
         }];
         let dirty_history = vec![agent_wire::HistoryRow {
             at: dirty("2026-12-01T12:00:00Z"),
@@ -4323,6 +4331,10 @@ mod tests {
             history: dirty_history,
             data: Some(dirty_data),
             llm_usage: Some(dirty_llm),
+            outbox: Some(agent_wire::FleetOutbox {
+                waiting: 2,
+                refused: 1,
+            }),
         };
 
         let fh_json = serde_json::to_string(&hostile_fh).unwrap();
@@ -4561,6 +4573,7 @@ mod tests {
                 } else {
                     String::new()
                 },
+                item_id: format!("hub-t{}", 100 + i),
             })
             .collect();
 
@@ -4921,6 +4934,7 @@ mod tests {
             history,
             data: Some(data),
             llm_usage: Some(llm_usage),
+            outbox: None,
         }
     }
 

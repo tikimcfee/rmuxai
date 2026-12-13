@@ -638,6 +638,19 @@ pub struct FleetHost {
     pub data: Option<DataReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_usage: Option<LlmUsage>,
+    /// Local task outbox waiting/refused counts when non-zero (schema v3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outbox: Option<FleetOutbox>,
+}
+
+/// Summary of this host's local task outbox (`agent fleet`, schema v3).
+/// Omitted from [`FleetHost`] when both `waiting` and `refused` are 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetOutbox {
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub waiting: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub refused: i64,
 }
 
 /// One open finding in a [`FleetHost`].
@@ -1632,6 +1645,14 @@ pub struct FrictionRow {
         skip_serializing_if = "String::is_empty"
     )]
     pub practice_path: String,
+    /// Canonical hub report item id (`<hub>-t<n>`) backing this row (schema v3
+    /// compat read). Empty from pre-v3 hosts.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub item_id: String,
 }
 
 /// One run of the `agent` command.

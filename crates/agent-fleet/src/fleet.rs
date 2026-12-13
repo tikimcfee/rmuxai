@@ -514,6 +514,12 @@ pub fn render(view: &FleetView) -> String {
             }
         }
 
+        if let Some(ob) = host.outbox
+            && (ob.refused > 0 || ob.waiting > 0)
+        {
+            let _ = writeln!(out, "  {}", format_outbox_line(ob.refused, ob.waiting));
+        }
+
         if !host.findings.is_empty() {
             let _ = writeln!(
                 out,
@@ -545,6 +551,17 @@ pub fn render(view: &FleetView) -> String {
         }
     }
     out
+}
+
+/// Formats the non-zero counts of a host's local task outbox for `agent fleet`
+/// (`outbox: N refused, M waiting`, showing only non-zero parts).
+pub fn format_outbox_line(refused: i64, waiting: i64) -> String {
+    match (refused > 0, waiting > 0) {
+        (true, true) => format!("outbox: {refused} refused, {waiting} waiting"),
+        (true, false) => format!("outbox: {refused} refused"),
+        (false, true) => format!("outbox: {waiting} waiting"),
+        (false, false) => String::new(),
+    }
 }
 
 /// Renders the `--report` baseline metrics for each host in `view`.

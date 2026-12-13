@@ -1099,6 +1099,17 @@ pub fn serve_bus(
     } else {
         None
     };
+    // On the hub, drain this host's own pending outbox (including legacy
+    // friction and findings queued by the v3 migration) locally BEFORE
+    // declaring `serves/tasks`. Any error is logged and acked `refused` so it
+    // never holds `serves/tasks` back.
+    if serve_tasks {
+        super::bus_outbox::OutboxWatcher::drain_local_at_start(
+            &host,
+            ctx.service()?,
+            &super::bus_gone::stderr_log(),
+        );
+    }
     // Says this host serves the fleet task store (`OP_TASKS`): held while it
     // runs iff the same `serve_tasks` check declared the `tasks` queryable.
     let mut serves_tasks = if serve_tasks {
@@ -1241,6 +1252,26 @@ pub fn serve_bus(
     } else {
         None
     };
+    // Event-driven local task outbox delivery watcher: runs on every host
+    // (hub drains locally on kicks; leaf drains over `OP_TASKS` on
+    // `serves/tasks` liveliness put, start, and `outbox_appended` kicks).
+    let outbox_watcher = if serve_tasks {
+        super::bus_outbox::OutboxWatcher::start_hub_or_log(
+            host.clone(),
+            Arc::clone(ctx.service()?),
+            super::bus_gone::stderr_log(),
+        )
+    } else {
+        super::bus_outbox::OutboxWatcher::start_leaf_or_log(
+            nc.clone(),
+            host.clone(),
+            Arc::clone(ctx.store()?),
+            super::bus_gone::stderr_log(),
+        )
+    };
+    if let (Some(control), Some(ow)) = (control_server.as_ref(), outbox_watcher.as_ref()) {
+        control.set_outbox_kick(ow.kick_handle());
+    }
     // Event-driven config file watcher: reloads `<data dir>/config.json` live
     // into the running bus without timers or polling. Disabled when the bus was
     // started with `--backend-config`, so data-dir edits cannot overwrite the
@@ -1428,6 +1459,9 @@ pub fn serve_bus(
             if let Some(pw) = practice_watcher {
                 pw.stop();
             }
+            if let Some(ow) = outbox_watcher {
+                ow.stop();
+            }
             if let Some(rw) = practice_ref_watcher {
                 rw.stop();
             }
@@ -1534,6 +1568,9 @@ pub fn serve_bus(
     }
     if let Some(pw) = practice_watcher {
         pw.stop();
+    }
+    if let Some(ow) = outbox_watcher {
+        ow.stop();
     }
     if let Some(rw) = practice_ref_watcher {
         rw.stop();

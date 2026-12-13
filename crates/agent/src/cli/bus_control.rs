@@ -58,7 +58,8 @@ use agent_wire::{
     DEFAULT_VIEW_USAGE_BUDGET_MS, FrictionResolveRequest, KindedEvent, ManageBackupRequest,
     ManagePruneRequest, ManageTrackRequest, ManageUntrackRequest, ManageViewRequest,
     OP_FRICTION_RESOLVE, OP_MANAGE_BACKUP, OP_MANAGE_PRUNE, OP_MANAGE_TRACK, OP_MANAGE_UNTRACK,
-    OP_PRACTICE_EDIT, OP_PRACTICE_PROPOSAL_ANSWER, OP_PRACTICE_PROPOSE, OP_SPAWN, OP_VIEW,
+    OP_OUTBOX_APPENDED, OP_PRACTICE_EDIT, OP_PRACTICE_PROPOSAL_ANSWER, OP_PRACTICE_PROPOSE,
+    OP_SPAWN, OP_VIEW,
     PracticeEditRequest, PracticeProposalAnswerRequest, PracticeProposeRequest, SpawnRequest,
     SpawnResponse,
 };
@@ -134,6 +135,7 @@ pub(crate) const LOCAL_ONLY_OPS: &[&str] = &[
     OP_MANAGE_TRACK,
     OP_MANAGE_UNTRACK,
     OP_FRICTION_RESOLVE,
+    OP_OUTBOX_APPENDED,
     OP_PRACTICE_EDIT,
     OP_PRACTICE_PROPOSE,
     OP_PRACTICE_PROPOSAL_ANSWER,
@@ -490,9 +492,14 @@ impl ControlStatusHandle {
     }
 }
 
+/// Callback registered by `serve_bus` so `OP_OUTBOX_APPENDED` wakes
+/// `OutboxWatcher` immediately without timers or polling.
+pub(crate) type OutboxKickFn = Arc<dyn Fn() + Send + Sync>;
+
 /// Background `<bus_dir>/control.sock` server hosted by `agent bus run`.
 pub(crate) struct ControlServer {
     status: ControlStatusHandle,
+    outbox_kick: Arc<std::sync::OnceLock<OutboxKickFn>>,
     stop: Arc<AtomicBool>,
     stop_cancel: CancelFn,
     accept_wake_wr: Arc<OwnedFd>,
@@ -535,6 +542,8 @@ impl ControlServer {
 
         let (accept_wake_rd, accept_wake_wr) = nonblocking_pipe()?;
         let accept_wake_wr = Arc::new(accept_wake_wr);
+        let outbox_kick: Arc<std::sync::OnceLock<OutboxKickFn>> =
+            Arc::new(std::sync::OnceLock::new());
         let stop = Arc::new(AtomicBool::new(false));
         let (stop_ctx, stop_cancel) = Context::with_cancel(&Context::background());
 
@@ -566,6 +575,7 @@ impl ControlServer {
 
                 let stop_cl = Arc::clone(&stop);
                 let status_cl = status.clone();
+                let outbox_kick_cl = Arc::clone(&outbox_kick);
                 let accept_wake_wr_cl = Arc::clone(&accept_wake_wr);
                 let stop_ctx_cl = stop_ctx.clone();
                 let thread = std::thread::Builder::new()
@@ -576,6 +586,7 @@ impl ControlServer {
                             cfg,
                             remote_hub,
                             status_cl.clone(),
+                            outbox_kick_cl,
                             accept_wake_rd,
                             accept_wake_wr_cl,
                             conn_state,
@@ -596,6 +607,7 @@ impl ControlServer {
                     })?;
                 Ok(Self {
                     status,
+                    outbox_kick,
                     stop,
                     stop_cancel,
                     accept_wake_wr,
@@ -614,6 +626,7 @@ impl ControlServer {
                     ControlStatusHandle::new(Arc::clone(&serving), Arc::clone(&conn_state));
                 let stop_main = Arc::clone(&stop);
                 let status_cl = status.clone();
+                let outbox_kick_cl = Arc::clone(&outbox_kick);
                 let sock_owned = sock_path.to_path_buf();
                 let accept_wake_wr_cl = Arc::clone(&accept_wake_wr);
 
@@ -675,6 +688,7 @@ impl ControlServer {
                             cfg,
                             remote_hub,
                             status_cl.clone(),
+                            outbox_kick_cl,
                             accept_wake_rd,
                             accept_wake_wr_cl,
                             conn_state,
@@ -691,6 +705,7 @@ impl ControlServer {
 
                 Ok(Self {
                     status,
+                    outbox_kick,
                     stop,
                     stop_cancel,
                     accept_wake_wr,
@@ -702,6 +717,10 @@ impl ControlServer {
 
     pub(crate) fn status_handle(&self) -> ControlStatusHandle {
         self.status.clone()
+    }
+
+    pub(crate) fn set_outbox_kick(&self, kick: OutboxKickFn) {
+        let _ = self.outbox_kick.set(kick);
     }
 
     /// Stops `control.sock`, cancels active RPCs, tears down client connections
@@ -1234,6 +1253,7 @@ struct ControlShared {
     max_event_out_bytes: usize,
     next_conn_id: AtomicU64,
     spawn_tracker: Arc<SpawnTracker>,
+    outbox_kick: Arc<std::sync::OnceLock<OutboxKickFn>>,
     stop_ctx: Context,
     #[cfg(test)]
     status: ControlStatusHandle,
@@ -1266,6 +1286,7 @@ fn run_control_server(
     cfg: ControlServerConfig,
     remote_hub: Arc<RemoteEventsHub>,
     #[allow(unused_variables)] status: ControlStatusHandle,
+    outbox_kick: Arc<std::sync::OnceLock<OutboxKickFn>>,
     accept_wake_rd: OwnedFd,
     accept_wake_wr: Arc<OwnedFd>,
     conn_state: Arc<(Mutex<usize>, Condvar)>,
@@ -1300,6 +1321,7 @@ fn run_control_server(
         max_event_out_bytes: cfg.max_event_out_bytes.max(1),
         next_conn_id: AtomicU64::new(1),
         spawn_tracker: Arc::new(SpawnTracker::new()),
+        outbox_kick,
         stop_ctx: stop_ctx.clone(),
         #[cfg(test)]
         status,
@@ -3448,6 +3470,19 @@ fn dispatch_local_only_response(
             bus_instance,
             host_ver,
             error: sanitize_terminal(&err.to_string()),
+            data: None,
+        };
+    }
+    if rpc == OP_OUTBOX_APPENDED {
+        if let Some(kick) = shared.outbox_kick.get() {
+            kick();
+        }
+        return ControlResponse {
+            id,
+            ok: true,
+            bus_instance,
+            host_ver,
+            error: String::new(),
             data: None,
         };
     }
@@ -6322,6 +6357,7 @@ mod tests {
             max_event_out_bytes: 512,
             next_conn_id: AtomicU64::new(1),
             spawn_tracker: Arc::new(SpawnTracker::new()),
+            outbox_kick: Arc::new(std::sync::OnceLock::new()),
             stop_ctx: stop_ctx.clone(),
             status,
             sock_sndbuf: None,
@@ -6566,6 +6602,7 @@ mod tests {
             max_event_out_bytes: DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES,
             next_conn_id: AtomicU64::new(1),
             spawn_tracker: Arc::new(SpawnTracker::new()),
+            outbox_kick: Arc::new(std::sync::OnceLock::new()),
             stop_ctx: stop_ctx.clone(),
             status,
             sock_sndbuf: None,
@@ -6726,6 +6763,7 @@ mod tests {
             max_event_out_bytes: DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES,
             next_conn_id: AtomicU64::new(1),
             spawn_tracker: Arc::new(SpawnTracker::new()),
+            outbox_kick: Arc::new(std::sync::OnceLock::new()),
             stop_ctx: stop_ctx.clone(),
             status,
             sock_sndbuf: None,
@@ -9025,6 +9063,7 @@ mod tests {
             max_event_out_bytes: DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES,
             next_conn_id: AtomicU64::new(1),
             spawn_tracker: Arc::new(SpawnTracker::new()),
+            outbox_kick: Arc::new(std::sync::OnceLock::new()),
             stop_ctx: stop_ctx.clone(),
             status,
             sock_sndbuf: None,
