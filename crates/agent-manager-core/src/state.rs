@@ -1407,7 +1407,7 @@ impl Model {
             loaded_peers.insert(h.host.to_ascii_lowercase());
             for f in &h.friction {
                 let path = f.practice_path.trim();
-                if path.is_empty() || !matches!(f.status.as_str(), "open" | "accepted") {
+                if path.is_empty() || !matches!(f.status.as_str(), "open" | "active" | "accepted") {
                     continue;
                 }
                 loaded_cites.push((
@@ -1491,7 +1491,7 @@ impl Model {
             .iter()
             .filter_map(|f| {
                 let path = f.practice_path.trim();
-                if path.is_empty() || !matches!(f.status.as_str(), "open" | "accepted") {
+                if path.is_empty() || !matches!(f.status.as_str(), "open" | "active" | "accepted") {
                     return None;
                 }
                 Some((
