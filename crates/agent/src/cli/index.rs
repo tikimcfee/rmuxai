@@ -1032,13 +1032,14 @@ pub(crate) fn work_source<'a>(
         return Ok(Some(WorkSource::Opened(store)));
     }
     let local = ctx.store()?;
-    let holds_items = !local
-        .list_task_items(&agent_store::task_items::TaskItemFilter {
-            all: true,
-            ..Default::default()
-        })?
-        .is_empty();
-    if holds_items || super::task_route::local_holds_task_store(ctx) {
+    if super::task_route::local_holds_task_store(ctx)
+        || !local
+            .list_task_items(&agent_store::task_items::TaskItemFilter {
+                all: true,
+                ..Default::default()
+            })?
+            .is_empty()
+    {
         return Ok(Some(WorkSource::Own(local.as_ref())));
     }
     Ok(Some(WorkSource::Hub))

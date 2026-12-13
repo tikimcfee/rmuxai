@@ -402,7 +402,7 @@ pub struct Status {
     pub work_syncs: usize,
     #[serde(default)]
     pub last_work: String,
-    /// The task events' feed: `subscribed`, `stopped: <why>`, or "" (none).
+    /// The task events' feed: `following`, `stopped: <why>`, or "" (none).
     #[serde(default)]
     pub task_events: String,
 }
@@ -467,7 +467,7 @@ fn start_feed(feed: &Option<Feed>, tx: &mpsc::Sender<Msg>, status: &Arc<Mutex<St
         return false;
     };
     let wf = WorkFeed { tx: tx.clone() };
-    status.lock().unwrap().task_events = "subscribed".into();
+    status.lock().unwrap().task_events = "following".into();
     std::thread::spawn(move || {
         let why = match feed(&wf) {
             Ok(()) => "its transport ended".to_string(),
