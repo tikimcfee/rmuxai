@@ -60,8 +60,9 @@ pub const SNAPSHOT_PATH: &str = ".cache/llm-exp/usage-snapshot.json";
 /// [`ManageRequest::only`].
 ///
 /// Host slices (`agents`..`usage`) live on each host snapshot (`OP_MANAGE`).
-/// Fleet slices (`tasks`, `decisions`) live at the top level of [`ManageView`]
-/// and are served by the task store host through `OP_TASKS`.
+/// Fleet slice (`tasks`) lives at the top level of [`ManageView`] and is served
+/// by the task store host through `OP_TASKS` (`Slice::Decisions` is kept on the
+/// wire for decode compatibility and returns `decisions_error`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Slice {
@@ -596,8 +597,8 @@ pub struct FleetHost {
     pub friction_rows: Vec<FrictionRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<FleetReport>,
-    /// The host's open findings (`agent findings`), oldest first; absent from a
-    /// host on an older `agent`.
+    /// Retired in schema v3 (findings live as hub reports in the task store).
+    /// Always empty; kept for one-release wire decode compatibility.
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -1138,8 +1139,8 @@ impl Default for ManageRequest {
 }
 
 /// Local-only `control.sock` RPC op name that assembles and returns a full
-/// [`ManageView`] (local host + peers + merged fleet tasks/decisions +
-/// `stage_display`). Never included in `ALL_OPS` or exposed to remote peers.
+/// [`ManageView`] (local host + peers + merged fleet tasks). Never included in
+/// `ALL_OPS` or exposed to remote peers.
 pub const OP_VIEW: &str = "view";
 
 /// Request payload for the local-only `control.sock` [`OP_VIEW`] (`"view"`) op.
@@ -1176,20 +1177,16 @@ pub struct ManageView {
     pub host: String,
     #[serde(default)]
     pub hosts: Vec<HostView>,
-    /// The task store host(s) that answered for [`Self::tasks`] / [`Self::decisions`]
+    /// The task store host(s) that answered for [`Self::tasks`]
     /// (comma-separated when multiple stores exist; empty if none or not requested).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tasks_host: String,
     /// Error reaching the task store for [`Self::tasks`].
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tasks_error: String,
-    /// Error reaching the task store for [`Self::decisions`].
+    /// Error reported when a caller requests retired [`Slice::Decisions`].
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub decisions_error: String,
-    /// Whether this host has an active display namespace that `agent stage` can target
-    /// (`Some(true)` = active display, `Some(false)` = `no_display`, `None` = not probed).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stage_display: Option<bool>,
     /// Fleet work items from the task store (`Slice::Tasks`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<TaskRow>,

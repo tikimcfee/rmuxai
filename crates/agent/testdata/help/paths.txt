@@ -43,7 +43,6 @@ task install-check
 task record-install
 task block
 task done
-task note
 task list
 task show
 task watch

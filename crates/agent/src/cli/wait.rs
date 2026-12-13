@@ -81,16 +81,16 @@ the agent waiting, and keeps waiting.
 For a Claude agent, its reply is then in "agent state get <name> _result".
 
 With --task ID (repeatable or comma-separated), wait blocks until those fleet
-task(s) reach one of the --for task states (open, in_progress, review, green,
-landed, installed, blocked, done, cancelled) using bus events with no polling
-(reusing `agent task watch`). Do not mix --task with agent names."#,
+task(s) reach one of the --for task states (open, active, blocked, done,
+cancelled) using bus events with no polling (reusing `agent task watch`). Do
+not mix --task with agent names."#,
     example: r#"  agent send helper "review auth.go" && agent wait helper --for idle,waiting --next --timeout 30m
   agent wait lead-api lead-db --for idle,waiting --next --timeout 30m
   agent wait lead-api lead-db --any --for idle,waiting --next
   agent wait --any --for waiting          # until any agent here needs a person
   agent wait --follow --for waiting       # each prompt, as it comes, until Ctrl-C
   agent wait helper@hub --for idle,waiting --timeout 10m
-  agent wait --task hub-t1 --for green --timeout 30m"#,
+  agent wait --task hub-t1 --for done --timeout 30m"#,
     args: ArgRule::Any,
     required: &["for"],
     ..Doc::DEFAULT

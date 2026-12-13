@@ -70,8 +70,8 @@ Don't default to your own harness and model: each one sees a problem differently
 Check `agent friction list` first, vote with `agent friction +1 ID`, or file/close work:
 
     agent friction add "summary" --kind help|error|missing|bug|docs|brief|handover|skill|other
-    agent friction resolve <id> --resolution "<root cause + fix + commit/file path>"
-    agent task done <id> --resolution "<what changed + rev/path>" [--outcome commit|note|action]
+    agent task done <id> --resolution "<what changed + rev/path>" [--outcome commit|note|action|wontfix]
+    agent friction resolve <id> --resolution "<root cause + fix + rev/path>"  # prompts for approval
 "#
     )
 }
@@ -145,8 +145,9 @@ You are agent {qname} on host {qhost}, started by {by} through rmuxai. Run `agen
 /// history (a coordinator needs capture and logs to see why a helper is stuck,
 /// and sessions to find its peers), deliver
 /// messages that
-/// the recipient's own permission prompts still guard, or file and vote on
-/// friction, which only writes a note.
+/// the recipient's own permission prompts still guard, file a hub report
+/// (`friction add`) or append a vote note (`friction +1`), or manage fleet
+/// tasks (`task ...`).
 /// approve/deny, keys, and send --force
 /// are left out: they would let one agent answer another agent's prompts,
 /// which is the user's call. So are spawn and cleanup, which start and stop
@@ -1656,8 +1657,8 @@ mod tests {
             "`agent friction list`",
             "`agent friction +1 ID`",
             "    agent friction add \"summary\" --kind help|error|missing|bug|docs|brief|handover|skill|other\n",
-            "    agent friction resolve <id> --resolution \"<root cause + fix + commit/file path>\"\n",
-            "    agent task done <id> --resolution \"<what changed + rev/path>\" [--outcome commit|note|action]\n",
+            "    agent task done <id> --resolution \"<what changed + rev/path>\" [--outcome commit|note|action|wontfix]\n",
+            "    agent friction resolve <id> --resolution \"<root cause + fix + rev/path>\"  # prompts for approval\n",
         ] {
             assert!(brief.contains(want), "briefing lacks {want:?}");
         }

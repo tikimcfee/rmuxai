@@ -3613,6 +3613,19 @@ fn open_dedicated_store(
     Ok((store, guard))
 }
 
+fn decode_control_view_request(payload_bytes: &[u8]) -> Result<ManageViewRequest, String> {
+    if payload_bytes.is_empty() {
+        // Match `{}` wire decoding: an omitted payload is a pre-v3 caller
+        // (`schema = 0`), not a v3 default, so the view gate refuses cleanly.
+        let mut req = ManageViewRequest::default();
+        req.manage.schema = 0;
+        Ok(req)
+    } else {
+        serde_json::from_slice(payload_bytes)
+            .map_err(|e| format!("malformed {OP_VIEW} request: {e}"))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_local_only_op(
     shared: &ControlShared,
@@ -3627,12 +3640,7 @@ fn run_local_only_op(
     let qctx = share.quiet_ctx();
     match rpc {
         OP_VIEW => {
-            let mut req: ManageViewRequest = if payload_bytes.is_empty() {
-                ManageViewRequest::default()
-            } else {
-                serde_json::from_slice(payload_bytes)
-                    .map_err(|e| format!("malformed {OP_VIEW} request: {e}"))?
-            };
+            let mut req = decode_control_view_request(payload_bytes)?;
             // Bound omitted `sessions` and `usage_budget_ms` on the control.sock
             // `view` op so replies stay well under `MAX_CONTROL_RESP_LINE` and
             // cannot stall bus shutdown (CLI `agent manage view` keeps its own
@@ -8781,5 +8789,15 @@ mod tests {
         rpc.stop();
         drop(shared);
         drop(remote_hub);
+    }
+
+    #[test]
+    fn empty_control_view_payload_decodes_as_pre_v3_schema_zero() {
+        let empty = decode_control_view_request(b"").unwrap();
+        assert_eq!(empty.manage.schema, 0);
+        let obj = decode_control_view_request(b"{}").unwrap();
+        assert_eq!(obj.manage.schema, 0);
+        let v3 = decode_control_view_request(br#"{"schema":3}"#).unwrap();
+        assert_eq!(v3.manage.schema, 3);
     }
 }
