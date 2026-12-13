@@ -133,22 +133,17 @@ fn validate_resolution<'a>(raw: &'a str, empty_msg: &str) -> Result<&'a str, Act
 }
 
 fn validate_v3_state(raw: &str) -> Result<TaskState, ActionRpcError> {
-    let parsed: TaskState = raw
-        .trim()
-        .parse()
-        .map_err(|e: agent_wire::WireError| ActionRpcError::InvalidField(e.0))?;
-    match parsed {
-        TaskState::Open
-        | TaskState::Active
-        | TaskState::Blocked
-        | TaskState::Done
-        | TaskState::Cancelled => Ok(parsed),
-        TaskState::InProgress => Err(ActionRpcError::InvalidField(
+    let s = raw.trim();
+    match s {
+        "in_progress" => Err(ActionRpcError::InvalidField(
             "use active (in_progress was renamed to active in schema v3)".to_string(),
         )),
-        TaskState::Review | TaskState::Green | TaskState::Landed | TaskState::Installed => {
+        "review" | "green" | "landed" | "installed" => {
             Err(ActionRpcError::InvalidField(V3_STATE_HINT.to_string()))
         }
+        _ => s
+            .parse()
+            .map_err(|e: agent_wire::WireError| ActionRpcError::InvalidField(e.0)),
     }
 }
 
@@ -1690,12 +1685,24 @@ pub fn task_update_state(
                 Ok(r) => r.to_string(),
                 Err(e) => return Offer::Off(e.to_string()),
             };
-            Action::TaskDone {
-                id: t.id.clone(),
-                resolution,
+            if t.kind == "report" {
+                Action::FrictionResolve {
+                    id: t.id.clone(),
+                    resolution,
+                }
+            } else {
+                Action::TaskDone {
+                    id: t.id.clone(),
+                    resolution,
+                }
             }
         }
         ("open" | "active" | "blocked", "cancelled") => {
+            if t.kind == "report" {
+                return Offer::Off(
+                    "close a report with friction resolve (it takes --wontfix)".to_string(),
+                );
+            }
             let empty_msg = format!("{}: cancel needs a resolution", t.id);
             let resolution = match validate_resolution(resolution, &empty_msg) {
                 Ok(r) => r.to_string(),
@@ -1714,14 +1721,20 @@ pub fn task_update_state(
                 t.id
             ));
         }
-        ("open", "active") | ("active", "open") | ("done" | "cancelled", "open") => {
-            Action::TaskUpdateState {
-                id: t.id.clone(),
-                state: target.to_string(),
-                resolution: None,
-                note,
-            }
-        }
+        ("open", "active") => Action::TaskClaim {
+            id: t.id.clone(),
+            as_owner: None,
+        },
+        ("active", "open") => Action::TaskRelease {
+            id: t.id.clone(),
+            note,
+        },
+        ("done" | "cancelled", "open") => Action::TaskUpdateState {
+            id: t.id.clone(),
+            state: target.to_string(),
+            resolution: None,
+            note,
+        },
         (from, to) => {
             return Offer::Off(format!("cannot move {} from {from} to {to}", t.id));
         }
@@ -2135,6 +2148,86 @@ mod tests {
                 "hub-t2"
             ]
         );
+    }
+
+    #[test]
+    fn task_update_state_maps_open_active_to_claim_and_active_open_to_release() {
+        let v = v();
+        let find_t = |id: &str| v.tasks.iter().position(|t| t.id == id).unwrap();
+        let open_i = find_t("hub-t3");
+        let active_i = find_t("hub-t2");
+        let done_i = find_t("hub-t5");
+
+        let to_active = task_update_state(&v, open_i, "active", "", "");
+        assert_action(
+            to_active.command().unwrap(),
+            Action::TaskClaim {
+                id: "hub-t3".into(),
+                as_owner: None,
+            },
+        );
+        assert_eq!(
+            to_active.command().unwrap().line(),
+            "agent task claim -- hub-t3"
+        );
+
+        let to_open = task_update_state(&v, active_i, "open", "", "pausing");
+        assert_action(
+            to_open.command().unwrap(),
+            Action::TaskRelease {
+                id: "hub-t2".into(),
+                note: Some("pausing".into()),
+            },
+        );
+        assert_eq!(
+            to_open.command().unwrap().line(),
+            "agent task update --release --note=pausing -- hub-t2"
+        );
+
+        // Reopen from terminal still uses TaskUpdateState(open).
+        let reopen = task_update_state(&v, done_i, "open", "", "regression");
+        assert_action(
+            reopen.command().unwrap(),
+            Action::TaskUpdateState {
+                id: "hub-t5".into(),
+                state: "open".into(),
+                resolution: None,
+                note: Some("regression".into()),
+            },
+        );
+    }
+
+    #[test]
+    fn report_rows_close_via_friction_resolve_and_refuse_cancel() {
+        let mut v = v();
+        let open_i = v.tasks.iter().position(|t| t.id == "hub-t3").unwrap();
+        v.tasks[open_i].kind = "report".into();
+
+        // done on a report emits FrictionResolve (staged CLI is `agent friction resolve`,
+        // RPC is `OP_TASKS` / `TaskAction::Done`).
+        let done_offer = task_done(&v, open_i, "fixed in abc1234");
+        assert_action(
+            done_offer.command().unwrap(),
+            Action::FrictionResolve {
+                id: "hub-t3".into(),
+                resolution: "fixed in abc1234".into(),
+            },
+        );
+        assert_eq!(
+            done_offer.command().unwrap().line(),
+            "agent friction resolve '--resolution=fixed in abc1234' -- hub-t3"
+        );
+        let rpc = done_offer.action().unwrap().to_rpc().unwrap();
+        assert_eq!(rpc.op, OP_TASKS);
+        assert_eq!(rpc.target, RpcTarget::Tasks);
+
+        // cancelled on a report is refused with guidance.
+        let cancel_offer = task_update_state(&v, open_i, "cancelled", "wontfix", "");
+        assert_eq!(
+            cancel_offer.why_off(),
+            Some("close a report with friction resolve (it takes --wontfix)")
+        );
+        assert!(task_cancel_confirm(&v, open_i, "wontfix").is_none());
     }
 
     #[test]
