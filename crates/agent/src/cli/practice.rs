@@ -281,7 +281,9 @@ pub(crate) fn format_practice_status(report: &agent_bus::PracticeStatus) -> Stri
                 (_, v) => format!("v{v}"),
             };
             let mut tags = String::new();
-            if o.missing {
+            if o.parent_missing {
+                tags += " [gone: kept, the directory that held it is missing too (an unmounted volume?)]";
+            } else if o.missing {
                 tags += " [gone: the next apply forgets it]";
             } else if o.stale {
                 tags += " [stale]";

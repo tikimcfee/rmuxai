@@ -359,4 +359,14 @@ fn a_root_whose_parent_is_missing_too_is_kept_with_a_note() {
         "{:?}",
         plan.notes
     );
+
+    // Status says the same: gone, but kept because its parent is gone too;
+    // a gone root whose parent exists is the one apply forgets.
+    let a = f.canonical("wt-a");
+    fs::remove_dir_all(f.path("wt-a")).unwrap();
+    let st = repo_overlay_statuses(&m, 1);
+    let kept = st.iter().find(|s| s.root == unmounted_root).unwrap();
+    assert!(kept.missing && kept.parent_missing, "{kept:?}");
+    let gone = st.iter().find(|s| s.root == a).unwrap();
+    assert!(gone.missing && !gone.parent_missing, "{gone:?}");
 }

@@ -245,6 +245,7 @@ fn sample_status() -> PracticeStatus {
             ver_source: "applied".into(),
             stale: true,
             missing: false,
+            parent_missing: false,
         }],
         ..Default::default()
     }

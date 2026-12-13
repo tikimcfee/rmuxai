@@ -40,6 +40,7 @@ pub fn practice_status_report(
             .to_string(),
             stale: o.stale,
             missing: o.missing,
+            parent_missing: o.parent_missing,
         })
         .collect();
     Ok(PracticeStatus {

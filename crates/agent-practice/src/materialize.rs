@@ -447,8 +447,13 @@ pub struct RepoOverlayStatus {
     pub ver_source: OverlayVerSource,
     /// Applied at an older version than `active_ver`, or at an unknown one.
     pub stale: bool,
-    /// The root's directory is gone; the next apply forgets it.
+    /// The root's directory is gone; the next apply forgets it, unless
+    /// `parent_missing`.
     pub missing: bool,
+    /// The root is gone and so is the directory that held it (maybe an
+    /// unmounted volume): apply keeps its records.
+    #[serde(default)]
+    pub parent_missing: bool,
 }
 
 /// Reports each `repo_overlays` root of `manifest` against the active
@@ -462,10 +467,9 @@ pub fn repo_overlay_statuses(
         .repo_overlays
         .iter()
         .map(|(root, paths)| {
-            let missing = matches!(
-                fs::symlink_metadata(root),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound
-            );
+            let presence = root_presence(root);
+            let parent_missing = matches!(presence, RootPresence::GoneWithParent);
+            let missing = parent_missing || matches!(presence, RootPresence::Gone);
             let (practice_ver, ver_source) = match manifest.repo_overlay_vers.get(root) {
                 Some(&v) => (v, OverlayVerSource::Applied),
                 None => paths
@@ -482,6 +486,7 @@ pub fn repo_overlay_statuses(
                 // A gone root is reported as gone, not also as stale.
                 stale: !missing && active_ver > 0 && practice_ver < active_ver,
                 missing,
+                parent_missing,
             }
         })
         .collect()
@@ -631,25 +636,45 @@ fn plan_forget_gone_repos(
         .chain(prev.repo_bridges.keys())
         .collect();
     for root in roots {
-        match fs::symlink_metadata(root) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // The repo was removed only if the directory that held it is
-                // still there; a missing parent may be a volume that isn't
-                // mounted now, whose repos come back with it.
-                match Path::new(root).parent().map(fs::symlink_metadata) {
-                    Some(Ok(meta)) if meta.is_dir() => actions.push(PlanAction::ForgetRepo {
-                        repo_root: root.clone(),
-                    }),
-                    _ => notes.push(format!(
-                        "kept the records of repo {root}: it is missing, but so is the directory that held it (an unmounted volume?)"
-                    )),
-                }
-            }
-            Err(e) => notes.push(format!(
+        match root_presence(root) {
+            RootPresence::Present => {}
+            RootPresence::Gone => actions.push(PlanAction::ForgetRepo {
+                repo_root: root.clone(),
+            }),
+            RootPresence::GoneWithParent => notes.push(format!(
+                "kept the records of repo {root}: it is missing, but so is the directory that held it (an unmounted volume?)"
+            )),
+            RootPresence::Unknown(e) => notes.push(format!(
                 "kept the records of repo {root}: couldn't check whether it still exists ({e})"
             )),
         }
+    }
+}
+
+/// Whether a recorded repo root is still there: the one rule apply forgets by
+/// and status reports by.
+enum RootPresence {
+    Present,
+    /// Gone (`NotFound`) while the directory that held it exists: the repo
+    /// was removed, so apply forgets its records.
+    Gone,
+    /// Gone, and so is its parent: maybe a volume that isn't mounted now,
+    /// whose repos come back with it, so apply keeps its records.
+    GoneWithParent,
+    /// Couldn't be checked (an error other than `NotFound`); kept.
+    Unknown(std::io::Error),
+}
+
+fn root_presence(root: &str) -> RootPresence {
+    match fs::symlink_metadata(root) {
+        Ok(_) => RootPresence::Present,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match Path::new(root).parent().map(fs::symlink_metadata) {
+                Some(Ok(meta)) if meta.is_dir() => RootPresence::Gone,
+                _ => RootPresence::GoneWithParent,
+            }
+        }
+        Err(e) => RootPresence::Unknown(e),
     }
 }
 

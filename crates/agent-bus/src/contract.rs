@@ -1382,8 +1382,13 @@ pub struct PracticeRepoOverlay {
     /// (the overlay file's managed header) or `unknown` (`practice_ver` 0).
     pub ver_source: String,
     pub stale: bool,
-    /// The root's directory is gone; the host's next apply forgets it.
+    /// The root's directory is gone; the host's next apply forgets it, unless
+    /// `parent_missing`.
     pub missing: bool,
+    /// The root is gone and so is the directory that held it (maybe an
+    /// unmounted volume): the host's apply keeps its records. False from an
+    /// agent that predates the field.
+    pub parent_missing: bool,
 }
 
 // `ReviveRequest` and `ReviveResponse` live in `agent_wire::actions` and are
