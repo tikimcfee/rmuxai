@@ -178,8 +178,7 @@ fn backend_config_file_has_no_unknown_warnings_and_names_file_on_error() {
 fn quiet_config_and_quiet_false_override_hints() {
     let mut env = TestEnv::new();
     env.no_bus();
-    env.ctx
-        .set_termd(Arc::new(super::testenv::NoTerm));
+    env.ctx.set_termd(Arc::new(super::testenv::NoTerm));
     write_config(&env, r#"{"quiet": true}"#);
 
     // `agent bus status` emits a hint when the bus is not set up unless quiet.
@@ -263,8 +262,7 @@ fn focus_for_bot_from_config_override_clear_and_non_set_ops() {
 fn manage_view_and_backup_config_precedence_and_overrides() {
     let mut env = TestEnv::new();
     env.no_bus();
-    env.ctx
-        .set_termd(Arc::new(super::testenv::NoTerm));
+    env.ctx.set_termd(Arc::new(super::testenv::NoTerm));
 
     // Seed 3 command-log rows so `--history` / `manage.history` visibly truncates.
     for cmd in ["list", "status", "version"] {
@@ -456,8 +454,7 @@ fn run_config_limits_and_flag_overrides() {
 #[test]
 fn spawn_local_remote_resume_and_conflict_config_behavior() {
     let mut env = TestEnv::new();
-    env.ctx
-        .set_termd(Arc::new(super::testenv::NoTerm));
+    env.ctx.set_termd(Arc::new(super::testenv::NoTerm));
 
     // Explicit `--effort high` against configured `agy` model-with-effort names `spawn.models.agy`.
     write_config(

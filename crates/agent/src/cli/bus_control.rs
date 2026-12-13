@@ -6866,9 +6866,7 @@ mod tests {
         ctx.base_cfg = Some(cfg.clone());
         ctx.set_cfg(cfg);
         ctx.set_store(Arc::clone(&node.store));
-        ctx.set_termd(Arc::new(
-            crate::cli::testenv::NoTerm,
-        ));
+        ctx.set_termd(Arc::new(crate::cli::testenv::NoTerm));
         ctx.set_bus_connect(|| {
             anyhow::bail!("bus_connect forbidden: control.sock view must borrow shared nc")
         });
@@ -7119,9 +7117,7 @@ mod tests {
         cli_ctx.base_cfg = Some(cli_cfg.clone());
         cli_ctx.set_cfg(cli_cfg);
         cli_ctx.set_store(Arc::clone(&hub.store));
-        cli_ctx.set_termd(Arc::new(
-            crate::cli::testenv::NoTerm,
-        ));
+        cli_ctx.set_termd(Arc::new(crate::cli::testenv::NoTerm));
         let hub_bus_dir = hub.bus_dir.clone();
         cli_ctx.set_bus_connect(move || connect_local(&hub_bus_dir, "hub"));
         // Seed bus settings so CLI `local_holds_task_store` sees hub as task store.
@@ -8921,9 +8917,7 @@ mod tests {
         let node = ControlTestNode::start_single("hub", busd);
 
         let mut env = crate::cli::testenv::TestEnv::new();
-        env.ctx.set_termd(Arc::new(
-            crate::cli::testenv::NoTerm,
-        ));
+        env.ctx.set_termd(Arc::new(crate::cli::testenv::NoTerm));
         env.change_cfg(|c| {
             c.host = "hub".into();
         });

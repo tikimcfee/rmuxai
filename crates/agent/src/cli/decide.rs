@@ -20,7 +20,10 @@ pub(crate) fn parse_decision_option(raw: &str) -> anyhow::Result<DecisionOption>
     };
     let key = key.trim();
     if key.is_empty() {
-        anyhow::bail!("invalid --opt {}: option key cannot be empty", quote(trimmed));
+        anyhow::bail!(
+            "invalid --opt {}: option key cannot be empty",
+            quote(trimmed)
+        );
     }
     let (label, detail) = match rest.split_once('|') {
         Some((l, d)) => (l.trim(), d.trim()),
@@ -126,11 +129,7 @@ pub(crate) fn format_decision_detail(detail: &DecisionDetail) -> String {
         clean_line(&d.asked_by),
     );
     if !d.recommendation.is_empty() {
-        let _ = writeln!(
-            out,
-            "  recommendation: {}",
-            clean_line(&d.recommendation)
-        );
+        let _ = writeln!(out, "  recommendation: {}", clean_line(&d.recommendation));
     }
     if !d.options.is_empty() {
         out.push_str("  options:\n");
@@ -193,7 +192,10 @@ pub(crate) fn format_decision_detail(detail: &DecisionDetail) -> String {
     }
     if !detail.notes.is_empty() {
         let suffix = if d.status == DecisionStatus::Open {
-            format!(" (non-closing — still awaiting {} confirmation)", d.needs.as_str())
+            format!(
+                " (non-closing — still awaiting {} confirmation)",
+                d.needs.as_str()
+            )
         } else {
             String::new()
         };
