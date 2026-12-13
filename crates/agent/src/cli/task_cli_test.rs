@@ -1,5 +1,5 @@
-//! Unit and integration tests for `agent task` and `agent decide` CLI verbs,
-//! git-checked refs, message-log relay verification, local vs bus routing,
+//! Unit and integration tests for `agent task` CLI verbs (task schema v3),
+//! git-checked refs, check badges, land-check, installs, local vs bus routing,
 //! output sanitization, and pre-allowed command lists (`docs/TASKS.md` 1c).
 
 use std::collections::HashMap;
@@ -7,25 +7,21 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use agent_allowcmd::Checker;
 use agent_base::config::TaskCheckConfig;
 use agent_bus::{
-    AnswerKind, DaemonConfig, Decision, DecisionDetail, DecisionKind, DecisionNeeds, DecisionNote,
-    DecisionOption, DecisionStatus, OP_TASKS, ProofKind, TaskDetail, TaskInstall,
-    TaskInstallSource, TaskItem, TaskNote, TaskNoteKind, TaskRef, TaskState, start_daemon,
-    subject_serves,
+    DaemonConfig, OP_TASKS, TaskAction, TaskDetail, TaskInstall, TaskInstallSource, TaskItem,
+    TaskNote, TaskNoteKind, TaskRecordCheckRequest, TaskRef, TaskReply, TaskRequest, TaskState,
+    start_daemon, subject_serves,
 };
-use agent_service::new_rpc_handler;
-use agent_store::{
-    Agent, HANDOVER_SENDER, MESSAGE_STATUS_DELIVERED, MESSAGE_STATUS_FAILED,
-    MESSAGE_STATUS_HANDOVER, Message, Time,
-};
+use agent_service::{TaskCaller, new_rpc_handler};
+use agent_store::Agent;
 use agent_termd::{Ops, Session};
 
 use super::bus_identity::{BusSettings, save_bus_settings};
-use super::decide::{format_decision_detail, format_decision_summary_line};
 use super::root::{Ctx, SharedBuf, execute_ctx};
 use super::task::{format_task_detail, format_task_table};
 use super::task_route::local_holds_task_store;
@@ -84,7 +80,14 @@ fn run_cli(
     Ok(out.contents())
 }
 
+/// The time the next scratch commit is dated: every commit `run_git` makes
+/// is in the past and one second after the last, so a first land-check scan
+/// (commits newer than the oldest open item) reads none of them and no run
+/// depends on the clock.
+static NEXT_COMMIT_TIME: AtomicI64 = AtomicI64::new(1_600_000_000);
+
 fn run_git(dir: &Path, args: &[&str]) -> String {
+    let when = format!("{} +0000", NEXT_COMMIT_TIME.fetch_add(1, Ordering::Relaxed));
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)
@@ -93,6 +96,8 @@ fn run_git(dir: &Path, args: &[&str]) -> String {
         .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
         .env("GIT_COMMITTER_NAME", "Test")
         .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .env("GIT_AUTHOR_DATE", &when)
+        .env("GIT_COMMITTER_DATE", &when)
         .output()
         .expect("git");
     assert!(
@@ -122,6 +127,63 @@ fn init_scratch_repo() -> (tempfile::TempDir, PathBuf, PathBuf) {
     run_git(&work, &["push", "-u", "origin", "main"]);
     run_git(&work, &["remote", "set-head", "origin", "main"]);
     (root, bare, work)
+}
+
+/// The check the store registers for a source in [`record_passing_check`].
+const TEST_CHECK: &str = "test-check";
+
+/// Records a passing check on `id` at its head revision `rev` straight
+/// through the store, as `agent run --task` reports a clean run of the
+/// source's registered check: the check badge (`check_rev`) is stamped and
+/// the state is left alone. Registers [`TEST_CHECK`] for the task's source
+/// in the store first (a stored check list replaces the config's).
+fn record_passing_check(env: &TestEnv, id: &str, rev: &str) -> TaskItem {
+    static NEXT_JOB: AtomicI64 = AtomicI64::new(1000);
+    let svc = env.ctx.service().unwrap();
+    let caller = TaskCaller::local("hub", "lead", None);
+    let TaskReply::Detail(detail) = svc
+        .tasks(
+            &caller,
+            TaskRequest::new(TaskAction::Show { id: id.to_string() }),
+        )
+        .unwrap()
+    else {
+        panic!("task show {id} gave no detail");
+    };
+    env.ctx
+        .store()
+        .unwrap()
+        .set_task_check("hub", &detail.item.source, TEST_CHECK, false)
+        .unwrap();
+    let reply = svc
+        .tasks(
+            &caller,
+            TaskRequest::new(TaskAction::RecordCheck(TaskRecordCheckRequest {
+                item_id: id.to_string(),
+                job_id: NEXT_JOB.fetch_add(1, Ordering::Relaxed),
+                script: TEST_CHECK.into(),
+                promoted_script: TEST_CHECK.into(),
+                sha256: "0".repeat(64),
+                source: detail.item.source.clone(),
+                revision: rev.to_string(),
+                local_changes: 0,
+                exit_code: Some(0),
+                not_run: false,
+                ..Default::default()
+            })),
+        )
+        .unwrap();
+    let TaskReply::CheckRecorded(rep) = reply else {
+        panic!("unexpected record_check reply: {reply:?}");
+    };
+    assert!(rep.passed, "check on {id} did not pass: {}", rep.reason);
+    rep.item
+}
+
+/// `task show <id> --json`, parsed.
+fn show_detail(env: &TestEnv, id: &str) -> TaskDetail {
+    serde_json::from_str(&run_cli(env, &["task", "show", id, "--json"], Some(false), None).unwrap())
+        .unwrap()
 }
 
 /// Fake termd returning fixed `pane_pids` so tests can exercise process-chain
@@ -194,39 +256,6 @@ fn run_cli_in_pane(
     ctx.set_bus_connect(|| Err(agent_bus::ErrNoBus.into()));
     execute_ctx(&mut ctx, &words(args))?;
     Ok(out.contents())
-}
-
-fn insert_msg_at(
-    env: &TestEnv,
-    sender_id: &str,
-    receiver_id: &str,
-    content: &str,
-    origin: &str,
-    created_at: Time,
-) -> i64 {
-    let mut msg = Message {
-        sender_id: sender_id.into(),
-        receiver_id: receiver_id.into(),
-        content: content.into(),
-        status: MESSAGE_STATUS_DELIVERED,
-        created_at,
-        origin: origin.into(),
-        ..Default::default()
-    };
-    env.store()
-        .create_message_recording(&mut msg, false, 0, None)
-        .unwrap();
-    msg.id
-}
-
-fn insert_msg(
-    env: &TestEnv,
-    sender_id: &str,
-    receiver_id: &str,
-    content: &str,
-    origin: &str,
-) -> i64 {
-    insert_msg_at(env, sender_id, receiver_id, content, origin, Time::now())
 }
 
 #[test]
@@ -355,8 +384,6 @@ fn source_checked_refs_short_rev_bogus_wrong_line_published_and_landed() {
             short_sha,
             "--cwd",
             cwd,
-            "--state",
-            "review",
             "--note",
             "ready",
         ],
@@ -403,467 +430,69 @@ fn source_checked_refs_short_rev_bogus_wrong_line_published_and_landed() {
         "published update output:\n{out}"
     );
 
-    // Move review -> green: agent is refused `--no-job`; interactive person at TTY succeeds.
-    let agent_no_job_err = run_cli(
-        &env,
-        &[
-            "task",
-            "update",
-            id,
-            "--state",
-            "green",
-            "--no-job",
-            "--note",
-            "manual green",
-        ],
-        Some(false),
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        format!("{agent_no_job_err:#}").contains("agent run --task"),
-        "agent --no-job err = {agent_no_job_err:#}"
-    );
-    vars.remove("AGENT_NAME");
-    run_cli(
-        &env,
-        &[
-            "task",
-            "update",
-            id,
-            "--state",
-            "green",
-            "--no-job",
-            "--note",
-            "manual green",
-        ],
-        Some(true),
-        None,
-    )
-    .unwrap();
+    // The pre-v3 states are refused with the badges hint, for an agent and a
+    // person at a terminal alike.
+    for tty in [false, true] {
+        if tty {
+            vars.remove("AGENT_NAME");
+        }
+        let err = run_cli(
+            &env,
+            &["task", "update", id, "--state", "green", "--note", "manual"],
+            Some(tty),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(format!("{err:#}"), agent_bus::TASK_PRE_V3_STATE_HINT);
+    }
     vars.set("AGENT_NAME", "worker");
 
-    // 6. `--state landed` fails loudly BEFORE merge into origin/main, printing tip & line.
-    let err = run_cli(
-        &env,
-        &["task", "update", id, "--state", "landed", "--cwd", cwd],
-        Some(false),
-        None,
-    )
-    .unwrap_err();
+    // 6. A hand-recorded landing (`--state done --landed-via`) fails loudly
+    // BEFORE the merge into origin/main, printing tip & line.
+    let land_via = [
+        "task",
+        "update",
+        id,
+        "--state",
+        "done",
+        "--landed-via",
+        &full_sha,
+        "--resolution",
+        "landed edge pass",
+        "--cwd",
+        cwd,
+    ];
+    let err = run_cli(&env, &land_via, Some(false), None).unwrap_err();
     let msg = format!("{err:#}");
     assert!(
         msg.contains("not contained in published default line origin/main") && msg.contains("tip "),
         "unlanded err = {msg}"
     );
 
-    // 7. Fast-forward merge into main and push to origin/main -> `--state landed` succeeds!
+    // 7. Fast-forward merge into main and push to origin/main -> the landing records.
     // Also remove refs/remotes/origin/HEAD to exercise fallback to refs/remotes/origin/main.
     run_git(&work, &["checkout", "main"]);
     run_git(&work, &["merge", "--ff-only", "feat/edges"]);
     run_git(&work, &["push", "origin", "main"]);
     run_git(&work, &["remote", "set-head", "origin", "-d"]);
 
-    let landed_out = run_cli(
-        &env,
-        &["task", "update", id, "--state", "landed", "--cwd", cwd],
-        Some(false),
-        None,
-    )
-    .unwrap();
+    let landed_out = run_cli(&env, &land_via, Some(false), None).unwrap();
     assert!(
-        landed_out.contains("(landed,"),
+        landed_out.contains("(done,"),
         "landed confirmation:\n{landed_out}"
     );
     let detail: serde_json::Value = serde_json::from_str(
         &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
     )
     .unwrap();
-    assert_eq!(detail["state"], "landed");
+    assert_eq!(detail["state"], "done");
+    assert_eq!(detail["landed_rev"], full_sha);
     let has_land_note = detail["notes"].as_array().unwrap().iter().any(|n| {
         n["meta"]["published_line"] == "origin/main" && n["meta"]["published_tip"] == full_sha
     });
     assert!(
         has_land_note,
         "expected transition note with land_check metadata: {detail}"
-    );
-}
-
-#[test]
-fn decide_answer_proof_message_log_validation_and_note_behavior() {
-    let env = store_env("hub");
-    let mut vars = agent_termd::testing::EnvGuard::lock();
-    vars.set("AGENT_NAME", "lead");
-    vars.remove("AI_AGENT");
-    vars.remove("CLAUDECODE");
-
-    // Create a task and block it with an inline relay decision + open a person decision.
-    let task_json: serde_json::Value = serde_json::from_str(
-        &run_cli(
-            &env,
-            &["task", "create", "Rollout", "--json"],
-            Some(false),
-            None,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let task_id = task_json["id"].as_str().unwrap();
-
-    let block_json: serde_json::Value = serde_json::from_str(
-        &run_cli(
-            &env,
-            &[
-                "task",
-                "block",
-                task_id,
-                "--ask",
-                "Scope for edges?",
-                "--opt",
-                "A:Edges first",
-                "--opt",
-                "B:Fold first",
-                "--rec",
-                "A",
-                "--json",
-            ],
-            Some(false),
-            None,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let d_relay = block_json["decision_id"].as_str().unwrap().to_string();
-
-    let d_person_json: serde_json::Value = serde_json::from_str(
-        &run_cli(
-            &env,
-            &[
-                "decide",
-                "ask",
-                "Install across fleet?",
-                "--task",
-                task_id,
-                "--kind",
-                "install",
-                "--needs",
-                "person",
-                "--json",
-            ],
-            Some(false),
-            None,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let d_person = d_person_json["id"].as_str().unwrap().to_string();
-
-    // 1. Agent without `--relayed-from` is refused clearly.
-    let err = run_cli(
-        &env,
-        &["decide", "answer", &d_relay, "Do A"],
-        Some(false),
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("--relayed-from hub:N"),
-        "agent without --relayed-from err = {err:#}"
-    );
-
-    // Seed messages in hub's message log for all relay validation cases:
-    // (a) Message to another agent (`other`)
-    let msg_other_rcpt = insert_msg(
-        &env,
-        "user",
-        "other",
-        "[from a person on phone] Do A",
-        "phone",
-    );
-    // (b) Message from another agent (`helper`)
-    env.store()
-        .create_agent(&Agent {
-            name: "helper".into(),
-            backend: "claude".into(),
-            session_name: "agent-helper".into(),
-            ..Default::default()
-        })
-        .unwrap();
-    let msg_from_agent = insert_msg(&env, "helper", "lead", "[from helper@hub] Do A", "");
-    // (c) Message from an unrecorded Claude session (sender_id="user", wrong tag)
-    let msg_from_claude = insert_msg(
-        &env,
-        "user",
-        "lead",
-        "[from a Claude session on hub] Do A",
-        "",
-    );
-    // (d) Real person message from `phone` over the bus to `lead`
-    let msg_real_phone = insert_msg(
-        &env,
-        "user",
-        "lead",
-        "[from a person on phone] Do A first.",
-        "phone",
-    );
-
-    // 2. Missing message N is refused.
-    let err = run_cli(
-        &env,
-        &[
-            "decide",
-            "answer",
-            &d_relay,
-            "Do A",
-            "--relayed-from",
-            "hub:99999",
-        ],
-        Some(false),
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("not found"),
-        "missing N err = {err:#}"
-    );
-
-    // 3. Message addressed to another agent is refused.
-    let err = run_cli(
-        &env,
-        &[
-            "decide",
-            "answer",
-            &d_relay,
-            "Do A",
-            "--relayed-from",
-            &format!("hub:{msg_other_rcpt}"),
-        ],
-        Some(false),
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("addressed to"),
-        "wrong recipient err = {err:#}"
-    );
-
-    // 4. Message sent by an agent is refused.
-    let err = run_cli(
-        &env,
-        &[
-            "decide",
-            "answer",
-            &d_relay,
-            "Do A",
-            "--relayed-from",
-            &format!("hub:{msg_from_agent}"),
-        ],
-        Some(false),
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("sent by agent"),
-        "from-agent err = {err:#}"
-    );
-
-    // 5. Message from an unrecorded Claude session (no `[from a person on X]` tag) is refused.
-    let err = run_cli(
-        &env,
-        &[
-            "decide",
-            "answer",
-            &d_relay,
-            "Do A",
-            "--relayed-from",
-            &format!("hub:{msg_from_claude}"),
-        ],
-        Some(false),
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("[from a person on <host>]"),
-        "claude-session tag err = {err:#}"
-    );
-
-    // 6. Another host's ref (`laptop:1`) is refused.
-    let err = run_cli(
-        &env,
-        &[
-            "decide",
-            "answer",
-            &d_relay,
-            "Do A",
-            "--relayed-from",
-            "laptop:1",
-        ],
-        Some(false),
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("this host's (hub) message log"),
-        "other host ref err = {err:#}"
-    );
-
-    // 7. Valid real person message closes `relay` decision, storing the person's own words
-    // from the message (NOT the relayer's reading), saving optional relayer text as a note,
-    // recording answered_by=lead@hub, relayed_from_host=phone, relayed_msg_ref=hub:<N>,
-    // and auto-unblocking the task.
-    let ans_json: serde_json::Value = serde_json::from_str(
-        &run_cli(
-            &env,
-            &[
-                "decide",
-                "answer",
-                &d_relay,
-                "relayer paraphrase: go with A",
-                "--option",
-                "A",
-                "--relayed-from",
-                &format!("hub:{msg_real_phone}"),
-                "--json",
-            ],
-            Some(false),
-            None,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(ans_json["status"], "answered");
-    assert_eq!(ans_json["proof_kind"], "relayed");
-    assert_eq!(ans_json["answer_kind"], "verbatim");
-    assert_eq!(ans_json["answer_verbatim"], "Do A first.");
-    assert_eq!(ans_json["answered_by"], "lead@hub");
-    assert_eq!(ans_json["relayed_from_host"], "phone");
-    assert_eq!(ans_json["relayed_msg_ref"], format!("hub:{msg_real_phone}"));
-    assert_eq!(ans_json["unblocked"], serde_json::json!([task_id]));
-    let relay_show: serde_json::Value = serde_json::from_str(
-        &run_cli(
-            &env,
-            &["decide", "show", &d_relay, "--json"],
-            Some(false),
-            None,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(
-        relay_show["notes"][0]["body"],
-        "relayer's reading: relayer paraphrase: go with A"
-    );
-
-    // 8. Same valid relay CANNOT close a `person` decision.
-    let err = run_cli(
-        &env,
-        &[
-            "decide",
-            "answer",
-            &d_person,
-            "Go ahead",
-            "--relayed-from",
-            &format!("hub:{msg_real_phone}"),
-        ],
-        Some(false),
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("relayed proof cannot satisfy"),
-        "relay on person err = {err:#}"
-    );
-
-    // 9. `decide note` appends a note while leaving the `person` decision OPEN.
-    let note_out = run_cli(
-        &env,
-        &[
-            "decide",
-            "note",
-            &d_person,
-            "Operator said ok on phone; awaiting terminal confirmation",
-        ],
-        Some(false),
-        None,
-    )
-    .unwrap();
-    assert!(note_out.contains("Added note #"), "{note_out}");
-    let show_open = run_cli(&env, &["decide", "show", &d_person], Some(false), None).unwrap();
-    assert!(
-        show_open.contains("[open]")
-            && show_open.contains("kind: install")
-            && show_open.contains("needs: person")
-            && show_open.contains("proof_kind: none")
-            && show_open.contains("answer_kind: none")
-            && show_open.contains("awaiting person confirmation"),
-        "decide show open:\n{show_open}"
-    );
-
-    // 10. Direct `Person` answer from TTY with no agent env closes `person` decision via `--stdin`,
-    // storing exact UTF-8 text verbatim while stripping terminal escape sequences on display!
-    vars.remove("AGENT_NAME");
-    let verbatim_with_esc = "Approved \x1b[31mnow\x1b[0m!";
-
-    // Without TTY, refused.
-    let err = run_cli(
-        &env,
-        &["decide", "answer", &d_person, "--stdin"],
-        Some(false),
-        Some(verbatim_with_esc.as_bytes()),
-    )
-    .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("require a terminal on stdin"),
-        "non-tty person err = {err:#}"
-    );
-
-    // With TTY and no agent env, succeeds and stores exact bytes verbatim.
-    let person_out = run_cli(
-        &env,
-        &["decide", "answer", &d_person, "--stdin"],
-        Some(true),
-        Some(verbatim_with_esc.as_bytes()),
-    )
-    .unwrap();
-    assert!(
-        person_out.contains("proof_kind=cli_unverified_person")
-            && person_out.contains("answer_kind=verbatim"),
-        "person answer out:\n{person_out}"
-    );
-
-    // Stored verbatim text retains exact input; display text strips ESC control sequences.
-    let detail_json: serde_json::Value = serde_json::from_str(
-        &run_cli(
-            &env,
-            &["decide", "show", &d_person, "--json"],
-            Some(true),
-            None,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(detail_json["answer_verbatim"], verbatim_with_esc);
-
-    let detail_text = run_cli(&env, &["decide", "show", &d_person], Some(true), None).unwrap();
-    assert!(
-        !detail_text.contains('\x1b')
-            && detail_text.contains("kind: install")
-            && detail_text.contains("needs: person")
-            && detail_text.contains("proof_kind: cli_unverified_person")
-            && detail_text.contains("answer_kind: verbatim"),
-        "decide show answered:\n{detail_text}"
-    );
-
-    // `decide list --all` always shows kind, needs, proof_kind, answer_kind, and relay source.
-    let list_text = run_cli(&env, &["decide", "list", "--all"], Some(true), None).unwrap();
-    assert!(
-        list_text.contains("kind=design")
-            && list_text.contains("proof_kind=relayed")
-            && list_text.contains("relayed_from=phone")
-            && list_text.contains(&format!("ref=hub:{msg_real_phone}"))
-            && list_text.contains("kind=install")
-            && list_text.contains("proof_kind=cli_unverified_person"),
-        "decide list --all:\n{list_text}"
     );
 }
 
@@ -1056,7 +685,7 @@ fn local_direct_and_remote_bus_paths_match_and_no_store_fails_loudly() {
 }
 
 #[test]
-fn task_and_decide_pre_allowed_and_dream_read_rules() {
+fn task_pre_allowed_and_dream_read_rules() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let tmp = temp_dir("task-allow-");
@@ -1081,24 +710,18 @@ fn task_and_decide_pre_allowed_and_dream_read_rules() {
     let safe = make_checker(agent_service::AGENT_SAFE_COMMANDS);
     for cmd in [
         "agent task list --source rmuxai",
-        "agent task ready",
         "agent task show hub-t1",
         "agent task create \"Fix bug\"",
         "agent task claim hub-t1",
-        "agent task update hub-t1 --state review",
+        "agent task update hub-t1 --state blocked --note waiting",
+        "agent task note hub-t1 \"rebased\"",
         "agent task check hub-t1 --job 17",
         "agent task land-check --source rmuxai",
         "agent task install-check",
         "agent task install-check hub-t1 --host laptop",
         "agent task block hub-t1 --reason waiting",
-        "agent task done hub-t1",
+        "agent task done hub-t1 --resolution \"fixed in task.rs\"",
         "agent task artifacts --landed",
-        "agent decide list",
-        "agent decide show hub-d1",
-        "agent decide ask \"Ship it?\"",
-        "agent decide note hub-d1 \"saw ok\"",
-        "agent decide answer hub-d1 \"yes\" --relayed-from hub:42",
-        "agent decide record \"Use neutral terms?\" --relayed-from hub:42",
     ] {
         assert!(
             safe.check(cmd, "/tmp").is_ok(),
@@ -1106,7 +729,9 @@ fn task_and_decide_pre_allowed_and_dream_read_rules() {
         );
     }
     for cmd in [
-        "agent decide set-needs hub-d1 relay",
+        "agent task ready",
+        "agent decide list",
+        "agent decide answer hub-d1 \"yes\" --relayed-from hub:42",
         "agent task export --json",
         "agent task import snap.jsonl",
         "agent task config show",
@@ -1115,7 +740,6 @@ fn task_and_decide_pre_allowed_and_dream_read_rules() {
         "agent task config checks rm rmuxai",
         "agent task config sources set rmuxai /srv/rmuxai",
         "agent task config sources rm rmuxai",
-        "agent task config floors set install person",
         "agent task record-install hub-t1 --host laptop --revision 1234567",
     ] {
         assert!(
@@ -1125,13 +749,7 @@ fn task_and_decide_pre_allowed_and_dream_read_rules() {
     }
 
     let dream = make_checker(agent_service::DREAM_READ_COMMANDS);
-    for cmd in [
-        "agent task list",
-        "agent task ready",
-        "agent task show hub-t1",
-        "agent decide list",
-        "agent decide show hub-d1",
-    ] {
+    for cmd in ["agent task list", "agent task show hub-t1"] {
         assert!(
             dream.check(cmd, "/tmp").is_ok(),
             "expected DREAM_READ_COMMANDS to allow: {cmd}"
@@ -1139,9 +757,9 @@ fn task_and_decide_pre_allowed_and_dream_read_rules() {
     }
     for cmd in [
         "agent task create \"x\"",
-        "agent decide answer hub-d1 \"x\"",
-        "agent decide ask \"x\"",
-        "agent decide record \"x\" \"y\"",
+        "agent task ready",
+        "agent task note hub-t1 \"x\"",
+        "agent decide list",
     ] {
         assert!(
             dream.check(cmd, "/tmp").is_err(),
@@ -1151,14 +769,15 @@ fn task_and_decide_pre_allowed_and_dream_read_rules() {
 }
 
 #[test]
-fn task_ready_artifacts_done_set_needs_and_local_person_relay() {
+fn task_open_list_artifacts_done_and_mark_cleaned() {
     let env = store_env("hub");
     let mut vars = agent_termd::testing::EnvGuard::lock();
     vars.set("AGENT_NAME", "lead");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
 
-    // 1. Create task + attach artifact -> ready lists it -> claim -> done -> artifacts --landed --uncleaned -> mark-cleaned.
+    // Create task + attach artifact -> the open list shows it -> claim -> done
+    // -> artifacts --landed --uncleaned -> mark-cleaned.
     let created: serde_json::Value = serde_json::from_str(
         &run_cli(
             &env,
@@ -1178,14 +797,23 @@ fn task_ready_artifacts_done_set_needs_and_local_person_relay() {
     .unwrap();
     let id = created["id"].as_str().unwrap();
 
-    let ready_out = run_cli(
+    // `task ready` is gone: it names the open list, which shows the task.
+    let ready_err = run_cli(
         &env,
         &["task", "ready", "--source", "rmuxai"],
         Some(false),
         None,
     )
+    .unwrap_err();
+    assert_eq!(format!("{ready_err:#}"), "use agent task list --state open");
+    let open_out = run_cli(
+        &env,
+        &["task", "list", "--state", "open", "--source", "rmuxai"],
+        Some(false),
+        None,
+    )
     .unwrap();
-    assert!(ready_out.contains(id), "ready out:\n{ready_out}");
+    assert!(open_out.contains(id), "open list:\n{open_out}");
 
     run_cli(&env, &["task", "claim", id], Some(false), None).unwrap();
     run_cli(
@@ -1244,226 +872,10 @@ fn task_ready_artifacts_done_set_needs_and_local_person_relay() {
     )
     .unwrap();
     assert_eq!(none_left, "No artifacts match.\n");
-
-    // 2. `decide set-needs`: agent can raise relay -> person, cannot lower, person at TTY lowers.
-    let d: serde_json::Value = serde_json::from_str(
-        &run_cli(
-            &env,
-            &["decide", "ask", "Ship beta?", "--json"],
-            Some(false),
-            None,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let did = d["id"].as_str().unwrap();
-
-    let raised = run_cli(
-        &env,
-        &["decide", "set-needs", did, "person"],
-        Some(false),
-        None,
-    )
-    .unwrap();
-    assert!(raised.contains("needs=person"), "raised:\n{raised}");
-
-    // Agent cannot lower person -> relay.
-    let err = run_cli(
-        &env,
-        &["decide", "set-needs", did, "relay"],
-        Some(false),
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("only a person may lower"),
-        "agent lower err = {err:#}"
-    );
-
-    // Person at TTY lowers person -> relay.
-    vars.remove("AGENT_NAME");
-    let lowered = run_cli(
-        &env,
-        &["decide", "set-needs", did, "relay"],
-        Some(true),
-        None,
-    )
-    .unwrap();
-    assert!(lowered.contains("needs=relay"), "lowered:\n{lowered}");
-
-    // 3. Local person message (`origin == ""`, `[from a person on hub] ...`) lets lead close relay decision.
-    vars.set("AGENT_NAME", "lead");
-    let local_msg_id = insert_msg(&env, "user", "lead", "[from a person on hub] Ship it.", "");
-    let ans: serde_json::Value = serde_json::from_str(
-        &run_cli(
-            &env,
-            &[
-                "decide",
-                "answer",
-                did,
-                "--relayed-from",
-                &format!("hub:{local_msg_id}"),
-                "--json",
-            ],
-            Some(false),
-            None,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(ans["proof_kind"], "relayed");
-    assert_eq!(ans["answer_verbatim"], "Ship it.");
-    assert_eq!(ans["answered_by"], "lead@hub");
-    assert_eq!(ans["relayed_from_host"], "hub");
-    assert_eq!(ans["relayed_msg_ref"], format!("hub:{local_msg_id}"));
-}
-
-/// Stores the copy a long message is handed over in by hook, carrying
-/// message `of` (0: none), as the service's type_handover does.
-fn insert_handover_copy(env: &TestEnv, receiver_id: &str, content: &str, of: i64) -> i64 {
-    let mut msg = Message {
-        sender_id: HANDOVER_SENDER.into(),
-        receiver_id: receiver_id.into(),
-        content: content.into(),
-        status: MESSAGE_STATUS_DELIVERED,
-        created_at: Time::now(),
-        handover_of: of,
-        ..Default::default()
-    };
-    env.store().create_message(&mut msg).unwrap();
-    msg.id
-}
-
-/// A person's long message reaches a lead as a short line, its whole text
-/// handed over from a copy. Citing the copy relays the person's message
-/// (friction #97), as citing the message itself does; a copy of an agent's
-/// message, or one that names no message, is refused.
-#[test]
-fn relay_follows_a_handover_copy_to_the_persons_message() {
-    let env = store_env("hub");
-    let mut vars = agent_termd::testing::EnvGuard::lock();
-    vars.set("AGENT_NAME", "lead");
-    vars.remove("AI_AGENT");
-    vars.remove("CLAUDECODE");
-    let ask = |q: &str| -> String {
-        let d: serde_json::Value = serde_json::from_str(
-            &run_cli(&env, &["decide", "ask", q, "--json"], Some(false), None).unwrap(),
-        )
-        .unwrap();
-        d["id"].as_str().unwrap().to_string()
-    };
-    let answer = |did: &str, msg_ref: String| {
-        run_cli(
-            &env,
-            &[
-                "decide",
-                "answer",
-                did,
-                "--relayed-from",
-                &msg_ref,
-                "--json",
-            ],
-            Some(false),
-            None,
-        )
-        .map(|out| serde_json::from_str::<serde_json::Value>(&out).unwrap())
-    };
-    let long = format!(
-        "[from a person on hub] Ship it.\n{}",
-        "and why, at length\n".repeat(200)
-    );
-
-    // The copy: accepted, recorded as the person's own message.
-    let did = ask("Ship beta?");
-    let person = insert_msg(&env, "user", "lead", &long, "");
-    let copy = insert_handover_copy(&env, "lead", &long, person);
-    let ans = answer(&did, format!("hub:{copy}")).unwrap();
-    assert_eq!(ans["proof_kind"], "relayed");
-    assert_eq!(ans["relayed_msg_ref"], format!("hub:{person}"));
-    assert_eq!(ans["relayed_from_host"], "hub");
-    assert!(
-        ans["answer_verbatim"]
-            .as_str()
-            .is_some_and(|a| a.starts_with("Ship it.\n")),
-        "{ans}"
-    );
-
-    // The message itself: accepted too.
-    let did = ask("Ship gamma?");
-    let person = insert_msg(&env, "user", "lead", &long, "");
-    insert_handover_copy(&env, "lead", &long, person);
-    let ans = answer(&did, format!("hub:{person}")).unwrap();
-    assert_eq!(ans["relayed_msg_ref"], format!("hub:{person}"));
-
-    // A copy of an agent's message: refused as the agent's.
-    let did = ask("Ship delta?");
-    let agents = format!("[from worker@hub] {long}");
-    let from_agent = insert_msg(&env, "worker", "lead", &agents, "");
-    let copy = insert_handover_copy(&env, "lead", &agents, from_agent);
-    let err = format!("{:#}", answer(&did, format!("hub:{copy}")).unwrap_err());
-    assert!(
-        err.contains(&format!(
-            "message #{from_agent} (which handover copy #{copy} carried) was sent by agent \"worker\", not a person"
-        )),
-        "agent copy err = {err}"
-    );
-
-    // A copy made after the question, of a message from before it: refused
-    // by the message's own time.
-    let earlier = Time((chrono::Utc::now() - chrono::Duration::hours(1)).into());
-    let before = insert_msg_at(&env, "user", "lead", &long, "", earlier);
-    let copy = insert_handover_copy(&env, "lead", &long, before);
-    let err = format!("{:#}", answer(&did, format!("hub:{copy}")).unwrap_err());
-    assert!(
-        err.contains(&format!(
-            "message #{before} (which handover copy #{copy} carried) was created at"
-        )) && err.contains("before the decision was asked"),
-        "earlier message's copy err = {err}"
-    );
-
-    // A copy that names no message (stored before copies named theirs):
-    // refused, naming the message it most likely carried.
-    let person = insert_msg(&env, "user", "lead", &long, "");
-    let old = insert_handover_copy(&env, "lead", &long, 0);
-    let err = format!("{:#}", answer(&did, format!("hub:{old}")).unwrap_err());
-    assert!(
-        err.contains(&format!(
-            "message #{old} is the copy a long message was handed over in, and names no one message"
-        )) && err.contains(&format!("cite hub:{person} ")),
-        "old copy err = {err}"
-    );
-    // With nothing to go by, it says where the number shows.
-    let batch = insert_handover_copy(&env, "lead", "2 messages arrived ...", 0);
-    let err = format!("{:#}", answer(&did, format!("hub:{batch}")).unwrap_err());
-    assert!(err.contains("headed `--- #N`"), "batch copy err = {err}");
-    // A copy its hook never handed over (failed, or still awaiting it):
-    // the agent saw only the first line, so it is refused.
-    let person = insert_msg(&env, "user", "lead", &long, "");
-    for status in [MESSAGE_STATUS_FAILED, MESSAGE_STATUS_HANDOVER] {
-        let copy = insert_handover_copy(&env, "lead", &long, person);
-        env.store()
-            .update_message_status(copy, status.clone())
-            .unwrap();
-        let err = format!("{:#}", answer(&did, format!("hub:{copy}")).unwrap_err());
-        assert!(
-            err.contains(&format!(
-                "message #{copy} is the copy a long message was handed over in, but its hook never handed it over (status {status})"
-            )) && err.contains(&format!("then cite hub:{person}")),
-            "unhanded copy err = {err}"
-        );
-    }
-    // Another agent's copy is refused before it is followed.
-    let elsewhere = insert_msg(&env, "user", "other", &long, "");
-    let copy = insert_handover_copy(&env, "other", &long, elsewhere);
-    let err = format!("{:#}", answer(&did, format!("hub:{copy}")).unwrap_err());
-    assert!(
-        err.contains(&format!("message #{copy} was addressed to \"other\"")),
-        "other agent's copy err = {err}"
-    );
 }
 
 #[test]
-fn queue_from_user_refused_for_agents_blocks_relay_forgery() {
+fn queue_from_user_refused_for_agents() {
     let env = store_env("hub");
     env.store()
         .create_agent(&Agent {
@@ -1478,19 +890,6 @@ fn queue_from_user_refused_for_agents_blocks_relay_forgery() {
     vars.set("AGENT_NAME", "lead");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
-
-    // Open a relay decision that an agent might try to forge an answer for.
-    let d: serde_json::Value = serde_json::from_str(
-        &run_cli(
-            &env,
-            &["decide", "ask", "Approve deploy?", "--json"],
-            Some(false),
-            None,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let did = d["id"].as_str().unwrap();
 
     // 1. Agent with AGENT_NAME cannot forge `--from user` or another sender.
     let err = run_cli(
@@ -1549,7 +948,7 @@ fn queue_from_user_refused_for_agents_blocks_relay_forgery() {
     );
     vars.remove("CLAUDECODE");
 
-    // 4. Agent queuing with its own `--from lead` succeeds, and a relay CANNOT cite it.
+    // 4. Agent queuing with its own `--from lead` succeeds, sent as itself.
     vars.set("AGENT_NAME", "lead");
     run_cli(
         &env,
@@ -1560,24 +959,7 @@ fn queue_from_user_refused_for_agents_blocks_relay_forgery() {
     .unwrap();
     let msgs = env.store().get_pending_messages("lead", 10).unwrap();
     assert_eq!(msgs.len(), 1);
-    let self_msg_id = msgs[0].id;
-    let err = run_cli(
-        &env,
-        &[
-            "decide",
-            "answer",
-            did,
-            "--relayed-from",
-            &format!("hub:{self_msg_id}"),
-        ],
-        Some(false),
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("sent by agent"),
-        "relay citing agent-queued msg err = {err:#}"
-    );
+    assert_eq!(msgs[0].sender_id, "lead");
 
     // 5. Clean person (no agent env, empty process chain) CAN use `--from user`.
     vars.remove("AGENT_NAME");
@@ -1767,169 +1149,7 @@ fn task_update_refresh_refused_for_agents_allowed_for_person() {
 }
 
 #[test]
-fn relayed_answer_ties_to_decision_time_stores_person_words_and_allows_reuse() {
-    let env = store_env("hub");
-    let mut vars = agent_termd::testing::EnvGuard::lock();
-    vars.set("AGENT_NAME", "lead");
-    vars.remove("AI_AGENT");
-    vars.remove("CLAUDECODE");
-
-    // 1. Insert an OLD person message (60 seconds before the decisions are asked).
-    let old_time = Time((chrono::Utc::now() - chrono::Duration::seconds(60)).into());
-    let old_msg_id = insert_msg_at(
-        &env,
-        "user",
-        "lead",
-        "[from a person on phone] Sounds good.",
-        "phone",
-        old_time,
-    );
-
-    // Ask two relay decisions AFTER old_msg_id.
-    let d1_json: serde_json::Value = serde_json::from_str(
-        &run_cli(
-            &env,
-            &[
-                "decide",
-                "ask",
-                "First choice?",
-                "--opt",
-                "A:Alpha",
-                "--opt",
-                "B:Beta",
-                "--json",
-            ],
-            Some(false),
-            None,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let d1 = d1_json["id"].as_str().unwrap();
-
-    let d2_json: serde_json::Value = serde_json::from_str(
-        &run_cli(
-            &env,
-            &[
-                "decide",
-                "ask",
-                "Second choice?",
-                "--opt",
-                "X:Yes",
-                "--opt",
-                "Y:No",
-                "--json",
-            ],
-            Some(false),
-            None,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let d2 = d2_json["id"].as_str().unwrap();
-
-    // 2. Old message created before d1.asked_at is REFUSED.
-    let err = run_cli(
-        &env,
-        &[
-            "decide",
-            "answer",
-            d1,
-            "--option",
-            "A",
-            "--relayed-from",
-            &format!("hub:{old_msg_id}"),
-        ],
-        Some(false),
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("before the decision was asked"),
-        "stale msg err = {err:#}"
-    );
-
-    // 3. One multi-decision person message created after both decisions closes BOTH d1 and d2.
-    let person_words = "Go with Alpha on the first and No on the second.";
-    let multi_msg_id = insert_msg(
-        &env,
-        "user",
-        "lead",
-        &format!("[from a person on phone] {person_words}"),
-        "phone",
-    );
-
-    // Close d1 WITH optional relayer reading text -> person_words stored as answer_verbatim,
-    // relayer text stored as "relayer's reading" note.
-    let ans1: serde_json::Value = serde_json::from_str(
-        &run_cli(
-            &env,
-            &[
-                "decide",
-                "answer",
-                d1,
-                "Lead picked A from voice reply",
-                "--option",
-                "A",
-                "--relayed-from",
-                &format!("hub:{multi_msg_id}"),
-                "--json",
-            ],
-            Some(false),
-            None,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(ans1["answer_verbatim"], person_words);
-    assert_eq!(ans1["chosen_option"], "A");
-    assert_eq!(ans1["relayed_msg_ref"], format!("hub:{multi_msg_id}"));
-    let show1: serde_json::Value = serde_json::from_str(
-        &run_cli(&env, &["decide", "show", d1, "--json"], Some(false), None).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(show1["notes"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        show1["notes"][0]["body"],
-        "relayer's reading: Lead picked A from voice reply"
-    );
-    assert_eq!(show1["notes"][0]["author"], "lead@hub");
-
-    // Close d2 WITHOUT positional text, reusing the exact same multi-decision msg_ref.
-    let ans2: serde_json::Value = serde_json::from_str(
-        &run_cli(
-            &env,
-            &[
-                "decide",
-                "answer",
-                d2,
-                "--option",
-                "Y",
-                "--relayed-from",
-                &format!("hub:{multi_msg_id}"),
-                "--json",
-            ],
-            Some(false),
-            None,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(ans2["answer_verbatim"], person_words);
-    assert_eq!(ans2["chosen_option"], "Y");
-    assert_eq!(ans2["relayed_msg_ref"], format!("hub:{multi_msg_id}"));
-    let show2: serde_json::Value = serde_json::from_str(
-        &run_cli(&env, &["decide", "show", d2, "--json"], Some(false), None).unwrap(),
-    )
-    .unwrap();
-    assert!(
-        show2["notes"].as_array().is_none_or(|a| a.is_empty()),
-        "expected no notes on d2: {show2}"
-    );
-}
-
-#[test]
-fn person_proof_checks_process_chain_and_local_host_uses_bus_identity() {
+fn local_host_uses_bus_identity_for_task_ids_and_authors() {
     let mut env = store_env("hub");
     agent_bus::init_identity(env.ctx.cfg().bus_dir(), "hub").unwrap();
     env.store()
@@ -1965,59 +1185,32 @@ fn person_proof_checks_process_chain_and_local_host_uses_bus_identity() {
     );
     assert_eq!(created["created_by"], "lead@hub");
 
-    // 2. Open a person-level decision.
-    let dec: serde_json::Value = serde_json::from_str(
-        &run_cli(
+    // 2. An agent inside its pane with AGENT_NAME unset (found by the process
+    // chain) still writes as itself on the canonical host.
+    vars.remove("AGENT_NAME");
+    let panes = HashMap::from([(9001, "agent-lead".to_string())]);
+    let noted: TaskItem = serde_json::from_str(
+        &run_cli_in_pane(
             &env,
+            panes,
+            vec![9001],
             &[
-                "decide",
-                "ask",
-                "Need terminal person?",
-                "--needs",
-                "person",
+                "task",
+                "note",
+                created["id"].as_str().unwrap(),
+                "from the pane",
                 "--json",
             ],
-            Some(false),
+            Some(true),
             None,
         )
         .unwrap(),
     )
     .unwrap();
-    let did = dec["id"].as_str().unwrap();
-
-    // 3. With AGENT_NAME unset AND tty = Some(true), an agent inside its pane
-    // (detected by process chain) FAILS CLOSED on Person proof and on lowering needs!
-    vars.remove("AGENT_NAME");
-    let mut panes = HashMap::new();
-    panes.insert(9001, "agent-lead".to_string());
-
-    let err = run_cli_in_pane(
-        &env,
-        panes.clone(),
-        vec![9001],
-        &["decide", "answer", did, "forged from agent PTY"],
-        Some(true),
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("cannot close a decision without --relayed-from"),
-        "pane-chain person proof err = {err:#}"
-    );
-
-    let err = run_cli_in_pane(
-        &env,
-        panes,
-        vec![9001],
-        &["decide", "set-needs", did, "relay"],
-        Some(true),
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("only a person may lower"),
-        "pane-chain set-needs lower err = {err:#}"
-    );
+    let detail = show_detail(&env, &noted.id);
+    let note = detail.notes.last().unwrap();
+    assert_eq!(note.body, "from the pane");
+    assert_eq!(note.author, "lead@hub");
 }
 
 #[test]
@@ -2064,97 +1257,38 @@ fn display_sanitizes_single_line_indents_multiline_and_truncates_utf8_safely() {
     let err = run_cli(
         &env,
         &[
-            "decide",
-            "ask",
-            "Real Q\nhub-d99 (status=answered proof_kind=cli_unverified_person): Forged",
+            "task",
+            "create",
+            "Real title\nhub-t99 [done] (p2, v1): Forged",
         ],
         Some(false),
         None,
     )
     .unwrap_err();
     assert!(
-        format!("{err:#}").contains("invalid question"),
-        "newline in question err = {err:#}"
+        format!("{err:#}").contains("invalid title"),
+        "newline in title err = {err:#}"
     );
 
     // 2. Synthetic multi-line / ESC / multi-byte UTF-8 payloads through all display formatters.
     // "aéééééééééééé" has byte indices 7 and 12 inside 2-byte 'é' characters, so byte slicing panics.
     let multibyte_sha = "a\u{00e9}\u{00e9}\u{00e9}\u{00e9}\u{00e9}\u{00e9}\u{00e9}\u{00e9}\u{00e9}\u{00e9}\u{00e9}\u{00e9}";
-    let dec = Decision {
-        id: "hub-d1\nforged".into(),
-        item_id: "hub-t1\nforged".into(),
-        kind: DecisionKind::Design,
-        blocking: true,
-        question: "Line1\nFAKE-ROW\x1b[31mred\x1b[0m".into(),
-        question_sha256: "abc".into(),
-        options: vec![DecisionOption {
-            key: "A\nB".into(),
-            label: "Opt\nFake".into(),
-            detail: "Det\nFake".into(),
-        }],
-        recommendation: "A\nFakeRec".into(),
-        needs: DecisionNeeds::Relay,
-        asked_by: "lead@hub\nfake".into(),
-        asked_at: agent_bus::time_now(),
-        status: DecisionStatus::Answered,
-        answer_verbatim: "First answer line\nSecond answer line\x1b[31m!".into(),
-        answer_kind: AnswerKind::Verbatim,
-        chosen_option: "A\nX".into(),
-        answered_by: "lead@hub\nfake".into(),
-        answered_host: "hub\nfake".into(),
-        answered_at: agent_bus::time_now(),
-        proof_kind: Some(ProofKind::Relayed),
-        relayed_from_host: "phone\nfake".into(),
-        relayed_msg_ref: "hub:1\nfake".into(),
-        note_count: 1,
-        ..Default::default()
-    };
-
-    let summary = format_decision_summary_line(&dec);
-    assert!(
-        !summary.contains('\n') && !summary.contains('\x1b'),
-        "summary must be strictly single-line and ESC-free:\n{summary}"
-    );
-
-    let dec_detail = format_decision_detail(&DecisionDetail {
-        decision: dec.clone(),
-        notes: vec![DecisionNote {
-            id: 1,
-            decision_id: "hub-d1".into(),
-            author: "lead@hub\nfake".into(),
-            host: "hub\nfake".into(),
-            body: "Note line 1\nNote line 2".into(),
-            created_at: agent_bus::time_now(),
-        }],
-        shared_msg_decisions: vec![],
-    });
-    assert!(!dec_detail.contains('\x1b'));
-    assert!(
-        dec_detail.contains("  answer: First answer line\n    Second answer line[31m!"),
-        "answer continuation must be indented:\n{dec_detail}"
-    );
-    assert!(
-        dec_detail.contains("Note line 1\n    Note line 2"),
-        "decision note continuation must be indented:\n{dec_detail}"
-    );
-    assert!(
-        !dec_detail
-            .lines()
-            .any(|l| l.starts_with("FAKE-ROW") || l.starts_with("forged")),
-        "single-line fields must not forge top-level lines:\n{dec_detail}"
-    );
-
     let item = TaskItem {
         id: "hub-t1\nforged".into(),
-        title: "Title\nFAKE-TASK".into(),
+        title: "Title\nFAKE-TASK\x1b[31mred\x1b[0m".into(),
         body: "Body line 1\nBody line 2".into(),
-        state: TaskState::Installed,
+        state: TaskState::Done,
         source: "source\nfake".into(),
         owner: "lead@hub\nfake".into(),
         created_by: "lead@hub".into(),
         created_at: agent_bus::time_now(),
         updated_at: agent_bus::time_now(),
         version: 1,
+        check_rev: multibyte_sha.into(),
+        landed_rev: multibyte_sha.into(),
+        target_hosts: vec!["hub\nfake".into(), "laptop".into()],
+        installed_hosts: vec!["hub\nfake".into()],
+        resolution: "Resolution line 1\nFAKE-ROW".into(),
         ..Default::default()
     };
     let table = format_task_table(std::slice::from_ref(&item));
@@ -2162,6 +1296,12 @@ fn display_sanitizes_single_line_indents_multiline_and_truncates_utf8_safely() {
         table.lines().count(),
         2,
         "task table must have exactly header + 1 row:\n{table}"
+    );
+    assert!(
+        !table.contains('\x1b')
+            && table.contains("check@a\u{00e9}")
+            && table.contains("installs 1/2"),
+        "task table badges:\n{table}"
     );
 
     let task_detail = format_task_detail(&TaskDetail {
@@ -2198,13 +1338,23 @@ fn display_sanitizes_single_line_indents_multiline_and_truncates_utf8_safely() {
         }],
         artifacts: vec![],
         children: vec![],
-        decisions: vec![dec],
         registered_check: None,
         ..Default::default()
     });
+    assert!(!task_detail.contains('\x1b'), "{task_detail}");
     assert!(
         task_detail.contains("\n  Body line 1\n  Body line 2\n"),
         "task body must be indented:\n{task_detail}"
+    );
+    assert!(
+        task_detail.contains("  check: passed at a\u{00e9}")
+            && task_detail.contains("  landed: a\u{00e9}")
+            && task_detail.contains("  installs: 1/2 (waiting: laptop)"),
+        "badges must truncate safely:\n{task_detail}"
+    );
+    assert!(
+        task_detail.contains("Resolution line 1\n    FAKE-ROW"),
+        "resolution continuation must be indented:\n{task_detail}"
     );
     assert!(
         task_detail.contains("Task note 1\n    Task note 2"),
@@ -2219,7 +1369,7 @@ fn display_sanitizes_single_line_indents_multiline_and_truncates_utf8_safely() {
 }
 
 #[test]
-fn source_line_rejects_rev_exprs_and_option_flags_and_verify_landed_checks_40_hex() {
+fn source_line_rejects_rev_exprs_and_option_flags_and_install_containment_checks_40_hex() {
     let env = store_env("hub");
     let mut vars = agent_termd::testing::EnvGuard::lock();
     vars.set("AGENT_NAME", "worker");
@@ -2320,14 +1470,16 @@ fn source_line_rejects_rev_exprs_and_option_flags_and_verify_landed_checks_40_he
         "option revision err = {err:#}"
     );
 
-    // 4. `verify_landed` refuses non-40-hex revision (even if supplied from store).
+    // 4. Install containment refuses a non-40-hex task revision (even if
+    // supplied from the store).
     let src = task_source::open_source(cwd).unwrap();
     let expected_url = task_source::required_remote_url(&src).unwrap();
     for bad in ["main~1", "--all", "deadbeef"] {
-        let err = task_source::verify_landed(&src, bad, &expected_url, None).unwrap_err();
+        let err = task_source::verify_install_containment(&src, bad, &expected_url, &head_sha)
+            .unwrap_err();
         assert!(
             format!("{err:#}").contains("expected canonical 40-hex"),
-            "verify_landed({bad:?}) err = {err:#}"
+            "verify_install_containment({bad:?}) err = {err:#}"
         );
     }
 }
@@ -2351,37 +1503,29 @@ fn claudecode_session_records_as_claude_session_not_person() {
     )
     .unwrap();
     assert_eq!(task["created_by"], "claude-session@hub");
+    let id = task["id"].as_str().unwrap();
 
-    let dec: serde_json::Value = serde_json::from_str(
-        &run_cli(
-            &env,
-            &["decide", "ask", "Asked from Claude session?", "--json"],
-            Some(true),
-            None,
-        )
-        .unwrap(),
+    run_cli(
+        &env,
+        &["task", "note", id, "Noted from Claude session"],
+        Some(true),
+        None,
     )
     .unwrap();
-    assert_eq!(dec["asked_by"], "claude-session@hub");
-    let did = dec["id"].as_str().unwrap();
+    let detail = show_detail(&env, id);
+    assert_eq!(detail.notes.last().unwrap().author, "claude-session@hub");
 
-    let note: serde_json::Value = serde_json::from_str(
-        &run_cli(
-            &env,
-            &["decide", "note", did, "Noted from Claude session", "--json"],
-            Some(true),
-            None,
-        )
-        .unwrap(),
+    // Still not a person: `--refresh` stays refused at a terminal.
+    let err = run_cli(
+        &env,
+        &["task", "land-check", "--source", "demo-repo", "--refresh"],
+        Some(true),
+        None,
     )
-    .unwrap();
-    assert_eq!(note["author"], "claude-session@hub");
-
-    // Still cannot answer as a person!
-    let err = run_cli(&env, &["decide", "answer", did, "yes"], Some(true), None).unwrap_err();
+    .unwrap_err();
     assert!(
-        format!("{err:#}").contains("AI agent environment"),
-        "claudecode answer err = {err:#}"
+        format!("{err:#}").contains("refused for agents"),
+        "claudecode --refresh err = {err:#}"
     );
 }
 
@@ -2408,7 +1552,7 @@ fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
 }
 
 #[test]
-fn run_task_clean_exit0_moves_review_to_green_and_show_prints_columns() {
+fn run_task_clean_exit0_stamps_the_check_and_show_prints_columns() {
     let mut env = store_env("hub");
     env.change_cfg(|c| {
         c.tasks
@@ -2459,14 +1603,14 @@ fn run_task_clean_exit0_moves_review_to_green_and_show_prints_columns() {
     );
     prom_res.unwrap_or_else(|e| panic!("promote failed: {e:#}\n{prom_err}"));
 
-    // Create task, attach head ref, move to `review`.
+    // Create task, claim it, attach head ref.
     let created: serde_json::Value = serde_json::from_str(
         &run_cli(
             &env,
             &[
                 "task",
                 "create",
-                "Run-to-green task",
+                "Run-to-check task",
                 "--repo",
                 "demo-repo",
                 "--json",
@@ -2493,15 +1637,13 @@ fn run_task_clean_exit0_moves_review_to_green_and_show_prints_columns() {
             &head_sha,
             "--cwd",
             work_str,
-            "--state",
-            "review",
         ],
         Some(false),
         None,
     )
     .unwrap();
 
-    // 0a. Running the UNPROMOTED plain path `check.sh` leaves task in `review` and adds a check note.
+    // 0a. Running the UNPROMOTED plain path `check.sh` stamps no check and adds a check note.
     let (plain_res, plain_err) = run_cli_with_cwd(
         &env,
         &caller_canon,
@@ -2524,10 +1666,11 @@ fn run_task_clean_exit0_moves_review_to_green_and_show_prints_columns() {
         &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
     )
     .unwrap();
-    assert_eq!(after_plain["state"], "review");
+    assert_eq!(after_plain["state"], "active");
+    assert!(after_plain.get("check_rev").is_none(), "{after_plain}");
 
     // 0b. Even a local file in `cwd` named `demo-check` (same basename as the promoted script!)
-    // resolves as a plain file (`promoted == ""`), NOT a promoted-by-name run, and stays in `review`.
+    // resolves as a plain file (`promoted == ""`), NOT a promoted-by-name run, and stamps no check.
     let decoy = write_script(&caller_canon, "demo-check", "#!/bin/sh\nexit 0\n");
     let (decoy_res, decoy_err) = run_cli_with_cwd(
         &env,
@@ -2553,7 +1696,8 @@ fn run_task_clean_exit0_moves_review_to_green_and_show_prints_columns() {
         &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
     )
     .unwrap();
-    assert_eq!(after_decoy["state"], "review");
+    assert_eq!(after_decoy["state"], "active");
+    assert!(after_decoy.get("check_rev").is_none(), "{after_decoy}");
 
     // 1. Run the PROMOTED script by name (`demo-check`) with explicit `--dir DIR` from
     // outside the source directory; script must run in DIR with no arguments.
@@ -2572,8 +1716,11 @@ fn run_task_clean_exit0_moves_review_to_green_and_show_prints_columns() {
     );
     res.unwrap_or_else(|e| panic!("agent run --task failed: {e:#}\nstderr:\n{err_out}"));
     assert!(
-        err_out.contains("moved task") && err_out.contains("review -> green"),
-        "expected green notice on stderr:\n{err_out}"
+        err_out.contains(&format!(
+            "passed the check on task {id} at {}",
+            &head_sha[..12]
+        )),
+        "expected check notice on stderr:\n{err_out}"
     );
 
     let recorded_lines: Vec<String> = std::fs::read_to_string(&marker)
@@ -2609,13 +1756,19 @@ fn run_task_clean_exit0_moves_review_to_green_and_show_prints_columns() {
         "agent run --show text:\n{show_text}"
     );
 
-    // Verify task moved to `green`, recorded `green_revision`, and appended a `check` note.
+    // Verify the check badge (`check_rev`) is stamped at the head, the state
+    // stays active, and a `check` note was appended.
     let detail: serde_json::Value = serde_json::from_str(
         &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
     )
     .unwrap();
-    assert_eq!(detail["state"], "green");
-    assert_eq!(detail["green_revision"], head_sha);
+    assert_eq!(detail["state"], "active");
+    assert_eq!(detail["check_rev"], head_sha);
+    let show_badges = run_cli(&env, &["task", "show", id], Some(false), None).unwrap();
+    assert!(
+        show_badges.contains(&format!("  check: passed at {}", &head_sha[..12])),
+        "task show badges:\n{show_badges}"
+    );
     let check_note = detail["notes"]
         .as_array()
         .unwrap()
@@ -2675,8 +1828,6 @@ fn run_task_clean_exit0_moves_review_to_green_and_show_prints_columns() {
             &head_sha,
             "--cwd",
             work_str,
-            "--state",
-            "review",
         ],
         Some(false),
         None,
@@ -2692,9 +1843,11 @@ fn run_task_clean_exit0_moves_review_to_green_and_show_prints_columns() {
         &run_cli(&env, &["task", "show", id2, "--json"], Some(false), None).unwrap(),
     )
     .unwrap();
-    assert_eq!(detail2["state"], "green");
+    assert_eq!(detail2["state"], "active");
+    assert_eq!(detail2["check_rev"], head_sha);
 
-    // 3. Task in a repo with NO registered check stays `review` and note explains how to register one.
+    // 3. An open task in a repo with NO registered check: the run claims it
+    // (active), stamps no check, and the note explains how to register one.
     let created3: serde_json::Value = serde_json::from_str(
         &run_cli(
             &env,
@@ -2713,7 +1866,6 @@ fn run_task_clean_exit0_moves_review_to_green_and_show_prints_columns() {
     )
     .unwrap();
     let id3 = created3["id"].as_str().unwrap();
-    run_cli(&env, &["task", "claim", id3], Some(false), None).unwrap();
     run_cli(
         &env,
         &[
@@ -2728,8 +1880,6 @@ fn run_task_clean_exit0_moves_review_to_green_and_show_prints_columns() {
             &head_sha,
             "--cwd",
             work_str,
-            "--state",
-            "review",
         ],
         Some(false),
         None,
@@ -2750,6 +1900,10 @@ fn run_task_clean_exit0_moves_review_to_green_and_show_prints_columns() {
     );
     res3.unwrap();
     assert!(
+        err3.contains(&format!("claimed task {id3} for worker@hub (active)")),
+        "claim notice stderr:\n{err3}"
+    );
+    assert!(
         err3.contains("no registered check") && err3.contains("agent task config checks set"),
         "unregistered repo stderr:\n{err3}"
     );
@@ -2757,7 +1911,9 @@ fn run_task_clean_exit0_moves_review_to_green_and_show_prints_columns() {
         &run_cli(&env, &["task", "show", id3, "--json"], Some(false), None).unwrap(),
     )
     .unwrap();
-    assert_eq!(detail3["state"], "review");
+    assert_eq!(detail3["state"], "active");
+    assert_eq!(detail3["owner"], "worker@hub");
+    assert!(detail3.get("check_rev").is_none(), "{detail3}");
 }
 
 #[test]
@@ -2848,7 +2004,8 @@ fn run_task_non_passing_cases_leave_state_and_record_check_notes() {
     )
     .unwrap();
 
-    // 1. Item NOT in `review` (`in_progress`): clean exit 0 registered check only records a check note.
+    // 1. A clean exit 0 of the registered check on the active task stamps the
+    // check badge at the head; the state stays active.
     promote_as_check(&ok_sh);
     let (res, _) = run_cli_with_cwd(
         &env,
@@ -2868,22 +2025,25 @@ fn run_task_non_passing_cases_leave_state_and_record_check_notes() {
         &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
     )
     .unwrap();
-    assert_eq!(det["state"], "in_progress");
+    assert_eq!(det["state"], "active");
+    assert_eq!(det["check_rev"], head_sha);
     assert_eq!(
         det["notes"].as_array().unwrap().last().unwrap()["kind"],
         "check"
     );
 
-    // Move task to `review`.
-    run_cli(
-        &env,
-        &["task", "update", id, "--state", "review"],
-        Some(false),
-        None,
-    )
-    .unwrap();
+    // Every case below records a check note that did not pass, leaves the
+    // state active and keeps the badge from case 1.
+    let assert_kept = |det: &serde_json::Value| {
+        assert_eq!(det["state"], "active", "{det}");
+        assert_eq!(det["check_rev"], head_sha, "{det}");
+        assert_eq!(
+            det["notes"].as_array().unwrap().last().unwrap()["meta"]["passed"],
+            false
+        );
+    };
 
-    // 2. Non-zero exit leaves state `review` and records check note; exit code preserved.
+    // 2. Non-zero exit records check note; exit code preserved.
     promote_as_check(&fail_sh);
     let (res, _) = run_cli_with_cwd(
         &env,
@@ -2907,7 +2067,7 @@ fn run_task_non_passing_cases_leave_state_and_record_check_notes() {
         &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
     )
     .unwrap();
-    assert_eq!(det["state"], "review");
+    assert_kept(&det);
     assert!(
         det["notes"].as_array().unwrap().last().unwrap()["body"]
             .as_str()
@@ -2915,7 +2075,7 @@ fn run_task_non_passing_cases_leave_state_and_record_check_notes() {
             .contains("exit code 2")
     );
 
-    // 3. Tree dirty BEFORE run (untracked file counts as dirty!) leaves state `review`.
+    // 3. Tree dirty BEFORE run (untracked file counts as dirty!) does not pass.
     promote_as_check(&ok_sh);
     let untracked = work_canon.join("untracked_src.rs");
     std::fs::write(&untracked, "fn stray() {}\n").unwrap();
@@ -2938,7 +2098,7 @@ fn run_task_non_passing_cases_leave_state_and_record_check_notes() {
         &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
     )
     .unwrap();
-    assert_eq!(det["state"], "review");
+    assert_kept(&det);
     let last_job: serde_json::Value = serde_json::from_str(
         &run_cli(&env, &["run", "--show", "3", "--json"], Some(false), None).unwrap(),
     )
@@ -2951,7 +2111,7 @@ fn run_task_non_passing_cases_leave_state_and_record_check_notes() {
             .contains("local changes")
     );
 
-    // 4. Local changes appearing DURING run leave state `review` and record check note.
+    // 4. Local changes appearing DURING run do not pass.
     promote_as_check(&dirty_sh);
     let (res, _) = run_cli_with_cwd(
         &env,
@@ -2972,14 +2132,14 @@ fn run_task_non_passing_cases_leave_state_and_record_check_notes() {
         &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
     )
     .unwrap();
-    assert_eq!(det["state"], "review");
+    assert_kept(&det);
     let j4: serde_json::Value = serde_json::from_str(
         &run_cli(&env, &["run", "--show", "4", "--json"], Some(false), None).unwrap(),
     )
     .unwrap();
     assert_eq!(j4["local_changes"], 1);
 
-    // 5. Revision moved DURING run marks local_changes=1, leaves state `review`, and records check note.
+    // 5. Revision moved DURING run marks local_changes=1 and does not pass.
     promote_as_check(&move_head_sh);
     let (res, _) = run_cli_with_cwd(
         &env,
@@ -2999,7 +2159,7 @@ fn run_task_non_passing_cases_leave_state_and_record_check_notes() {
         &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
     )
     .unwrap();
-    assert_eq!(det["state"], "review");
+    assert_kept(&det);
     let j5: serde_json::Value = serde_json::from_str(
         &run_cli(&env, &["run", "--show", "5", "--json"], Some(false), None).unwrap(),
     )
@@ -3012,7 +2172,7 @@ fn run_task_non_passing_cases_leave_state_and_record_check_notes() {
     );
 
     // 6. Clean source dir at a DIFFERENT revision (now on the new revision created above != head_sha)
-    // leaves state `review` and records revision mismatch check note.
+    // records a revision mismatch check note (the badge stays at head_sha).
     promote_as_check(&ok_sh);
     let new_head = run_git(&work_canon, &["rev-parse", "HEAD"]);
     assert_ne!(new_head, head_sha);
@@ -3034,7 +2194,7 @@ fn run_task_non_passing_cases_leave_state_and_record_check_notes() {
         &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
     )
     .unwrap();
-    assert_eq!(det["state"], "review");
+    assert_kept(&det);
     let j6: serde_json::Value = serde_json::from_str(
         &run_cli(&env, &["run", "--show", "6", "--json"], Some(false), None).unwrap(),
     )
@@ -3098,8 +2258,6 @@ fn run_task_wrong_source_or_non_source_cwd_without_dir_refused() {
             &sha_a,
             "--cwd",
             repo_a.to_str().unwrap(),
-            "--state",
-            "review",
         ],
         Some(false),
         None,
@@ -3170,7 +2328,7 @@ fn run_task_wrong_source_or_non_source_cwd_without_dir_refused() {
 }
 
 #[test]
-fn run_task_remote_bus_verifies_host_and_unreachable_store_hints_task_check() {
+fn run_task_remote_bus_verifies_host_and_task_check_resends() {
     let Some(busd) = busd_binary() else {
         eprintln!("skipping remote run --task bus test: no agent-busd binary");
         return;
@@ -3260,8 +2418,8 @@ fn run_task_remote_bus_verifies_host_and_unreachable_store_hints_task_check() {
         }
     }
 
-    // Create two review tasks on hub with head_sha attached.
-    let make_review_task = |title: &str| -> String {
+    // Create two active tasks on hub with head_sha attached.
+    let make_task = |title: &str| -> String {
         let created: serde_json::Value = serde_json::from_str(
             &run_cli(
                 &hub_env,
@@ -3288,8 +2446,6 @@ fn run_task_remote_bus_verifies_host_and_unreachable_store_hints_task_check() {
                 &head_sha,
                 "--cwd",
                 work_str,
-                "--state",
-                "review",
             ],
             Some(false),
             None,
@@ -3297,8 +2453,8 @@ fn run_task_remote_bus_verifies_host_and_unreachable_store_hints_task_check() {
         .unwrap();
         id
     };
-    let t1 = make_review_task("Offline then task-check");
-    let t2 = make_review_task("Direct remote bus run");
+    let t1 = make_task("Run then task-check");
+    let t2 = make_task("Direct remote bus run");
 
     let run_leaf = |cfg: &agent_base::config::Config,
                     online: bool,
@@ -3336,11 +2492,12 @@ fn run_task_remote_bus_verifies_host_and_unreachable_store_hints_task_check() {
     );
     prom_res.unwrap_or_else(|e| panic!("leaf promote failed: {e:#}\n{prom_err}"));
 
-    // 1. Store unreachable on leaf: job still runs and is recorded locally with all git/task
-    // columns (including promoted name), and stderr prints the `agent task check <id> --job 1` hint.
+    // 1. A leaf run over the real bus records the job locally with all
+    // git/task columns (including promoted name) and stamps t1's check. (The
+    // store-unreachable run is `run_task_with_dir_runs_while_the_store_is_unreachable`.)
     let (res, err_out) = run_leaf(
         &leaf_cfg,
-        false,
+        true,
         &[
             "run",
             "--no-protect",
@@ -3351,11 +2508,10 @@ fn run_task_remote_bus_verifies_host_and_unreachable_store_hints_task_check() {
             "demo-check",
         ],
     );
-    res.unwrap_or_else(|e| panic!("offline leaf run failed: {e:#}\nstderr:\n{err_out}"));
-    let expected_cmd = format!("agent task check {t1} --job 1");
+    res.unwrap_or_else(|e| panic!("leaf run failed: {e:#}\nstderr:\n{err_out}"));
     assert!(
-        err_out.contains("was not recorded") && err_out.contains(&expected_cmd),
-        "expected re-send hint naming {expected_cmd:?} in stderr:\n{err_out}"
+        err_out.contains(&format!("passed the check on task {t1}")),
+        "leaf run stderr:\n{err_out}"
     );
     let (show_res, _) = run_leaf(&leaf_cfg, false, &["run", "--show", "1", "--json"]);
     let j1: serde_json::Value = serde_json::from_str(&show_res.unwrap()).unwrap();
@@ -3364,12 +2520,16 @@ fn run_task_remote_bus_verifies_host_and_unreachable_store_hints_task_check() {
     assert_eq!(j1["task_item_id"], t1);
     assert_eq!(j1["promoted"], "demo-check");
 
-    // 2. Re-send from leaf over real bus with `agent task check <t1> --job 1`:
-    // moves t1 review -> green with verified host `laptop:1`.
+    // 2. Re-send from leaf over real bus with `agent task check <t1> --job 1`
+    // (as after a run the store missed): records the check again with
+    // verified host `laptop:1`.
     let (chk_res, _) = run_leaf(&leaf_cfg, true, &["task", "check", &t1, "--job", "1"]);
     let chk_out = chk_res.unwrap();
     assert!(
-        chk_out.contains("moved review -> green"),
+        chk_out.contains(&format!(
+            "Recorded check for task {t1} (job 1: passed at {}",
+            &head_sha[..12]
+        )),
         "task check out:\n{chk_out}"
     );
     let det1: serde_json::Value = serde_json::from_str(
@@ -3382,7 +2542,8 @@ fn run_task_remote_bus_verifies_host_and_unreachable_store_hints_task_check() {
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(det1["state"], "green");
+    assert_eq!(det1["state"], "active");
+    assert_eq!(det1["check_rev"], head_sha);
     let note1 = det1["notes"].as_array().unwrap().last().unwrap();
     assert_eq!(note1["meta"]["job_host"], "laptop");
     assert_eq!(note1["meta"]["promoted_script"], "demo-check");
@@ -3424,7 +2585,8 @@ fn run_task_remote_bus_verifies_host_and_unreachable_store_hints_task_check() {
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(det2["state"], "green");
+    assert_eq!(det2["state"], "active");
+    assert_eq!(det2["check_rev"], head_sha);
     let note2 = det2["notes"].as_array().unwrap().last().unwrap();
     assert_eq!(note2["meta"]["job_host"], "laptop");
     assert_eq!(note2["meta"]["job_ref"], "laptop:2");
@@ -3439,6 +2601,66 @@ fn run_task_remote_bus_verifies_host_and_unreachable_store_hints_task_check() {
     drop(_rpc);
     drop(leaf_d);
     drop(hub_d);
+}
+
+/// With the task store out of reach, `agent run --task <id> --dir DIR` still
+/// runs the check and records the job locally with all its git/task columns,
+/// and stderr names the `agent task check <id> --job N` that reports it later
+/// (`agent task check`'s purpose).
+#[test]
+fn run_task_with_dir_runs_while_the_store_is_unreachable() {
+    let mut env = TestEnv::new();
+    env.change_cfg(|c| c.host = "laptop".into());
+    env.ctx.set_termd(Arc::new(NoTerm));
+    env.ctx.set_caller_chain(|| Ok(Vec::new()));
+    env.no_bus();
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.set("AGENT_NAME", "worker");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let (_tmp, _bare, work) = init_scratch_repo();
+    let work_canon = std::fs::canonicalize(&work).unwrap();
+    let work_str = work_canon.to_str().unwrap();
+    let head_sha = run_git(&work_canon, &["rev-parse", "HEAD"]);
+    let scripts = temp_dir("agent-offline-scripts-");
+    let ok_sh = write_script(scripts.path(), "ok.sh", "#!/bin/sh\nexit 0\n");
+    let (res, err) = run_cli_with_cwd(
+        &env,
+        scripts.path(),
+        &[
+            "run",
+            "--promote",
+            ok_sh.to_str().unwrap(),
+            "--as",
+            "demo-check",
+        ],
+    );
+    res.unwrap_or_else(|e| panic!("promote failed: {e:#}\n{err}"));
+
+    let (res, err) = run_cli_with_cwd(
+        &env,
+        scripts.path(),
+        &[
+            "run",
+            "--no-protect",
+            "--task",
+            "hub-t1",
+            "--dir",
+            work_str,
+            "demo-check",
+        ],
+    );
+    res.unwrap_or_else(|e| panic!("offline run failed: {e:#}\nstderr:\n{err}"));
+    assert!(
+        err.contains("was not recorded") && err.contains("agent task check hub-t1 --job 1"),
+        "expected re-send hint in stderr:\n{err}"
+    );
+    let job = env.ctx.store().unwrap().get_job(1).unwrap().unwrap();
+    assert_eq!(job.revision, head_sha);
+    assert_eq!(job.local_changes, 0);
+    assert_eq!(job.task_item_id, "hub-t1");
+    assert_eq!(job.promoted, "demo-check");
 }
 
 /// A Ctx standing a process at `chain`, under the panes `panes`, with a
@@ -3468,9 +2690,8 @@ fn ctx_in_pane_err(
 
 /// Friction #88: agy runs an agent's commands on a terminal of their own,
 /// and an agent can clear AGENT_NAME, AI_AGENT and CLAUDECODE. Under its
-/// pane it is still the agent: no person (send --force refused), its
-/// messages tagged as its own, and such a message no person's words for
-/// `decide answer --relayed-from`. A person at a terminal outside any agent's
+/// pane it is still the agent: no person (send --force refused) and its
+/// messages tagged as its own. A person at a terminal outside any agent's
 /// pane is still a person.
 #[test]
 fn agent_in_its_pane_with_a_terminal_and_no_agent_env_is_no_person() {
@@ -3519,45 +2740,12 @@ fn agent_in_its_pane_with_a_terminal_and_no_agent_env_is_no_person() {
         format!("{err:#}"),
         "--force needs a person at a terminal; agents answer dialogs through a person (agent approve/deny)"
     );
-
-    // The agent's message, as send logs it, relayed by the lead it went to.
-    let msg = insert_msg(&env, &super::send::sender_id(&agent), "lead", &tagged, "");
-    vars.set("AGENT_NAME", "lead");
-    let dec: serde_json::Value = serde_json::from_str(
-        &run_cli(
-            &env,
-            &["decide", "ask", "Install?", "--kind", "install", "--json"],
-            Some(false),
-            None,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let err = run_cli(
-        &env,
-        &[
-            "decide",
-            "answer",
-            dec["id"].as_str().unwrap(),
-            "yes",
-            "--relayed-from",
-            &format!("hub:{msg}"),
-        ],
-        Some(false),
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("was sent by agent \"worker\", not a person"),
-        "relayed agent message err = {err:#}"
-    );
 }
 
 /// A person's phone services (a systemd user unit; a root service running
 /// `agent send` as the person) send to leads with no terminal and the agent
 /// environment cleared, from under no pane. Their messages must stay
-/// `[from a person on HOST]`, which a relay accepts, or the person's
-/// decision relays break, even with other agents' panes about.
+/// `[from a person on HOST]`, even with other agents' panes about.
 #[test]
 fn a_service_outside_every_pane_sends_as_a_person() {
     let env = store_env("hub");
@@ -3589,27 +2777,6 @@ fn a_service_outside_every_pane_sends_as_a_person() {
     assert_eq!(sender, "user");
     let tagged = super::send::from_agent(&service, "yes, go");
     assert_eq!(tagged, "[from a person on hub] yes, go");
-
-    // The lead relays it.
-    vars.set("AGENT_NAME", "lead");
-    let dec: serde_json::Value = serde_json::from_str(
-        &run_cli(&env, &["decide", "ask", "Go?", "--json"], Some(false), None).unwrap(),
-    )
-    .unwrap();
-    let msg = insert_msg(&env, &sender, "lead", &tagged, "");
-    let out = run_cli(
-        &env,
-        &[
-            "decide",
-            "answer",
-            dec["id"].as_str().unwrap(),
-            "--relayed-from",
-            &format!("hub:{msg}"),
-        ],
-        Some(false),
-        None,
-    );
-    assert!(out.is_ok(), "relay of the service's message: {out:?}");
 }
 
 /// The review of #88: a walk that couldn't tell is never a person. A caller
@@ -3717,48 +2884,10 @@ fn a_walk_that_cannot_tell_is_never_a_person() {
         vec!["agents", "scratch"]
     );
     assert_eq!(super::root::walk_namespaces("agents"), vec!["agents"]);
-
-    // An unverified caller's message is no person's words to relay.
-    let msg = insert_msg(
-        &env,
-        "user",
-        "lead",
-        "[from an unverified caller on hub] yes",
-        "",
-    );
-    vars.set("AGENT_NAME", "lead");
-    let dec: serde_json::Value = serde_json::from_str(
-        &run_cli(
-            &env,
-            &["decide", "ask", "Install?", "--kind", "install", "--json"],
-            Some(false),
-            None,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let err = run_cli(
-        &env,
-        &[
-            "decide",
-            "answer",
-            dec["id"].as_str().unwrap(),
-            "yes",
-            "--relayed-from",
-            &format!("hub:{msg}"),
-        ],
-        Some(false),
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("came from an unverified caller"),
-        "relayed unverified message err = {err:#}"
-    );
 }
 
 #[test]
-fn task_update_green_no_job_refuses_agent_and_pane_allows_tty_person() {
+fn task_update_refuses_old_states_and_no_job_for_everyone_and_bare_job() {
     let mut env = store_env("hub");
     env.change_cfg(|c| {
         c.tasks
@@ -3785,7 +2914,7 @@ fn task_update_green_no_job_refuses_agent_and_pane_allows_tty_person() {
             &[
                 "task",
                 "create",
-                "Manual green CLI guard",
+                "Old states CLI guard",
                 "--repo",
                 "demo-repo",
                 "--json",
@@ -3798,129 +2927,66 @@ fn task_update_green_no_job_refuses_agent_and_pane_allows_tty_person() {
     .unwrap();
     let id = created["id"].as_str().unwrap();
     run_cli(&env, &["task", "claim", id], Some(false), None).unwrap();
-    run_cli(
-        &env,
-        &["task", "update", id, "--state", "review"],
-        Some(false),
-        None,
-    )
-    .unwrap();
 
-    // 1. Agent via AGENT_NAME is refused `--state green --no-job`.
-    let err = run_cli(
-        &env,
-        &[
-            "task",
-            "update",
-            id,
-            "--state",
-            "green",
-            "--no-job",
-            "--note",
-            "checked by hand",
-        ],
-        Some(false),
-        None,
-    )
-    .unwrap_err();
+    // 1. The pre-v3 states and `--no-job` are gone for every caller: an agent
+    // via AGENT_NAME, an agent in its pane with AGENT_NAME unset (process
+    // chain), a caller with no terminal, and a person at a terminal.
+    let green = [
+        "task", "update", id, "--state", "green", "--note", "by hand",
+    ];
+    let no_job = ["task", "update", id, "--no-job", "--note", "by hand"];
+    let err = run_cli(&env, &green, Some(false), None).unwrap_err();
+    assert_eq!(format!("{err:#}"), agent_bus::TASK_PRE_V3_STATE_HINT);
+    let err = run_cli(&env, &no_job, Some(false), None).unwrap_err();
     assert!(
-        format!("{err:#}").contains("agent run --task"),
+        format!("{err:#}").contains("--no-job"),
         "agent --no-job err = {err:#}"
     );
 
-    // 2. Agent in a PTY with AGENT_NAME unset (detected via process chain) is ALSO refused!
     vars.remove("AGENT_NAME");
-    let mut panes = HashMap::new();
-    panes.insert(7070, "agent-worker".to_string());
-    let err = run_cli_in_pane(
-        &env,
-        panes,
-        vec![7070],
-        &[
-            "task",
-            "update",
-            id,
-            "--state",
-            "green",
-            "--no-job",
-            "--note",
-            "forged from agent PTY",
-        ],
-        Some(true),
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("agent run --task"),
-        "pane-chain --no-job err = {err:#}"
-    );
+    let panes = HashMap::from([(7070, "agent-worker".to_string())]);
+    let err = run_cli_in_pane(&env, panes, vec![7070], &green, Some(true), None).unwrap_err();
+    assert_eq!(format!("{err:#}"), agent_bus::TASK_PRE_V3_STATE_HINT);
+    for tty in [false, true] {
+        let err = run_cli(&env, &green, Some(tty), None).unwrap_err();
+        assert_eq!(format!("{err:#}"), agent_bus::TASK_PRE_V3_STATE_HINT);
+        let err = run_cli(&env, &no_job, Some(tty), None).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--no-job"),
+            "--no-job err = {err:#}"
+        );
+    }
+    let detail = show_detail(&env, id);
+    assert_eq!(detail.item.state, TaskState::Active);
+    assert!(detail.item.check_rev.is_empty());
 
-    // 3. Non-TTY caller without agent env is refused.
-    let err = run_cli(
-        &env,
-        &[
-            "task", "update", id, "--state", "green", "--no-job", "--note", "piped",
-        ],
-        Some(false),
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("only a person"),
-        "non-tty --no-job err = {err:#}"
-    );
-
-    // 4. Interactive TTY person succeeds!
-    let out = run_cli(
-        &env,
-        &[
-            "task",
-            "update",
-            id,
-            "--state",
-            "green",
-            "--no-job",
-            "--note",
-            "person verified",
-        ],
-        Some(true),
-        None,
-    )
-    .unwrap();
-    assert!(out.contains("(green,"), "person --no-job out:\n{out}");
-
-    // 5. `task update --job` is removed and refused, pointing to `agent task check`.
+    // 2. `--state in_progress` still reads as active, saying so on stderr.
     vars.set("AGENT_NAME", "worker");
-    let created2: serde_json::Value = serde_json::from_str(
-        &run_cli(
-            &env,
-            &[
-                "task",
-                "create",
-                "Removed --job flag check",
-                "--repo",
-                "demo-repo",
-                "--json",
-            ],
-            Some(false),
-            None,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let id2 = created2["id"].as_str().unwrap();
-    run_cli(&env, &["task", "claim", id2], Some(false), None).unwrap();
-    run_cli(
+    let cwd = temp_dir("agent-in-progress-");
+    let (res, err) = run_cli_with_cwd(
         &env,
-        &["task", "update", id2, "--state", "review"],
-        Some(false),
-        None,
-    )
-    .unwrap();
+        cwd.path(),
+        &[
+            "task",
+            "update",
+            id,
+            "--state",
+            "in_progress",
+            "--note",
+            "still on it",
+        ],
+    );
+    let out = res.unwrap();
+    assert!(out.contains("(active,"), "in_progress out:\n{out}");
+    assert!(
+        err.contains("hint: --state in_progress is now active"),
+        "in_progress stderr:\n{err}"
+    );
 
+    // 3. `task update --job` without `--landed-via` is refused, pointing to `agent task check`.
     let err = run_cli(
         &env,
-        &["task", "update", id2, "--state", "green", "--job", "1"],
+        &["task", "update", id, "--job", "1"],
         Some(false),
         None,
     )
@@ -3997,8 +3063,6 @@ fn run_task_refuses_script_arguments_and_check_refuses_job_with_args() {
             &head_sha,
             "--cwd",
             work_str,
-            "--state",
-            "review",
         ],
         Some(false),
         None,
@@ -4222,8 +3286,6 @@ fn run_task_refuses_default_dir_when_ref_has_no_source_url() {
             &head_sha,
             "--cwd",
             local_str,
-            "--state",
-            "review",
         ],
         Some(false),
         None,
@@ -4246,7 +3308,7 @@ fn run_task_refuses_default_dir_when_ref_has_no_source_url() {
         );
     }
 
-    // Passing explicit `--dir` succeeds and moves review -> green.
+    // Passing explicit `--dir` succeeds and stamps the check badge.
     let (res, err) = run_cli_with_cwd(
         &env,
         scripts.path(),
@@ -4265,17 +3327,17 @@ fn run_task_refuses_default_dir_when_ref_has_no_source_url() {
         &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
     )
     .unwrap();
-    assert_eq!(det["state"], "green");
-    assert_eq!(det["green_revision"], head_sha);
+    assert_eq!(det["state"], "active");
+    assert_eq!(det["check_rev"], head_sha);
 }
 
 #[test]
-fn task_config_cli_register_pin_rm_floors_show_and_remote_bus_refusal() {
+fn task_config_cli_register_pin_rm_show_and_remote_bus_refusal() {
     let Some(busd) = busd_binary() else {
         eprintln!("skipping task config CLI+bus test: no agent-busd binary");
         return;
     };
-    // Deliberately leave `hub_env` with EMPTY app config (`tasks.checks` and `tasks.floors`
+    // Deliberately leave `hub_env` with EMPTY app config (`tasks.checks`
     // default), mirroring `agent bus run --saved`!
     let hub_env = store_env("hub");
     let leaf_dir = super::testenv::socket_temp_dir("tlf-", "data/bus/bus.sock");
@@ -4361,11 +3423,11 @@ fn task_config_cli_register_pin_rm_floors_show_and_remote_bus_refusal() {
         execute_ctx(&mut ctx, &words(args)).map(|()| out.contents())
     };
 
-    // 2. Initially `task config show` has no checks and all-relay floors;
-    // `task show` on a review task tells the user no check is registered yet.
+    // 2. Initially `task config show` has no checks; `task show` on an
+    // active task tells the user no check is registered yet.
     let show0 = run_cli(&hub_env, &["task", "config", "show"], Some(false), None).unwrap();
     assert!(
-        show0.contains("checks: (none") && show0.contains("install: relay"),
+        show0.contains("checks: (none") && !show0.contains("floor"),
         "initial config show:\n{show0}"
     );
 
@@ -4407,8 +3469,6 @@ fn task_config_cli_register_pin_rm_floors_show_and_remote_bus_refusal() {
             &head_sha,
             "--cwd",
             work_str,
-            "--state",
-            "review",
         ],
         Some(false),
         None,
@@ -4416,9 +3476,10 @@ fn task_config_cli_register_pin_rm_floors_show_and_remote_bus_refusal() {
     .unwrap();
     let task_show_unreg = run_cli(&hub_env, &["task", "show", id], Some(false), None).unwrap();
     assert!(
-        task_show_unreg.contains("check: none registered for demo-repo")
+        task_show_unreg.contains("  check: none\n")
+            && task_show_unreg.contains("check script: none registered for demo-repo")
             && task_show_unreg.contains("agent task config checks set demo-repo"),
-        "unregistered review task show:\n{task_show_unreg}"
+        "unregistered task show:\n{task_show_unreg}"
     );
 
     // 3. Promote `demo-check` on hub and register with `--pin` via `agent task config checks set`.
@@ -4463,12 +3524,12 @@ fn task_config_cli_register_pin_rm_floors_show_and_remote_bus_refusal() {
     );
     let task_show_reg = run_cli(&hub_env, &["task", "show", id], Some(false), None).unwrap();
     assert!(
-        task_show_reg.contains("check: demo-check (pinned sha256=")
+        task_show_reg.contains("check script: demo-check (pinned sha256=")
             && task_show_reg.contains(&format!("agent run --task {id} [--dir DIR] demo-check")),
-        "registered review task show:\n{task_show_reg}"
+        "registered task show:\n{task_show_reg}"
     );
 
-    // 4. `agent run --task` uses the `task_meta` registry and moves `review -> green`.
+    // 4. `agent run --task` uses the `task_meta` registry and stamps the check badge.
     let (run_res, run_err) = run_cli_with_cwd(
         &hub_env,
         scripts.path(),
@@ -4487,38 +3548,27 @@ fn task_config_cli_register_pin_rm_floors_show_and_remote_bus_refusal() {
         &run_cli(&hub_env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
     )
     .unwrap();
-    assert_eq!(after["state"], "green");
-    assert_eq!(after["green_revision"], head_sha);
+    assert_eq!(after["state"], "active");
+    assert_eq!(after["check_rev"], head_sha);
 
-    // 5. Floors set works for `person`/`relay` and refuses `signed`.
-    let floor_out = run_cli(
+    // 5. `task config floors` is gone with decisions.
+    let floors_err = run_cli(
         &hub_env,
         &["task", "config", "floors", "set", "install", "person"],
         Some(false),
         None,
     )
-    .unwrap();
-    assert!(
-        floor_out.contains("Set decision floor for install to person"),
-        "floors set out:\n{floor_out}"
-    );
-    let signed_err = run_cli(
-        &hub_env,
-        &["task", "config", "floors", "set", "install", "signed"],
-        Some(false),
-        None,
-    )
     .unwrap_err();
     assert!(
-        format!("{signed_err:#}").contains("no signing is configured"),
-        "signed floor err = {signed_err:#}"
+        format!("{floors_err:#}").contains("floors"),
+        "floors err = {floors_err:#}"
     );
 
     // 6. Remote leaf host (`laptop`) over the real bus can read `config show` and
-    // `config sources show` but is refused on `checks set/rm`, `sources set/rm`, and `floors set`.
+    // `config sources show` but is refused on `checks set/rm` and `sources set/rm`.
     let leaf_show = run_leaf(&["task", "config", "show"]).unwrap();
     assert!(
-        leaf_show.contains("demo-repo -> demo-check") && leaf_show.contains("install: person"),
+        leaf_show.contains("demo-repo -> demo-check"),
         "leaf config show:\n{leaf_show}"
     );
     let leaf_sources_show = run_leaf(&["task", "config", "sources", "show"]).unwrap();
@@ -4531,7 +3581,6 @@ fn task_config_cli_register_pin_rm_floors_show_and_remote_bus_refusal() {
         vec!["task", "config", "checks", "rm", "demo-repo"],
         vec!["task", "config", "sources", "set", "demo-repo", work_str],
         vec!["task", "config", "sources", "rm", "demo-repo"],
-        vec!["task", "config", "floors", "set", "push", "person"],
     ] {
         let err = run_leaf(&argv).unwrap_err();
         assert!(
@@ -4599,7 +3648,7 @@ fn legacy_flags_and_artifact_aliases_work_and_emit_v2_neutral_json() {
     assert_eq!(created["source"], "demo-repo");
     assert!(created.get("repo").is_none());
 
-    // 2. List & ready accept legacy `--repo`.
+    // 2. List accepts legacy `--repo` and shows the BADGES column.
     let listed = run_cli(
         &env,
         &["task", "list", "--repo", "demo-repo"],
@@ -4607,15 +3656,10 @@ fn legacy_flags_and_artifact_aliases_work_and_emit_v2_neutral_json() {
         None,
     )
     .unwrap();
-    assert!(listed.contains("SOURCE") && listed.contains(id), "{listed}");
-    let ready = run_cli(
-        &env,
-        &["task", "ready", "--repo", "demo-repo"],
-        Some(false),
-        None,
-    )
-    .unwrap();
-    assert!(ready.contains(id), "{ready}");
+    assert!(
+        listed.contains("SOURCE") && listed.contains("BADGES") && listed.contains(id),
+        "{listed}"
+    );
 
     run_cli(&env, &["task", "claim", id], Some(false), None).unwrap();
 
@@ -4709,264 +3753,6 @@ fn legacy_flags_and_artifact_aliases_work_and_emit_v2_neutral_json() {
 }
 
 #[test]
-fn decide_record_cli_earlier_message_d15_and_person_proof() {
-    let env = store_env("hub");
-    let mut vars = agent_termd::testing::EnvGuard::lock();
-    vars.set("AGENT_NAME", "lead");
-    vars.remove("AI_AGENT");
-    vars.remove("CLAUDECODE");
-
-    let task: serde_json::Value = serde_json::from_str(
-        &run_cli(
-            &env,
-            &["task", "create", "Direction change", "--json"],
-            Some(false),
-            None,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let task_id = task["id"].as_str().unwrap();
-
-    // 1. Seed a person message that arrived 2 hours BEFORE the decision is recorded (d15's case).
-    let two_hours_ago = Time((chrono::Utc::now() - chrono::Duration::hours(2)).into());
-    let person_words = "Keep git out of the task layer: use revision, line, published, source.";
-    let earlier_msg = insert_msg_at(
-        &env,
-        "user",
-        "lead",
-        &format!("[from a person on phone] {person_words}"),
-        "phone",
-        two_hours_ago,
-    );
-
-    // Also seed a non-person message (agent-sent) and a Claude-session message to confirm
-    // `decide record` enforces every message-log check other than asked_at ordering.
-    env.store()
-        .create_agent(&Agent {
-            name: "helper".into(),
-            backend: "claude".into(),
-            session_name: "agent-helper".into(),
-            ..Default::default()
-        })
-        .unwrap();
-    let agent_msg = insert_msg(&env, "helper", "lead", "[from helper@hub] Go ahead", "");
-    let claude_msg = insert_msg(
-        &env,
-        "user",
-        "lead",
-        "[from a Claude session on hub] Go ahead",
-        "",
-    );
-
-    // 2. Agent without `--relayed-from` is refused.
-    let no_relay_err = run_cli(
-        &env,
-        &["decide", "record", "Use neutral terms?", "Yes"],
-        Some(false),
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        format!("{no_relay_err:#}").contains("--relayed-from"),
-        "agent without relay err = {no_relay_err:#}"
-    );
-
-    // 3. Invalid cited messages (missing, agent-sent, claude session) are still refused.
-    for (label, bad_ref, expect) in [
-        ("missing", "hub:99999".to_string(), "not found"),
-        ("agent", format!("hub:{agent_msg}"), "sent by agent"),
-        (
-            "claude",
-            format!("hub:{claude_msg}"),
-            "[from a person on <host>]",
-        ),
-    ] {
-        let err = run_cli(
-            &env,
-            &[
-                "decide",
-                "record",
-                "Bad citation?",
-                "--relayed-from",
-                &bad_ref,
-            ],
-            Some(false),
-            None,
-        )
-        .unwrap_err();
-        assert!(format!("{err:#}").contains(expect), "{label} err = {err:#}");
-    }
-
-    // 4. Relayed `decide record` citing the 2-hour-old person message SUCCEEDS in one command,
-    // sets `recorded_after_fact = true` + `relayed_msg_at`, stores person's words verbatim,
-    // and stores optional relayer text as a `"relayer's reading"` note.
-    let rec_json: serde_json::Value = serde_json::from_str(
-        &run_cli(
-            &env,
-            &[
-                "decide",
-                "record",
-                "Keep git terms out of the task layer?",
-                "applies to schema v2, wire types, and CLI",
-                "--task",
-                task_id,
-                "--opt",
-                "A:Neutral terms",
-                "--opt",
-                "B:Backend-specific names",
-                "--rec",
-                "A",
-                "--option",
-                "A",
-                "--relayed-from",
-                &format!("hub:{earlier_msg}"),
-                "--json",
-            ],
-            Some(false),
-            None,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let rec_id = rec_json["id"].as_str().unwrap();
-    let msg_at_str = rec_json["relayed_msg_at"]
-        .as_str()
-        .expect("relayed_msg_at must be stored on decision");
-    assert_eq!(rec_json["status"], "answered");
-    assert_eq!(rec_json["recorded_after_fact"], true);
-    assert_eq!(rec_json["answer_verbatim"], person_words);
-    assert_eq!(rec_json["chosen_option"], "A");
-    assert_eq!(rec_json["proof_kind"], "relayed");
-    assert_eq!(rec_json["relayed_from_host"], "phone");
-    assert_eq!(rec_json["relayed_msg_ref"], format!("hub:{earlier_msg}"));
-
-    let expected_after_fact = format!("recorded after the fact; message from {msg_at_str}");
-    let show_text = run_cli(&env, &["decide", "show", rec_id], Some(false), None).unwrap();
-    assert!(
-        show_text.contains(&expected_after_fact)
-            && show_text.contains("relayer's reading: applies to schema v2, wire types, and CLI"),
-        "decide show text:\n{show_text}"
-    );
-    let list_text = run_cli(&env, &["decide", "list", "--all"], Some(false), None).unwrap();
-    assert!(
-        list_text.contains(&expected_after_fact),
-        "decide list --all:\n{list_text}"
-    );
-
-    // 4b. Reusing the same cited message for a second `design` decision succeeds, showing
-    // `recorded after the fact; message from <time>` AND listing the first decision's ID in
-    // the reply, in a decision note, and in `decide show` of both decisions.
-    let rec2_text = run_cli(
-        &env,
-        &[
-            "decide",
-            "record",
-            "Rename artifact kinds to checkout and line?",
-            "--task",
-            task_id,
-            "--relayed-from",
-            &format!("hub:{earlier_msg}"),
-        ],
-        Some(false),
-        None,
-    )
-    .unwrap();
-    assert!(
-        rec2_text.contains(&expected_after_fact)
-            && rec2_text.contains(&format!("cited message also backs: {rec_id}")),
-        "second decide record text:\n{rec2_text}"
-    );
-    let rec2_id = rec2_text
-        .strip_prefix("Recorded decision ")
-        .and_then(|s| s.split_whitespace().next())
-        .unwrap();
-    let show2 = run_cli(&env, &["decide", "show", rec2_id], Some(false), None).unwrap();
-    assert!(
-        show2.contains(&expected_after_fact)
-            && show2.contains(&format!("cited message also backs: {rec_id}"))
-            && show2.contains(&format!(
-                "cited message hub:{earlier_msg} also backs: {rec_id}"
-            )),
-        "second decide show:\n{show2}"
-    );
-    let show1_after = run_cli(&env, &["decide", "show", rec_id], Some(false), None).unwrap();
-    assert!(
-        show1_after.contains(&format!("cited message also backs: {rec2_id}")),
-        "first decide show after reuse:\n{show1_after}"
-    );
-
-    // 5. Relayed `decide record` is refused for non-`design` kinds (install, push, delete)
-    // even when their floor is `relay`, and refused for `--needs person` on `design`.
-    for non_design in ["install", "push", "delete"] {
-        let kind_err = run_cli(
-            &env,
-            &[
-                "decide",
-                "record",
-                &format!("Approve {non_design} after the fact?"),
-                "--kind",
-                non_design,
-                "--relayed-from",
-                &format!("hub:{earlier_msg}"),
-            ],
-            Some(false),
-            None,
-        )
-        .unwrap_err();
-        assert!(
-            format!("{kind_err:#}").contains("only allowed for kind \"design\""),
-            "non-design ({non_design}) err = {kind_err:#}"
-        );
-    }
-    let person_needs_err = run_cli(
-        &env,
-        &[
-            "decide",
-            "record",
-            "High-bar design decision?",
-            "--kind",
-            "design",
-            "--needs",
-            "person",
-            "--relayed-from",
-            &format!("hub:{earlier_msg}"),
-        ],
-        Some(false),
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        format!("{person_needs_err:#}").contains("relayed proof cannot satisfy"),
-        "person needs err = {person_needs_err:#}"
-    );
-
-    // 6. Direct person at interactive TTY records an `install` / `--needs person` decision cleanly.
-    vars.remove("AGENT_NAME");
-    let person_out = run_cli(
-        &env,
-        &[
-            "decide",
-            "record",
-            "Install hub binary after merge?",
-            "Yes, install on hub.",
-            "--kind",
-            "install",
-            "--needs",
-            "person",
-        ],
-        Some(true),
-        None,
-    )
-    .unwrap();
-    assert!(
-        person_out.contains("proof_kind=cli_unverified_person")
-            && person_out.contains("recorded after the fact"),
-        "direct person record out:\n{person_out}"
-    );
-}
-
-#[test]
 fn no_ref_task_cli_lifecycle_moves_cleanly_without_source() {
     let env = store_env("hub");
     let mut vars = agent_termd::testing::EnvGuard::lock();
@@ -4987,15 +3773,7 @@ fn no_ref_task_cli_lifecycle_moves_cleanly_without_source() {
     let id = created["id"].as_str().unwrap();
 
     run_cli(&env, &["task", "claim", id], Some(false), None).unwrap();
-    run_cli(
-        &env,
-        &[
-            "task", "update", id, "--state", "review", "--note", "drafted",
-        ],
-        Some(false),
-        None,
-    )
-    .unwrap();
+    run_cli(&env, &["task", "note", id, "drafted"], Some(false), None).unwrap();
     run_cli(
         &env,
         &["task", "block", id, "--reason", "waiting on ops window"],
@@ -5003,13 +3781,21 @@ fn no_ref_task_cli_lifecycle_moves_cleanly_without_source() {
         None,
     )
     .unwrap();
-    run_cli(
+    let unblocked = run_cli(
         &env,
         &["task", "update", id, "--unblock"],
         Some(false),
         None,
     )
     .unwrap();
+    assert!(unblocked.contains("(active,"), "unblock out:\n{unblocked}");
+
+    // Closing needs a resolution (`--note` is its alias on done).
+    let err = run_cli(&env, &["task", "done", id], Some(false), None).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("done needs a resolution"),
+        "done without a resolution: {err:#}"
+    );
     let done_out = run_cli(
         &env,
         &["task", "done", id, "--note", "completed ops checklist"],
@@ -5017,20 +3803,70 @@ fn no_ref_task_cli_lifecycle_moves_cleanly_without_source() {
         None,
     )
     .unwrap();
-    assert!(done_out.contains("(done,"), "done out:\n{done_out}");
+    assert!(done_out.contains("(done, note,"), "done out:\n{done_out}");
     let show: serde_json::Value = serde_json::from_str(
         &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
     )
     .unwrap();
     assert_eq!(show["state"], "done");
+    assert_eq!(show["resolution"], "completed ops checklist");
+    assert_eq!(show["outcome"], "note");
+
+    // Reopening needs a note saying why; then it closes again as cancelled.
+    let err = run_cli(
+        &env,
+        &["task", "update", id, "--state", "open"],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("needs a note saying why"),
+        "reopen without a note: {err:#}"
+    );
+    let reopened = run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            id,
+            "--state",
+            "open",
+            "--note",
+            "missed a step",
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(reopened.contains("(open,"), "reopen out:\n{reopened}");
+    let cancelled = run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            id,
+            "--state",
+            "cancelled",
+            "--resolution",
+            "ops window moved to another team",
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(
+        cancelled.contains("(cancelled,"),
+        "cancel out:\n{cancelled}"
+    );
 }
 
 #[test]
-fn client_refuses_neutral_fields_against_schema_v1_store_host() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+fn client_refuses_every_action_against_a_pre_v3_store_host() {
+    use std::sync::atomic::AtomicUsize;
 
     let Some(busd) = busd_binary() else {
-        eprintln!("skipping schema-v1 store guard bus test: no agent-busd binary");
+        eprintln!("skipping pre-v3 store guard bus test: no agent-busd binary");
         return;
     };
 
@@ -5126,15 +3962,10 @@ fn client_refuses_neutral_fields_against_schema_v1_store_host() {
                         store_host: "hub".into(),
                         prefixes: vec!["hub".into()],
                         schema_version: self.schema_version,
-                        floors: Default::default(),
                         features: Default::default(),
                     }))
                 }
                 agent_bus::TaskAction::List(_) => {
-                    self.other_calls.fetch_add(1, Ordering::SeqCst);
-                    Ok(agent_bus::TaskReply::Items(vec![]))
-                }
-                agent_bus::TaskAction::Ready(_) => {
                     self.other_calls.fetch_add(1, Ordering::SeqCst);
                     Ok(agent_bus::TaskReply::Items(vec![]))
                 }
@@ -5244,10 +4075,10 @@ fn client_refuses_neutral_fields_against_schema_v1_store_host() {
         Ok(out.contents())
     };
 
-    // 1. Every CLI command carrying a v2 neutral field is refused BEFORE reaching the v1 store.
-    let expected =
-        "the store host hub runs an older agent that predates neutral names: upgrade it first";
-    for argv in [
+    // 1. Every CLI task command, plain reads included, is refused BEFORE
+    // reaching a store below schema v3 (schema 1, then schema 2).
+    let expected = agent_bus::pre_v3_store_refusal("hub");
+    let argvs = [
         vec!["task", "create", "Work", "--source", "rmuxai"],
         vec![
             "task",
@@ -5261,29 +4092,25 @@ fn client_refuses_neutral_fields_against_schema_v1_store_host() {
             work_str,
         ],
         vec!["task", "list", "--source", "rmuxai"],
-        vec!["task", "ready", "--source", "rmuxai"],
+        vec!["task", "list"],
+        vec!["task", "show", "hub-t1"],
         vec!["task", "artifacts", "--source", "rmuxai"],
         vec!["task", "artifacts", "--kind", "checkout"],
-    ] {
-        let err = run_leaf(&argv).unwrap_err();
+    ];
+    for argv in &argvs {
+        let err = run_leaf(argv).unwrap_err();
         assert!(
-            format!("{err:#}").contains(expected),
-            "argv={argv:?} err={err:#}"
+            format!("{err:#}").contains(&expected),
+            "schema 1: argv={argv:?} err={err:#}"
         );
     }
+    assert!(info_calls.load(Ordering::SeqCst) > 0);
     assert_eq!(
         other_calls.load(Ordering::SeqCst),
         0,
-        "no neutral-field request may reach a schema-1 store host"
+        "no request may reach a schema-1 store host"
     );
 
-    // 2. A filterless read (carries no neutral fields) still succeeds against schema-1 store.
-    let plain_list = run_leaf(&["task", "list"]).unwrap();
-    assert!(plain_list.contains("No tasks"), "plain list:\n{plain_list}");
-    assert_eq!(other_calls.load(Ordering::SeqCst), 1);
-
-    // 3. Reusing the same `Ctx` across multiple neutral-field ops caches the `Info` probe
-    // (1 `Info` call for 2 neutral-field operations against a schema-2 store).
     drop(rpc);
     let info_v2 = Arc::new(AtomicUsize::new(0));
     let other_v2 = Arc::new(AtomicUsize::new(0));
@@ -5292,7 +4119,33 @@ fn client_refuses_neutral_fields_against_schema_v1_store_host() {
         info_calls: Arc::clone(&info_v2),
         other_calls: Arc::clone(&other_v2),
     });
-    let _rpc_v2 = agent_bus::serve_rpc(&hub_conn, "hub", handler_v2, &[OP_TASKS]).unwrap();
+    let rpc_v2 = agent_bus::serve_rpc(&hub_conn, "hub", handler_v2, &[OP_TASKS]).unwrap();
+    hub_conn.flush().unwrap();
+    for argv in &argvs {
+        let err = run_leaf(argv).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&expected),
+            "schema 2: argv={argv:?} err={err:#}"
+        );
+    }
+    assert!(info_v2.load(Ordering::SeqCst) > 0);
+    assert_eq!(
+        other_v2.load(Ordering::SeqCst),
+        0,
+        "no request may reach a schema-2 store host"
+    );
+
+    // 2. Against a schema-3 store, reusing the same `Ctx` across operations
+    // caches the `Info` probe (1 `Info` call for 2 operations).
+    drop(rpc_v2);
+    let info_v3 = Arc::new(AtomicUsize::new(0));
+    let other_v3 = Arc::new(AtomicUsize::new(0));
+    let handler_v3 = Arc::new(SchemaStubHandler {
+        schema_version: agent_bus::TASK_SCHEMA_VERSION,
+        info_calls: Arc::clone(&info_v3),
+        other_calls: Arc::clone(&other_v3),
+    });
+    let _rpc_v3 = agent_bus::serve_rpc(&hub_conn, "hub", handler_v3, &[OP_TASKS]).unwrap();
     hub_conn.flush().unwrap();
 
     let (out, err) = (SharedBuf::default(), SharedBuf::default());
@@ -5311,24 +4164,17 @@ fn client_refuses_neutral_fields_against_schema_v1_store_host() {
         },
     )
     .unwrap();
-    super::task_route::call_task_ready(
-        &shared_ctx,
-        "",
-        agent_bus::TaskReadyRequest {
-            source: "rmuxai".into(),
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    super::task_route::call_task_list(&shared_ctx, "", agent_bus::TaskListRequest::default())
+        .unwrap();
     assert_eq!(
-        info_v2.load(Ordering::SeqCst),
+        info_v3.load(Ordering::SeqCst),
         1,
         "Info probe must be cached and reused within a single invocation"
     );
-    assert_eq!(other_v2.load(Ordering::SeqCst), 2);
+    assert_eq!(other_v3.load(Ordering::SeqCst), 2);
 
     drop(_serves);
-    drop(_rpc_v2);
+    drop(_rpc_v3);
     drop(leaf_d);
     drop(hub_d);
 }
@@ -5396,8 +4242,6 @@ fn task_commands_outside_a_checkout_use_the_registered_checkout() {
         &rev,
         "--line",
         "main",
-        "--state",
-        "review",
     ];
 
     // None registered: today's error, naming both ways out.
@@ -5446,15 +4290,7 @@ fn task_commands_outside_a_checkout_use_the_registered_checkout() {
         ),
         "task update stderr: {err}"
     );
-    run_cli(
-        &env,
-        &[
-            "task", "update", &id, "--state", "green", "--no-job", "--note", "verified",
-        ],
-        Some(true),
-        None,
-    )
-    .unwrap();
+    record_passing_check(&env, &id, &rev);
     let (res, err) = run_cli_with_cwd(
         &env,
         elsewhere,
@@ -5490,7 +4326,7 @@ fn task_commands_outside_a_checkout_use_the_registered_checkout() {
 }
 
 #[test]
-fn task_land_check_lands_contained_green_tasks_leaves_others_and_single_task_landed_works() {
+fn task_land_check_lands_contained_checked_tasks_leaves_others_and_landed_via_works() {
     let env = store_env("hub");
     let mut vars = agent_termd::testing::EnvGuard::lock();
     vars.remove("AGENT_NAME");
@@ -5521,8 +4357,9 @@ fn task_land_check_lands_contained_green_tasks_leaves_others_and_single_task_lan
     run_git(&other_work, &["commit", "-m", "other repo commit"]);
     let rev_other_repo = run_git(&other_work, &["rev-parse", "HEAD"]);
 
-    // Helper: create a green task with optional revision ref.
-    let make_green =
+    // Helper: create an active task with an optional revision ref, whose
+    // check passed at that ref.
+    let make_checked =
         |title: &str, checkout: Option<&Path>, rev: Option<&str>, line: Option<&str>| -> String {
             let out = run_cli(
                 &env,
@@ -5559,56 +4396,31 @@ fn task_land_check_lands_contained_green_tasks_leaves_others_and_single_task_lan
                     r,
                     "--cwd",
                     dir.to_str().unwrap(),
-                    "--state",
-                    "review",
                 ];
                 if let Some(l) = line {
                     args.extend(["--line", l]);
                 }
                 run_cli(&env, &args, Some(true), None).unwrap();
-            } else {
-                run_cli(
-                    &env,
-                    &["task", "update", &item.id, "--state", "review"],
-                    Some(true),
-                    None,
-                )
-                .unwrap();
+                record_passing_check(&env, &item.id, r);
             }
-            run_cli(
-                &env,
-                &[
-                    "task",
-                    "update",
-                    &item.id,
-                    "--state",
-                    "green",
-                    "--no-job",
-                    "--note",
-                    "person verified green",
-                ],
-                Some(true),
-                None,
-            )
-            .unwrap();
             item.id
         };
 
-    let t_contained = make_green(
+    let t_contained = make_checked(
         "Published fix",
         Some(&work),
         Some(&rev_published),
         Some("main"),
     );
-    let t_unlanded = make_green(
+    let t_unlanded = make_checked(
         "Unlanded feature",
         Some(&work),
         Some(&rev_unlanded),
         Some("feat-unlanded"),
     );
-    let t_no_ref = make_green("No-ref green task", None, None, None);
-    let t_other = make_green(
-        "Foreign repo green task",
+    let t_no_ref = make_checked("No-ref task (no check)", None, None, None);
+    let t_other = make_checked(
+        "Foreign repo checked task",
         Some(&other_work),
         Some(&rev_other_repo),
         Some("main"),
@@ -5661,7 +4473,9 @@ fn task_land_check_lands_contained_green_tasks_leaves_others_and_single_task_lan
     );
     vars.remove("AGENT_NAME");
 
-    // Run `land-check` read-only: lands t_contained, leaves the other 3 with clear reasons.
+    // Run `land-check` read-only: lands t_contained, leaves the 2 other
+    // checked tasks with clear reasons; t_no_ref has no check, so it is no
+    // candidate at all.
     let land_out = run_cli(
         &env,
         &[
@@ -5677,8 +4491,8 @@ fn task_land_check_lands_contained_green_tasks_leaves_others_and_single_task_lan
     )
     .unwrap();
     assert!(
-        land_out.contains("1 landed, 3 left"),
-        "expected 1 landed, 3 left:\n{land_out}"
+        land_out.contains("1 landed, 2 left") && land_out.contains("tip recorded"),
+        "expected 1 landed, 2 left:\n{land_out}"
     );
     assert!(
         land_out.contains(&format!("landed {t_contained}")),
@@ -5690,9 +4504,8 @@ fn task_land_check_lands_contained_green_tasks_leaves_others_and_single_task_lan
         "expected t_unlanded left with containment reason:\n{land_out}"
     );
     assert!(
-        land_out.contains(&format!("left   {t_no_ref}"))
-            && land_out.contains("no green_revision recorded"),
-        "expected t_no_ref left with missing green_revision reason:\n{land_out}"
+        !land_out.contains(&t_no_ref),
+        "a task with no check is no land-check candidate:\n{land_out}"
     );
     assert!(
         land_out.contains(&format!("left   {t_other}"))
@@ -5701,7 +4514,7 @@ fn task_land_check_lands_contained_green_tasks_leaves_others_and_single_task_lan
     );
 
     // Finding 3: a local clone whose origin is another checkout (different remote URL)
-    // cannot land an unpublished task via `land-check` OR single-task `task update --state landed`!
+    // cannot land an unpublished task via `land-check` OR a hand-recorded `--landed-via`!
     let forged_tmp = temp_dir("forged-origin-");
     let forged_bare = forged_tmp.path().join("forged.git");
     let forged_work = forged_tmp.path().join("forged-work");
@@ -5739,72 +4552,65 @@ fn task_land_check_lands_contained_green_tasks_leaves_others_and_single_task_lan
     )
     .unwrap();
     assert!(
-        forged_land_out.contains("0 landed")
-            && forged_land_out.contains("does not match task head ref source URL"),
+        forged_land_out.contains(&format!("left   {t_unlanded}"))
+            && forged_land_out.contains("does not match task head ref source URL")
+            && !forged_land_out.contains(&format!("landed {t_unlanded}")),
         "forged-origin checkout must not land unpublished task:\n{forged_land_out}"
     );
-    let forged_single_err = run_cli(
-        &env,
-        &[
-            "task",
-            "update",
-            &t_unlanded,
-            "--state",
-            "landed",
-            "--cwd",
-            forged_str,
-        ],
-        Some(false),
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        format!("{forged_single_err:#}").contains("does not match task head ref source URL"),
-        "forged-origin single-task landed must be refused: {forged_single_err:#}"
-    );
-
-    // Verify t_contained is now landed with published=yes and waiting 2/2 on `task list --state landed`.
-    let show_contained: TaskDetail = serde_json::from_str(
-        &run_cli(
+    assert_eq!(show_detail(&env, &t_unlanded).item.state, TaskState::Active);
+    let landed_via = |dir: &str| {
+        run_cli(
             &env,
-            &["task", "show", &t_contained, "--json"],
+            &[
+                "task",
+                "update",
+                &t_unlanded,
+                "--state",
+                "done",
+                "--landed-via",
+                &rev_unlanded,
+                "--resolution",
+                "unlanded feature merged",
+                "--cwd",
+                dir,
+            ],
             Some(false),
             None,
         )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(show_contained.item.state, TaskState::Landed);
+    };
+    let forged_single_err = landed_via(forged_str).unwrap_err();
+    assert!(
+        format!("{forged_single_err:#}").contains("does not match task head ref source URL"),
+        "forged-origin hand landing must be refused: {forged_single_err:#}"
+    );
+
+    // Verify t_contained is now done with its landing, published=yes, and
+    // installs 0/2 on `task list --state done`.
+    let show_contained = show_detail(&env, &t_contained);
+    assert_eq!(show_contained.item.state, TaskState::Done);
+    assert_eq!(show_contained.item.landed_rev, rev_published);
+    assert_eq!(show_contained.item.check_rev, rev_published);
     assert!(show_contained.refs.iter().any(|r| r.is_head && r.published));
 
-    let list_landed = run_cli(
+    let list_done = run_cli(
         &env,
-        &["task", "list", "--state", "landed"],
+        &["task", "list", "--state", "done"],
         Some(false),
         None,
     )
     .unwrap();
     assert!(
-        list_landed.contains("WAITING") && list_landed.contains("2/2 waiting"),
-        "landed list must show 2/2 waiting:\n{list_landed}"
+        list_done.contains("BADGES")
+            && list_done.contains(&format!(
+                "check@{},landed@{},installs 0/2",
+                &rev_published[..7],
+                &rev_published[..7]
+            )),
+        "done list must show the badges and installs 0/2:\n{list_done}"
     );
 
-    // Single-task landed path: `task update <id> --state landed` refuses before publish...
-    let single_err = run_cli(
-        &env,
-        &[
-            "task",
-            "update",
-            &t_unlanded,
-            "--state",
-            "landed",
-            "--cwd",
-            work_str,
-        ],
-        Some(false),
-        None,
-    )
-    .unwrap_err();
+    // Hand-recorded landing: `--state done --landed-via` refuses before publish...
+    let single_err = landed_via(work_str).unwrap_err();
     assert!(
         format!("{single_err:#}").contains("not contained in published default line"),
         "expected uncontained error: {single_err:#}"
@@ -5815,27 +4621,13 @@ fn task_land_check_lands_contained_green_tasks_leaves_others_and_single_task_lan
     run_git(&work, &["merge", "--ff-only", "feat-unlanded"]);
     run_git(&work, &["push", "origin", "main"]);
 
-    let single_ok = run_cli(
-        &env,
-        &[
-            "task",
-            "update",
-            &t_unlanded,
-            "--state",
-            "landed",
-            "--cwd",
-            work_str,
-        ],
-        Some(false),
-        None,
-    )
-    .unwrap();
+    let single_ok = landed_via(work_str).unwrap();
     assert!(
-        single_ok.contains(&format!("Updated task {t_unlanded} (landed")),
-        "expected single-task landed update:\n{single_ok}"
+        single_ok.contains(&format!("Updated task {t_unlanded} (done")),
+        "expected hand landing update:\n{single_ok}"
     );
 
-    // Running `land-check --json` now finds no remaining contained green tasks.
+    // Running `land-check --json` now finds no remaining contained checked tasks.
     let json_out = run_cli(
         &env,
         &[
@@ -5852,8 +4644,9 @@ fn task_land_check_lands_contained_green_tasks_leaves_others_and_single_task_lan
     )
     .unwrap();
     let v: serde_json::Value = serde_json::from_str(&json_out).unwrap();
-    assert_eq!(v["landed"].as_array().unwrap().len(), 0);
-    assert_eq!(v["left"].as_array().unwrap().len(), 2);
+    assert_eq!(v["landed"].as_array().unwrap().len(), 0, "{json_out}");
+    assert_eq!(v["left"].as_array().unwrap().len(), 1, "{json_out}");
+    assert_eq!(v["left"][0]["id"], t_other.as_str());
 }
 
 #[test]
@@ -5920,8 +4713,6 @@ fn task_record_install_checks_containment_and_config_sources_manages_checkouts()
             &rev_task,
             "--cwd",
             work_str,
-            "--state",
-            "review",
         ],
         Some(true),
         None,
@@ -5934,23 +4725,11 @@ fn task_record_install_checks_containment_and_config_sources_manages_checkouts()
             "update",
             &created.id,
             "--state",
-            "green",
-            "--no-job",
-            "--note",
-            "person verified",
-        ],
-        Some(true),
-        None,
-    )
-    .unwrap();
-    run_cli(
-        &env,
-        &[
-            "task",
-            "update",
-            &created.id,
-            "--state",
-            "landed",
+            "done",
+            "--landed-via",
+            &rev_task,
+            "--resolution",
+            "wall update landed",
             "--cwd",
             work_str,
         ],
@@ -6158,7 +4937,7 @@ fn task_record_install_checks_containment_and_config_sources_manages_checkouts()
         "expected missing remote URL refusal: {no_remote_err:#}"
     );
 
-    // Finding 1b: attaching an older revision ref while landed is refused via CLI!
+    // Finding 1b: attaching an older revision ref while done is refused via CLI!
     let swap_err = run_cli(
         &env,
         &[
@@ -6177,8 +4956,9 @@ fn task_record_install_checks_containment_and_config_sources_manages_checkouts()
     )
     .unwrap_err();
     assert!(
-        format!("{swap_err:#}").contains("--state in_progress"),
-        "expected reopen refusal on landed ref attach: {swap_err:#}"
+        format!("{swap_err:#}").contains("reopen it")
+            && format!("{swap_err:#}").contains("--state open --note"),
+        "expected reopen refusal on done ref attach: {swap_err:#}"
     );
 
     // Finding 7, relaxed by t119: an agent removing a target host while landed
@@ -6258,7 +5038,7 @@ fn task_record_install_checks_containment_and_config_sources_manages_checkouts()
         "expected install-check summary line:\n{ic_text}"
     );
 
-    // `record-install`: contained short revision succeeds for laptop; stays landed with 1/2 waiting!
+    // `record-install`: contained short revision succeeds for laptop; stays done with installs 1/2.
     let rec1 = run_cli(
         &env,
         &[
@@ -6281,20 +5061,20 @@ fn task_record_install_checks_containment_and_config_sources_manages_checkouts()
             "Recorded install of {} on laptop for task {}",
             &rev_later[..12],
             created.id
-        )) && rec1.contains("(landed,"),
+        )) && rec1.contains("(done,"),
         "unexpected record-install output:\n{rec1}"
     );
 
     let list_after_one = run_cli(
         &env,
-        &["task", "list", "--state", "landed"],
+        &["task", "list", "--state", "done"],
         Some(false),
         None,
     )
     .unwrap();
     assert!(
-        list_after_one.contains("1/2 waiting"),
-        "landed list should report 1/2 waiting after first host installs:\n{list_after_one}"
+        list_after_one.contains("installs 1/2"),
+        "done list should report installs 1/2 after first host installs:\n{list_after_one}"
     );
 
     let show_after_one = run_cli(&env, &["task", "show", &created.id], Some(false), None).unwrap();
@@ -6326,7 +5106,8 @@ fn task_record_install_checks_containment_and_config_sources_manages_checkouts()
         detail_json.notes
     );
 
-    // `record-install` for second target `phone` transitions `landed -> installed`!
+    // `record-install` for second target `phone` completes the installs badge;
+    // the task stays done (installs are a badge, not a state).
     let rec2 = run_cli(
         &env,
         &[
@@ -6345,12 +5126,13 @@ fn task_record_install_checks_containment_and_config_sources_manages_checkouts()
     )
     .unwrap();
     assert!(
-        rec2.contains("(installed,"),
-        "second target install should move task to installed:\n{rec2}"
+        rec2.contains("(done,"),
+        "second target install keeps the task done:\n{rec2}"
     );
     let show_installed = run_cli(&env, &["task", "show", &created.id], Some(false), None).unwrap();
     assert!(
-        show_installed.contains("laptop: installed ")
+        show_installed.contains("  installs: 2/2\n")
+            && show_installed.contains("laptop: installed ")
             && show_installed.contains("phone: installed ")
             && !show_installed.contains("waiting"),
         "task show should show both targets installed:\n{show_installed}"
@@ -6429,15 +5211,16 @@ fn test_cli_double_dash_and_flag_equals_protect_free_text() {
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(unblocked.state, agent_bus::TaskState::InProgress);
+    assert_eq!(unblocked.state, agent_bus::TaskState::Active);
 
-    let reviewed: agent_bus::TaskItem = serde_json::from_str(
+    // `--state=blocked --note=-dash-note`: the note is the blocked reason, verbatim.
+    let reblocked: agent_bus::TaskItem = serde_json::from_str(
         &run_cli(
             &env,
             &[
                 "task",
                 "update",
-                "--state=review",
+                "--state=blocked",
                 "--note=-dash-note",
                 "--json",
                 "--",
@@ -6449,7 +5232,8 @@ fn test_cli_double_dash_and_flag_equals_protect_free_text() {
         .unwrap(),
     )
     .unwrap();
-    assert_eq!(reviewed.state, agent_bus::TaskState::Review);
+    assert_eq!(reblocked.state, agent_bus::TaskState::Blocked);
+    assert_eq!(reblocked.blocked_reason, "-dash-note");
 
     // Release with `--release` + `--note=--version` + `--` before id.
     let released: agent_bus::TaskItem = serde_json::from_str(
@@ -6472,56 +5256,21 @@ fn test_cli_double_dash_and_flag_equals_protect_free_text() {
     .unwrap();
     assert!(released.owner.is_empty());
 
-    // Decision answer whose verbatim text is literally `--relayed-from=hub:42`: with `--`
-    // before positionals, it is stored verbatim as a direct person answer, NOT parsed as
-    // `--relayed-from`!
-    let dec: agent_bus::Decision = serde_json::from_str(
-        &run_cli(
-            &env,
-            &[
-                "decide",
-                "ask",
-                "Pick an option",
-                "--opt",
-                "A:First",
-                "--opt",
-                "B:Second",
-                "--json",
-            ],
-            Some(true),
-            None,
-        )
-        .unwrap(),
+    // A note whose text is literally `--resolution=fixed`: with `--` before
+    // positionals, it is stored verbatim, NOT parsed as a flag.
+    run_cli(
+        &env,
+        &["task", "note", "--json", "--", tid, "--resolution=fixed"],
+        Some(true),
+        None,
     )
     .unwrap();
-    let answered: agent_bus::Decision = serde_json::from_str(
-        &run_cli(
-            &env,
-            &[
-                "decide",
-                "answer",
-                "--option=A",
-                "--json",
-                "--",
-                &dec.id,
-                "--relayed-from=hub:42",
-            ],
-            Some(true),
-            None,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(answered.status, agent_bus::DecisionStatus::Answered);
-    assert_eq!(answered.chosen_option, "A");
-    assert_eq!(answered.answer_verbatim, "--relayed-from=hub:42");
-    assert_eq!(
-        answered.proof_kind,
-        Some(agent_bus::ProofKind::CliUnverifiedPerson)
-    );
-    assert!(answered.relayed_msg_ref.is_empty());
+    let noted = show_detail(&env, tid);
+    assert_eq!(noted.notes.last().unwrap().body, "--resolution=fixed");
+    assert_eq!(noted.item.state, agent_bus::TaskState::Blocked);
+    assert!(noted.item.resolution.is_empty());
 
-    // `task show --json -- <id>` and `decide show --json -- <id>` accept `--` before id.
+    // `task show --json -- <id>` accepts `--` before id.
     let shown_task: serde_json::Value = serde_json::from_str(
         &run_cli(
             &env,
@@ -6533,17 +5282,6 @@ fn test_cli_double_dash_and_flag_equals_protect_free_text() {
     )
     .unwrap();
     assert_eq!(shown_task["id"], tid);
-    let shown_dec: serde_json::Value = serde_json::from_str(
-        &run_cli(
-            &env,
-            &["decide", "show", "--json", "--", &dec.id],
-            Some(true),
-            None,
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(shown_dec["id"], dec.id);
 
     // `agent stage -- <line>` accepts `--` before a single-line command containing flags
     // (returns `no_display` in this test env rather than a flag-parse error).
@@ -6552,7 +5290,7 @@ fn test_cli_double_dash_and_flag_equals_protect_free_text() {
         &[
             "stage",
             "--",
-            "agent decide answer --option=A -- hub-d1 --relayed-from=hub:42",
+            "agent task note --json -- hub-t1 --resolution=fixed",
         ],
         Some(true),
         None,
@@ -7229,9 +5967,9 @@ fn run_unpromote_refuses_without_the_store_unless_forced() {
     assert!(format!("{:#}", res.unwrap_err()).contains("--force goes with"));
 }
 
-/// Helper: create a green task on `rmuxai` targeting `hub` with a verified head
-/// revision from `checkout`.
-fn make_green_rmuxai_task(
+/// Helper: create an active task on `rmuxai` targeting `targets` with a
+/// verified head revision `rev` from `checkout`, and a check passed there.
+fn make_checked_rmuxai_task(
     env: &TestEnv,
     title: &str,
     checkout: &Path,
@@ -7274,29 +6012,12 @@ fn make_green_rmuxai_task(
             rev,
             "--cwd",
             checkout.to_str().unwrap(),
-            "--state",
-            "review",
         ],
         Some(true),
         None,
     )
     .unwrap();
-    run_cli(
-        env,
-        &[
-            "task",
-            "update",
-            &item.id,
-            "--state",
-            "green",
-            "--no-job",
-            "--note",
-            "verified green",
-        ],
-        Some(true),
-        None,
-    )
-    .unwrap();
+    record_passing_check(env, &item.id, rev);
     item.id
 }
 
@@ -7364,12 +6085,12 @@ fn task_land_check_recognizes_ff_noff_cherry_pick_rebase_and_squash_and_install_
     run_git(&work, &["commit", "-m", "sq 2"]);
     let rev_squash = run_git(&work, &["rev-parse", "HEAD"]);
 
-    // Create 5 green tasks pointing at the original branch tips.
-    let t_ff = make_green_rmuxai_task(&env, "ff task", &work, &rev_ff, "hub");
-    let t_noff = make_green_rmuxai_task(&env, "noff task", &work, &rev_noff, "hub");
-    let t_cp = make_green_rmuxai_task(&env, "cp task", &work, &rev_cp, "hub");
-    let t_rebase = make_green_rmuxai_task(&env, "rebase task", &work, &rev_rebase_orig, "hub");
-    let t_squash = make_green_rmuxai_task(&env, "squash task", &work, &rev_squash, "hub");
+    // Create 5 checked tasks pointing at the original branch tips.
+    let t_ff = make_checked_rmuxai_task(&env, "ff task", &work, &rev_ff, "hub");
+    let t_noff = make_checked_rmuxai_task(&env, "noff task", &work, &rev_noff, "hub");
+    let t_cp = make_checked_rmuxai_task(&env, "cp task", &work, &rev_cp, "hub");
+    let t_rebase = make_checked_rmuxai_task(&env, "rebase task", &work, &rev_rebase_orig, "hub");
+    let t_squash = make_checked_rmuxai_task(&env, "squash task", &work, &rev_squash, "hub");
 
     // Land all 5 onto main using each strategy and push to origin/main.
     run_git(&work, &["checkout", "main"]);
@@ -7427,11 +6148,12 @@ fn task_land_check_recognizes_ff_noff_cherry_pick_rebase_and_squash_and_install_
             .find(|e| e["id"].as_str() == Some(id))
             .unwrap_or_else(|| panic!("missing {id} in {out}"))
     };
+    // A contained landing names the head revision itself as landed.
     assert_eq!(find(&t_ff)["match_kind"], "contained");
-    assert!(find(&t_ff).get("landed_revision").is_none());
+    assert_eq!(find(&t_ff)["landed_revision"], rev_ff);
 
     assert_eq!(find(&t_noff)["match_kind"], "contained");
-    assert!(find(&t_noff).get("landed_revision").is_none());
+    assert_eq!(find(&t_noff)["landed_revision"], rev_noff);
 
     assert_eq!(find(&t_cp)["match_kind"], "patch_id");
     assert_eq!(find(&t_cp)["landed_revision"], landed_cp_sha);
@@ -7442,21 +6164,37 @@ fn task_land_check_recognizes_ff_noff_cherry_pick_rebase_and_squash_and_install_
     assert_eq!(find(&t_squash)["match_kind"], "squash_patch_id");
     assert_eq!(find(&t_squash)["landed_revision"], landed_squash_sha);
 
-    // `task show` prints `landed_revision` for rewritten landings and omits it on contained.
+    // `task show` prints the landing badge: the published commit for a
+    // rewritten landing, the head itself for a contained one.
     let show_sq = run_cli(&env, &["task", "show", &t_squash], Some(false), None).unwrap();
     assert!(
-        show_sq.contains(&format!("landed_revision: {landed_squash_sha}")),
+        show_sq.contains(&format!("  landed: {}\n", &landed_squash_sha[..12]))
+            && show_sq.contains("[done]"),
         "show squash:\n{show_sq}"
     );
     let show_ff = run_cli(&env, &["task", "show", &t_ff], Some(false), None).unwrap();
     assert!(
-        !show_ff.contains("landed_revision:"),
-        "contained task should not print landed_revision:\n{show_ff}"
+        show_ff.contains(&format!("  landed: {}\n", &rev_ff[..12])),
+        "show ff:\n{show_ff}"
+    );
+    for id in [&t_ff, &t_noff, &t_cp, &t_rebase, &t_squash] {
+        let det = show_detail(&env, id);
+        assert_eq!(det.item.state, TaskState::Done, "task {id}");
+        assert_eq!(
+            det.item.outcome,
+            Some(agent_bus::TaskOutcome::Commit),
+            "task {id}"
+        );
+    }
+    assert_eq!(show_detail(&env, &t_cp).item.landed_rev, landed_cp_sha);
+    assert_eq!(
+        show_detail(&env, &t_rebase).item.landed_rev,
+        landed_rebase_sha
     );
 
     // Register checkout on store host and run `install-check` with a build at
-    // `origin/main` tip (which does NOT contain the pre-rewrite `green_revision`
-    // of t_cp, t_rebase, or t_squash, ONLY their `landed_revision`!).
+    // `origin/main` tip (which does NOT contain the pre-rewrite head revision
+    // of t_cp, t_rebase, or t_squash, ONLY their `landed_rev`!).
     run_cli(
         &env,
         &["task", "config", "sources", "set", "rmuxai", work_str],
@@ -7485,15 +6223,14 @@ fn task_land_check_recognizes_ff_noff_cherry_pick_rebase_and_squash_and_install_
     assert_eq!(summary.installed.len(), 5, "summary = {summary:?}");
     assert!(summary.skipped.is_empty(), "summary = {summary:?}");
     for id in [&t_ff, &t_noff, &t_cp, &t_rebase, &t_squash] {
-        let det: TaskDetail = serde_json::from_str(
-            &run_cli(&env, &["task", "show", id, "--json"], Some(false), None).unwrap(),
-        )
-        .unwrap();
+        let det = show_detail(&env, id);
+        assert_eq!(det.item.state, TaskState::Done, "task {id}");
         assert_eq!(
-            det.item.state,
-            TaskState::Installed,
-            "task {id} not installed"
+            det.item.installed_hosts,
+            vec!["hub".to_string()],
+            "task {id}"
         );
+        assert_eq!(det.installs.len(), 1, "task {id} not installed");
     }
 }
 
@@ -7561,11 +6298,11 @@ fn task_land_check_partial_merges_cap_and_missing_local_rev() {
     run_git(&work, &["commit", "-m", "stale work"]);
     let rev_stale = run_git(&work, &["rev-parse", "HEAD"]);
 
-    let t_partial = make_green_rmuxai_task(&env, "partial task", &work, &p3, "hub");
+    let t_partial = make_checked_rmuxai_task(&env, "partial task", &work, &p3, "hub");
     let t_merge =
-        make_green_rmuxai_task(&env, "merge-in-branch task", &work, &rev_with_merge, "hub");
+        make_checked_rmuxai_task(&env, "merge-in-branch task", &work, &rev_with_merge, "hub");
     let t_missing =
-        make_green_rmuxai_task(&env, "missing-local task", &work, &rev_local_only, "hub");
+        make_checked_rmuxai_task(&env, "missing-local task", &work, &rev_local_only, "hub");
 
     // Advance main with an unrelated commit first so cherry-picks rewrite SHAs
     // (instead of fast-forwarding p1/p2 onto main as direct ancestors), then
@@ -7642,7 +6379,7 @@ fn task_land_check_partial_merges_cap_and_missing_local_rev() {
 
     // Now test scan cap exceeded (>500 commits on main since base_sha):
     // generate 505 fast commits on main via `git fast-import` (zero sleeps, ~30ms).
-    let t_stale = make_green_rmuxai_task(&env, "stale task", &work, &rev_stale, "hub");
+    let t_stale = make_checked_rmuxai_task(&env, "stale task", &work, &rev_stale, "hub");
     let cur_main = run_git(&work, &["rev-parse", "refs/heads/main"]);
     let mut stream = String::new();
     for i in 1..=505usize {
@@ -7752,13 +6489,13 @@ fn task_update_landed_via_accepted_and_refused() {
     let rev_landed_main = run_git(&work, &["rev-parse", "HEAD"]);
     run_git(&work, &["push", "origin", "main"]);
 
-    // Create a review task (NOT green) and a green task.
+    // Create an active task with no check and a task whose check passed.
     let review_out = run_cli(
         &env,
         &[
             "task",
             "create",
-            "Still in review",
+            "No check yet",
             "--source",
             "rmuxai",
             "--targets",
@@ -7769,10 +6506,10 @@ fn task_update_landed_via_accepted_and_refused() {
         None,
     )
     .unwrap();
-    let review_item: TaskItem = serde_json::from_str(&review_out).unwrap();
+    let unchecked_item: TaskItem = serde_json::from_str(&review_out).unwrap();
     run_cli(
         &env,
-        &["task", "claim", &review_item.id, "--as", "lead@hub"],
+        &["task", "claim", &unchecked_item.id, "--as", "lead@hub"],
         Some(true),
         None,
     )
@@ -7782,23 +6519,21 @@ fn task_update_landed_via_accepted_and_refused() {
         &[
             "task",
             "update",
-            &review_item.id,
+            &unchecked_item.id,
             "--source",
             "rmuxai",
             "--revision",
             &rev_feat,
             "--cwd",
             work_str,
-            "--state",
-            "review",
         ],
         Some(true),
         None,
     )
     .unwrap();
 
-    let t_green =
-        make_green_rmuxai_task(&env, "Conflict-resolved task", &work, &rev_feat, "laptop");
+    let t_checked =
+        make_checked_rmuxai_task(&env, "Conflict-resolved task", &work, &rev_feat, "laptop");
 
     // Automatic land-check does NOT match because conflict resolution changed the diff.
     let lc = run_cli(
@@ -7817,177 +6552,107 @@ fn task_update_landed_via_accepted_and_refused() {
     .unwrap();
     assert!(lc.contains("0 landed, 1 left"), "lc:\n{lc}");
 
-    // Refusal 1: --landed-via without --state landed.
-    let err = run_cli(
-        &env,
-        &[
-            "task",
-            "update",
-            &t_green,
-            "--landed-via",
-            &rev_landed_main,
-            "--note",
-            "why",
-            "--cwd",
-            work_str,
-        ],
-        Some(false),
-        None,
-    )
+    let update = |args: &[&str]| {
+        let mut argv = vec!["task", "update"];
+        argv.extend_from_slice(args);
+        argv.extend_from_slice(&["--cwd", work_str]);
+        run_cli(&env, &argv, Some(false), None)
+    };
+
+    // Refusal 1: --landed-via without --state done.
+    let err = update(&[
+        &t_checked,
+        "--landed-via",
+        &rev_landed_main,
+        "--resolution",
+        "why",
+    ])
     .unwrap_err();
     assert!(
-        format!("{err:#}").contains("--landed-via requires --state landed"),
+        format!("{err:#}").contains("--landed-via records a landing: pass it with --state done"),
         "{err:#}"
     );
 
-    // Refusal 2: --landed-via without --note.
-    let err = run_cli(
-        &env,
-        &[
-            "task",
-            "update",
-            &t_green,
-            "--state",
-            "landed",
-            "--landed-via",
-            &rev_landed_main,
-            "--cwd",
-            work_str,
-        ],
-        Some(false),
-        None,
-    )
+    // Refusal 2: --landed-via without a resolution (a note is no resolution).
+    let err = update(&[
+        &t_checked,
+        "--state",
+        "done",
+        "--landed-via",
+        &rev_landed_main,
+        "--note",
+        "why",
+    ])
     .unwrap_err();
     assert!(
-        format!("{err:#}").contains("--landed-via requires a non-empty --note"),
+        format!("{err:#}").contains("done needs a resolution"),
         "{err:#}"
     );
 
     // Refusal 3: --job without --landed-via.
     let err = run_cli(
         &env,
-        &["task", "update", &t_green, "--job", "12"],
+        &["task", "update", &t_checked, "--job", "12"],
         Some(false),
         None,
     )
     .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("no longer supported"),
-        "{err:#}"
-    );
+    assert!(format!("{err:#}").contains("agent task check"), "{err:#}");
 
     // Refusal 4: --landed-via with non-positive --job.
-    let err = run_cli(
-        &env,
-        &[
-            "task",
-            "update",
-            &t_green,
-            "--state",
-            "landed",
-            "--landed-via",
-            &rev_landed_main,
-            "--note",
-            "why",
-            "--job",
-            "-3",
-            "--cwd",
-            work_str,
-        ],
-        Some(false),
-        None,
-    )
+    let err = update(&[
+        &t_checked,
+        "--state",
+        "done",
+        "--landed-via",
+        &rev_landed_main,
+        "--resolution",
+        "why",
+        "--job",
+        "-3",
+    ])
     .unwrap_err();
     assert!(format!("{err:#}").contains("positive integer"), "{err:#}");
 
-    // Refusal 5: --landed-via on a non-green (review) task.
-    let err = run_cli(
-        &env,
-        &[
-            "task",
-            "update",
-            &review_item.id,
-            "--state",
-            "landed",
-            "--landed-via",
-            &rev_landed_main,
-            "--note",
-            "conflict resolved",
-            "--cwd",
-            work_str,
-        ],
-        Some(false),
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("requires a green -> landed transition"),
-        "{err:#}"
-    );
-
-    // Refusal 6: --landed-via pointing to an unpublished commit not in origin/main.
-    let err = run_cli(
-        &env,
-        &[
-            "task",
-            "update",
-            &t_green,
-            "--state",
-            "landed",
-            "--landed-via",
-            &rev_unpub,
-            "--note",
-            "unpublished attempt",
-            "--cwd",
-            work_str,
-        ],
-        Some(false),
-        None,
-    )
+    // Refusal 5: --landed-via pointing to an unpublished commit not in origin/main.
+    let err = update(&[
+        &t_checked,
+        "--state",
+        "done",
+        "--landed-via",
+        &rev_unpub,
+        "--resolution",
+        "unpublished attempt",
+    ])
     .unwrap_err();
     assert!(
         format!("{err:#}").contains("is not contained in published default line origin/main"),
         "{err:#}"
     );
+    assert_eq!(show_detail(&env, &t_checked).item.state, TaskState::Active);
 
-    // Acceptance: green + --state landed + --landed-via <published> + --note + --job 42.
-    let ok_json = run_cli(
-        &env,
-        &[
-            "task",
-            "update",
-            &t_green,
-            "--state",
-            "landed",
-            "--landed-via",
-            &rev_landed_main,
-            "--note",
-            "conflict-resolved cherry-pick",
-            "--job",
-            "42",
-            "--cwd",
-            work_str,
-            "--json",
-        ],
-        Some(false),
-        None,
-    )
+    // Acceptance: --state done + --landed-via <published> + --resolution + --job 42.
+    let ok_json = update(&[
+        &t_checked,
+        "--state",
+        "done",
+        "--landed-via",
+        &rev_landed_main,
+        "--resolution",
+        "conflict-resolved cherry-pick",
+        "--job",
+        "42",
+        "--json",
+    ])
     .unwrap();
     let landed_item: TaskItem = serde_json::from_str(&ok_json).unwrap();
-    assert_eq!(landed_item.state, TaskState::Landed);
-    assert_eq!(landed_item.green_revision, rev_feat);
-    assert_eq!(landed_item.landed_revision, rev_landed_main);
+    assert_eq!(landed_item.state, TaskState::Done);
+    assert_eq!(landed_item.check_rev, rev_feat);
+    assert_eq!(landed_item.landed_rev, rev_landed_main);
+    assert_eq!(landed_item.resolution, "conflict-resolved cherry-pick");
+    assert_eq!(landed_item.outcome, Some(agent_bus::TaskOutcome::Commit));
 
-    let det: TaskDetail = serde_json::from_str(
-        &run_cli(
-            &env,
-            &["task", "show", &t_green, "--json"],
-            Some(false),
-            None,
-        )
-        .unwrap(),
-    )
-    .unwrap();
+    let det = show_detail(&env, &t_checked);
     let trans = det
         .notes
         .iter()
@@ -7996,17 +6661,44 @@ fn task_update_landed_via_accepted_and_refused() {
         .unwrap();
     assert!(trans.body.contains("check job 42"), "body = {}", trans.body);
     assert_eq!(trans.meta.get("match_kind").unwrap(), "explicit");
-    assert_eq!(trans.meta.get("landed_revision").unwrap(), &rev_landed_main);
+    assert_eq!(trans.meta.get("landed_rev").unwrap(), &rev_landed_main);
     assert_eq!(trans.meta.get("check_job_id").unwrap(), 42);
+    assert_eq!(trans.meta.get("check").unwrap(), "passed");
+
+    // A task with no check still records a hand landing; its note says
+    // `check: none`.
+    let unchecked = update(&[
+        &unchecked_item.id,
+        "--state",
+        "done",
+        "--landed-via",
+        &rev_landed_main,
+        "--resolution",
+        "conflict resolved by hand",
+        "--json",
+    ])
+    .unwrap();
+    let unchecked: TaskItem = serde_json::from_str(&unchecked).unwrap();
+    assert_eq!(unchecked.state, TaskState::Done);
+    assert!(unchecked.check_rev.is_empty());
+    assert_eq!(unchecked.landed_rev, rev_landed_main);
+    let det = show_detail(&env, &unchecked_item.id);
+    let trans = det
+        .notes
+        .iter()
+        .rev()
+        .find(|n| n.kind == TaskNoteKind::Transition)
+        .unwrap();
+    assert_eq!(trans.meta.get("check").unwrap(), "none");
 
     // `record-install` against a build containing `rev_landed_main` (NOT `rev_feat`)
-    // succeeds via `landed_revision` and moves `landed -> installed`.
+    // succeeds via `landed_rev`; the task stays done with the install recorded.
     let rec_out = run_cli(
         &env,
         &[
             "task",
             "record-install",
-            &t_green,
+            &t_checked,
             "--host",
             "laptop",
             "--revision",
@@ -8020,45 +6712,40 @@ fn task_update_landed_via_accepted_and_refused() {
     )
     .unwrap();
     let installed_item: TaskItem = serde_json::from_str(&rec_out).unwrap();
-    assert_eq!(installed_item.state, TaskState::Installed);
+    assert_eq!(installed_item.state, TaskState::Done);
+    assert_eq!(installed_item.installed_hosts, vec!["laptop".to_string()]);
 
-    // Refusal 7 (Blocker #1): `--state landed --landed-via` on an already-landed
-    // task is refused loudly (never silently dropped as a no-op).
-    let t_already = make_green_rmuxai_task(&env, "Already landed task", &work, &base_sha, "laptop");
-    run_cli(
-        &env,
-        &[
-            "task", "update", &t_already, "--state", "landed", "--cwd", work_str,
-        ],
-        Some(false),
-        None,
-    )
+    // Refusal 6 (Blocker #1): `--state done --landed-via` on a task already
+    // done is refused loudly (never silently dropped as a no-op).
+    let t_already =
+        make_checked_rmuxai_task(&env, "Already landed task", &work, &base_sha, "laptop");
+    update(&[
+        &t_already,
+        "--state",
+        "done",
+        "--landed-via",
+        &base_sha,
+        "--resolution",
+        "base landed",
+    ])
     .unwrap();
-    let already_err = run_cli(
-        &env,
-        &[
-            "task",
-            "update",
-            &t_already,
-            "--state",
-            "landed",
-            "--landed-via",
-            &rev_landed_main,
-            "--note",
-            "correction",
-            "--job",
-            "99",
-            "--cwd",
-            work_str,
-        ],
-        Some(false),
-        None,
-    )
+    let already_err = update(&[
+        &t_already,
+        "--state",
+        "done",
+        "--landed-via",
+        &rev_landed_main,
+        "--resolution",
+        "correction",
+        "--job",
+        "99",
+    ])
     .unwrap_err();
     assert!(
-        format!("{already_err:#}").contains("requires a green -> landed transition"),
-        "expected already-landed refusal: {already_err:#}"
+        format!("{already_err:#}").contains("is already done"),
+        "expected already-done refusal: {already_err:#}"
     );
+    assert_eq!(show_detail(&env, &t_already).item.landed_rev, base_sha);
 }
 
 #[test]
@@ -8082,7 +6769,7 @@ fn task_land_check_multiset_multiplicity_duplicate_tasks_and_landed_via_refresh(
     //    `git patch-id --stable` (`ws1` and `ws2`) plus a third commit `ws3` on
     //    a second file (so cumulative diff differs from any single commit);
     //    main gets only `ws1` and `ws3` (1 of the 2 `ws` patch-ids) -> must
-    //    stay green as partial (2/3), never falsely landing via set membership.
+    //    stay active as partial (2/3), never falsely landing via set membership.
     run_git(&work, &["checkout", "-b", "feat-multiset", &base_sha]);
     std::fs::write(work.join("ws.txt"), "  hello\n").unwrap();
     run_git(&work, &["add", "ws.txt"]);
@@ -8097,7 +6784,7 @@ fn task_land_check_multiset_multiplicity_duplicate_tasks_and_landed_via_refresh(
     run_git(&work, &["commit", "-m", "ws extra"]);
     let ws3 = run_git(&work, &["rev-parse", "HEAD"]);
 
-    // 2. Duplicate-patch tasks: two distinct branches with distinct green_revisions
+    // 2. Duplicate-patch tasks: two distinct branches with distinct checked heads
     //    carrying the exact same patch; only one is cherry-picked onto main.
     run_git(&work, &["checkout", "-b", "feat-dup-a", &base_sha]);
     std::fs::write(work.join("dup.txt"), "same patch\n").unwrap();
@@ -8112,9 +6799,9 @@ fn task_land_check_multiset_multiplicity_duplicate_tasks_and_landed_via_refresh(
     let dup_b = run_git(&work, &["rev-parse", "HEAD"]);
     assert_ne!(dup_a, dup_b);
 
-    let t_multiset = make_green_rmuxai_task(&env, "Multiset task", &work, &ws3, "hub");
-    let t_dup_a = make_green_rmuxai_task(&env, "Dup task A", &work, &dup_a, "hub");
-    let t_dup_b = make_green_rmuxai_task(&env, "Dup task B", &work, &dup_b, "hub");
+    let t_multiset = make_checked_rmuxai_task(&env, "Multiset task", &work, &ws3, "hub");
+    let t_dup_a = make_checked_rmuxai_task(&env, "Dup task A", &work, &dup_a, "hub");
+    let t_dup_b = make_checked_rmuxai_task(&env, "Dup task B", &work, &dup_b, "hub");
 
     // Advance main first so cherry-picks rewrite SHAs, then cherry-pick ONLY ws1
     // (1 of 2 identical-patch commits) and ONLY dup_a (1 published commit for 2 tasks).
@@ -8179,10 +6866,10 @@ fn task_land_check_multiset_multiplicity_duplicate_tasks_and_landed_via_refresh(
             "update",
             &t_dup_a,
             "--state",
-            "landed",
+            "done",
             "--landed-via",
             &rev_remote_new,
-            "--note",
+            "--resolution",
             "fetched via refresh",
             "--refresh",
             "--cwd",
@@ -8194,12 +6881,12 @@ fn task_land_check_multiset_multiplicity_duplicate_tasks_and_landed_via_refresh(
     )
     .unwrap();
     let landed: TaskItem = serde_json::from_str(&ok_json).unwrap();
-    assert_eq!(landed.state, TaskState::Landed);
-    assert_eq!(landed.landed_revision, rev_remote_new);
+    assert_eq!(landed.state, TaskState::Done);
+    assert_eq!(landed.landed_rev, rev_remote_new);
 }
 
 #[test]
-fn task_batch_run_check_update_batch_land_check_squash_and_record_install() {
+fn task_batch_run_check_stamps_children_land_check_squash_and_record_install() {
     let env = store_env("hub");
     let mut vars = agent_termd::testing::EnvGuard::lock();
     vars.remove("AGENT_NAME");
@@ -8298,14 +6985,16 @@ fn task_batch_run_check_update_batch_land_check_squash_and_record_install() {
     let c2_id = create("Lane 2 (late)", &parent_id);
     let c3_id = create("Lane 3 (unmerged)", &parent_id);
 
-    for (tid, line_name, rev, st) in [
-        (&parent_id, "batch-int", &rev_batch, "review"),
-        (&c1_id, "batch-int", &rev_c1, "review"),
-        (&c2_id, "batch-int", &rev_c2, ""),
-        (&c3_id, "unmerged", &rev_unmerged, "review"),
+    for (tid, line_name, rev) in [
+        (&parent_id, "batch-int", &rev_batch),
+        (&c1_id, "batch-int", &rev_c1),
+        (&c2_id, "batch-int", &rev_c2),
+        (&c3_id, "unmerged", &rev_unmerged),
     ] {
-        run_cli(&env, &["task", "claim", tid], Some(false), None).unwrap();
-        let mut args = vec![
+        if tid != &c2_id {
+            run_cli(&env, &["task", "claim", tid], Some(false), None).unwrap();
+        }
+        let args = vec![
             "task",
             "update",
             tid,
@@ -8318,15 +7007,12 @@ fn task_batch_run_check_update_batch_land_check_squash_and_record_install() {
             "--cwd",
             work_str,
         ];
-        if !st.is_empty() {
-            args.push("--state");
-            args.push(st);
-        }
         run_cli(&env, &args, Some(false), None).unwrap();
     }
 
-    // 1. `agent run --task PARENT --dir <work> rmuxai-check`: moves PARENT +
-    //    ancestor review child `c1` to green; skips `c2` (in_progress) & `c3` (unmerged).
+    // 1. `agent run --task PARENT --dir <work> rmuxai-check`: stamps the check
+    //    badge on PARENT and on the ancestor children `c1` (active) and `c2`
+    //    (open); skips `c3` (unmerged). No state moves.
     let (res, err) = run_cli_with_cwd(
         &env,
         &work,
@@ -8341,62 +7027,42 @@ fn task_batch_run_check_update_batch_land_check_squash_and_record_install() {
     );
     res.unwrap();
     assert!(
-        err.contains(&format!("moved task {parent_id} review -> green")),
+        err.contains(&format!(
+            "passed the check on task {parent_id} at {}",
+            &rev_batch[..12]
+        )) && err.contains("+ 2 batch children")
+            && err.contains(&c1_id)
+            && err.contains(&c2_id)
+            && err.contains(&format!("skipped: {c3_id} (")),
         "stderr = {err}"
     );
-    assert!(
-        err.contains(&c1_id),
-        "expected batch child in stderr: {err}"
-    );
 
-    let show_state = |tid: &str| -> TaskItem {
-        let raw = run_cli(&env, &["task", "show", tid, "--json"], Some(false), None).unwrap();
-        serde_json::from_str::<TaskDetail>(&raw).unwrap().item
-    };
-    assert_eq!(show_state(&parent_id).state, TaskState::Green);
-    assert_eq!(show_state(&c1_id).state, TaskState::Green);
-    assert_eq!(show_state(&c1_id).green_revision, rev_c1);
-    assert_eq!(show_state(&c2_id).state, TaskState::InProgress);
-    assert_eq!(show_state(&c3_id).state, TaskState::Review);
+    let show_state = |tid: &str| -> TaskItem { show_detail(&env, tid).item };
+    assert_eq!(show_state(&parent_id).state, TaskState::Active);
+    assert_eq!(show_state(&parent_id).check_rev, rev_batch);
+    assert_eq!(show_state(&c1_id).state, TaskState::Active);
+    assert_eq!(show_state(&c1_id).check_rev, rev_c1);
+    assert_eq!(show_state(&c2_id).state, TaskState::Open);
+    assert_eq!(show_state(&c2_id).check_rev, rev_c2);
+    assert_eq!(show_state(&c3_id).state, TaskState::Active);
+    assert!(show_state(&c3_id).check_rev.is_empty());
 
-    // 2. Late child `c2` enters review and goes green via `--batch PARENT`;
-    //    non-ancestor `c3` is refused.
-    run_cli(
+    // 2. `--batch` is gone: a child's check comes from its parent's check run.
+    let batch_err = run_cli(
         &env,
-        &["task", "update", &c2_id, "--state", "review"],
-        Some(false),
-        None,
-    )
-    .unwrap();
-    run_cli(
-        &env,
-        &[
-            "task", "update", &c2_id, "--state", "green", "--batch", &parent_id, "--cwd", work_str,
-        ],
-        Some(false),
-        None,
-    )
-    .unwrap();
-    assert_eq!(show_state(&c2_id).state, TaskState::Green);
-    assert_eq!(show_state(&c2_id).green_revision, rev_c2);
-
-    let c3_err = run_cli(
-        &env,
-        &[
-            "task", "update", &c3_id, "--state", "green", "--batch", &parent_id, "--cwd", work_str,
-        ],
+        &["task", "update", &c3_id, "--batch", &parent_id],
         Some(false),
         None,
     )
     .unwrap_err();
     assert!(
-        format!("{c3_err:#}").contains("not an ancestor"),
-        "expected non-ancestor refusal: {c3_err:#}"
+        format!("{batch_err:#}").contains("--batch"),
+        "expected --batch refusal: {batch_err:#}"
     );
 
-    // 3. Squash-merge `batch-int` onto `main` and push: `land-check` must move
+    // 3. Squash-merge `batch-int` onto `main` and push: `land-check` must land
     //    PARENT (via squash_patch_id) AND both batch children `c1`, `c2` (via
-    //    batch -> landed_revision = rev_squash) to `landed` together!
+    //    batch -> landed_rev = rev_squash) together; `c3` has no check.
     run_git(&work, &["checkout", "main"]);
     run_git(&work, &["merge", "--squash", "batch-int"]);
     run_git(&work, &["commit", "-m", "squash batch"]);
@@ -8418,16 +7084,22 @@ fn task_batch_run_check_update_batch_land_check_squash_and_record_install() {
     )
     .unwrap();
     assert!(lc_out.contains("3 landed, 0 left"), "lc_out = {lc_out}");
-    assert_eq!(show_state(&parent_id).state, TaskState::Landed);
-    assert_eq!(show_state(&parent_id).landed_revision, rev_squash);
-    assert_eq!(show_state(&c1_id).state, TaskState::Landed);
-    assert_eq!(show_state(&c1_id).landed_revision, rev_squash);
-    assert_eq!(show_state(&c2_id).state, TaskState::Landed);
-    assert_eq!(show_state(&c2_id).landed_revision, rev_squash);
+    assert!(
+        lc_out.contains(&format!("landed {parent_id} ("))
+            && lc_out.contains("via squash_patch_id")
+            && lc_out.contains("via batch"),
+        "lc_out = {lc_out}"
+    );
+    for tid in [&parent_id, &c1_id, &c2_id] {
+        let it = show_state(tid);
+        assert_eq!(it.state, TaskState::Done, "{tid}");
+        assert_eq!(it.landed_rev, rev_squash, "{tid}");
+    }
+    assert_eq!(show_state(&c3_id).state, TaskState::Active);
 
     // 4. `record-install PARENT` auto-propagates to contained landed children
-    //    `c1` and `c2`, moving all three `landed -> installed` together and
-    //    saying so in output.
+    //    `c1` and `c2`, recording all three installs together and saying so
+    //    in output.
     let ri_out = run_cli(
         &env,
         &[
@@ -8451,9 +7123,11 @@ fn task_batch_run_check_update_batch_land_check_squash_and_record_install() {
     );
     assert!(ri_out.contains(&c1_id), "ri_out = {ri_out}");
     assert!(ri_out.contains(&c2_id), "ri_out = {ri_out}");
-    assert_eq!(show_state(&parent_id).state, TaskState::Installed);
-    assert_eq!(show_state(&c1_id).state, TaskState::Installed);
-    assert_eq!(show_state(&c2_id).state, TaskState::Installed);
+    for tid in [&parent_id, &c1_id, &c2_id] {
+        let it = show_state(tid);
+        assert_eq!(it.state, TaskState::Done, "{tid}");
+        assert_eq!(it.installed_hosts, vec!["laptop".to_string()], "{tid}");
+    }
 }
 
 #[test]
@@ -8544,7 +7218,7 @@ fn task_batch_standalone_run_dir_basename_proofs_and_single_child_non_ff_squash_
     let parent_id = create("Single-child batch", "");
     let child_id = create("Single child", &parent_id);
 
-    // Put child into review with its head ref, and claim parent WITHOUT
+    // Attach the child's head ref, and claim parent WITHOUT
     // attaching parent's head ref yet.
     run_cli(&env, &["task", "claim", &parent_id], Some(false), None).unwrap();
     run_cli(&env, &["task", "claim", &child_id], Some(false), None).unwrap();
@@ -8562,8 +7236,6 @@ fn task_batch_standalone_run_dir_basename_proofs_and_single_child_non_ff_squash_
             &rev_child,
             "--cwd",
             wt_str,
-            "--state",
-            "review",
         ],
         Some(false),
         None,
@@ -8573,15 +7245,19 @@ fn task_batch_standalone_run_dir_basename_proofs_and_single_child_non_ff_squash_
     // M3: Run `agent run --task <parent> --dir <wt> rmuxai-check` before parent
     // has a head ref, so `run.rs` records `j.source = "tools-batch-wt"` (the
     // worktree directory basename) rather than `"rmuxai"`. Then attach parent's
-    // head ref, move parent to `review`, and run `agent task check <parent> --job 1`.
-    // Because `wt` commits are not in `work`, child greening relies on
+    // head ref and run `agent task check <parent> --job 1`. Because `wt`
+    // commits are not in `work`, the child's check badge relies on
     // `collect_batch_child_proofs` not over-filtering by `j.source`.
-    let (res, _err) = run_cli_with_cwd(
+    let (res, err) = run_cli_with_cwd(
         &env,
         &wt,
         &["run", "--task", &parent_id, "--dir", wt_str, "rmuxai-check"],
     );
     res.unwrap();
+    assert!(
+        err.contains("recorded check note") && err.contains("no head revision"),
+        "run before the parent has a head ref: {err}"
+    );
     let job = env.ctx.store().unwrap().get_job(1).unwrap().unwrap();
     assert_eq!(job.source, "tools-batch-wt");
 
@@ -8599,8 +7275,6 @@ fn task_batch_standalone_run_dir_basename_proofs_and_single_child_non_ff_squash_
             &rev_parent,
             "--cwd",
             wt_str,
-            "--state",
-            "review",
         ],
         Some(false),
         None,
@@ -8615,17 +7289,16 @@ fn task_batch_standalone_run_dir_basename_proofs_and_single_child_non_ff_squash_
     )
     .unwrap();
     assert!(
-        check_out.contains(&child_id),
-        "expected batch child greened when job.source is worktree basename: {check_out}"
+        check_out.contains(&format!("passed at {}", &rev_parent[..12]))
+            && check_out.contains(&format!("+ 1 batch child: {child_id}")),
+        "expected batch child checked when job.source is worktree basename: {check_out}"
     );
 
-    let show_state = |tid: &str| -> TaskItem {
-        let raw = run_cli(&env, &["task", "show", tid, "--json"], Some(false), None).unwrap();
-        serde_json::from_str::<TaskDetail>(&raw).unwrap().item
-    };
-    assert_eq!(show_state(&parent_id).state, TaskState::Green);
-    assert_eq!(show_state(&child_id).state, TaskState::Green);
-    assert_eq!(show_state(&child_id).green_revision, rev_child);
+    let show_state = |tid: &str| -> TaskItem { show_detail(&env, tid).item };
+    assert_eq!(show_state(&parent_id).state, TaskState::Active);
+    assert_eq!(show_state(&parent_id).check_rev, rev_parent);
+    assert_eq!(show_state(&child_id).state, TaskState::Active);
+    assert_eq!(show_state(&child_id).check_rev, rev_child);
 
     // L6: Squash-merge `batch-non-ff` onto `main` and push. Both `parent`
     // (`m1`) and `child` (`c1`) have identical cumulative diff `main..HEAD`,
@@ -8648,8 +7321,13 @@ fn task_batch_standalone_run_dir_basename_proofs_and_single_child_non_ff_squash_
         lc_out.contains("2 landed, 0 left"),
         "expected single-child non-FF squash batch to land cleanly without ambiguity, got:\n{lc_out}"
     );
-    assert_eq!(show_state(&parent_id).state, TaskState::Landed);
-    assert_eq!(show_state(&parent_id).landed_revision, rev_squash);
-    assert_eq!(show_state(&child_id).state, TaskState::Landed);
-    assert_eq!(show_state(&child_id).landed_revision, rev_squash);
+    assert!(
+        lc_out.contains("via squash_patch_id") && lc_out.contains("via batch"),
+        "lc_out = {lc_out}"
+    );
+    for tid in [&parent_id, &child_id] {
+        let it = show_state(tid);
+        assert_eq!(it.state, TaskState::Done, "{tid}");
+        assert_eq!(it.landed_rev, rev_squash, "{tid}");
+    }
 }

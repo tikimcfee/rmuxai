@@ -718,7 +718,13 @@ fn run_job(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         }
     };
     let finished = if !task_id.is_empty() {
-        claim_task_for_run(ctx, task_id, &args.store)?;
+        match claim_task_for_run(ctx, task_id, &args.store) {
+            Ok(()) => {}
+            // With --dir the check still runs while the store is unreachable;
+            // `agent task check <id> --job <n>` records it later.
+            Err(e) if !args.dir.trim().is_empty() && is_store_unreachable(&e) => {}
+            Err(e) => return Err(e),
+        }
         let ts = resolve_task_source_dir(ctx, task_id, &args.dir, &args.store, &cwd)?;
         opts.source_dir = ts.source_dir;
         opts.exec_cwd = ts.exec_cwd;
