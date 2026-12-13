@@ -7467,3 +7467,460 @@ fn task_batch_standalone_run_dir_basename_proofs_and_single_child_non_ff_squash_
         assert_eq!(it.landed_rev, rev_squash, "{tid}");
     }
 }
+
+// Land-check end to end (design S0 §13): trailers, resolution precedence,
+// short ids, the scan range, rewound and stale checkouts, and the untracked
+// commits' parent note or batch record. Every scenario starts from a recorded
+// tip (a first run with no newer commits records it) and publishes commits
+// to a scratch remote.
+
+/// A hub store, a scratch remote and checkout, and land-check's first scan
+/// already recorded.
+struct LandEnv {
+    env: TestEnv,
+    _tmp: tempfile::TempDir,
+    bare: PathBuf,
+    work: PathBuf,
+    _vars: agent_termd::testing::EnvGuard,
+}
+
+impl LandEnv {
+    fn new() -> Self {
+        let env = store_env("hub");
+        let mut vars = agent_termd::testing::EnvGuard::lock();
+        vars.remove("AGENT_NAME");
+        vars.remove("AI_AGENT");
+        vars.remove("CLAUDECODE");
+        let (tmp, bare, work) = init_scratch_repo();
+        let le = LandEnv {
+            env,
+            _tmp: tmp,
+            bare,
+            work,
+            _vars: vars,
+        };
+        let (first, _) = le.land();
+        assert_eq!(
+            first["scan_recorded"], true,
+            "the first scan records the tip: {first}"
+        );
+        le
+    }
+
+    /// Commits `msg` (a file of its own) and pushes it to `origin/main`.
+    fn publish(&self, msg: &str) -> String {
+        static N: AtomicI64 = AtomicI64::new(0);
+        let file = format!("f{}.txt", N.fetch_add(1, Ordering::Relaxed));
+        std::fs::write(self.work.join(&file), msg).unwrap();
+        run_git(&self.work, &["add", &file]);
+        run_git(&self.work, &["commit", "-m", msg]);
+        run_git(&self.work, &["push", "-f", "origin", "HEAD:main"]);
+        run_git(&self.work, &["fetch", "origin"]);
+        run_git(&self.work, &["rev-parse", "HEAD"])
+    }
+
+    /// `task land-check --json` from `dir`: the summary, and stderr.
+    fn land_in(&self, dir: &Path) -> anyhow::Result<(serde_json::Value, String)> {
+        let (res, err) = run_cli_with_cwd(
+            &self.env,
+            dir,
+            &[
+                "task",
+                "land-check",
+                "--source",
+                "rmuxai",
+                "--dir",
+                dir.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        Ok((serde_json::from_str(&res?).unwrap(), err))
+    }
+
+    fn land(&self) -> (serde_json::Value, String) {
+        self.land_in(&self.work).unwrap()
+    }
+
+    fn create(&self, title: &str, extra: &[&str]) -> String {
+        let mut args = vec!["task", "create", title, "--source", "rmuxai", "--json"];
+        args.extend(extra);
+        let item: TaskItem =
+            serde_json::from_str(&run_cli(&self.env, &args, Some(true), None).unwrap()).unwrap();
+        item.id
+    }
+
+    fn report(&self, title: &str) -> String {
+        self.env
+            .store()
+            .create_task_item(
+                "hub",
+                &agent_store::task_items::NewTaskItem {
+                    title: title.into(),
+                    source: "rmuxai".into(),
+                    created_by: "lead@hub".into(),
+                    kind: "report".into(),
+                    origin_host: "hub".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .id
+    }
+
+    fn item(&self, id: &str) -> TaskItem {
+        show_detail(&self.env, id).item
+    }
+
+    fn batch_records(&self) -> Vec<TaskItem> {
+        let out = run_cli(
+            &self.env,
+            &["task", "list", "--all", "--json"],
+            Some(true),
+            None,
+        )
+        .unwrap();
+        let items: Vec<TaskItem> = serde_json::from_str(&out).unwrap();
+        items
+            .into_iter()
+            .filter(|it| it.title.starts_with("Landed batch rmuxai"))
+            .collect()
+    }
+}
+
+fn short(id: &str) -> &str {
+    id.rsplit_once('-').map(|(_, s)| s).unwrap()
+}
+
+fn landed_ids(summary: &serde_json::Value) -> Vec<String> {
+    let mut ids: Vec<String> = summary["landed"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .map(|l| l["id"].as_str().unwrap().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn land_check_task_trailers_land_with_resolution_precedence_and_short_ids() {
+    let le = LandEnv::new();
+    let t1 = le.create("body wins", &[]);
+    let t2 = le.create("own resolution wins", &[]);
+    let t3 = le.create("subject wins", &[]);
+    let t4 = le.create("prose is not a trailer", &[]);
+    run_cli(
+        &le.env,
+        &[
+            "task",
+            "update",
+            &t2,
+            "--resolution",
+            "the author's own words",
+        ],
+        Some(true),
+        None,
+    )
+    .unwrap();
+
+    let c1 = le.publish(&format!(
+        "fix one\n\nThe body explains the fix.\n\nTask: {}",
+        short(&t1)
+    ));
+    let c2 = le.publish(&format!("fix two\n\nbody two\n\nTask: {t2}"));
+    let c3 = le.publish(&format!("fix three\n\nTask: {}", short(&t3)));
+    // A prose last paragraph git reads as a trailer: not every token is an id.
+    le.publish(&format!(
+        "rework\n\nTask: {} was the wrong approach",
+        short(&t4)
+    ));
+
+    let (s, _) = le.land();
+    let mut want = vec![t1.clone(), t2.clone(), t3.clone()];
+    want.sort();
+    assert_eq!(landed_ids(&s), want, "{s}");
+    assert_eq!(s["scan_recorded"], true, "{s}");
+    assert!(s["untracked"].is_null(), "trailer commits are tracked: {s}");
+    let left = s["left"].as_array().unwrap();
+    assert!(
+        left.iter().any(|l| l["reason"]
+            .as_str()
+            .unwrap()
+            .contains("was is not a task id")),
+        "{s}"
+    );
+
+    let i1 = le.item(&t1);
+    assert_eq!(i1.state, TaskState::Done);
+    assert_eq!(i1.landed_rev, c1);
+    assert_eq!(i1.outcome, Some(agent_bus::TaskOutcome::Commit));
+    assert_eq!(i1.resolution, "The body explains the fix.");
+    let i2 = le.item(&t2);
+    assert_eq!(i2.landed_rev, c2);
+    assert_eq!(i2.resolution, "the author's own words");
+    let i3 = le.item(&t3);
+    assert_eq!(i3.landed_rev, c3);
+    assert_eq!(i3.resolution, "fix three");
+    assert_ne!(le.item(&t4).state, TaskState::Done);
+}
+
+#[test]
+fn land_check_resolves_alone_closes_a_report_and_with_task_links_it() {
+    let le = LandEnv::new();
+    let r1 = le.report("the scan misses an early turn");
+    let r2 = le.report("watch drops a line");
+    let t = le.create("fix watch", &[]);
+
+    let c1 = le.publish(&format!("close the report\n\nResolves: {}", short(&r1)));
+    let c2 = le.publish(&format!(
+        "fix watch\n\nwatch keeps every line\n\nTask: {}\nResolves: {}",
+        short(&t),
+        short(&r2)
+    ));
+    let (s, _) = le.land();
+    assert_eq!(s["scan_recorded"], true, "{s}");
+    assert!(
+        s["linked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|l| l == &serde_json::json!(format!("{t} resolves {r2}"))),
+        "{s}"
+    );
+
+    let ir1 = le.item(&r1);
+    assert_eq!(ir1.state, TaskState::Done);
+    assert_eq!(ir1.landed_rev, c1);
+    assert_eq!(ir1.resolution, "close the report");
+    let it = le.item(&t);
+    assert_eq!(it.state, TaskState::Done);
+    assert_eq!(it.landed_rev, c2);
+    // The report closes with the task that resolves it.
+    let ir2 = le.item(&r2);
+    assert_eq!(ir2.state, TaskState::Done, "{ir2:?}");
+    assert!(
+        ir2.resolution
+            .starts_with(&format!("Resolved by {}", short(&t))),
+        "{}",
+        ir2.resolution
+    );
+}
+
+#[test]
+fn land_check_scan_range_advances_follows_a_rewound_line_and_refuses_a_checkout_behind() {
+    let le = LandEnv::new();
+    le.create("keeps the source open", &[]);
+    let tip0 = run_git(&le.work, &["rev-parse", "HEAD"]);
+
+    // The range advances: one new commit is scanned once.
+    let c1 = le.publish("chore: one");
+    let (s, _) = le.land();
+    assert_eq!(s["scanned"], 1, "{s}");
+    assert_eq!(s["scanned_from"], tip0.as_str(), "{s}");
+    assert_eq!(s["scan_recorded"], true, "{s}");
+    let (s, _) = le.land();
+    assert_eq!(s["scanned"], 0, "nothing new: {s}");
+    assert_eq!(le.batch_records().len(), 1);
+
+    // A rewound line scans from the merge-base, never the dropped commit.
+    run_git(&le.work, &["reset", "--hard", &tip0]);
+    let c2 = le.publish("chore: rewritten");
+    let (s, err) = le.land();
+    assert!(err.contains("history was rewritten"), "{err}");
+    assert_eq!(s["scanned_from"], tip0.as_str(), "{s}");
+    assert_eq!(s["scanned"], 1, "{s}");
+    let commits = s["untracked"]["commits"].as_array().unwrap();
+    assert_eq!(commits.len(), 1, "{s}");
+    assert!(commits[0].as_str().unwrap().starts_with(&c2[..12]), "{s}");
+    assert!(!commits[0].as_str().unwrap().starts_with(&c1[..12]));
+
+    // A checkout that lacks the last scanned tip refuses.
+    let other_root = temp_dir("land-behind-");
+    let other = other_root.path().join("other");
+    run_git(
+        other_root.path(),
+        &[
+            "clone",
+            "-q",
+            le.bare.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    let c3 = le.publish("chore: three");
+    let (s, _) = le.land();
+    assert_eq!(s["scan_recorded"], true, "{s}");
+    let err = le.land_in(&other).unwrap_err();
+    assert_eq!(
+        format!("{err:#}"),
+        format!(
+            "this checkout is behind the last scan of rmuxai ({}): fetch first",
+            &c3[..12]
+        )
+    );
+    // So does one whose published tip is behind it, and nothing moves.
+    run_git(&other, &["fetch", "-q", "origin"]);
+    run_git(&other, &["update-ref", "refs/remotes/origin/main", &c2]);
+    let records = le.batch_records().len();
+    let err = le.land_in(&other).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("this checkout is behind the last scan of rmuxai"),
+        "{err:#}"
+    );
+    assert_eq!(le.batch_records().len(), records);
+    let (s, _) = le.land();
+    assert_eq!(s["scanned"], 0, "the recorded tip stayed at {c3}: {s}");
+}
+
+#[test]
+fn land_check_untracked_commits_note_the_shared_parent_or_make_one_record() {
+    let le = LandEnv::new();
+    let parent = le.create("the batch", &[]);
+    let c1 = le.create("child one", &["--parent", &parent]);
+    let c2 = le.create("child two", &["--parent", &parent]);
+
+    le.publish(&format!("child one\n\nTask: {}", short(&c1)));
+    let chore = le.publish("chore: tidy");
+    le.publish(&format!("child two\n\nTask: {}", short(&c2)));
+    let (s, _) = le.land();
+    assert_eq!(s["scan_recorded"], true, "{s}");
+    assert_eq!(s["untracked"]["recorded_on"], parent.as_str(), "{s}");
+    assert!(
+        le.batch_records().is_empty(),
+        "a shared parent takes the note"
+    );
+    let note = show_detail(&le.env, &parent)
+        .notes
+        .into_iter()
+        .rev()
+        .find(|n| n.body.starts_with("landed with rmuxai"))
+        .expect("the parent's untracked note");
+    assert!(
+        note.body.contains(&format!("{} chore: tidy", &chore[..12])),
+        "{}",
+        note.body
+    );
+
+    // No shared parent: one new record, done, naming the commits and the
+    // task landed with them.
+    let t3 = le.create("standalone", &[]);
+    le.publish(&format!("standalone\n\nTask: {}", short(&t3)));
+    le.publish("chore: tidy again");
+    let (s, _) = le.land();
+    assert_eq!(s["scan_recorded"], true, "{s}");
+    let records = le.batch_records();
+    assert_eq!(records.len(), 1, "{records:?}");
+    let rec = &records[0];
+    assert_eq!(s["untracked"]["recorded_on"], rec.id.as_str(), "{s}");
+    assert_eq!(rec.state, TaskState::Done);
+    assert!(
+        rec.resolution.contains("chore: tidy again"),
+        "{}",
+        rec.resolution
+    );
+    assert!(
+        rec.resolution.contains(&t3),
+        "the record names {t3}: {}",
+        rec.resolution
+    );
+    assert!(
+        !rec.title.contains(" .."),
+        "the range has a left side: {}",
+        rec.title
+    );
+}
+
+#[test]
+fn land_check_a_refused_write_still_moves_the_tip_and_records_untracked_once() {
+    let le = LandEnv::new();
+    let t1 = le.create("lands", &[]);
+    let t2 = le.create("is a task, not a report", &[]);
+    le.publish("chore: untracked");
+    le.publish(&format!(
+        "fix\n\nTask: {}\nResolves: {}",
+        short(&t1),
+        short(&t2)
+    ));
+
+    let (s, _) = le.land();
+    let record = s["untracked"]["recorded_on"].as_str().unwrap().to_string();
+    let mut want = vec![t1.clone(), record];
+    want.sort();
+    assert_eq!(landed_ids(&s), want, "{s}");
+    assert!(
+        s["left"].as_array().unwrap().iter().any(|l| {
+            l["reason"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{t2} is not a report"))
+        }),
+        "{s}"
+    );
+    // The refusal is permanent: the tip moves and the untracked commit is
+    // recorded once, not on every later run.
+    assert_eq!(s["scan_recorded"], true, "{s}");
+    assert_eq!(le.batch_records().len(), 1);
+    let (s, _) = le.land();
+    assert_eq!(s["scanned"], 0, "{s}");
+    assert_eq!(le.batch_records().len(), 1);
+}
+
+#[test]
+fn short_ids_work_in_show_update_claim_block_and_done_on_the_one_store() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.set("AGENT_NAME", "worker");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+    let created: TaskItem = serde_json::from_str(
+        &run_cli(
+            &env,
+            &["task", "create", "short ids", "--json"],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(created.id, "hub-t1");
+    for args in [
+        &["task", "show", "t1"][..],
+        &["task", "claim", "t1"],
+        &["task", "update", "t1", "--note", "by its short id"],
+        &["task", "block", "t1", "--reason", "waiting"],
+        &["task", "update", "t1", "--unblock"],
+        &[
+            "task",
+            "done",
+            "t1",
+            "--resolution",
+            "closed by its short id",
+        ],
+    ] {
+        run_cli(&env, args, Some(false), None).unwrap_or_else(|e| panic!("{args:?}: {e:#}"));
+    }
+    let item = show_detail(&env, "t1").item;
+    assert_eq!(item.state, TaskState::Done);
+    assert_eq!(item.resolution, "closed by its short id");
+}
+
+#[test]
+fn trailer_ids_expand_short_ids_against_the_store_host_and_need_every_token_an_id() {
+    use super::task::trailer_task_ids;
+    assert_eq!(
+        trailer_task_ids("t12, laptop-t3", "hub"),
+        Ok(vec!["hub-t12".to_string(), "laptop-t3".to_string()])
+    );
+    assert_eq!(
+        trailer_task_ids("t12 t13", "hub"),
+        Ok(vec!["hub-t12".to_string(), "hub-t13".to_string()])
+    );
+    // A prose value (L5): nothing counts, and the first non-id is named.
+    let err = trailer_task_ids("t12 was the wrong approach", "hub").unwrap_err();
+    assert!(err.starts_with("was is not a task id"), "{err}");
+    assert!(
+        trailer_task_ids("t12", "").is_err(),
+        "no store host, no expansion"
+    );
+}

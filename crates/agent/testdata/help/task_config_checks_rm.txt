@@ -1,4 +1,4 @@
-Rm removes `<source>` from the task store's registered checks (store host only). Without a registered check, check-driven `review -> green` is disabled for that source.
+Rm removes `<source>` from the task store's registered checks (store host only). Without a registered check, `agent run --task` stamps no check badge for that source.
 
 Usage:
   agent task config checks rm <source> [flags]

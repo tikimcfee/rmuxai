@@ -2557,26 +2557,37 @@ impl Source for GitSource {
         let since_arg = since.map(|s| format!("--since=@{s}"));
         // One record per commit: id, subject, body, the raw trailer block (to
         // cut it from the body) and the trailers unfolded (to parse them).
-        let format = "--format=%H%x1f%s%x1f%b%x1f%(trailers:only)%x1f%(trailers:only,unfold)%x1e";
-        let mut args = vec!["log", &max_count_arg, format];
+        // Fields and commits are NUL-separated (`-z` separates commits): git
+        // prints no NUL inside a message, while any other byte (0x1E, 0x1F)
+        // may appear in one.
+        let format = "--format=%H%x00%s%x00%b%x00%(trailers:only)%x00%(trailers:only,unfold)";
+        let mut args = vec!["log", "-z", &max_count_arg, format];
         if let Some(a) = since_arg.as_deref() {
             args.push(a);
         }
         args.extend(["--end-of-options", range.as_str(), "--"]);
         let out = self.readonly(&args)?;
+        let mut fields: Vec<&str> = if out.is_empty() {
+            Vec::new()
+        } else {
+            out.split('\0').collect()
+        };
+        // Git ends the output with one more NUL when the last commit's last
+        // field is not empty.
+        if fields.len() % 5 == 1 && fields.last() == Some(&"") {
+            fields.pop();
+        }
+        if !fields.len().is_multiple_of(5) {
+            bail!(
+                "git log in {} printed {} NUL-separated fields, not 5 per commit",
+                self.root.display(),
+                fields.len()
+            );
+        }
         let mut commits = Vec::new();
-        for rec in out.split('\x1e') {
-            let rec = rec.trim_start_matches('\n');
-            if rec.is_empty() {
-                continue;
-            }
-            let fields: Vec<&str> = rec.split('\x1f').collect();
-            let [raw_id, subject, body, raw_trailers, trailers] = fields[..] else {
-                bail!(
-                    "git log in {} printed a commit record with {} fields, not 5",
-                    self.root.display(),
-                    fields.len()
-                );
+        for rec in fields.chunks(5) {
+            let [raw_id, subject, body, raw_trailers, trailers] = rec else {
+                unreachable!("chunks of 5");
             };
             commits.push(CommitMessage {
                 id: check_revision_id(raw_id.trim(), "commit revision")?,

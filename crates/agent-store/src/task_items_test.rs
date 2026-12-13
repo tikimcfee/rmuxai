@@ -2253,6 +2253,20 @@ fn failed_v3_migration_keeps_the_store_open_refuses_tasks_and_retries() {
     // The backup was made before the attempt.
     assert!(dir.path().join("rmuxai.db.pre-v3").exists());
 
+    // A v2 binary still writing between attempts (M1), and a v2 done row
+    // with a landed revision but no landing transition (M3).
+    conn.execute(
+        "UPDATE task_items SET title = 'written after the failed attempt' WHERE id = 'hub-t8'",
+        [],
+    )
+    .unwrap();
+    let lost = "e".repeat(40);
+    conn.execute(
+        "UPDATE task_items SET landed_revision = ?1 WHERE id = 'hub-t9'",
+        [&lost],
+    )
+    .unwrap();
+
     // Fixing the row lets the next open finish and clears the reason.
     conn.execute(
         "UPDATE task_items SET state = 'done' WHERE id = 'hub-t9'",
@@ -2264,6 +2278,41 @@ fn failed_v3_migration_keeps_the_store_open_refuses_tasks_and_retries() {
     let s = Store::open(&path).unwrap();
     assert_eq!(s.task_meta("hub").unwrap().schema_version, 3);
     s.check_task_schema_current().unwrap();
+    // M1: the retry replaced the stale backup.
+    let backup = Connection::open(dir.path().join("rmuxai.db.pre-v3")).unwrap();
+    let title: String = backup
+        .query_row(
+            "SELECT title FROM task_items WHERE id = 'hub-t8'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(title, "written after the failed attempt");
+    // M3: the revision the mapping did not carry is in the import note.
+    let d = s.get_task_detail("hub-t9").unwrap().unwrap();
+    let import = d.notes.iter().find(|n| n.kind == "import").unwrap();
+    assert_eq!(
+        import.meta.get("v2_landed_revision"),
+        Some(&serde_json::json!(lost)),
+        "{:?}",
+        import.meta
+    );
+    // M2's leftover: no backup temp file stays behind.
+    let tmps: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".pre-v3.tmp-"))
+        .collect();
+    assert!(tmps.is_empty(), "{tmps:?}");
+    let seq_keys: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM task_meta WHERE key = 'next_decision_seq'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(seq_keys, 0, "the migration drops next_decision_seq");
     let conn = Connection::open(&path).unwrap();
     let left: i64 = conn
         .query_row(

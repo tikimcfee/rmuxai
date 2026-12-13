@@ -1,5 +1,5 @@
 Set registers `<promoted-name>` as the check script that can move tasks for
-`<source>` from `review` to `green` (stored in `task_meta`, store host only).
+`<source>`: a pass stamps their check badge (stored in `task_meta`, store host only).
 
 With `--promote <file>`, promotes `<file>` as `<promoted-name>` on this store
 host first (pass `--force` to replace a different script already promoted under

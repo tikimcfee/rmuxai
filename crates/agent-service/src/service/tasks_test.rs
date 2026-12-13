@@ -5811,6 +5811,16 @@ fn v3_store_refuses_pre_v3_clients_except_unchanged_shapes() {
             limit_closed: 0,
             include_closed: false,
         },
+        // A v2 leaf's `agent cleanup` marks its agent artifacts cleaned.
+        TaskAction::Artifacts(agent_bus::TaskArtifactsRequest {
+            item_id: t.id.clone(),
+            ..Default::default()
+        }),
+        TaskAction::MarkArtifactsCleaned(agent_bus::TaskMarkArtifactsCleanedRequest {
+            kind: agent_bus::TaskArtifactKind::Agent,
+            host: "hub".into(),
+            ref_value: "worker@hub".into(),
+        }),
     ] {
         env.svc
             .tasks(&c, pre_v3(action.clone()))
@@ -5848,7 +5858,6 @@ fn v3_store_refuses_pre_v3_clients_except_unchanged_shapes() {
         }),
         TaskAction::Export,
         TaskAction::Import(TaskImportRequest::default()),
-        TaskAction::Artifacts(Default::default()),
         TaskAction::RecordCheck(TaskRecordCheckRequest {
             item_id: t.id.clone(),
             ..Default::default()
@@ -5864,4 +5873,219 @@ fn v3_store_refuses_pre_v3_clients_except_unchanged_shapes() {
     );
     // A v3 client gets the same Show answered.
     show(&env, &c, &t.id);
+}
+
+fn report_item(env: &TaskTestEnv, title: &str) -> String {
+    env.store
+        .create_task_item(
+            "hub",
+            &agent_store::task_items::NewTaskItem {
+                title: title.into(),
+                created_by: "lead@hub".into(),
+                kind: "report".into(),
+                origin_host: "hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .id
+}
+
+#[test]
+fn fix_round_closing_rules_note_versions_and_link_bumps() {
+    let env = TaskTestEnv::new("hub");
+    let c = lead("hub");
+
+    // S2: a note alone keeps the version, as an outbox note does.
+    let t = env.create(&c, "notes");
+    let v = t.version;
+    let noted = item_of(env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            note: "just a note".into(),
+            ..update(&t.id)
+        })),
+    ));
+    assert_eq!(noted.version, v, "a note alone does not bump");
+    assert_eq!(
+        show(&env, &c, &t.id).notes.last().unwrap().body,
+        "just a note"
+    );
+    // ...and an --if-version fence still applies to it.
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                note: "fenced".into(),
+                expected_version: Some(v + 5),
+                ..update(&t.id)
+            })),
+        )
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("--if-version"), "{err:#}");
+
+    // S4: task done takes a resolution set earlier.
+    item_of(env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            resolution: Some("set ahead of the close".into()),
+            ..update(&t.id)
+        })),
+    ));
+    let done = item_of(env.run(
+        &c,
+        TaskAction::Done(TaskDoneRequest {
+            id: t.id.clone(),
+            ..Default::default()
+        }),
+    ));
+    assert_eq!(done.state, TaskState::Done);
+    assert_eq!(done.resolution, "set ahead of the close");
+
+    // S1: an empty resolution on a closed item refuses and keeps it.
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                resolution: Some("  ".into()),
+                ..update(&t.id)
+            })),
+        )
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("keeps a resolution"), "{err:#}");
+    assert_eq!(
+        show(&env, &c, &t.id).item.resolution,
+        "set ahead of the close"
+    );
+
+    // S3: a link bumps and announces the report too.
+    let r = report_item(&env, "a report");
+    let rv = show(&env, &c, &r).item.version;
+    let t2 = env.create(&c, "resolver");
+    env.events.take();
+    item_of(env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            add_resolves: vec![r.clone()],
+            ..update(&t2.id)
+        })),
+    ));
+    let rd = show(&env, &c, &r);
+    assert_eq!(rd.item.version, rv + 1, "the report's links changed");
+    assert_eq!(rd.item.links.len(), 1);
+    let ids: Vec<String> = env.events.take().into_iter().map(|e| e.id).collect();
+    assert!(ids.contains(&r) && ids.contains(&t2.id), "{ids:?}");
+    item_of(env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            rm_resolves: vec![r.clone()],
+            ..update(&t2.id)
+        })),
+    ));
+    assert_eq!(show(&env, &c, &r).item.version, rv + 2);
+    // create --resolves bumps and announces the report.
+    env.events.take();
+    item_of(env.run(
+        &c,
+        TaskAction::Create(TaskCreateRequest {
+            title: "created resolving".into(),
+            resolves: vec![r.clone()],
+            ..Default::default()
+        }),
+    ));
+    assert_eq!(show(&env, &c, &r).item.version, rv + 3);
+    assert!(env.events.take().iter().any(|e| e.id == r));
+    // done --dup bumps the original.
+    let orig = report_item(&env, "original");
+    let dup = report_item(&env, "duplicate");
+    let ov = show(&env, &c, &orig).item.version;
+    item_of(env.run(
+        &c,
+        TaskAction::Done(TaskDoneRequest {
+            id: dup.clone(),
+            resolution: "same as the original".into(),
+            duplicate_of: orig.clone(),
+            ..Default::default()
+        }),
+    ));
+    assert_eq!(show(&env, &c, &orig).item.version, ov + 1);
+}
+
+#[test]
+fn fix_round_land_scan_keys_scan_source_and_list_stale_check() {
+    let env = TaskTestEnv::new("hub");
+    let c = lead("hub");
+
+    // L8 + L4: the scan action records under the lowercased source.
+    for spelling in ["RMUXAI", "rmuxai"] {
+        let TaskReply::Config(cfg) = env
+            .run(
+                &c,
+                TaskAction::LandScan(agent_bus::TaskLandScanRequest {
+                    source: spelling.into(),
+                    published_tip: sha('a'),
+                    source_url: "github.com/example/rmuxai".into(),
+                }),
+            )
+            .unwrap()
+        else {
+            panic!("config reply")
+        };
+        assert_eq!(cfg.land_scans.len(), 1, "one key: {:?}", cfg.land_scans);
+        assert_eq!(cfg.land_scans.get("rmuxai"), Some(&sha('a')));
+    }
+    // The pin holds for the scan action too.
+    let err = env
+        .run(
+            &c,
+            TaskAction::LandScan(agent_bus::TaskLandScanRequest {
+                source: "rmuxai".into(),
+                published_tip: sha('b'),
+                source_url: "github.com/forged/rmuxai".into(),
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("is not \"github.com/example/rmuxai\""),
+        "{err:#}"
+    );
+
+    // L7: a landing records only its own source's scan.
+    let t = env.create(&c, "other source");
+    attach_head(&env, &c, &t.id, 'c');
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                state: Some(TaskState::Done),
+                land_check: Some(TaskLandCheck {
+                    scan_source: "glyph3d-rs".into(),
+                    ..landing("contained", &sha('c'))
+                }),
+                resolution: Some("x".into()),
+                ..update(&t.id)
+            })),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("records the scan of source \"glyph3d-rs\""),
+        "{err:#}"
+    );
+
+    // R9: a list item carries its head beside a check badge.
+    env.store
+        .mutate_task_item(&t.id, None, |ctx| {
+            ctx.item.check_rev = sha('9');
+            Ok(())
+        })
+        .unwrap();
+    let TaskReply::Items(items) = env
+        .run(&c, TaskAction::List(TaskListRequest::default()))
+        .unwrap()
+    else {
+        panic!("items reply")
+    };
+    let it = items.iter().find(|i| i.id == t.id).unwrap();
+    assert_eq!(it.check_rev, sha('9'));
+    assert_eq!(it.head_rev, sha('c'), "the check is stale against the head");
 }
