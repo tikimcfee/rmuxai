@@ -42,7 +42,7 @@ pub struct Args {
         long = "agent",
         value_name = "string",
         default_value = "",
-        help = "Only this agent's commands (\"-\" for a person's)",
+        help = "Only this agent's commands (\"-\" for a person's)"
     )]
     pub agent: String,
     #[arg(long = "failed", help = "Only commands that failed")]
@@ -91,7 +91,9 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         // A command's words can hold a secret: a dream's agent reads them
         // redacted, as it reads transcripts.
         for r in &mut recs {
-            r.args.iter_mut().for_each(|a| *a = super::logs::redact_line(a));
+            r.args
+                .iter_mut()
+                .for_each(|a| *a = super::logs::redact_line(a));
             r.error = super::logs::redact_line(&r.error);
         }
     }
@@ -156,7 +158,12 @@ const RECORD_WAIT: Duration = Duration::from_millis(500);
 /// effort: if the database can't be opened or written, the run goes
 /// unrecorded and nothing is said. Help, and commands that never asked for the
 /// store, didn't open it: it opens it itself.
-pub fn record_command(ctx: &Ctx, args: &[String], start: SystemTime, run_err: Option<&anyhow::Error>) {
+pub fn record_command(
+    ctx: &Ctx,
+    args: &[String],
+    start: SystemTime,
+    run_err: Option<&anyhow::Error>,
+) {
     if !recorded(&ctx.path, ctx.bool_flag("hook")) {
         return;
     }
@@ -236,6 +243,7 @@ pub const READS: &[&str] = &[
     "task show",
     "task watch",
     "task export",
+    "task outbox",
     "task config show",
     "task config sources show",
     "practice status",
@@ -250,7 +258,6 @@ pub const READS: &[&str] = &[
     "friction list",
     "friction show",
     "friction export",
-    "friction links",
     "roster",
     "roster list",
     "roster show",
@@ -359,10 +366,7 @@ pub const WRITES: &[&str] = &[
     "manage prune",
     "friction add",
     "friction +1",
-    "friction accept",
     "friction resolve",
-    "friction link",
-    "friction unlink",
     "roster note",
     "roster set",
     "roster enable",
@@ -391,8 +395,6 @@ pub const WRITES: &[&str] = &[
     "dream commit",
     "dream abandon",
     "dream friction dup",
-    "dream friction link",
-    "dream friction accept",
     "dream limitation",
     "dream finding",
     "dream idea",

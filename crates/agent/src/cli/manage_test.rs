@@ -496,16 +496,22 @@ fn test_agent_row_round_trip_and_live_manage_view() {
 fn test_manage_view_each_slice_alone_and_older_peer() {
     crate::require_termd!();
     let (mut env, home) = setup_sessions();
-    // Seed friction, command history, message backlog, and llm-exp usage snapshot so
+    // Seed a friction report, command history, message backlog, and llm-exp usage snapshot so
     // every single slice has observable non-empty data.
-    let mut fr = agent_store::Friction {
-        kind: "bug".into(),
-        summary: "slice test friction".into(),
-        filed_by: "worker".into(),
-        created_at: Time::now(),
-        ..Default::default()
-    };
-    env.store().add_friction(&mut fr).unwrap();
+    env.store()
+        .create_task_item(
+            "local",
+            &agent_store::task_items::NewTaskItem {
+                title: "slice test friction".into(),
+                body: "Kind: bug".into(),
+                source: "rmuxai".into(),
+                created_by: "worker@local".into(),
+                kind: "report".into(),
+                origin_host: "local".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let mut cmd = CommandRecord {
         started_at: Time::now(),
         args: vec!["list".into()],

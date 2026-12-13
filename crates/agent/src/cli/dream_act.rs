@@ -11,12 +11,15 @@ use agent_bus::Context;
 use agent_service::SpawnOptions;
 use agent_source::{GitSource, Source as _};
 use agent_store::{
-    ACT_ABANDONED, ACT_ASKED, ACT_DONE, ACT_FAILED, ActRun, FRICTION_ACCEPTED, FRICTION_OPEN,
-    FrictionFilter, SCOPE_BRANCH, SCOPE_COMMIT, SCOPE_FIX, SCOPES, StateEntry, Time, scope_rank,
+    ACT_ABANDONED, ACT_ASKED, ACT_DONE, ACT_FAILED, ActRun, SCOPE_BRANCH, SCOPE_COMMIT, SCOPE_FIX,
+    SCOPES, StateEntry, Time, scope_rank,
 };
 
 use super::command::{ArgRule, Def, Doc};
-use super::dream::{agent_alive, machine_memory_dir, read_scope, scope_holds, stamp_now};
+use super::dream::{
+    agent_alive, lookup_report_for_dream, machine_memory_dir, read_scope, scope_holds, stamp_now,
+};
+use super::friction::parse_report_body;
 use super::root::Ctx;
 
 /// The state key naming an act run's agent's run.
@@ -215,32 +218,21 @@ fn start_def() -> Def {
     leaf!(START, StartArgs, run_start)
 }
 
-/// A friction entry by number or friction:<uid>: (uid, summary, detail).
+/// A friction report by id or `friction:<id>`: (id, title, detail).
 fn friction_item(ctx: &Ctx, item: &str) -> anyhow::Result<(String, String, String)> {
-    let store = ctx.store()?;
-    let f = if let Some(uid) = item.strip_prefix("friction:") {
-        store
-            .list_friction(&FrictionFilter::default())?
-            .into_iter()
-            .find(|f| f.uid == uid)
-    } else {
-        let n: i64 = item
-            .trim_start_matches('#')
-            .parse()
-            .map_err(|_| anyhow::anyhow!("{item:?} isn't an item: give a friction number, friction:<uid>, finding:<number>, or dream:<dream id>"))?;
-        store.get_friction(n)?
-    };
-    let f = f.ok_or_else(|| {
+    let lookup_id = item.strip_prefix("friction:").unwrap_or(item);
+    let f = lookup_report_for_dream(ctx, lookup_id)?.ok_or_else(|| {
         anyhow::anyhow!("no friction entry {item} (agent friction list shows them)")
     })?;
-    if f.status != FRICTION_OPEN && f.status != FRICTION_ACCEPTED {
+    if f.state.is_terminal() {
         anyhow::bail!(
-            "friction #{} is {}: act takes an open or accepted entry",
+            "friction {} is {}: act takes an open or active report",
             f.id,
-            f.status
+            f.state.as_str()
         );
     }
-    Ok((f.uid, f.summary, f.detail))
+    let (_, _, detail) = parse_report_body(&f.body);
+    Ok((f.id, f.title, detail.to_string()))
 }
 
 fn slug(s: &str) -> String {

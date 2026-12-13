@@ -1,27 +1,21 @@
-The dream agent's friction triage. It never resolves an entry as fixed:
+The dream agent's friction triage. It never resolves a report as fixed:
 that is for the people working on the tool.
 
-  dup <id> <original>     close an entry as a duplicate of another here
-  link <id> <id@host>     link an entry to the same problem on another host
-  accept <id>             accept an open entry: it is clearly real
+  dup <id> <original>     close a report as a duplicate of another
 
-Each records the entries it changed in the dream as it left them, so the
+Each records the reports it changed in the dream as it left them, so the
 next dream doesn't take its own triage for news. Only a dream's own agent
-runs them.
+runs it.
 
 Usage:
   agent dream friction [flags]
   agent dream friction [command]
 
 Examples:
-  agent dream friction dup 14 12
-  agent dream friction link 12 34@hub --note "same trust prompt"
-  agent dream friction accept 12 --note "three sessions hit it"
+  agent dream friction dup t302 t301
 
 Available Commands:
-  dup         Close a friction entry as a duplicate of another
-  link        Link a friction entry to the same problem on another host
-  accept      Accept an open friction entry
+  dup         Close a friction report as a duplicate of another
 
 Flags:
   -h, --help   help for friction

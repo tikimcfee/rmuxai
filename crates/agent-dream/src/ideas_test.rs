@@ -101,29 +101,34 @@ fn shapes_are_checked() {
             "takes no \"draft\"",
         ),
         (
-            r#"{"op":"accept","note":"n","citations":["dream:1"]}"#,
+            r#"{"op":"accept","id":2,"note":"n","citations":["dream:1"]}"#,
+            None,
+            "\"accept\" is no idea op",
+        ),
+        (
+            r#"{"op":"link","id":2,"other":"34@hub","note":"n","citations":["dream:1"]}"#,
+            None,
+            "\"link\" is no idea op",
+        ),
+        (
+            r#"{"op":"dup","note":"n","citations":["dream:1"]}"#,
             None,
             "needs \"id\"",
         ),
         (
-            r#"{"op":"accept","id":2,"citations":["dream:1"]}"#,
+            r#"{"op":"dup","id":"hub-t2","other":"hub-t1","citations":["dream:1"]}"#,
             None,
             "needs \"note\"",
         ),
         (
-            r#"{"op":"accept","id":2,"other":3,"note":"n","citations":["dream:1"]}"#,
-            None,
-            "takes no \"other\"",
-        ),
-        (
-            r#"{"op":"accept","id":2,"why":"w","note":"n","citations":["dream:1"]}"#,
+            r#"{"op":"dup","id":"hub-t2","other":"hub-t1","why":"w","note":"n","citations":["dream:1"]}"#,
             None,
             "takes no \"why\"",
         ),
         (
             r#"{"op":"dup","id":2,"note":"n","citations":["dream:1"]}"#,
             None,
-            "the original entry's number",
+            "the original report's id",
         ),
         (
             r#"{"op":"dup","id":2,"other":2,"note":"n","citations":["dream:1"]}"#,
@@ -131,12 +136,7 @@ fn shapes_are_checked() {
             "isn't a duplicate of itself",
         ),
         (
-            r#"{"op":"link","id":2,"other":"34","note":"n","citations":["dream:1"]}"#,
-            None,
-            "as id@host",
-        ),
-        (
-            r#"{"op":"link","id":2,"other":[1],"note":"n","citations":["dream:1"]}"#,
+            r#"{"op":"dup","id":2,"other":[1],"note":"n","citations":["dream:1"]}"#,
             None,
             "\"other\" is [1]",
         ),
@@ -145,10 +145,9 @@ fn shapes_are_checked() {
         assert!(got.contains(want), "{json}: {got}");
     }
     for json in [
-        r#"{"op":"accept","id":2,"note":"real","citations":["friction:h-2"]}"#,
         r#"{"op":"dup","id":3,"other":2,"note":"same","citations":["friction:h-2"]}"#,
         r#"{"op":"dup","id":3,"other":"2","note":"same","citations":["friction:h-2"]}"#,
-        r#"{"op":"link","id":3,"other":"34@hub","note":"same","citations":["friction:h-2"]}"#,
+        r#"{"op":"dup","id":"hub-t3","other":"hub-t2","note":"same","citations":["friction:hub-t2"]}"#,
     ] {
         check_synthesis(parse(json).unwrap(), None).unwrap_or_else(|e| panic!("{json}: {e:#}"));
     }

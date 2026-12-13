@@ -42,6 +42,11 @@ pub const OP_PRACTICE_PROPOSE: &str = "practice_propose";
 /// decline, comment on, or withdraw a practice proposal.
 pub const OP_PRACTICE_PROPOSAL_ANSWER: &str = "practice_proposal_answer";
 
+/// Local-only `control.sock` op: fire-and-forget wake sent by the CLI after
+/// appending an entry to this host's `task_outbox` so `OutboxWatcher` drains
+/// immediately (zero timers or polling, schema v3).
+pub const OP_OUTBOX_APPENDED: &str = "outbox_appended";
+
 /// Request payload for local-only `control.sock` op [`OP_MANAGE_BACKUP`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManageBackupRequest {

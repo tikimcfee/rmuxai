@@ -9,8 +9,6 @@ pub mod commands;
 pub mod dream_proposals;
 pub mod dream_workers;
 pub mod dreams;
-pub mod friction;
-pub mod friction_links;
 pub mod gojson;
 pub mod gotime;
 pub mod host_rename;
@@ -35,10 +33,6 @@ mod dream_workers_test;
 #[cfg(test)]
 mod dreams_test;
 #[cfg(test)]
-mod friction_links_test;
-#[cfg(test)]
-mod friction_test;
-#[cfg(test)]
 mod host_rename_test;
 #[cfg(test)]
 mod roster_test;
@@ -46,6 +40,8 @@ mod roster_test;
 mod store_seq_test;
 #[cfg(test)]
 mod task_items_test;
+#[cfg(test)]
+mod task_outbox_test;
 #[cfg(test)]
 mod tree_test;
 
@@ -90,6 +86,12 @@ pub use store_seq::{
 pub use task_items::{
     MAX_TASK_SEQ, TASK_STORE_SCHEMA_VERSION, TaskUpdateConflictError, is_valid_host_prefix,
     parse_task_id,
+};
+pub use task_outbox::{
+    LegacyImportInput, LegacyVoteInsert, OUTBOX_ACK_APPLIED, OUTBOX_ACK_REFUSED,
+    OutboxApplyStoreOutcome, OutboxCreateReportInput, OutboxNoteInput, OutboxVoteInput,
+    TaskAppliedRow, TaskLinkRow, TaskOutboxAckRow, TaskOutboxCounts, TaskOutboxEntryView,
+    TaskOutboxNotFoundError, TaskOutboxRow,
 };
 pub use tree::{
     AGENT_MESSAGE, AGENT_REMOVED, AGENT_SPAWNED, AGENT_STATUS, AgentEvent, Run, Tree,

@@ -27,19 +27,20 @@ use agent_service::{
     STATE_KEY_EFFORT, STATE_KEY_MODEL, departed_agents, one_line, stat_transcript,
     transcript_harness,
 };
+use agent_store::task_items::TaskItemFilter;
 use agent_store::{
-    AGENT_STATUS, Agent, AgentEvent, CommandFilter, FrictionFilter, Store, Time as StoreTime,
+    AGENT_STATUS, Agent, AgentEvent, CommandFilter, Store, Time as StoreTime, parse_task_id,
 };
 use agent_wire::{
     AgentRow, ClientFocus, DEPARTED_LIMIT, DataReport, FleetAgent, FleetFriction, FleetHandoff,
-    FleetHost, FleetJob, FleetReport, FocusEvent, FrictionRow, HistoryRow, HostView, LlmUsage,
-    MESSAGE_LINES_KEPT, MessageLine, SessionRow, Slice,
+    FleetHost, FleetJob, FleetOutbox, FleetReport, FocusEvent, FrictionRow, HistoryRow, HostView,
+    LlmUsage, MESSAGE_LINES_KEPT, MessageLine, SessionRow, Slice,
 };
 use anyhow::Result;
 
 use crate::fleet::{
     HostBuild, SessionNameFn, agent_flags, build_agent_tree, build_report, bus_time,
-    collect_friction, resolve_since,
+    collect_friction, report_compat_status, report_kind_and_practice, resolve_since,
 };
 use crate::{client_focus, focus, handoff, run};
 
@@ -132,6 +133,7 @@ pub struct CanonicalHost {
     pub practice_ver: u64,
     pub practice_applied_ver: u64,
     pub practice_drift: bool,
+    pub outbox: Option<FleetOutbox>,
 }
 
 impl CanonicalHost {
@@ -174,6 +176,7 @@ impl CanonicalHost {
             history: self.history,
             data: None,
             llm_usage: None,
+            outbox: self.outbox,
         }
     }
 
@@ -294,6 +297,7 @@ pub fn build_host_snapshot(
     let mut jobs = Vec::new();
     let mut friction_summary = None;
     let mut report = None;
+    let mut outbox = None;
 
     if opts.include_fleet_meta {
         let mut transcripts_by_agent: HashMap<String, String> = HashMap::new();
@@ -349,6 +353,14 @@ pub fn build_host_snapshot(
                 fr.resolved_by_kind,
             ));
         }
+
+        let ob = store.count_task_outbox()?;
+        if ob.waiting > 0 || ob.refused > 0 {
+            outbox = Some(FleetOutbox {
+                waiting: ob.waiting,
+                refused: ob.refused,
+            });
+        }
     }
 
     let friction_rows = if opts.include_friction_rows {
@@ -393,6 +405,7 @@ pub fn build_host_snapshot(
         practice_ver,
         practice_applied_ver,
         practice_drift,
+        outbox,
     })
 }
 
@@ -696,43 +709,53 @@ fn fleet_agent_to_row(a: FleetAgent) -> AgentRow {
 }
 
 fn collect_friction_rows(store: &Store) -> Result<Vec<FrictionRow>> {
-    let mut links: HashMap<i64, Vec<String>> = HashMap::new();
-    for l in store.list_friction_links(0)? {
-        links
-            .entry(l.friction_id)
-            .or_default()
-            .push(format!("{}@{}", l.peer_id, l.peer_host));
+    let mut entries = store.list_task_items(&TaskItemFilter {
+        kind: "report".to_string(),
+        all: true,
+        ..Default::default()
+    })?;
+    if entries.is_empty() {
+        return Ok(Vec::new());
     }
-    let mut entries = store.list_friction(&FrictionFilter::default())?;
-    let open = |status: &str| matches!(status, "open" | "accepted");
+    let votes = store.list_report_vote_counts().unwrap_or_default();
+    let import_meta = store.list_report_import_meta().unwrap_or_default();
+
+    let is_open = |state: &str, outcome: &str| report_compat_status(state, outcome) == "open";
     entries.sort_by(|a, b| {
-        open(&b.status)
-            .cmp(&open(&a.status))
+        is_open(&b.state, &b.outcome)
+            .cmp(&is_open(&a.state, &a.outcome))
             .then(b.created_at.0.cmp(&a.created_at.0))
     });
     let mut closed = 0;
     Ok(entries
         .into_iter()
-        .filter(|f| {
-            if open(&f.status) {
+        .filter(|r| {
+            if is_open(&r.state, &r.outcome) {
                 return true;
             }
             closed += 1;
             closed <= CLOSED_FRICTION_ROWS
         })
-        .map(|f| FrictionRow {
-            id: f.id,
-            item_id: String::new(),
-            kind: f.kind,
-            status: f.status,
-            summary: f.summary,
-            detail: f.detail,
-            filed_by: f.filed_by,
-            created_at: f.created_at.format_rfc3339(),
-            votes: f.votes,
-            links: links.remove(&f.id).unwrap_or_default(),
-            resolution: f.resolution,
-            practice_path: f.practice_path,
+        .map(|r| {
+            let seq = parse_task_id(&r.id).map(|(_, n)| n).unwrap_or(0);
+            let status = report_compat_status(&r.state, &r.outcome).to_string();
+            let (kind, practice_path, detail) =
+                report_kind_and_practice(&r.body, import_meta.get(&r.id));
+            let vote_count = votes.get(&r.id).copied().unwrap_or(0);
+            FrictionRow {
+                id: seq,
+                item_id: r.id,
+                kind,
+                status,
+                summary: r.title,
+                detail,
+                filed_by: r.created_by,
+                created_at: r.created_at.format_rfc3339(),
+                votes: vote_count,
+                links: Vec::new(),
+                resolution: r.resolution,
+                practice_path,
+            }
         })
         .collect())
 }

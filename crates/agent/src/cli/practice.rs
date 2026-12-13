@@ -8,7 +8,8 @@ use std::path::PathBuf;
 
 use agent_base::gostd::filepath;
 use agent_bus::{
-    CHANGED_PRACTICE, DEFAULT_RPC_TIMEOUT, RpcClient, TaskAction, TaskReply, TaskRequest,
+    CHANGED_PRACTICE, DEFAULT_RPC_TIMEOUT, RpcClient, TaskAction, TaskKind, TaskListRequest,
+    TaskReply, TaskRequest,
 };
 use agent_practice::materialize::{
     ApplyOptions, PlanAction, execute_apply, load_applied_manifest, load_applied_manifest_checked,
@@ -25,7 +26,8 @@ use agent_practice::view::{
     read_head_file,
 };
 use agent_service::{TaskCaller, friction_is_open, practice_proposal_to_wire};
-use agent_store::{FRICTION_ACCEPTED, FRICTION_OPEN, FrictionFilter, Store};
+use agent_store::task_items::TaskItemFilter;
+use agent_store::{Store, parse_task_id};
 use agent_wire::{
     FrictionCite, PROPOSAL_ACTION_ACCEPT, PROPOSAL_ACTION_COMMENT, PROPOSAL_ACTION_DECLINE,
     PROPOSAL_ACTION_WITHDRAW, PROPOSAL_STATUS_OPEN, PracticeEditRequest, PracticeEditResponse,
@@ -1041,24 +1043,73 @@ pub(crate) fn build_local_practice_view(
     view.proposals_seq = store.practice_proposals_seq()?;
     view.proposals = proposals.into_iter().map(practice_proposal_to_wire).collect();
 
-    let open_friction = store.list_friction(&FrictionFilter {
-        statuses: vec![FRICTION_OPEN.to_string(), FRICTION_ACCEPTED.to_string()],
+    let local_host = ctx.cfg().host.clone();
+    let mut by_path: BTreeMap<String, Vec<FrictionCite>> = BTreeMap::new();
+    let local_reports = store.list_task_items(&TaskItemFilter {
+        kind: "report".to_string(),
+        all: false,
         ..Default::default()
     })?;
-    let host = ctx.cfg().host.clone();
-    let mut by_path: BTreeMap<String, Vec<FrictionCite>> = BTreeMap::new();
-    for f in open_friction {
-        let p = f.practice_path.trim();
-        if p.is_empty() {
-            continue;
+    if !local_reports.is_empty() {
+        let import_meta = store.list_report_import_meta().unwrap_or_default();
+        let votes = store.list_report_vote_counts().unwrap_or_default();
+        for r in local_reports {
+            let (_, body_practice, _) = super::friction::parse_report_body(&r.body);
+            let p = import_meta
+                .get(&r.id)
+                .and_then(|m| m.get("practice_path"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or(body_practice)
+                .unwrap_or("");
+            if p.is_empty() {
+                continue;
+            }
+            let seq = parse_task_id(&r.id).map(|(_, n)| n).unwrap_or(0);
+            let host = if r.origin_host.is_empty() {
+                local_host.clone()
+            } else {
+                r.origin_host
+            };
+            by_path.entry(p.to_string()).or_default().push(FrictionCite {
+                id: seq,
+                host,
+                summary: r.title,
+                status: "open".to_string(),
+                votes: votes.get(&r.id).copied().unwrap_or(0),
+            });
         }
-        by_path.entry(p.to_string()).or_default().push(FrictionCite {
-            id: f.id,
-            host: host.clone(),
-            summary: f.summary,
-            status: f.status,
-            votes: f.votes,
-        });
+    } else if let Ok(TaskReply::Items(items)) = super::task_route::call_task_op(
+        ctx,
+        "",
+        None,
+        TaskAction::List(TaskListRequest {
+            kind: Some(TaskKind::Report),
+            all: false,
+            ..Default::default()
+        }),
+        None,
+    ) {
+        for item in items {
+            let p = super::friction::report_practice_path(&item, None);
+            if p.is_empty() {
+                continue;
+            }
+            let seq = parse_task_id(&item.id).map(|(_, n)| n).unwrap_or(0);
+            let host = if item.origin_host.is_empty() {
+                local_host.clone()
+            } else {
+                item.origin_host
+            };
+            by_path.entry(p).or_default().push(FrictionCite {
+                id: seq,
+                host,
+                summary: item.title,
+                status: "open".to_string(),
+                votes: 0,
+            });
+        }
     }
     view.rubbing = by_path
         .into_iter()

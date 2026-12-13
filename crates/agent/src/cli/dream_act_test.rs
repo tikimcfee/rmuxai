@@ -3,7 +3,7 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use agent_store::{FRICTION_OPEN, Friction, Time};
+use agent_store::task_items::{NewTaskItem, TaskItemRow};
 
 use crate::cli::testenv::{TestEnv, temp_dir};
 
@@ -45,20 +45,21 @@ fn repo(dir: &Path) -> String {
     dir.to_string_lossy().into_owned()
 }
 
-fn file_friction(env: &TestEnv, summary: &str) -> Friction {
-    let mut f = Friction {
-        uid: "local-abc123".into(),
-        host: "local".into(),
-        filed_by: "user".into(),
-        created_at: Time::now(),
-        kind: "bug".into(),
-        summary: summary.into(),
-        detail: "it trips; my password is hunter2x".into(),
-        status: FRICTION_OPEN.into(),
-        ..Default::default()
-    };
-    env.store().add_friction(&mut f).unwrap();
-    f
+fn file_report(env: &TestEnv, summary: &str) -> TaskItemRow {
+    env.store()
+        .create_task_item(
+            "local",
+            &NewTaskItem {
+                title: summary.into(),
+                body: "Kind: bug\n\nit trips; my password is hunter2x".into(),
+                source: "rmuxai".into(),
+                created_by: "person@local".into(),
+                kind: "report".into(),
+                origin_host: "local".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
 }
 
 /// An env whose act runs live under a temp dir, run checks with sh, and
@@ -89,24 +90,17 @@ fn a_run_works_within_its_scope() {
     let (mut env, tmp, spawns) = act_env();
     let app = repo(&tmp.path().join("app"));
     run(&mut env, &["dream", "scope", "add", &app]);
-    let f = file_friction(&env, "the empty scope message is unclear");
+    let f = file_report(&env, "the empty scope message is unclear");
 
     // What a person must give.
     let err = run_err(
         &mut env,
-        &[
-            "dream",
-            "act",
-            "start",
-            &f.id.to_string(),
-            "--scope",
-            "huge",
-        ],
+        &["dream", "act", "start", &f.id, "--scope", "huge"],
     );
     assert!(err.contains("--scope is one of"), "{err}");
     let err = run_err(
         &mut env,
-        &["dream", "act", "start", &f.id.to_string(), "--scope", "fix"],
+        &["dream", "act", "start", &f.id, "--scope", "fix"],
     );
     assert!(err.contains("--repo"), "{err}");
 
@@ -116,7 +110,7 @@ fn a_run_works_within_its_scope() {
             "dream",
             "act",
             "start",
-            &f.id.to_string(),
+            &f.id,
             "--scope",
             "commit",
             "--repo",
@@ -128,13 +122,11 @@ fn a_run_works_within_its_scope() {
         ],
     );
     assert!(
-        out.starts_with(
-            "Started act run #1 (scope commit) on friction:local-abc123: agent act-1 in "
-        ),
+        out.starts_with("Started act run #1 (scope commit) on friction:local-t1: agent act-1 in "),
         "{out}"
     );
     let r = env.store().get_act_run(1).unwrap().unwrap();
-    assert_eq!(r.sources, ["friction:local-abc123", "claude:s1"]);
+    assert_eq!(r.sources, ["friction:local-t1", "claude:s1"]);
     assert!(
         r.branch.starts_with("act/1-the-empty-scope"),
         "{}",
@@ -158,7 +150,7 @@ fn a_run_works_within_its_scope() {
     drop(sp);
     let err = run_err(
         &mut env,
-        &["dream", "act", "start", &f.id.to_string(), "--scope", "ask"],
+        &["dream", "act", "start", &f.id, "--scope", "ask"],
     );
     assert!(err.contains("one at a time"), "{err}");
 
@@ -178,7 +170,7 @@ fn a_run_works_within_its_scope() {
     assert!(out.starts_with("Committed "), "{out}");
     let msg = git(Path::new(&wt), &["log", "-1", "--format=%B"]);
     assert!(
-        msg.contains("Act-Run: 1") && msg.contains("Sources: friction:local-abc123, claude:s1"),
+        msg.contains("Act-Run: 1") && msg.contains("Sources: friction:local-t1, claude:s1"),
         "{msg}"
     );
     assert!(run(&mut env, &["dream", "act", "check"]).contains("The check passed"));
@@ -285,10 +277,10 @@ fn an_ask_run_changes_nothing_and_a_branch_run_lands() {
     let (mut env, tmp, _spawns) = act_env();
     let app = repo(&tmp.path().join("app"));
     run(&mut env, &["dream", "scope", "add", &app]);
-    let f = file_friction(&env, "a question");
+    let f = file_report(&env, "a question");
     run(
         &mut env,
-        &["dream", "act", "start", &f.id.to_string(), "--scope", "ask"],
+        &["dream", "act", "start", &f.id, "--scope", "ask"],
     );
     be(&mut env, "act-1");
     assert!(run_err(&mut env, &["dream", "act", "check"]).contains("needs fix"));

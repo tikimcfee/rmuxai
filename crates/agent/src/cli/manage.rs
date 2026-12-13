@@ -949,6 +949,10 @@ pub(crate) fn local_host_with_version_and_caller(
         DEPARTED_LIMIT
     };
     let build = super::fleet::host_build();
+    let is_explicit_leaf = matches!(
+        super::bus_identity::load_bus_settings_readonly(ctx),
+        Ok(Some(saved)) if !saved.effective_task_store()
+    );
     let snap = build_host_snapshot(
         svc,
         store,
@@ -960,7 +964,7 @@ pub(crate) fn local_host_with_version_and_caller(
             departed_limit: cap,
             include_messages: wants_agents,
             include_practice: true,
-            include_friction_rows: wants_friction,
+            include_friction_rows: wants_friction && !is_explicit_leaf,
             include_history: if wants_history { req.history } else { 0 },
             session_dirs: if wants_agents && req.departed {
                 Some(session_dirs(ctx))

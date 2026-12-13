@@ -19,19 +19,38 @@ use agent_bus::{
 };
 use agent_manage::{HostView, Request as ManageRequest, Slice};
 use agent_service::{AGENT_STATUS_ENDED, SendOptions, StatusReport, TaskCaller, watcher};
+use agent_store::task_items::NewTaskItem;
 use agent_store::{
-    Agent, CommandRecord, Friction, FrictionLink, Job, MESSAGE_STATUS_PENDING, Message,
-    SessionReport, Store, StoreSeqReader, Time as StoreTime, UsageRow,
+    Agent, CommandRecord, Job, MESSAGE_STATUS_PENDING, Message, SessionReport, Store,
+    StoreSeqReader, Time as StoreTime, UsageRow,
 };
 use serde::Deserialize;
 
 use super::bus::{BusInfo, bus_status};
 use super::bus_control::{ControlServer, ControlServerConfig, DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES};
+use super::bus_identity::{BusSettings, save_bus_settings};
 use super::remote_ops::bus_handler_with_restart_and_version;
 use super::store_watch::{StoreFileWatcher, read_bus_snapshot};
 use super::testenv::{TestBus, TestEnv};
 
 const WAIT: Duration = Duration::from_secs(5);
+
+fn enable_local_task_store(ctx: &super::root::Ctx) {
+    std::fs::create_dir_all(ctx.cfg().bus_dir()).unwrap();
+    save_bus_settings(
+        ctx,
+        &BusSettings {
+            listen: "127.0.0.1:0".into(),
+            remote_ops: agent_bus::DEFAULT_REMOTE_OPS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            task_store: Some(true),
+            non_agent_namespaces: None,
+        },
+    )
+    .unwrap();
+}
 
 fn must_run(env: &mut TestEnv, words: &[&str]) -> String {
     let (out, res) = env.run(words);
@@ -118,6 +137,7 @@ fn test_audited_write_paths_bump_host_ver_and_invalidate_manage_cache() {
     let (bus_dir, bus_host) = (bus.dir.path().to_path_buf(), bus.host.clone());
     env.ctx
         .set_bus_connect(move || agent_bus::connect_local(&bus_dir, &bus_host));
+    enable_local_task_store(&env.ctx);
 
     env.create_live_agent(&Agent {
         name: "worker".into(),
@@ -200,8 +220,8 @@ fn test_audited_write_paths_bump_host_ver_and_invalidate_manage_cache() {
     must_run(&mut env, &["focus", "--client", "wall", "--clear"]);
     flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "client focus clear");
 
-    // 4. Friction write sites (`CHANGED_FRICTION`) + immediate OP_MANAGE cache invalidation.
-    // Populate OP_MANAGE cache before adding friction.
+    // 4. Friction write sites (`CHANGED_TASKS` in v3) + immediate OP_MANAGE cache invalidation.
+    // Populate OP_MANAGE cache before adding a friction report.
     let m_before = client
         .manage(
             &rctx,
@@ -235,19 +255,15 @@ fn test_audited_write_paths_bump_host_ver_and_invalidate_manage_cache() {
     assert_eq!(m_after.friction.len(), 1);
     assert_eq!(m_after.friction[0].summary, "funnel audit");
 
-    must_run(&mut env, &["friction", "+1", "1"]);
+    must_run(&mut env, &["friction", "+1", "local-t1"]);
     flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "friction vote");
-    must_run(&mut env, &["friction", "accept", "1"]);
-    flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "friction accept");
-    must_run(&mut env, &["friction", "resolve", "1", "--note", "fixed"]);
+    must_run(&mut env, &["task", "claim", "local-t1"]);
+    flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "task claim report");
+    must_run(
+        &mut env,
+        &["friction", "resolve", "local-t1", "--note", "fixed"],
+    );
     flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "friction resolve");
-
-    // 4b. Friction link and unlink (`CHANGED_FRICTION`). Linking to an unreachable
-    // peer still records the local link and publishes `CHANGED_FRICTION`.
-    must_run(&mut env, &["friction", "link", "1", "99@peer-old"]);
-    flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "friction link");
-    must_run(&mut env, &["friction", "unlink", "1", "99@peer-old"]);
-    flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "friction unlink");
 
     // 5. Roster write sites (`CHANGED_ROSTER`).
     must_run(
@@ -359,7 +375,7 @@ fn test_audited_write_paths_bump_host_ver_and_invalidate_manage_cache() {
     );
     flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "practice apply");
 
-    // 9c. `bus trust --renames` (`CHANGED_STATE` + `CHANGED_FRICTION` when both tables update).
+    // 9c. `bus trust --renames` (`CHANGED_STATE` when spawned_by updates).
     let peer_dir = env.dir.path().join("peer-id");
     std::fs::create_dir_all(&peer_dir).unwrap();
     let peer_old_id = agent_bus::init_identity(&peer_dir, "peer-old").unwrap();
@@ -388,7 +404,7 @@ fn test_audited_write_paths_bump_host_ver_and_invalidate_manage_cache() {
         serde_json::to_vec(&renamed_bundle).unwrap(),
     )
     .unwrap();
-    // Seed an agent spawned by `lead@peer-old` and a friction link to `peer-old`.
+    // Seed an agent spawned by `lead@peer-old`.
     env.create_live_agent(&Agent {
         name: "from-peer".into(),
         session_name: "rpc-cli-from-peer".into(),
@@ -397,13 +413,6 @@ fn test_audited_write_paths_bump_host_ver_and_invalidate_manage_cache() {
         created_at: StoreTime::date_utc(2026, 10, 1, 9, 31, 0, 0),
         ..Default::default()
     });
-    let mut link = FrictionLink {
-        friction_id: 1,
-        peer_host: "peer-old".into(),
-        peer_id: 7,
-        ..Default::default()
-    };
-    env.store().add_friction_link(&mut link).unwrap();
     let bundle_str = renamed_bundle_path.to_string_lossy().into_owned();
     must_run(
         &mut env,
@@ -420,12 +429,12 @@ fn test_audited_write_paths_bump_host_ver_and_invalidate_manage_cache() {
         &env,
         &host_ver,
         &mut expected,
-        2,
-        "bus trust --renames (state + friction)",
+        1,
+        "bus trust --renames (state)",
     );
 
     // 9d. Command logs (`CHANGED_HISTORY`) — document and verify the double bump:
-    // a mutating CLI command emits +1 at its write site (`CHANGED_FRICTION`) and
+    // a mutating CLI command emits +1 at its write site (`CHANGED_TASKS`) and
     // +1 at command exit when `record_command` logs it (`CHANGED_HISTORY`), total +2.
     let cmd_words = vec![
         "friction".to_string(),
@@ -530,10 +539,10 @@ fn test_audited_write_paths_bump_host_ver_and_invalidate_manage_cache() {
     };
     env.store().create_job(&mut dead_job2).unwrap();
     let dead_id2 = dead_job2.id.to_string();
-    let (_, check_res) = env.run(&["task", "check", "local-t1", "--job", &dead_id2]);
+    let (_, check_res) = env.run(&["task", "check", "local-t9999", "--job", &dead_id2]);
     assert!(
         check_res.is_err(),
-        "task check without a task store should fail after settling the job"
+        "task check for an unknown task should fail after settling the job"
     );
     flush_and_expect_ver(
         &env,
@@ -907,6 +916,7 @@ struct LegacyHostView {
 fn test_op_fleet_and_op_manage_golden_wire_shapes_with_version_stamp() {
     let bus = crate::require_bus!(TestBus::start_as("local"));
     let mut env = TestEnv::setup_cli();
+    enable_local_task_store(&env.ctx);
     // Add a child agent spawned by "worker" so tree vs flat projections are exercised.
     env.create_live_agent(&Agent {
         name: "helper".into(),
@@ -1072,18 +1082,18 @@ fn test_store_backstop_child_commit_helper() {
         return;
     };
     let store = Store::open(&db_path).expect("child open store");
-    let mut f = Friction {
-        uid: "killed-child-uid".into(),
-        host: "local".into(),
-        filed_by: "worker".into(),
-        summary: "committed before SIGKILL".into(),
-        kind: "bug".into(),
-        status: "open".into(),
-        created_at: StoreTime::now(),
-        updated_at: StoreTime::now(),
-        ..Default::default()
-    };
-    store.add_friction(&mut f).expect("child commit friction");
+    store
+        .create_task_item(
+            "local",
+            &NewTaskItem {
+                kind: "report".into(),
+                title: "committed before SIGKILL".into(),
+                created_by: "worker".into(),
+                origin_host: "local".into(),
+                ..Default::default()
+            },
+        )
+        .expect("child commit report");
     // Exit immediately without Rust Drop, atexit, or bus flush — equivalent to
     // SIGKILL right after the SQLite WAL commit completes.
     unsafe {
@@ -1204,7 +1214,7 @@ fn test_store_backstop_catches_sigkilled_writer_invalidates_manage_and_notifies_
         .expect("spawn child commit helper");
     assert!(status.success(), "child helper exited with {status}");
 
-    // Backstop MUST advance host_ver, emit exact Changed("friction") on control.sock,
+    // Backstop MUST advance host_ver, emit exact Changed("tasks") on control.sock,
     // and invalidate the warmed OP_MANAGE reply cache (zero sleeps).
     assert_eq!(
         host_ver.wait_ver(2, WAIT),
@@ -1219,10 +1229,10 @@ fn test_store_backstop_catches_sigkilled_writer_invalidates_manage_and_notifies_
     match ev.event {
         agent_wire::KindedEvent::Changed(c) => {
             assert_eq!(c.host, "local");
-            assert_eq!(c.what, CHANGED_FRICTION);
+            assert_eq!(c.what, CHANGED_TASKS);
             assert!(c.id.is_empty());
         }
-        other => panic!("expected Changed(friction) on control.sock, got {other:?}"),
+        other => panic!("expected Changed(tasks) on control.sock, got {other:?}"),
     }
 
     let m2 = client.manage(&rctx, "local", &mreq).unwrap();
@@ -1296,18 +1306,19 @@ fn test_store_backstop_catches_failed_bus_connect_cli() {
     let cli_cfg = super::testenv::test_config(server_env.dir.path());
     cli_ctx.base_cfg = Some(cli_cfg.clone());
     cli_ctx.set_cfg(cli_cfg);
+    enable_local_task_store(&cli_ctx);
     cli_ctx.set_bus_connect(|| anyhow::bail!("simulated bus connect failure"));
     super::root::run_words(&mut cli_ctx, &["friction", "add", "offline cli write"]).unwrap();
     cli_ctx.close_bus_publisher();
 
     // Even though bus publish failed completely, store backstop advances host_ver,
-    // emits exact Changed("friction"), and invalidates OP_MANAGE cache.
+    // emits exact Changed("tasks"), and invalidates OP_MANAGE cache.
     assert_eq!(host_ver.wait_ver(2, WAIT), 2);
     let ev = ev_rx.recv_timeout(WAIT).unwrap();
     assert_eq!(ev.host_ver, 2);
     assert!(matches!(
         ev.event,
-        agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_FRICTION
+        agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_TASKS
     ));
 
     let m2 = client.manage(&rctx, "local", &mreq).unwrap();
@@ -1590,31 +1601,11 @@ fn test_store_backstop_emits_exact_slice_names_across_all_eight_slices() {
         agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_SESSIONS && c.id.is_empty()
     ));
 
-    // 3. Friction slice (`friction`).
-    let mut f = Friction {
-        uid: "silent-f".into(),
-        host: "local".into(),
-        filed_by: "silent-agent".into(),
-        summary: "silent friction".into(),
-        kind: "bug".into(),
-        status: "open".into(),
-        created_at: StoreTime::now(),
-        updated_at: StoreTime::now(),
-        ..Default::default()
-    };
-    external.add_friction(&mut f).unwrap();
-    let e3 = ev_rx.recv_timeout(WAIT).unwrap();
-    assert_eq!(e3.host_ver, 4);
-    assert!(matches!(
-        e3.event,
-        agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_FRICTION && c.id.is_empty()
-    ));
-
-    // 4. Tasks slice (`task_items` / `task_meta`).
+    // 3. Tasks slice (`task_items` / `task_meta`, including v3 friction reports).
     external
         .create_task_item(
             "local",
-            &agent_store::task_items::NewTaskItem {
+            &NewTaskItem {
                 title: "silent task".into(),
                 created_by: "silent-agent".into(),
                 ..Default::default()
@@ -1622,7 +1613,7 @@ fn test_store_backstop_emits_exact_slice_names_across_all_eight_slices() {
         )
         .unwrap();
     let e4 = ev_rx.recv_timeout(WAIT).unwrap();
-    assert_eq!(e4.host_ver, 5);
+    assert_eq!(e4.host_ver, 4);
     assert!(matches!(
         e4.event,
         agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_TASKS && c.id.is_empty()
@@ -1640,13 +1631,13 @@ fn test_store_backstop_emits_exact_slice_names_across_all_eight_slices() {
         )
         .unwrap();
     let e5 = ev_rx.recv_timeout(WAIT).unwrap();
-    assert_eq!(e5.host_ver, 6);
+    assert_eq!(e5.host_ver, 5);
     assert!(matches!(
         e5.event,
         agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_TASKS && c.id.is_empty()
     ));
 
-    // 6. Jobs slice (`jobs`), separate from `agents`.
+    // 5. Jobs slice (`jobs`), separate from `agents`.
     let mut job = Job {
         script: "/tmp/check.sh".into(),
         by: "silent-agent".into(),
@@ -1656,7 +1647,7 @@ fn test_store_backstop_emits_exact_slice_names_across_all_eight_slices() {
     };
     external.create_job(&mut job).unwrap();
     let e6 = ev_rx.recv_timeout(WAIT).unwrap();
-    assert_eq!(e6.host_ver, 7);
+    assert_eq!(e6.host_ver, 6);
     assert!(matches!(
         e6.event,
         agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_JOBS && c.id.is_empty()
@@ -1665,7 +1656,7 @@ fn test_store_backstop_emits_exact_slice_names_across_all_eight_slices() {
     // 7. Fleet metadata slice (`host_state`), separate from `agents`.
     external.set_host_state("focus", "silent-agent").unwrap();
     let e7 = ev_rx.recv_timeout(WAIT).unwrap();
-    assert_eq!(e7.host_ver, 8);
+    assert_eq!(e7.host_ver, 7);
     assert!(matches!(
         e7.event,
         agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_FLEET && c.id.is_empty()

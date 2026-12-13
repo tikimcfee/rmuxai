@@ -1,7 +1,7 @@
-Limitation files a friction entry (kind other) about what got in the way of
+Limitation files a friction report (kind other) about what got in the way of
 dreaming: a verb that was missing, an item that couldn't be read. If the
-summary is close to an open or accepted entry's, it files nothing and
-names that entry. Only a dream's own agent runs it.
+summary is close to an open report's, it files nothing and names that report.
+Only a dream's own agent runs it.
 
 Usage:
   agent dream limitation "summary" [flags]

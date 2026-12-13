@@ -20,10 +20,10 @@ use agent_bus::{
 };
 use agent_discovery::{Overrides as DiscoveryOverrides, dirs as discovery_dirs, new_index};
 use agent_service::{
-    AGENT_STATUS_ENDED, AGENT_STATUS_UNKNOWN, AGENT_STATUS_WAITING, AgentService, FleetFn,
-    friction_is_open, one_line,
+    AGENT_STATUS_ENDED, AGENT_STATUS_UNKNOWN, AGENT_STATUS_WAITING, AgentService, FleetFn, one_line,
 };
-use agent_store::{Agent, AgentEvent, FRICTION_RESOLVED, FrictionFilter, Store, Time as StoreTime};
+use agent_store::task_items::TaskItemFilter;
+use agent_store::{Agent, AgentEvent, Store, Time as StoreTime};
 use agent_transcript::{KIND_SYSTEM, read_file as read_transcript_file};
 use anyhow::Result;
 use chrono::{DateTime, TimeDelta, Utc};
@@ -510,8 +510,25 @@ pub fn render(view: &FleetView) -> String {
                 );
             }
         }
+
+        if let Some(ob) = host.outbox
+            && (ob.refused > 0 || ob.waiting > 0)
+        {
+            let _ = writeln!(out, "  {}", format_outbox_line(ob.refused, ob.waiting));
+        }
     }
     out
+}
+
+/// Formats the non-zero counts of a host's local task outbox for `agent fleet`
+/// (`outbox: N refused, M waiting`, showing only non-zero parts).
+pub fn format_outbox_line(refused: i64, waiting: i64) -> String {
+    match (refused > 0, waiting > 0) {
+        (true, true) => format!("outbox: {refused} refused, {waiting} waiting"),
+        (true, false) => format!("outbox: {refused} refused"),
+        (false, true) => format!("outbox: {waiting} waiting"),
+        (false, false) => String::new(),
+    }
 }
 
 /// Renders the `--report` baseline metrics for each host in `view`.
@@ -750,23 +767,101 @@ pub(crate) struct FrictionCounts {
     pub(crate) resolved_by_kind: BTreeMap<String, i64>,
 }
 
+/// Extracts optional leading `Kind:` / `Practice:` header lines from a report
+/// body, returning `(kind, practice_path, remaining_detail)`.
+pub(crate) fn parse_report_body_headers(body: &str) -> (Option<&str>, Option<&str>, &str) {
+    let mut kind: Option<&str> = None;
+    let mut practice: Option<&str> = None;
+    let mut rest = body;
+    loop {
+        let (line, after) = match rest.split_once('\n') {
+            Some((l, a)) => (l.trim_end_matches('\r'), a),
+            None => (rest.trim_end_matches('\r'), ""),
+        };
+        if let Some(v) = line.strip_prefix("Kind: ")
+            && kind.is_none()
+            && !v.trim().is_empty()
+        {
+            kind = Some(v.trim());
+            rest = after;
+            continue;
+        }
+        if let Some(v) = line.strip_prefix("Practice: ")
+            && practice.is_none()
+            && !v.trim().is_empty()
+        {
+            practice = Some(v.trim());
+            rest = after;
+            continue;
+        }
+        break;
+    }
+    if kind.is_some() || practice.is_some() {
+        rest = rest.strip_prefix('\r').unwrap_or(rest);
+        rest = rest.strip_prefix('\n').unwrap_or(rest);
+    }
+    (kind, practice, rest.trim())
+}
+
+/// Maps a schema-v3 report item's `(state, outcome)` back to the compat
+/// friction status string (`open`, `resolved`, `wontfix`, `duplicate`).
+pub(crate) fn report_compat_status(state: &str, outcome: &str) -> &'static str {
+    match state {
+        "done" => match outcome {
+            "wontfix" => "wontfix",
+            "duplicate" => "duplicate",
+            _ => "resolved",
+        },
+        "cancelled" => "wontfix",
+        _ => "open",
+    }
+}
+
+pub(crate) fn report_kind_and_practice(
+    body: &str,
+    meta: Option<&BTreeMap<String, serde_json::Value>>,
+) -> (String, String, String) {
+    let (body_kind, body_practice, detail) = parse_report_body_headers(body);
+    let meta_str = |k: &str| {
+        meta.and_then(|m| m.get(k))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let kind = meta_str("kind")
+        .or_else(|| meta_str("friction_kind"))
+        .or(body_kind)
+        .unwrap_or("other")
+        .to_string();
+    let practice = meta_str("practice_path")
+        .or(body_practice)
+        .unwrap_or("")
+        .to_string();
+    (kind, practice, detail.to_string())
+}
+
 pub(crate) fn collect_friction(store: &Store) -> Result<FrictionCounts> {
-    let all = store.list_friction(&FrictionFilter::default())?;
+    let all = store.list_task_items(&TaskItemFilter {
+        kind: "report".to_string(),
+        all: true,
+        ..Default::default()
+    })?;
+    let import_meta = store.list_report_import_meta().unwrap_or_default();
     let mut open_count: i64 = 0;
     let mut open_by_kind: BTreeMap<String, i64> = BTreeMap::new();
     let mut resolved_by_kind: BTreeMap<String, i64> = BTreeMap::new();
 
-    for f in all {
-        let kind = if f.kind.is_empty() {
-            "other".to_string()
-        } else {
-            f.kind
-        };
-        if friction_is_open(&f.status) {
-            open_count += 1;
-            *open_by_kind.entry(kind).or_insert(0) += 1;
-        } else if f.status == FRICTION_RESOLVED {
-            *resolved_by_kind.entry(kind).or_insert(0) += 1;
+    for r in all {
+        let (kind, _, _) = report_kind_and_practice(&r.body, import_meta.get(&r.id));
+        match report_compat_status(&r.state, &r.outcome) {
+            "open" => {
+                open_count += 1;
+                *open_by_kind.entry(kind).or_insert(0) += 1;
+            }
+            "resolved" => {
+                *resolved_by_kind.entry(kind).or_insert(0) += 1;
+            }
+            _ => {}
         }
     }
 

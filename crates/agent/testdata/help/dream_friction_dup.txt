@@ -1,11 +1,11 @@
-Dup closes an open or accepted entry as a duplicate of another entry on
-this host, whose votes then include its own (agent friction resolve --dup).
+Dup closes an open or active report as a duplicate of another report
+in the hub task store (agent friction resolve --dup).
 
 Usage:
   agent dream friction dup <id> <original-id> [flags]
 
 Examples:
-  agent dream friction dup 14 12
+  agent dream friction dup t302 t301
 
 Flags:
   -h, --help          help for dup

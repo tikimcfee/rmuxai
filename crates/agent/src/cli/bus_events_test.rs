@@ -59,6 +59,21 @@ fn test_store_changes_are_published() {
     env.ctx.base_cfg = Some(cfg.clone());
     env.ctx.set_cfg(cfg);
 
+    std::fs::create_dir_all(env.ctx.cfg().bus_dir()).unwrap();
+    super::bus_identity::save_bus_settings(
+        &env.ctx,
+        &super::bus_identity::BusSettings {
+            listen: "127.0.0.1:0".into(),
+            remote_ops: agent_bus::DEFAULT_REMOTE_OPS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            task_store: Some(true),
+            non_agent_namespaces: None,
+        },
+    )
+    .unwrap();
+
     let dials = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (dir, host, n) = (
         bus.dir.path().to_path_buf(),
@@ -77,7 +92,7 @@ fn test_store_changes_are_published() {
 
     run_recorded(&mut env, &["history"]);
     run_recorded(&mut env, &["statuses"]);
-    run_recorded(&mut env, &["friction", "list"]);
+    run_recorded(&mut env, &["roster", "list"]);
     assert_eq!(
         changed(&mut sub, Duration::from_millis(300)),
         Vec::<String>::new()
@@ -85,7 +100,13 @@ fn test_store_changes_are_published() {
     assert_eq!(
         dials.load(std::sync::atomic::Ordering::SeqCst),
         0,
-        "a read dialed the bus"
+        "a local read dialed the bus"
+    );
+
+    run_recorded(&mut env, &["friction", "list"]);
+    assert_eq!(
+        changed(&mut sub, Duration::from_millis(300)),
+        Vec::<String>::new()
     );
 
     run_recorded(
@@ -93,7 +114,7 @@ fn test_store_changes_are_published() {
         &["friction", "add", "events lack a kind", "--kind", "missing"],
     );
     let got = changed(&mut sub, Duration::from_secs(2));
-    assert_eq!(got, ["friction", "history"], "friction add");
+    assert_eq!(got, ["tasks", "history"], "friction add");
 
     run_recorded(&mut env, &["roster", "set", "sh/m", "--tasks", "edit"]);
     run_recorded(

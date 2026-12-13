@@ -86,6 +86,7 @@ pub fn def() -> Def {
             hint_def(&HINT_RESOLVE),
             hint_def(&HINT_READY),
             super::task_watch::watch_def(),
+            super::task_outbox::outbox_def(),
             artifacts_def(),
             export_def(),
             import_def(),

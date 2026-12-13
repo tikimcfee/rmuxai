@@ -41,6 +41,7 @@ Available Commands:
   ready          List open, unblocked, dependency-satisfied tasks ready to claim
   show           Show full detail for a task
   watch          Block until a task transitions (or stream transitions with --follow)
+  outbox         List waiting and refused entries in this host's local task outbox
   artifacts      List cleanup artifacts or mark one cleaned
   export         Export all tasks and decisions as JSONL
   import         Import tasks and decisions from a JSONL snapshot on the store host
