@@ -434,11 +434,24 @@ fn follow_until(
 /// The index watcher's work feed over control.sock: `All` once subscribed
 /// (the barrier), then each changed item's id, with no bus.sock dial; it
 /// returns when its `on` says stop.
+/// SIGINT's disposition now.
+fn sigint_handler() -> libc::sighandler_t {
+    // SAFETY: reads the disposition only (a null new action).
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGINT, std::ptr::null(), &mut old);
+        old.sa_sigaction
+    }
+}
+
 #[test]
 fn follow_task_changes_over_control_sock_names_each_changed_item() {
+    // No other test swaps signal handlers meanwhile.
+    let _guard = INTERRUPT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(h) = ControlTestHarness::start() else {
         return;
     };
+    let before = sigint_handler();
     let sock = control_socket_path(std::path::Path::new(&h.cfg.bus_dir()));
     let forbidden: crate::cli::root::BusConnector =
         Arc::new(|| anyhow::bail!("bus_connect forbidden when control.sock is up"));
@@ -449,6 +462,8 @@ fn follow_task_changes_over_control_sock_names_each_changed_item() {
         TaskChange::All,
         "subscribed"
     );
+    // The feed installs no signal handler: Ctrl-C still ends the watcher.
+    assert_eq!(sigint_handler(), before, "SIGINT's disposition is untouched");
     move_task(&h.svc, &t1, TaskState::Active);
     let mut seen = Vec::new();
     loop {
