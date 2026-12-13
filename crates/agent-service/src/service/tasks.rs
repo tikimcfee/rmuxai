@@ -500,11 +500,11 @@ impl AgentService {
         match req.action {
             TaskAction::Info => self.tasks_info(),
             TaskAction::Where { id } => self.tasks_where(&id),
-            TaskAction::Create(c) => self.tasks_create(caller, c),
+            TaskAction::Create(c) => self.tasks_create(caller, c).map_err(refusal),
             TaskAction::Claim(c) => self.tasks_claim(caller, c),
-            TaskAction::Update(u) => self.tasks_update(caller, *u),
+            TaskAction::Update(u) => self.tasks_update(caller, *u).map_err(refusal),
             TaskAction::Block(b) => self.tasks_block(caller, b),
-            TaskAction::Done(d) => self.tasks_done(caller, d),
+            TaskAction::Done(d) => self.tasks_done(caller, d).map_err(refusal),
             TaskAction::List(l) => self.tasks_list(l),
             TaskAction::Show { id } => self.tasks_show(&id),
             TaskAction::Artifacts(a) => self.tasks_artifacts(a),
@@ -536,7 +536,7 @@ impl AgentService {
             } => self.practice_proposal_answer(caller, id, &answer_action, &note, &commit),
             TaskAction::Vote(v) => self.tasks_vote(caller, v),
             TaskAction::OutboxApply(a) => self.tasks_outbox_apply(caller, a),
-            TaskAction::LandScan(req) => self.tasks_land_scan(caller, req),
+            TaskAction::LandScan(req) => self.tasks_land_scan(caller, req).map_err(refusal),
         }
     }
 
@@ -1257,7 +1257,9 @@ impl AgentService {
                     ctx.remove_dep(dep)?;
                 }
                 for r in &req.add_resolves {
-                    let rid = ctx.add_link(r, TaskLinkKind::Resolves.as_str())?;
+                    let Some(rid) = ctx.add_link(r, TaskLinkKind::Resolves.as_str())? else {
+                        continue;
+                    };
                     ctx.add_note(&NewTaskNote {
                         kind: TaskNoteKind::Note.as_str().into(),
                         author: author.clone(),
@@ -1768,6 +1770,7 @@ impl AgentService {
             check_passed,
             note_body,
             scan_source,
+            previous_tip: lc.previous_tip.trim().to_string(),
         })
     }
 
@@ -1827,8 +1830,7 @@ impl AgentService {
                     if !ctx.item.is_report() {
                         bail!("{short} is not a report: only a report closes as a duplicate");
                     }
-                    let rid = ctx.add_link(&duplicate_of, TaskLinkKind::Duplicate.as_str())?;
-                    let _ = rid;
+                    ctx.add_link(&duplicate_of, TaskLinkKind::Duplicate.as_str())?;
                 }
                 let mut meta = BTreeMap::new();
                 meta.insert("old_state".into(), serde_json::json!(old_state.as_str()));
@@ -2704,6 +2706,18 @@ fn clear_owner(item: &mut TaskItemRow) {
 /// answered for `action` (design S0 §3.1): store info and lookups, practice
 /// proposals and store config, whose shapes did not change. Everything that
 /// carries a task item or state is refused.
+/// Marks a write's error as the store's refusal ([`TaskRefused`], carried
+/// across the bus as `refused`) unless it is a failure a retry may get past:
+/// a storage or I/O error, or a version conflict. Land-check withholds its
+/// scan tip on anything not refused (design S0 §9).
+fn refusal(err: anyhow::Error) -> anyhow::Error {
+    if agent_store::task_items::is_retryable_store_error(&err) {
+        err
+    } else {
+        anyhow::Error::new(agent_bus::TaskRefused(format!("{err:#}")))
+    }
+}
+
 pub fn answered_for_pre_v3_client(action: &TaskAction) -> bool {
     matches!(
         action,
@@ -2816,6 +2830,8 @@ struct VerifiedLanding {
     note_body: String,
     /// Source whose scanned tip this landing records (`published_tip`).
     scan_source: String,
+    /// The scanned tip the run started from.
+    previous_tip: String,
 }
 
 /// Stamps a verified landing on `ctx.item`: `landed_rev`, the head refs
@@ -2853,7 +2869,12 @@ fn apply_landing(
         serde_json::json!(if land.check_passed { "passed" } else { "none" }),
     );
     if !land.scan_source.is_empty() {
-        ctx.set_land_scan(&land.scan_source, &land.published_tip, &land.source_url)?;
+        ctx.set_land_scan(
+            &land.scan_source,
+            &land.published_tip,
+            &land.source_url,
+            &land.previous_tip,
+        )?;
     }
     Ok(())
 }
@@ -2978,7 +2999,8 @@ impl AgentService {
         }
         let tip = validate_revision(&req.published_tip)?;
         self.check_land_url(&format!("recording the scan of {source}"), source, url)?;
-        self.storage.record_land_scan(source, &tip, url)?;
+        self.storage
+            .record_land_scan(source, &tip, url, req.previous_tip.trim())?;
         self.tasks_config_show()
     }
 }

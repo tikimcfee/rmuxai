@@ -266,8 +266,13 @@ pub(crate) fn is_short_task_id(s: &str) -> bool {
     !seq.is_empty()
         && seq.bytes().all(|b| b.is_ascii_digit())
         && !seq.starts_with('0')
-        && seq.len() <= 18
+        && seq
+            .parse::<i64>()
+            .is_ok_and(|n| (1..=MAX_SHORT_TASK_SEQ).contains(&n))
 }
+
+/// The largest sequence number a short id may carry.
+const MAX_SHORT_TASK_SEQ: i64 = 1_000_000_000;
 
 /// The ids in `action` a person or agent types (the item, and the items an
 /// update or create names), for short-id expansion.
@@ -279,6 +284,7 @@ fn action_ids_mut(action: &mut TaskAction) -> Vec<&mut String> {
         TaskAction::Done(r) => vec![&mut r.id, &mut r.duplicate_of],
         TaskAction::Vote(r) => vec![&mut r.id],
         TaskAction::Artifacts(r) => vec![&mut r.item_id],
+        TaskAction::List(r) => vec![&mut r.parent_id],
         TaskAction::RecordCheck(r) => vec![&mut r.item_id],
         TaskAction::RecordInstall(r) => vec![&mut r.item_id],
         TaskAction::Update(r) => {
@@ -357,10 +363,12 @@ pub(crate) fn is_task_not_found(err: &anyhow::Error, task_id: &str) -> bool {
     }) {
         return true;
     }
+    // Over the bus, or as a write's refusal, only the text says which.
     let want = format!("task {:?} not found", task_id.trim());
-    err.chain()
-        .any(|e| e.downcast_ref::<agent_bus::RemoteError>().is_some())
-        && format!("{err:#}").contains(&want)
+    err.chain().any(|e| {
+        e.downcast_ref::<agent_bus::RemoteError>().is_some()
+            || e.downcast_ref::<agent_bus::TaskRefused>().is_some()
+    }) && format!("{err:#}").contains(&want)
 }
 
 /// Connects to the local bus for `OP_TASKS`, turning `ErrNoBus` into a clear,
@@ -1032,6 +1040,38 @@ pub(crate) fn call_task_list_with_stores_live_as(
     timeout: Duration,
     live_bus: Option<TaskBusContext<'_>>,
 ) -> anyhow::Result<(Vec<String>, Vec<TaskItem>)> {
+    // `--parent t5`: the one store's item.
+    let mut action = TaskAction::List(req);
+    expand_short_ids(None, &mut action, || {
+        if !store_flag.trim().is_empty() {
+            return vec![canonical_host(ctx, store_flag.trim())];
+        }
+        let mut hosts = Vec::new();
+        match live_bus {
+            Some(bus) => {
+                if bus.serves_tasks {
+                    hosts.push(bus.own_host.to_string());
+                }
+                if let Ok(stores) = agent_bus::task_store_hosts_ctx(bus.nc, bus.bus_ctx) {
+                    hosts.extend(stores);
+                }
+            }
+            None => {
+                if local_holds_task_store(ctx) {
+                    hosts.push(local_verified_host(ctx));
+                }
+                if let Ok(nc) = ctx.bus_connect()
+                    && let Ok(stores) = agent_bus::task_store_hosts(&nc)
+                {
+                    hosts.extend(stores);
+                }
+            }
+        }
+        hosts
+    })?;
+    let TaskAction::List(req) = action else {
+        unreachable!("a list action stays a list action")
+    };
     if let Some(bus) = live_bus
         && store_flag.trim().is_empty()
     {

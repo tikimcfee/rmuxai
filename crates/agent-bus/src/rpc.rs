@@ -762,11 +762,16 @@ fn run_tasks(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Opti
         Err(e) => {
             // A pre-v3 client's removed action or state fails to decode: it
             // gets the upgrade text, not a decode error (design S0 §3.1).
+            // Only a JSON object can be an older client's request.
             let schema = serde_json::from_slice::<serde_json::Value>(data)
                 .ok()
-                .and_then(|v| v.get("schema").and_then(serde_json::Value::as_u64))
-                .unwrap_or(0);
-            if schema < u64::from(crate::TASK_CLIENT_SCHEMA) {
+                .filter(serde_json::Value::is_object)
+                .map(|v| {
+                    v.get("schema")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0)
+                });
+            if schema.is_some_and(|s| s < u64::from(crate::TASK_CLIENT_SCHEMA)) {
                 let host = match h.tasks(ctx, TaskRequest::new(crate::TaskAction::Info)) {
                     Ok(TaskReply::Info(i)) if !i.store_host.is_empty() => i.store_host,
                     _ => "this hub".to_string(),
@@ -1480,6 +1485,7 @@ pub fn serve_rpc<S: AsRef<str>>(
                         RPCResponse {
                             error: format!("{e:#}"),
                             data: None,
+                            refused: false,
                         },
                     );
                     return;
@@ -1508,6 +1514,7 @@ pub fn serve_rpc<S: AsRef<str>>(
                     RPCResponse {
                         error: String::new(),
                         data,
+                        refused: false,
                     },
                 );
                 return;
@@ -1529,6 +1536,7 @@ pub fn serve_rpc<S: AsRef<str>>(
                         RPCResponse {
                             error: format!("busy: {max} {what}requests already in flight"),
                             data: None,
+                            refused: false,
                         },
                     );
                     return;
@@ -1625,14 +1633,17 @@ fn serve_one(
         Ok(Ok(raw)) => RPCResponse {
             error: String::new(),
             data: raw,
+            refused: false,
         },
         Ok(Err(err)) => RPCResponse {
             error: format!("{err:#}"),
+            refused: crate::is_refused(&err),
             data: None,
         },
         Err(payload) => RPCResponse {
             error: format!("internal error in {op}: {}", panic_message(&*payload)),
             data: None,
+            refused: false,
         },
     }
 }
@@ -1982,6 +1993,12 @@ mod tests {
                 String::from_utf8_lossy(raw)
             );
         }
+        // Not JSON at all: a decode error, not an older client.
+        let err = run_tasks(&ctx, &InfoHandler, b"not json").unwrap_err();
+        assert!(
+            format!("{err:#}").starts_with("malformed tasks request"),
+            "{err:#}"
+        );
         // A v3 client's malformed request is still a decode error.
         let err = run_tasks(&ctx, &InfoHandler, br#"{"action":"ready","schema":3}"#).unwrap_err();
         assert!(

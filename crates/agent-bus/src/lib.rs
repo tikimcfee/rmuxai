@@ -32,7 +32,8 @@ pub use client::{
     Msg, NoRespondersError, QueryableMatchWatch, RESTART_EXIT_WAIT_TIMEOUT,
     RESTART_PID_REAP_TIMEOUT, RPCClient, RemoteError, RpcClient, SPAWN_TIMEOUT, STAGE_TIMEOUT,
     SubscribeKey, Subscription, TimeoutError, clean_transcript_stream_frame, connect_local,
-    connect_local_timeout, is_no_responders, is_timeout, is_unanswered, restart_rpc_timeout,
+    connect_local_timeout, is_no_responders, is_refused, is_timeout, is_unanswered,
+    restart_rpc_timeout,
 };
 pub use client_focus::{
     CLIENT_FOCUS_TIMEOUT, ClientFocus, ClientFocusSubscription, decode_client_focus,

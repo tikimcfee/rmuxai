@@ -15,6 +15,11 @@ pub struct RPCResponse {
         skip_serializing_if = "String::is_empty"
     )]
     pub error: String,
+    /// The op refused the request itself (a typed refusal it can never
+    /// accept as sent), as opposed to failing for now: callers may retry only
+    /// what is not refused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refused: bool,
     #[serde(
         default,
         deserialize_with = "raw_value_present",

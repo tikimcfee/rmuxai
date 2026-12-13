@@ -1155,6 +1155,7 @@ fn test_rpc_never_falls_back_to_the_legacy_key() {
             .unwrap();
             let resp = RPCResponse {
                 error: String::new(),
+                refused: false,
                 data: Some(data),
             };
             let _ = m.respond(serde_json::to_vec(&resp).unwrap());

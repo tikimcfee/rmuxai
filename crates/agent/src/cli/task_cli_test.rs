@@ -7481,7 +7481,7 @@ struct LandEnv {
     _tmp: tempfile::TempDir,
     bare: PathBuf,
     work: PathBuf,
-    _vars: agent_termd::testing::EnvGuard,
+    vars: agent_termd::testing::EnvGuard,
 }
 
 impl LandEnv {
@@ -7497,7 +7497,7 @@ impl LandEnv {
             _tmp: tmp,
             bare,
             work,
-            _vars: vars,
+            vars,
         };
         let (first, _) = le.land();
         assert_eq!(
@@ -7755,7 +7755,7 @@ fn land_check_scan_range_advances_follows_a_rewound_line_and_refuses_a_checkout_
     assert_eq!(
         format!("{err:#}"),
         format!(
-            "this checkout is behind the last scan of rmuxai ({}): fetch first",
+            "this checkout is behind the last scan of rmuxai ({}): fetch first, or if the line was rewound, have a person run agent task land-check --source rmuxai --rescan-from <rev>",
             &c3[..12]
         )
     );
@@ -7922,5 +7922,174 @@ fn trailer_ids_expand_short_ids_against_the_store_host_and_need_every_token_an_i
     assert!(
         trailer_task_ids("t12", "").is_err(),
         "no store host, no expansion"
+    );
+}
+
+#[test]
+fn land_check_lands_a_no_source_or_other_source_task_as_the_last_write() {
+    let le = LandEnv::new();
+    // A task with no source, landing alone (the run's last write).
+    let no_source: TaskItem = serde_json::from_str(
+        &run_cli(
+            &le.env,
+            &["task", "create", "no source", "--json"],
+            Some(true),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let c1 = le.publish(&format!("fix\n\nTask: {}", short(&no_source.id)));
+    let (s, _) = le.land();
+    assert_eq!(landed_ids(&s), vec![no_source.id.clone()], "{s}");
+    assert_eq!(s["scan_recorded"], true, "{s}");
+    assert_eq!(le.item(&no_source.id).landed_rev, c1);
+
+    // A task of another source, the same way.
+    let other: TaskItem = serde_json::from_str(
+        &run_cli(
+            &le.env,
+            &[
+                "task",
+                "create",
+                "other source",
+                "--source",
+                "glyph3d-rs",
+                "--json",
+            ],
+            Some(true),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let c2 = le.publish(&format!("fix it\n\nTask: {}", short(&other.id)));
+    let (s, _) = le.land();
+    assert_eq!(landed_ids(&s), vec![other.id.clone()], "{s}");
+    assert_eq!(s["scan_recorded"], true, "{s}");
+    assert_eq!(le.item(&other.id).landed_rev, c2);
+    let (s, _) = le.land();
+    assert_eq!(s["scanned"], 0, "the tip moved past both: {s}");
+}
+
+#[test]
+fn land_check_withholds_the_tip_and_the_batch_record_on_a_failure_a_rerun_gets_past() {
+    let le = LandEnv::new();
+    let t = le.create("fix", &[]);
+    let r = le.report("the report both commits name");
+    // The task's landing closes the report it resolves; the report's own
+    // `Resolves:` landing then meets a newer version: a conflict, which a
+    // rerun gets past.
+    le.publish(&format!("close it\n\nResolves: {}", short(&r)));
+    le.publish("chore: untracked");
+    le.publish(&format!(
+        "fix\n\nTask: {}\nResolves: {}",
+        short(&t),
+        short(&r)
+    ));
+    let (s, err) = le.land();
+    assert_eq!(s["scan_recorded"], false, "{s}");
+    assert!(
+        s["untracked"]["recorded_on"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty(),
+        "{s}"
+    );
+    assert!(
+        le.batch_records().is_empty(),
+        "no record while the tip waits"
+    );
+    assert!(err.contains("1 untracked commit(s) not recorded"), "{err}");
+    assert_eq!(le.item(&t).state, TaskState::Done);
+    assert_eq!(le.item(&r).state, TaskState::Done);
+
+    // The rerun records the commit once and moves the tip.
+    let (s, _) = le.land();
+    assert_eq!(s["scan_recorded"], true, "{s}");
+    assert_eq!(le.batch_records().len(), 1);
+    let (s, _) = le.land();
+    assert_eq!(s["scanned"], 0, "{s}");
+    assert_eq!(le.batch_records().len(), 1);
+}
+
+#[test]
+fn land_check_a_pure_rewind_is_refused_until_a_person_rescans_from_a_revision() {
+    let mut le = LandEnv::new();
+    le.create("keeps the source open", &[]);
+    let tip0 = run_git(&le.work, &["rev-parse", "HEAD"]);
+    le.publish("chore: dropped later");
+    let (s, _) = le.land();
+    assert_eq!(s["scan_recorded"], true, "{s}");
+
+    // The line goes back to tip0 with nothing new on it.
+    run_git(&le.work, &["reset", "--hard", &tip0]);
+    run_git(&le.work, &["push", "-f", "origin", "HEAD:main"]);
+    run_git(&le.work, &["fetch", "origin"]);
+    let err = le.land_in(&le.work).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("if the line was rewound, have a person run"),
+        "{err:#}"
+    );
+    let rescan = |env: &TestEnv, tty: bool| {
+        run_cli(
+            env,
+            &[
+                "task",
+                "land-check",
+                "--source",
+                "rmuxai",
+                "--dir",
+                le.work.to_str().unwrap(),
+                "--rescan-from",
+                &tip0,
+                "--json",
+            ],
+            Some(tty),
+            None,
+        )
+    };
+    // Not for agents.
+    le.vars.set("AGENT_NAME", "worker");
+    let err = rescan(&le.env, false).unwrap_err();
+    assert!(format!("{err:#}").contains("refused for agents"), "{err:#}");
+    le.vars.remove("AGENT_NAME");
+    let s: serde_json::Value = serde_json::from_str(&rescan(&le.env, true).unwrap()).unwrap();
+    assert_eq!(s["scan_recorded"], true, "{s}");
+    assert_eq!(s["scanned"], 0, "{s}");
+    let (s, _) = le.land();
+    assert_eq!(
+        s["scanned"], 0,
+        "the recorded tip is the rewound line's: {s}"
+    );
+}
+
+#[test]
+fn task_list_parent_takes_a_short_id() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.set("AGENT_NAME", "worker");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+    run_cli(&env, &["task", "create", "parent"], Some(false), None).unwrap();
+    run_cli(
+        &env,
+        &["task", "create", "child", "--parent", "t1"],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    let out = run_cli(
+        &env,
+        &["task", "list", "--parent", "t1", "--json"],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    let items: Vec<TaskItem> = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+        ["hub-t2"],
+        "{out}"
     );
 }

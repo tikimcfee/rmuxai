@@ -137,6 +137,9 @@ pub struct RemoteError {
     pub host: String,
     pub op: String,
     pub msg: String,
+    /// The op refused the request itself ([`crate::TaskRefused`] on the
+    /// serving side), so a retry cannot succeed.
+    pub refused: bool,
 }
 
 /// Returned when no bus answered a request for `host` and `op`: nothing serves
@@ -209,6 +212,15 @@ pub fn is_timeout(err: &anyhow::Error) -> bool {
 /// or its bus doesn't serve the op.
 pub fn is_unanswered(err: &anyhow::Error) -> bool {
     is_no_responders(err) || is_timeout(err)
+}
+
+/// Whether `err` is a task store's typed refusal: [`crate::TaskRefused`] in
+/// this process, or a remote reply marked `refused`.
+pub fn is_refused(err: &anyhow::Error) -> bool {
+    err.chain().any(|e| {
+        e.downcast_ref::<crate::TaskRefused>().is_some()
+            || e.downcast_ref::<RemoteError>().is_some_and(|r| r.refused)
+    })
 }
 
 /// A message on the bus: an event, a reply, or a query to answer (from
@@ -2129,6 +2141,7 @@ impl RpcClient {
                 host: host.to_string(),
                 op: op.to_string(),
                 msg: clean(&resp.error),
+                refused: resp.refused,
             }
             .into());
         }
