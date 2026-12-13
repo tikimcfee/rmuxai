@@ -1136,13 +1136,12 @@ impl Model {
             }
             let shown_unreachable = self.view.hosts.iter().any(|v| v.host == *h && !v.reachable);
             let shown_live = self.view.hosts.iter().any(|v| v.host == *h && v.reachable);
-            for fs in [Slice::Tasks] {
-                let fs_just_read = is_all_slices(just_read) || just_read.contains(&fs);
-                if shown_unreachable
-                    || (!fs_just_read && (!shown_live || (had_view && !was_live_hosts.contains(h))))
-                {
-                    need.insert(fs);
-                }
+            let fs = Slice::Tasks;
+            let fs_just_read = is_all_slices(just_read) || just_read.contains(&fs);
+            if shown_unreachable
+                || (!fs_just_read && (!shown_live || (had_view && !was_live_hosts.contains(h))))
+            {
+                need.insert(fs);
             }
         }
         need.into_iter()
@@ -2774,17 +2773,33 @@ impl Model {
         self.action(commands::task_release(&self.view, i, note))
     }
 
-    pub fn update_task_state(&mut self, target: &str, note: &str) -> Effect {
+    pub fn done_task_offer(&self, resolution: &str) -> Offer {
+        match self.task() {
+            Some(i) => commands::task_done(&self.view, i, resolution),
+            None => Offer::Off("select a task".to_string()),
+        }
+    }
+
+    pub fn done_task(&mut self, resolution: &str) -> Effect {
+        let Some(i) = self.task() else {
+            return Effect::None;
+        };
+        self.action(commands::task_done(&self.view, i, resolution))
+    }
+
+    pub fn update_task_state(&mut self, target: &str, resolution: &str, note: &str) -> Effect {
         let Some(i) = self.task() else {
             return Effect::None;
         };
         if target.trim() == "cancelled"
-            && let Some(c) = commands::task_cancel_confirm(&self.view, i, note)
+            && let Some(c) = commands::task_cancel_confirm(&self.view, i, resolution)
         {
             self.dialog = Some(Dialog::Confirm(c));
             return Effect::None;
         }
-        self.action(commands::task_update_state(&self.view, i, target, note))
+        self.action(commands::task_update_state(
+            &self.view, i, target, resolution, note,
+        ))
     }
 
     pub fn block_task_offer(&self, reason: &str) -> Offer {
@@ -2816,27 +2831,18 @@ impl Model {
         friction::find(&self.view, self.selected_friction.as_ref()?)
     }
 
-    pub fn resolve_offer(&self, note: &str) -> Offer {
+    pub fn resolve_offer(&self, resolution: &str) -> Offer {
         match self.friction() {
-            Some((h, i)) => commands::friction_resolve(&self.view, h, i, note),
+            Some((h, i)) => commands::friction_resolve(&self.view, h, i, resolution),
             None => Offer::Off("select an entry".to_string()),
         }
     }
 
-    pub fn resolve(&mut self, note: &str) -> Effect {
+    pub fn resolve(&mut self, resolution: &str) -> Effect {
         let Some((h, i)) = self.friction() else {
             return Effect::None;
         };
-        match commands::friction_resolve(&self.view, h, i, note) {
-            Offer::Ready(c) => match commands::friction_confirm(&self.view, h, i, c.clone()) {
-                Some(q) => {
-                    self.dialog = Some(Dialog::Confirm(q));
-                    Effect::None
-                }
-                None => self.action(Offer::Ready(c)),
-            },
-            off => self.action(off),
-        }
+        self.action(commands::friction_resolve(&self.view, h, i, resolution))
     }
 
     // --- history ---------------------------------------------------------------------
@@ -4721,7 +4727,7 @@ mod tests {
     }
 
     #[test]
-    fn friction_resolve_with_links_asks() {
+    fn friction_resolve_runs_report_done_over_tasks() {
         let mut m = model();
         let i = m
             .friction_lines
@@ -4730,8 +4736,17 @@ mod tests {
             .unwrap();
         m.select_friction_line(i);
         assert!(m.resolve_offer("").why_off().is_some());
-        assert_eq!(m.resolve("fixed"), Effect::None);
-        assert!(matches!(m.dialog, Some(Dialog::Confirm(_))));
+        let Effect::Run(job) = m.resolve("fixed in abc") else {
+            panic!("expected Run effect for friction resolve");
+        };
+        assert_eq!(
+            job.command.line(),
+            "agent friction resolve '--resolution=fixed in abc' -- hub-t134"
+        );
+        assert_eq!(
+            job.command.action().unwrap().to_rpc().unwrap().op,
+            agent_wire::OP_TASKS
+        );
     }
 
     #[test]
@@ -4804,7 +4819,7 @@ mod tests {
             .find(|t| t.id == "hub-t2")
             .unwrap()
             .clone();
-        updated_t2.state = "in_progress".into();
+        updated_t2.state = "active".into();
         updated_t2.owner = "builder@hub".into();
         updated_t2.version += 1;
         let detail = TaskDetail {
@@ -4831,7 +4846,7 @@ mod tests {
             "other tasks untouched"
         );
         let t2 = m.view.tasks.iter().find(|t| t.id == "hub-t2").unwrap();
-        assert_eq!(t2.state, "in_progress");
+        assert_eq!(t2.state, "active");
         assert_eq!(t2.owner, "builder@hub");
         assert_eq!(
             m.task_details.get("hub-t2").unwrap().notes[0].body,
@@ -5064,18 +5079,21 @@ mod tests {
         let _ = m.finished(job.clone(), ok(&job.command, "blocked"));
         m.dismiss();
 
-        // Cancel asks for confirmation first.
-        assert_eq!(m.update_task_state("cancelled", "superseded"), Effect::None);
+        // Cancel asks for confirmation first (requires resolution).
+        assert_eq!(
+            m.update_task_state("cancelled", "superseded", ""),
+            Effect::None
+        );
         let Some(Dialog::Confirm(c)) = &m.dialog else {
             panic!("expected cancel confirm");
         };
         assert_eq!(
             c.command.line(),
-            "agent task update --state=cancelled --note=superseded -- hub-t3"
+            "agent task update --state=cancelled --resolution=superseded -- hub-t3"
         );
         m.dismiss();
 
-        // Selecting in_progress task hub-t1 allows release and review update.
+        // Selecting active task hub-t1 allows release and done (with resolution).
         let t1_line = m
             .task_lines
             .iter()
@@ -5091,14 +5109,14 @@ mod tests {
         let _ = m.finished(job.clone(), ok(&job.command, "released"));
         m.dismiss();
 
-        let Effect::Run(job) = m.update_task_state("review", "ready") else {
-            panic!("expected review state update");
+        let Effect::Run(job) = m.done_task("shipped in abc") else {
+            panic!("expected done task job");
         };
         assert_eq!(
             job.command.line(),
-            "agent task update --state=review --note=ready -- hub-t1"
+            "agent task done '--resolution=shipped in abc' -- hub-t1"
         );
-        let _ = m.finished(job.clone(), ok(&job.command, "updated"));
+        let _ = m.finished(job.clone(), ok(&job.command, "done"));
         m.dismiss();
     }
 

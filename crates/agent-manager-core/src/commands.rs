@@ -5,17 +5,22 @@ use std::fmt;
 
 use agent_manage::{AgentRow, SessionState, View};
 use agent_wire::{
-    CleanupRequest, ControlOp, FrictionResolveRequest, LogsRequest, ManageBackupRequest,
-    ManagePruneRequest, ManageTrackRequest, ManageUntrackRequest, OP_CLEANUP, OP_FRICTION_RESOLVE,
-    OP_LOGS, OP_MANAGE_BACKUP, OP_MANAGE_PRUNE, OP_MANAGE_TRACK, OP_MANAGE_UNTRACK,
-    OP_PRACTICE_EDIT, OP_PRACTICE_PROPOSAL_ANSWER, OP_PRACTICE_PROPOSE, OP_RESPOND, OP_RESUME,
-    OP_REVIVE, OP_SPAWN, OP_TASKS, PROPOSAL_ACTION_ACCEPT, PROPOSAL_ACTION_COMMENT,
-    PROPOSAL_ACTION_DECLINE, PROPOSAL_ACTION_WITHDRAW, PracticeEditRequest,
-    PracticeProposalAnswerRequest, PracticeProposeRequest, RESPONSE_APPROVE,
-    RESPONSE_APPROVE_ALWAYS, RESPONSE_DELIVER, RESPONSE_DENY, RespondRequest, ResumeRequest,
-    ReviveRequest, SpawnRequest, TaskAction, TaskBlockRequest, TaskClaimRequest, TaskDoneRequest,
-    TaskRequest, TaskState, TaskUpdateRequest, validate_host,
+    CleanupRequest, ControlOp, LogsRequest, ManageBackupRequest, ManagePruneRequest,
+    ManageTrackRequest, ManageUntrackRequest, OP_CLEANUP, OP_LOGS, OP_MANAGE_BACKUP,
+    OP_MANAGE_PRUNE, OP_MANAGE_TRACK, OP_MANAGE_UNTRACK, OP_PRACTICE_EDIT,
+    OP_PRACTICE_PROPOSAL_ANSWER, OP_PRACTICE_PROPOSE, OP_RESPOND, OP_RESUME, OP_REVIVE, OP_SPAWN,
+    OP_TASKS, PROPOSAL_ACTION_ACCEPT, PROPOSAL_ACTION_COMMENT, PROPOSAL_ACTION_DECLINE,
+    PROPOSAL_ACTION_WITHDRAW, PracticeEditRequest, PracticeProposalAnswerRequest,
+    PracticeProposeRequest, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DELIVER,
+    RESPONSE_DENY, RespondRequest, ResumeRequest, ReviveRequest, SpawnRequest, TaskAction,
+    TaskBlockRequest, TaskClaimRequest, TaskDoneRequest, TaskRequest, TaskState, TaskUpdateRequest,
+    validate_host,
 };
+
+/// Maximum resolution length enforced by schema v3 closing rules.
+pub const MAX_RESOLUTION_CHARS: usize = 2_000;
+
+const V3_STATE_HINT: &str = "states are open, active, blocked, done, cancelled; checks, landings and installs are badges now (agent run --task, land-check)";
 
 use crate::history::command_line;
 use crate::is_local;
@@ -114,6 +119,34 @@ fn encode_payload<T: serde::Serialize>(
         .map_err(|e| ActionRpcError::InvalidField(format!("encoding {what} payload: {e}")))
 }
 
+fn validate_resolution<'a>(raw: &'a str, empty_msg: &str) -> Result<&'a str, ActionRpcError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ActionRpcError::InvalidField(empty_msg.to_string()));
+    }
+    if trimmed.chars().count() > MAX_RESOLUTION_CHARS {
+        return Err(ActionRpcError::InvalidField(format!(
+            "resolution must be at most {MAX_RESOLUTION_CHARS} characters"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn validate_v3_state(raw: &str) -> Result<TaskState, ActionRpcError> {
+    let s = raw.trim();
+    match s {
+        "in_progress" => Err(ActionRpcError::InvalidField(
+            "use active (in_progress was renamed to active in schema v3)".to_string(),
+        )),
+        "review" | "green" | "landed" | "installed" => {
+            Err(ActionRpcError::InvalidField(V3_STATE_HINT.to_string()))
+        }
+        _ => s
+            .parse()
+            .map_err(|e: agent_wire::WireError| ActionRpcError::InvalidField(e.0)),
+    }
+}
+
 /// A typed manager action carried alongside CLI [`Command::args`] on every offer and
 /// confirmation produced by [`crate::commands`], so RPC consumers can dispatch without
 /// reparsing argv while CLI consumers keep reading [`Command::args`].
@@ -144,10 +177,8 @@ pub enum Action {
     Untrack { keys: Vec<String>, force: bool },
     /// `agent manage track <keys...>` (local host only).
     Track { keys: Vec<String> },
-    /// `agent friction resolve <id> --note <note>` (local host only).
-    FrictionResolve { id: i64, note: String },
-    /// `agent friction resolve <id> --linked` (local host only).
-    FrictionResolveLinked { id: i64 },
+    /// `agent friction resolve --resolution=<resolution> -- <id>` (hub report done over `OP_TASKS`).
+    FrictionResolve { id: String, resolution: String },
     /// `agent manage backup` (local host only).
     Backup,
     /// `agent manage prune --older-than <days>d [--dry-run]` (local host only).
@@ -161,12 +192,13 @@ pub enum Action {
     TaskRelease { id: String, note: Option<String> },
     /// `agent task update --unblock [--note=<note>] -- <id>`.
     TaskUnblock { id: String, note: Option<String> },
-    /// `agent task done [--note=<note>] -- <id>`.
-    TaskDone { id: String, note: Option<String> },
-    /// `agent task update --state=<state> [--note=<note>] -- <id>`.
+    /// `agent task done --resolution=<resolution> -- <id>`.
+    TaskDone { id: String, resolution: String },
+    /// `agent task update --state=<state> [--resolution=<resolution>] [--note=<note>] -- <id>`.
     TaskUpdateState {
         id: String,
         state: String,
+        resolution: Option<String>,
         note: Option<String>,
     },
     /// `agent task update --note=<note> -- <id>` (note-only update, no state change).
@@ -261,18 +293,12 @@ impl Action {
                 args.extend(keys.iter().cloned());
                 args
             }
-            Action::FrictionResolve { id, note } => vec![
+            Action::FrictionResolve { id, resolution } => vec![
                 "friction".to_string(),
                 "resolve".to_string(),
-                id.to_string(),
-                "--note".to_string(),
-                note.clone(),
-            ],
-            Action::FrictionResolveLinked { id } => vec![
-                "friction".to_string(),
-                "resolve".to_string(),
-                id.to_string(),
-                "--linked".to_string(),
+                format!("--resolution={resolution}"),
+                "--".to_string(),
+                id.clone(),
             ],
             Action::Backup => vec!["manage".to_string(), "backup".to_string()],
             Action::Prune { days, dry_run } => {
@@ -322,21 +348,27 @@ impl Action {
                 args.push(id.clone());
                 args
             }
-            Action::TaskDone { id, note } => {
-                let mut args = vec!["task".to_string(), "done".to_string()];
-                if let Some(note) = note {
-                    args.push(format!("--note={note}"));
-                }
-                args.push("--".to_string());
-                args.push(id.clone());
-                args
-            }
-            Action::TaskUpdateState { id, state, note } => {
+            Action::TaskDone { id, resolution } => vec![
+                "task".to_string(),
+                "done".to_string(),
+                format!("--resolution={resolution}"),
+                "--".to_string(),
+                id.clone(),
+            ],
+            Action::TaskUpdateState {
+                id,
+                state,
+                resolution,
+                note,
+            } => {
                 let mut args = vec![
                     "task".to_string(),
                     "update".to_string(),
                     format!("--state={state}"),
                 ];
+                if let Some(resolution) = resolution {
+                    args.push(format!("--resolution={resolution}"));
+                }
                 if let Some(note) = note {
                     args.push(format!("--note={note}"));
                 }
@@ -571,31 +603,68 @@ impl Action {
                     }))),
                 )?,
             }),
-            Action::TaskDone { id, note } => Ok(ActionRpc {
-                op: OP_TASKS,
-                target: RpcTarget::Tasks,
-                payload: encode_payload(
-                    OP_TASKS,
-                    &TaskRequest::new(TaskAction::Done(TaskDoneRequest {
-                        id: id.clone(),
-                        note: note.clone().unwrap_or_default(),
-                        force_reason: String::new(),
-                        ..Default::default()
-                    })),
-                )?,
-            }),
-            Action::TaskUpdateState { id, state, note } => {
-                let parsed: TaskState = state
-                    .parse()
-                    .map_err(|e: agent_wire::WireError| ActionRpcError::InvalidField(e.0))?;
+            Action::TaskDone { id, resolution } => {
+                let id = id.trim();
+                if id.is_empty() {
+                    return Err(ActionRpcError::InvalidField(
+                        "task id must not be empty".to_string(),
+                    ));
+                }
+                let resolution = validate_resolution(
+                    resolution,
+                    "done needs a resolution (what changed, and the rev or file)",
+                )?;
+                Ok(ActionRpc {
+                    op: OP_TASKS,
+                    target: RpcTarget::Tasks,
+                    payload: encode_payload(
+                        OP_TASKS,
+                        &TaskRequest::new(TaskAction::Done(TaskDoneRequest {
+                            id: id.to_string(),
+                            resolution: resolution.to_string(),
+                            ..Default::default()
+                        })),
+                    )?,
+                })
+            }
+            Action::TaskUpdateState {
+                id,
+                state,
+                resolution,
+                note,
+            } => {
+                let id = id.trim();
+                if id.is_empty() {
+                    return Err(ActionRpcError::InvalidField(
+                        "task id must not be empty".to_string(),
+                    ));
+                }
+                let parsed = validate_v3_state(state)?;
+                let validated_resolution = if parsed.is_terminal() {
+                    let raw = resolution.as_deref().unwrap_or("");
+                    Some(
+                        validate_resolution(raw, &format!("{parsed} needs a resolution"))?
+                            .to_string(),
+                    )
+                } else if let Some(raw) = resolution.as_deref() {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(validate_resolution(trimmed, "")?.to_string())
+                    }
+                } else {
+                    None
+                };
                 Ok(ActionRpc {
                     op: OP_TASKS,
                     target: RpcTarget::Tasks,
                     payload: encode_payload(
                         OP_TASKS,
                         &TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
-                            id: id.clone(),
+                            id: id.to_string(),
                             state: Some(parsed),
+                            resolution: validated_resolution,
                             note: note.clone().unwrap_or_default(),
                             ..Default::default()
                         }))),
@@ -633,51 +702,25 @@ impl Action {
                     })),
                 )?,
             }),
-            Action::FrictionResolve { id, note } => {
-                if *id < 1 {
-                    return Err(ActionRpcError::InvalidField(format!(
-                        "invalid friction id {id}: expected >= 1"
-                    )));
-                }
-                let trimmed = note.trim();
-                if trimmed.is_empty() {
+            Action::FrictionResolve { id, resolution } => {
+                let id = id.trim();
+                if id.is_empty() {
                     return Err(ActionRpcError::InvalidField(
-                        "friction resolve note must not be empty".to_string(),
+                        "friction resolve requires a non-empty hub item id".to_string(),
                     ));
                 }
+                let resolution =
+                    validate_resolution(resolution, "friction resolve requires a resolution")?;
                 Ok(ActionRpc {
-                    op: OP_FRICTION_RESOLVE,
-                    target: RpcTarget::Local,
+                    op: OP_TASKS,
+                    target: RpcTarget::Tasks,
                     payload: encode_payload(
-                        OP_FRICTION_RESOLVE,
-                        &FrictionResolveRequest {
-                            id: *id,
-                            note: trimmed.to_string(),
-                            wontfix: false,
-                            only: false,
-                            linked: false,
-                        },
-                    )?,
-                })
-            }
-            Action::FrictionResolveLinked { id } => {
-                if *id < 1 {
-                    return Err(ActionRpcError::InvalidField(format!(
-                        "invalid friction id {id}: expected >= 1"
-                    )));
-                }
-                Ok(ActionRpc {
-                    op: OP_FRICTION_RESOLVE,
-                    target: RpcTarget::Local,
-                    payload: encode_payload(
-                        OP_FRICTION_RESOLVE,
-                        &FrictionResolveRequest {
-                            id: *id,
-                            note: String::new(),
-                            wontfix: false,
-                            only: false,
-                            linked: true,
-                        },
+                        OP_TASKS,
+                        &TaskRequest::new(TaskAction::Done(TaskDoneRequest {
+                            id: id.to_string(),
+                            resolution: resolution.to_string(),
+                            ..Default::default()
+                        })),
                     )?,
                 })
             }
@@ -1313,48 +1356,31 @@ pub fn track(view: &View, lines: &[SessionLine]) -> Offer {
     Offer::Ready(Command::from_action(Action::Track { keys }))
 }
 
-/// `agent friction resolve`, which needs a note and an entry of this host still open.
-pub fn friction_resolve(view: &View, host: usize, index: usize, note: &str) -> Offer {
-    if let Some(why) = local_only(view, host, "resolving") {
-        return Offer::Off(why);
-    }
+/// `agent friction resolve --resolution=<resolution> -- <item_id>`: resolves an open report on
+/// the hub task store over `OP_TASKS`.
+pub fn friction_resolve(view: &View, host: usize, index: usize, resolution: &str) -> Offer {
     let f = &view.hosts[host].friction[index];
     if !crate::friction::is_open(f) {
-        return Offer::Off(format!("#{} is already resolved", f.id));
+        return Offer::Off(format!("#{} is already {}", f.id, f.status));
     }
-    let note = note.trim();
-    if note.is_empty() {
-        return Offer::Off("write a note saying how it was resolved".to_string());
+    let item_id = f.item_id.trim();
+    if item_id.is_empty() {
+        return Offer::Off(format!(
+            "#{} has no hub item id (upgrade host to schema v3)",
+            f.id
+        ));
     }
+    let resolution = match validate_resolution(
+        resolution,
+        "write a resolution saying how it was resolved",
+    ) {
+        Ok(r) => r,
+        Err(e) => return Offer::Off(e.to_string()),
+    };
     Offer::Ready(Command::from_action(Action::FrictionResolve {
-        id: f.id,
-        note: note.to_string(),
+        id: item_id.to_string(),
+        resolution: resolution.to_string(),
     }))
-}
-
-/// The question before resolving an entry linked to others, which resolves them too.
-pub fn friction_confirm(
-    view: &View,
-    host: usize,
-    index: usize,
-    command: Command,
-) -> Option<Confirm> {
-    let f = &view.hosts[host].friction[index];
-    if f.links.is_empty() {
-        return None;
-    }
-    Some(Confirm {
-        title: format!("Resolve #{}?", f.id),
-        body: format!(
-            "Resolves #{} \"{}\" on {}, and the entries linked to it: {}.\n",
-            f.id,
-            f.summary,
-            view.hosts[host].host,
-            f.links.join(", ")
-        ),
-        yes: "Resolve".to_string(),
-        command,
-    })
 }
 
 pub fn backup(view: &View) -> Offer {
@@ -1538,31 +1564,36 @@ pub fn manager_spawn(request: &SpawnRequest) -> Offer {
 
 // --- tasks ---------------------------------------------------------------------------
 
-/// Standard button offers for a selected task row.
+/// Zero-input button offers for a selected task row. Actions that require a resolution or
+/// reason (`task_done`, `task_cancel_confirm`, `task_block`) have dedicated builders.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskOffers {
     pub claim: Offer,
     pub release: Offer,
     pub unblock: Offer,
-    pub to_review: Offer,
-    pub done: Offer,
-    pub cancel: Offer,
+    pub reopen: Offer,
 }
 
 pub fn task_offers(view: &View, index: usize) -> TaskOffers {
     let t = &view.tasks[index];
     let unblock = if t.state == "blocked" {
-        task_update_state(view, index, "unblock", "")
+        task_update_state(view, index, "unblock", "", "")
     } else {
         Offer::Off(format!("{} is {}, not blocked", t.id, t.state))
+    };
+    let reopen = if tasks::is_terminal(t) {
+        task_update_state(view, index, "open", "", "")
+    } else {
+        Offer::Off(format!(
+            "{} is {}: only closed tasks can be reopened",
+            t.id, t.state
+        ))
     };
     TaskOffers {
         claim: task_claim(view, index, ""),
         release: task_release(view, index, ""),
         unblock,
-        to_review: task_update_state(view, index, "review", ""),
-        done: task_update_state(view, index, "done", ""),
-        cancel: task_update_state(view, index, "cancelled", ""),
+        reopen,
     }
 }
 
@@ -1582,7 +1613,7 @@ pub fn task_claim(view: &View, index: usize, as_owner: &str) -> Offer {
     }))
 }
 
-/// `agent task update --release [--note=<note>] -- <id>`: clears ownership (moves `in_progress -> open`).
+/// `agent task update --release [--note=<note>] -- <id>`: clears ownership (moves `active -> open`).
 pub fn task_release(view: &View, index: usize, note: &str) -> Offer {
     let t = &view.tasks[index];
     if tasks::is_terminal(t) {
@@ -1598,10 +1629,22 @@ pub fn task_release(view: &View, index: usize, note: &str) -> Offer {
     }))
 }
 
+/// `agent task done --resolution=<resolution> -- <id>`: closes any non-terminal task with a
+/// required resolution (1..=2000 characters).
+pub fn task_done(view: &View, index: usize, resolution: &str) -> Offer {
+    task_update_state(view, index, "done", resolution, "")
+}
+
 /// `agent task update --state=<target> -- <id>` / `--unblock -- <id>` / `agent task done -- <id>`,
-/// following the service state machine rules (`green`, `landed`, and `installed` require
-/// their respective verification flows and are never offered as raw state flips).
-pub fn task_update_state(view: &View, index: usize, target: &str, note: &str) -> Offer {
+/// following the schema v3 state machine (`open`, `active`, `blocked`, `done`, `cancelled`).
+/// Entering `done` or `cancelled` requires a non-empty `resolution` (at most 2,000 characters).
+pub fn task_update_state(
+    view: &View,
+    index: usize,
+    target: &str,
+    resolution: &str,
+    note: &str,
+) -> Offer {
     let t = &view.tasks[index];
     let target = target.trim();
     if target.is_empty() {
@@ -1621,50 +1664,75 @@ pub fn task_update_state(view: &View, index: usize, target: &str, note: &str) ->
         (_, "blocked") => {
             return Offer::Off("use block with a reason to block a task".to_string());
         }
-        (_, "green") => {
-            return Offer::Off(format!(
-                "moving to green requires the registered check (agent run --task {} <check>)",
-                t.id
-            ));
+        (_, "review" | "green" | "landed" | "installed") => {
+            return Offer::Off(V3_STATE_HINT.to_string());
         }
-        (_, "landed") => {
-            return Offer::Off(format!(
-                "landing requires local source verification (agent task update {} --state landed --cwd <dir>)",
-                t.id
-            ));
-        }
-        (_, "installed") => {
+        (_, "in_progress") => {
             return Offer::Off(
-                "installed is recorded by host build containment checks".to_string(),
+                "use active (in_progress was renamed to active in schema v3)".to_string(),
             );
         }
         ("blocked", dst) if dst == "unblock" || dst == prev => Action::TaskUnblock {
             id: t.id.clone(),
             note,
         },
-        ("blocked", "cancelled") => Action::TaskUpdateState {
-            id: t.id.clone(),
-            state: "cancelled".to_string(),
-            note,
-        },
+        ("open" | "active" | "blocked", "done") => {
+            let empty_msg = format!(
+                "{}: done needs a resolution (what changed, and the rev or file)",
+                t.id
+            );
+            let resolution = match validate_resolution(resolution, &empty_msg) {
+                Ok(r) => r.to_string(),
+                Err(e) => return Offer::Off(e.to_string()),
+            };
+            if t.kind == "report" {
+                Action::FrictionResolve {
+                    id: t.id.clone(),
+                    resolution,
+                }
+            } else {
+                Action::TaskDone {
+                    id: t.id.clone(),
+                    resolution,
+                }
+            }
+        }
+        ("open" | "active" | "blocked", "cancelled") => {
+            if t.kind == "report" {
+                return Offer::Off(
+                    "close a report with friction resolve (it takes --wontfix)".to_string(),
+                );
+            }
+            let empty_msg = format!("{}: cancel needs a resolution", t.id);
+            let resolution = match validate_resolution(resolution, &empty_msg) {
+                Ok(r) => r.to_string(),
+                Err(e) => return Offer::Off(e.to_string()),
+            };
+            Action::TaskUpdateState {
+                id: t.id.clone(),
+                state: "cancelled".to_string(),
+                resolution: Some(resolution),
+                note,
+            }
+        }
         ("blocked", other) => {
             return Offer::Off(format!(
                 "unblock {} first (restores {prev}) before moving to {other}",
                 t.id
             ));
         }
-        ("in_progress" | "review" | "green" | "landed" | "installed", "done") => Action::TaskDone {
+        ("open", "active") => Action::TaskClaim {
+            id: t.id.clone(),
+            as_owner: None,
+        },
+        ("active", "open") => Action::TaskRelease {
             id: t.id.clone(),
             note,
         },
-        ("open", "in_progress" | "cancelled")
-        | ("in_progress", "open" | "review" | "cancelled")
-        | ("review", "in_progress" | "cancelled")
-        | ("green", "in_progress" | "review" | "cancelled")
-        | ("landed", "in_progress")
-        | ("done" | "cancelled", "open") => Action::TaskUpdateState {
+        ("done" | "cancelled", "open") => Action::TaskUpdateState {
             id: t.id.clone(),
             state: target.to_string(),
+            resolution: None,
             note,
         },
         (from, to) => {
@@ -1674,7 +1742,7 @@ pub fn task_update_state(view: &View, index: usize, target: &str, note: &str) ->
     Offer::Ready(Command::from_action(action))
 }
 
-/// `agent task block --reason=<reason> -- <id>`: blocks an active task with a manual reason.
+/// `agent task block --reason=<reason> -- <id>`: blocks a non-terminal task with a manual reason.
 pub fn task_block(view: &View, index: usize, reason: &str) -> Offer {
     let t = &view.tasks[index];
     if tasks::is_terminal(t) {
@@ -1693,9 +1761,9 @@ pub fn task_block(view: &View, index: usize, reason: &str) -> Offer {
     }))
 }
 
-/// Confirmation before cancelling a task.
-pub fn task_cancel_confirm(view: &View, index: usize, note: &str) -> Option<Confirm> {
-    let command = task_update_state(view, index, "cancelled", note)
+/// Confirmation before cancelling a task (requires a non-empty resolution).
+pub fn task_cancel_confirm(view: &View, index: usize, resolution: &str) -> Option<Confirm> {
+    let command = task_update_state(view, index, "cancelled", resolution, "")
         .command()?
         .clone();
     let t = &view.tasks[index];
@@ -1873,23 +1941,47 @@ mod tests {
     }
 
     #[test]
-    fn friction_resolve_needs_a_note_and_says_links() {
-        let v = v();
+    fn friction_resolve_requires_resolution_and_item_id() {
+        let mut v = v();
         let i34 = v.hosts[0].friction.iter().position(|f| f.id == 34).unwrap();
         assert!(friction_resolve(&v, 0, i34, " ").why_off().is_some());
+        let too_long = "x".repeat(MAX_RESOLUTION_CHARS + 1);
+        assert!(
+            friction_resolve(&v, 0, i34, &too_long)
+                .why_off()
+                .unwrap()
+                .contains("2000")
+        );
         let Offer::Ready(c) = friction_resolve(&v, 0, i34, "fixed in abc") else {
             panic!()
         };
-        assert_eq!(c.line(), "agent friction resolve 34 --note 'fixed in abc'");
-        let q = friction_confirm(&v, 0, i34, c).unwrap();
-        assert!(q.body.contains("4@phone"));
-        assert!(friction_resolve(&v, 2, 0, "x").why_off().is_some());
+        assert_eq!(
+            c.line(),
+            "agent friction resolve '--resolution=fixed in abc' -- hub-t134"
+        );
+        // Reports live on the hub, so a row from another host with an item_id resolves via OP_TASKS.
+        let Offer::Ready(remote_c) = friction_resolve(&v, 2, 0, "resolved on hub") else {
+            panic!()
+        };
+        assert_eq!(
+            remote_c.line(),
+            "agent friction resolve '--resolution=resolved on hub' -- hub-t104"
+        );
+        // Resolved row is rejected.
         let i21 = v.hosts[0].friction.iter().position(|f| f.id == 21).unwrap();
         assert!(
             friction_resolve(&v, 0, i21, "x")
                 .why_off()
                 .unwrap()
                 .contains("already")
+        );
+        // Row without a hub item_id (pre-v3 host) is rejected.
+        v.hosts[0].friction[i34].item_id.clear();
+        assert!(
+            friction_resolve(&v, 0, i34, "fixed")
+                .why_off()
+                .unwrap()
+                .contains("hub item id")
         );
     }
 
@@ -1913,7 +2005,7 @@ mod tests {
         let v = v();
         let find_t = |id: &str| v.tasks.iter().position(|t| t.id == id).unwrap();
 
-        // Open, unblocked task can be claimed, blocked, or moved to in_progress/cancelled.
+        // Open, unblocked task can be claimed, blocked, or closed (done/cancelled) with resolution.
         let open_i = find_t("hub-t3");
         assert_eq!(
             task_claim(&v, open_i, "").command().unwrap().line(),
@@ -1945,70 +2037,80 @@ mod tests {
                 .line(),
             "agent task block '--reason=waiting on upstream' -- hub-t3"
         );
-
-        // In-progress task can be released, moved to review, done, or blocked, not claimed.
-        let prog_i = find_t("hub-t2");
         assert!(
-            task_claim(&v, prog_i, "")
+            task_done(&v, open_i, " ")
                 .why_off()
                 .unwrap()
-                .contains("in_progress")
+                .contains("resolution")
         );
         assert_eq!(
-            task_release(&v, prog_i, "handing off")
+            task_done(&v, open_i, "closed directly")
+                .command()
+                .unwrap()
+                .line(),
+            "agent task done '--resolution=closed directly' -- hub-t3"
+        );
+
+        // Active task can be released, done (with resolution), cancelled (with resolution), or blocked.
+        let active_i = find_t("hub-t2");
+        assert!(
+            task_claim(&v, active_i, "")
+                .why_off()
+                .unwrap()
+                .contains("active")
+        );
+        assert_eq!(
+            task_release(&v, active_i, "handing off")
                 .command()
                 .unwrap()
                 .line(),
             "agent task update --release '--note=handing off' -- hub-t2"
         );
         assert_eq!(
-            task_update_state(&v, prog_i, "review", "")
+            task_done(&v, active_i, "shipped in abc1234")
                 .command()
                 .unwrap()
                 .line(),
-            "agent task update --state=review -- hub-t2"
+            "agent task done '--resolution=shipped in abc1234' -- hub-t2"
         );
-        assert_eq!(
-            task_update_state(&v, prog_i, "done", "shipped")
-                .command()
-                .unwrap()
-                .line(),
-            "agent task done --note=shipped -- hub-t2"
-        );
-        // Raw green / landed / installed state flips are refused with guidance.
+        // Removed v2 states (review / green / landed / installed) are refused with v3 guidance.
+        for removed in ["review", "green", "landed", "installed"] {
+            assert!(
+                task_update_state(&v, active_i, removed, "", "")
+                    .why_off()
+                    .unwrap()
+                    .contains("badges now"),
+                "expected v3 state hint for {removed}"
+            );
+        }
         assert!(
-            task_update_state(&v, prog_i, "green", "")
+            task_update_state(&v, open_i, "in_progress", "", "")
                 .why_off()
                 .unwrap()
-                .contains("agent run --task")
-        );
-        assert!(
-            task_update_state(&v, prog_i, "landed", "")
-                .why_off()
-                .unwrap()
-                .contains("--cwd")
-        );
-        assert!(
-            task_update_state(&v, prog_i, "installed", "")
-                .why_off()
-                .unwrap()
-                .contains("containment")
+                .contains("active")
         );
 
-        // Blocked task allows --unblock.
+        // Blocked task allows --unblock, done (with resolution), and cancelled (with resolution).
         let blk_i = find_t("hub-t4");
         assert_eq!(
-            task_update_state(&v, blk_i, "unblock", "")
+            task_update_state(&v, blk_i, "unblock", "", "")
                 .command()
                 .unwrap()
                 .line(),
             "agent task update --unblock -- hub-t4"
         );
+        assert_eq!(
+            task_done(&v, blk_i, "resolved upstream")
+                .command()
+                .unwrap()
+                .line(),
+            "agent task done '--resolution=resolved upstream' -- hub-t4"
+        );
 
         // Done task can be reopened to open, not released or blocked.
         let done_i = find_t("hub-t5");
         assert_eq!(
-            task_update_state(&v, done_i, "open", "")
+            task_update_state(&v, done_i, "open", "", "")
                 .command()
                 .unwrap()
                 .line(),
@@ -2020,7 +2122,9 @@ mod tests {
                 .unwrap()
                 .contains("done")
         );
-        assert!(task_cancel_confirm(&v, prog_i, "").is_some());
+        // Cancel requires a non-empty resolution.
+        assert!(task_cancel_confirm(&v, active_i, "").is_none());
+        assert!(task_cancel_confirm(&v, active_i, "superseded by t9").is_some());
 
         // Free text starting with `-` / `--` uses `--flag=<v>` and `--` before positionals.
         let dash_block = task_block(&v, open_i, "--help").command().unwrap().clone();
@@ -2028,21 +2132,102 @@ mod tests {
             dash_block.args,
             vec!["task", "block", "--reason=--help", "--", "hub-t3"]
         );
-        let dash_note = task_update_state(&v, prog_i, "review", "-weird")
+        let dash_res = task_update_state(&v, active_i, "cancelled", "-weird", "--note-flag")
             .command()
             .unwrap()
             .clone();
         assert_eq!(
-            dash_note.args,
+            dash_res.args,
             vec![
                 "task",
                 "update",
-                "--state=review",
-                "--note=-weird",
+                "--state=cancelled",
+                "--resolution=-weird",
+                "--note=--note-flag",
                 "--",
                 "hub-t2"
             ]
         );
+    }
+
+    #[test]
+    fn task_update_state_maps_open_active_to_claim_and_active_open_to_release() {
+        let v = v();
+        let find_t = |id: &str| v.tasks.iter().position(|t| t.id == id).unwrap();
+        let open_i = find_t("hub-t3");
+        let active_i = find_t("hub-t2");
+        let done_i = find_t("hub-t5");
+
+        let to_active = task_update_state(&v, open_i, "active", "", "");
+        assert_action(
+            to_active.command().unwrap(),
+            Action::TaskClaim {
+                id: "hub-t3".into(),
+                as_owner: None,
+            },
+        );
+        assert_eq!(
+            to_active.command().unwrap().line(),
+            "agent task claim -- hub-t3"
+        );
+
+        let to_open = task_update_state(&v, active_i, "open", "", "pausing");
+        assert_action(
+            to_open.command().unwrap(),
+            Action::TaskRelease {
+                id: "hub-t2".into(),
+                note: Some("pausing".into()),
+            },
+        );
+        assert_eq!(
+            to_open.command().unwrap().line(),
+            "agent task update --release --note=pausing -- hub-t2"
+        );
+
+        // Reopen from terminal still uses TaskUpdateState(open).
+        let reopen = task_update_state(&v, done_i, "open", "", "regression");
+        assert_action(
+            reopen.command().unwrap(),
+            Action::TaskUpdateState {
+                id: "hub-t5".into(),
+                state: "open".into(),
+                resolution: None,
+                note: Some("regression".into()),
+            },
+        );
+    }
+
+    #[test]
+    fn report_rows_close_via_friction_resolve_and_refuse_cancel() {
+        let mut v = v();
+        let open_i = v.tasks.iter().position(|t| t.id == "hub-t3").unwrap();
+        v.tasks[open_i].kind = "report".into();
+
+        // done on a report emits FrictionResolve (staged CLI is `agent friction resolve`,
+        // RPC is `OP_TASKS` / `TaskAction::Done`).
+        let done_offer = task_done(&v, open_i, "fixed in abc1234");
+        assert_action(
+            done_offer.command().unwrap(),
+            Action::FrictionResolve {
+                id: "hub-t3".into(),
+                resolution: "fixed in abc1234".into(),
+            },
+        );
+        assert_eq!(
+            done_offer.command().unwrap().line(),
+            "agent friction resolve '--resolution=fixed in abc1234' -- hub-t3"
+        );
+        let rpc = done_offer.action().unwrap().to_rpc().unwrap();
+        assert_eq!(rpc.op, OP_TASKS);
+        assert_eq!(rpc.target, RpcTarget::Tasks);
+
+        // cancelled on a report is refused with guidance.
+        let cancel_offer = task_update_state(&v, open_i, "cancelled", "wontfix", "");
+        assert_eq!(
+            cancel_offer.why_off(),
+            Some("close a report with friction resolve (it takes --wontfix)")
+        );
+        assert!(task_cancel_confirm(&v, open_i, "wontfix").is_none());
     }
 
     #[test]
@@ -2216,25 +2401,16 @@ mod tests {
         assert!(!track_keys.is_empty());
         assert_action(tr.command().unwrap(), Action::Track { keys: track_keys });
 
-        // 3. Friction resolve + friction_confirm.
+        // 3. Friction resolve (report done over OP_TASKS).
         let i34 = v.hosts[0].friction.iter().position(|f| f.id == 34).unwrap();
         let fr = friction_resolve(&v, 0, i34, "  fixed in abc  ");
         assert_action(
             fr.command().unwrap(),
             Action::FrictionResolve {
-                id: 34,
-                note: "fixed in abc".into(),
+                id: "hub-t134".into(),
+                resolution: "fixed in abc".into(),
             },
         );
-        let fc = friction_confirm(&v, 0, i34, fr.command().unwrap().clone()).unwrap();
-        assert_action(
-            &fc.command,
-            Action::FrictionResolve {
-                id: 34,
-                note: "fixed in abc".into(),
-            },
-        );
-        assert_eq!(fc.action(), fr.action());
 
         // 4. Backup, prune_dry_run, prune, prune_confirm.
         let bk = backup(&v);
@@ -2274,8 +2450,9 @@ mod tests {
         //    update_state (including blocked -> cancelled), block, cancel_confirm.
         let find_t = |id: &str| v.tasks.iter().position(|t| t.id == id).unwrap();
         let open_i = find_t("hub-t3");
-        let prog_i = find_t("hub-t2");
+        let active_i = find_t("hub-t2");
         let blk_i = find_t("hub-t4");
+        let done_i = find_t("hub-t5");
 
         let open_offers = task_offers(&v, open_i);
         assert_action(
@@ -2285,43 +2462,25 @@ mod tests {
                 as_owner: None,
             },
         );
-        assert_action(
-            open_offers.cancel.command().unwrap(),
-            Action::TaskUpdateState {
-                id: "hub-t3".into(),
-                state: "cancelled".into(),
-                note: None,
-            },
-        );
+        assert!(open_offers.reopen.why_off().is_some());
 
-        let prog_offers = task_offers(&v, prog_i);
+        let active_offers = task_offers(&v, active_i);
         assert_action(
-            prog_offers.release.command().unwrap(),
+            active_offers.release.command().unwrap(),
             Action::TaskRelease {
                 id: "hub-t2".into(),
                 note: None,
             },
         );
+        assert!(active_offers.claim.why_off().is_some());
+
+        let done_offers = task_offers(&v, done_i);
         assert_action(
-            prog_offers.to_review.command().unwrap(),
+            done_offers.reopen.command().unwrap(),
             Action::TaskUpdateState {
-                id: "hub-t2".into(),
-                state: "review".into(),
-                note: None,
-            },
-        );
-        assert_action(
-            prog_offers.done.command().unwrap(),
-            Action::TaskDone {
-                id: "hub-t2".into(),
-                note: None,
-            },
-        );
-        assert_action(
-            prog_offers.cancel.command().unwrap(),
-            Action::TaskUpdateState {
-                id: "hub-t2".into(),
-                state: "cancelled".into(),
+                id: "hub-t5".into(),
+                state: "open".into(),
+                resolution: None,
                 note: None,
             },
         );
@@ -2334,19 +2493,19 @@ mod tests {
             },
         );
         assert_action(
-            task_release(&v, prog_i, " handing off ").command().unwrap(),
+            task_release(&v, active_i, " handing off ")
+                .command()
+                .unwrap(),
             Action::TaskRelease {
                 id: "hub-t2".into(),
                 note: Some("handing off".into()),
             },
         );
         assert_action(
-            task_update_state(&v, prog_i, "done", "shipped")
-                .command()
-                .unwrap(),
+            task_done(&v, active_i, "shipped").command().unwrap(),
             Action::TaskDone {
                 id: "hub-t2".into(),
-                note: Some("shipped".into()),
+                resolution: "shipped".into(),
             },
         );
         assert_action(
@@ -2358,25 +2517,27 @@ mod tests {
                 reason: "waiting on upstream".into(),
             },
         );
-        let tcc = task_cancel_confirm(&v, prog_i, "superseded").unwrap();
+        let tcc = task_cancel_confirm(&v, active_i, "superseded").unwrap();
         assert_action(
             &tcc.command,
             Action::TaskUpdateState {
                 id: "hub-t2".into(),
                 state: "cancelled".into(),
-                note: Some("superseded".into()),
+                resolution: Some("superseded".into()),
+                note: None,
             },
         );
 
-        // Blocked -> cancelled (even while a blocking decision is open) + unblock once cleared.
+        // Blocked -> cancelled (with resolution) + unblock.
         assert_action(
-            task_update_state(&v, blk_i, "cancelled", "dropped")
+            task_update_state(&v, blk_i, "cancelled", "dropped", "per lead")
                 .command()
                 .unwrap(),
             Action::TaskUpdateState {
                 id: "hub-t4".into(),
                 state: "cancelled".into(),
-                note: Some("dropped".into()),
+                resolution: Some("dropped".into()),
+                note: Some("per lead".into()),
             },
         );
         let unblk_offers = task_offers(&v, blk_i);
@@ -2387,7 +2548,7 @@ mod tests {
                 note: None,
             },
         );
-        let tu = task_update_state(&v, blk_i, "unblock", "ready");
+        let tu = task_update_state(&v, blk_i, "unblock", "", "ready");
         assert_action(
             tu.command().unwrap(),
             Action::TaskUnblock {
@@ -2474,13 +2635,12 @@ mod tests {
     #[test]
     fn action_to_rpc_covers_every_variant_and_round_trips() {
         use agent_wire::{
-            CleanupRequest, ControlRequest, FrictionResolveRequest, LogsRequest,
-            ManageBackupRequest, ManagePruneRequest, ManageTrackRequest, ManageUntrackRequest,
-            OP_CLEANUP, OP_FRICTION_RESOLVE, OP_LOGS, OP_MANAGE_BACKUP, OP_MANAGE_PRUNE,
-            OP_MANAGE_TRACK, OP_MANAGE_UNTRACK, OP_RESPOND, OP_RESUME, OP_REVIVE, OP_TASKS,
-            RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DELIVER, RESPONSE_DENY,
-            RespondRequest, ResumeRequest, ReviveRequest, TaskAction, TaskBlockRequest, TaskClaimRequest, TaskDoneRequest, TaskRequest, TaskState,
-            TaskUpdateRequest,
+            CleanupRequest, ControlRequest, LogsRequest, ManageBackupRequest, ManagePruneRequest,
+            ManageTrackRequest, ManageUntrackRequest, OP_CLEANUP, OP_LOGS, OP_MANAGE_BACKUP,
+            OP_MANAGE_PRUNE, OP_MANAGE_TRACK, OP_MANAGE_UNTRACK, OP_RESPOND, OP_RESUME, OP_REVIVE,
+            OP_TASKS, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DELIVER, RESPONSE_DENY,
+            RespondRequest, ResumeRequest, ReviveRequest, TaskAction, TaskBlockRequest,
+            TaskClaimRequest, TaskDoneRequest, TaskRequest, TaskState, TaskUpdateRequest,
         };
 
         let samples = vec![
@@ -2535,10 +2695,9 @@ mod tests {
                 keys: vec!["claude:abc".into()],
             },
             Action::FrictionResolve {
-                id: 7,
-                note: "fixed".into(),
+                id: "hub-t107".into(),
+                resolution: "fixed in abc1234".into(),
             },
-            Action::FrictionResolveLinked { id: 7 },
             Action::Backup,
             Action::Prune {
                 days: 30,
@@ -2558,12 +2717,19 @@ mod tests {
             },
             Action::TaskDone {
                 id: "hub-t1".into(),
-                note: Some("verified".into()),
+                resolution: "verified in abc1234".into(),
             },
             Action::TaskUpdateState {
                 id: "hub-t1".into(),
-                state: "review".into(),
-                note: Some("ready".into()),
+                state: "active".into(),
+                resolution: None,
+                note: Some("picking up".into()),
+            },
+            Action::TaskUpdateState {
+                id: "hub-t1".into(),
+                state: "cancelled".into(),
+                resolution: Some("superseded".into()),
+                note: Some("merged into t2".into()),
             },
             Action::TaskNote {
                 id: "hub-t1".into(),
@@ -2731,7 +2897,7 @@ mod tests {
                         })))
                     );
                 }
-                Action::TaskDone { id, note } => {
+                Action::TaskDone { id, resolution } => {
                     let rpc = action.to_rpc().unwrap();
                     assert_eq!(rpc.op, OP_TASKS);
                     assert_eq!(rpc.target, RpcTarget::Tasks);
@@ -2740,13 +2906,17 @@ mod tests {
                         decoded,
                         TaskRequest::new(TaskAction::Done(TaskDoneRequest {
                             id: id.clone(),
-                            note: note.clone().unwrap_or_default(),
-                            force_reason: String::new(),
+                            resolution: resolution.clone(),
                             ..Default::default()
                         }))
                     );
                 }
-                Action::TaskUpdateState { id, state, note } => {
+                Action::TaskUpdateState {
+                    id,
+                    state,
+                    resolution,
+                    note,
+                } => {
                     let rpc = action.to_rpc().unwrap();
                     assert_eq!(rpc.op, OP_TASKS);
                     assert_eq!(rpc.target, RpcTarget::Tasks);
@@ -2756,6 +2926,7 @@ mod tests {
                         TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
                             id: id.clone(),
                             state: Some(state.parse::<TaskState>().unwrap()),
+                            resolution: resolution.clone(),
                             note: note.clone().unwrap_or_default(),
                             ..Default::default()
                         })))
@@ -2819,38 +2990,18 @@ mod tests {
                         }
                     );
                 }
-                Action::FrictionResolve { id, note } => {
+                Action::FrictionResolve { id, resolution } => {
                     let rpc = action.to_rpc().unwrap();
-                    assert_eq!(rpc.op, OP_FRICTION_RESOLVE);
-                    assert_eq!(rpc.target, RpcTarget::Local);
-                    let decoded: FrictionResolveRequest =
-                        serde_json::from_value(rpc.payload).unwrap();
+                    assert_eq!(rpc.op, OP_TASKS);
+                    assert_eq!(rpc.target, RpcTarget::Tasks);
+                    let decoded: TaskRequest = serde_json::from_value(rpc.payload).unwrap();
                     assert_eq!(
                         decoded,
-                        FrictionResolveRequest {
-                            id: *id,
-                            note: note.trim().to_string(),
-                            wontfix: false,
-                            only: false,
-                            linked: false,
-                        }
-                    );
-                }
-                Action::FrictionResolveLinked { id } => {
-                    let rpc = action.to_rpc().unwrap();
-                    assert_eq!(rpc.op, OP_FRICTION_RESOLVE);
-                    assert_eq!(rpc.target, RpcTarget::Local);
-                    let decoded: FrictionResolveRequest =
-                        serde_json::from_value(rpc.payload).unwrap();
-                    assert_eq!(
-                        decoded,
-                        FrictionResolveRequest {
-                            id: *id,
-                            note: String::new(),
-                            wontfix: false,
-                            only: false,
-                            linked: true,
-                        }
+                        TaskRequest::new(TaskAction::Done(TaskDoneRequest {
+                            id: id.clone(),
+                            resolution: resolution.trim().to_string(),
+                            ..Default::default()
+                        }))
                     );
                 }
                 Action::Backup => {
@@ -3019,12 +3170,45 @@ mod tests {
             Err(ActionRpcError::InvalidField(_))
         ));
 
-        // Validation errors and CLI arg parity for Action::Respond.
+        // Validation errors and CLI arg parity for Task / Respond actions.
+        for bad_state in ["bogus", "in_progress", "review", "green", "landed", "installed"] {
+            assert!(
+                matches!(
+                    Action::TaskUpdateState {
+                        id: "hub-t1".into(),
+                        state: bad_state.into(),
+                        resolution: None,
+                        note: None,
+                    }
+                    .to_rpc(),
+                    Err(ActionRpcError::InvalidField(_))
+                ),
+                "expected InvalidField for state {bad_state:?}"
+            );
+        }
+        // Terminal TaskUpdateState and TaskDone reject empty or >2000-char resolutions.
         assert!(matches!(
             Action::TaskUpdateState {
                 id: "hub-t1".into(),
-                state: "bogus".into(),
+                state: "cancelled".into(),
+                resolution: None,
                 note: None,
+            }
+            .to_rpc(),
+            Err(ActionRpcError::InvalidField(_))
+        ));
+        assert!(matches!(
+            Action::TaskDone {
+                id: "hub-t1".into(),
+                resolution: "   ".into(),
+            }
+            .to_rpc(),
+            Err(ActionRpcError::InvalidField(_))
+        ));
+        assert!(matches!(
+            Action::TaskDone {
+                id: "hub-t1".into(),
+                resolution: "a".repeat(MAX_RESOLUTION_CHARS + 1),
             }
             .to_rpc(),
             Err(ActionRpcError::InvalidField(_))
@@ -3173,28 +3357,28 @@ mod tests {
         ));
         assert!(matches!(
             Action::FrictionResolve {
-                id: 0,
-                note: "fixed".into(),
+                id: "   ".into(),
+                resolution: "fixed".into(),
             }
             .to_rpc(),
             Err(ActionRpcError::InvalidField(_))
         ));
         assert!(matches!(
             Action::FrictionResolve {
-                id: 7,
-                note: "   ".into(),
+                id: "hub-t7".into(),
+                resolution: "   ".into(),
             }
             .to_rpc(),
             Err(ActionRpcError::InvalidField(_))
         ));
         assert!(matches!(
-            Action::FrictionResolveLinked { id: 0 }.to_rpc(),
+            Action::FrictionResolve {
+                id: "hub-t7".into(),
+                resolution: "a".repeat(MAX_RESOLUTION_CHARS + 1),
+            }
+            .to_rpc(),
             Err(ActionRpcError::InvalidField(_))
         ));
-        assert_eq!(
-            Action::FrictionResolveLinked { id: 7 }.to_args(),
-            vec!["friction", "resolve", "7", "--linked"]
-        );
     }
 
     #[test]
