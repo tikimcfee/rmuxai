@@ -48,17 +48,18 @@ with `task_meta.schema_version = '3'` (fresh stores start at `'3'`).
 | `task_notes` | Append-only audit trail (`note`, `transition`, `check`, `vote`, `decision`, `import`, ...) plus JSON `meta` |
 | `task_artifacts` | Tracked cleanup references (`checkout`, `line`, `agent`, `job`, `friction`) with `cleaned_at` |
 | `task_installs` | Containment-verified per-host install records (`item_id`, `host`, `build_revision`, `installed_at`, `source`) |
-| `task_applied` | Idempotency log `(idem_key, host, item_id, reply, applied_at)` for `OutboxApply` |
-| `task_outbox` / `task_outbox_acks` | Per-host local outbox queue (`seq`, `idem_key`, `action`, `created_by`, `created_at`) and delivery acks (`seq`, `outcome` (`applied`\|`refused`), `item_id`, `detail`, `at`) |
-| `task_meta` | Store metadata: `schema_version = '3'`, `next_task_seq`, registered check scripts, registered source checkouts, `land_scan:<source>` (last published tip scanned by `land-check`) |
+| `task_applied` | Idempotency log `(idem_key, applied_by_host, item_id, reply, applied_at)` for `OutboxApply` |
+| `task_outbox` / `task_outbox_acks` | Per-host local outbox queue (`seq`, `idem_key`, `action`, `created_by`, `created_at`, `requeue_of`) and delivery acks (`seq`, `outcome` (`applied`\|`refused`), `item_id`, `detail`, `at`) |
+| `task_meta` | Store metadata: `schema_version = '3'`, `next_task_seq`, registered check scripts, registered source checkouts, `land_scan:<source>` (last published tip scanned by `land-check`), `land_url:<source>` (pinned remote URL for wrong-checkout guard) |
 
 Every item read and write accepts a canonical item ID (`hub-t12`), a short ID
-(`t12`, expanded to `<store host>-t12` by the CLI when exactly one task store
-serves tasks; refused with `t12 is ambiguous with more than one task store:
-use the full id` when more than one store serves tasks), or a `legacy_ref`
-(`friction:<host>#<n>`, `finding:<host>#<n>`). IDs printed by the CLI and
-dreams for a person or agent to type back use the short form on the store's own
-host.
+(`t12`, expanded to `<store host>-t12` by the CLI across `task` and `friction`
+verbs when exactly one task store serves tasks; refused with `t12 is ambiguous
+with more than one task store: use the full id` when more than one store serves
+tasks), or a `legacy_ref` (`friction:<host>#<n>`, `finding:<host>#<n>`). CLI
+output prints canonical full IDs (valid input everywhere), while store
+refusal/hint messages and dream digests print the short form (`t301`) on the
+store's own host.
 
 ### v2 -> v3 Migration (in `Store::open`)
 
@@ -136,15 +137,17 @@ Checks, landings, and installs are **badges** on an item rather than states:
   `task_installs`).
 
 `agent task show` prints each badge; `agent task list` includes a `BADGES`
-column.
+column (`check@<rev>`, `check-stale@<rev>`, `landed@<rev>`, `installs:n/m`).
 
 ### Closing Rules, Outcomes, and Links
 
 - **Required resolution (1..=2000 chars):**
-  - Closing without a resolution refuses with:
+  - Closing without a resolution (when none is already stored on the item from
+    an earlier `task update --resolution`) refuses with:
     `t12: done needs a resolution (what changed, and the rev or file): agent task done t12 --resolution "..."`
   - Cancelling without a resolution refuses with:
     `t12: cancelled needs a resolution (why it stops here): agent task update t12 --state cancelled --resolution "..."`
+  - Setting an empty `--resolution` on an already-closed item is refused.
 - **Outcome values (`commit`, `note`, `action`, `wontfix`, `duplicate`):**
   - `--outcome` is valid only when closing (`done` or `cancelled`).
   - On `done`, default outcome is `commit` when `landed_rev` is set, else
@@ -170,8 +173,10 @@ column.
 ### Optimistic Concurrency (`--if-version N`)
 
 `task claim`, `update`, `block`, `done`, `check`, `friction +1`, and `friction
-resolve` accept `--if-version N` (hidden alias `--version`). On a mismatch,
-nothing is written and the store refuses with:
+resolve` accept `--if-version N` (hidden alias `--version`). Note-only updates
+(`task note` / `task update ID --note` with no other fields) and `friction +1`
+votes are still fenced by `--if-version` when passed, without bumping `version`.
+On a mismatch, nothing is written and the store refuses with:
 
 ```text
 t12 is at version 7, not 5 (--if-version 5): it changed since you read it (now active, owner lead@hub). Run agent task show t12 and retry with --if-version 7.
@@ -206,7 +211,9 @@ store over `OP_TASKS`:
   - Non-default `--kind` and non-empty `--practice` are recorded as `Kind:` /
     `Practice:` header lines in `body`.
   - Checks open hub reports for similar summaries and exits **3** on a match
-    (use `--new` to file anyway, or `agent friction +1 <id>`).
+    (use `--new` to file anyway, or `agent friction +1 <id>`). With `--json`,
+    prints valid JSON `{"error":"similar","similar":[...]}` on stdout (stderr
+    still prints the hint).
 - `agent friction +1 <id> ["note"] [--no-command] [--if-version N] [--json]`
   (alias `vote`): appends a `vote` note (does not bump `version`); voting on a
   duplicate follows the `duplicate` link and accrues to the original report.
@@ -230,8 +237,8 @@ store over `OP_TASKS`:
 When the hub task store is unreachable, writes that require no fresh read queue
 in this host's local SQLite `task_outbox` table instead of failing:
 
-1. **Report create** (`agent friction add`, dream limitation reports) — skips
-   the remote similarity check.
+1. **Report create** (`agent friction add`, dream limitation reports, and
+   `agent dream finding`) — skips the remote similarity check.
 2. **Vote** (`agent friction +1` **without** `--if-version`).
 3. **Note-only append** (`agent task update ID --note "..."` or `agent task
    note ID "..."` with no other fields and **without** `--if-version`).
@@ -268,28 +275,30 @@ run` with zero timers, waking on:
 - Entries from a host are drained strictly in ascending `seq` order, each sent
   as `TaskAction::OutboxApply` and applied in its own SQLite transaction on the
   hub.
-- Hub application records `(idem_key, host, item_id, reply, applied_at)` in
+- Hub application records `(idem_key, applied_by_host, item_id, reply, applied_at)` in
   `task_applied` so retries from the same host return `already_applied` with
   the original `item_id`, and checks that `created_by`'s host matches the
   bus-verified caller host.
 - **Refusals vs. transient errors (both remote and hub-local):** only a typed
-  validation error is recorded in `task_outbox_acks` as `refused` with its
-  `detail` text (so it does not block later entries). Any other error
-  (transport failure, `SQLITE_BUSY`, I/O, or unexpected error) leaves the entry
-  `waiting` with **no ack** and stops the drain so later entries stay in order
-  and retry on the next wake.
+  validation/domain error (or locally corrupt action JSON) is recorded in
+  `task_outbox_acks` as `refused` with its `detail` text (so it does not block
+  later entries). Any other error (transport failure, `SQLITE_BUSY`, I/O, or
+  unexpected error) leaves the entry `waiting` with **no ack** and stops the
+  drain so later entries stay in order and retry on the next wake.
 - **On the hub:** local outbox entries (including legacy rows enqueued by the
   v2 -> v3 migration) drain synchronously at `agent bus run` startup **before**
   `rmux/<hub>/serves/tasks` is declared. If any entry remains `waiting` after
   that start drain, it is logged and `serves/tasks` is still declared (never
-  held back); pending entries go out on the next wake.
+  held back); pending entries retry on the next wake (`outbox_appended` kick).
 
 Inspect local queued and refused entries with `agent task outbox [--json]`, and
-re-queue a refused entry with `agent task outbox requeue <seq>` (which appends
-a new entry carrying the same action and a fresh idempotency key). `agent
-fleet` surfaces non-empty outboxes per host as `outbox: <R> refused, <W>
-waiting` (`FleetHost.outbox`), counting only refused entries that have not been
-requeued.
+re-queue a refused entry with `agent task outbox requeue <seq> [--json]`
+(accepting `N` or `#N`; appends a new waiting row with `requeue_of = <seq>`,
+the same action and `created_by`, and a fresh `<host>-<16 hex>` idempotency key,
+refusing waiting, applied, unknown, or already-requeued entries; both tables
+stay append-only). Once requeued, the original refused entry is omitted from
+`agent task outbox` and from `agent fleet`'s `outbox: <R> refused, <W> waiting`
+line (`FleetHost.outbox`).
 
 ---
 
@@ -316,7 +325,9 @@ has passed.
 
 - `TaskRequest.schema` and `ManageRequest.schema` carry `3`.
 - A v3 hub answers pre-v3 `OP_TASKS` requests only for `info`, `where`,
-  practice proposals, and store config; every other task op gets:
+  practice proposals, store config, and artifact queries/cleanup marks; every
+  other task op (including malformed/pre-v3 `TaskRequest` payloads with
+  `schema < 3`) gets:
   `the task store on <hub> is at schema v3 and this client is older (v2): upgrade agent on this host (the wall and the phone bundle need a newer rmuxai pin)`
 - A v3 CLI talking to a store below schema 3 refuses with:
   `the task store on <hub> runs an older agent (schema v2): upgrade the hub first`
@@ -379,7 +390,9 @@ has passed.
   none).
 - `agent run --task <id> [--dir DIR] <check-script>` runs from `open` or
   `active` (`open` is claimed for the caller with a stderr line;
-  `blocked`/`done`/`cancelled` refuse).
+  `blocked`/`done`/`cancelled` refuse). With `--dir`, if the store is
+  unavailable the script still runs offline (skipping auto-claim) and `agent
+  task check <id> --job <n>` records the job later.
 - A clean passing run at the head revision stamps `check_rev = <head>` (and
   stamps `check_rev` on `open`/`active`/`blocked` direct children whose head
   revision is an ancestor of the checked revision) without changing any task's
@@ -417,13 +430,20 @@ on `<source>`'s default line and closes landed work automatically:
   trailer-landed task had no passing check, its transition note records
   `check: none`.
 - **Untracked commits:** published commits with no trailer and no matched task
-  are recorded as a note on the parent shared by every landed task, or else as
-  a new `done` task `Landed batch <source> <old>..<new>` (resolution lists the
-  commit subjects, a note lists `<rev12> <subject>` per commit, and
-  `target_hosts` is the union of the landed tasks' targets).
-- **Scan tip recording:** the published tip is stored as `land_scan:<source>`
-  only when every write in the run succeeded. `--json` prints
-  `{scanned_from, scanned, skipped_older, landed, left, linked, untracked, scan_recorded}`.
+  (and not already claimed by a hand-landed task's `landed_rev`) are recorded
+  only together with the scan tip: as a note on the parent shared by every
+  landed task, or else as a new `done` task `Landed batch <source> <old>..<new>`
+  (using `<oldest>^..<tip>` on a first scan; resolution and note list both the
+  landed tasks and `<rev12> <subject>` per untracked commit, ending long lists
+  with `… and N more`, and `target_hosts` is the union of the landed tasks'
+  targets).
+- **Scan tip & remote URL pin:** `land_scan:<source>` and `land_url:<source>`
+  (wrong-checkout guard refusing scans or landings from another remote URL) are
+  recorded even on a run with nothing to land (`TaskAction::LandScan`). The tip
+  is withheld only when a retryable write error (store unavailable or version
+  conflict) occurs; refused trailers go to `left` without withholding the tip.
+  `--json` prints `{scanned_from, scanned, skipped_older, landed, left, linked,
+  untracked, scan_recorded}`.
 - **Manual rewritten landing:** `agent task update ID --state done --landed-via
   REV --resolution "..." [--cwd DIR]`.
 
@@ -462,7 +482,10 @@ on `<source>`'s default line and closes landed work automatically:
     `HostView.friction` / `FleetHost.friction` (carrying `item_id`; empty on
     explicit leaves).
   - `agent index` keeps the `friction` corpus name and reads hub reports locally
-    or over `OP_TASKS`.
+    or over `OP_TASKS` with identical doc IDs (`friction:<legacy_uid or item_id>`)
+    and metadata (`kind`, `cwd`, `accept_note`) on hub and leaves. On a hub
+    error during leaf `index sync`, the error is logged to stderr and existing
+    `friction` corpus docs are preserved (`keep: true`) rather than dropped.
   - `agent practice status` / `view` reads open hub reports for rubbing counts
     (omitted cleanly if the hub is unreachable).
 - **Shared UI-free model (`crates/agent-manager-core`, `crates/agent-manage`,
@@ -494,6 +517,7 @@ agent task watch --source glyph3d-rs --state done --timeout 30m
 agent wait --task hub-t1 --for done --timeout 30m
 agent task artifacts --landed --uncleaned
 agent task outbox
+agent task outbox requeue 2
 
 # Reports (friction)
 agent friction list

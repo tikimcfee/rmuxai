@@ -286,10 +286,17 @@ repos, or a bug.
 - A dream's dreamer, sweeper or synthesizer files one with `agent dream
   finding "summary" --kind K --cite SRC [--cite ...] [--detail ...]
   [--project DIR|machine]`. It creates a `kind = report` item in the hub task
-  store (tagged with `source` and `origin_host`, carrying citations and detail
-  in its body), visible through `agent task list --kind report` and `agent
-  friction list` and closed with `agent friction resolve <id> --resolution
-  "..."` or by linking a fixing task with `--resolves <id>`.
+  store (tagged with `source`, `origin_host`, and a leading `Kind: <kind>`
+  header in `body` so `friction list --kind`, `show`, and `export` see it),
+  queueing into the local `task_outbox` if the hub is unreachable. Findings are
+  visible through `agent task list --kind report` and `agent friction list` and
+  closed with `agent friction resolve <id> --resolution "..."` or by linking a
+  fixing task with `--resolves <id>`.
+- Dream digests print short report IDs (`t301`) on the store's own host (or
+  canonical full IDs for another host) with `agent friction show t301`. Dream
+  `dup` ideas (`agent dream idea`) require string report IDs (`"t301"` or
+  `"hub-t301"`, rejecting JSON numbers and bare integer strings) and store
+  canonical full IDs in idea JSON.
 - Its text is bounded (one-line summary up to 200 characters, detail under
   4000, no control characters).
 
