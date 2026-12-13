@@ -1984,7 +1984,6 @@ fn slow_store_budget_short_circuits_brief_and_cleanup_stops_after_unreachable() 
             );
             Ok(TaskReply::Artifacts(Vec::new()))
         }
-        TaskAction::DecideList(_) => anyhow::bail!("decision table locked"),
         TaskAction::Where { id } => Ok(TaskReply::Where(agent_bus::TaskWhereReply {
             id,
             found: true,

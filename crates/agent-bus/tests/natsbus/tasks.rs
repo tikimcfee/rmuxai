@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 use agent_base::await_;
 use agent_bus::{
     ALL_OPS, AnswerProof, BusEvent, CHANGED_DECISIONS, CHANGED_TASKS, Caller, ChangedEvent,
-    Context, DecisionAnswerRequest, Handler, OP_LIST, OP_TASKS, RpcClient, TaskAction,
-    TaskCreateRequest, TaskDecisionFloors, TaskItem, TaskReply, TaskRequest, TaskState,
-    TaskStoreInfo, TaskWhereReply, is_no_responders, publish_changed, serve_rpc, subject_alive,
-    subject_serves, subscribe_all_kinds, task_store_hosts,
+    Context, Handler, OP_LIST, OP_TASKS, RpcClient, TaskAction, TaskCreateRequest, TaskDoneRequest,
+    TaskItem, TaskReply, TaskRequest, TaskState, TaskStoreInfo, TaskWhereReply, is_no_responders,
+    publish_changed, serve_rpc, subject_alive, subject_serves, subscribe_all_kinds,
+    task_store_hosts,
 };
 
 use crate::common::{BusHost, linked_pair, require_busd, settle_link, wait_interest, wait_linked};
@@ -121,7 +121,6 @@ impl Handler for TasksFakeHandler {
                 store_host: self.store_host.clone(),
                 schema_version: 1,
                 prefixes: self.prefixes.clone(),
-                floors: TaskDecisionFloors::default(),
                 ..Default::default()
             })),
             TaskAction::Where { id } => {
@@ -155,14 +154,11 @@ impl Handler for TasksFakeHandler {
                     ..Default::default()
                 }))
             }
-            TaskAction::DecideAnswer(ans) => {
+            TaskAction::Done(done) => {
                 if caller.is_none() {
-                    anyhow::bail!(
-                        "cannot answer decision {} without a verified bus caller",
-                        ans.id
-                    );
+                    anyhow::bail!("cannot close {} without a verified bus caller", done.id);
                 }
-                anyhow::bail!("unexpected test answer")
+                anyhow::bail!("unexpected test close")
             }
             other => anyhow::bail!("unsupported fake task action: {other:?}"),
         }
@@ -258,9 +254,9 @@ fn test_tasks_leaf_to_hub_vouch_legacy_refusal_and_no_role_no_responders() {
 
     // 3. Retired 4-segment legacy key `rmux/hub/rpc/tasks` is rejected immediately
     // by the bus ACL (and no longer served), never reaching `hub_handler`.
-    let legacy_req = TaskRequest::new(TaskAction::DecideAnswer(DecisionAnswerRequest {
-        id: "hub-d1".into(),
-        answer_verbatim: "Approved".into(),
+    let legacy_req = TaskRequest::new(TaskAction::Done(TaskDoneRequest {
+        id: "hub-t1".into(),
+        resolution: "Approved".into(),
         ..Default::default()
     }))
     .with_proof(AnswerProof::Person);

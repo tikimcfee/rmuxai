@@ -2,9 +2,9 @@
 //! real linked `agent-busd` routers (hub <-> leaf):
 //! - leaf -> hub `OP_TASKS` records the verified leaf host (`worker@leaf`),
 //!   rewriting a forged `from` host (`worker@hub`);
-//! - retired legacy-key `decide_answer` (`rmux/hub/rpc/tasks`) is refused
+//! - a request on the retired legacy key (`rmux/hub/rpc/tasks`) is refused
 //!   immediately by the bus ACL + unserved queryable (`NoRespondersError`);
-//! - real `AgentService::tasks` publishes `ChangedEvent { what: "tasks" | "decisions", id }`
+//! - real `AgentService::tasks` publishes `ChangedEvent { what: "tasks", id }`
 //!   that crosses the hub <-> leaf link.
 
 use std::collections::HashMap;
@@ -18,11 +18,10 @@ use anyhow::Result;
 use agent_base::await_;
 use agent_base::config::Config;
 use agent_bus::{
-    ALL_OPS, AnswerProof, BusEvent, CHANGED_DECISIONS, CHANGED_TASKS, ChangedEvent, Context,
-    DaemonConfig, DecisionAnswerRequest, DecisionAskRequest, OP_TASKS, Publisher, RpcClient,
-    StatusEvent, TaskAction, TaskCreateRequest, TaskReply, TaskRequest, connect_local,
-    init_identity, installed_busd, is_no_responders, serve_rpc, start_daemon, subject_alive,
-    subject_serves, subscribe_all_kinds, trust_peer,
+    ALL_OPS, AnswerProof, BusEvent, CHANGED_TASKS, ChangedEvent, Context, DaemonConfig, OP_TASKS,
+    Publisher, RpcClient, StatusEvent, TaskAction, TaskCreateRequest, TaskReply, TaskRequest,
+    connect_local, init_identity, installed_busd, is_no_responders, serve_rpc, start_daemon,
+    subject_alive, subject_serves, subscribe_all_kinds, trust_peer,
 };
 use agent_service::{AgentService, EventPublisher, new_rpc_handler};
 use agent_store::Store;
@@ -258,42 +257,18 @@ fn real_service_tasks_over_bus_vouches_host_refuses_legacy_and_publishes_changed
         }
     }
 
-    // 2. Ask a decision from leaf, verify `ChangedEvent(decisions, hub-d1)` crosses.
-    let ask_req = TaskRequest::new(TaskAction::DecideAsk(DecisionAskRequest {
-        item_id: item.id.clone(),
-        question: "Proceed with rollout?".into(),
-        ..Default::default()
-    }))
-    .with_from("lead@forged");
-    let TaskReply::Decision(dec) = client.call_tasks(&ctx, None, &ask_req).unwrap() else {
-        panic!("expected TaskReply::Decision");
-    };
-    assert_eq!(dec.asked_by, "lead@leaf");
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        assert!(!rem.is_zero(), "ChangedEvent(decisions) never arrived");
-        if let Some(Ok(BusEvent::Changed(ev))) = events.next(rem).unwrap()
-            && ev.host == "hub"
-            && ev.what == CHANGED_DECISIONS
-            && ev.id == dec.id
-        {
-            break;
-        }
-    }
-
-    // 3. Retired 4-segment legacy-key `decide_answer` on `rmux/hub/rpc/tasks` is
-    // refused immediately by the bus ACL + unserved queryable (`NoRespondersError`).
-    let legacy_answer = TaskRequest::new(TaskAction::DecideAnswer(DecisionAnswerRequest {
-        id: dec.id.clone(),
-        answer_verbatim: "Spoofed legacy approval".into(),
+    // 2. A request on the retired 4-segment legacy key `rmux/hub/rpc/tasks`,
+    // even one carrying a person proof, is refused immediately by the bus ACL +
+    // unserved queryable (`NoRespondersError`).
+    let legacy_create = TaskRequest::new(TaskAction::Create(TaskCreateRequest {
+        title: "Spoofed legacy-key task".into(),
         ..Default::default()
     }))
     .with_proof(AnswerProof::Person);
     let err = leaf_conn
         .request(
             &format!("rmux/hub/rpc/{OP_TASKS}"),
-            serde_json::to_vec(&legacy_answer).unwrap(),
+            serde_json::to_vec(&legacy_create).unwrap(),
             Duration::from_secs(5),
         )
         .unwrap_err();

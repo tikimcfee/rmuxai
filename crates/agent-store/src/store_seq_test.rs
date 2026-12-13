@@ -647,19 +647,10 @@ fn per_slice_counters_track_all_five_slices_independently() {
     assert!(s4.slices[SEQ_SLICE_TASKS] > 0);
     assert_eq!(s4.slices[SEQ_SLICE_DECISIONS], 0);
 
-    // 5. Decisions slice (`decisions`).
-    {
-        let conn = store.conn();
-        conn.execute(
-            "INSERT INTO decisions (id, question, question_sha256, asked_by, asked_at, status) \
-             VALUES ('h-d1', 'pick?', '00', 'alpha', '2026-01-01T00:00:00Z', 'open')",
-            [],
-        )
-        .unwrap();
-    }
+    // 5. The decisions slice stays at 0: schema v3 has no decisions table.
     let s5 = reader.read_snapshot().unwrap().unwrap();
     assert_eq!(s5.slices[SEQ_SLICE_TASKS], s4.slices[SEQ_SLICE_TASKS]);
-    assert!(s5.slices[SEQ_SLICE_DECISIONS] > 0);
+    assert_eq!(s5.slices[SEQ_SLICE_DECISIONS], 0);
     assert_eq!(s5.slices[SEQ_SLICE_JOBS], 0);
     assert_eq!(s5.slices[SEQ_SLICE_FLEET], 0);
 

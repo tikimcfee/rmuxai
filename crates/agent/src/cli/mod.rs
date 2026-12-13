@@ -61,7 +61,6 @@ mod bus_probe;
 mod bus_service;
 // Temporary shim: holds 3 pub(crate) helpers imported by cli/task.rs & task_cli_test.rs
 // until lane A removes task.rs's decision code, then this file is deleted.
-mod decide;
 // `agent dream claims`, wired under `agent dream` by its group's def().
 mod dream_claims;
 // The evidence in a dream's digest: the host's side of agent_dream::evidence.

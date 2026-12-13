@@ -89,7 +89,7 @@ pub use store_seq::{
 };
 pub use task_items::{
     MAX_TASK_SEQ, TASK_STORE_SCHEMA_VERSION, TaskUpdateConflictError, is_valid_host_prefix,
-    parse_decision_id, parse_task_id,
+    parse_task_id,
 };
 pub use tree::{
     AGENT_MESSAGE, AGENT_REMOVED, AGENT_SPAWNED, AGENT_STATUS, AgentEvent, Run, Tree,

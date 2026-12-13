@@ -2109,7 +2109,7 @@ impl From<crate::tasks::TaskItem> for TaskRow {
             claim_agent: t.claim_agent,
             assigned_by: t.assigned_by,
             claimed_at: t.claimed_at.format_or_empty(),
-            green_revision: t.green_revision,
+            green_revision: String::new(),
             priority: t.priority,
             created_by: t.created_by,
             created_at: t.created_at.format_or_empty(),

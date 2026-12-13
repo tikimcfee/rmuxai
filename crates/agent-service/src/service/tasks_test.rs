@@ -5,23 +5,19 @@ use anyhow::Result;
 
 use agent_base::config::{Config, TaskCheckConfig};
 use agent_bus::{
-    AnswerKind, AnswerProof, CHANGED_DECISIONS, CHANGED_TASKS, Caller, ChangedEvent,
-    DecisionAnswerRequest, DecisionAskRequest, DecisionKind, DecisionListRequest, DecisionNeeds,
-    DecisionNoteRequest, DecisionOption, DecisionRecordRequest, DecisionSetNeedsRequest,
-    DecisionStatus, ProofKind, StatusEvent, TaskAction, TaskArtifactInput, TaskArtifactKind,
-    TaskBlockRequest, TaskClaimRequest, TaskConfigSetCheckRequest, TaskConfigSetFloorRequest,
+    AnswerProof, CHANGED_TASKS, Caller, ChangedEvent, StatusEvent, TaskAction, TaskArtifactInput,
+    TaskArtifactKind, TaskBlockRequest, TaskClaimRequest, TaskConfigSetCheckRequest,
     TaskCreateRequest, TaskDoneRequest, TaskExportRecord, TaskImportRequest, TaskInstallSource,
     TaskLandCheck, TaskListRequest, TaskMarkArtifactsCleanedRequest, TaskNoteKind,
     TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRefInput, TaskReply, TaskRequest,
-    TaskState, TaskUpdateRequest, Time as BusTime,
+    TaskState, TaskUpdateRequest,
 };
-use agent_store::task_items::NewDecision;
 use agent_store::{PromotedScript, Store, Time, open_read_only};
 use agent_termd::{Ops, Session};
 
 use super::agent_service::AgentService;
 use super::events::EventPublisher;
-use super::tasks::{TaskCaller, question_sha256};
+use super::tasks::TaskCaller;
 
 struct NoTerm;
 
@@ -302,460 +298,6 @@ fn cycle_rejection_and_two_refs_one_head_via_service() {
 }
 
 #[test]
-fn decision_floors_levels_proofs_and_legacy_refusal() {
-    // 1. Default floors are relay for all four kinds.
-    let env_default = TaskTestEnv::new("hub");
-    let c = lead("hub");
-    let TaskReply::Info(info) = env_default.run(&c, TaskAction::Info).unwrap() else {
-        panic!()
-    };
-    for kind in DecisionKind::ALL {
-        assert_eq!(info.floors.floor_for(*kind), DecisionNeeds::Relay);
-        let TaskReply::Decision(d) = env_default
-            .run(
-                &c,
-                TaskAction::DecideAsk(DecisionAskRequest {
-                    kind: *kind,
-                    question: format!("Approve {}?", kind.as_str()),
-                    ..Default::default()
-                }),
-            )
-            .unwrap()
-        else {
-            panic!()
-        };
-        assert_eq!(d.needs, DecisionNeeds::Relay);
-    }
-
-    // 2. Config with raised floors (install=person, push=person).
-    let mut cfg = Config {
-        host: "hub".into(),
-        ..Default::default()
-    };
-    cfg.unmarshal_json(br#"{"tasks":{"floors":{"install":"person","push":"person"}}}"#)
-        .unwrap();
-    let env = TaskTestEnv::with_config(cfg);
-    env.events.take();
-
-    // Asking install with needs=relay is refused against the person floor.
-    let err = env
-        .run(
-            &c,
-            TaskAction::DecideAsk(DecisionAskRequest {
-                kind: DecisionKind::Install,
-                needs: Some(DecisionNeeds::Relay),
-                question: "Install?".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap_err();
-    assert!(err.to_string().contains("person"), "{err:#}");
-    assert!(env.events.take().is_empty());
-
-    // Asking with needs=signed is refused with 'no signing is configured'.
-    let err = env
-        .run(
-            &c,
-            TaskAction::DecideAsk(DecisionAskRequest {
-                kind: DecisionKind::Design,
-                needs: Some(DecisionNeeds::Signed),
-                question: "Signed?".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("no signing is configured"),
-        "{err:#}"
-    );
-    assert!(env.events.take().is_empty());
-
-    // Asking design defaults to relay; asking install defaults to person.
-    let TaskReply::Decision(d_design) = env
-        .run(
-            &c,
-            TaskAction::DecideAsk(DecisionAskRequest {
-                kind: DecisionKind::Design,
-                question: "Scope?".into(),
-                options: vec![
-                    DecisionOption {
-                        key: "A".into(),
-                        label: "Edges".into(),
-                        detail: String::new(),
-                    },
-                    DecisionOption {
-                        key: "B".into(),
-                        label: "Fold".into(),
-                        detail: String::new(),
-                    },
-                ],
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(d_design.needs, DecisionNeeds::Relay);
-    assert_eq!(d_design.question_sha256.len(), 64);
-
-    let TaskReply::Decision(d_install) = env
-        .run(
-            &c,
-            TaskAction::DecideAsk(DecisionAskRequest {
-                kind: DecisionKind::Install,
-                question: "Install binaries?".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(d_install.needs, DecisionNeeds::Person);
-    env.events.take();
-
-    // 3. Raising to signed is refused with 'no signing is configured'.
-    let err = env
-        .run(
-            &c,
-            TaskAction::DecideSetNeeds(DecisionSetNeedsRequest {
-                id: d_design.id.clone(),
-                needs: DecisionNeeds::Signed,
-            }),
-        )
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("no signing is configured"),
-        "{err:#}"
-    );
-
-    // Agent MAY raise design from relay -> person.
-    let TaskReply::Decision(raised) = env
-        .run(
-            &c,
-            TaskAction::DecideSetNeeds(DecisionSetNeedsRequest {
-                id: d_design.id.clone(),
-                needs: DecisionNeeds::Person,
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(raised.needs, DecisionNeeds::Person);
-    assert_eq!(env.events.take().len(), 1);
-
-    // Agent CANNOT lower design back from person -> relay.
-    assert!(
-        env.run(
-            &c,
-            TaskAction::DecideSetNeeds(DecisionSetNeedsRequest {
-                id: d_design.id.clone(),
-                needs: DecisionNeeds::Relay,
-            }),
-        )
-        .is_err()
-    );
-    // Legacy unverified caller CANNOT lower.
-    assert!(
-        env.run(
-            &TaskCaller::unverified("", Some(AnswerProof::Person)),
-            TaskAction::DecideSetNeeds(DecisionSetNeedsRequest {
-                id: d_design.id.clone(),
-                needs: DecisionNeeds::Relay,
-            }),
-        )
-        .is_err()
-    );
-    // Person CANNOT lower install below its configured floor (person).
-    assert!(
-        env.run(
-            &person("laptop", Some(AnswerProof::Person)),
-            TaskAction::DecideSetNeeds(DecisionSetNeedsRequest {
-                id: d_install.id.clone(),
-                needs: DecisionNeeds::Relay,
-            }),
-        )
-        .is_err()
-    );
-    // Person with AnswerProof::Person CAN lower design back from person -> relay.
-    env.events.take();
-    let TaskReply::Decision(lowered) = env
-        .run(
-            &person("laptop", Some(AnswerProof::Person)),
-            TaskAction::DecideSetNeeds(DecisionSetNeedsRequest {
-                id: d_design.id.clone(),
-                needs: DecisionNeeds::Relay,
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(lowered.needs, DecisionNeeds::Relay);
-    assert_eq!(env.events.take().len(), 1);
-
-    // 4. Answering with AnswerProof::Signed on a relay decision is refused with
-    // 'no signing is configured'.
-    let signed_caller = person(
-        "laptop",
-        Some(AnswerProof::Signed {
-            key_id: "k1".into(),
-            sig: "c2ln".into(),
-            nonce: "0011".into(),
-            answered_at: Default::default(),
-        }),
-    );
-    let err = env
-        .run(
-            &signed_caller,
-            TaskAction::DecideAnswer(DecisionAnswerRequest {
-                id: d_design.id.clone(),
-                answer_verbatim: "Option A".into(),
-                chosen_option: "A".into(),
-            }),
-        )
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("no signing is configured"),
-        "{err:#}"
-    );
-    assert!(env.events.take().is_empty());
-
-    // 5. Legacy unverified caller refused for decide_answer on BOTH relay and person.
-    assert!(
-        env.run(
-            &TaskCaller::unverified(
-                "lead",
-                Some(AnswerProof::Relayed {
-                    from_host: "phone".into(),
-                    msg_ref: "hub:1".into(),
-                    msg_created_at: agent_bus::time_now(),
-                }),
-            ),
-            TaskAction::DecideAnswer(DecisionAnswerRequest {
-                id: d_design.id.clone(),
-                answer_verbatim: "Option A".into(),
-                chosen_option: "A".into(),
-            }),
-        )
-        .is_err()
-    );
-    assert!(
-        env.run(
-            &TaskCaller::unverified("", Some(AnswerProof::Person)),
-            TaskAction::DecideAnswer(DecisionAnswerRequest {
-                id: d_install.id.clone(),
-                answer_verbatim: "Approved".into(),
-                ..Default::default()
-            }),
-        )
-        .is_err()
-    );
-
-    // 6. Relayed proof rules:
-    // - empty msg_ref refused!
-    assert!(
-        env.run(
-            &TaskCaller::local(
-                "hub",
-                "lead",
-                Some(AnswerProof::Relayed {
-                    from_host: "phone".into(),
-                    msg_ref: "  ".into(),
-                    msg_created_at: agent_bus::time_now(),
-                }),
-            ),
-            TaskAction::DecideAnswer(DecisionAnswerRequest {
-                id: d_design.id.clone(),
-                answer_verbatim: "Option A".into(),
-                chosen_option: "A".into(),
-            }),
-        )
-        .is_err()
-    );
-    // - person (empty agent or "person") cannot send Relayed proof!
-    assert!(
-        env.run(
-            &TaskCaller::local(
-                "hub",
-                "",
-                Some(AnswerProof::Relayed {
-                    from_host: "phone".into(),
-                    msg_ref: "hub:10".into(),
-                    msg_created_at: agent_bus::time_now(),
-                }),
-            ),
-            TaskAction::DecideAnswer(DecisionAnswerRequest {
-                id: d_design.id.clone(),
-                answer_verbatim: "Option A".into(),
-                chosen_option: "A".into(),
-            }),
-        )
-        .is_err()
-    );
-    assert!(
-        env.run(
-            &TaskCaller::local(
-                "hub",
-                "person",
-                Some(AnswerProof::Relayed {
-                    from_host: "phone".into(),
-                    msg_ref: "hub:10".into(),
-                    msg_created_at: agent_bus::time_now(),
-                }),
-            ),
-            TaskAction::DecideAnswer(DecisionAnswerRequest {
-                id: d_design.id.clone(),
-                answer_verbatim: "Option A".into(),
-                chosen_option: "A".into(),
-            }),
-        )
-        .is_err()
-    );
-
-    // - relayed proof CANNOT close a person decision; decide note keeps it open!
-    let lead_relayed = TaskCaller::local(
-        "hub",
-        "lead@forged-host",
-        Some(AnswerProof::Relayed {
-            from_host: "phone".into(),
-            msg_ref: "hub:1842".into(),
-            msg_created_at: agent_bus::time_now(),
-        }),
-    );
-    assert!(
-        env.run(
-            &lead_relayed,
-            TaskAction::DecideAnswer(DecisionAnswerRequest {
-                id: d_install.id.clone(),
-                answer_verbatim: "Operator said yes".into(),
-                ..Default::default()
-            }),
-        )
-        .is_err()
-    );
-    assert!(env.events.take().is_empty());
-
-    // Non-closing note on d_install keeps status = open and increments note_count.
-    env.run(
-        &c,
-        TaskAction::DecideNote(DecisionNoteRequest {
-            id: d_install.id.clone(),
-            body: "Operator voiced approval; awaiting terminal confirmation".into(),
-        }),
-    )
-    .unwrap();
-    assert_eq!(env.events.take().len(), 1);
-    let TaskReply::DecisionDetail(det) = env
-        .run(
-            &c,
-            TaskAction::DecideShow {
-                id: d_install.id.clone(),
-            },
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(det.decision.status, DecisionStatus::Open);
-    assert_eq!(det.decision.note_count, 1);
-    assert_eq!(det.notes.len(), 1);
-
-    // - relayed proof DOES close relay decision, and answered_by is vouched
-    //   lead@hub (forged host replaced, never "person").
-    let TaskReply::DecisionAnswered(ans_design) = env
-        .run(
-            &lead_relayed,
-            TaskAction::DecideAnswer(DecisionAnswerRequest {
-                id: d_design.id.clone(),
-                answer_verbatim: "Do A first.".into(),
-                chosen_option: "A".into(),
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(ans_design.decision.status, DecisionStatus::Answered);
-    assert_eq!(ans_design.decision.proof_kind, Some(ProofKind::Relayed));
-    assert_eq!(ans_design.decision.answer_kind, AnswerKind::Verbatim);
-    assert_eq!(ans_design.decision.answered_by, "lead@hub");
-    assert_eq!(ans_design.decision.answered_host, "hub");
-    assert_eq!(ans_design.decision.relayed_from_host, "phone");
-    assert_eq!(ans_design.decision.relayed_msg_ref, "hub:1842");
-    assert_eq!(env.events.take().len(), 1);
-
-    // Answering again fails (immutable once answered).
-    assert!(
-        env.run(
-            &lead_relayed,
-            TaskAction::DecideAnswer(DecisionAnswerRequest {
-                id: d_design.id.clone(),
-                answer_verbatim: "Actually B".into(),
-                chosen_option: "B".into(),
-            }),
-        )
-        .is_err()
-    );
-
-    // 7. Agent cannot submit AnswerProof::Person; real person closes d_install.
-    assert!(
-        env.run(
-            &TaskCaller::local("laptop", "worker", Some(AnswerProof::Person)),
-            TaskAction::DecideAnswer(DecisionAnswerRequest {
-                id: d_install.id.clone(),
-                answer_verbatim: "spoofed".into(),
-                ..Default::default()
-            }),
-        )
-        .is_err()
-    );
-    let TaskReply::DecisionAnswered(ans_install) = env
-        .run(
-            &person("laptop", Some(AnswerProof::Person)),
-            TaskAction::DecideAnswer(DecisionAnswerRequest {
-                id: d_install.id.clone(),
-                answer_verbatim: "Approved for hub and laptop.".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(
-        ans_install.decision.proof_kind,
-        Some(ProofKind::CliUnverifiedPerson)
-    );
-    assert_eq!(ans_install.decision.answered_by, "person@laptop");
-    assert_eq!(ans_install.decision.answered_host, "laptop");
-
-    // 8. Programmatic config with signed floor is refused by service too.
-    let mut signed_cfg = Config {
-        host: "hub".into(),
-        ..Default::default()
-    };
-    signed_cfg.tasks.floors.delete = "signed".into();
-    let bad_env = TaskTestEnv::with_config(signed_cfg);
-    let err = bad_env
-        .run(
-            &c,
-            TaskAction::DecideAsk(DecisionAskRequest {
-                kind: DecisionKind::Delete,
-                question: "Delete?".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("no signing is configured"),
-        "{err:#}"
-    );
-}
-
-#[test]
 fn export_import_jsonl_round_trip_and_hyphenated_host_via_service() {
     let src = TaskTestEnv::new("Mac-Studio");
     let c = lead("Mac-Studio");
@@ -794,22 +336,7 @@ fn export_import_jsonl_round_trip_and_hyphenated_host_via_service() {
     )
     .unwrap();
 
-    let TaskReply::Decision(d1) = src
-        .run(
-            &c,
-            TaskAction::DecideAsk(DecisionAskRequest {
-                item_id: t1.id.clone(),
-                question: "Ship it?".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(d1.id, "Mac-Studio-d1");
-
-    // Verify Where locates both task and decision.
+    // Verify Where locates the task.
     let TaskReply::Where(w_t) = src
         .run(&c, TaskAction::Where { id: t1.id.clone() })
         .unwrap()
@@ -817,13 +344,6 @@ fn export_import_jsonl_round_trip_and_hyphenated_host_via_service() {
         panic!()
     };
     assert!(w_t.found && w_t.kind == "task" && w_t.store_host == "Mac-Studio");
-    let TaskReply::Where(w_d) = src
-        .run(&c, TaskAction::Where { id: d1.id.clone() })
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert!(w_d.found && w_d.kind == "decision");
 
     // Export JSONL from Mac-Studio (read -> 0 events).
     src.events.take();
@@ -831,30 +351,7 @@ fn export_import_jsonl_round_trip_and_hyphenated_host_via_service() {
         panic!()
     };
     assert!(src.events.take().is_empty());
-
-    // Inject a historical summary decision line to confirm import preserves answer_kind=summary.
-    let mut jsonl = exp.jsonl;
-    let hist = TaskExportRecord::Decision(agent_bus::Decision {
-        id: "Mac-Studio-d99".into(),
-        kind: DecisionKind::Design,
-        question: "Historical call".into(),
-        question_sha256: question_sha256("Historical call", &[]).unwrap(),
-        needs: DecisionNeeds::Relay,
-        asked_by: "lead@Mac-Studio".into(),
-        asked_at: agent_bus::Time::date_utc(2026, 12, 4, 10, 0, 0, 0),
-        status: DecisionStatus::Answered,
-        answer_verbatim: "Summary of earlier call".into(),
-        answer_kind: AnswerKind::Summary,
-        answered_by: "lead@Mac-Studio".into(),
-        answered_host: "Mac-Studio".into(),
-        answered_at: agent_bus::Time::date_utc(2026, 12, 4, 10, 5, 0, 0),
-        proof_kind: Some(ProofKind::Relayed),
-        relayed_from_host: "phone".into(),
-        relayed_msg_ref: "Mac-Studio:12".into(),
-        ..Default::default()
-    });
-    jsonl.push_str(&serde_json::to_string(&hist).unwrap());
-    jsonl.push('\n');
+    let jsonl = exp.jsonl;
 
     // Import into hub-two.
     let dst = TaskTestEnv::new("hub-two");
@@ -868,10 +365,10 @@ fn export_import_jsonl_round_trip_and_hyphenated_host_via_service() {
     assert_eq!(imp.items, 2);
     assert_eq!(imp.deps, 1);
     assert_eq!(imp.artifacts, 1);
-    assert_eq!(imp.decisions, 2);
     assert_eq!(imp.prefixes_added, vec!["Mac-Studio".to_string()]);
     let evs = dst.events.take();
-    assert_eq!(evs.len(), 2); // tasks + decisions
+    assert_eq!(evs.len(), 1);
+    assert_eq!(evs[0].what, CHANGED_TASKS);
 
     // Info shows both hub-two and Mac-Studio prefixes.
     let TaskReply::Info(info) = dst.run(&c2, TaskAction::Info).unwrap() else {
@@ -881,19 +378,19 @@ fn export_import_jsonl_round_trip_and_hyphenated_host_via_service() {
     assert!(info.prefixes.contains(&"hub-two".to_string()));
     assert!(info.prefixes.contains(&"Mac-Studio".to_string()));
 
-    // Imported IDs intact, historical summary preserved, new items allocate hub-two-t1.
-    let TaskReply::DecisionDetail(hist_det) = dst
+    // Imported IDs intact, new items allocate hub-two-t1.
+    let TaskReply::Where(w_imp) = dst
         .run(
             &c2,
-            TaskAction::DecideShow {
-                id: "Mac-Studio-d99".into(),
+            TaskAction::Where {
+                id: "Mac-Studio-t2".into(),
             },
         )
         .unwrap()
     else {
         panic!()
     };
-    assert_eq!(hist_det.decision.answer_kind, AnswerKind::Summary);
+    assert!(w_imp.found && w_imp.kind == "task" && w_imp.store_host == "hub-two");
     let fresh = dst.create(&c2, "Fresh on hub-two");
     assert_eq!(fresh.id, "hub-two-t1");
 
@@ -971,116 +468,16 @@ fn task_caller_from_bus_and_read_only_export() {
 }
 
 #[test]
-fn service_schema_version_refusal_and_preexisting_signed_decision_checks() {
-    // 1. Importing a decision with needs = signed is refused; a pre-existing DB row
-    // with needs = signed still refuses relayed, person, and signed answers.
+fn service_schema_version_refusal_and_corrupt_schema_version_checks() {
     let env = TaskTestEnv::new("hub");
     let c = lead("hub");
-    let signed_open = TaskExportRecord::Decision(agent_bus::Decision {
-        id: "hub-d1".into(),
-        kind: DecisionKind::Install,
-        question: "Legacy signed approval".into(),
-        question_sha256: question_sha256("Legacy signed approval", &[]).unwrap(),
-        needs: DecisionNeeds::Signed,
-        asked_by: "lead@hub".into(),
-        asked_at: agent_bus::Time::date_utc(2026, 12, 4, 12, 0, 0, 0),
-        status: DecisionStatus::Open,
-        ..Default::default()
-    });
-    let err = env
-        .run(
-            &c,
-            TaskAction::Import(TaskImportRequest {
-                jsonl: format!("{}\n", serde_json::to_string(&signed_open).unwrap()),
-            }),
-        )
-        .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("no signing is configured"),
-        "{err:#}"
-    );
-    assert!(env.events.take().is_empty());
 
-    // Seed a legacy needs=signed row directly in SQLite to verify answer guards.
-    let dec = env
-        .store
-        .create_decision(
-            "hub",
-            &NewDecision {
-                kind: "install".into(),
-                question: "Legacy signed approval".into(),
-                question_sha256: question_sha256("Legacy signed approval", &[]).unwrap(),
-                needs: "signed".into(),
-                asked_by: "lead@hub".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(dec.id, "hub-d1");
-    env.events.take();
-
-    let relayed = TaskCaller::local(
-        "hub",
-        "lead",
-        Some(AnswerProof::Relayed {
-            from_host: "phone".into(),
-            msg_ref: "hub:77".into(),
-            msg_created_at: agent_bus::time_now(),
-        }),
-    );
-    assert!(
-        env.run(
-            &relayed,
-            TaskAction::DecideAnswer(DecisionAnswerRequest {
-                id: "hub-d1".into(),
-                answer_verbatim: "relayed".into(),
-                ..Default::default()
-            }),
-        )
-        .is_err()
-    );
-    assert!(
-        env.run(
-            &person("laptop", Some(AnswerProof::Person)),
-            TaskAction::DecideAnswer(DecisionAnswerRequest {
-                id: "hub-d1".into(),
-                answer_verbatim: "terminal".into(),
-                ..Default::default()
-            }),
-        )
-        .is_err()
-    );
-    let err = env
-        .run(
-            &person(
-                "laptop",
-                Some(AnswerProof::Signed {
-                    key_id: "k1".into(),
-                    sig: "sig".into(),
-                    nonce: "n1".into(),
-                    answered_at: Default::default(),
-                }),
-            ),
-            TaskAction::DecideAnswer(DecisionAnswerRequest {
-                id: "hub-d1".into(),
-                answer_verbatim: "signed".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("no signing is configured"),
-        "{err:#}"
-    );
-    assert!(env.events.take().is_empty());
-
-    // 2. Higher schema_version refuses mutations via AgentService::tasks and emits no events.
+    // 1. Higher schema_version refuses mutations via AgentService::tasks and emits no events.
     let future_snap = TaskExportRecord::Meta(agent_bus::TaskExportMeta {
         schema_version: 9,
         store_host: "other".into(),
         prefixes: vec!["other".into()],
         next_task_seq: 1,
-        next_decision_seq: 1,
     });
     let err = env
         .run(
@@ -1097,7 +494,7 @@ fn service_schema_version_refusal_and_preexisting_signed_decision_checks() {
     );
     assert!(env.events.take().is_empty());
 
-    // 3. Corrupt / unparsable task_meta.schema_version refuses task commands cleanly via service.
+    // 2. Corrupt / unparsable task_meta.schema_version refuses task commands cleanly via service.
     let corrupt_env = TaskTestEnv::new("hub");
     let raw = rusqlite::Connection::open(&corrupt_env.db_path).unwrap();
     raw.execute(
@@ -1181,64 +578,7 @@ fn import_requires_local_store_host_and_validates_rows() {
     assert!(env.events.take().is_empty());
 
     // (b) Row validation rejects every forged/inconsistent row even from the local CLI.
-    let mk_ans_dec = |id: &str, q: &str| agent_bus::Decision {
-        id: id.into(),
-        kind: DecisionKind::Design,
-        question: q.into(),
-        question_sha256: question_sha256(q, &[]).unwrap(),
-        needs: DecisionNeeds::Relay,
-        asked_by: "lead@other".into(),
-        asked_at: agent_bus::Time::date_utc(2026, 12, 4, 12, 0, 0, 0),
-        status: DecisionStatus::Answered,
-        answer_verbatim: "Yes".into(),
-        answer_kind: AnswerKind::Verbatim,
-        answered_by: "lead@other".into(),
-        answered_host: "other".into(),
-        answered_at: agent_bus::Time::date_utc(2026, 12, 4, 12, 1, 0, 0),
-        proof_kind: Some(ProofKind::Relayed),
-        relayed_from_host: "phone".into(),
-        relayed_msg_ref: "other:1".into(),
-        ..Default::default()
-    };
-
     let bad_records: Vec<(&str, TaskExportRecord)> = vec![
-        ("missing proof_kind", {
-            let mut d = mk_ans_dec("other-d1", "Q1?");
-            d.proof_kind = None;
-            TaskExportRecord::Decision(d)
-        }),
-        ("missing answered_by", {
-            let mut d = mk_ans_dec("other-d2", "Q2?");
-            d.answered_by.clear();
-            TaskExportRecord::Decision(d)
-        }),
-        ("signed_presence proof", {
-            let mut d = mk_ans_dec("other-d3", "Q3?");
-            d.proof_kind = Some(ProofKind::SignedPresence);
-            d.proof_key_id = "k1".into();
-            d.proof_sig = "sig".into();
-            TaskExportRecord::Decision(d)
-        }),
-        ("needs = signed", {
-            let mut d = mk_ans_dec("other-d4", "Q4?");
-            d.needs = DecisionNeeds::Signed;
-            TaskExportRecord::Decision(d)
-        }),
-        ("question_sha256 mismatch", {
-            let mut d = mk_ans_dec("other-d5", "Q5?");
-            d.question_sha256 = sha('0');
-            TaskExportRecord::Decision(d)
-        }),
-        ("relayed proof on person needs", {
-            let mut d = mk_ans_dec("other-d6", "Q6?");
-            d.needs = DecisionNeeds::Person;
-            TaskExportRecord::Decision(d)
-        }),
-        ("open decision with answer fields", {
-            let mut d = mk_ans_dec("other-d7", "Q7?");
-            d.status = DecisionStatus::Open;
-            TaskExportRecord::Decision(d)
-        }),
         (
             "second head ref on existing (item, source)",
             TaskExportRecord::Ref(agent_bus::TaskRef {
@@ -1309,97 +649,6 @@ fn import_requires_local_store_host_and_validates_rows() {
         panic!()
     };
     assert_eq!(rep.items, 1);
-}
-
-#[test]
-fn concurrent_set_needs_person_vs_relayed_answer_never_races() {
-    let env = Arc::new(TaskTestEnv::new("hub"));
-    let c = lead("hub");
-
-    for round in 0..20 {
-        let TaskReply::Decision(d) = env
-            .run(
-                &c,
-                TaskAction::DecideAsk(DecisionAskRequest {
-                    kind: DecisionKind::Design,
-                    question: format!("Concurrent needs race round {round}?"),
-                    ..Default::default()
-                }),
-            )
-            .unwrap()
-        else {
-            panic!()
-        };
-
-        let barrier = Arc::new(Barrier::new(2));
-        let (set_res, ans_res) = std::thread::scope(|s| {
-            let e1 = Arc::clone(&env);
-            let b1 = Arc::clone(&barrier);
-            let id1 = d.id.clone();
-            let h1 = s.spawn(move || {
-                let caller = lead("hub");
-                b1.wait();
-                e1.run(
-                    &caller,
-                    TaskAction::DecideSetNeeds(DecisionSetNeedsRequest {
-                        id: id1,
-                        needs: DecisionNeeds::Person,
-                    }),
-                )
-            });
-
-            let e2 = Arc::clone(&env);
-            let b2 = Arc::clone(&barrier);
-            let id2 = d.id.clone();
-            let h2 = s.spawn(move || {
-                let caller = TaskCaller::local(
-                    "hub",
-                    "lead",
-                    Some(AnswerProof::Relayed {
-                        from_host: "phone".into(),
-                        msg_ref: format!("hub:{}", round + 1),
-                        msg_created_at: agent_bus::time_now(),
-                    }),
-                );
-                b2.wait();
-                e2.run(
-                    &caller,
-                    TaskAction::DecideAnswer(DecisionAnswerRequest {
-                        id: id2,
-                        answer_verbatim: "Relayed yes".into(),
-                        ..Default::default()
-                    }),
-                )
-            });
-            (h1.join().unwrap(), h2.join().unwrap())
-        });
-
-        let TaskReply::DecisionDetail(det) = env
-            .run(&c, TaskAction::DecideShow { id: d.id.clone() })
-            .unwrap()
-        else {
-            panic!()
-        };
-        // Invariant: a person-needs decision is NEVER closed with a relayed proof.
-        assert!(
-            !(det.decision.status == DecisionStatus::Answered
-                && det.decision.needs == DecisionNeeds::Person
-                && det.decision.proof_kind == Some(ProofKind::Relayed)),
-            "round {round}: race closed a person decision with relayed proof!"
-        );
-        match (set_res.is_ok(), ans_res.is_ok()) {
-            (true, false) => {
-                assert_eq!(det.decision.status, DecisionStatus::Open);
-                assert_eq!(det.decision.needs, DecisionNeeds::Person);
-            }
-            (false, true) => {
-                assert_eq!(det.decision.status, DecisionStatus::Answered);
-                assert_eq!(det.decision.needs, DecisionNeeds::Relay);
-                assert_eq!(det.decision.proof_kind, Some(ProofKind::Relayed));
-            }
-            other => panic!("round {round}: unexpected race outcome {other:?}"),
-        }
-    }
 }
 
 #[test]
@@ -1628,25 +877,6 @@ fn import_rejects_overflowing_sequence_id() {
         )
         .is_err()
     );
-    let overflow_dec = TaskExportRecord::Decision(agent_bus::Decision {
-        id: format!("hub-d{}", i64::MAX),
-        kind: DecisionKind::Design,
-        question: "Overflow?".into(),
-        question_sha256: question_sha256("Overflow?", &[]).unwrap(),
-        needs: DecisionNeeds::Relay,
-        asked_by: "lead@hub".into(),
-        status: DecisionStatus::Open,
-        ..Default::default()
-    });
-    assert!(
-        env.run(
-            &c,
-            TaskAction::Import(TaskImportRequest {
-                jsonl: format!("{}\n", serde_json::to_string(&overflow_dec).unwrap()),
-            }),
-        )
-        .is_err()
-    );
     // Subsequent local create still allocates hub-t1 cleanly.
     let fresh = env.create(&c, "Normal item");
     assert_eq!(fresh.id, "hub-t1");
@@ -1809,81 +1039,6 @@ fn task_update_job_is_refused_and_names_task_check() {
 }
 
 #[test]
-fn raised_floor_after_ask_enforced_at_answer() {
-    let env = TaskTestEnv::new("hub");
-    let c = lead("hub");
-    // Ask under default relay floor.
-    let TaskReply::Decision(d) = env
-        .run(
-            &c,
-            TaskAction::DecideAsk(DecisionAskRequest {
-                kind: DecisionKind::Install,
-                question: "Install release?".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(d.needs, DecisionNeeds::Relay);
-
-    // Reload service against the same DB with tasks.floors.install raised to "person".
-    let mut raised_cfg = Config {
-        host: "hub".into(),
-        ..Default::default()
-    };
-    raised_cfg
-        .unmarshal_json(br#"{"tasks":{"floors":{"install":"person"}}}"#)
-        .unwrap();
-    let raised_svc = AgentService::new(
-        raised_cfg,
-        Arc::clone(&env.store),
-        Arc::new(NoTerm),
-        Arc::new(agent_backend::new_registry()),
-        "",
-    );
-
-    // Relayed proof is now refused even though stored needs is "relay".
-    let relayed = TaskCaller::local(
-        "hub",
-        "lead",
-        Some(AnswerProof::Relayed {
-            from_host: "phone".into(),
-            msg_ref: "hub:50".into(),
-            msg_created_at: agent_bus::time_now(),
-        }),
-    );
-    let err = raised_svc
-        .tasks(
-            &relayed,
-            TaskRequest::new(TaskAction::DecideAnswer(DecisionAnswerRequest {
-                id: d.id.clone(),
-                answer_verbatim: "Relayed yes".into(),
-                ..Default::default()
-            })),
-        )
-        .unwrap_err();
-    assert!(err.to_string().contains("person"), "{err:#}");
-
-    // Direct person proof satisfies the raised floor and closes the decision.
-    let TaskReply::DecisionAnswered(ans) = raised_svc
-        .tasks(
-            &person("laptop", Some(AnswerProof::Person)),
-            TaskRequest::new(TaskAction::DecideAnswer(DecisionAnswerRequest {
-                id: d.id.clone(),
-                answer_verbatim: "Approved in terminal".into(),
-                ..Default::default()
-            })),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(ans.decision.status, DecisionStatus::Answered);
-}
-
-#[test]
 fn empty_update_refused_without_version_bump_or_event() {
     let env = TaskTestEnv::new("hub");
     let c = lead("hub");
@@ -1922,9 +1077,8 @@ fn empty_update_refused_without_version_bump_or_event() {
 }
 
 #[test]
-fn identity_text_validation_on_legacy_caller_and_wire_fields() {
+fn identity_text_validation_on_legacy_caller() {
     let env = TaskTestEnv::new("hub");
-    let c = lead("hub");
 
     // 10(c) Legacy None caller with control chars, bidi/format chars, or >128 chars refused.
     let overlong = "a".repeat(129);
@@ -1947,122 +1101,10 @@ fn identity_text_validation_on_legacy_caller_and_wire_fields() {
             "legacy caller unexpectedly accepted {bad_agent:?}"
         );
     }
-
-    let TaskReply::Decision(d) = env
-        .run(
-            &c,
-            TaskAction::DecideAsk(DecisionAskRequest {
-                question: "Check relay fields?".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-
-    // 10(c) relayed_msg_ref with control/bidi/overlong text refused.
-    for bad_ref in ["hub:1\nspoof", "hub:\u{202e}1", overlong.as_str()] {
-        assert!(
-            env.run(
-                &TaskCaller::local(
-                    "hub",
-                    "lead",
-                    Some(AnswerProof::Relayed {
-                        from_host: "phone".into(),
-                        msg_ref: bad_ref.into(),
-                        msg_created_at: agent_bus::time_now(),
-                    }),
-                ),
-                TaskAction::DecideAnswer(DecisionAnswerRequest {
-                    id: d.id.clone(),
-                    answer_verbatim: "Yes".into(),
-                    ..Default::default()
-                }),
-            )
-            .is_err(),
-            "relayed_msg_ref unexpectedly accepted {bad_ref:?}"
-        );
-    }
-
-    // 10(d) relayed_from_host must pass validate_host when non-empty.
-    for bad_host in ["bad host", "   ", "phone\n", "phone.local", "../etc"] {
-        assert!(
-            env.run(
-                &TaskCaller::local(
-                    "hub",
-                    "lead",
-                    Some(AnswerProof::Relayed {
-                        from_host: bad_host.into(),
-                        msg_ref: "hub:99".into(),
-                        msg_created_at: agent_bus::time_now(),
-                    }),
-                ),
-                TaskAction::DecideAnswer(DecisionAnswerRequest {
-                    id: d.id.clone(),
-                    answer_verbatim: "Yes".into(),
-                    ..Default::default()
-                }),
-            )
-            .is_err(),
-            "relayed_from_host unexpectedly accepted {bad_host:?}"
-        );
-    }
-
-    // Relayed proof whose msg_ref host does not match caller's verified host is refused.
-    let wrong_host_err = env
-        .run(
-            &TaskCaller::local(
-                "laptop",
-                "lead",
-                Some(AnswerProof::Relayed {
-                    from_host: "phone".into(),
-                    msg_ref: "hub:99".into(),
-                    msg_created_at: agent_bus::time_now(),
-                }),
-            ),
-            TaskAction::DecideAnswer(DecisionAnswerRequest {
-                id: d.id.clone(),
-                answer_verbatim: "wrong ref host".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap_err();
-    assert!(
-        wrong_host_err
-            .to_string()
-            .contains("does not match caller's verified host"),
-        "wrong host msg_ref err = {wrong_host_err:#}"
-    );
-
-    // Valid relayed_from_host and valid msg_ref succeed.
-    let TaskReply::DecisionAnswered(ans) = env
-        .run(
-            &TaskCaller::local(
-                "hub",
-                "lead",
-                Some(AnswerProof::Relayed {
-                    from_host: "phone".into(),
-                    msg_ref: "hub:99".into(),
-                    msg_created_at: agent_bus::time_now(),
-                }),
-            ),
-            TaskAction::DecideAnswer(DecisionAnswerRequest {
-                id: d.id.clone(),
-                answer_verbatim: "Yes".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(ans.decision.relayed_from_host, "phone");
-    assert_eq!(ans.decision.relayed_msg_ref, "hub:99");
 }
 
 #[test]
-fn relay_timestamp_single_line_fields_and_install_40_hex_validation() {
+fn single_line_fields_and_install_40_hex_validation() {
     let env = TaskTestEnv::new("hub");
     let c = lead("hub");
 
@@ -2090,61 +1132,6 @@ fn relay_timestamp_single_line_fields_and_install_40_hex_validation() {
             )
             .is_err(),
             "source should reject {bad:?}"
-        );
-        assert!(
-            env.run(
-                &c,
-                TaskAction::DecideAsk(DecisionAskRequest {
-                    question: bad.into(),
-                    ..Default::default()
-                }),
-            )
-            .is_err(),
-            "question should reject {bad:?}"
-        );
-        assert!(
-            env.run(
-                &c,
-                TaskAction::DecideAsk(DecisionAskRequest {
-                    question: "ok?".into(),
-                    recommendation: bad.into(),
-                    ..Default::default()
-                }),
-            )
-            .is_err(),
-            "recommendation should reject {bad:?}"
-        );
-        assert!(
-            env.run(
-                &c,
-                TaskAction::DecideAsk(DecisionAskRequest {
-                    question: "ok?".into(),
-                    options: vec![DecisionOption {
-                        key: "A".into(),
-                        label: bad.into(),
-                        detail: String::new(),
-                    }],
-                    ..Default::default()
-                }),
-            )
-            .is_err(),
-            "option label should reject {bad:?}"
-        );
-        assert!(
-            env.run(
-                &c,
-                TaskAction::DecideAsk(DecisionAskRequest {
-                    question: "ok?".into(),
-                    options: vec![DecisionOption {
-                        key: bad.into(),
-                        label: "ok".into(),
-                        detail: String::new(),
-                    }],
-                    ..Default::default()
-                }),
-            )
-            .is_err(),
-            "option key should reject {bad:?}"
         );
     }
 
@@ -2236,66 +1223,6 @@ fn relay_timestamp_single_line_fields_and_install_40_hex_validation() {
             "record_install should reject non-40-hex build_revision {bad_build:?}"
         );
     }
-
-    // Finding 3: store rejects relayed proof with zero or pre-decision msg_created_at.
-    let TaskReply::Decision(d) = env
-        .run(
-            &c,
-            TaskAction::DecideAsk(DecisionAskRequest {
-                question: "Ship now?".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    let zero_err = env
-        .run(
-            &TaskCaller::local(
-                "hub",
-                "lead",
-                Some(AnswerProof::Relayed {
-                    from_host: "phone".into(),
-                    msg_ref: "hub:1".into(),
-                    msg_created_at: BusTime::zero(),
-                }),
-            ),
-            TaskAction::DecideAnswer(DecisionAnswerRequest {
-                id: d.id.clone(),
-                answer_verbatim: "yes".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap_err();
-    assert!(
-        zero_err.to_string().contains("requires msg_created_at"),
-        "zero msg_created_at err = {zero_err:#}"
-    );
-
-    let older = BusTime(d.asked_at.0 - chrono::Duration::seconds(5));
-    let older_err = env
-        .run(
-            &TaskCaller::local(
-                "hub",
-                "lead",
-                Some(AnswerProof::Relayed {
-                    from_host: "phone".into(),
-                    msg_ref: "hub:1".into(),
-                    msg_created_at: older,
-                }),
-            ),
-            TaskAction::DecideAnswer(DecisionAnswerRequest {
-                id: d.id.clone(),
-                answer_verbatim: "old message".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap_err();
-    assert!(
-        older_err.to_string().contains("before decision"),
-        "older msg_created_at err = {older_err:#}"
-    );
 }
 
 #[test]
@@ -2927,7 +1854,7 @@ fn record_check_enforces_pinned_sha256_when_configured() {
 }
 
 #[test]
-fn task_config_checks_pin_rm_floors_remote_refusal_and_record_check() {
+fn task_config_checks_pin_rm_remote_refusal_and_record_check() {
     // Store with EMPTY app config (simulating `agent bus run --saved` with default config).
     let env = TaskTestEnv::new("hub");
     let local = lead("hub");
@@ -2935,16 +1862,12 @@ fn task_config_checks_pin_rm_floors_remote_refusal_and_record_check() {
     let legacy = TaskCaller::unverified("worker", None);
     let head = sha('e');
 
-    // 1. Initially empty checks and default `relay` floors.
+    // 1. Initially empty checks.
     let TaskReply::Config(cfg0) = env.run(&local, TaskAction::ConfigShow).unwrap() else {
         panic!()
     };
     assert_eq!(cfg0.store_host, "hub");
     assert!(cfg0.checks.is_empty());
-    assert_eq!(cfg0.floors.design, DecisionNeeds::Relay);
-    assert_eq!(cfg0.floors.install, DecisionNeeds::Relay);
-    assert_eq!(cfg0.floors.push, DecisionNeeds::Relay);
-    assert_eq!(cfg0.floors.delete, DecisionNeeds::Relay);
 
     // Create a review task for `rmuxai`; `Show` reports `registered_check = None`.
     let TaskReply::Item(t) = env
@@ -3023,19 +1946,6 @@ fn task_config_checks_pin_rm_floors_remote_refusal_and_record_check() {
         assert!(
             e2.to_string().contains("store host"),
             "{label} rm check err = {e2:#}"
-        );
-        let e3 = env
-            .run(
-                caller,
-                TaskAction::ConfigSetFloor(TaskConfigSetFloorRequest {
-                    kind: DecisionKind::Install,
-                    floor: DecisionNeeds::Person,
-                }),
-            )
-            .unwrap_err();
-        assert!(
-            e3.to_string().contains("store host"),
-            "{label} set floor err = {e3:#}"
         );
     }
 
@@ -3189,79 +2099,7 @@ fn task_config_checks_pin_rm_floors_remote_refusal_and_record_check() {
         .is_err()
     );
 
-    // 6. Floors: `signed` is refused; `install -> person` persists in `task_meta` and is enforced on `decide ask`.
-    let signed_err = env
-        .run(
-            &local,
-            TaskAction::ConfigSetFloor(TaskConfigSetFloorRequest {
-                kind: DecisionKind::Install,
-                floor: DecisionNeeds::Signed,
-            }),
-        )
-        .unwrap_err();
-    assert!(
-        signed_err.to_string().contains("no signing is configured"),
-        "signed floor err = {signed_err:#}"
-    );
-    let TaskReply::Config(cfg4) = env
-        .run(
-            &local,
-            TaskAction::ConfigSetFloor(TaskConfigSetFloorRequest {
-                kind: DecisionKind::Install,
-                floor: DecisionNeeds::Person,
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(cfg4.floors.install, DecisionNeeds::Person);
-    assert_eq!(cfg4.floors.design, DecisionNeeds::Relay);
-
-    let relay_err = env
-        .run(
-            &local,
-            TaskAction::DecideAsk(DecisionAskRequest {
-                item_id: String::new(),
-                kind: DecisionKind::Install,
-                blocking: false,
-                question: "Install new hub build?".into(),
-                options: vec![],
-                recommendation: String::new(),
-                needs: Some(DecisionNeeds::Relay),
-            }),
-        )
-        .unwrap_err();
-    assert!(
-        relay_err
-            .to_string()
-            .contains("requires at least needs = \"person\""),
-        "floor refusal err = {relay_err:#}"
-    );
-    let TaskReply::Decision(dec) = env
-        .run(
-            &local,
-            TaskAction::DecideAsk(DecisionAskRequest {
-                item_id: String::new(),
-                kind: DecisionKind::Install,
-                blocking: false,
-                question: "Install new hub build?".into(),
-                options: vec![],
-                recommendation: String::new(),
-                needs: None,
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(
-        dec.needs,
-        DecisionNeeds::Person,
-        "task_meta floor must default install decision to person"
-    );
-
-    // 7. Fallback: an env with app-config checks/floors uses them while `task_meta` has none,
+    // 6. Fallback: an env with app-config checks uses them while `task_meta` has none,
     // and `task_meta` overrides once set.
     let fallback_env = TaskTestEnv::with_checks("hub", &[("legacy-repo", "legacy-check")]);
     let TaskReply::Config(fb0) = fallback_env.run(&local, TaskAction::ConfigShow).unwrap() else {
@@ -3368,293 +2206,36 @@ fn v1_jsonl_import_is_refused_by_a_v3_store() {
         + "\n";
 
     // A v3 store refuses a pre-v3 snapshot outright (its migration, not the
-    // import, converts old rows) and imports nothing.
+    // import, converts old rows) and imports nothing. A full v1 snapshot is
+    // refused by its meta line, before its pre-v3 states fail to decode.
     let err = env
         .run(
             &c,
-            TaskAction::Import(TaskImportRequest { jsonl: v1_jsonl }),
+            TaskAction::Import(TaskImportRequest {
+                jsonl: v1_jsonl.clone(),
+            }),
         )
         .unwrap_err();
     assert!(
         format!("{err:#}").contains("cannot import a schema v1 task snapshot"),
         "{err:#}"
     );
+    // The v1 meta line alone reaches the store's schema-version refusal.
+    let v1_meta = format!("{}\n", v1_jsonl.lines().next().unwrap());
+    let err = env
+        .run(&c, TaskAction::Import(TaskImportRequest { jsonl: v1_meta }))
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("cannot import a schema v1 task snapshot"),
+        "{err:#}"
+    );
+    assert!(env.events.take().is_empty());
     assert!(
         env.run(
             &c,
             TaskAction::Show {
                 id: "legacy-hub-t1".into(),
             },
-        )
-        .is_err()
-    );
-}
-
-#[test]
-fn decide_record_earlier_person_message_and_floor_enforcement() {
-    let mut cfg = Config {
-        host: "hub".into(),
-        ..Default::default()
-    };
-    cfg.unmarshal_json(br#"{"tasks":{"floors":{"install":"person"}}}"#)
-        .unwrap();
-    let env = TaskTestEnv::with_config(cfg);
-    let c = lead("hub");
-    let p = person("hub", Some(AnswerProof::Person));
-    let t = env.create(&c, "Neutral terms direction");
-    env.events.take();
-
-    // 1. d15 case: person message predates the question by hours; decide record succeeds
-    // in one transaction, sets recorded_after_fact = true, stores verbatim answer + optional
-    // relayer commentary note, and emits CHANGED_DECISIONS.
-    let earlier = BusTime(agent_bus::time_now().0 - chrono::Duration::hours(3));
-    let relayed_earlier = TaskCaller::local(
-        "hub",
-        "lead",
-        Some(AnswerProof::Relayed {
-            from_host: "phone".into(),
-            msg_ref: "hub:5713".into(),
-            msg_created_at: earlier,
-        }),
-    );
-    let TaskReply::DecisionRecorded(rec_rep) = env
-        .run(
-            &relayed_earlier,
-            TaskAction::DecideRecord(DecisionRecordRequest {
-                item_id: t.id.clone(),
-                kind: DecisionKind::Design,
-                needs: None,
-                question: "Keep git terms out of the task layer?".into(),
-                options: vec![
-                    DecisionOption {
-                        key: "A".into(),
-                        label: "Neutral terms".into(),
-                        detail: String::new(),
-                    },
-                    DecisionOption {
-                        key: "B".into(),
-                        label: "Backend-specific names".into(),
-                        detail: String::new(),
-                    },
-                ],
-                recommendation: "A".into(),
-                answer_verbatim: "Use neutral terms: revision, line, published, source.".into(),
-                chosen_option: "A".into(),
-                relayer_note: "Relayer's reading: applies to schema, wire, and CLI.".into(),
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    let rec = rec_rep.decision;
-    assert_eq!(rec.status, DecisionStatus::Answered);
-    assert!(rec.recorded_after_fact);
-    assert_eq!(rec.relayed_msg_at, earlier);
-    assert!(rec_rep.shared_msg_decisions.is_empty());
-    assert_eq!(rec.item_id, t.id);
-    assert_eq!(rec.chosen_option, "A");
-    assert_eq!(
-        rec.answer_verbatim,
-        "Use neutral terms: revision, line, published, source."
-    );
-    assert_eq!(rec.proof_kind, Some(ProofKind::Relayed));
-    assert_eq!(rec.relayed_from_host, "phone");
-    assert_eq!(rec.relayed_msg_ref, "hub:5713");
-    assert_eq!(rec.note_count, 1);
-
-    let evs = env.events.take();
-    assert_eq!(evs.len(), 1);
-    assert_eq!(evs[0].what, CHANGED_DECISIONS);
-    assert_eq!(evs[0].id, rec.id);
-
-    let TaskReply::DecisionDetail(det) = env
-        .run(&c, TaskAction::DecideShow { id: rec.id.clone() })
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert!(det.decision.recorded_after_fact);
-    assert_eq!(det.decision.relayed_msg_at, earlier);
-    assert!(det.shared_msg_decisions.is_empty());
-    assert_eq!(det.notes.len(), 1);
-    assert!(det.notes[0].body.contains("Relayer's reading"));
-
-    // 1b. Reusing the SAME cited message `hub:5713` for a second design decision succeeds,
-    // lists the first decision's ID in the reply, records a reuse note, and `DecideShow`
-    // on BOTH decisions lists the sibling ID.
-    let TaskReply::DecisionRecorded(rec2_rep) = env
-        .run(
-            &relayed_earlier,
-            TaskAction::DecideRecord(DecisionRecordRequest {
-                item_id: t.id.clone(),
-                kind: DecisionKind::Design,
-                question: "Rename artifact kinds to checkout and line?".into(),
-                answer_verbatim: "Use neutral terms: revision, line, published, source.".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(rec2_rep.shared_msg_decisions, vec![rec.id.clone()]);
-    assert_eq!(rec2_rep.decision.relayed_msg_at, earlier);
-    assert_eq!(rec2_rep.decision.note_count, 1);
-    let TaskReply::DecisionDetail(det2) = env
-        .run(
-            &c,
-            TaskAction::DecideShow {
-                id: rec2_rep.decision.id.clone(),
-            },
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(det2.shared_msg_decisions, vec![rec.id.clone()]);
-    assert!(
-        det2.notes
-            .iter()
-            .any(|n| n.body.contains("hub:5713") && n.body.contains(&rec.id)),
-        "expected reuse note on second decision: {:?}",
-        det2.notes
-    );
-    let TaskReply::DecisionDetail(det1_after) = env
-        .run(&c, TaskAction::DecideShow { id: rec.id.clone() })
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(
-        det1_after.shared_msg_decisions,
-        vec![rec2_rep.decision.id.clone()]
-    );
-
-    // 2. Relayed `decide record` is allowed ONLY for kind `design` — `install`, `push`, and
-    // `delete` are refused EVEN when their floor is `relay` (`push` and `delete` default to relay).
-    for non_design in [
-        DecisionKind::Install,
-        DecisionKind::Push,
-        DecisionKind::Delete,
-    ] {
-        let kind_err = env
-            .run(
-                &relayed_earlier,
-                TaskAction::DecideRecord(DecisionRecordRequest {
-                    kind: non_design,
-                    question: format!("Approve {} after the fact?", non_design.as_str()),
-                    answer_verbatim: "Yes go ahead.".into(),
-                    ..Default::default()
-                }),
-            )
-            .unwrap_err();
-        let msg = format!("{kind_err:#}");
-        assert!(
-            msg.contains("only allowed for kind \"design\"")
-                && msg.contains("decide ask")
-                && msg.contains("decide answer"),
-            "non-design relayed record ({non_design:?}) err = {msg}"
-        );
-    }
-    let needs_err = env
-        .run(
-            &relayed_earlier,
-            TaskAction::DecideRecord(DecisionRecordRequest {
-                kind: DecisionKind::Design,
-                needs: Some(DecisionNeeds::Person),
-                question: "High-bar design?".into(),
-                answer_verbatim: "Yes.".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap_err();
-    assert!(
-        needs_err.to_string().contains("person"),
-        "needs err = {needs_err:#}"
-    );
-
-    // 3. Direct Person proof records any kind (including install) with recorded_after_fact = true.
-    let TaskReply::DecisionRecorded(rec_p_rep) = env
-        .run(
-            &p,
-            TaskAction::DecideRecord(DecisionRecordRequest {
-                kind: DecisionKind::Install,
-                question: "Install hub binary after merge?".into(),
-                answer_verbatim: "Approved for hub install.".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    let rec_p = rec_p_rep.decision;
-    assert_eq!(rec_p.status, DecisionStatus::Answered);
-    assert!(rec_p.recorded_after_fact);
-    assert!(rec_p.relayed_msg_at.is_zero());
-    assert!(rec_p_rep.shared_msg_decisions.is_empty());
-    assert_eq!(rec_p.proof_kind, Some(ProofKind::CliUnverifiedPerson));
-    assert_eq!(rec_p.answered_by, "person@hub");
-    assert_eq!(rec_p.note_count, 0);
-
-    // 4. Invalid option, zero msg_created_at, signed needs, and legacy unverified caller are refused.
-    assert!(
-        env.run(
-            &relayed_earlier,
-            TaskAction::DecideRecord(DecisionRecordRequest {
-                question: "Pick one?".into(),
-                options: vec![DecisionOption {
-                    key: "A".into(),
-                    label: "Alpha".into(),
-                    detail: String::new(),
-                }],
-                chosen_option: "Z".into(),
-                answer_verbatim: "Z".into(),
-                ..Default::default()
-            }),
-        )
-        .is_err()
-    );
-    assert!(
-        env.run(
-            &TaskCaller::local(
-                "hub",
-                "lead",
-                Some(AnswerProof::Relayed {
-                    from_host: "phone".into(),
-                    msg_ref: "hub:5713".into(),
-                    msg_created_at: BusTime::zero(),
-                }),
-            ),
-            TaskAction::DecideRecord(DecisionRecordRequest {
-                question: "Zero timestamp?".into(),
-                answer_verbatim: "No".into(),
-                ..Default::default()
-            }),
-        )
-        .is_err()
-    );
-    assert!(
-        env.run(
-            &p,
-            TaskAction::DecideRecord(DecisionRecordRequest {
-                needs: Some(DecisionNeeds::Signed),
-                question: "Signed?".into(),
-                answer_verbatim: "No".into(),
-                ..Default::default()
-            }),
-        )
-        .is_err()
-    );
-    assert!(
-        env.run(
-            &TaskCaller::unverified("lead", Some(AnswerProof::Person)),
-            TaskAction::DecideRecord(DecisionRecordRequest {
-                question: "Unverified?".into(),
-                answer_verbatim: "No".into(),
-                ..Default::default()
-            }),
         )
         .is_err()
     );
@@ -5019,38 +3600,6 @@ fn canonical_owner_host_on_writes_and_owner_queries() {
         panic!()
     };
     assert!(wrong_case_agent.is_empty(), "{wrong_case_agent:?}");
-
-    // 5. DecideList asked_by matches exact agent + canonicalized host too.
-    let dec = env
-        .svc
-        .storage()
-        .create_decision(
-            "hub",
-            &NewDecision {
-                kind: "design".into(),
-                question: "Asked before rename?".into(),
-                question_sha256: "aa".into(),
-                needs: "relay".into(),
-                asked_by: "worker@old-laptop".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let TaskReply::Decisions(decs) = env
-        .run(
-            &local,
-            TaskAction::DecideList(DecisionListRequest {
-                all: true,
-                asked_by: "worker@LAPTOP".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(decs.len(), 1);
-    assert_eq!(decs[0].id, dec.id);
 }
 
 #[test]
@@ -6469,25 +5018,7 @@ fn v3_transition_table_and_closing_needs_a_resolution() {
     assert_eq!(unblocked.state, TaskState::Active);
     assert!(unblocked.blocked_reason.is_empty());
 
-    // The pre-v3 states are refused with the badges hint; --no-job too.
-    for old in [
-        TaskState::InProgress,
-        TaskState::Review,
-        TaskState::Green,
-        TaskState::Landed,
-        TaskState::Installed,
-    ] {
-        let err = env
-            .run(
-                &c,
-                TaskAction::Update(Box::new(TaskUpdateRequest {
-                    state: Some(old),
-                    ..update(&t.id)
-                })),
-            )
-            .unwrap_err();
-        assert_eq!(err.to_string(), agent_bus::TASK_PRE_V3_STATE_HINT);
-    }
+    // --no-job is refused.
     let err = env
         .run(
             &c,
@@ -7177,4 +5708,89 @@ fn v3_landing_moves_to_done_with_landed_rev_resolution_precedence_and_check_badg
         last.meta.get("cleared_landed_rev"),
         Some(&serde_json::json!(sha('a')))
     );
+}
+
+/// A request as a client that predates schema v3 sends it: no `schema`.
+fn pre_v3(action: TaskAction) -> TaskRequest {
+    let mut req = TaskRequest::new(action);
+    req.schema = 0;
+    req
+}
+
+#[test]
+fn v3_store_refuses_pre_v3_clients_except_unchanged_shapes() {
+    let env = TaskTestEnv::new("hub");
+    let c = lead("hub");
+    let t = env.create(&c, "Work");
+    let refusal = agent_bus::pre_v3_client_refusal("hub");
+    assert_eq!(
+        refusal,
+        "the task store on hub is at schema v3 and this client is older (v2): upgrade agent on this host (the wall and the phone bundle need a newer rmuxai pin)"
+    );
+
+    // Answered: shapes that did not change.
+    match env.svc.tasks(&c, pre_v3(TaskAction::Info)).unwrap() {
+        TaskReply::Info(info) => assert_eq!(info.schema_version, 3),
+        other => panic!("unexpected reply: {other:?}"),
+    }
+    for action in [
+        TaskAction::Where { id: t.id.clone() },
+        TaskAction::ConfigShow,
+        TaskAction::PracticeProposalList {
+            limit_closed: 0,
+            include_closed: false,
+        },
+    ] {
+        env.svc
+            .tasks(&c, pre_v3(action.clone()))
+            .unwrap_or_else(|e| panic!("{action:?} must be answered: {e:#}"));
+    }
+
+    // Refused, with the one text: everything carrying an item or a state. A
+    // schema-0 Show is exactly what the control.sock passthrough forwards
+    // from an old wall, so the hub's gate covers that path too.
+    let before = env.store.get_task_item(&t.id).unwrap().unwrap().version;
+    for action in [
+        TaskAction::Show { id: t.id.clone() },
+        TaskAction::List(TaskListRequest::default()),
+        TaskAction::Create(TaskCreateRequest {
+            title: "old".into(),
+            ..Default::default()
+        }),
+        TaskAction::Claim(TaskClaimRequest {
+            id: t.id.clone(),
+            ..Default::default()
+        }),
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            note: "old".into(),
+            ..update(&t.id)
+        })),
+        TaskAction::Block(TaskBlockRequest {
+            id: t.id.clone(),
+            reason: "old".into(),
+            ..Default::default()
+        }),
+        TaskAction::Done(TaskDoneRequest {
+            id: t.id.clone(),
+            resolution: "old".into(),
+            ..Default::default()
+        }),
+        TaskAction::Export,
+        TaskAction::Import(TaskImportRequest::default()),
+        TaskAction::Artifacts(Default::default()),
+        TaskAction::RecordCheck(TaskRecordCheckRequest {
+            item_id: t.id.clone(),
+            ..Default::default()
+        }),
+    ] {
+        let err = env.svc.tasks(&c, pre_v3(action.clone())).unwrap_err();
+        assert_eq!(err.to_string(), refusal, "{action:?}");
+    }
+    assert_eq!(
+        env.store.get_task_item(&t.id).unwrap().unwrap().version,
+        before,
+        "a refused write changes nothing"
+    );
+    // A v3 client gets the same Show answered.
+    show(&env, &c, &t.id);
 }

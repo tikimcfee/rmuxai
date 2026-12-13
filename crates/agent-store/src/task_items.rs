@@ -1,4 +1,4 @@
-//! Fleet task & decision layer persistence (`docs/TASKS.md`, section 2).
+//! Fleet task layer persistence (`docs/TASKS.md`, section 2).
 //!
 //! Named `task_items` to stay clearly separate from the legacy `tasks` table
 //! (reusable spawn prompt snippets in `sqlite.rs`), which stays untouched.
@@ -103,7 +103,7 @@ pub(crate) const TASK_ITEMS_ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("task_items", "landed_rev", "TEXT NOT NULL DEFAULT ''"),
 ];
 
-/// Additive SQLite schema (v2 neutral column names) for the fleet task & decision layer.
+/// Additive SQLite schema (v2 neutral column names) for the fleet task layer.
 ///
 /// The `(source, state)` index is ensured inside [`migrate_task_items_v1_to_v2`]
 /// under the historical name `idx_task_items_repo` so both existing v1 stores
@@ -195,47 +195,6 @@ pub(crate) const TASK_ITEMS_SCHEMA: &str = r#"
 		cleaned_at TEXT NOT NULL DEFAULT '',
 		UNIQUE (item_id, kind, host, ref_value)
 	);
-
-	CREATE TABLE IF NOT EXISTS decisions (
-		id                  TEXT PRIMARY KEY,
-		item_id             TEXT REFERENCES task_items(id) ON DELETE SET NULL,
-		kind                TEXT NOT NULL DEFAULT 'design',
-		blocking            INTEGER NOT NULL DEFAULT 0,
-		question            TEXT NOT NULL,
-		question_sha256     TEXT NOT NULL,
-		options             TEXT NOT NULL DEFAULT '[]',
-		recommendation      TEXT NOT NULL DEFAULT '',
-		needs               TEXT NOT NULL DEFAULT 'relay',
-		asked_by            TEXT NOT NULL,
-		asked_at            TEXT NOT NULL,
-		status              TEXT NOT NULL,
-		answer_verbatim     TEXT NOT NULL DEFAULT '',
-		answer_kind         TEXT NOT NULL DEFAULT 'verbatim',
-		chosen_option       TEXT NOT NULL DEFAULT '',
-		answered_by         TEXT NOT NULL DEFAULT '',
-		answered_host       TEXT NOT NULL DEFAULT '',
-		answered_at         TEXT NOT NULL DEFAULT '',
-		proof_kind          TEXT NOT NULL DEFAULT '',
-		relayed_from_host   TEXT NOT NULL DEFAULT '',
-		relayed_msg_ref     TEXT NOT NULL DEFAULT '',
-		proof_key_id        TEXT NOT NULL DEFAULT '',
-		proof_sig           TEXT NOT NULL DEFAULT '',
-		recorded_after_fact INTEGER NOT NULL DEFAULT 0,
-		relayed_msg_at      TEXT NOT NULL DEFAULT ''
-	);
-	CREATE INDEX IF NOT EXISTS idx_decisions_status ON decisions(status);
-	CREATE INDEX IF NOT EXISTS idx_decisions_item   ON decisions(item_id, blocking);
-	CREATE INDEX IF NOT EXISTS idx_decisions_needs  ON decisions(status, needs);
-
-	CREATE TABLE IF NOT EXISTS decision_notes (
-		id          INTEGER PRIMARY KEY AUTOINCREMENT,
-		decision_id TEXT NOT NULL REFERENCES decisions(id) ON DELETE CASCADE,
-		author      TEXT NOT NULL,
-		host        TEXT NOT NULL,
-		body        TEXT NOT NULL,
-		created_at  TEXT NOT NULL
-	);
-	CREATE INDEX IF NOT EXISTS idx_decision_notes_dec ON decision_notes(decision_id, id);
 
 	-- Schema v3 (S0): links between items (report_id is always kind = 'report')
 	-- and the hub's record of applied outbox keys (one reply per idem_key).
@@ -1039,12 +998,6 @@ pub fn parse_task_id(id: &str) -> Result<(&str, i64)> {
     parse_prefixed_id(id, "-t", "task")
 }
 
-/// Parses `<origin_host>-d<seq>` from the right so hyphenated hostnames
-/// (such as `Mac-Studio-d7`) parse cleanly.
-pub fn parse_decision_id(id: &str) -> Result<(&str, i64)> {
-    parse_prefixed_id(id, "-d", "decision")
-}
-
 fn parse_prefixed_id<'a>(id: &'a str, sep: &str, kind: &str) -> Result<(&'a str, i64)> {
     let Some((host, seq_str)) = id.rsplit_once(sep) else {
         bail!("invalid {kind} id {id:?}: expected <host>{sep}<number>");
@@ -1073,7 +1026,6 @@ pub struct TaskMeta {
     pub store_host: String,
     pub prefixes: Vec<String>,
     pub next_task_seq: i64,
-    pub next_decision_seq: i64,
 }
 
 /// Stored row in `task_items`.
@@ -1190,67 +1142,6 @@ pub struct TaskArtifactRow {
     pub cleaned_at: Time,
 }
 
-/// One option stored in `decisions.options` JSON.
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct DecisionOptionRow {
-    #[serde(default)]
-    pub key: String,
-    #[serde(default)]
-    pub label: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub detail: String,
-}
-
-/// Stored row in `decisions`, with computed `note_count`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DecisionRow {
-    pub id: String,
-    pub item_id: String,
-    pub kind: String,
-    pub blocking: bool,
-    pub question: String,
-    pub question_sha256: String,
-    pub options: Vec<DecisionOptionRow>,
-    pub recommendation: String,
-    pub needs: String,
-    pub asked_by: String,
-    pub asked_at: Time,
-    pub status: String,
-    pub answer_verbatim: String,
-    pub answer_kind: String,
-    pub chosen_option: String,
-    pub answered_by: String,
-    pub answered_host: String,
-    pub answered_at: Time,
-    pub proof_kind: String,
-    pub relayed_from_host: String,
-    pub relayed_msg_ref: String,
-    pub proof_key_id: String,
-    pub proof_sig: String,
-    pub recorded_after_fact: bool,
-    pub relayed_msg_at: Time,
-    pub note_count: i64,
-}
-
-/// Stored row in `decision_notes`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DecisionNoteRow {
-    pub id: i64,
-    pub decision_id: String,
-    pub author: String,
-    pub host: String,
-    pub body: String,
-    pub created_at: Time,
-}
-
-/// Full decision view returned by [`Store::get_decision_detail`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DecisionDetailRow {
-    pub decision: DecisionRow,
-    pub notes: Vec<DecisionNoteRow>,
-    pub shared_msg_decisions: Vec<String>,
-}
-
 /// Full item view returned by [`Store::get_task_detail`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TaskDetailRow {
@@ -1258,7 +1149,6 @@ pub struct TaskDetailRow {
     pub refs: Vec<TaskRefRow>,
     pub deps: Vec<TaskDepRow>,
     pub children: Vec<TaskItemRow>,
-    pub decisions: Vec<DecisionRow>,
     pub notes: Vec<TaskNoteRow>,
     pub installs: Vec<TaskInstallRow>,
     pub artifacts: Vec<TaskArtifactRow>,
@@ -1274,8 +1164,6 @@ pub struct TaskSnapshot {
     pub installs: Vec<TaskInstallRow>,
     pub notes: Vec<TaskNoteRow>,
     pub artifacts: Vec<TaskArtifactRow>,
-    pub decisions: Vec<DecisionRow>,
-    pub decision_notes: Vec<DecisionNoteRow>,
 }
 
 /// Counts and newly added prefixes returned by [`Store::import_task_snapshot`].
@@ -1287,8 +1175,6 @@ pub struct TaskImportCounts {
     pub installs: usize,
     pub notes: usize,
     pub artifacts: usize,
-    pub decisions: usize,
-    pub decision_notes: usize,
     pub prefixes_added: Vec<String>,
 }
 
@@ -1371,50 +1257,6 @@ pub struct TaskArtifactFilter {
     pub host: String,
     pub source: String,
     pub kind: Option<String>,
-}
-
-/// Input to [`Store::create_decision`].
-#[derive(Debug, Clone, Default)]
-pub struct NewDecision {
-    pub item_id: String,
-    pub kind: String,
-    pub blocking: bool,
-    pub question: String,
-    pub question_sha256: String,
-    pub options: Vec<DecisionOptionRow>,
-    pub recommendation: String,
-    pub needs: String,
-    pub asked_by: String,
-}
-
-/// Input to [`Store::answer_decision`].
-#[derive(Debug, Clone, Default)]
-pub struct DecisionAnswerUpdate {
-    pub answer_verbatim: String,
-    pub chosen_option: String,
-    pub answered_by: String,
-    pub answered_host: String,
-    pub proof_kind: String,
-    pub relayed_from_host: String,
-    pub relayed_msg_ref: String,
-    pub relayed_msg_at: Time,
-    pub proof_key_id: String,
-    pub proof_sig: String,
-}
-
-/// Filter for [`Store::list_decisions`].
-#[derive(Debug, Clone, Default)]
-pub struct DecisionFilter {
-    pub all: bool,
-    pub item_id: String,
-    pub needs: Option<String>,
-    pub kind: Option<String>,
-    /// Filter by asker identity (`<agent>@<host>` or literal; host matched case-insensitively).
-    pub asked_by: String,
-    /// Narrow SQL query to `<agent>@*` so the service can finish canonical host matching.
-    pub asked_by_agent: String,
-    /// When set, return only answered decisions whose `answered_at` is strictly after this time.
-    pub answered_after: Option<Time>,
 }
 
 /// Context handed to the validation/mutation callback inside [`Store::mutate_task_item`].
@@ -1611,49 +1453,6 @@ const TASK_NOTE_COLUMNS: &str = "id, item_id, kind, author, body, meta, created_
 const TASK_ARTIFACT_COLUMNS: &str =
     "id, item_id, kind, host, ref_value, created_by, created_at, cleaned_at";
 
-const DECISION_COLUMNS: &str = "id, item_id, kind, blocking, question, question_sha256, options, recommendation, needs, asked_by, asked_at, status, answer_verbatim, answer_kind, chosen_option, answered_by, answered_host, answered_at, proof_kind, relayed_from_host, relayed_msg_ref, proof_key_id, proof_sig, recorded_after_fact, relayed_msg_at, (SELECT COUNT(*) FROM decision_notes n WHERE n.decision_id = decisions.id)";
-
-fn decision_columns(s: &Store, conn: &Connection) -> Result<&'static str> {
-    if s.schema.is_none() {
-        return Ok(DECISION_COLUMNS);
-    }
-    let cols = table_columns(conn, "decisions")?;
-    match (
-        cols.contains("recorded_after_fact"),
-        cols.contains("relayed_msg_at"),
-    ) {
-        (true, true) => Ok(DECISION_COLUMNS),
-        (true, false) => Ok(
-            "id, item_id, kind, blocking, question, question_sha256, options, recommendation, needs, asked_by, asked_at, status, answer_verbatim, answer_kind, chosen_option, answered_by, answered_host, answered_at, proof_kind, relayed_from_host, relayed_msg_ref, proof_key_id, proof_sig, recorded_after_fact, '' AS relayed_msg_at, (SELECT COUNT(*) FROM decision_notes n WHERE n.decision_id = decisions.id)",
-        ),
-        (false, true) => Ok(
-            "id, item_id, kind, blocking, question, question_sha256, options, recommendation, needs, asked_by, asked_at, status, answer_verbatim, answer_kind, chosen_option, answered_by, answered_host, answered_at, proof_kind, relayed_from_host, relayed_msg_ref, proof_key_id, proof_sig, 0 AS recorded_after_fact, relayed_msg_at, (SELECT COUNT(*) FROM decision_notes n WHERE n.decision_id = decisions.id)",
-        ),
-        (false, false) => Ok(
-            "id, item_id, kind, blocking, question, question_sha256, options, recommendation, needs, asked_by, asked_at, status, answer_verbatim, answer_kind, chosen_option, answered_by, answered_host, answered_at, proof_kind, relayed_from_host, relayed_msg_ref, proof_key_id, proof_sig, 0 AS recorded_after_fact, '' AS relayed_msg_at, (SELECT COUNT(*) FROM decision_notes n WHERE n.decision_id = decisions.id)",
-        ),
-    }
-}
-
-fn decisions_citing_msg_ref(
-    conn: &Connection,
-    relayed_msg_ref: &str,
-    exclude_id: &str,
-) -> Result<Vec<String>> {
-    if relayed_msg_ref.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    query_all(
-        conn,
-        "SELECT id FROM decisions WHERE relayed_msg_ref = ? AND id <> ? ORDER BY id ASC",
-        params![relayed_msg_ref, exclude_id],
-        |r| text(r, 0),
-    )
-    .with_context(|| format!("looking up other decisions citing {relayed_msg_ref:?}"))
-}
-
-const DECISION_NOTE_COLUMNS: &str = "id, decision_id, author, host, body, created_at";
-
 fn opt_time(s: &str) -> Time {
     if s.is_empty() {
         Time::zero()
@@ -1770,49 +1569,6 @@ fn scan_task_artifact(row: &Row<'_>) -> rusqlite::Result<TaskArtifactRow> {
     })
 }
 
-fn scan_decision(row: &Row<'_>) -> rusqlite::Result<DecisionRow> {
-    let opts_raw = text(row, 6)?;
-    Ok(DecisionRow {
-        id: text(row, 0)?,
-        item_id: null_text(row, 1)?,
-        kind: text(row, 2)?,
-        blocking: int(row, 3)? != 0,
-        question: text(row, 4)?,
-        question_sha256: text(row, 5)?,
-        options: serde_json::from_str(&opts_raw).unwrap_or_default(),
-        recommendation: text(row, 7)?,
-        needs: text(row, 8)?,
-        asked_by: text(row, 9)?,
-        asked_at: parse_time(&text(row, 10)?),
-        status: text(row, 11)?,
-        answer_verbatim: text(row, 12)?,
-        answer_kind: text(row, 13)?,
-        chosen_option: text(row, 14)?,
-        answered_by: text(row, 15)?,
-        answered_host: text(row, 16)?,
-        answered_at: opt_time(&text(row, 17)?),
-        proof_kind: text(row, 18)?,
-        relayed_from_host: text(row, 19)?,
-        relayed_msg_ref: text(row, 20)?,
-        proof_key_id: text(row, 21)?,
-        proof_sig: text(row, 22)?,
-        recorded_after_fact: int(row, 23)? != 0,
-        relayed_msg_at: opt_time(&text(row, 24)?),
-        note_count: int(row, 25)?,
-    })
-}
-
-fn scan_decision_note(row: &Row<'_>) -> rusqlite::Result<DecisionNoteRow> {
-    Ok(DecisionNoteRow {
-        id: int(row, 0)?,
-        decision_id: text(row, 1)?,
-        author: text(row, 2)?,
-        host: text(row, 3)?,
-        body: text(row, 4)?,
-        created_at: parse_time(&text(row, 5)?),
-    })
-}
-
 fn parse_major_version(raw: &str) -> Result<u32> {
     let major = raw.split('.').next().unwrap_or("");
     major
@@ -1889,15 +1645,11 @@ fn read_meta_conn(conn: &Connection, default_store_host: &str) -> Result<TaskMet
     let next_task_seq = get_meta_key(conn, "next_task_seq")?
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(1);
-    let next_decision_seq = get_meta_key(conn, "next_decision_seq")?
-        .and_then(|s| s.parse::<i64>().ok())
-        .unwrap_or(1);
     Ok(TaskMeta {
         schema_version,
         store_host,
         prefixes,
         next_task_seq,
-        next_decision_seq,
     })
 }
 
@@ -1922,9 +1674,6 @@ fn ensure_meta_initialized_tx(tx: &Connection, store_host: &str) -> Result<Strin
     }
     if get_meta_key(tx, "next_task_seq")?.is_none() {
         set_meta_key(tx, "next_task_seq", "1")?;
-    }
-    if get_meta_key(tx, "next_decision_seq")?.is_none() {
-        set_meta_key(tx, "next_decision_seq", "1")?;
     }
     Ok(host)
 }
@@ -2263,20 +2012,6 @@ fn settle_linked_reports_tx(
     Ok(touched)
 }
 
-fn get_decision_tx(tx: &Connection, id: &str) -> Result<Option<DecisionRow>> {
-    query_one(
-        tx,
-        &format!("SELECT {DECISION_COLUMNS} FROM decisions WHERE id = ?"),
-        [id],
-        scan_decision,
-    )
-    .with_context(|| format!("reading decision {id}"))
-}
-
-fn require_decision_tx(tx: &Connection, id: &str) -> Result<DecisionRow> {
-    get_decision_tx(tx, id)?.ok_or_else(|| anyhow!("decision {id:?} not found"))
-}
-
 /// A dependency is satisfied once it is done (schema v3: a landing is done, and
 /// installs are a badge, so stacked work can be claimed while a lead batches
 /// installs, friction #100).
@@ -2579,58 +2314,6 @@ pub fn mark_head_refs_published_tx(tx: &Connection, item_id: &str) -> Result<()>
     Ok(())
 }
 
-fn insert_decision_tx(
-    tx: &Connection,
-    store_host: &str,
-    new: &NewDecision,
-    now: Time,
-) -> Result<DecisionRow> {
-    if !new.item_id.is_empty() && get_item_tx(tx, &new.item_id)?.is_none() {
-        bail!("task {:?} not found", new.item_id);
-    }
-    let id = alloc_id_tx(tx, store_host, "next_decision_seq", "-d")?;
-    let opts_json = serde_json::to_string(&new.options).context("encoding decision options")?;
-    let now_str = time_nanos(&now);
-    tx.execute(
-        "INSERT INTO decisions (
-            id, item_id, kind, blocking, question, question_sha256, options, recommendation,
-            needs, asked_by, asked_at, status, answer_verbatim, answer_kind, chosen_option,
-            answered_by, answered_host, answered_at, proof_kind, relayed_from_host,
-            relayed_msg_ref, proof_key_id, proof_sig, recorded_after_fact
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', '', 'verbatim', '', '', '', '', '', '', '', '', '', 0)",
-        params![
-            id,
-            opt_fk(&new.item_id),
-            new.kind,
-            i64::from(new.blocking),
-            new.question,
-            new.question_sha256,
-            opts_json,
-            new.recommendation,
-            new.needs,
-            new.asked_by,
-            now_str,
-        ],
-    )
-    .with_context(|| format!("creating decision {id}"))?;
-    Ok(DecisionRow {
-        id,
-        item_id: new.item_id.clone(),
-        kind: new.kind.clone(),
-        blocking: new.blocking,
-        question: new.question.clone(),
-        question_sha256: new.question_sha256.clone(),
-        options: new.options.clone(),
-        recommendation: new.recommendation.clone(),
-        needs: new.needs.clone(),
-        asked_by: new.asked_by.clone(),
-        asked_at: now,
-        status: "open".to_string(),
-        answer_kind: "verbatim".to_string(),
-        ..Default::default()
-    })
-}
-
 /// Stored registered check entry persisted in `task_meta.checks`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StoredTaskCheck {
@@ -2744,7 +2427,6 @@ impl Store {
                 store_host: default_store_host.to_string(),
                 prefixes: Vec::new(),
                 next_task_seq: 1,
-                next_decision_seq: 1,
             });
         }
         read_meta_conn(&conn, default_store_host)
@@ -2762,21 +2444,6 @@ impl Store {
         };
         let map: BTreeMap<String, StoredTaskCheck> =
             serde_json::from_str(&raw).context("parsing task_meta.checks JSON")?;
-        Ok(Some(map))
-    }
-
-    /// Reads decision floors from `task_meta.floors` (`None` when the key is
-    /// absent or on a pre-task read-only store, allowing fallback to app config).
-    pub fn get_task_floors(&self) -> Result<Option<BTreeMap<String, String>>> {
-        let conn = self.conn();
-        if !has_table(self, &conn, "task_meta")? {
-            return Ok(None);
-        }
-        let Some(raw) = get_meta_key(&conn, "floors")? else {
-            return Ok(None);
-        };
-        let map: BTreeMap<String, String> =
-            serde_json::from_str(&raw).context("parsing task_meta.floors JSON")?;
         Ok(Some(map))
     }
 
@@ -2874,30 +2541,6 @@ impl Store {
                 tx,
                 "checks",
                 &serde_json::to_string(&map).context("encoding task_meta.checks JSON")?,
-            )?;
-            Ok(map)
-        })
-    }
-
-    /// Sets the decision floor for `kind` in `task_meta.floors`.
-    pub fn set_task_floor(
-        &self,
-        store_host: &str,
-        kind: &str,
-        floor: &str,
-    ) -> Result<BTreeMap<String, String>> {
-        self.in_write_tx(|tx| {
-            check_schema_version_tx(tx)?;
-            ensure_meta_initialized_tx(tx, store_host)?;
-            let mut map: BTreeMap<String, String> = match get_meta_key(tx, "floors")? {
-                Some(raw) => serde_json::from_str(&raw).context("parsing task_meta.floors JSON")?,
-                None => BTreeMap::new(),
-            };
-            map.insert(kind.to_string(), floor.to_string());
-            set_meta_key(
-                tx,
-                "floors",
-                &serde_json::to_string(&map).context("encoding task_meta.floors JSON")?,
             )?;
             Ok(map)
         })
@@ -3031,30 +2674,6 @@ impl Store {
             ensure_meta_initialized_tx(tx, store_host)?;
             set_meta_key(tx, "install_watcher_status", status.trim())
         })
-    }
-
-    /// Reports whether `id` exists in this store as `"task"` or `"decision"`.
-    pub fn locate_task_or_decision(&self, id: &str) -> Result<Option<&'static str>> {
-        let conn = self.conn();
-        if has_table(self, &conn, "task_items")? {
-            let found: Option<i64> = conn
-                .query_row("SELECT 1 FROM task_items WHERE id = ?", [id], |r| int(r, 0))
-                .optional()
-                .context("looking up task item")?;
-            if found.is_some() {
-                return Ok(Some("task"));
-            }
-        }
-        if has_table(self, &conn, "decisions")? {
-            let found: Option<i64> = conn
-                .query_row("SELECT 1 FROM decisions WHERE id = ?", [id], |r| int(r, 0))
-                .optional()
-                .context("looking up decision")?;
-            if found.is_some() {
-                return Ok(Some("decision"));
-            }
-        }
-        Ok(None)
     }
 
     /// Creates a new `open` task item, allocating `<store_host>-t<seq>` atomically.
@@ -4171,7 +3790,7 @@ impl Store {
         Ok(items)
     }
 
-    /// Full item detail: metadata, refs, deps, children, decisions, notes,
+    /// Full item detail: metadata, refs, deps, children, notes,
     /// installs, and artifacts.
     pub fn get_task_detail(&self, id: &str) -> Result<Option<TaskDetailRow>> {
         let conn = self.conn();
@@ -4195,7 +3814,6 @@ impl Store {
         let id = id.as_str();
         let ref_cols = task_ref_columns(self, &conn)?;
         let install_cols = task_install_columns(self, &conn)?;
-        let dec_cols = decision_columns(self, &conn)?;
         let refs = query_all(
             &conn,
             &format!("SELECT {ref_cols} FROM task_refs WHERE item_id = ? ORDER BY id ASC"),
@@ -4220,19 +3838,6 @@ impl Store {
         )
         .with_context(|| format!("reading children for {id}"))?;
         attach_installed_hosts(self, &conn, &mut children)?;
-        let decisions = if has_table_conn(&conn, "decisions")? {
-            query_all(
-                &conn,
-                &format!(
-                    "SELECT {dec_cols} FROM decisions WHERE item_id = ? ORDER BY asked_at ASC, id ASC"
-                ),
-                [id],
-                scan_decision,
-            )
-            .with_context(|| format!("reading decisions for {id}"))?
-        } else {
-            Vec::new()
-        };
         let notes = query_all(
             &conn,
             &format!(
@@ -4266,7 +3871,6 @@ impl Store {
             refs,
             deps,
             children,
-            decisions,
             notes,
             installs,
             artifacts,
@@ -4451,371 +4055,7 @@ impl Store {
         })
     }
 
-    /// Creates a new `open` decision, allocating `<store_host>-d<seq>` atomically.
-    pub fn create_decision(&self, store_host: &str, new: &NewDecision) -> Result<DecisionRow> {
-        self.in_write_tx(|tx| {
-            check_schema_version_tx(tx)?;
-            insert_decision_tx(tx, store_host, new, Time::now())
-        })
-    }
-
-    /// Opens and answers a decision after the fact in a single `BEGIN IMMEDIATE`
-    /// transaction (`decide record`, friction #81), setting `status = 'answered'`,
-    /// `answer_kind = 'verbatim'`, `recorded_after_fact = 1`, and `relayed_msg_at`.
-    /// Optionally appends a `"relayer's reading"` note and, when `ans.relayed_msg_ref`
-    /// already backs other decisions, records a note listing those decision IDs
-    /// and returns them alongside the new decision row.
-    pub fn record_decision(
-        &self,
-        store_host: &str,
-        new: &NewDecision,
-        ans: &DecisionAnswerUpdate,
-        relayer_note: Option<(&str, &str, &str)>,
-    ) -> Result<(DecisionRow, Vec<String>)> {
-        self.in_write_tx(|tx| {
-            check_schema_version_tx(tx)?;
-            if !new.item_id.is_empty() && get_item_tx(tx, &new.item_id)?.is_none() {
-                bail!("task {:?} not found", new.item_id);
-            }
-            let id = alloc_id_tx(tx, store_host, "next_decision_seq", "-d")?;
-            let shared_msg_decisions =
-                decisions_citing_msg_ref(tx, &ans.relayed_msg_ref, &id)?;
-            let opts_json =
-                serde_json::to_string(&new.options).context("encoding decision options")?;
-            let now = Time::now();
-            let now_str = time_nanos(&now);
-            let relayed_msg_at_str = time_or_empty(&ans.relayed_msg_at);
-            tx.execute(
-                "INSERT INTO decisions (
-                    id, item_id, kind, blocking, question, question_sha256, options,
-                    recommendation, needs, asked_by, asked_at, status, answer_verbatim,
-                    answer_kind, chosen_option, answered_by, answered_host, answered_at,
-                    proof_kind, relayed_from_host, relayed_msg_ref, proof_key_id, proof_sig,
-                    recorded_after_fact, relayed_msg_at
-                ) VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 'answered', ?, 'verbatim', ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)",
-                params![
-                    id,
-                    opt_fk(&new.item_id),
-                    new.kind,
-                    new.question,
-                    new.question_sha256,
-                    opts_json,
-                    new.recommendation,
-                    new.needs,
-                    new.asked_by,
-                    now_str,
-                    ans.answer_verbatim,
-                    ans.chosen_option,
-                    ans.answered_by,
-                    ans.answered_host,
-                    now_str,
-                    ans.proof_kind,
-                    ans.relayed_from_host,
-                    ans.relayed_msg_ref,
-                    ans.proof_key_id,
-                    ans.proof_sig,
-                    relayed_msg_at_str,
-                ],
-            )
-            .with_context(|| format!("recording decision {id}"))?;
-            if let Some((author, host, body)) = relayer_note {
-                tx.execute(
-                    "INSERT INTO decision_notes (decision_id, author, host, body, created_at)
-                     VALUES (?, ?, ?, ?, ?)",
-                    params![id, author, host, body, now_str],
-                )
-                .with_context(|| format!("adding relayer note to recorded decision {id}"))?;
-            }
-            if !shared_msg_decisions.is_empty() {
-                let reuse_body = format!(
-                    "cited message {} also backs: {}",
-                    ans.relayed_msg_ref,
-                    shared_msg_decisions.join(", ")
-                );
-                tx.execute(
-                    "INSERT INTO decision_notes (decision_id, author, host, body, created_at)
-                     VALUES (?, ?, ?, ?, ?)",
-                    params![id, ans.answered_by, ans.answered_host, reuse_body, now_str],
-                )
-                .with_context(|| format!("adding cited-message reuse note to decision {id}"))?;
-            }
-            Ok((require_decision_tx(tx, &id)?, shared_msg_decisions))
-        })
-    }
-
-    /// Updates an open decision's `needs` level after running `validate` inside
-    /// the write transaction. Returns `(row, changed)`.
-    pub fn update_decision_needs(
-        &self,
-        id: &str,
-        validate: impl FnOnce(&DecisionRow) -> Result<Option<String>>,
-    ) -> Result<(DecisionRow, bool)> {
-        self.in_write_tx(|tx| {
-            check_schema_version_tx(tx)?;
-            let dec = require_decision_tx(tx, id)?;
-            if dec.status != "open" {
-                bail!(
-                    "cannot change needs on decision {id}: status is {:?}, expected \"open\"",
-                    dec.status
-                );
-            }
-            let Some(new_needs) = validate(&dec)? else {
-                return Ok((dec, false));
-            };
-            let n = tx
-                .execute(
-                    "UPDATE decisions SET needs = ? WHERE id = ? AND status = 'open' AND needs = ?",
-                    params![new_needs, id, dec.needs],
-                )
-                .with_context(|| format!("updating needs on decision {id}"))?;
-            if n != 1 {
-                bail!("decision {id} changed concurrently");
-            }
-            Ok((require_decision_tx(tx, id)?, true))
-        })
-    }
-
-    /// Updates an open decision's `needs` level directly.
-    pub fn set_decision_needs(&self, id: &str, needs: &str) -> Result<DecisionRow> {
-        let (row, _) = self.update_decision_needs(id, |_| Ok(Some(needs.to_string())))?;
-        Ok(row)
-    }
-
-    /// Closes an open decision inside one `BEGIN IMMEDIATE` transaction after
-    /// validating `needs`, options, and proof inside the same transaction (with
-    /// `AND needs = ?` on the UPDATE), and auto-unblocks any linked task that
-    /// was blocked *through a decision* once zero open blocking decisions remain.
-    pub fn answer_decision_checked(
-        &self,
-        id: &str,
-        validate: impl FnOnce(&DecisionRow) -> Result<DecisionAnswerUpdate>,
-    ) -> Result<(DecisionRow, Vec<String>)> {
-        self.in_write_tx(|tx| {
-            check_schema_version_tx(tx)?;
-            let dec = require_decision_tx(tx, id)?;
-            if dec.status != "open" {
-                bail!(
-                    "cannot answer decision {id}: status is {:?}, expected \"open\"",
-                    dec.status
-                );
-            }
-            let ans = validate(&dec)?;
-            let now = Time::now();
-            let now_str = time_nanos(&now);
-            let relayed_msg_at_str = time_or_empty(&ans.relayed_msg_at);
-            let n = tx
-                .execute(
-                    "UPDATE decisions
-                     SET status = 'answered',
-                         answer_verbatim = ?,
-                         answer_kind = 'verbatim',
-                         chosen_option = ?,
-                         answered_by = ?,
-                         answered_host = ?,
-                         answered_at = ?,
-                         proof_kind = ?,
-                         relayed_from_host = ?,
-                         relayed_msg_ref = ?,
-                         relayed_msg_at = ?,
-                         proof_key_id = ?,
-                         proof_sig = ?
-                     WHERE id = ? AND status = 'open' AND needs = ?",
-                    params![
-                        ans.answer_verbatim,
-                        ans.chosen_option,
-                        ans.answered_by,
-                        ans.answered_host,
-                        now_str,
-                        ans.proof_kind,
-                        ans.relayed_from_host,
-                        ans.relayed_msg_ref,
-                        relayed_msg_at_str,
-                        ans.proof_key_id,
-                        ans.proof_sig,
-                        id,
-                        dec.needs,
-                    ],
-                )
-                .with_context(|| format!("answering decision {id}"))?;
-            if n != 1 {
-                bail!("decision {id} was answered or its needs changed concurrently");
-            }
-
-            // Schema v3: a block never waits on a decision, so an answer
-            // unblocks nothing (decisions go entirely with lane C's deletions).
-            let updated = require_decision_tx(tx, id)?;
-            Ok((updated, Vec::new()))
-        })
-    }
-
-    /// Closes an open decision requiring its stored `needs` to equal
-    /// `expected_needs` (if `Some`), using `AND needs = ?` inside the transaction.
-    pub fn answer_decision_if_needs(
-        &self,
-        id: &str,
-        expected_needs: &str,
-        ans: &DecisionAnswerUpdate,
-    ) -> Result<(DecisionRow, Vec<String>)> {
-        self.answer_decision_checked(id, |dec| {
-            if dec.needs != expected_needs {
-                bail!(
-                    "decision {id} needs changed to {:?} (expected {:?})",
-                    dec.needs,
-                    expected_needs
-                );
-            }
-            Ok(ans.clone())
-        })
-    }
-
-    /// Closes an open decision without an external needs precondition (used by
-    /// direct store tests).
-    pub fn answer_decision(
-        &self,
-        id: &str,
-        ans: &DecisionAnswerUpdate,
-    ) -> Result<(DecisionRow, Vec<String>)> {
-        self.answer_decision_checked(id, |_| Ok(ans.clone()))
-    }
-
-    /// Appends a non-closing note to a decision without changing its status.
-    pub fn add_decision_note(
-        &self,
-        decision_id: &str,
-        author: &str,
-        host: &str,
-        body: &str,
-    ) -> Result<DecisionNoteRow> {
-        self.in_write_tx(|tx| {
-            check_schema_version_tx(tx)?;
-            let _ = require_decision_tx(tx, decision_id)?;
-            let now = Time::now();
-            let now_str = time_nanos(&now);
-            tx.execute(
-                "INSERT INTO decision_notes (decision_id, author, host, body, created_at)
-                 VALUES (?, ?, ?, ?, ?)",
-                params![decision_id, author, host, body, now_str],
-            )
-            .with_context(|| format!("adding note to decision {decision_id}"))?;
-            let id = tx.last_insert_rowid();
-            Ok(DecisionNoteRow {
-                id,
-                decision_id: decision_id.to_string(),
-                author: author.to_string(),
-                host: host.to_string(),
-                body: body.to_string(),
-                created_at: now,
-            })
-        })
-    }
-
-    /// Reads one decision by id (None on a pre-task read-only store).
-    pub fn get_decision(&self, id: &str) -> Result<Option<DecisionRow>> {
-        let conn = self.conn();
-        if !has_table(self, &conn, "decisions")? {
-            return Ok(None);
-        }
-        let dec_cols = decision_columns(self, &conn)?;
-        query_one(
-            &conn,
-            &format!("SELECT {dec_cols} FROM decisions WHERE id = ?"),
-            [id],
-            scan_decision,
-        )
-        .with_context(|| format!("reading decision {id}"))
-    }
-
-    /// Reads a decision, all its non-closing notes (oldest first), and any other
-    /// decision IDs citing the same `relayed_msg_ref`.
-    pub fn get_decision_detail(&self, id: &str) -> Result<Option<DecisionDetailRow>> {
-        let conn = self.conn();
-        if !has_table(self, &conn, "decisions")? {
-            return Ok(None);
-        }
-        let dec_cols = decision_columns(self, &conn)?;
-        let Some(decision) = query_one(
-            &conn,
-            &format!("SELECT {dec_cols} FROM decisions WHERE id = ?"),
-            [id],
-            scan_decision,
-        )
-        .with_context(|| format!("reading decision {id}"))?
-        else {
-            return Ok(None);
-        };
-        let notes = query_all(
-            &conn,
-            &format!(
-                "SELECT {DECISION_NOTE_COLUMNS} FROM decision_notes WHERE decision_id = ? ORDER BY id ASC"
-            ),
-            [id],
-            scan_decision_note,
-        )
-        .with_context(|| format!("reading notes for decision {id}"))?;
-        let shared_msg_decisions =
-            decisions_citing_msg_ref(&conn, &decision.relayed_msg_ref, &decision.id)?;
-        Ok(Some(DecisionDetailRow {
-            decision,
-            notes,
-            shared_msg_decisions,
-        }))
-    }
-
-    /// Lists decisions matching `filter` (empty on a pre-task read-only store).
-    pub fn list_decisions(&self, filter: &DecisionFilter) -> Result<Vec<DecisionRow>> {
-        let conn = self.conn();
-        if !has_table(self, &conn, "decisions")? {
-            return Ok(Vec::new());
-        }
-        let dec_cols = decision_columns(self, &conn)?;
-        let mut q = format!("SELECT {dec_cols} FROM decisions WHERE 1 = 1");
-        let mut args: Vec<rusqlite::types::Value> = Vec::new();
-        if filter.answered_after.is_some() {
-            q += " AND status = 'answered' AND answered_at != ''";
-        } else if !filter.all {
-            q += " AND status = 'open'";
-        }
-        if !filter.item_id.is_empty() {
-            q += " AND item_id = ?";
-            args.push(filter.item_id.clone().into());
-        }
-        if let Some(needs) = &filter.needs {
-            q += " AND needs = ?";
-            args.push(needs.clone().into());
-        }
-        if let Some(kind) = &filter.kind {
-            q += " AND kind = ?";
-            args.push(kind.clone().into());
-        }
-        if !filter.asked_by_agent.is_empty() {
-            let prefix = format!("{}@", filter.asked_by_agent);
-            q += " AND substr(asked_by, 1, ?) = ?";
-            args.push((prefix.chars().count() as i64).into());
-            args.push(prefix.into());
-        } else if !filter.asked_by.is_empty() {
-            if let Some((agent, host)) = filter.asked_by.rsplit_once('@') {
-                let prefix = format!("{agent}@");
-                let prefix_len = prefix.chars().count() as i64;
-                q += " AND substr(asked_by, 1, ?) = ? AND LOWER(substr(asked_by, ?)) = LOWER(?)";
-                args.push(prefix_len.into());
-                args.push(prefix.into());
-                args.push((prefix_len + 1).into());
-                args.push(host.to_string().into());
-            } else {
-                q += " AND asked_by = ?";
-                args.push(filter.asked_by.clone().into());
-            }
-        }
-        q += " ORDER BY asked_at ASC, id ASC";
-        let mut rows = query_all(&conn, &q, rusqlite::params_from_iter(args), scan_decision)
-            .context("listing decisions")?;
-        if let Some(after) = filter.answered_after {
-            rows.retain(|d| !d.answered_at.is_zero() && d.answered_at.0 > after.0);
-        }
-        Ok(rows)
-    }
-
-    /// Exports all task & decision tables consistently (works on read-only and
+    /// Exports all task tables consistently (works on read-only and
     /// pre-task stores).
     pub fn export_task_snapshot(&self, default_store_host: &str) -> Result<TaskSnapshot> {
         let conn = self.conn();
@@ -4826,7 +4066,6 @@ impl Store {
                     store_host: default_store_host.to_string(),
                     prefixes: Vec::new(),
                     next_task_seq: 1,
-                    next_decision_seq: 1,
                 },
                 ..Default::default()
             });
@@ -4835,14 +4074,14 @@ impl Store {
         let cols = task_item_columns(self, &conn)?;
         let ref_cols = task_ref_columns(self, &conn)?;
         let install_cols = task_install_columns(self, &conn)?;
-        let dec_cols = decision_columns(self, &conn)?;
-        let items = query_all(
+        let mut items = query_all(
             &conn,
             &format!("SELECT {cols} FROM task_items ORDER BY created_at ASC, id ASC"),
             [],
             scan_task_item,
         )
         .context("exporting task_items")?;
+        attach_links(self, &conn, &mut items)?;
         let deps = query_all(
             &conn,
             "SELECT item_id, depends_on, created_at FROM task_deps ORDER BY item_id ASC, depends_on ASC",
@@ -4878,20 +4117,6 @@ impl Store {
             scan_task_artifact,
         )
         .context("exporting task_artifacts")?;
-        let decisions = query_all(
-            &conn,
-            &format!("SELECT {dec_cols} FROM decisions ORDER BY asked_at ASC, id ASC"),
-            [],
-            scan_decision,
-        )
-        .context("exporting decisions")?;
-        let decision_notes = query_all(
-            &conn,
-            &format!("SELECT {DECISION_NOTE_COLUMNS} FROM decision_notes ORDER BY id ASC"),
-            [],
-            scan_decision_note,
-        )
-        .context("exporting decision_notes")?;
         Ok(TaskSnapshot {
             meta,
             items,
@@ -4900,8 +4125,6 @@ impl Store {
             installs,
             notes,
             artifacts,
-            decisions,
-            decision_notes,
         })
     }
 
@@ -4952,10 +4175,6 @@ impl Store {
             }
 
             let mut max_local_task_seq = get_meta_key(tx, "next_task_seq")?
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(1)
-                .saturating_sub(1);
-            let mut max_local_dec_seq = get_meta_key(tx, "next_decision_seq")?
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(1)
                 .saturating_sub(1);
@@ -5140,75 +4359,6 @@ impl Store {
                 counts.artifacts += 1;
             }
 
-            for dec in &snapshot.decisions {
-                let (prefix, seq) = parse_decision_id(&dec.id)?;
-                imported_prefixes.insert(prefix.to_string());
-                if prefix == local_host && seq > max_local_dec_seq {
-                    max_local_dec_seq = seq;
-                }
-                let opts_json =
-                    serde_json::to_string(&dec.options).context("encoding imported options")?;
-                let answer_kind = if dec.answer_kind.is_empty() {
-                    "verbatim"
-                } else {
-                    dec.answer_kind.as_str()
-                };
-                tx.execute(
-                    "INSERT INTO decisions (
-                        id, item_id, kind, blocking, question, question_sha256, options,
-                        recommendation, needs, asked_by, asked_at, status, answer_verbatim,
-                        answer_kind, chosen_option, answered_by, answered_host, answered_at,
-                        proof_kind, relayed_from_host, relayed_msg_ref, proof_key_id, proof_sig,
-                        recorded_after_fact, relayed_msg_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    params![
-                        dec.id,
-                        opt_fk(&dec.item_id),
-                        dec.kind,
-                        i64::from(dec.blocking),
-                        dec.question,
-                        dec.question_sha256,
-                        opts_json,
-                        dec.recommendation,
-                        dec.needs,
-                        dec.asked_by,
-                        time_nanos(&dec.asked_at),
-                        dec.status,
-                        dec.answer_verbatim,
-                        answer_kind,
-                        dec.chosen_option,
-                        dec.answered_by,
-                        dec.answered_host,
-                        time_or_empty(&dec.answered_at),
-                        dec.proof_kind,
-                        dec.relayed_from_host,
-                        dec.relayed_msg_ref,
-                        dec.proof_key_id,
-                        dec.proof_sig,
-                        i64::from(dec.recorded_after_fact),
-                        time_or_empty(&dec.relayed_msg_at),
-                    ],
-                )
-                .with_context(|| format!("importing decision {}", dec.id))?;
-                counts.decisions += 1;
-            }
-
-            for note in &snapshot.decision_notes {
-                tx.execute(
-                    "INSERT INTO decision_notes (decision_id, author, host, body, created_at)
-                     VALUES (?, ?, ?, ?, ?)",
-                    params![
-                        note.decision_id,
-                        note.author,
-                        note.host,
-                        note.body,
-                        time_nanos(&note.created_at),
-                    ],
-                )
-                .with_context(|| format!("importing note for decision {}", note.decision_id))?;
-                counts.decision_notes += 1;
-            }
-
             let mut added = Vec::new();
             for p in imported_prefixes {
                 if !existing_prefixes.iter().any(|e| e == &p) {
@@ -5220,13 +4370,8 @@ impl Store {
                 .checked_add(1)
                 .filter(|&n| (1..=MAX_TASK_SEQ + 1).contains(&n))
                 .ok_or_else(|| anyhow!("next_task_seq overflow after import"))?;
-            let next_dec_seq = max_local_dec_seq
-                .checked_add(1)
-                .filter(|&n| (1..=MAX_TASK_SEQ + 1).contains(&n))
-                .ok_or_else(|| anyhow!("next_decision_seq overflow after import"))?;
             set_meta_key(tx, "prefixes", &serde_json::to_string(&existing_prefixes)?)?;
             set_meta_key(tx, "next_task_seq", &next_task_seq.to_string())?;
-            set_meta_key(tx, "next_decision_seq", &next_dec_seq.to_string())?;
             counts.prefixes_added = added;
             Ok(counts)
         })

@@ -17,12 +17,6 @@ fn hyphenated_host_id_parsing() {
     // Parsed from the right: even a hostname containing "-t1" splits on the last "-t".
     assert_eq!(parse_task_id("host-t1-t2").unwrap(), ("host-t1", 2));
 
-    assert_eq!(
-        parse_decision_id("Mac-Studio-d7").unwrap(),
-        ("Mac-Studio", 7)
-    );
-    assert_eq!(parse_decision_id("box-d1-d22").unwrap(), ("box-d1", 22));
-
     for bad in [
         "",
         "t1",
@@ -38,12 +32,6 @@ fn hyphenated_host_id_parsing() {
         "hub.local-t1",
     ] {
         assert!(parse_task_id(bad).is_err(), "accepted bad task id {bad:?}");
-    }
-    for bad in ["", "d1", "-d1", "hub-d0", "hub-d01", "hub-t1"] {
-        assert!(
-            parse_decision_id(bad).is_err(),
-            "accepted bad decision id {bad:?}"
-        );
     }
 }
 
@@ -419,7 +407,6 @@ fn read_only_open_of_pre_task_store_succeeds() {
         ro.task_meta("hub").unwrap().schema_version,
         TASK_STORE_SCHEMA_VERSION
     );
-    assert!(ro.locate_task_or_decision("hub-t1").unwrap().is_none());
     assert!(ro.get_task_item("hub-t1").unwrap().is_none());
     assert!(
         ro.list_task_items(&TaskItemFilter::default())
@@ -432,15 +419,8 @@ fn read_only_open_of_pre_task_store_succeeds() {
             .unwrap()
             .is_empty()
     );
-    assert!(ro.get_decision("hub-d1").unwrap().is_none());
-    assert!(
-        ro.list_decisions(&DecisionFilter::default())
-            .unwrap()
-            .is_empty()
-    );
     let snap = ro.export_task_snapshot("hub").unwrap();
     assert!(snap.items.is_empty());
-    assert!(snap.decisions.is_empty());
 }
 
 #[test]
@@ -501,30 +481,7 @@ fn export_import_round_trip_keeps_ids_and_adds_prefix() {
         Ok(())
     })
     .unwrap();
-    let dec = src
-        .create_decision(
-            "hub-one",
-            &NewDecision {
-                item_id: parent.id.clone(),
-                kind: "design".into(),
-                blocking: false,
-                question: "Approach?".into(),
-                question_sha256: "cc".into(),
-                needs: "relay".into(),
-                asked_by: "lead@hub-one".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    src.add_decision_note(&dec.id, "lead@hub-one", "hub-one", "noted")
-        .unwrap();
-
-    let mut snap = src.export_task_snapshot("hub-one").unwrap();
-    // Simulate a historical summary decision being imported too.
-    snap.decisions[0].status = "answered".into();
-    snap.decisions[0].answer_verbatim = "Decided option A".into();
-    snap.decisions[0].answer_kind = "summary".into();
-    snap.decisions[0].proof_kind = "relayed".into();
+    let snap = src.export_task_snapshot("hub-one").unwrap();
 
     let (dst, _, _dir2) = new_test_store();
     let counts = dst.import_task_snapshot("hub-two", &snap).unwrap();
@@ -532,8 +489,6 @@ fn export_import_round_trip_keeps_ids_and_adds_prefix() {
     assert_eq!(counts.deps, 1);
     assert_eq!(counts.refs, 1);
     assert_eq!(counts.artifacts, 1);
-    assert_eq!(counts.decisions, 1);
-    assert_eq!(counts.decision_notes, 1);
     assert_eq!(counts.prefixes_added, vec!["hub-one".to_string()]);
 
     let dst_meta = dst.task_meta("hub-two").unwrap();
@@ -541,14 +496,11 @@ fn export_import_round_trip_keeps_ids_and_adds_prefix() {
     assert!(dst_meta.prefixes.contains(&"hub-two".to_string()));
     assert!(dst_meta.prefixes.contains(&"hub-one".to_string()));
 
-    // Original IDs preserved, including summary answer_kind and note_count.
+    // Original IDs preserved.
     assert!(dst.get_task_item("hub-one-t1").unwrap().is_some());
     assert!(dst.get_task_item("hub-one-t2").unwrap().is_some());
-    let imported_dec = dst.get_decision("hub-one-d1").unwrap().unwrap();
-    assert_eq!(imported_dec.answer_kind, "summary");
-    assert_eq!(imported_dec.note_count, 1);
 
-    // New allocations on hub-two start at hub-two-t1 / hub-two-d1.
+    // New allocations on hub-two start at hub-two-t1.
     let fresh = dst
         .create_task_item(
             "hub-two",
@@ -676,41 +628,6 @@ fn import_rejects_duplicate_head_refs() {
 }
 
 #[test]
-fn answer_decision_if_needs_rejects_stale_needs() {
-    let (s, _, _dir) = new_test_store();
-    let d = s
-        .create_decision(
-            "hub",
-            &NewDecision {
-                kind: "design".into(),
-                question: "Pick?".into(),
-                question_sha256: "aa".into(),
-                needs: "relay".into(),
-                asked_by: "lead@hub".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    s.set_decision_needs(&d.id, "person").unwrap();
-    let err = s
-        .answer_decision_if_needs(
-            &d.id,
-            "relay",
-            &DecisionAnswerUpdate {
-                answer_verbatim: "Relayed answer".into(),
-                answered_by: "lead@hub".into(),
-                answered_host: "hub".into(),
-                proof_kind: "relayed".into(),
-                relayed_msg_ref: "hub:1".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-    assert!(err.to_string().contains("person"), "{err:#}");
-    assert_eq!(s.get_decision(&d.id).unwrap().unwrap().status, "open");
-}
-
-#[test]
 fn preassigned_owner_can_claim_own_item() {
     let (s, _, _dir) = new_test_store();
     let item = s
@@ -768,7 +685,6 @@ fn sequence_cap_and_overflow_guards() {
     assert!(parse_task_id(&over_cap).is_err());
     let i64_max_id = format!("hub-t{}", i64::MAX);
     assert!(parse_task_id(&i64_max_id).is_err());
-    assert!(parse_decision_id(&format!("hub-d{}", i64::MAX)).is_err());
 
     let (s, _, _dir) = new_test_store();
     // Importing an i64::MAX id fails cleanly without panic or counter wrap.
@@ -1100,7 +1016,6 @@ fn v1_to_v2_migration_preserves_refs_installs_checks_and_artifacts() {
     assert!(ro_detail.refs[0].published);
     assert_eq!(ro_detail.refs[0].source_url, "github.com/org/rmuxai");
     assert_eq!(ro_detail.installs[0].build_revision, sha2);
-    assert!(!ro_detail.decisions[0].recorded_after_fact);
     drop(ro);
 
     // 2. Read-write open migrates v1 -> current schema atomically.
@@ -1619,114 +1534,6 @@ fn add_artifact_upsert_reactivates_cleaned_row_and_keeps_version() {
     );
     assert!(arts[0].cleaned_at.is_zero());
     assert_eq!(arts[0].created_by, "person@hub");
-}
-
-#[test]
-fn list_decisions_filters_asked_by_and_answered_after() {
-    let (s, _, _dir) = new_test_store();
-    let d1 = s
-        .create_decision(
-            "hub",
-            &NewDecision {
-                kind: "design".into(),
-                question: "Early question?".into(),
-                question_sha256: "11".into(),
-                needs: "relay".into(),
-                asked_by: "lead@hub".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let (d1_ans, _) = s
-        .answer_decision(
-            &d1.id,
-            &DecisionAnswerUpdate {
-                answer_verbatim: "Early answer".into(),
-                answered_by: "person@hub".into(),
-                answered_host: "hub".into(),
-                proof_kind: "cli_unverified_person".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let cutoff = d1_ans.answered_at;
-
-    let d2 = s
-        .create_decision(
-            "hub",
-            &NewDecision {
-                kind: "design".into(),
-                question: "Later question?".into(),
-                question_sha256: "22".into(),
-                needs: "relay".into(),
-                asked_by: "lead@Hub".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let (d2_ans, _) = s
-        .answer_decision(
-            &d2.id,
-            &DecisionAnswerUpdate {
-                answer_verbatim: "Later answer".into(),
-                answered_by: "person@hub".into(),
-                answered_host: "hub".into(),
-                proof_kind: "cli_unverified_person".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert!(d2_ans.answered_at.0 > cutoff.0);
-
-    let d_other = s
-        .create_decision(
-            "hub",
-            &NewDecision {
-                kind: "design".into(),
-                question: "Other asker?".into(),
-                question_sha256: "33".into(),
-                needs: "relay".into(),
-                asked_by: "other@hub".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    s.answer_decision(
-        &d_other.id,
-        &DecisionAnswerUpdate {
-            answer_verbatim: "Other answer".into(),
-            answered_by: "person@hub".into(),
-            answered_host: "hub".into(),
-            proof_kind: "cli_unverified_person".into(),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-
-    // Open decision asked by lead@hub must not appear when answered_after is set.
-    s.create_decision(
-        "hub",
-        &NewDecision {
-            kind: "design".into(),
-            question: "Still open?".into(),
-            question_sha256: "44".into(),
-            needs: "relay".into(),
-            asked_by: "lead@hub".into(),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-
-    let rows = s
-        .list_decisions(&DecisionFilter {
-            all: true,
-            asked_by: "lead@hub".into(),
-            answered_after: Some(cutoff),
-            ..Default::default()
-        })
-        .unwrap();
-    assert_eq!(rows.len(), 1, "want only d2: {rows:?}");
-    assert_eq!(rows[0].id, d2.id);
 }
 
 #[test]

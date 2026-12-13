@@ -1,9 +1,9 @@
-//! Single write path for the fleet task & decision layer (`docs/TASKS.md`).
+//! Single write path for the fleet task layer (`docs/TASKS.md`).
 //!
 //! Both the local CLI on the store host and remote bus calls (`OP_TASKS`)
 //! dispatch through [`AgentService::tasks`], carrying a [`TaskCaller`] that
 //! separates the verified caller host from the caller's self-reported agent
-//! name and optional decision proof.
+//! name and optional person proof.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
@@ -14,33 +14,27 @@ use sha2::{Digest, Sha256};
 use agent_base::config::{TaskCheckConfig, scripts_dir, validate_task_check_entry};
 use agent_base::gostd::filepath;
 use agent_bus::{
-    AnswerKind, AnswerProof, BatchChildProof, BatchGreenedChild, BatchSkippedChild,
-    CHANGED_DECISIONS, CHANGED_PRACTICE, CHANGED_TASKS, Caller, Decision, DecisionAnswerReply,
-    DecisionAnswerRequest, DecisionAskRequest, DecisionDetail, DecisionKind, DecisionListRequest,
-    DecisionNeeds, DecisionNote, DecisionNoteRequest, DecisionOption, DecisionRecordReply,
-    DecisionRecordRequest, DecisionSetNeedsRequest, DecisionStatus, HOST_NOT_VERIFIED,
-    LAND_MATCH_BATCH, LAND_MATCH_CONTAINED, LAND_MATCH_EXPLICIT, LAND_MATCH_PATCH_ID,
-    LAND_MATCH_RECORD, LAND_MATCH_SQUASH_PATCH_ID, LAND_MATCH_TRAILER, MAX_CHECK_SCRIPT_BYTES,
-    ProofKind, TASK_DEFAULT_PRIORITY, TASK_PRE_V3_STATE_HINT, TASK_SCHEMA_VERSION, TaskAction,
-    TaskArtifact, TaskArtifactKind, TaskArtifactsRequest, TaskBlockReply, TaskBlockRequest,
-    TaskCheckReply, TaskCheckScriptReply, TaskClaimRequest, TaskConfigReply,
-    TaskConfigSetCheckRequest, TaskConfigSetFloorRequest, TaskConfigSetSourceRequest,
-    TaskCreateRequest, TaskDecisionFloors, TaskDep, TaskDetail, TaskDoneRequest, TaskExportMeta,
-    TaskExportRecord, TaskExportReply, TaskImportReply, TaskImportRequest, TaskInstall,
-    TaskInstallSource, TaskItem, TaskKind, TaskLandCheck, TaskLink, TaskLinkKind, TaskListRequest,
-    TaskMarkArtifactsCleanedRequest, TaskNote, TaskNoteKind, TaskOutcome, TaskRecordCheckRequest,
-    TaskRecordInstallRequest, TaskRef, TaskRegisteredCheck, TaskReply, TaskRequest, TaskState,
-    TaskStoreInfo, TaskUpdateRequest, TaskWhereReply, Time as BusTime, validate_agent,
-    validate_host,
+    AnswerProof, BatchChildProof, BatchGreenedChild, BatchSkippedChild, CHANGED_PRACTICE,
+    CHANGED_TASKS, Caller, HOST_NOT_VERIFIED, LAND_MATCH_BATCH, LAND_MATCH_CONTAINED,
+    LAND_MATCH_EXPLICIT, LAND_MATCH_PATCH_ID, LAND_MATCH_RECORD, LAND_MATCH_SQUASH_PATCH_ID,
+    LAND_MATCH_TRAILER, MAX_CHECK_SCRIPT_BYTES, TASK_CLIENT_SCHEMA, TASK_DEFAULT_PRIORITY,
+    TASK_SCHEMA_VERSION, TaskAction, TaskArtifact, TaskArtifactKind, TaskArtifactsRequest,
+    TaskBlockReply, TaskBlockRequest, TaskCheckReply, TaskCheckScriptReply, TaskClaimRequest,
+    TaskConfigReply, TaskConfigSetCheckRequest, TaskConfigSetSourceRequest, TaskCreateRequest,
+    TaskDep, TaskDetail, TaskDoneRequest, TaskExportMeta, TaskExportRecord, TaskExportReply,
+    TaskImportReply, TaskImportRequest, TaskInstall, TaskInstallSource, TaskItem, TaskKind,
+    TaskLandCheck, TaskLink, TaskLinkKind, TaskListRequest, TaskMarkArtifactsCleanedRequest,
+    TaskNote, TaskNoteKind, TaskOutcome, TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRef,
+    TaskRegisteredCheck, TaskReply, TaskRequest, TaskState, TaskStoreInfo, TaskUpdateRequest,
+    TaskWhereReply, Time as BusTime, pre_v3_client_refusal, validate_agent, validate_host,
 };
 use agent_source::Source as _;
 use agent_store::Time as StoreTime;
 use agent_store::task_items::{
-    BatchChildGreenInput, DecisionAnswerUpdate, DecisionFilter, DecisionNoteRow, DecisionOptionRow,
-    DecisionRow, MAX_RESOLUTION_CHARS, MAX_TASK_SEQ, NewDecision, NewTaskArtifact, NewTaskItem,
+    BatchChildGreenInput, MAX_RESOLUTION_CHARS, MAX_TASK_SEQ, NewTaskArtifact, NewTaskItem,
     NewTaskNote, NewTaskRef, RegisteredCheck, TaskArtifactFilter, TaskArtifactRow, TaskCheckInput,
     TaskDepRow, TaskDetailRow, TaskInstallRow, TaskItemFilter, TaskItemRow, TaskLinkRow, TaskMeta,
-    TaskNoteRow, TaskRefRow, TaskSnapshot, parse_decision_id, parse_task_id,
+    TaskNoteRow, TaskRefRow, TaskSnapshot, parse_task_id,
 };
 use agent_store::{
     NewPracticeProposal, PRACTICE_PROPOSAL_ACTION_ACCEPT, PRACTICE_PROPOSAL_ACTION_COMMENT,
@@ -205,19 +199,6 @@ fn validate_revision(rev: &str) -> Result<String> {
     Ok(trimmed.to_ascii_lowercase())
 }
 
-fn parse_valid_floor(kind: &str, raw: &str) -> Result<DecisionNeeds> {
-    match raw.trim() {
-        "relay" => Ok(DecisionNeeds::Relay),
-        "person" => Ok(DecisionNeeds::Person),
-        "signed" => {
-            bail!("tasks.floors.{kind}: \"signed\" cannot be used because no signing is configured")
-        }
-        other => {
-            bail!("tasks.floors.{kind}: invalid floor {other:?}: expected \"relay\" or \"person\"")
-        }
-    }
-}
-
 fn lookup_check<'a>(
     checks: &'a BTreeMap<String, TaskCheckConfig>,
     source: &str,
@@ -231,190 +212,6 @@ fn lookup_check<'a>(
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(trimmed))
             .map(|(_, v)| v)
-    })
-}
-
-pub(crate) fn question_sha256(question: &str, options: &[DecisionOption]) -> Result<String> {
-    #[derive(serde::Serialize)]
-    struct Canonical<'a> {
-        question: &'a str,
-        options: &'a [DecisionOption],
-    }
-    let bytes = serde_json::to_vec(&Canonical { question, options })
-        .context("encoding canonical decision question")?;
-    let digest = Sha256::digest(&bytes);
-    let mut hex = String::with_capacity(64);
-    for b in digest {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{b:02x}");
-    }
-    Ok(hex)
-}
-
-fn validate_decision_question(
-    question: &str,
-    recommendation: &str,
-    options: &[DecisionOption],
-    kind: DecisionKind,
-    requested_needs: Option<DecisionNeeds>,
-    floors: &TaskDecisionFloors,
-) -> Result<(DecisionNeeds, String)> {
-    if question.trim().is_empty() {
-        bail!("decision question cannot be empty");
-    }
-    validate_single_line_text("question", question)?;
-    validate_single_line_text("recommendation", recommendation)?;
-    let mut seen_keys = BTreeSet::new();
-    for opt in options {
-        if opt.key.trim().is_empty() {
-            bail!("decision option key cannot be empty");
-        }
-        validate_single_line_text("option.key", &opt.key)?;
-        validate_single_line_text("option.label", &opt.label)?;
-        validate_single_line_text("option.detail", &opt.detail)?;
-        if !seen_keys.insert(opt.key.as_str()) {
-            bail!("duplicate decision option key {:?}", opt.key);
-        }
-    }
-    let floor = floors.floor_for(kind);
-    let needs = requested_needs.unwrap_or(floor);
-    if needs == DecisionNeeds::Signed {
-        bail!("cannot require needs = signed: no signing is configured");
-    }
-    if needs < floor {
-        bail!(
-            "decision kind {:?} requires at least needs = {:?} (configured floor), got {:?}",
-            kind.as_str(),
-            floor.as_str(),
-            needs.as_str()
-        );
-    }
-    let sha = question_sha256(question, options)?;
-    Ok((needs, sha))
-}
-
-fn validate_decision_ask(
-    ask: &DecisionAskRequest,
-    floors: &TaskDecisionFloors,
-) -> Result<(DecisionNeeds, String)> {
-    validate_decision_question(
-        &ask.question,
-        &ask.recommendation,
-        &ask.options,
-        ask.kind,
-        ask.needs,
-        floors,
-    )
-}
-
-struct VerifiedAnswerProof {
-    verified_host: String,
-    proof_kind: ProofKind,
-    answered_by: String,
-    relayed_from_host: String,
-    relayed_msg_ref: String,
-    relayed_msg_created_at: Option<BusTime>,
-}
-
-fn validate_answer_proof(caller: &TaskCaller, label: &str) -> Result<VerifiedAnswerProof> {
-    validate_identity_text("caller.agent", &caller.agent)?;
-    let Some(verified_host) = &caller.verified_host else {
-        bail!("cannot {label} from an unverified legacy caller");
-    };
-    validate_host(verified_host)?;
-    let Some(proof) = &caller.proof else {
-        bail!("{label} requires proof");
-    };
-    let (proof_kind, answered_by, relayed_from_host, relayed_msg_ref, relayed_msg_created_at) =
-        match proof {
-            AnswerProof::Signed { .. } => {
-                bail!("cannot accept signed proof when {label}: no signing is configured");
-            }
-            AnswerProof::Relayed {
-                from_host,
-                msg_ref,
-                msg_created_at,
-            } => {
-                validate_identity_text("relayed_msg_ref", msg_ref)?;
-                let msg_ref = msg_ref.trim();
-                if msg_ref.is_empty() {
-                    bail!("relayed proof when {label} requires a non-empty msg_ref");
-                }
-                let Some((ref_host, ref_seq)) = msg_ref.split_once(':') else {
-                    bail!(
-                        "relayed proof when {label} requires msg_ref in HOST:N format, got {msg_ref:?}"
-                    );
-                };
-                validate_host(ref_host)?;
-                if ref_seq.is_empty()
-                    || !ref_seq.bytes().all(|b| b.is_ascii_digit())
-                    || ref_seq.parse::<i64>().unwrap_or(0) <= 0
-                {
-                    bail!(
-                        "relayed proof when {label} requires a positive message id in msg_ref HOST:N, got {msg_ref:?}"
-                    );
-                }
-                if !ref_host.eq_ignore_ascii_case(verified_host) {
-                    bail!(
-                        "relayed proof when {label} references message on host {ref_host:?}, which does not match caller's verified host {verified_host:?}"
-                    );
-                }
-                if msg_created_at.is_zero() {
-                    bail!(
-                        "relayed proof when {label} requires msg_created_at from the cited message"
-                    );
-                }
-                let relayed_from_host = if from_host.is_empty() {
-                    String::new()
-                } else {
-                    validate_host(from_host)?;
-                    from_host.clone()
-                };
-                let raw_agent = caller.agent.trim();
-                if raw_agent.is_empty() {
-                    bail!(
-                        "relayed proof when {label} must come from a named relaying agent, never a person"
-                    );
-                }
-                let agent_name = raw_agent.rsplit_once('@').map_or(raw_agent, |(n, _)| n);
-                if agent_name.eq_ignore_ascii_case("person") {
-                    bail!(
-                        "relayed proof when {label} must record the relaying agent@host, never \"person\""
-                    );
-                }
-                validate_agent(agent_name)?;
-                (
-                    ProofKind::Relayed,
-                    format!("{agent_name}@{verified_host}"),
-                    relayed_from_host,
-                    msg_ref.to_string(),
-                    Some(*msg_created_at),
-                )
-            }
-            AnswerProof::Person | AnswerProof::UiDirect => {
-                if !caller.agent.trim().is_empty() {
-                    bail!(
-                        "agent {:?} cannot close a decision with {:?} proof when {label}",
-                        caller.agent,
-                        proof.kind().as_str()
-                    );
-                }
-                (
-                    proof.kind(),
-                    format!("person@{verified_host}"),
-                    String::new(),
-                    String::new(),
-                    None,
-                )
-            }
-        };
-    Ok(VerifiedAnswerProof {
-        verified_host: verified_host.clone(),
-        proof_kind,
-        answered_by,
-        relayed_from_host,
-        relayed_msg_ref,
-        relayed_msg_created_at,
     })
 }
 
@@ -646,119 +443,6 @@ fn from_wire_artifact(w: TaskArtifact) -> TaskArtifactRow {
     }
 }
 
-fn to_wire_option(r: DecisionOptionRow) -> DecisionOption {
-    DecisionOption {
-        key: r.key,
-        label: r.label,
-        detail: r.detail,
-    }
-}
-
-fn from_wire_option(w: DecisionOption) -> DecisionOptionRow {
-    DecisionOptionRow {
-        key: w.key,
-        label: w.label,
-        detail: w.detail,
-    }
-}
-
-fn to_wire_decision(r: DecisionRow) -> Result<Decision> {
-    let proof_kind = if r.proof_kind.is_empty() {
-        None
-    } else {
-        Some(r.proof_kind.parse()?)
-    };
-    let answer_kind = if r.answer_kind.is_empty() {
-        AnswerKind::Verbatim
-    } else {
-        r.answer_kind.parse()?
-    };
-    Ok(Decision {
-        id: r.id,
-        item_id: r.item_id,
-        kind: r.kind.parse()?,
-        blocking: r.blocking,
-        question: r.question,
-        question_sha256: r.question_sha256,
-        options: r.options.into_iter().map(to_wire_option).collect(),
-        recommendation: r.recommendation,
-        needs: r.needs.parse()?,
-        asked_by: r.asked_by,
-        asked_at: bus_time(&r.asked_at),
-        status: r.status.parse()?,
-        answer_verbatim: r.answer_verbatim,
-        answer_kind,
-        chosen_option: r.chosen_option,
-        answered_by: r.answered_by,
-        answered_host: r.answered_host,
-        answered_at: bus_time(&r.answered_at),
-        proof_kind,
-        relayed_from_host: r.relayed_from_host,
-        relayed_msg_ref: r.relayed_msg_ref,
-        proof_key_id: r.proof_key_id,
-        proof_sig: r.proof_sig,
-        recorded_after_fact: r.recorded_after_fact,
-        relayed_msg_at: bus_time(&r.relayed_msg_at),
-        note_count: r.note_count,
-    })
-}
-
-fn from_wire_decision(w: Decision) -> DecisionRow {
-    DecisionRow {
-        id: w.id,
-        item_id: w.item_id,
-        kind: w.kind.as_str().to_string(),
-        blocking: w.blocking,
-        question: w.question,
-        question_sha256: w.question_sha256,
-        options: w.options.into_iter().map(from_wire_option).collect(),
-        recommendation: w.recommendation,
-        needs: w.needs.as_str().to_string(),
-        asked_by: w.asked_by,
-        asked_at: store_time(&w.asked_at),
-        status: w.status.as_str().to_string(),
-        answer_verbatim: w.answer_verbatim,
-        answer_kind: w.answer_kind.as_str().to_string(),
-        chosen_option: w.chosen_option,
-        answered_by: w.answered_by,
-        answered_host: w.answered_host,
-        answered_at: store_time(&w.answered_at),
-        proof_kind: w
-            .proof_kind
-            .map(|p| p.as_str().to_string())
-            .unwrap_or_default(),
-        relayed_from_host: w.relayed_from_host,
-        relayed_msg_ref: w.relayed_msg_ref,
-        proof_key_id: w.proof_key_id,
-        proof_sig: w.proof_sig,
-        recorded_after_fact: w.recorded_after_fact,
-        relayed_msg_at: store_time(&w.relayed_msg_at),
-        note_count: w.note_count,
-    }
-}
-
-fn to_wire_decision_note(r: DecisionNoteRow) -> DecisionNote {
-    DecisionNote {
-        id: r.id,
-        decision_id: r.decision_id,
-        author: r.author,
-        host: r.host,
-        body: r.body,
-        created_at: bus_time(&r.created_at),
-    }
-}
-
-fn from_wire_decision_note(w: DecisionNote) -> DecisionNoteRow {
-    DecisionNoteRow {
-        id: w.id,
-        decision_id: w.decision_id,
-        author: w.author,
-        host: w.host,
-        body: w.body,
-        created_at: store_time(&w.created_at),
-    }
-}
-
 fn to_wire_detail(
     d: TaskDetailRow,
     registered_check: Option<TaskRegisteredCheck>,
@@ -773,11 +457,6 @@ fn to_wire_detail(
             .children
             .into_iter()
             .map(to_wire_item)
-            .collect::<Result<Vec<_>>>()?,
-        decisions: d
-            .decisions
-            .into_iter()
-            .map(to_wire_decision)
             .collect::<Result<Vec<_>>>()?,
         notes: d
             .notes
@@ -808,6 +487,15 @@ impl AgentService {
     /// proof checks, and `publish_changed` stay unified in one path.
     pub fn tasks(&self, caller: &TaskCaller, req: TaskRequest) -> Result<TaskReply> {
         self.storage.check_task_schema_parsable()?;
+        // A store whose v3 migration failed refuses everything with the
+        // recorded reason, reads included (design S0 §2).
+        self.storage.check_task_schema_current()?;
+        // The client-schema gate (design S0 §3.1): a client that predates
+        // schema v3 is answered only where the shape did not change.
+        if req.schema < TASK_CLIENT_SCHEMA && !answered_for_pre_v3_client(&req.action) {
+            let hub = self.store_host().unwrap_or_default();
+            bail!("{}", pre_v3_client_refusal(&hub));
+        }
         match req.action {
             TaskAction::Info => self.tasks_info(),
             TaskAction::Where { id } => self.tasks_where(&id),
@@ -833,14 +521,6 @@ impl AgentService {
             TaskAction::ConfigRmCheck { source } => self.tasks_config_rm_check(caller, &source),
             TaskAction::ConfigSetSource(ss) => self.tasks_config_set_source(caller, ss),
             TaskAction::ConfigRmSource { source } => self.tasks_config_rm_source(caller, &source),
-            TaskAction::ConfigSetFloor(sf) => self.tasks_config_set_floor(caller, sf),
-            TaskAction::DecideAsk(ask) => self.decide_ask(caller, ask),
-            TaskAction::DecideSetNeeds(sn) => self.decide_set_needs(caller, sn),
-            TaskAction::DecideAnswer(ans) => self.decide_answer(caller, ans),
-            TaskAction::DecideRecord(rec) => self.decide_record(caller, rec),
-            TaskAction::DecideNote(dn) => self.decide_note(caller, dn),
-            TaskAction::DecideList(dl) => self.decide_list(dl),
-            TaskAction::DecideShow { id } => self.decide_show(&id),
             TaskAction::PracticeProposalCreate(req) => self.practice_proposal_create(caller, req),
             TaskAction::PracticeProposalList {
                 include_closed,
@@ -918,30 +598,6 @@ impl AgentService {
         }
     }
 
-    fn configured_floors(&self) -> Result<TaskDecisionFloors> {
-        if let Some(stored) = self.storage.get_task_floors()? {
-            let mut floors = TaskDecisionFloors::default();
-            for (kind, raw_floor) in stored {
-                let needs = parse_valid_floor(&kind, &raw_floor)?;
-                match kind.as_str() {
-                    "design" => floors.design = needs,
-                    "install" => floors.install = needs,
-                    "push" => floors.push = needs,
-                    "delete" => floors.delete = needs,
-                    other => bail!("invalid decision kind {other:?} in task_meta.floors"),
-                }
-            }
-            return Ok(floors);
-        }
-        self.cfg.tasks.floors.validate()?;
-        Ok(TaskDecisionFloors {
-            design: self.cfg.tasks.floors.design.parse()?,
-            install: self.cfg.tasks.floors.install.parse()?,
-            push: self.cfg.tasks.floors.push.parse()?,
-            delete: self.cfg.tasks.floors.delete.parse()?,
-        })
-    }
-
     fn effective_checks(&self) -> Result<BTreeMap<String, TaskCheckConfig>> {
         if let Some(stored) = self.storage.get_task_checks()? {
             let mut out = BTreeMap::new();
@@ -1008,7 +664,6 @@ impl AgentService {
 
     fn current_config_reply(&self) -> Result<TaskConfigReply> {
         let store_host = self.store_host()?;
-        let floors = self.configured_floors()?;
         let checks = self
             .effective_checks()?
             .into_iter()
@@ -1029,7 +684,6 @@ impl AgentService {
             store_host,
             checks,
             sources,
-            floors,
             install_watcher_status,
             land_scans,
         })
@@ -1214,46 +868,30 @@ impl AgentService {
         Ok(TaskReply::Config(self.current_config_reply()?))
     }
 
-    fn tasks_config_set_floor(
-        &self,
-        caller: &TaskCaller,
-        req: TaskConfigSetFloorRequest,
-    ) -> Result<TaskReply> {
-        let store_host = self.require_store_host_caller(caller, "task config floors set")?;
-        let kind = req.kind.as_str();
-        let floor = parse_valid_floor(kind, req.floor.as_str())?;
-        self.storage
-            .set_task_floor(&store_host, kind, floor.as_str())?;
-        self.publish_changed_id(CHANGED_TASKS, "");
-        Ok(TaskReply::Config(self.current_config_reply()?))
-    }
-
     fn tasks_info(&self) -> Result<TaskReply> {
-        let floors = self.configured_floors()?;
         let store_host = self.store_host()?;
         let meta = self.storage.task_meta(&store_host)?;
         Ok(TaskReply::Info(TaskStoreInfo {
             store_host: meta.store_host,
             schema_version: meta.schema_version,
             prefixes: meta.prefixes,
-            floors,
             features: vec![agent_wire::TASK_FEATURE_PRACTICE_PROPOSALS.to_string()],
         }))
     }
 
     fn tasks_where(&self, id: &str) -> Result<TaskReply> {
-        let found = self.storage.locate_task_or_decision(id)?;
+        let found = self.storage.get_task_item(id)?.is_some();
         let store_host = self.store_host()?;
         let meta = self.storage.task_meta(&store_host)?;
         Ok(TaskReply::Where(TaskWhereReply {
             id: id.to_string(),
-            found: found.is_some(),
-            store_host: if found.is_some() {
+            found,
+            store_host: if found {
                 meta.store_host
             } else {
                 String::new()
             },
-            kind: found.unwrap_or("").to_string(),
+            kind: if found { "task" } else { "" }.to_string(),
         }))
     }
     fn tasks_create(&self, caller: &TaskCaller, req: TaskCreateRequest) -> Result<TaskReply> {
@@ -1382,9 +1020,6 @@ impl AgentService {
                 "--no-job was removed in schema v3: run the registered check (`agent run --task {} [--dir DIR] <check-script>`); a landing without one still records, with check: none",
                 req.id
             );
-        }
-        if let Some(s) = req.state {
-            refuse_pre_v3_state(s)?;
         }
         let has_mutation = req.title.is_some()
             || req.body.is_some()
@@ -2087,12 +1722,6 @@ impl AgentService {
     }
 
     fn tasks_block(&self, caller: &TaskCaller, req: TaskBlockRequest) -> Result<TaskReply> {
-        if !req.decision_id.is_empty() || req.ask.is_some() {
-            bail!(
-                "decisions were removed in schema v3: block with a reason (agent task block {} --reason \"...\") and record the call in a note, citing the person's message number",
-                req.id
-            );
-        }
         validate_single_line_text("reason", &req.reason)?;
         let author = vouch_actor(caller)?;
         let item =
@@ -2102,10 +1731,7 @@ impl AgentService {
         Ok(TaskReply::Blocked(TaskBlockReply {
             item_id: item.id,
             state: TaskState::Blocked,
-            decision_id: String::new(),
-            needs: None,
             blocked_reason: item.blocked_reason,
-            blocked_by_decision: false,
         }))
     }
 
@@ -2737,7 +2363,6 @@ impl AgentService {
                 store_host: snap.meta.store_host,
                 prefixes: snap.meta.prefixes,
                 next_task_seq: snap.meta.next_task_seq,
-                next_decision_seq: snap.meta.next_decision_seq,
             }),
         )?;
         for item in snap.items {
@@ -2761,18 +2386,6 @@ impl AgentService {
                 &TaskExportRecord::Artifact(to_wire_artifact(art)?),
             )?;
         }
-        for dec in snap.decisions {
-            push(
-                &mut out,
-                &TaskExportRecord::Decision(to_wire_decision(dec)?),
-            )?;
-        }
-        for dn in snap.decision_notes {
-            push(
-                &mut out,
-                &TaskExportRecord::DecisionNote(to_wire_decision_note(dn)),
-            )?;
-        }
         Ok(TaskReply::Export(TaskExportReply { jsonl: out }))
     }
 
@@ -2785,6 +2398,22 @@ impl AgentService {
             },
             ..Default::default()
         };
+        // An older snapshot carries states this build no longer parses: name
+        // its schema before any row fails to decode.
+        for line in req.jsonl.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            if v.get("record").and_then(|r| r.as_str()) == Some("meta")
+                && let Some(ver) = v.get("schema_version").and_then(|s| s.as_u64())
+                && ver != 0
+                && ver < u64::from(TASK_SCHEMA_VERSION)
+            {
+                bail!(
+                    "cannot import a schema v{ver} task snapshot into a v{TASK_SCHEMA_VERSION} store: import it with the agent that exported it, then open the store with this one so its migration converts it"
+                );
+            }
+        }
         for (idx, line) in req.jsonl.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -2802,12 +2431,8 @@ impl AgentService {
             + counts.installs
             + counts.notes
             + counts.artifacts;
-        let dec_rows = counts.decisions + counts.decision_notes;
         if task_rows > 0 {
             self.publish_changed_id(CHANGED_TASKS, "");
-        }
-        if dec_rows > 0 {
-            self.publish_changed_id(CHANGED_DECISIONS, "");
         }
         Ok(TaskReply::Import(TaskImportReply {
             items: counts.items,
@@ -2816,368 +2441,7 @@ impl AgentService {
             installs: counts.installs,
             notes: counts.notes,
             artifacts: counts.artifacts,
-            decisions: counts.decisions,
-            decision_notes: counts.decision_notes,
             prefixes_added: counts.prefixes_added,
-        }))
-    }
-
-    fn decide_ask(&self, caller: &TaskCaller, req: DecisionAskRequest) -> Result<TaskReply> {
-        let store_host = self.store_host()?;
-        let floors = self.configured_floors()?;
-        let (needs, sha) = validate_decision_ask(&req, &floors)?;
-        let asked_by = vouch_actor(caller)?;
-        let dec = self.storage.create_decision(
-            &store_host,
-            &NewDecision {
-                item_id: req.item_id,
-                kind: req.kind.as_str().to_string(),
-                blocking: req.blocking,
-                question: req.question,
-                question_sha256: sha,
-                options: req.options.into_iter().map(from_wire_option).collect(),
-                recommendation: req.recommendation,
-                needs: needs.as_str().to_string(),
-                asked_by,
-            },
-        )?;
-        self.publish_changed_id(CHANGED_DECISIONS, &dec.id);
-        if dec.blocking && !dec.item_id.is_empty() {
-            self.publish_changed_id(CHANGED_TASKS, &dec.item_id);
-        }
-        Ok(TaskReply::Decision(to_wire_decision(dec)?))
-    }
-
-    fn decide_set_needs(
-        &self,
-        caller: &TaskCaller,
-        req: DecisionSetNeedsRequest,
-    ) -> Result<TaskReply> {
-        let floors = self.configured_floors()?;
-        validate_identity_text("caller.agent", &caller.agent)?;
-        if req.needs == DecisionNeeds::Signed {
-            bail!("cannot set needs = signed: no signing is configured");
-        }
-        let (updated, changed) = self.storage.update_decision_needs(&req.id, |current| {
-            let kind: DecisionKind = current.kind.parse()?;
-            let current_needs: DecisionNeeds = current.needs.parse()?;
-            let floor = floors.floor_for(kind);
-
-            if req.needs == current_needs {
-                return Ok(None);
-            }
-            if req.needs < floor {
-                bail!(
-                    "cannot set decision {} below the configured floor for kind {:?} ({:?})",
-                    req.id,
-                    kind.as_str(),
-                    floor.as_str()
-                );
-            }
-            if req.needs < current_needs {
-                // Lowering requires a verified non-legacy person caller supplying
-                // direct proof >= the effective current level, and never below the floor.
-                let Some(host) = &caller.verified_host else {
-                    bail!(
-                        "cannot lower decision {} needs from an unverified legacy caller",
-                        req.id
-                    );
-                };
-                validate_host(host)?;
-                if !caller.agent.trim().is_empty() {
-                    bail!(
-                        "agents may raise decision needs, but only a person may lower {} from {:?} to {:?}",
-                        req.id,
-                        current_needs.as_str(),
-                        req.needs.as_str()
-                    );
-                }
-                let required = current_needs.max(floor);
-                match &caller.proof {
-                    None => bail!(
-                        "lowering decision {} from {:?} to {:?} requires person proof >= {:?}",
-                        req.id,
-                        current_needs.as_str(),
-                        req.needs.as_str(),
-                        required.as_str()
-                    ),
-                    Some(AnswerProof::Signed { .. }) => {
-                        bail!("cannot verify signed proof: no signing is configured");
-                    }
-                    Some(AnswerProof::Relayed { .. }) => {
-                        bail!(
-                            "cannot lower decision {} with a relayed proof; lowering requires direct person proof",
-                            req.id
-                        );
-                    }
-                    Some(p @ (AnswerProof::Person | AnswerProof::UiDirect)) => {
-                        if !p.kind().satisfies(required) {
-                            bail!(
-                                "proof {:?} does not satisfy current needs {:?} to lower decision {}",
-                                p.kind().as_str(),
-                                required.as_str(),
-                                req.id
-                            );
-                        }
-                    }
-                }
-            }
-            Ok(Some(req.needs.as_str().to_string()))
-        })?;
-        if changed {
-            self.publish_changed_id(CHANGED_DECISIONS, &updated.id);
-        }
-        Ok(TaskReply::Decision(to_wire_decision(updated)?))
-    }
-
-    fn decide_answer(&self, caller: &TaskCaller, req: DecisionAnswerRequest) -> Result<TaskReply> {
-        let floors = self.configured_floors()?;
-        if req.answer_verbatim.trim().is_empty() {
-            bail!("decision answer text cannot be empty");
-        }
-        let verified = validate_answer_proof(caller, &format!("answering decision {}", req.id))?;
-        let answer_verbatim = req.answer_verbatim;
-        let chosen_option = req.chosen_option;
-        let dec_id = req.id;
-        let (updated, unblocked) = self.storage.answer_decision_checked(&dec_id, |dec| {
-            let kind: DecisionKind = dec.kind.parse()?;
-            let stored_needs: DecisionNeeds = dec.needs.parse()?;
-            let floor = floors.floor_for(kind);
-            let effective_needs = stored_needs.max(floor);
-            if !verified.proof_kind.satisfies(effective_needs) {
-                let floor_note = if floor > stored_needs {
-                    format!(
-                        " (raised by configured {:?} floor from {:?})",
-                        kind.as_str(),
-                        stored_needs.as_str()
-                    )
-                } else {
-                    String::new()
-                };
-                if verified.proof_kind == ProofKind::Relayed {
-                    bail!(
-                        "decision {dec_id} requires needs = {:?}{floor_note}, which relayed proof cannot satisfy (use `decide note` to record the relayed reply without closing)",
-                        effective_needs.as_str()
-                    );
-                }
-                bail!(
-                    "decision {dec_id} requires needs = {:?}{floor_note}, which proof {:?} cannot satisfy",
-                    effective_needs.as_str(),
-                    verified.proof_kind.as_str()
-                );
-            }
-            if let Some(msg_at) = verified.relayed_msg_created_at {
-                // `messages.created_at` is stored at whole-second resolution,
-                // so compare at second granularity to avoid false rejects
-                // when a decision and its reply fall in the same second.
-                if msg_at.0.timestamp() < dec.asked_at.0.timestamp() {
-                    bail!(
-                        "relayed message {} was created at {}, before decision {dec_id} was asked at {}",
-                        verified.relayed_msg_ref,
-                        msg_at.format_rfc3339_nano(),
-                        dec.asked_at.format_rfc3339(),
-                    );
-                }
-            }
-            if !chosen_option.is_empty()
-                && !dec.options.is_empty()
-                && !dec.options.iter().any(|o| o.key == chosen_option)
-            {
-                let keys: Vec<&str> = dec.options.iter().map(|o| o.key.as_str()).collect();
-                bail!(
-                    "invalid option {:?} for decision {dec_id}: expected one of {}",
-                    chosen_option,
-                    keys.join(", ")
-                );
-            }
-            Ok(DecisionAnswerUpdate {
-                answer_verbatim,
-                chosen_option,
-                answered_by: verified.answered_by.clone(),
-                answered_host: verified.verified_host.clone(),
-                proof_kind: verified.proof_kind.as_str().to_string(),
-                relayed_from_host: verified.relayed_from_host.clone(),
-                relayed_msg_ref: verified.relayed_msg_ref.clone(),
-                relayed_msg_at: verified
-                    .relayed_msg_created_at
-                    .map(|t| store_time(&t))
-                    .unwrap_or_else(StoreTime::zero),
-                proof_key_id: String::new(),
-                proof_sig: String::new(),
-            })
-        })?;
-        self.publish_changed_id(CHANGED_DECISIONS, &updated.id);
-        for task_id in &unblocked {
-            self.publish_changed_id(CHANGED_TASKS, task_id);
-        }
-        if updated.blocking
-            && !updated.item_id.is_empty()
-            && !unblocked.iter().any(|id| id == &updated.item_id)
-        {
-            self.publish_changed_id(CHANGED_TASKS, &updated.item_id);
-        }
-        Ok(TaskReply::DecisionAnswered(DecisionAnswerReply {
-            decision: to_wire_decision(updated)?,
-            unblocked,
-        }))
-    }
-
-    fn decide_record(&self, caller: &TaskCaller, req: DecisionRecordRequest) -> Result<TaskReply> {
-        let store_host = self.store_host()?;
-        let floors = self.configured_floors()?;
-        let (needs, sha) = validate_decision_question(
-            &req.question,
-            &req.recommendation,
-            &req.options,
-            req.kind,
-            req.needs,
-            &floors,
-        )?;
-        if req.answer_verbatim.trim().is_empty() {
-            bail!("decision answer text cannot be empty");
-        }
-        if !req.chosen_option.is_empty()
-            && !req.options.is_empty()
-            && !req.options.iter().any(|o| o.key == req.chosen_option)
-        {
-            let keys: Vec<&str> = req.options.iter().map(|o| o.key.as_str()).collect();
-            bail!(
-                "invalid option {:?}: expected one of {}",
-                req.chosen_option,
-                keys.join(", ")
-            );
-        }
-        let verified = validate_answer_proof(caller, "recording decision")?;
-        if verified.proof_kind == ProofKind::Relayed && req.kind != DecisionKind::Design {
-            bail!(
-                "decide record with --relayed-from is only allowed for kind \"design\" (kind {:?} requires direct person confirmation at a terminal, or the normal `decide ask` then `decide answer` flow so the answer is tied to an existing question)",
-                req.kind.as_str()
-            );
-        }
-        if !verified.proof_kind.satisfies(needs) {
-            if verified.proof_kind == ProofKind::Relayed {
-                bail!(
-                    "decision kind {:?} requires needs = {:?}, which relayed proof cannot satisfy (confirm directly as a person at a terminal, or open with `decide ask` and add a `decide note`)",
-                    req.kind.as_str(),
-                    needs.as_str()
-                );
-            }
-            bail!(
-                "decision kind {:?} requires needs = {:?}, which proof {:?} cannot satisfy",
-                req.kind.as_str(),
-                needs.as_str(),
-                verified.proof_kind.as_str()
-            );
-        }
-        let asked_by = vouch_actor(caller)?;
-        let note_body = req.relayer_note.trim();
-        let relayer_note = (!note_body.is_empty()).then_some((
-            verified.answered_by.as_str(),
-            verified.verified_host.as_str(),
-            note_body,
-        ));
-        let (dec, shared_msg_decisions) = self.storage.record_decision(
-            &store_host,
-            &NewDecision {
-                item_id: req.item_id,
-                kind: req.kind.as_str().to_string(),
-                blocking: false,
-                question: req.question,
-                question_sha256: sha,
-                options: req.options.into_iter().map(from_wire_option).collect(),
-                recommendation: req.recommendation,
-                needs: needs.as_str().to_string(),
-                asked_by,
-            },
-            &DecisionAnswerUpdate {
-                answer_verbatim: req.answer_verbatim,
-                chosen_option: req.chosen_option,
-                answered_by: verified.answered_by.clone(),
-                answered_host: verified.verified_host.clone(),
-                proof_kind: verified.proof_kind.as_str().to_string(),
-                relayed_from_host: verified.relayed_from_host.clone(),
-                relayed_msg_ref: verified.relayed_msg_ref.clone(),
-                relayed_msg_at: verified
-                    .relayed_msg_created_at
-                    .map(|t| store_time(&t))
-                    .unwrap_or_else(StoreTime::zero),
-                proof_key_id: String::new(),
-                proof_sig: String::new(),
-            },
-            relayer_note,
-        )?;
-        self.publish_changed_id(CHANGED_DECISIONS, &dec.id);
-        Ok(TaskReply::DecisionRecorded(DecisionRecordReply {
-            decision: to_wire_decision(dec)?,
-            shared_msg_decisions,
-        }))
-    }
-
-    fn decide_note(&self, caller: &TaskCaller, req: DecisionNoteRequest) -> Result<TaskReply> {
-        if req.body.trim().is_empty() {
-            bail!("decision note body cannot be empty");
-        }
-        let author = vouch_actor(caller)?;
-        let host = match &caller.verified_host {
-            Some(h) => {
-                validate_host(h)?;
-                h.clone()
-            }
-            None => HOST_NOT_VERIFIED.to_string(),
-        };
-        let note = self
-            .storage
-            .add_decision_note(&req.id, &author, &host, &req.body)?;
-        self.publish_changed_id(CHANGED_DECISIONS, &req.id);
-        Ok(TaskReply::DecisionNote(to_wire_decision_note(note)))
-    }
-
-    fn decide_list(&self, req: DecisionListRequest) -> Result<TaskReply> {
-        let store_host = self.store_host()?;
-        let asked_filter = req.asked_by.trim().to_string();
-        let asked_split = asked_filter
-            .rsplit_once('@')
-            .map(|(ag, h)| (ag.to_string(), self.canonicalize_owner_host(&store_host, h)));
-        let answered_after =
-            (!req.answered_after.is_zero()).then(|| store_time(&req.answered_after));
-        let rows = self.storage.list_decisions(&DecisionFilter {
-            all: req.all,
-            item_id: req.item_id,
-            needs: req.needs.map(|n| n.as_str().to_string()),
-            kind: req.kind.map(|k| k.as_str().to_string()),
-            asked_by: if asked_split.is_some() {
-                String::new()
-            } else {
-                asked_filter
-            },
-            asked_by_agent: asked_split
-                .as_ref()
-                .map(|(ag, _)| ag.clone())
-                .unwrap_or_default(),
-            answered_after,
-        })?;
-        let decisions = rows
-            .into_iter()
-            .filter(|row| match &asked_split {
-                Some((want_ag, want_host)) => {
-                    self.owner_matches(&store_host, &row.asked_by, want_ag, want_host)
-                }
-                None => true,
-            })
-            .map(to_wire_decision)
-            .collect::<Result<Vec<_>>>()?;
-        Ok(TaskReply::Decisions(decisions))
-    }
-
-    fn decide_show(&self, id: &str) -> Result<TaskReply> {
-        let det = self
-            .storage
-            .get_decision_detail(id)?
-            .ok_or_else(|| anyhow!("decision {id:?} not found"))?;
-        Ok(TaskReply::DecisionDetail(DecisionDetail {
-            decision: to_wire_decision(det.decision)?,
-            notes: det.notes.into_iter().map(to_wire_decision_note).collect(),
-            shared_msg_decisions: det.shared_msg_decisions,
         }))
     }
 }
@@ -3221,167 +2485,24 @@ fn validate_import_item(it: &TaskItem) -> Result<()> {
     if !it.assigned_by.is_empty() {
         validate_identity_text("item.assigned_by", &it.assigned_by)?;
     }
-    if !it.green_revision.is_empty() {
-        validate_revision(&it.green_revision)?;
+    if !it.check_rev.is_empty() {
+        validate_revision(&it.check_rev)?;
     }
-    if !it.landed_revision.is_empty() {
-        validate_revision(&it.landed_revision)?;
+    if !it.landed_rev.is_empty() {
+        validate_revision(&it.landed_rev)?;
     }
-    if it.blocked_by_decision && it.state != TaskState::Blocked {
+    if it.resolution.chars().count() > MAX_RESOLUTION_CHARS {
         bail!(
-            "imported task {} has blocked_by_decision = true while state is {:?}",
+            "imported task {} has a resolution over {MAX_RESOLUTION_CHARS} characters",
+            it.id
+        );
+    }
+    if !it.legacy_ref.is_empty() && !agent_store::task_items::is_legacy_ref(&it.legacy_ref) {
+        bail!(
+            "imported task {} has legacy_ref {:?}: expected friction: or finding:",
             it.id,
-            it.state.as_str()
+            it.legacy_ref
         );
-    }
-    Ok(())
-}
-
-fn validate_import_decision(d: &Decision) -> Result<()> {
-    let (prefix, _) = parse_decision_id(&d.id)?;
-    validate_host(prefix)?;
-    if !d.item_id.is_empty() {
-        let (item_prefix, _) = parse_task_id(&d.item_id)?;
-        validate_host(item_prefix)?;
-    }
-    if d.question.trim().is_empty() {
-        bail!("imported decision {} has an empty question", d.id);
-    }
-    validate_single_line_text("decision.question", &d.question)?;
-    validate_single_line_text("decision.recommendation", &d.recommendation)?;
-    let mut seen_keys = BTreeSet::new();
-    for opt in &d.options {
-        if opt.key.trim().is_empty() {
-            bail!("imported decision {} has an empty option key", d.id);
-        }
-        validate_single_line_text("decision.option.key", &opt.key)?;
-        validate_single_line_text("decision.option.label", &opt.label)?;
-        validate_single_line_text("decision.option.detail", &opt.detail)?;
-        if !seen_keys.insert(opt.key.as_str()) {
-            bail!(
-                "imported decision {} has duplicate option key {:?}",
-                d.id,
-                opt.key
-            );
-        }
-    }
-    if d.needs == DecisionNeeds::Signed {
-        bail!(
-            "cannot import decision {}: needs = signed is refused (no signing is configured)",
-            d.id
-        );
-    }
-    if d.proof_kind == Some(ProofKind::SignedPresence)
-        || !d.proof_key_id.is_empty()
-        || !d.proof_sig.is_empty()
-    {
-        bail!(
-            "cannot import decision {}: signed proof is refused (no signing is configured)",
-            d.id
-        );
-    }
-    let expected_sha = question_sha256(&d.question, &d.options)?;
-    if d.question_sha256 != expected_sha {
-        bail!(
-            "cannot import decision {}: question_sha256 mismatch (expected {expected_sha}, got {:?})",
-            d.id,
-            d.question_sha256
-        );
-    }
-    if d.asked_by.trim().is_empty() {
-        bail!("imported decision {} has an empty asked_by", d.id);
-    }
-    validate_identity_text("decision.asked_by", &d.asked_by)?;
-
-    match d.status {
-        DecisionStatus::Answered => {
-            let Some(pk) = d.proof_kind else {
-                bail!(
-                    "cannot import answered decision {}: missing proof_kind",
-                    d.id
-                );
-            };
-            if !pk.satisfies(d.needs) {
-                bail!(
-                    "cannot import answered decision {}: proof_kind {:?} does not satisfy needs {:?}",
-                    d.id,
-                    pk.as_str(),
-                    d.needs.as_str()
-                );
-            }
-            if d.answered_by.trim().is_empty() {
-                bail!(
-                    "cannot import answered decision {}: missing answered_by",
-                    d.id
-                );
-            }
-            validate_identity_text("decision.answered_by", &d.answered_by)?;
-            if d.answer_verbatim.trim().is_empty() {
-                bail!(
-                    "cannot import answered decision {}: missing answer_verbatim",
-                    d.id
-                );
-            }
-            if !d.answered_host.is_empty() {
-                validate_host(&d.answered_host)?;
-            }
-            if !d.chosen_option.is_empty()
-                && !d.options.is_empty()
-                && !d.options.iter().any(|o| o.key == d.chosen_option)
-            {
-                bail!(
-                    "cannot import answered decision {}: invalid chosen_option {:?}",
-                    d.id,
-                    d.chosen_option
-                );
-            }
-            match pk {
-                ProofKind::Relayed => {
-                    validate_identity_text("decision.relayed_msg_ref", &d.relayed_msg_ref)?;
-                    if d.relayed_msg_ref.trim().is_empty() {
-                        bail!(
-                            "cannot import relayed answered decision {}: missing relayed_msg_ref",
-                            d.id
-                        );
-                    }
-                    if !d.relayed_from_host.is_empty() {
-                        validate_host(&d.relayed_from_host)?;
-                    }
-                }
-                ProofKind::CliUnverifiedPerson | ProofKind::UiDirect => {
-                    if !d.relayed_from_host.is_empty() || !d.relayed_msg_ref.is_empty() {
-                        bail!(
-                            "cannot import answered decision {}: relayed fields must be empty for {:?} proof",
-                            d.id,
-                            pk.as_str()
-                        );
-                    }
-                }
-                ProofKind::SignedPresence => {
-                    bail!(
-                        "cannot import decision {}: signed proof is refused (no signing is configured)",
-                        d.id
-                    );
-                }
-            }
-        }
-        DecisionStatus::Open | DecisionStatus::Withdrawn => {
-            if !d.answer_verbatim.is_empty()
-                || !d.chosen_option.is_empty()
-                || !d.answered_by.is_empty()
-                || !d.answered_host.is_empty()
-                || !d.answered_at.is_zero()
-                || d.proof_kind.is_some()
-                || !d.relayed_from_host.is_empty()
-                || !d.relayed_msg_ref.is_empty()
-            {
-                bail!(
-                    "cannot import {:?} decision {}: answer fields must be empty",
-                    d.status.as_str(),
-                    d.id
-                );
-            }
-        }
     }
     Ok(())
 }
@@ -3413,18 +2534,11 @@ fn validate_and_push_import_record(snap: &mut TaskSnapshot, rec: TaskExportRecor
                     m.next_task_seq
                 );
             }
-            if m.next_decision_seq < 0 || m.next_decision_seq > MAX_TASK_SEQ + 1 {
-                bail!(
-                    "imported meta next_decision_seq {} out of range",
-                    m.next_decision_seq
-                );
-            }
             snap.meta = TaskMeta {
                 schema_version,
                 store_host: m.store_host,
                 prefixes: m.prefixes,
                 next_task_seq: m.next_task_seq,
-                next_decision_seq: m.next_decision_seq,
             };
         }
         TaskExportRecord::Item(it) => {
@@ -3495,31 +2609,6 @@ fn validate_and_push_import_record(snap: &mut TaskSnapshot, rec: TaskExportRecor
             validate_identity_text("artifact.created_by", &a.created_by)?;
             snap.artifacts.push(from_wire_artifact(a));
         }
-        TaskExportRecord::Decision(d) => {
-            validate_import_decision(&d)?;
-            snap.decisions.push(from_wire_decision(d));
-        }
-        TaskExportRecord::DecisionNote(dn) => {
-            let (p, _) = parse_decision_id(&dn.decision_id)?;
-            validate_host(p)?;
-            if dn.author.trim().is_empty() {
-                bail!(
-                    "imported decision note for {} has empty author",
-                    dn.decision_id
-                );
-            }
-            validate_identity_text("decision_note.author", &dn.author)?;
-            if dn.host != HOST_NOT_VERIFIED {
-                validate_host(&dn.host)?;
-            }
-            if dn.body.trim().is_empty() {
-                bail!(
-                    "imported decision note for {} has empty body",
-                    dn.decision_id
-                );
-            }
-            snap.decision_notes.push(from_wire_decision_note(dn));
-        }
     }
     Ok(())
 }
@@ -3532,16 +2621,26 @@ fn clear_owner(item: &mut TaskItemRow) {
     item.claimed_at = StoreTime::zero();
 }
 
-/// Refuses a pre-v3 state in a request (design S0 §8).
-fn refuse_pre_v3_state(s: TaskState) -> Result<()> {
-    match s {
-        TaskState::InProgress
-        | TaskState::Review
-        | TaskState::Green
-        | TaskState::Landed
-        | TaskState::Installed => bail!("{TASK_PRE_V3_STATE_HINT}"),
-        _ => Ok(()),
-    }
+/// Whether a client that predates schema v3 (`TaskRequest.schema < 3`) is
+/// answered for `action` (design S0 §3.1): store info and lookups, practice
+/// proposals and store config, whose shapes did not change. Everything that
+/// carries a task item or state is refused.
+pub fn answered_for_pre_v3_client(action: &TaskAction) -> bool {
+    matches!(
+        action,
+        TaskAction::Info
+            | TaskAction::Where { .. }
+            | TaskAction::PracticeProposalCreate(_)
+            | TaskAction::PracticeProposalList { .. }
+            | TaskAction::PracticeProposalShow { .. }
+            | TaskAction::PracticeProposalAnswer { .. }
+            | TaskAction::ConfigShow
+            | TaskAction::ConfigCheckScript { .. }
+            | TaskAction::ConfigSetCheck(_)
+            | TaskAction::ConfigRmCheck { .. }
+            | TaskAction::ConfigSetSource(_)
+            | TaskAction::ConfigRmSource { .. }
+    )
 }
 
 /// Refuses a resolution longer than the store keeps.

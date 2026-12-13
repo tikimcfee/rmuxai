@@ -9,12 +9,11 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use agent_bus::{
-    AGENT_CHANGE_SPAWNED, CHANGED_AGENTS, CHANGED_DECISIONS, CHANGED_FLEET, CHANGED_FRICTION,
-    CHANGED_HISTORY, CHANGED_JOBS, CHANGED_SESSIONS, CHANGED_STATE, CHANGED_TASKS, ChangedEvent,
-    Context, DEFAULT_RPC_TIMEOUT, DecisionKind, DecisionNeeds, FleetHost, FleetRequest,
-    HostVersionFunnel, HostVersionState, OP_FLEET, OP_MANAGE, RPCResponse, RpcClient,
-    StoreBackstop, TEMPLATE_START, TaskAction, TaskConfigSetCheckRequest,
-    TaskConfigSetFloorRequest, TaskRequest, TemplateRequest, decode_agent_change,
+    AGENT_CHANGE_SPAWNED, CHANGED_AGENTS, CHANGED_FLEET, CHANGED_FRICTION, CHANGED_HISTORY,
+    CHANGED_JOBS, CHANGED_SESSIONS, CHANGED_STATE, CHANGED_TASKS, ChangedEvent, Context,
+    DEFAULT_RPC_TIMEOUT, FleetHost, FleetRequest, HostVersionFunnel, HostVersionState, OP_FLEET,
+    OP_MANAGE, RPCResponse, RpcClient, StoreBackstop, TEMPLATE_START, TaskAction,
+    TaskConfigSetCheckRequest, TaskRequest, TemplateRequest, decode_agent_change,
     decode_changed_event, publish_changed, serve_rpc, subject_changed, subject_lifecycle,
     subject_local, subject_rpc_from,
 };
@@ -480,21 +479,6 @@ fn test_audited_write_paths_bump_host_ver_and_invalidate_manage_cache() {
         )
         .unwrap();
     flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "tasks_config_rm_check");
-    env.service()
-        .tasks(
-            &task_caller,
-            TaskRequest {
-                from: String::new(),
-                proof: None,
-                schema: agent_wire::TASK_CLIENT_SCHEMA,
-                action: TaskAction::ConfigSetFloor(TaskConfigSetFloorRequest {
-                    kind: DecisionKind::Design,
-                    floor: DecisionNeeds::Person,
-                }),
-            },
-        )
-        .unwrap();
-    flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "tasks_config_set_floor");
     env.service().set_install_watcher_status("running").unwrap();
     flush_and_expect_ver(
         &env,
@@ -1644,16 +1628,13 @@ fn test_store_backstop_emits_exact_slice_names_across_all_eight_slices() {
         agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_TASKS && c.id.is_empty()
     ));
 
-    // 5. Decisions slice (`decisions`).
+    // 5. A second task-store write (schema v3 has no decisions slice).
     external
-        .create_decision(
+        .create_task_item(
             "local",
-            &agent_store::task_items::NewDecision {
-                kind: "design".into(),
-                question: "silent decision?".into(),
-                question_sha256: "00".into(),
-                needs: "relay".into(),
-                asked_by: "silent-agent".into(),
+            &agent_store::task_items::NewTaskItem {
+                title: "silent second task".into(),
+                created_by: "silent-agent".into(),
                 ..Default::default()
             },
         )
@@ -1662,7 +1643,7 @@ fn test_store_backstop_emits_exact_slice_names_across_all_eight_slices() {
     assert_eq!(e5.host_ver, 6);
     assert!(matches!(
         e5.event,
-        agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_DECISIONS && c.id.is_empty()
+        agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_TASKS && c.id.is_empty()
     ));
 
     // 6. Jobs slice (`jobs`), separate from `agents`.

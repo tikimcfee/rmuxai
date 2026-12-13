@@ -113,9 +113,6 @@ pub const TRACKED_TABLE_SLICES: &[(&str, &str)] = &[
     ("task_links", SEQ_SLICE_TASKS),
     ("task_outbox", SEQ_SLICE_TASKS),
     ("task_outbox_acks", SEQ_SLICE_TASKS),
-    // Fleet decisions.
-    ("decisions", SEQ_SLICE_DECISIONS),
-    ("decision_notes", SEQ_SLICE_DECISIONS),
     // Practice proposals.
     ("practice_proposals", SEQ_SLICE_PRACTICE),
     ("practice_proposal_notes", SEQ_SLICE_PRACTICE),
@@ -145,8 +142,6 @@ pub const TRACKED_SEQ_TABLES: &[&str] = &[
     "task_links",
     "task_outbox",
     "task_outbox_acks",
-    "decisions",
-    "decision_notes",
     "practice_proposals",
     "practice_proposal_notes",
 ];
@@ -200,10 +195,6 @@ fn desired_triggers(conn: &Connection) -> Result<BTreeMap<String, String>> {
             let qtrig = quote_ident(&trig_name);
             let when_clause = if table == "session_reports" && op != "DELETE" {
                 format!(" WHEN NEW.event IN ({published_list})")
-            } else if table == "task_meta" && op != "DELETE" {
-                // `create_decision` advances `task_meta.next_decision_seq` alongside
-                // inserting into `decisions`; keep it from spuriously bumping `tasks`.
-                " WHEN NEW.key != 'next_decision_seq'".to_string()
             } else {
                 String::new()
             };

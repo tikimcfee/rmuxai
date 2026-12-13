@@ -82,21 +82,17 @@ pub use roster_view::{
 };
 pub use rpc::RPCResponse;
 pub use tasks::{
-    AnswerKind, AnswerProof, Decision, DecisionAnswerReply, DecisionAnswerRequest,
-    DecisionAskRequest, DecisionKind, DecisionListRequest, DecisionNeeds, DecisionNote,
-    DecisionNoteRequest, DecisionOption, DecisionRecordReply, DecisionRecordRequest,
-    DecisionSetNeedsRequest, DecisionStatus, LAND_MATCH_CONTAINED, LAND_MATCH_EXPLICIT,
-    LAND_MATCH_PATCH_ID, LAND_MATCH_SQUASH_PATCH_ID, MAX_CHECK_SCRIPT_BYTES, ProofKind,
-    TASK_DEFAULT_PRIORITY, TASK_FEATURE_PRACTICE_PROPOSALS, TASK_SCHEMA_VERSION, TaskAction,
-    TaskArtifact, TaskArtifactInput, TaskArtifactKind, TaskArtifactsRequest, TaskBlockReply,
-    TaskBlockRequest, TaskCheckReply, TaskCheckScriptReply, TaskClaimRequest, TaskConfigReply,
-    TaskConfigSetCheckRequest, TaskConfigSetFloorRequest, TaskConfigSetSourceRequest,
-    TaskCreateRequest, TaskDecisionFloors, TaskDep, TaskDoneRequest, TaskExportMeta,
-    TaskExportRecord, TaskExportReply, TaskImportReply, TaskImportRequest, TaskInstall,
-    TaskInstallSource, TaskItem, TaskLandCheck, TaskListRequest, TaskMarkArtifactsCleanedRequest,
-    TaskNote, TaskNoteKind, TaskReadyRequest, TaskRecordCheckRequest, TaskRecordInstallRequest,
-    TaskRef, TaskRefInput, TaskRegisteredCheck, TaskReply, TaskRequest, TaskState, TaskStoreInfo,
-    TaskUpdateRequest, TaskWhereReply,
+    AnswerProof, LAND_MATCH_CONTAINED, LAND_MATCH_EXPLICIT, LAND_MATCH_PATCH_ID,
+    LAND_MATCH_SQUASH_PATCH_ID, MAX_CHECK_SCRIPT_BYTES, ProofKind, TASK_DEFAULT_PRIORITY,
+    TASK_FEATURE_PRACTICE_PROPOSALS, TASK_SCHEMA_VERSION, TaskAction, TaskArtifact,
+    TaskArtifactInput, TaskArtifactKind, TaskArtifactsRequest, TaskBlockReply, TaskBlockRequest,
+    TaskCheckReply, TaskCheckScriptReply, TaskClaimRequest, TaskConfigReply,
+    TaskConfigSetCheckRequest, TaskConfigSetSourceRequest, TaskCreateRequest, TaskDep,
+    TaskDoneRequest, TaskExportMeta, TaskExportRecord, TaskExportReply, TaskImportReply,
+    TaskImportRequest, TaskInstall, TaskInstallSource, TaskItem, TaskLandCheck, TaskListRequest,
+    TaskMarkArtifactsCleanedRequest, TaskNote, TaskNoteKind, TaskRecordCheckRequest,
+    TaskRecordInstallRequest, TaskRef, TaskRefInput, TaskRegisteredCheck, TaskReply, TaskRequest,
+    TaskState, TaskStoreInfo, TaskUpdateRequest, TaskWhereReply,
 };
 pub use tasks::{
     LegacyRecord, LegacySource, LegacyVote, OutboxAction, OutboxApplyRequest, OutboxEntry,
@@ -990,10 +986,10 @@ mod tests {
             stage_resp
         );
 
-        let task_req = TaskRequest::new(TaskAction::DecideAnswer(DecisionAnswerRequest {
-            id: "hub-d1".into(),
-            answer_verbatim: "Ship it".into(),
-            chosen_option: "A".into(),
+        let task_req = TaskRequest::new(TaskAction::Done(TaskDoneRequest {
+            id: "hub-t1".into(),
+            resolution: "Ship it".into(),
+            ..Default::default()
         }))
         .with_proof(AnswerProof::Relayed {
             from_host: "laptop-2".into(),
@@ -1001,10 +997,7 @@ mod tests {
             msg_created_at: at,
         });
         let task_json = serde_json::to_string(&task_req).unwrap();
-        assert!(
-            task_json.contains(r#""action":"decide_answer""#),
-            "{task_json}"
-        );
+        assert!(task_json.contains(r#""action":"done""#), "{task_json}");
         assert!(task_json.contains(r#""kind":"relayed""#), "{task_json}");
         assert_eq!(
             serde_json::from_str::<TaskRequest>(&task_json).unwrap(),
@@ -1366,10 +1359,6 @@ mod tests {
             claim_agent: "worker".into(),
             assigned_by: "lead@hub".into(),
             claimed_at: now,
-            self_claimed: true,
-            claim_run_id: 42,
-            green_revision: "abcdef1".into(),
-            landed_revision: "fedcba9".into(),
             priority: 1,
             created_by: "lead@hub".into(),
             created_at: now,

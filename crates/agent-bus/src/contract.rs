@@ -1570,34 +1570,27 @@ mod task_contract_tests {
         }
         assert!("bogus".parse::<TaskState>().is_err());
 
-        for kind in DecisionKind::ALL {
-            let json = serde_json::to_string(kind).unwrap();
-            assert_eq!(json, format!("\"{}\"", kind.as_str()));
-            assert_eq!(serde_json::from_str::<DecisionKind>(&json).unwrap(), *kind);
-            assert_eq!(kind.as_str().parse::<DecisionKind>().unwrap(), *kind);
+        assert_eq!(
+            TaskState::ALL,
+            &[
+                TaskState::Open,
+                TaskState::Active,
+                TaskState::Blocked,
+                TaskState::Done,
+                TaskState::Cancelled
+            ]
+        );
+        for kind in TaskKind::ALL {
+            assert_eq!(kind.as_str().parse::<TaskKind>().unwrap(), *kind);
         }
-        for needs in [
-            DecisionNeeds::Relay,
-            DecisionNeeds::Person,
-            DecisionNeeds::Signed,
-        ] {
-            let json = serde_json::to_string(&needs).unwrap();
-            assert_eq!(json, format!("\"{}\"", needs.as_str()));
-            assert_eq!(serde_json::from_str::<DecisionNeeds>(&json).unwrap(), needs);
-            assert_eq!(needs.as_str().parse::<DecisionNeeds>().unwrap(), needs);
+        for outcome in TaskOutcome::ALL {
+            let json = serde_json::to_string(outcome).unwrap();
+            assert_eq!(json, format!("\"{}\"", outcome.as_str()));
+            assert_eq!(outcome.as_str().parse::<TaskOutcome>().unwrap(), *outcome);
         }
-        assert!(DecisionNeeds::Relay < DecisionNeeds::Person);
-        assert!(DecisionNeeds::Person < DecisionNeeds::Signed);
-
-        assert!(ProofKind::Relayed.satisfies(DecisionNeeds::Relay));
-        assert!(!ProofKind::Relayed.satisfies(DecisionNeeds::Person));
-        assert!(!ProofKind::Relayed.satisfies(DecisionNeeds::Signed));
-        assert!(ProofKind::CliUnverifiedPerson.satisfies(DecisionNeeds::Relay));
-        assert!(ProofKind::CliUnverifiedPerson.satisfies(DecisionNeeds::Person));
-        assert!(!ProofKind::CliUnverifiedPerson.satisfies(DecisionNeeds::Signed));
-        assert!(ProofKind::UiDirect.satisfies(DecisionNeeds::Person));
-        assert!(!ProofKind::UiDirect.satisfies(DecisionNeeds::Signed));
-        assert!(ProofKind::SignedPresence.satisfies(DecisionNeeds::Signed));
+        for kind in TaskLinkKind::ALL {
+            assert_eq!(kind.as_str().parse::<TaskLinkKind>().unwrap(), *kind);
+        }
 
         for pk in [
             ProofKind::Relayed,
@@ -1609,18 +1602,6 @@ mod task_contract_tests {
             assert_eq!(json, format!("\"{}\"", pk.as_str()));
             assert_eq!(serde_json::from_str::<ProofKind>(&json).unwrap(), pk);
             assert_eq!(pk.as_str().parse::<ProofKind>().unwrap(), pk);
-        }
-
-        for ak in [AnswerKind::Verbatim, AnswerKind::Summary] {
-            let json = serde_json::to_string(&ak).unwrap();
-            assert_eq!(json, format!("\"{}\"", ak.as_str()));
-            assert_eq!(serde_json::from_str::<AnswerKind>(&json).unwrap(), ak);
-            assert_eq!(ak.as_str().parse::<AnswerKind>().unwrap(), ak);
-        }
-
-        let floors = TaskDecisionFloors::default();
-        for kind in DecisionKind::ALL {
-            assert_eq!(floors.floor_for(*kind), DecisionNeeds::Relay);
         }
     }
 
@@ -1656,7 +1637,6 @@ mod task_contract_tests {
 
     #[test]
     fn task_request_all_actions_round_trip() {
-        let t = sample_time();
         let cases: Vec<(&str, TaskRequest)> = vec![
             ("info", TaskRequest::new(TaskAction::Info)),
             (
@@ -1693,7 +1673,7 @@ mod task_contract_tests {
                 "update",
                 TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
                     id: "hub-t13".into(),
-                    state: Some(TaskState::Review),
+                    state: Some(TaskState::Active),
                     source_ref: Some(TaskRefInput {
                         source: "glyph3d-rs".into(),
                         line: "wall-ui-dev".into(),
@@ -1720,21 +1700,7 @@ mod task_contract_tests {
                 TaskRequest::new(TaskAction::Block(TaskBlockRequest {
                     id: "hub-t12".into(),
                     reason: "awaiting scope".into(),
-                    decision_id: String::new(),
-                    expected_version: None,
-                    ask: Some(DecisionAskRequest {
-                        kind: DecisionKind::Design,
-                        needs: Some(DecisionNeeds::Relay),
-                        blocking: true,
-                        question: "Wall phase 4 scope?".into(),
-                        options: vec![DecisionOption {
-                            key: "A".into(),
-                            label: "Edges first".into(),
-                            detail: String::new(),
-                        }],
-                        recommendation: "A first".into(),
-                        ..Default::default()
-                    }),
+                    expected_version: Some(3),
                 })),
             ),
             (
@@ -1842,107 +1808,6 @@ mod task_contract_tests {
                     source: "rmuxai".into(),
                 }),
             ),
-            (
-                "config_set_floor",
-                TaskRequest::new(TaskAction::ConfigSetFloor(TaskConfigSetFloorRequest {
-                    kind: DecisionKind::Install,
-                    floor: DecisionNeeds::Person,
-                })),
-            ),
-            (
-                "decide_ask",
-                TaskRequest::new(TaskAction::DecideAsk(DecisionAskRequest {
-                    item_id: "hub-t15".into(),
-                    kind: DecisionKind::Install,
-                    needs: Some(DecisionNeeds::Person),
-                    blocking: true,
-                    question: "Install across fleet?".into(),
-                    ..Default::default()
-                })),
-            ),
-            (
-                "decide_set_needs",
-                TaskRequest::new(TaskAction::DecideSetNeeds(DecisionSetNeedsRequest {
-                    id: "hub-d5".into(),
-                    needs: DecisionNeeds::Relay,
-                }))
-                .with_proof(AnswerProof::Person),
-            ),
-            (
-                "decide_answer",
-                TaskRequest::new(TaskAction::DecideAnswer(DecisionAnswerRequest {
-                    id: "hub-d4".into(),
-                    answer_verbatim: "Do A first.".into(),
-                    chosen_option: "A".into(),
-                }))
-                .with_from("lead")
-                .with_proof(AnswerProof::Relayed {
-                    from_host: "phone".into(),
-                    msg_ref: "hub:1842".into(),
-                    msg_created_at: Time::date_utc(2026, 12, 4, 15, 0, 0, 0),
-                }),
-            ),
-            (
-                "decide_answer",
-                TaskRequest::new(TaskAction::DecideAnswer(DecisionAnswerRequest {
-                    id: "hub-d5".into(),
-                    answer_verbatim: "Approved.".into(),
-                    chosen_option: String::new(),
-                }))
-                .with_proof(AnswerProof::Signed {
-                    key_id: "k1".into(),
-                    sig: "c2ln".into(),
-                    nonce: "00112233".into(),
-                    answered_at: t,
-                }),
-            ),
-            (
-                "decide_record",
-                TaskRequest::new(TaskAction::DecideRecord(DecisionRecordRequest {
-                    item_id: "hub-t13".into(),
-                    kind: DecisionKind::Design,
-                    needs: Some(DecisionNeeds::Relay),
-                    question: "Should tasks speak neutral terms?".into(),
-                    options: vec![DecisionOption {
-                        key: "A".into(),
-                        label: "Neutral now".into(),
-                        detail: String::new(),
-                    }],
-                    recommendation: "A".into(),
-                    answer_verbatim: "Abstract now.".into(),
-                    chosen_option: "A".into(),
-                    relayer_note: "Voice note before question".into(),
-                }))
-                .with_from("lead")
-                .with_proof(AnswerProof::Relayed {
-                    from_host: "hub".into(),
-                    msg_ref: "hub:5713".into(),
-                    msg_created_at: Time::date_utc(2026, 12, 4, 15, 0, 0, 0),
-                }),
-            ),
-            (
-                "decide_note",
-                TaskRequest::new(TaskAction::DecideNote(DecisionNoteRequest {
-                    id: "hub-d5".into(),
-                    body: "Operator said looks good on voice; awaiting terminal confirm".into(),
-                }))
-                .with_from("lead"),
-            ),
-            (
-                "decide_list",
-                TaskRequest::new(TaskAction::DecideList(DecisionListRequest {
-                    all: false,
-                    needs: Some(DecisionNeeds::Person),
-                    kind: Some(DecisionKind::Install),
-                    ..Default::default()
-                })),
-            ),
-            (
-                "decide_show",
-                TaskRequest::new(TaskAction::DecideShow {
-                    id: "hub-d4".into(),
-                }),
-            ),
         ];
 
         for (expected_action, req) in cases {
@@ -1996,75 +1861,33 @@ mod task_contract_tests {
         assert_eq!(item_json["state"], "open");
         assert_eq!(item_json["version"], 1);
         assert_eq!(item_json["priority"], 2);
-        assert!(item_json.get("green_revision").is_none());
+        assert!(item_json.get("check_rev").is_none());
 
-        let green_item = TaskItem {
-            green_revision: "a".repeat(40),
+        let badged = TaskItem {
+            check_rev: "a".repeat(40),
+            landed_rev: "b".repeat(40),
             ..item.clone()
         };
-        let green_json: serde_json::Value =
-            serde_json::from_str(&serde_json::to_string(&green_item).unwrap()).unwrap();
-        assert_eq!(green_json["green_revision"], "a".repeat(40));
-        let back: TaskItem = serde_json::from_value(green_json).unwrap();
-        assert_eq!(back.green_revision, "a".repeat(40));
+        let badged_json: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&badged).unwrap()).unwrap();
+        assert_eq!(badged_json["check_rev"], "a".repeat(40));
+        let back: TaskItem = serde_json::from_value(badged_json).unwrap();
+        assert_eq!(back.landed_rev, "b".repeat(40));
 
         let block_reply = TaskBlockReply {
             item_id: "hub-t12".into(),
             state: TaskState::Blocked,
-            decision_id: "hub-d4".into(),
-            needs: Some(DecisionNeeds::Relay),
-            blocked_reason: String::new(),
-            blocked_by_decision: true,
+            blocked_reason: "waiting".into(),
         };
         let block_json: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&block_reply).unwrap()).unwrap();
         assert_eq!(block_json["item_id"], "hub-t12");
         assert_eq!(block_json["state"], "blocked");
-        assert_eq!(block_json["decision_id"], "hub-d4");
-        assert_eq!(block_json["needs"], "relay");
-        assert_eq!(block_json["blocked_by_decision"], true);
-
-        let answered = DecisionAnswerReply {
-            decision: Decision {
-                id: "hub-d4".into(),
-                item_id: "hub-t12".into(),
-                kind: DecisionKind::Design,
-                blocking: true,
-                question: "Wall phase 4 scope?".into(),
-                question_sha256: "deadbeef".into(),
-                needs: DecisionNeeds::Relay,
-                asked_by: "lead@hub".into(),
-                asked_at: t,
-                status: DecisionStatus::Answered,
-                answer_verbatim: "Do A first.".into(),
-                answer_kind: AnswerKind::Verbatim,
-                chosen_option: "A".into(),
-                answered_by: "lead@hub".into(),
-                answered_host: "hub".into(),
-                answered_at: t,
-                proof_kind: Some(ProofKind::Relayed),
-                relayed_from_host: "phone".into(),
-                relayed_msg_ref: "hub:1842".into(),
-                ..Default::default()
-            },
-            unblocked: vec!["hub-t12".into()],
-        };
-        let ans_json: serde_json::Value =
-            serde_json::from_str(&serde_json::to_string(&answered).unwrap()).unwrap();
-        assert_eq!(ans_json["id"], "hub-d4");
-        assert_eq!(ans_json["status"], "answered");
-        assert_eq!(ans_json["kind"], "design");
-        assert_eq!(ans_json["needs"], "relay");
-        assert_eq!(ans_json["proof_kind"], "relayed");
-        assert_eq!(ans_json["answered_by"], "lead@hub");
-        assert_eq!(ans_json["answer_kind"], "verbatim");
-        assert_eq!(ans_json["relayed_from_host"], "phone");
-        assert_eq!(ans_json["relayed_msg_ref"], "hub:1842");
-        assert_eq!(ans_json["unblocked"], serde_json::json!(["hub-t12"]));
+        assert_eq!(block_json["blocked_reason"], "waiting");
 
         let mut meta = BTreeMap::new();
         meta.insert("old".into(), serde_json::json!("open"));
-        meta.insert("new".into(), serde_json::json!("in_progress"));
+        meta.insert("new".into(), serde_json::json!("active"));
         let note = TaskNote {
             id: 1,
             item_id: "hub-t12".into(),
@@ -2074,20 +1897,11 @@ mod task_contract_tests {
             meta,
             created_at: t,
         };
-        let dec_note = DecisionNote {
-            id: 1,
-            decision_id: "hub-d4".into(),
-            author: "lead@hub".into(),
-            host: "hub".into(),
-            body: "context".into(),
-            created_at: t,
-        };
         let replies = vec![
             TaskReply::Info(TaskStoreInfo {
                 store_host: "hub".into(),
                 schema_version: TASK_SCHEMA_VERSION,
                 prefixes: vec!["hub".into()],
-                floors: TaskDecisionFloors::default(),
                 features: vec![agent_wire::TASK_FEATURE_PRACTICE_PROPOSALS.into()],
             }),
             TaskReply::Where(TaskWhereReply {
@@ -2123,19 +1937,6 @@ mod task_contract_tests {
                 prefixes_added: vec!["hub".into()],
                 ..Default::default()
             }),
-            TaskReply::Decision(answered.decision.clone()),
-            TaskReply::Decisions(vec![answered.decision.clone()]),
-            TaskReply::DecisionDetail(DecisionDetail {
-                decision: answered.decision.clone(),
-                notes: vec![dec_note.clone()],
-                shared_msg_decisions: vec!["hub-d1".into()],
-            }),
-            TaskReply::DecisionAnswered(answered.clone()),
-            TaskReply::DecisionRecorded(DecisionRecordReply {
-                decision: answered.decision,
-                shared_msg_decisions: vec!["hub-d1".into()],
-            }),
-            TaskReply::DecisionNote(dec_note.clone()),
         ];
         for reply in replies {
             let json = serde_json::to_string(&reply).unwrap();

@@ -1,18 +1,15 @@
-//! Shared routing, caller identity, decision proof validation, and text
-//! sanitization for `agent task` and `agent decide` (`docs/TASKS.md` sections 3–5).
+//! Shared routing, caller identity, and text sanitization for `agent task`
+//! (`docs/TASKS.md` section 3).
 
 use std::time::Duration;
 
-use agent_base::gostd::strconv::quote;
 use agent_base::util::sanitize_terminal;
 use agent_bus::{
-    AnswerProof, Conn, Context, Decision, DecisionListRequest, OP_TASKS, RpcClient,
-    TASK_FEATURE_PRACTICE_PROPOSALS, TASK_SCHEMA_VERSION, TaskAction, TaskArtifact,
-    TaskArtifactKind, TaskArtifactsRequest, TaskItem, TaskListRequest, TaskReply, TaskRequest,
-    TaskStoreInfo, Time as BusTime, is_no_bus, is_unanswered, validate_host,
+    AnswerProof, Conn, Context, OP_TASKS, RpcClient, TASK_FEATURE_PRACTICE_PROPOSALS,
+    TASK_SCHEMA_VERSION, TaskAction, TaskArtifact, TaskArtifactsRequest, TaskItem, TaskListRequest,
+    TaskReply, TaskRequest, TaskStoreInfo, is_no_bus, is_unanswered, validate_host,
 };
 use agent_service::TaskCaller;
-use agent_store::HANDOVER_SENDER;
 
 use super::bus::query_bus;
 use super::bus_identity::load_bus_settings_readonly;
@@ -308,36 +305,6 @@ pub(crate) fn call_task_op(
     call_task_op_as(ctx, store_flag, target_id, &caller_agent, action, proof)
 }
 
-/// Reports whether `action` carries any v2 neutral field or variant that an
-/// older (`schema_version < 2`) store host would silently drop or fail to parse.
-fn action_needs_v2_store(action: &TaskAction) -> bool {
-    match action {
-        TaskAction::Create(r) => !r.source.is_empty(),
-        TaskAction::Update(r) => {
-            r.source.is_some()
-                || r.source_ref.is_some()
-                || r.land_check.is_some()
-                || r.add_artifacts
-                    .iter()
-                    .any(|a| matches!(a.kind, TaskArtifactKind::Checkout | TaskArtifactKind::Line))
-        }
-        TaskAction::List(r) => !r.source.is_empty(),
-        TaskAction::Artifacts(r) => {
-            !r.source.is_empty()
-                || matches!(
-                    r.kind,
-                    Some(TaskArtifactKind::Checkout | TaskArtifactKind::Line)
-                )
-        }
-        TaskAction::RecordInstall(r) => !r.build_revision.is_empty(),
-        TaskAction::ConfigSetSource(_)
-        | TaskAction::ConfigRmSource { .. }
-        | TaskAction::ConfigCheckScript { .. }
-        | TaskAction::DecideRecord(_) => true,
-        _ => false,
-    }
-}
-
 /// Optional additive capability required in [`TaskStoreInfo::features`] for
 /// `action` (so additive tables never require a one-way major schema bump).
 fn action_required_feature(action: &TaskAction) -> Option<&'static str> {
@@ -360,10 +327,10 @@ fn check_store_info_for_action(
     } else {
         info.store_host.as_str()
     };
-    if action_needs_v2_store(action) && info.schema_version < TASK_SCHEMA_VERSION {
-        anyhow::bail!(
-            "the store host {host} runs an older agent that predates neutral names: upgrade it first"
-        );
+    // Every action needs a store at this client's schema (design S0 §3.1):
+    // an older store would misread or refuse v3 shapes.
+    if !matches!(action, TaskAction::Info) && info.schema_version < TASK_SCHEMA_VERSION {
+        anyhow::bail!("{}", agent_bus::pre_v3_store_refusal(host));
     }
     if let Some(feat) = action_required_feature(action)
         && !info.features.iter().any(|f| f == feat)
@@ -375,9 +342,9 @@ fn check_store_info_for_action(
     Ok(())
 }
 
-/// Checks that the target store host reports the schema version and any
-/// additive [`TaskStoreInfo::features`] required by `action`, caching the
-/// `info` reply on `ctx`.
+/// Checks that the target store host is at this client's task schema and
+/// reports any additive [`TaskStoreInfo::features`] required by `action`,
+/// asking `info` once per process (cached on `ctx`).
 pub(crate) fn ensure_store_schema_for_action(
     ctx: &Ctx,
     client: &RpcClient,
@@ -386,9 +353,7 @@ pub(crate) fn ensure_store_schema_for_action(
     caller_agent: &str,
     action: &TaskAction,
 ) -> anyhow::Result<()> {
-    let needs_v2 = action_needs_v2_store(action);
-    let req_feature = action_required_feature(action);
-    if !needs_v2 && req_feature.is_none() {
+    if matches!(action, TaskAction::Info) {
         return Ok(());
     }
     let cache_key = target_host.unwrap_or("").to_ascii_lowercase();
@@ -953,106 +918,6 @@ pub(crate) fn call_task_artifacts(
     Ok(all)
 }
 
-/// Dispatches `decide list`, fanning out across multiple stores when `--store`
-/// is omitted on a multi-store fleet.
-pub(crate) fn call_decide_list(
-    ctx: &Ctx,
-    store_flag: &str,
-    req: DecisionListRequest,
-) -> anyhow::Result<Vec<Decision>> {
-    call_decide_list_timeout(ctx, store_flag, req, TASK_RPC_TIMEOUT)
-}
-
-/// Dispatches `decide list` with a per-call timeout bound on remote stores.
-pub(crate) fn call_decide_list_timeout(
-    ctx: &Ctx,
-    store_flag: &str,
-    req: DecisionListRequest,
-    timeout: Duration,
-) -> anyhow::Result<Vec<Decision>> {
-    call_decide_list_with_stores_timeout(ctx, store_flag, req, timeout).map(|(_, ds)| ds)
-}
-
-/// Like [`call_decide_list_timeout`], also returning the canonical store host(s)
-/// that answered.
-pub(crate) fn call_decide_list_with_stores_timeout(
-    ctx: &Ctx,
-    store_flag: &str,
-    req: DecisionListRequest,
-    timeout: Duration,
-) -> anyhow::Result<(Vec<String>, Vec<Decision>)> {
-    call_decide_list_with_stores_live(ctx, store_flag, req, timeout, None)
-}
-
-/// Like [`call_decide_list_with_stores_timeout`], borrowing a running bus's
-/// [`TaskBusContext`] when `live_bus` is `Some` (zero `bus.sock` reconnects,
-/// respects caller cancellation).
-pub(crate) fn call_decide_list_with_stores_live(
-    ctx: &Ctx,
-    store_flag: &str,
-    req: DecisionListRequest,
-    timeout: Duration,
-    live_bus: Option<TaskBusContext<'_>>,
-) -> anyhow::Result<(Vec<String>, Vec<Decision>)> {
-    let target_id = (!req.item_id.is_empty()).then(|| req.item_id.clone());
-    if let Some(bus) = live_bus
-        && store_flag.trim().is_empty()
-        && target_id.is_none()
-    {
-        let (stores, mut all) = call_live_task_stores(
-            ctx,
-            bus,
-            "",
-            TaskAction::DecideList(req),
-            timeout,
-            "decide list",
-            |reply| match reply {
-                TaskReply::Decisions(ds) => Ok(ds),
-                other => Err(format!("{other:?}")),
-            },
-        )?;
-        if stores.len() > 1 {
-            all.sort_by(|a, b| a.asked_at.cmp(&b.asked_at).then_with(|| a.id.cmp(&b.id)));
-        }
-        return Ok((stores, all));
-    }
-    if !store_flag.trim().is_empty() || target_id.is_some() || local_holds_task_store(ctx) {
-        let host = if !store_flag.trim().is_empty() {
-            canonical_host(ctx, store_flag.trim())
-        } else {
-            local_verified_host(ctx)
-        };
-        let ds = match call_task_op_timeout(
-            ctx,
-            store_flag,
-            target_id.as_deref(),
-            TaskAction::DecideList(req),
-            None,
-            timeout,
-        )? {
-            TaskReply::Decisions(ds) => ds,
-            other => anyhow::bail!("unexpected decide list reply: {other:?}"),
-        };
-        return Ok((vec![host], ds));
-    }
-    let client = connect_bus_for_tasks_timeout(ctx, timeout)?;
-    let stores = discovered_stores_or_err(&client)?;
-    let caller_agent = caller_actor(ctx);
-    let wire = TaskRequest::new(TaskAction::DecideList(req)).with_from(&caller_agent);
-    let bctx = Context::background();
-    let mut all = Vec::new();
-    for host in &stores {
-        match client.call_tasks(&bctx, Some(host), &wire)? {
-            TaskReply::Decisions(ds) => all.extend(ds),
-            other => anyhow::bail!("unexpected decide list reply from {host}: {other:?}"),
-        }
-    }
-    if stores.len() > 1 {
-        all.sort_by(|a, b| a.asked_at.cmp(&b.asked_at).then_with(|| a.id.cmp(&b.id)));
-    }
-    Ok((stores, all))
-}
-
 fn discovered_stores_or_err(client: &RpcClient) -> anyhow::Result<Vec<String>> {
     let stores = client.task_store_hosts()?;
     if stores.is_empty() {
@@ -1074,294 +939,6 @@ fn discovered_stores_or_err_ctx(
         ))));
     }
     Ok(stores)
-}
-
-/// Extracts `(<host>, <body>)` from a `[from a person on <host>] <body>` tag.
-fn parse_person_tag(content: &str) -> Option<(&str, &str)> {
-    let rest = content.strip_prefix("[from a person on ")?;
-    let (host, body) = rest.split_once("] ")?;
-    validate_host(host).is_ok().then_some((host, body))
-}
-
-/// Result of validating `--relayed-from HOST:N` against this host's message log.
-pub(crate) struct VerifiedRelay {
-    pub proof: AnswerProof,
-    /// The person's exact words from the cited message (with `[from ...]` stripped).
-    pub person_body: String,
-}
-
-/// Validates `--relayed-from HOST:N` against this host's SQLite message log and
-/// `decision_asked_at`, returning the `AnswerProof::Relayed` and the person's
-/// own message body (with its `[from a person on X] ` prefix stripped).
-///
-/// Checks:
-/// 1. `HOST:N` format with valid hostname and positive integer message id `N`.
-/// 2. `HOST` is this host (canonical bus identity host).
-/// 3. Message `N` exists in this host's `messages` table.
-/// 4. Message `N` was received by `caller_agent`. A handover copy (the
-///    row a long message's hook hands over, sender `"send"`) stands for the
-///    message it carries (`handover_of`): checks 4-7 run on that one, and
-///    the relay cites it; a copy carrying none is refused (follow_handover).
-/// 5. Message `N` came from a person: no sender agent record (`sender_id` is
-///    `"user"`, `"remote"`, or `""`) and content carries `[from a person on X] `.
-/// 6. Message `N` was created at or after `decision_asked_at` (second precision,
-///    matching `messages.created_at`).
-/// 7. `from_host` is taken from the stored row (`msg.origin` when verified over
-///    the bus, else `X` for local messages), never trusted from the caller.
-pub(crate) fn verify_relayed_message(
-    ctx: &Ctx,
-    caller_agent: &str,
-    relayed_from: &str,
-    decision_asked_at: Option<BusTime>,
-) -> anyhow::Result<VerifiedRelay> {
-    let local_host = local_verified_host(ctx);
-    let raw = relayed_from.trim();
-    let Some((host, seq_str)) = raw.split_once(':') else {
-        anyhow::bail!(
-            "invalid --relayed-from {}: expected HOST:N (this host's name and message number, e.g. {}:42)",
-            quote(raw),
-            local_host
-        );
-    };
-    validate_host(host)
-        .map_err(|e| anyhow::anyhow!("invalid host in --relayed-from {}: {e}", quote(raw)))?;
-    let mut msg_id: i64 = seq_str
-        .parse::<i64>()
-        .ok()
-        .filter(|&n| n > 0 && seq_str.bytes().all(|b| b.is_ascii_digit()))
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "invalid message number in --relayed-from {}: expected positive integer after ':'",
-                quote(raw)
-            )
-        })?;
-
-    if !host.eq_ignore_ascii_case(&local_host) {
-        anyhow::bail!(
-            "--relayed-from {} names host {}, but a relay must cite a message from this host's ({}) message log",
-            quote(raw),
-            quote(host),
-            local_host
-        );
-    }
-
-    let store = ctx.store()?;
-    let Some(mut msg) = store.get_message(msg_id)? else {
-        anyhow::bail!(
-            "--relayed-from {}: message #{msg_id} was not found in {}'s message log",
-            quote(raw),
-            local_host
-        );
-    };
-
-    if msg.receiver_id != caller_agent {
-        anyhow::bail!(
-            "--relayed-from {}: message #{msg_id} was addressed to {}, not calling agent {}",
-            quote(raw),
-            quote(&msg.receiver_id),
-            quote(caller_agent)
-        );
-    }
-
-    // The copy a long message was handed over in by hook (sender "send")
-    // stands for the message it carries: every check below is on that one,
-    // and the relay cites it.
-    let mut label = format!("message #{msg_id}");
-    if msg.sender_id == HANDOVER_SENDER {
-        let copy = msg;
-        msg = follow_handover(store, &copy, raw, &local_host)?;
-        msg_id = msg.id;
-        label = format!(
-            "message #{msg_id} (which handover copy #{} carried)",
-            copy.id
-        );
-        if msg.receiver_id != caller_agent {
-            anyhow::bail!(
-                "--relayed-from {}: {label} was addressed to {}, not calling agent {}",
-                quote(raw),
-                quote(&msg.receiver_id),
-                quote(caller_agent)
-            );
-        }
-    }
-
-    // Must not come from an agent (no sender agent record).
-    let sender_is_person_marker = matches!(msg.sender_id.as_str(), "" | "user" | "remote");
-    if !sender_is_person_marker
-        || (!msg.sender_id.is_empty() && store.get_agent(&msg.sender_id)?.is_some())
-    {
-        anyhow::bail!(
-            "--relayed-from {}: {label} was sent by agent {}, not a person",
-            quote(raw),
-            quote(&msg.sender_id)
-        );
-    }
-
-    let Some((tag_host, body)) = parse_person_tag(&msg.content) else {
-        if msg.content.starts_with("[from an unverified caller on ") {
-            anyhow::bail!(
-                "--relayed-from {}: {label} came from an unverified caller (its host couldn't tell whether an agent sent it), never a person's words: ask the person to send it again from their own terminal",
-                quote(raw)
-            );
-        }
-        anyhow::bail!(
-            "--relayed-from {}: {label} does not carry a `[from a person on <host>]` tag",
-            quote(raw)
-        );
-    };
-    if body.trim().is_empty() {
-        anyhow::bail!(
-            "--relayed-from {}: {label} has an empty message body",
-            quote(raw)
-        );
-    }
-
-    // Tied to decision time (when answering an already-open decision):
-    // messages.created_at has whole-second precision.
-    if let Some(asked_at) = decision_asked_at
-        && msg.created_at.0.timestamp() < asked_at.0.timestamp()
-    {
-        anyhow::bail!(
-            "--relayed-from {}: {label} was created at {}, before the decision was asked at {}",
-            quote(raw),
-            msg.created_at.format_rfc3339(),
-            asked_at.format_rfc3339_nano(),
-        );
-    }
-
-    // Take `from_host` from the stored row: for bus messages, prefer the
-    // bus-verified `origin` (refusing unverified legacy origins); for local
-    // messages (`origin == ""`), require the tag host to match `local_host`.
-    let from_host = if msg.origin.is_empty() {
-        if !tag_host.eq_ignore_ascii_case(&local_host) {
-            anyhow::bail!(
-                "--relayed-from {}: local {label} claims person on {}, not {}",
-                quote(raw),
-                quote(tag_host),
-                local_host
-            );
-        }
-        local_host.clone()
-    } else {
-        if msg.origin.contains(agent_bus::HOST_NOT_VERIFIED) || validate_host(&msg.origin).is_err()
-        {
-            anyhow::bail!(
-                "--relayed-from {}: {label} came from unverified origin {}",
-                quote(raw),
-                quote(&msg.origin)
-            );
-        }
-        msg.origin.clone()
-    };
-
-    Ok(VerifiedRelay {
-        proof: AnswerProof::Relayed {
-            from_host,
-            msg_ref: format!("{local_host}:{msg_id}"),
-            msg_created_at: BusTime(msg.created_at.0),
-        },
-        person_body: body.to_string(),
-    })
-}
-
-/// The message handover copy `copy` carries (its `handover_of`), for
-/// `--relayed-from` citing the copy. A copy carrying no one message (held
-/// messages typed together, a spawn's first message, or a copy stored before
-/// copies kept the link) is refused, naming the message to cite instead when
-/// one is likely.
-fn follow_handover(
-    store: &agent_store::Store,
-    copy: &agent_store::Message,
-    raw: &str,
-    local_host: &str,
-) -> anyhow::Result<agent_store::Message> {
-    // Only a copy its hook handed over gave the agent the whole text: one
-    // still awaiting its hook, or failed, gave it the first line at most.
-    if copy.status != agent_store::MESSAGE_STATUS_DELIVERED {
-        let next = if copy.handover_of > 0 {
-            format!(
-                "have the whole of message #{} before relaying it (ask for it again), then cite {local_host}:{}",
-                copy.handover_of, copy.handover_of
-            )
-        } else {
-            "ask the person to send it again".to_string()
-        };
-        anyhow::bail!(
-            "--relayed-from {}: message #{} is the copy a long message was handed over in, but its hook never handed it over (status {}), so the agent saw only its first line: {next}",
-            quote(raw),
-            copy.id,
-            copy.status
-        );
-    }
-    if copy.handover_of > 0 {
-        return match store.get_message(copy.handover_of)? {
-            Some(m) => Ok(m),
-            None => anyhow::bail!(
-                "--relayed-from {}: message #{} is the copy a long message was handed over in, and the message it carried, #{}, is no longer in {local_host}'s message log",
-                quote(raw),
-                copy.id,
-                copy.handover_of
-            ),
-        };
-    }
-    let hint = match store.guess_handover_original(copy)? {
-        Some(m) => format!(
-            ": the message it carried is most likely #{}, so cite {local_host}:{} if that is the person's",
-            m.id, m.id
-        ),
-        None => ": cite the person's own message, whose number the copy's text shows (each of several held messages is headed `--- #N`), or agent logs shows".to_string(),
-    };
-    anyhow::bail!(
-        "--relayed-from {}: message #{} is the copy a long message was handed over in, and names no one message it carried (several went together, or it was stored before copies named theirs){hint}",
-        quote(raw),
-        copy.id
-    )
-}
-
-/// Resolves direct `Person` proof (when `--relayed-from` is NOT used).
-pub(crate) fn resolve_direct_person_proof(ctx: &Ctx) -> anyhow::Result<AnswerProof> {
-    let local_host = local_verified_host(ctx);
-    let caller_agent = ctx.caller_agent();
-    if !caller_agent.is_empty() {
-        let adopted = ctx
-            .store()
-            .ok()
-            .and_then(|s| s.get_agent(&caller_agent).ok().flatten())
-            .is_some_and(|a| a.adopted);
-        let hint = if adopted {
-            " (this runs in an adopted agent's pane, which counts as the agent's: a person answers from another terminal)"
-        } else {
-            ""
-        };
-        anyhow::bail!(
-            "agent {} cannot close a decision without --relayed-from {}:N (cite the person's message number from this host's message log, or use `agent decide note` to leave a non-closing note){hint}",
-            quote(&caller_agent),
-            local_host
-        );
-    }
-    if ctx.is_person() {
-        return Ok(AnswerProof::Person);
-    }
-    if let Some(why) = ctx.caller_unverified() {
-        anyhow::bail!(
-            "cannot answer as a person: couldn't tell who runs this ({}), so it may be an agent; a person answers from their own terminal, or an agent relays with --relayed-from {}:N",
-            clean_line(&why),
-            local_host
-        );
-    }
-    if !getenv("AGENT_NAME").is_empty()
-        || !getenv("AI_AGENT").is_empty()
-        || !getenv("CLAUDECODE").is_empty()
-    {
-        anyhow::bail!(
-            "cannot answer as a person from an AI agent environment (AGENT_NAME, AI_AGENT, or CLAUDECODE is set): a relaying agent must pass --relayed-from {}:N, or an operator must run `agent decide answer` directly in a terminal",
-            local_host
-        );
-    }
-    anyhow::bail!(
-        "direct person answers require a terminal on stdin (run `agent decide answer` interactively in a terminal — pipes do not count as a person — or relay from an agent with --relayed-from {}:N)",
-        local_host
-    )
 }
 
 #[cfg(test)]

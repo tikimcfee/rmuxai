@@ -1,11 +1,10 @@
-//! Fleet task & decision layer RPC wire types (`OP_TASKS`, `docs/TASKS.md`).
+//! Fleet task layer RPC wire types (`OP_TASKS`, `docs/TASKS.md`).
 //!
 //! Shared between `agent-bus` (which re-exports every type and constant here
 //! under its existing root paths), `agent-manager-core`, and display clients.
-//! Note that the row-shaped manage-view detail types remain at
-//! [`crate::fleet::TaskDetail`] / [`crate::fleet::DecisionDetail`] (re-exported
-//! at the crate root); the typed RPC detail replies live here as
-//! [`TaskDetail`] and [`DecisionDetail`].
+//! Note that the row-shaped manage-view detail type remains at
+//! [`crate::fleet::TaskDetail`] (re-exported at the crate root); the typed RPC
+//! detail reply lives here as [`TaskDetail`].
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -13,9 +12,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::practice_view::{PracticeProposal, PracticeProposalsReply, PracticeProposeRequest};
-use crate::serde_helpers::{
-    default_task_priority, default_task_version, is_false, is_zero_i64, null_default,
-};
+use crate::serde_helpers::{default_task_priority, default_task_version, is_false, null_default};
 use crate::time::Time;
 use crate::validate::{WireError, quote_wire};
 
@@ -57,19 +54,15 @@ pub fn pre_v3_store_refusal(hub: &str) -> String {
     format!("the task store on {hub} runs an older agent (schema v2): upgrade the hub first")
 }
 
-/// Lifecycle state of a [`TaskItem`] (`task_items.state`).
+/// Lifecycle state of a [`TaskItem`] (`task_items.state`, schema v3): checks,
+/// landings and installs are badges on the item, not states.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskState {
     #[default]
     Open,
-    /// Claimed and being worked (schema v3).
+    /// Claimed and being worked.
     Active,
-    InProgress,
-    Review,
-    Green,
-    Landed,
-    Installed,
     Blocked,
     Done,
     Cancelled,
@@ -79,11 +72,6 @@ impl TaskState {
     pub const ALL: &[TaskState] = &[
         TaskState::Open,
         TaskState::Active,
-        TaskState::InProgress,
-        TaskState::Review,
-        TaskState::Green,
-        TaskState::Landed,
-        TaskState::Installed,
         TaskState::Blocked,
         TaskState::Done,
         TaskState::Cancelled,
@@ -93,11 +81,6 @@ impl TaskState {
         match self {
             TaskState::Open => "open",
             TaskState::Active => "active",
-            TaskState::InProgress => "in_progress",
-            TaskState::Review => "review",
-            TaskState::Green => "green",
-            TaskState::Landed => "landed",
-            TaskState::Installed => "installed",
             TaskState::Blocked => "blocked",
             TaskState::Done => "done",
             TaskState::Cancelled => "cancelled",
@@ -109,16 +92,7 @@ impl TaskState {
     }
 
     pub const fn is_active(self) -> bool {
-        matches!(
-            self,
-            TaskState::Open
-                | TaskState::Active
-                | TaskState::InProgress
-                | TaskState::Review
-                | TaskState::Green
-                | TaskState::Landed
-                | TaskState::Installed
-        )
+        matches!(self, TaskState::Open | TaskState::Active)
     }
 }
 
@@ -135,16 +109,11 @@ impl std::str::FromStr for TaskState {
         match s {
             "open" => Ok(TaskState::Open),
             "active" => Ok(TaskState::Active),
-            "in_progress" => Ok(TaskState::InProgress),
-            "review" => Ok(TaskState::Review),
-            "green" => Ok(TaskState::Green),
-            "landed" => Ok(TaskState::Landed),
-            "installed" => Ok(TaskState::Installed),
             "blocked" => Ok(TaskState::Blocked),
             "done" => Ok(TaskState::Done),
             "cancelled" => Ok(TaskState::Cancelled),
             _ => Err(WireError(format!(
-                "invalid task state {}: expected open, active, in_progress, review, green, landed, installed, blocked, done or cancelled",
+                "invalid task state {}: expected open, active, blocked, done or cancelled",
                 quote_wire(s)
             ))),
         }
@@ -405,149 +374,8 @@ impl std::str::FromStr for TaskInstallSource {
     }
 }
 
-/// Action kind of a [`Decision`] (`decisions.kind`), mapped to store-configured
-/// minimum [`DecisionNeeds`] floors.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DecisionKind {
-    #[default]
-    Design,
-    Install,
-    Push,
-    Delete,
-}
-
-impl DecisionKind {
-    pub const ALL: &[DecisionKind] = &[
-        DecisionKind::Design,
-        DecisionKind::Install,
-        DecisionKind::Push,
-        DecisionKind::Delete,
-    ];
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            DecisionKind::Design => "design",
-            DecisionKind::Install => "install",
-            DecisionKind::Push => "push",
-            DecisionKind::Delete => "delete",
-        }
-    }
-}
-
-impl fmt::Display for DecisionKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for DecisionKind {
-    type Err = WireError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "design" => Ok(DecisionKind::Design),
-            "install" => Ok(DecisionKind::Install),
-            "push" => Ok(DecisionKind::Push),
-            "delete" => Ok(DecisionKind::Delete),
-            _ => Err(WireError(format!(
-                "invalid decision kind {}: expected design, install, push or delete",
-                quote_wire(s)
-            ))),
-        }
-    }
-}
-
-/// Minimum trust tier required to close a [`Decision`] (`decisions.needs`).
-///
-/// Ordered strictly: `Relay < Person < Signed`.
-#[derive(
-    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum DecisionNeeds {
-    #[default]
-    Relay,
-    Person,
-    /// Reserved for future possession-key signing; refused until signing is configured.
-    Signed,
-}
-
-impl DecisionNeeds {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            DecisionNeeds::Relay => "relay",
-            DecisionNeeds::Person => "person",
-            DecisionNeeds::Signed => "signed",
-        }
-    }
-}
-
-impl fmt::Display for DecisionNeeds {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for DecisionNeeds {
-    type Err = WireError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "relay" => Ok(DecisionNeeds::Relay),
-            "person" => Ok(DecisionNeeds::Person),
-            "signed" => Ok(DecisionNeeds::Signed),
-            _ => Err(WireError(format!(
-                "invalid decision needs level {}: expected relay, person or signed",
-                quote_wire(s)
-            ))),
-        }
-    }
-}
-
-/// Lifecycle status of a [`Decision`] (`decisions.status`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DecisionStatus {
-    #[default]
-    Open,
-    Answered,
-    Withdrawn,
-}
-
-impl DecisionStatus {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            DecisionStatus::Open => "open",
-            DecisionStatus::Answered => "answered",
-            DecisionStatus::Withdrawn => "withdrawn",
-        }
-    }
-}
-
-impl fmt::Display for DecisionStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for DecisionStatus {
-    type Err = WireError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "open" => Ok(DecisionStatus::Open),
-            "answered" => Ok(DecisionStatus::Answered),
-            "withdrawn" => Ok(DecisionStatus::Withdrawn),
-            _ => Err(WireError(format!(
-                "invalid decision status {}: expected open, answered or withdrawn",
-                quote_wire(s)
-            ))),
-        }
-    }
-}
-
-/// Provenance class recorded when a [`Decision`] is answered (`decisions.proof_kind`).
+/// Provenance class of an [`AnswerProof`] (a person-at-a-terminal check, a
+/// relay, a UI action).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProofKind {
@@ -565,17 +393,6 @@ impl ProofKind {
             ProofKind::CliUnverifiedPerson => "cli_unverified_person",
             ProofKind::UiDirect => "ui_direct",
             ProofKind::SignedPresence => "signed_presence",
-        }
-    }
-
-    /// Reports whether this proof tier satisfies `needs`.
-    pub const fn satisfies(self, needs: DecisionNeeds) -> bool {
-        match self {
-            ProofKind::Relayed => matches!(needs, DecisionNeeds::Relay),
-            ProofKind::CliUnverifiedPerson | ProofKind::UiDirect => {
-                matches!(needs, DecisionNeeds::Relay | DecisionNeeds::Person)
-            }
-            ProofKind::SignedPresence => true,
         }
     }
 }
@@ -603,47 +420,8 @@ impl std::str::FromStr for ProofKind {
     }
 }
 
-/// Whether a [`Decision`]'s answer text is exact operator wording or a historical
-/// summary (`decisions.answer_kind`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AnswerKind {
-    #[default]
-    Verbatim,
-    Summary,
-}
-
-impl AnswerKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            AnswerKind::Verbatim => "verbatim",
-            AnswerKind::Summary => "summary",
-        }
-    }
-}
-
-impl fmt::Display for AnswerKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for AnswerKind {
-    type Err = WireError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "verbatim" => Ok(AnswerKind::Verbatim),
-            "summary" => Ok(AnswerKind::Summary),
-            _ => Err(WireError(format!(
-                "invalid answer kind {}: expected verbatim or summary",
-                quote_wire(s)
-            ))),
-        }
-    }
-}
-
-/// Proof supplied when answering a decision or lowering its `needs` level.
+/// Proof a caller supplies that a person stands behind a write (a person at a
+/// terminal removing install targets from a landed task).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AnswerProof {
@@ -662,8 +440,7 @@ pub enum AnswerProof {
         )]
         msg_ref: String,
         /// Timestamp when the cited person message was recorded on the relaying
-        /// host; checked against `decision.asked_at` so older messages cannot
-        /// close newer decisions.
+        /// host.
         #[serde(default, skip_serializing_if = "Time::is_zero")]
         msg_created_at: Time,
     },
@@ -695,31 +472,6 @@ impl AnswerProof {
     }
 }
 
-/// Store-configured minimum [`DecisionNeeds`] floor for each [`DecisionKind`].
-/// Defaults to [`DecisionNeeds::Relay`] for every kind.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskDecisionFloors {
-    #[serde(default)]
-    pub design: DecisionNeeds,
-    #[serde(default)]
-    pub install: DecisionNeeds,
-    #[serde(default)]
-    pub push: DecisionNeeds,
-    #[serde(default)]
-    pub delete: DecisionNeeds,
-}
-
-impl TaskDecisionFloors {
-    pub const fn floor_for(&self, kind: DecisionKind) -> DecisionNeeds {
-        match kind {
-            DecisionKind::Design => self.design,
-            DecisionKind::Install => self.install,
-            DecisionKind::Push => self.push,
-            DecisionKind::Delete => self.delete,
-        }
-    }
-}
-
 /// One fleet work item (`task_items`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskItem {
@@ -743,11 +495,6 @@ pub struct TaskItem {
         skip_serializing_if = "String::is_empty"
     )]
     pub blocked_reason: String,
-    /// True when the item was moved to `blocked` via a blocking decision
-    /// (`task block --decision` / `--ask`); only such items auto-unblock when
-    /// their last open blocking decision closes.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub blocked_by_decision: bool,
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -801,28 +548,6 @@ pub struct TaskItem {
     pub assigned_by: String,
     #[serde(default, skip_serializing_if = "Time::is_zero")]
     pub claimed_at: Time,
-    /// True iff the claiming agent itself claimed this item (no `--as`/`--owner`).
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub self_claimed: bool,
-    /// Store-host open run id at claim/assignment time (0 if remote or none).
-    #[serde(default, skip_serializing_if = "is_zero_i64")]
-    pub claim_run_id: i64,
-    /// Canonical revision ID verified when moving `review -> green` (empty until green).
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub green_revision: String,
-    /// Canonical revision ID on the published default line that landed this
-    /// task when rewritten (cherry-pick, rebase, squash, or `--landed-via`).
-    /// Empty for direct containment of `green_revision` (or before landing).
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub landed_revision: String,
     #[serde(default = "default_task_priority")]
     pub priority: i32,
     #[serde(default, deserialize_with = "null_default")]
@@ -907,7 +632,6 @@ impl Default for TaskItem {
             state: TaskState::Open,
             prev_state: None,
             blocked_reason: String::new(),
-            blocked_by_decision: false,
             parent_id: String::new(),
             source: String::new(),
             target_hosts: Vec::new(),
@@ -917,10 +641,6 @@ impl Default for TaskItem {
             claim_agent: String::new(),
             assigned_by: String::new(),
             claimed_at: Time::zero(),
-            self_claimed: false,
-            claim_run_id: 0,
-            green_revision: String::new(),
-            landed_revision: String::new(),
             priority: TASK_DEFAULT_PRIORITY,
             created_by: String::new(),
             created_at: Time::zero(),
@@ -937,19 +657,6 @@ impl Default for TaskItem {
             landed_rev: String::new(),
             links: Vec::new(),
             parent_open_children: None,
-        }
-    }
-}
-
-impl TaskItem {
-    /// Revision an installed build must contain: `landed_revision` when
-    /// recorded for a rewritten landing, otherwise `green_revision`.
-    pub fn effective_landed_revision(&self) -> &str {
-        let landed = self.landed_revision.trim();
-        if !landed.is_empty() {
-            landed
-        } else {
-            self.green_revision.trim()
         }
     }
 }
@@ -1071,148 +778,6 @@ pub struct TaskArtifact {
     pub cleaned_at: Time,
 }
 
-/// One selectable option presented in a [`Decision`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DecisionOption {
-    #[serde(default, deserialize_with = "null_default")]
-    pub key: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub label: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub detail: String,
-}
-
-/// One operator decision record (`decisions`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Decision {
-    #[serde(default, deserialize_with = "null_default")]
-    pub id: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub item_id: String,
-    #[serde(default)]
-    pub kind: DecisionKind,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub blocking: bool,
-    #[serde(default, deserialize_with = "null_default")]
-    pub question: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub question_sha256: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub options: Vec<DecisionOption>,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub recommendation: String,
-    #[serde(default)]
-    pub needs: DecisionNeeds,
-    #[serde(default, deserialize_with = "null_default")]
-    pub asked_by: String,
-    #[serde(default)]
-    pub asked_at: Time,
-    #[serde(default)]
-    pub status: DecisionStatus,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub answer_verbatim: String,
-    #[serde(default)]
-    pub answer_kind: AnswerKind,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub chosen_option: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub answered_by: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub answered_host: String,
-    #[serde(default, skip_serializing_if = "Time::is_zero")]
-    pub answered_at: Time,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub proof_kind: Option<ProofKind>,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub relayed_from_host: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub relayed_msg_ref: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub proof_key_id: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub proof_sig: String,
-    /// True when opened and answered after the fact in one step (`decide record`),
-    /// citing an operator statement made before the question existed.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub recorded_after_fact: bool,
-    /// Creation timestamp of the cited relayed person message (`messages.created_at`),
-    /// recorded alongside `relayed_msg_ref` (shown wherever `recorded_after_fact` is shown).
-    #[serde(default, skip_serializing_if = "Time::is_zero")]
-    pub relayed_msg_at: Time,
-    /// Number of non-closing notes attached to this decision (`decision_notes`).
-    #[serde(default)]
-    pub note_count: i64,
-}
-
-/// One non-closing note appended to a decision (`decision_notes`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DecisionNote {
-    #[serde(default)]
-    pub id: i64,
-    #[serde(default, deserialize_with = "null_default")]
-    pub decision_id: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub author: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub host: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub body: String,
-    #[serde(default)]
-    pub created_at: Time,
-}
-
 /// Verified revision ref input sent by a caller host in [`TaskUpdateRequest`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRefInput {
@@ -1269,11 +834,11 @@ pub struct TaskArtifactInput {
     pub created_by: String,
 }
 
-/// Direct ancestry containment (`green_revision` is an ancestor of the published tip).
+/// Direct ancestry containment (the head revision is an ancestor of the published tip).
 pub const LAND_MATCH_CONTAINED: &str = "contained";
 /// Every non-empty task commit matched a commit on the published line by `git patch-id --stable`.
 pub const LAND_MATCH_PATCH_ID: &str = "patch_id";
-/// Cumulative diff `merge-base..green_revision` matched a squash commit on the published line by `git patch-id --stable`.
+/// Cumulative diff `merge-base..head` matched a squash commit on the published line by `git patch-id --stable`.
 pub const LAND_MATCH_SQUASH_PATCH_ID: &str = "squash_patch_id";
 /// Explicit operator/lead record via `agent task update --state landed --landed-via <rev> --note ...`.
 pub const LAND_MATCH_EXPLICIT: &str = "explicit";
@@ -1360,23 +925,6 @@ pub struct BatchChildProof {
     pub item_id: String,
     #[serde(default, deserialize_with = "null_default")]
     pub revision: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub source_url: String,
-}
-
-/// Proof backing `review -> green` for a direct child task citing a parent
-/// batch task's already-recorded passing check (`task update --state green --batch PARENT`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BatchGreenProof {
-    #[serde(default, deserialize_with = "null_default")]
-    pub parent_id: String,
-    /// Parent's checked (`green_revision`) revision that contains this child's head ref.
-    #[serde(default, deserialize_with = "null_default")]
-    pub parent_revision: String,
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -1594,14 +1142,6 @@ pub struct TaskBlockRequest {
         skip_serializing_if = "String::is_empty"
     )]
     pub reason: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub decision_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ask: Option<DecisionAskRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_version: Option<i64>,
 }
@@ -1682,27 +1222,6 @@ pub struct TaskListRequest {
         skip_serializing_if = "String::is_empty"
     )]
     pub origin_host: String,
-}
-
-/// Request payload of the removed `task ready` (schema v3 dropped the action;
-/// the type stays only for its re-export in this crate's `lib.rs`, which goes
-/// in the same change that removes the remaining pre-v3 names).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskReadyRequest {
-    // TODO(task-source): remove "repo" alias one release after task-source.
-    #[serde(
-        default,
-        alias = "repo",
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub source: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub parent_id: String,
 }
 
 /// Request payload for `task artifacts` (query).
@@ -1862,145 +1381,6 @@ pub struct TaskRecordInstallRequest {
 pub struct TaskImportRequest {
     #[serde(default, deserialize_with = "null_default")]
     pub jsonl: String,
-}
-
-/// Request payload for `decide ask` (and inline `task block --ask`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DecisionAskRequest {
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub item_id: String,
-    #[serde(default)]
-    pub kind: DecisionKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub needs: Option<DecisionNeeds>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub blocking: bool,
-    #[serde(default, deserialize_with = "null_default")]
-    pub question: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub options: Vec<DecisionOption>,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub recommendation: String,
-}
-
-/// Request payload for `decide set-needs`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DecisionSetNeedsRequest {
-    #[serde(default, deserialize_with = "null_default")]
-    pub id: String,
-    #[serde(default)]
-    pub needs: DecisionNeeds,
-}
-
-/// Request payload for `decide answer`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DecisionAnswerRequest {
-    #[serde(default, deserialize_with = "null_default")]
-    pub id: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub answer_verbatim: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub chosen_option: String,
-}
-
-/// Request payload for `decide record` (friction #81): opens and answers a
-/// decision after the fact in a single transaction, citing an operator
-/// statement made before the question existed.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DecisionRecordRequest {
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub item_id: String,
-    #[serde(default)]
-    pub kind: DecisionKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub needs: Option<DecisionNeeds>,
-    #[serde(default, deserialize_with = "null_default")]
-    pub question: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub options: Vec<DecisionOption>,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub recommendation: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub answer_verbatim: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub chosen_option: String,
-    /// Optional relayer commentary stored as a `"relayer's reading"` note in
-    /// the same transaction (never replaces `answer_verbatim`).
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub relayer_note: String,
-}
-
-/// Request payload for `decide note`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DecisionNoteRequest {
-    #[serde(default, deserialize_with = "null_default")]
-    pub id: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub body: String,
-}
-
-/// Request payload for `decide list`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DecisionListRequest {
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub all: bool,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub item_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub needs: Option<DecisionNeeds>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub kind: Option<DecisionKind>,
-    /// Filter by asker identity (`<agent>@<host>`, host matched via canonicalization).
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub asked_by: String,
-    /// When non-zero, return only answered decisions whose `answered_at` is
-    /// strictly after this timestamp.
-    #[serde(default, skip_serializing_if = "Time::is_zero")]
-    pub answered_after: Time,
 }
 
 /// One registered promoted check script (`source -> check`), returned by
@@ -2175,16 +1555,7 @@ pub struct TaskConfigSetSourceRequest {
     pub dir: String,
 }
 
-/// Request payload for `agent task config floors set <kind> <relay|person>`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskConfigSetFloorRequest {
-    #[serde(default)]
-    pub kind: DecisionKind,
-    #[serde(default)]
-    pub floor: DecisionNeeds,
-}
-
-/// Reply payload for `agent task config show|checks|sources|floors`.
+/// Reply payload for `agent task config show|checks|sources`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskConfigReply {
     #[serde(default, deserialize_with = "null_default")]
@@ -2202,8 +1573,6 @@ pub struct TaskConfigReply {
         skip_serializing_if = "BTreeMap::is_empty"
     )]
     pub sources: BTreeMap<String, String>,
-    #[serde(default)]
-    pub floors: TaskDecisionFloors,
     /// Store-host install watcher health (`""` / `"running"` / `"stopped: <reason>"`).
     #[serde(
         default,
@@ -2436,9 +1805,9 @@ pub struct LegacyVote {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum TaskAction {
-    /// Store metadata (`store_host`, `schema_version`, `prefixes`, and floors).
+    /// Store metadata (`store_host`, `schema_version`, `prefixes`, features).
     Info,
-    /// Locate whether this store holds a specific task or decision id.
+    /// Locate whether this store holds a specific task id.
     Where {
         #[serde(default, deserialize_with = "null_default")]
         id: String,
@@ -2480,17 +1849,6 @@ pub enum TaskAction {
     ConfigRmSource {
         #[serde(default, deserialize_with = "null_default")]
         source: String,
-    },
-    ConfigSetFloor(TaskConfigSetFloorRequest),
-    DecideAsk(DecisionAskRequest),
-    DecideSetNeeds(DecisionSetNeedsRequest),
-    DecideAnswer(DecisionAnswerRequest),
-    DecideRecord(DecisionRecordRequest),
-    DecideNote(DecisionNoteRequest),
-    DecideList(DecisionListRequest),
-    DecideShow {
-        #[serde(default, deserialize_with = "null_default")]
-        id: String,
     },
     /// Create a practice change proposal in the hub task DB.
     PracticeProposalCreate(PracticeProposeRequest),
@@ -2547,15 +1905,13 @@ impl TaskAction {
                 | Self::Export
                 | Self::ConfigShow
                 | Self::ConfigCheckScript { .. }
-                | Self::DecideList(_)
-                | Self::DecideShow { .. }
                 | Self::PracticeProposalList { .. }
                 | Self::PracticeProposalShow { .. }
         )
     }
 }
 
-/// Wire request for the fleet task & decision layer.
+/// Wire request for the fleet task layer.
 ///
 /// Serializes with `"action": "..."` at top level alongside optional wire-level
 /// `from` (claimed agent name) and `proof` (for `decide_answer` / `decide_set_needs`).
@@ -2625,8 +1981,6 @@ pub struct TaskStoreInfo {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub prefixes: Vec<String>,
-    #[serde(default)]
-    pub floors: TaskDecisionFloors,
     /// Additive store capabilities supported by this binary (e.g.
     /// [`TASK_FEATURE_PRACTICE_PROPOSALS`]). Older binaries omit this field.
     #[serde(
@@ -2650,7 +2004,7 @@ pub struct TaskWhereReply {
         skip_serializing_if = "String::is_empty"
     )]
     pub store_host: String,
-    /// `"task"`, `"decision"`, or `""` when not found.
+    /// `"task"`, or `""` when not found.
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -2682,12 +2036,6 @@ pub struct TaskDetail {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub children: Vec<TaskItem>,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub decisions: Vec<Decision>,
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -2740,68 +2088,7 @@ pub struct TaskBlockReply {
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
-    pub decision_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub needs: Option<DecisionNeeds>,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
     pub blocked_reason: String,
-    /// True when the item was moved to `blocked` via a blocking decision
-    /// (`task block --decision` / `--ask`); only such items auto-unblock when
-    /// their last open blocking decision closes.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub blocked_by_decision: bool,
-}
-
-/// Reply payload for [`TaskAction::DecideShow`] (`agent decide show --json`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DecisionDetail {
-    #[serde(flatten)]
-    pub decision: Decision,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub notes: Vec<DecisionNote>,
-    /// Other decision IDs backed by the same `relayed_msg_ref` (empty when unique
-    /// or non-relayed).
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub shared_msg_decisions: Vec<String>,
-}
-
-/// Reply payload for [`TaskAction::DecideAnswer`] (`agent decide answer --json`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DecisionAnswerReply {
-    #[serde(flatten)]
-    pub decision: Decision,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub unblocked: Vec<String>,
-}
-
-/// Reply payload for [`TaskAction::DecideRecord`] (`agent decide record --json`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DecisionRecordReply {
-    #[serde(flatten)]
-    pub decision: Decision,
-    /// Other decision IDs already backed by the same `relayed_msg_ref`.
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub shared_msg_decisions: Vec<String>,
 }
 
 /// Store metadata line in JSONL exports (`TaskExportRecord::Meta`).
@@ -2819,8 +2106,6 @@ pub struct TaskExportMeta {
     pub prefixes: Vec<String>,
     #[serde(default)]
     pub next_task_seq: i64,
-    #[serde(default)]
-    pub next_decision_seq: i64,
 }
 
 /// One JSONL record written by `task export` and read by `task import`.
@@ -2835,8 +2120,6 @@ pub enum TaskExportRecord {
     Install(TaskInstall),
     Note(TaskNote),
     Artifact(TaskArtifact),
-    Decision(Decision),
-    DecisionNote(DecisionNote),
 }
 
 /// Reply payload for [`TaskAction::Export`].
@@ -2861,10 +2144,6 @@ pub struct TaskImportReply {
     pub notes: usize,
     #[serde(default)]
     pub artifacts: usize,
-    #[serde(default)]
-    pub decisions: usize,
-    #[serde(default)]
-    pub decision_notes: usize,
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -2920,12 +2199,6 @@ pub enum TaskReply {
     Import(TaskImportReply),
     Config(TaskConfigReply),
     CheckScript(TaskCheckScriptReply),
-    Decision(Decision),
-    Decisions(Vec<Decision>),
-    DecisionDetail(DecisionDetail),
-    DecisionAnswered(DecisionAnswerReply),
-    DecisionRecorded(DecisionRecordReply),
-    DecisionNote(DecisionNote),
     PracticeProposal(Box<PracticeProposal>),
     PracticeProposals(PracticeProposalsReply),
     /// One result per [`OutboxEntry`], in request order (schema v3).

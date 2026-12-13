@@ -7,18 +7,16 @@ use std::sync::Arc;
 use agent_base::config::{TaskCheckConfig, validate_task_check_entry};
 use agent_base::gostd::os;
 use agent_base::gostd::strconv::quote;
-use agent_fleet::run as job;
 use agent_bus::{
-    AnswerProof, BatchChildProof, DEFAULT_RPC_TIMEOUT, DecisionAskRequest, DecisionKind,
-    DecisionNeeds, LAND_MATCH_BATCH, LAND_MATCH_PATCH_ID, LAND_MATCH_RECORD,
-    LAND_MATCH_SQUASH_PATCH_ID, LAND_MATCH_TRAILER, RpcClient,
-    TaskAction, TaskArtifact, TaskArtifactInput, TaskArtifactKind, TaskArtifactsRequest,
-    TaskBlockRequest, TaskCheckReply, TaskClaimRequest, TaskConfigReply,
-    TaskConfigSetCheckRequest, TaskConfigSetFloorRequest, TaskConfigSetSourceRequest,
-    TaskCreateRequest, TaskDetail, TaskDoneRequest, TaskImportRequest, TaskInstallSource,
-    TaskItem, TaskKind, TaskLandCheck, TaskListRequest, TaskOutcome, TaskRecordCheckRequest,
-    TaskRecordInstallRequest, TaskReply, TaskState, TaskUpdateRequest,
+    AnswerProof, BatchChildProof, DEFAULT_RPC_TIMEOUT, LAND_MATCH_BATCH, LAND_MATCH_PATCH_ID,
+    LAND_MATCH_RECORD, LAND_MATCH_SQUASH_PATCH_ID, LAND_MATCH_TRAILER, RpcClient, TaskAction,
+    TaskArtifact, TaskArtifactInput, TaskArtifactKind, TaskArtifactsRequest, TaskBlockRequest,
+    TaskCheckReply, TaskClaimRequest, TaskConfigReply, TaskConfigSetCheckRequest,
+    TaskConfigSetSourceRequest, TaskCreateRequest, TaskDetail, TaskDoneRequest, TaskImportRequest,
+    TaskInstallSource, TaskItem, TaskKind, TaskLandCheck, TaskListRequest, TaskOutcome,
+    TaskRecordCheckRequest, TaskRecordInstallRequest, TaskReply, TaskState, TaskUpdateRequest,
 };
+use agent_fleet::run as job;
 use agent_source::{PersonOnly, Source as _};
 use anyhow::Context as _;
 use clap::ArgAction;
@@ -26,12 +24,12 @@ use serde::Serialize;
 
 use super::bus_installs::run_install_check_once;
 use super::command::{ArgRule, Def, Doc};
-use super::decide::{format_decision_summary_line, parse_decision_option};
 use super::flags;
 use super::root::Ctx;
 use super::task_route::{
-    call_task_artifacts, call_task_list, call_task_op, call_task_op_as, caller_actor, clean_inline_multiline, clean_line, clean_multiline_indented,
-    is_agent_or_ai_caller, local_holds_task_store, local_verified_host,
+    call_task_artifacts, call_task_list, call_task_op, call_task_op_as, caller_actor,
+    clean_inline_multiline, clean_line, clean_multiline_indented, is_agent_or_ai_caller,
+    local_holds_task_store, local_verified_host,
 };
 use super::task_source;
 
@@ -81,6 +79,12 @@ pub fn def() -> Def {
             done_def(),
             list_def(),
             show_def(),
+            note_def(),
+            hint_def(&HINT_UNBLOCK),
+            hint_def(&HINT_ATTACH),
+            hint_def(&HINT_CLOSE),
+            hint_def(&HINT_RESOLVE),
+            hint_def(&HINT_READY),
             super::task_watch::watch_def(),
             artifacts_def(),
             export_def(),
@@ -95,12 +99,17 @@ pub fn def() -> Def {
 pub const CREATE: Doc = Doc {
     use_line: "create <title>",
     short: "Create an open fleet work item",
-    long: r#"Create adds a new work item in state `open` on the task store host.
+    long: r#"Create adds a new work item in state `open` on the task store host
+(`--claim`: `active`, owned by you, in one call).
 
-Dependencies (`--depends`) must already exist and may not form a cycle.
-Priority ranges from 0 (highest) to 3 (lowest), defaulting to 2."#,
+`--resolves R` links it to report R (repeatable): R closes once every task that
+resolves it is done. Dependencies (`--depends`) must already exist and may not
+form a cycle. Priority ranges from 0 (highest) to 3 (lowest), defaulting to 2.
+`agent task add` is the same command."#,
     example: r#"  agent task create "Wall phase 4: edges" --source glyph3d-rs --targets laptop --json
-  agent task create "Takeover fix" --parent hub-t1 --depends hub-t2 --priority 1"#,
+  agent task create "Takeover fix" --parent hub-t1 --depends hub-t2 --priority 1
+  agent task add "Fix the scan cap" --resolves hub-t31 --claim"#,
+    aliases: &["add"],
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
 };
@@ -145,6 +154,16 @@ pub struct CreateArgs {
         help = "Pre-assign an owner (name@host)"
     )]
     pub owner: String,
+    #[arg(long = "claim", help = "Create it active and owned by you")]
+    pub claim: bool,
+    #[arg(
+        long = "resolves",
+        value_name = "strings",
+        value_delimiter = ',',
+        action = ArgAction::Append,
+        help = "Report ID(s) this task resolves (comma-separated; repeatable)"
+    )]
+    pub resolves: Vec<String>,
     #[arg(
         long = "targets",
         value_name = "strings",
@@ -196,6 +215,8 @@ pub fn run_create(ctx: &Ctx, args: &CreateArgs) -> anyhow::Result<()> {
         owner: args.owner.clone(),
         target_hosts: non_empty(&args.targets),
         priority,
+        claim: args.claim,
+        resolves: non_empty(&args.resolves),
         ..Default::default()
     };
     let reply = call_task_op(ctx, &args.store, None, TaskAction::Create(req), None)?;
@@ -224,10 +245,11 @@ pub fn run_create(ctx: &Ctx, args: &CreateArgs) -> anyhow::Result<()> {
 pub const CLAIM: Doc = Doc {
     use_line: "claim <id>",
     short: "Atomically claim an open task",
-    long: r#"Claim atomically moves an open task to `in_progress` and assigns it to the
-calling agent (or `--as <agent@host>`, recording who assigned it). Fails if
-already owned by someone else, blocked by an open decision, or waiting on
-unsatisfied dependencies."#,
+    long: r#"Claim atomically moves an open task to `active` and assigns it to the calling
+agent (or `--as <agent@host>`, recording who assigned it). Fails if already
+owned by someone else, or while any dependency is not done.
+
+`--if-version N` claims only while the task is at version N."#,
     example: r#"  agent task claim hub-t1
   agent task claim hub-t1 --as worker@laptop --json"#,
     args: ArgRule::Exact(1),
@@ -244,13 +266,14 @@ pub struct ClaimArgs {
     )]
     pub as_owner: String,
     #[arg(
-        long = "version",
+        long = "if-version",
+        alias = "version",
         value_name = "int",
         default_value = "0",
         value_parser = flags::parse_int,
-        help = "Require the item to be at this version (CAS check)"
+        help = "Claim only while the task is at this version (from agent task show)"
     )]
-    pub version: i64,
+    pub if_version: i64,
     #[arg(
         long = "store",
         value_name = "string",
@@ -270,15 +293,10 @@ pub fn claim_def() -> Def {
 
 pub fn run_claim(ctx: &Ctx, args: &ClaimArgs) -> anyhow::Result<()> {
     let id = args.args[0].trim();
-    let expected_version = if ctx.changed("version") || args.version > 0 {
-        Some(args.version)
-    } else {
-        None
-    };
     let req = TaskClaimRequest {
         id: id.to_string(),
         as_owner: args.as_owner.clone(),
-        expected_version,
+        expected_version: if_version(ctx, args.if_version),
     };
     let reply = call_task_op(ctx, &args.store, Some(id), TaskAction::Claim(req), None)?;
     let TaskReply::Item(item) = reply else {
@@ -707,7 +725,9 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
                 None,
             )?;
             let TaskReply::Detail(detail) = show_reply else {
-                anyhow::bail!("unexpected task show reply while checking --landed-via: {show_reply:?}");
+                anyhow::bail!(
+                    "unexpected task show reply while checking --landed-via: {show_reply:?}"
+                );
             };
             let item_source = detail.item.source.trim();
             let url = detail
@@ -854,12 +874,7 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
 /// Refuses a source name `--revision` inferred (no `--source`) when the task
 /// names another source, refs or not, so a checkout whose folder names
 /// something else never attaches a ref the task's check skips.
-fn check_inferred_source(
-    ctx: &Ctx,
-    store: &str,
-    id: &str,
-    inferred: &str,
-) -> anyhow::Result<()> {
+fn check_inferred_source(ctx: &Ctx, store: &str, id: &str, inferred: &str) -> anyhow::Result<()> {
     let reply = call_task_op(
         ctx,
         store,
@@ -995,7 +1010,9 @@ pub fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
         anyhow::bail!("no local job {job_id} (agent run --list --all lists them)");
     };
     if j.running() {
-        anyhow::bail!("job {job_id} is still running; wait for it to finish before recording its check");
+        anyhow::bail!(
+            "job {job_id} is still running; wait for it to finish before recording its check"
+        );
     }
     if !j.task_item_id.is_empty() && !j.task_item_id.eq_ignore_ascii_case(id) {
         anyhow::bail!(
@@ -1016,13 +1033,7 @@ pub fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
         && !j.source_dir.trim().is_empty()
         && !j.revision.trim().is_empty()
     {
-        collect_batch_child_proofs(
-            ctx,
-            &args.store,
-            id,
-            &j.source_dir,
-            &j.revision,
-        )
+        collect_batch_child_proofs(ctx, &args.store, id, &j.source_dir, &j.revision)
     } else {
         Vec::new()
     };
@@ -1120,9 +1131,7 @@ pub(crate) fn collect_batch_child_proofs(
         };
         let item_source = detail.item.source.trim();
         let Some(head) = detail.refs.iter().find(|r| {
-            r.is_head
-                && !item_source.is_empty()
-                && r.source.eq_ignore_ascii_case(item_source)
+            r.is_head && !item_source.is_empty() && r.source.eq_ignore_ascii_case(item_source)
         }) else {
             continue;
         };
@@ -1393,12 +1402,14 @@ fn trailer_task_ids(value: &str, store_host: &str) -> Vec<Result<String, String>
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .map(|tok| {
-            let short = tok
-                .strip_prefix('t')
-                .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && !n.starts_with('0'));
+            let short = tok.strip_prefix('t').filter(|n| {
+                !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && !n.starts_with('0')
+            });
             if short.is_some() {
                 if store_host.is_empty() {
-                    return Err(format!("{tok}: the store host is unknown, so a short id cannot expand"));
+                    return Err(format!(
+                        "{tok}: the store host is unknown, so a short id cannot expand"
+                    ));
                 }
                 return Ok(format!("{store_host}-{tok}"));
             }
@@ -1577,7 +1588,12 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
             other => anyhow::bail!("unexpected task show reply: {other:?}"),
         }
     };
-    let land_req = |id: &str, version: Option<i64>, kind: &str, rev: &str, resolution: String, batch_parent: &str| {
+    let land_req = |id: &str,
+                    version: Option<i64>,
+                    kind: &str,
+                    rev: &str,
+                    resolution: String,
+                    batch_parent: &str| {
         TaskUpdateRequest {
             id: id.to_string(),
             state: Some(TaskState::Done),
@@ -1651,7 +1667,14 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
         plan.push(PlannedLanding {
             id: id.clone(),
             revision: c.id.clone(),
-            req: land_req(id, Some(version), LAND_MATCH_TRAILER, &c.id, commit_resolution(c), ""),
+            req: land_req(
+                id,
+                Some(version),
+                LAND_MATCH_TRAILER,
+                &c.id,
+                commit_resolution(c),
+                "",
+            ),
             parent_id: detail.item.parent_id.clone(),
             target_hosts: detail.item.target_hosts.clone(),
             head: String::new(),
@@ -1957,7 +1980,8 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
             cand.match_kind,
             LAND_MATCH_PATCH_ID | LAND_MATCH_SQUASH_PATCH_ID
         ) && !cand.landed_revision.is_empty()
-            && let Some(claimants) = claims_by_landed.get(&cand.landed_revision.to_ascii_lowercase())
+            && let Some(claimants) =
+                claims_by_landed.get(&cand.landed_revision.to_ascii_lowercase())
         {
             let distinct: std::collections::BTreeSet<&str> =
                 claimants.iter().map(|(_, r)| r.as_str()).collect();
@@ -2039,9 +2063,9 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
     let mut landed_items: Vec<(String, String, Vec<String>)> = Vec::new(); // (id, parent, targets)
     let mut recorded_on = String::new();
     let land = |p: PlannedLanding,
-                    record_scan: bool,
-                    landed: &mut Vec<LandCheckLanded>,
-                    left: &mut Vec<LandCheckLeft>|
+                record_scan: bool,
+                landed: &mut Vec<LandCheckLanded>,
+                left: &mut Vec<LandCheckLeft>|
      -> Option<(String, String, Vec<String>)> {
         let mut req = p.req;
         if record_scan && let Some(lc) = req.land_check.as_mut() {
@@ -2102,7 +2126,10 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
     // Whether the pending last landing would leave every landed task under
     // one parent (then untracked commits go in a note on it).
     let shared_parent = |items: &[(String, String, Vec<String>)], extra: Option<&String>| {
-        let mut parents = items.iter().map(|(_, p, _)| p.as_str()).chain(extra.map(String::as_str));
+        let mut parents = items
+            .iter()
+            .map(|(_, p, _)| p.as_str())
+            .chain(extra.map(String::as_str));
         let first = parents.next()?;
         if first.is_empty() || !parents.all(|p| p == first) {
             return None;
@@ -2369,7 +2396,11 @@ pub fn run_install_check(ctx: &Ctx, args: &InstallCheckArgs) -> anyhow::Result<(
         .bus_connect()
         .ok()
         .map(|nc| RpcClient::new(nc, DEFAULT_RPC_TIMEOUT));
-    let item_id = args.args.first().map(|s| s.trim()).filter(|s| !s.is_empty());
+    let item_id = args
+        .args
+        .first()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
     let host_filter = (!args.host.trim().is_empty()).then_some(args.host.trim());
     let local_build: super::bus_installs::LocalBuildFn = Arc::new(super::fleet::host_build);
     let summary = run_install_check_once(
@@ -2510,10 +2541,10 @@ pub fn run_record_install(ctx: &Ctx, args: &RecordInstallArgs) -> anyhow::Result
     let TaskReply::Detail(detail) = show_reply else {
         anyhow::bail!("unexpected task show reply while recording install: {show_reply:?}");
     };
-    let target_rev = detail.item.effective_landed_revision();
+    let target_rev = detail.item.landed_rev.trim();
     if target_rev.is_empty() {
         anyhow::bail!(
-            "cannot record install on {}: task has no green_revision (re-land the task with a verified green revision first)",
+            "cannot record install on {}: it has no landing (land-check stamps landed_rev when it reaches the published line)",
             quote(id)
         );
     }
@@ -2550,12 +2581,8 @@ pub fn run_record_install(ctx: &Ctx, args: &RecordInstallArgs) -> anyhow::Result
         "--dir",
         &task_source::caller_cwd(ctx)?,
     )?;
-    let build_revision = task_source::verify_install_containment(
-        &src,
-        target_rev,
-        &head_ref.source_url,
-        rev_input,
-    )?;
+    let build_revision =
+        task_source::verify_install_containment(&src, target_rev, &head_ref.source_url, rev_input)?;
 
     let reply = call_task_op(
         ctx,
@@ -2573,18 +2600,19 @@ pub fn run_record_install(ctx: &Ctx, args: &RecordInstallArgs) -> anyhow::Result
         anyhow::bail!("unexpected task record-install reply: {reply:?}");
     };
 
-    // Auto-propagate parent `record-install` to direct `landed` children
-    // targeting `host` whose effective landed revision is an ancestor of
-    // `build_revision` in the verified checkout.
+    // Auto-propagate parent `record-install` to direct landed (done with
+    // `landed_rev`) children targeting `host` whose landed revision is an
+    // ancestor of `build_revision` in the verified checkout.
     let mut propagated_children: Vec<TaskItem> = Vec::new();
     let mut skipped_children: Vec<(String, String)> = Vec::new();
     if let Ok(children) = call_task_list(
         ctx,
         &args.store,
         TaskListRequest {
-            state: Some(TaskState::Landed),
+            state: Some(TaskState::Done),
             source: item_source.to_string(),
             parent_id: item.id.clone(),
+            all: true,
             ..Default::default()
         },
     ) {
@@ -2616,9 +2644,9 @@ pub fn run_record_install(ctx: &Ctx, args: &RecordInstallArgs) -> anyhow::Result
                 skipped_children.push((child.id, "failed to load child detail".to_string()));
                 continue;
             };
-            let child_target_rev = cdetail.item.effective_landed_revision();
+            let child_target_rev = cdetail.item.landed_rev.trim();
             if child_target_rev.is_empty() {
-                skipped_children.push((child.id, "no landed/green revision recorded".to_string()));
+                skipped_children.push((child.id, "no landed_rev recorded".to_string()));
                 continue;
             }
             let child_url = cdetail
@@ -2687,7 +2715,14 @@ pub fn run_record_install(ctx: &Ctx, args: &RecordInstallArgs) -> anyhow::Result
             if !propagated_children.is_empty() {
                 let ids: Vec<String> = propagated_children
                     .iter()
-                    .map(|c| format!("{} ({}, v{})", clean_line(&c.id), c.state.as_str(), c.version))
+                    .map(|c| {
+                        format!(
+                            "{} ({}, v{})",
+                            clean_line(&c.id),
+                            c.state.as_str(),
+                            c.version
+                        )
+                    })
                     .collect();
                 let _ = write!(note, "also recorded on batch children: {}", ids.join(", "));
             }
@@ -2716,7 +2751,14 @@ pub fn run_record_install(ctx: &Ctx, args: &RecordInstallArgs) -> anyhow::Result
     if !propagated_children.is_empty() {
         let ids: Vec<String> = propagated_children
             .iter()
-            .map(|c| format!("{} ({}, v{})", clean_line(&c.id), c.state.as_str(), c.version))
+            .map(|c| {
+                format!(
+                    "{} ({}, v{})",
+                    clean_line(&c.id),
+                    c.state.as_str(),
+                    c.version
+                )
+            })
             .collect();
         let _ = writeln!(
             out,
@@ -2756,15 +2798,14 @@ pub fn run_record_install(ctx: &Ctx, args: &RecordInstallArgs) -> anyhow::Result
 
 pub const BLOCK: Doc = Doc {
     use_line: "block <id>",
-    short: "Move a task to blocked (with a reason, decision, or inline question)",
-    long: r#"Block moves an active task to `blocked`, recording its previous state.
+    short: "Move a task to blocked, with the reason",
+    long: r#"Block moves an open or active task to `blocked`, recording its previous state
+and the reason. Blocking an already blocked task replaces the reason.
+`agent task update <id> --unblock` restores the previous state.
 
-Pass `--reason "..."` for a manual block, `--decision <did>` to link an
-existing open decision, or `--ask "<question>"` to open a new blocking
-decision atomically (the task auto-unblocks once all its blocking decisions
-are answered)."#,
+`--if-version N` applies only while the task is at version N."#,
     example: r#"  agent task block hub-t1 --reason "waiting on upstream release"
-  agent task block hub-t1 --ask "Ship phase 4 edges first?" --opt "A:Edges first" --opt "B:Fold first" --rec "A""#,
+  agent task block hub-t1 --reason "needs the hub upgraded" --if-version 4"#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
 };
@@ -2779,47 +2820,14 @@ pub struct BlockArgs {
     )]
     pub reason: String,
     #[arg(
-        long = "decision",
-        value_name = "string",
-        default_value = "",
-        help = "Existing open decision ID blocking this task"
+        long = "if-version",
+        alias = "version",
+        value_name = "int",
+        default_value = "0",
+        value_parser = flags::parse_int,
+        help = "Apply only while the task is at this version (from agent task show)"
     )]
-    pub decision: String,
-    #[arg(
-        long = "ask",
-        value_name = "string",
-        default_value = "",
-        help = "Open a new blocking decision inline with this question"
-    )]
-    pub ask: String,
-    #[arg(
-        long = "kind",
-        value_name = "string",
-        default_value = "design",
-        help = "Decision kind for --ask: design, install, push, delete"
-    )]
-    pub kind: String,
-    #[arg(
-        long = "needs",
-        value_name = "string",
-        default_value = "",
-        help = "Minimum trust level for --ask: relay or person"
-    )]
-    pub needs: String,
-    #[arg(
-        long = "opt",
-        value_name = "stringArray",
-        action = ArgAction::Append,
-        help = "Selectable option for --ask as KEY:label (or KEY:label|detail); repeatable"
-    )]
-    pub opt: Vec<String>,
-    #[arg(
-        long = "rec",
-        value_name = "string",
-        default_value = "",
-        help = "Recommendation for --ask"
-    )]
-    pub rec: String,
+    pub if_version: i64,
     #[arg(
         long = "store",
         value_name = "string",
@@ -2839,49 +2847,10 @@ pub fn block_def() -> Def {
 
 pub fn run_block(ctx: &Ctx, args: &BlockArgs) -> anyhow::Result<()> {
     let id = args.args[0].trim();
-    let has_ask = !args.ask.trim().is_empty();
-    if has_ask && !args.decision.trim().is_empty() {
-        anyhow::bail!("cannot pass both --ask and --decision");
-    }
-    if !has_ask
-        && (!args.opt.is_empty()
-            || !args.rec.trim().is_empty()
-            || !args.needs.trim().is_empty()
-            || ctx.changed("kind"))
-    {
-        anyhow::bail!("--kind, --needs, --opt, and --rec only apply with --ask");
-    }
-
-    let ask = if has_ask {
-        let kind = DecisionKind::from_str(args.kind.trim())?;
-        let needs = if args.needs.trim().is_empty() {
-            None
-        } else {
-            Some(DecisionNeeds::from_str(args.needs.trim())?)
-        };
-        let mut options = Vec::with_capacity(args.opt.len());
-        for raw in &args.opt {
-            options.push(parse_decision_option(raw)?);
-        }
-        Some(DecisionAskRequest {
-            item_id: id.to_string(),
-            kind,
-            needs,
-            blocking: true,
-            question: args.ask.clone(),
-            options,
-            recommendation: args.rec.clone(),
-        })
-    } else {
-        None
-    };
-
     let req = TaskBlockRequest {
         id: id.to_string(),
         reason: args.reason.clone(),
-        decision_id: args.decision.trim().to_string(),
-        ask,
-        ..Default::default()
+        expected_version: if_version(ctx, args.if_version),
     };
     let reply = call_task_op(ctx, &args.store, Some(id), TaskAction::Block(req), None)?;
     let TaskReply::Blocked(b) = reply else {
@@ -2889,17 +2858,6 @@ pub fn run_block(ctx: &Ctx, args: &BlockArgs) -> anyhow::Result<()> {
     };
     if args.json {
         return ctx.print_json(&b);
-    }
-    if !b.decision_id.is_empty() {
-        let needs = b
-            .needs
-            .map(|n| format!(", needs {}", n.as_str()))
-            .unwrap_or_default();
-        return ctx.write_out(&format!(
-            "Blocked task {} on decision {}{needs}.\n",
-            clean_line(&b.item_id),
-            clean_line(&b.decision_id),
-        ));
     }
     ctx.write_out(&format!(
         "Blocked task {}: {}\n",
@@ -2912,12 +2870,18 @@ pub fn run_block(ctx: &Ctx, args: &BlockArgs) -> anyhow::Result<()> {
 
 pub const DONE: Doc = Doc {
     use_line: "done <id>",
-    short: "Mark a task done",
-    long: r#"Done closes a task with no revision refs or target hosts (from `in_progress`,
-`review`, or `green`), a landed task with no target hosts, or an installed task
-after artifact cleanup. Refuses if open blocking decisions or unlanded revision
-refs exist unless `--force-reason` is provided."#,
-    example: r#"  agent task done hub-t4 --note "Pruned merged checkouts and cleaned up helpers""#,
+    short: "Mark a task done, saying how",
+    long: r#"Done closes an open, active or blocked task. It needs `--resolution "..."`:
+what changed, and the rev or file. `--outcome` (commit, note, action, wontfix,
+duplicate) defaults to `commit` when the task landed and `note` otherwise.
+A report the task resolves (`--resolves`) closes when its last such task is
+done.
+
+Landed work does not need this: `agent task land-check` moves it to done.
+
+`--if-version N` applies only while the task is at version N."#,
+    example: r#"  agent task done hub-t4 --resolution "pruned merged checkouts (scripts/wt.sh prune)"
+  agent task done hub-t9 --resolution "not needed after hub-t7" --outcome wontfix"#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
 };
@@ -2925,19 +2889,30 @@ refs exist unless `--force-reason` is provided."#,
 #[derive(clap::Args, Debug, Clone)]
 pub struct DoneArgs {
     #[arg(
-        long = "note",
+        long = "resolution",
+        visible_alias = "note",
+        alias = "force-reason",
         value_name = "string",
         default_value = "",
-        help = "Closing note"
+        help = "What changed, and the rev or file (required)"
     )]
-    pub note: String,
+    pub resolution: String,
     #[arg(
-        long = "force-reason",
+        long = "outcome",
         value_name = "string",
         default_value = "",
-        help = "Override open blocking decisions or unlanded refs with an explicit reason"
+        help = "How it closed: commit, note, action, wontfix, duplicate (default: commit when landed, else note)"
     )]
-    pub force_reason: String,
+    pub outcome: String,
+    #[arg(
+        long = "if-version",
+        alias = "version",
+        value_name = "int",
+        default_value = "0",
+        value_parser = flags::parse_int,
+        help = "Apply only while the task is at this version (from agent task show)"
+    )]
+    pub if_version: i64,
     #[arg(
         long = "store",
         value_name = "string",
@@ -2957,10 +2932,12 @@ pub fn done_def() -> Def {
 
 pub fn run_done(ctx: &Ctx, args: &DoneArgs) -> anyhow::Result<()> {
     let id = args.args[0].trim();
+    refuse_report_close(ctx, &args.store, id)?;
     let req = TaskDoneRequest {
         id: id.to_string(),
-        note: args.note.clone(),
-        force_reason: args.force_reason.clone(),
+        resolution: args.resolution.clone(),
+        outcome: parse_cli_outcome(&args.outcome)?,
+        expected_version: if_version(ctx, args.if_version),
         ..Default::default()
     };
     let reply = call_task_op(ctx, &args.store, Some(id), TaskAction::Done(req), None)?;
@@ -2970,8 +2947,12 @@ pub fn run_done(ctx: &Ctx, args: &DoneArgs) -> anyhow::Result<()> {
     if args.json {
         return ctx.print_json(&item);
     }
+    let outcome = item
+        .outcome
+        .map(|o| format!(", {}", o.as_str()))
+        .unwrap_or_default();
     ctx.write_out(&format!(
-        "Closed task {} ({}, v{}).\n",
+        "Closed task {} ({}{outcome}, v{}).\n",
         clean_line(&item.id),
         item.state.as_str(),
         item.version,
@@ -2983,9 +2964,11 @@ pub fn run_done(ctx: &Ctx, args: &DoneArgs) -> anyhow::Result<()> {
 pub const LIST: Doc = Doc {
     use_line: "list",
     short: "List fleet work items",
-    long: "List prints non-terminal fleet tasks by default (pass `--all` to include done and cancelled).",
+    long: r#"List prints open, active and blocked items by default (pass `--all` to include
+done and cancelled), with their badges: the check (passed at a revision, stale
+against a newer head, or none), the landing, and installs still waiting."#,
     example: r#"  agent task list
-  agent task list --source glyph3d-rs --state review --json"#,
+  agent task list --source glyph3d-rs --state active --json"#,
     args: ArgRule::None,
     ..Doc::DEFAULT
 };
@@ -2996,7 +2979,7 @@ pub struct ListArgs {
         long = "state",
         value_name = "string",
         default_value = "",
-        help = "Filter by state"
+        help = "Filter by state: open, active, blocked, done, cancelled"
     )]
     pub state: String,
     #[arg(
@@ -3042,11 +3025,7 @@ pub fn list_def() -> Def {
 }
 
 pub fn run_list(ctx: &Ctx, args: &ListArgs) -> anyhow::Result<()> {
-    let state = if args.state.trim().is_empty() {
-        None
-    } else {
-        Some(TaskState::from_str(args.state.trim())?)
-    };
+    let state = parse_cli_state(ctx, &args.state)?;
     let req = TaskListRequest {
         state,
         owner: args.owner.clone(),
@@ -3062,19 +3041,157 @@ pub fn run_list(ctx: &Ctx, args: &ListArgs) -> anyhow::Result<()> {
     if items.is_empty() {
         return ctx.write_out("No tasks match.\n");
     }
-    let show_waiting = state == Some(TaskState::Landed)
-        || items
-            .iter()
-            .any(|it| it.state == TaskState::Landed && !it.target_hosts.is_empty());
+    let show_waiting = items.iter().any(|it| waiting_target_count(it) > 0);
     ctx.write_out(&format_task_table_with(&items, show_waiting))
+}
+
+// `agent task note`
+
+pub const NOTE: Doc = Doc {
+    use_line: "note <id> <text>",
+    short: "Append a note to a task's timeline",
+    long: "Note appends one timeline note to a task: the same as `agent task update <id> --note <text>`.",
+    example: r#"  agent task note hub-t1 "rebased on main; check again""#,
+    args: ArgRule::Exact(2),
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct NoteArgs {
+    #[arg(
+        long = "store",
+        value_name = "string",
+        default_value = "",
+        help = "Target task store host (default: local store or resolved by ID)"
+    )]
+    pub store: String,
+    #[arg(long = "json", help = "Print the updated task as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn note_def() -> Def {
+    leaf!(NOTE, NoteArgs, run_note)
+}
+
+pub fn run_note(ctx: &Ctx, args: &NoteArgs) -> anyhow::Result<()> {
+    let id = args.args[0].trim();
+    let req = TaskUpdateRequest {
+        id: id.to_string(),
+        note: args.args[1].clone(),
+        ..Default::default()
+    };
+    let reply = call_task_op(
+        ctx,
+        &args.store,
+        Some(id),
+        TaskAction::Update(Box::new(req)),
+        None,
+    )?;
+    let TaskReply::Item(item) = reply else {
+        anyhow::bail!("unexpected task update reply: {reply:?}");
+    };
+    if args.json {
+        return ctx.print_json(&item);
+    }
+    ctx.write_out(&format!(
+        "Noted on task {} (v{}).\n",
+        clean_line(&item.id),
+        item.version
+    ))
+}
+
+// Commonly guessed verbs: hidden commands that name the real one (design S0
+// §8). Each exits 1 with the replacement line.
+
+pub const HINT_UNBLOCK: Doc = Doc {
+    use_line: "unblock <id>",
+    short: "Hint: agent task update <id> --unblock",
+    args: ArgRule::Any,
+    hidden: true,
+    ..Doc::DEFAULT
+};
+
+pub const HINT_ATTACH: Doc = Doc {
+    use_line: "attach <id>",
+    short: "Hint: agent task update <id> --revision <rev>",
+    args: ArgRule::Any,
+    hidden: true,
+    ..Doc::DEFAULT
+};
+
+pub const HINT_CLOSE: Doc = Doc {
+    use_line: "close <id>",
+    short: "Hint: agent task done <id> --resolution \"...\"",
+    args: ArgRule::Any,
+    hidden: true,
+    ..Doc::DEFAULT
+};
+
+pub const HINT_RESOLVE: Doc = Doc {
+    use_line: "resolve <id>",
+    short: "Hint: agent task done <id> --resolution \"...\"",
+    args: ArgRule::Any,
+    hidden: true,
+    ..Doc::DEFAULT
+};
+
+pub const HINT_READY: Doc = Doc {
+    use_line: "ready",
+    short: "Hint: agent task list --state open",
+    args: ArgRule::Any,
+    hidden: true,
+    ..Doc::DEFAULT
+};
+
+/// Takes any words and flags, so the hint shows whatever was typed.
+#[derive(clap::Args, Debug, Clone)]
+pub struct HintArgs {
+    #[arg(hide = true, allow_hyphen_values = true, trailing_var_arg = true, num_args = 0..)]
+    pub args: Vec<String>,
+}
+
+fn hint_def(doc: &'static Doc) -> Def {
+    fn run(verb: &str, m: &clap::ArgMatches) -> anyhow::Result<()> {
+        let args = <HintArgs as clap::FromArgMatches>::from_arg_matches(m)?;
+        Err(guessed_verb_hint(verb, &args.args))
+    }
+    let augment = <HintArgs as clap::Args>::augment_args;
+    match doc.name() {
+        "unblock" => Def::leaf(doc, augment, |_, m| run("unblock", m)),
+        "attach" => Def::leaf(doc, augment, |_, m| run("attach", m)),
+        "close" => Def::leaf(doc, augment, |_, m| run("close", m)),
+        "resolve" => Def::leaf(doc, augment, |_, m| run("resolve", m)),
+        _ => Def::leaf(doc, augment, |_, m| run("ready", m)),
+    }
+}
+
+/// The replacement line for a guessed `agent task <verb>` (design S0 §8).
+pub(crate) fn guessed_verb_hint(verb: &str, args: &[String]) -> anyhow::Error {
+    let id = args
+        .iter()
+        .find(|a| !a.starts_with('-'))
+        .map(|a| clean_line(a))
+        .unwrap_or_else(|| "ID".to_string());
+    match verb {
+        "unblock" => anyhow::anyhow!("use agent task update {id} --unblock"),
+        "attach" => anyhow::anyhow!("use agent task update {id} --revision R"),
+        "close" | "resolve" => {
+            anyhow::anyhow!("use agent task done {id} --resolution \"...\"")
+        }
+        "ready" => anyhow::anyhow!("use agent task list --state open"),
+        other => anyhow::anyhow!("unknown command {other:?} for \"agent task\""),
+    }
 }
 
 // `agent task show`
 
 pub const SHOW: Doc = Doc {
     use_line: "show <id>",
+    aliases: &["get"],
     short: "Show full detail for a task",
-    long: "Show prints a task's metadata, revision refs, dependencies, children, linked decisions (with trust provenance), installs, artifacts, and notes timeline.",
+    long: "Show prints an item's metadata, badges (check against the current head, landing, installs), resolution and links, revision refs, dependencies, children, installs, artifacts, and notes timeline.",
     example: r#"  agent task show hub-t1
   agent task show hub-t1 --json"#,
     args: ArgRule::Exact(1),
@@ -3194,7 +3311,11 @@ pub fn run_artifacts(ctx: &Ctx, args: &ArtifactsArgs) -> anyhow::Result<()> {
         if args.mark_cleaned <= 0 {
             anyhow::bail!("--mark-cleaned requires a positive artifact ID");
         }
-        let target_id = args.args.first().map(|s| s.trim()).filter(|s| !s.is_empty());
+        let target_id = args
+            .args
+            .first()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
         let reply = call_task_op(
             ctx,
             &args.store,
@@ -3250,8 +3371,8 @@ pub fn run_artifacts(ctx: &Ctx, args: &ArtifactsArgs) -> anyhow::Result<()> {
 
 pub const EXPORT: Doc = Doc {
     use_line: "export",
-    short: "Export all tasks and decisions as JSONL",
-    long: "Export dumps the store's metadata, tasks, refs, deps, notes, installs, artifacts, decisions, and decision notes as JSONL (for backups, hub moves, or dream reads).",
+    short: "Export all tasks as JSONL",
+    long: "Export dumps the store's metadata, tasks (with their links), refs, deps, notes, installs, and artifacts as JSONL (for backups, hub moves, or dream reads).",
     example: "  agent task export --json",
     args: ArgRule::None,
     ..Doc::DEFAULT
@@ -3292,8 +3413,8 @@ pub fn run_export(ctx: &Ctx, args: &ExportArgs) -> anyhow::Result<()> {
 
 pub const IMPORT: Doc = Doc {
     use_line: "import [file]",
-    short: "Import tasks and decisions from a JSONL snapshot on the store host",
-    long: "Import loads a JSONL snapshot produced by `agent task export` into this host's store (refused from remote callers; validates IDs, prefixes, hashes, and decision trust rules).",
+    short: "Import tasks from a JSONL snapshot on the store host",
+    long: "Import loads a JSONL snapshot produced by `agent task export` into this host's store (refused from remote callers; validates IDs, prefixes, and revisions; a snapshot from an older schema is refused).",
     example: r#"  agent task import snapshot.jsonl
   agent task import --stdin --json"#,
     args: ArgRule::Range(0, 1),
@@ -3354,8 +3475,8 @@ pub fn run_import(ctx: &Ctx, args: &ImportArgs) -> anyhow::Result<()> {
         format!(" (prefixes added: {})", imp.prefixes_added.join(", "))
     };
     ctx.write_out(&format!(
-        "Imported {} tasks, {} decisions, {} refs, {} notes, {} artifacts{prefixes}.\n",
-        imp.items, imp.decisions, imp.refs, imp.notes, imp.artifacts,
+        "Imported {} tasks, {} refs, {} notes, {} artifacts{prefixes}.\n",
+        imp.items, imp.refs, imp.notes, imp.artifacts,
     ))
 }
 
@@ -3363,21 +3484,19 @@ pub fn run_import(ctx: &Ctx, args: &ImportArgs) -> anyhow::Result<()> {
 
 pub const CONFIG: Doc = Doc {
     use_line: "config",
-    short: "Inspect or update task store checks, source checkouts, and decision floors",
+    short: "Inspect or update task store checks and source checkouts",
     long: r#"Config manages the task store's registered promoted checks (`checks set` /
-`checks rm`), store-host source checkouts (`sources set` / `sources rm`), and
-per-kind decision floors (`floors set`), persisted in `task_meta` on the store
-host (falling back to app config values for checks and floors only when
-`task_meta` has none).
+`checks rm`) and store-host source checkouts (`sources set` / `sources rm`),
+persisted in `task_meta` on the store host (falling back to app config values
+for checks only when `task_meta` has none).
 
-Mutations (`checks set`, `checks rm`, `sources set`, `sources rm`, `floors set`)
-are local to the store host only and refused over the bus from remote callers."#,
+Mutations (`checks set`, `checks rm`, `sources set`, `sources rm`) are local to
+the store host only and refused over the bus from remote callers."#,
     example: r#"  agent task config show
   agent task config checks set rmuxai rmuxai-check --pin
   agent task config checks rm rmuxai
   agent task config sources set rmuxai /srv/rmuxai
-  agent task config sources rm rmuxai
-  agent task config floors set install person"#,
+  agent task config sources rm rmuxai"#,
     args: ArgRule::Any,
     ..Doc::DEFAULT
 };
@@ -3385,12 +3504,7 @@ are local to the store host only and refused over the bus from remote callers."#
 pub fn config_def() -> Def {
     Def::group(
         &CONFIG,
-        vec![
-            config_show_def(),
-            config_checks_def(),
-            config_sources_def(),
-            config_floors_def(),
-        ],
+        vec![config_show_def(), config_checks_def(), config_sources_def()],
     )
 }
 
@@ -3504,7 +3618,11 @@ pub struct ConfigChecksSetArgs {
 }
 
 pub fn config_checks_set_def() -> Def {
-    leaf!(CONFIG_CHECKS_SET, ConfigChecksSetArgs, run_config_checks_set)
+    leaf!(
+        CONFIG_CHECKS_SET,
+        ConfigChecksSetArgs,
+        run_config_checks_set
+    )
 }
 
 pub fn run_config_checks_set(ctx: &Ctx, args: &ConfigChecksSetArgs) -> anyhow::Result<()> {
@@ -3841,7 +3959,11 @@ pub struct ConfigSourcesRmArgs {
 }
 
 pub fn config_sources_rm_def() -> Def {
-    leaf!(CONFIG_SOURCES_RM, ConfigSourcesRmArgs, run_config_sources_rm)
+    leaf!(
+        CONFIG_SOURCES_RM,
+        ConfigSourcesRmArgs,
+        run_config_sources_rm
+    )
 }
 
 pub fn run_config_sources_rm(ctx: &Ctx, args: &ConfigSourcesRmArgs) -> anyhow::Result<()> {
@@ -3864,72 +3986,6 @@ pub fn run_config_sources_rm(ctx: &Ctx, args: &ConfigSourcesRmArgs) -> anyhow::R
     ctx.write_out(&format!(
         "Removed registered checkout for source {} (on {}).\n",
         clean_line(source),
-        clean_line(&cfg.store_host),
-    ))
-}
-
-pub const CONFIG_FLOORS: Doc = Doc {
-    use_line: "floors",
-    short: "Set per-kind decision trust floors on the store host",
-    long: "Floors manages minimum decision trust floors (`relay` or `person`) per decision kind (`design`, `install`, `push`, `delete`) in `task_meta` on the store host.",
-    example: "  agent task config floors set install person",
-    args: ArgRule::Any,
-    ..Doc::DEFAULT
-};
-
-pub fn config_floors_def() -> Def {
-    Def::group(&CONFIG_FLOORS, vec![config_floors_set_def()])
-}
-
-pub const CONFIG_FLOORS_SET: Doc = Doc {
-    use_line: "set <kind> <floor>",
-    short: "Set the minimum trust floor (relay or person) for a decision kind",
-    long: "Set records the minimum decision floor (`relay` or `person`; `signed` is refused because no signing is configured) for `<kind>` (`design`, `install`, `push`, or `delete`) in `task_meta` on the store host.",
-    example: r#"  agent task config floors set install person
-  agent task config floors set push relay"#,
-    args: ArgRule::Exact(2),
-    ..Doc::DEFAULT
-};
-
-#[derive(clap::Args, Debug, Clone)]
-pub struct ConfigFloorsSetArgs {
-    #[arg(
-        long = "store",
-        value_name = "string",
-        default_value = "",
-        help = "Target task store host (must be this host)"
-    )]
-    pub store: String,
-    #[arg(long = "json", help = "Print updated store config as JSON")]
-    pub json: bool,
-    #[arg(hide = true)]
-    pub args: Vec<String>,
-}
-
-pub fn config_floors_set_def() -> Def {
-    leaf!(CONFIG_FLOORS_SET, ConfigFloorsSetArgs, run_config_floors_set)
-}
-
-pub fn run_config_floors_set(ctx: &Ctx, args: &ConfigFloorsSetArgs) -> anyhow::Result<()> {
-    let kind = DecisionKind::from_str(args.args[0].trim())?;
-    let floor = DecisionNeeds::from_str(args.args[1].trim())?;
-    let reply = call_task_op(
-        ctx,
-        &args.store,
-        None,
-        TaskAction::ConfigSetFloor(TaskConfigSetFloorRequest { kind, floor }),
-        None,
-    )?;
-    let TaskReply::Config(cfg) = reply else {
-        anyhow::bail!("unexpected task config reply: {reply:?}");
-    };
-    if args.json {
-        return ctx.print_json(&cfg);
-    }
-    ctx.write_out(&format!(
-        "Set decision floor for {} to {} (on {}).\n",
-        kind.as_str(),
-        floor.as_str(),
         clean_line(&cfg.store_host),
     ))
 }
@@ -3972,11 +4028,14 @@ pub(crate) fn format_task_config(cfg: &TaskConfigReply) -> String {
             let _ = writeln!(out, "    {} -> {}", clean_line(source), clean_line(dir));
         }
     }
-    out.push_str("  floors:\n");
-    let _ = writeln!(out, "    design:  {}", cfg.floors.design.as_str());
-    let _ = writeln!(out, "    install: {}", cfg.floors.install.as_str());
-    let _ = writeln!(out, "    push:    {}", cfg.floors.push.as_str());
-    let _ = writeln!(out, "    delete:  {}", cfg.floors.delete.as_str());
+    for (source, tip) in &cfg.land_scans {
+        let _ = writeln!(
+            out,
+            "  land_scan: {} at {}",
+            clean_line(source),
+            short_sha(tip, 12)
+        );
+    }
     if !cfg.install_watcher_status.is_empty() {
         let _ = writeln!(
             out,
@@ -4012,24 +4071,43 @@ fn waiting_target_count(it: &TaskItem) -> usize {
 }
 
 pub(crate) fn format_task_table(items: &[TaskItem]) -> String {
-    let show_waiting = items
-        .iter()
-        .any(|it| it.state == TaskState::Landed && !it.target_hosts.is_empty());
+    let show_waiting = items.iter().any(|it| waiting_target_count(it) > 0);
     format_task_table_with(items, show_waiting)
 }
 
-pub(crate) fn format_task_table_with(items: &[TaskItem], show_waiting: bool) -> String {
-    let mut out = if show_waiting {
-        format!(
-            "{:<12} {:<12} {:<3} {:<18} {:<14} {:<14} {}\n",
-            "ID", "STATE", "PRI", "OWNER", "SOURCE", "WAITING", "TITLE"
-        )
+/// An item's badges for one table cell (design S0 §8): a report says so; the
+/// check and landing name their revisions; installs show how many are still
+/// waiting when `show_waiting`.
+fn item_badges(it: &TaskItem, show_waiting: bool) -> String {
+    let mut badges = Vec::new();
+    if it.kind == TaskKind::Report {
+        badges.push("report".to_string());
+    }
+    if !it.check_rev.is_empty() {
+        badges.push(format!("check@{}", short_sha(&it.check_rev, 7)));
+    }
+    if !it.landed_rev.is_empty() {
+        badges.push(format!("landed@{}", short_sha(&it.landed_rev, 7)));
+    }
+    if show_waiting && !it.target_hosts.is_empty() && !it.landed_rev.is_empty() {
+        badges.push(format!(
+            "installs {}/{}",
+            it.target_hosts.len() - waiting_target_count(it),
+            it.target_hosts.len()
+        ));
+    }
+    if badges.is_empty() {
+        "-".to_string()
     } else {
-        format!(
-            "{:<12} {:<12} {:<3} {:<18} {:<14} {}\n",
-            "ID", "STATE", "PRI", "OWNER", "SOURCE", "TITLE"
-        )
-    };
+        badges.join(",")
+    }
+}
+
+pub(crate) fn format_task_table_with(items: &[TaskItem], show_waiting: bool) -> String {
+    let mut out = format!(
+        "{:<12} {:<9} {:<3} {:<18} {:<14} {:<30} {}\n",
+        "ID", "STATE", "PRI", "OWNER", "SOURCE", "BADGES", "TITLE"
+    );
     for it in items {
         let owner = if it.owner.is_empty() {
             "-".to_string()
@@ -4041,35 +4119,17 @@ pub(crate) fn format_task_table_with(items: &[TaskItem], show_waiting: bool) -> 
         } else {
             clean_line(&it.source)
         };
-        if show_waiting {
-            let waiting = if it.target_hosts.is_empty() {
-                "-".to_string()
-            } else {
-                format!("{}/{} waiting", waiting_target_count(it), it.target_hosts.len())
-            };
-            let _ = writeln!(
-                out,
-                "{:<12} {:<12} p{:<2} {:<18} {:<14} {:<14} {}",
-                clean_line(&it.id),
-                it.state.as_str(),
-                it.priority,
-                owner,
-                source,
-                waiting,
-                clean_line(&it.title),
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "{:<12} {:<12} p{:<2} {:<18} {:<14} {}",
-                clean_line(&it.id),
-                it.state.as_str(),
-                it.priority,
-                owner,
-                source,
-                clean_line(&it.title),
-            );
-        }
+        let _ = writeln!(
+            out,
+            "{:<12} {:<9} p{:<2} {:<18} {:<14} {:<30} {}",
+            clean_line(&it.id),
+            it.state.as_str(),
+            it.priority,
+            owner,
+            source,
+            item_badges(it, show_waiting),
+            clean_line(&it.title),
+        );
     }
     out
 }
@@ -4089,20 +4149,39 @@ pub(crate) fn format_task_detail(d: &TaskDetail) -> String {
     if !it.source.is_empty() {
         let _ = writeln!(out, "  source: {}", clean_line(&it.source));
     }
-    if !it.green_revision.is_empty() {
-        let _ = writeln!(out, "  green_revision: {}", clean_line(&it.green_revision));
+    if it.kind == TaskKind::Report {
+        let from = if it.origin_host.is_empty() {
+            String::new()
+        } else {
+            format!(" from {}", clean_line(&it.origin_host))
+        };
+        let legacy = if it.legacy_ref.is_empty() {
+            String::new()
+        } else {
+            format!(" (was {})", clean_line(&it.legacy_ref))
+        };
+        let _ = writeln!(out, "  report{from}{legacy}");
     }
-    if !it.landed_revision.is_empty() {
-        let _ = writeln!(
-            out,
-            "  landed_revision: {}",
-            clean_line(&it.landed_revision)
-        );
-    }
-    if it.state == TaskState::Review {
-        if it.source.trim().is_empty() {
+    // Badges (design S0 §8): the check against the current head, the
+    // landing, and the installs still waiting.
+    let item_source = it.source.trim();
+    let head = d.refs.iter().find(|r| {
+        r.is_head && (item_source.is_empty() || r.source.eq_ignore_ascii_case(item_source))
+    });
+    let check = match (it.check_rev.is_empty(), head) {
+        (true, _) => "none".to_string(),
+        (false, Some(h)) if !h.revision.eq_ignore_ascii_case(&it.check_rev) => format!(
+            "stale (passed at {}, head {})",
+            short_sha(&it.check_rev, 12),
+            short_sha(&h.revision, 12)
+        ),
+        (false, _) => format!("passed at {}", short_sha(&it.check_rev, 12)),
+    };
+    let _ = writeln!(out, "  check: {check}");
+    if it.check_rev.is_empty() && !it.state.is_terminal() {
+        if item_source.is_empty() {
             out.push_str(
-                "  check: none (set --source and run `agent task config checks set <source> <promoted-name>` on the store host)\n",
+                "  check script: none (set --source and run `agent task config checks set <source> <promoted-name>` on the store host)\n",
             );
         } else if let Some(chk) = &d.registered_check {
             let pin = if chk.sha256.is_empty() {
@@ -4112,37 +4191,90 @@ pub(crate) fn format_task_detail(d: &TaskDetail) -> String {
             };
             let _ = writeln!(
                 out,
-                "  check: {}{pin} — run `agent run --task {} [--dir DIR] {}`",
+                "  check script: {}{pin} — run `agent run --task {} [--dir DIR] {}`",
                 clean_line(&chk.name),
                 clean_line(&it.id),
                 clean_line(&chk.name),
             );
         } else {
-            let source = clean_line(&it.source);
+            let source = clean_line(item_source);
             let _ = writeln!(
                 out,
-                "  check: none registered for {source} (run `agent task config checks set {source} <promoted-name>` on the store host)",
+                "  check script: none registered for {source} (run `agent task config checks set {source} <promoted-name>` on the store host)",
             );
         }
     }
-    if it.state == TaskState::Landed && !it.target_hosts.is_empty() {
-        if it.source.trim().is_empty() {
-            out.push_str(
-                "  install check: none (set --source and run `agent task config sources set <source> <dir>` on the store host for automatic install checks)\n",
-            );
-        } else if d.registered_source_dir.is_empty() {
-            let source = clean_line(&it.source);
-            let _ = writeln!(
-                out,
-                "  install check: no checkout registered for {source} (run `agent task config sources set {source} <dir>` on the store host for automatic install checks)",
-            );
-        } else {
-            let _ = writeln!(
-                out,
-                "  install checkout: {}",
-                clean_line(&d.registered_source_dir)
-            );
+    if !it.landed_rev.is_empty() {
+        let _ = writeln!(out, "  landed: {}", short_sha(&it.landed_rev, 12));
+        if !it.target_hosts.is_empty() {
+            let waiting: Vec<String> = it
+                .target_hosts
+                .iter()
+                .filter(|t| !it.installed_hosts.iter().any(|h| h.eq_ignore_ascii_case(t)))
+                .map(|h| clean_line(h))
+                .collect();
+            let done = it.target_hosts.len() - waiting.len();
+            if waiting.is_empty() {
+                let _ = writeln!(out, "  installs: {done}/{}", it.target_hosts.len());
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  installs: {done}/{} (waiting: {})",
+                    it.target_hosts.len(),
+                    waiting.join(", ")
+                );
+                if item_source.is_empty() {
+                    out.push_str(
+                        "  install check: none (set --source and run `agent task config sources set <source> <dir>` on the store host for automatic install checks)\n",
+                    );
+                } else if d.registered_source_dir.is_empty() {
+                    let source = clean_line(item_source);
+                    let _ = writeln!(
+                        out,
+                        "  install check: no checkout registered for {source} (run `agent task config sources set {source} <dir>` on the store host for automatic install checks)",
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "  install checkout: {}",
+                        clean_line(&d.registered_source_dir)
+                    );
+                }
+            }
         }
+    }
+    if !it.resolution.is_empty() {
+        let outcome = it
+            .outcome
+            .map(|o| format!(" [{}]", o.as_str()))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "  resolution{outcome}: {}",
+            clean_inline_multiline(&it.resolution, "    ")
+        );
+    }
+    for l in &it.links {
+        let line = if l.task_id == it.id {
+            match l.kind {
+                agent_bus::TaskLinkKind::Resolves => {
+                    format!("resolves {}", clean_line(&l.report_id))
+                }
+                agent_bus::TaskLinkKind::Duplicate => {
+                    format!("duplicate of {}", clean_line(&l.report_id))
+                }
+            }
+        } else {
+            match l.kind {
+                agent_bus::TaskLinkKind::Resolves => {
+                    format!("resolved by {}", clean_line(&l.task_id))
+                }
+                agent_bus::TaskLinkKind::Duplicate => {
+                    format!("duplicated by {}", clean_line(&l.task_id))
+                }
+            }
+        };
+        let _ = writeln!(out, "  link: {line}");
     }
     if !it.parent_id.is_empty() {
         let _ = writeln!(out, "  parent: {}", clean_line(&it.parent_id));
@@ -4214,12 +4346,6 @@ pub(crate) fn format_task_detail(d: &TaskDetail) -> String {
                 c.state.as_str(),
                 clean_line(&c.title)
             );
-        }
-    }
-    if !d.decisions.is_empty() {
-        out.push_str("\nDecisions:\n");
-        for dec in &d.decisions {
-            let _ = writeln!(out, "  {}", format_decision_summary_line(dec));
         }
     }
     if !it.target_hosts.is_empty() || !d.installs.is_empty() {
