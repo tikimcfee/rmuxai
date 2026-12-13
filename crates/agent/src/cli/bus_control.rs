@@ -3763,7 +3763,6 @@ fn run_local_only_op(
                 .map_err(|e| format!("encoding {OP_MANAGE_UNTRACK} reply: {e}"))?;
             Ok(Some(raw))
         }
-        OP_FRICTION_RESOLVE => Err(super::friction::FRICTION_MOVED_REFUSAL.to_string().into()),
         OP_PRACTICE_EDIT => {
             let slice = if payload_bytes.is_empty() {
                 b"{}".as_slice()

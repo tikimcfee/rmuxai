@@ -62,8 +62,7 @@ const MAX_SHORT_TASK_SEQ: i64 = 1_000_000_000;
 
 /// Exact refusal returned by legacy `OP_FRICTION` and `OP_FRICTION_RESOLVE`
 /// handlers in schema v3.
-pub const FRICTION_MOVED_REFUSAL: &str =
-    "friction moved to the hub task store; upgrade agent here, then run agent friction list";
+pub use agent_bus::FRICTION_MOVED_REFUSAL;
 
 // `agent friction`
 
@@ -242,73 +241,19 @@ pub(crate) fn translate_legacy_not_found(
 /// Encodes optional friction `--kind` (when non-default) and `--practice`
 /// path as clean leading header lines above `detail`.
 pub(crate) fn encode_report_body(kind: &str, practice_path: &str, detail: &str) -> String {
-    let mut headers = Vec::new();
-    let kind = kind.trim();
-    if !kind.is_empty() && kind != "other" {
-        headers.push(format!("Kind: {kind}"));
-    }
-    let practice = practice_path.trim();
-    if !practice.is_empty() {
-        headers.push(format!("Practice: {practice}"));
-    }
-    let detail = detail.trim();
-    if headers.is_empty() {
-        detail.to_string()
-    } else if detail.is_empty() {
-        headers.join("\n")
-    } else {
-        format!("{}\n\n{detail}", headers.join("\n"))
-    }
+    agent_bus::encode_report_body_headers(kind, practice_path, detail)
 }
 
 /// Extracts optional leading `Kind:` / `Practice:` headers written by
 /// [`encode_report_body`], returning `(kind, practice_path, remaining_detail)`.
 pub(crate) fn parse_report_body(body: &str) -> (Option<&str>, Option<&str>, &str) {
-    let mut kind: Option<&str> = None;
-    let mut practice: Option<&str> = None;
-    let mut rest = body;
-    loop {
-        let (line, after) = match rest.split_once('\n') {
-            Some((l, a)) => (l.trim_end_matches('\r'), a),
-            None => (rest.trim_end_matches('\r'), ""),
-        };
-        if let Some(v) = line.strip_prefix("Kind: ")
-            && kind.is_none()
-            && FRICTION_KINDS.contains(&v.trim())
-        {
-            kind = Some(v.trim());
-            rest = after;
-            continue;
-        }
-        if let Some(v) = line.strip_prefix("Practice: ")
-            && practice.is_none()
-            && !v.trim().is_empty()
-        {
-            practice = Some(v.trim());
-            rest = after;
-            continue;
-        }
-        break;
-    }
-    if kind.is_some() || practice.is_some() {
-        rest = rest.strip_prefix('\r').unwrap_or(rest);
-        rest = rest.strip_prefix('\n').unwrap_or(rest);
-    }
-    (kind, practice, rest.trim())
+    agent_bus::parse_report_body_headers(body)
 }
 
 /// Maps a schema-v3 report item's `(state, outcome)` back to the legacy
 /// friction status string (`open`, `resolved`, `wontfix`, `duplicate`).
 pub(crate) fn report_compat_status(state: TaskState, outcome: Option<TaskOutcome>) -> &'static str {
-    match state {
-        TaskState::Done => match outcome {
-            Some(TaskOutcome::Wontfix) => "wontfix",
-            Some(TaskOutcome::Duplicate) => "duplicate",
-            _ => "resolved",
-        },
-        TaskState::Cancelled => "wontfix",
-        _ => "open",
-    }
+    agent_bus::report_compat_status(state.as_str(), outcome.map(TaskOutcome::as_str).unwrap_or(""))
 }
 
 /// Returns the effective friction kind of a report (`import` note meta takes

@@ -767,61 +767,11 @@ pub(crate) struct FrictionCounts {
     pub(crate) resolved_by_kind: BTreeMap<String, i64>,
 }
 
-/// Extracts optional leading `Kind:` / `Practice:` header lines from a report
-/// body, returning `(kind, practice_path, remaining_detail)`.
-pub(crate) fn parse_report_body_headers(body: &str) -> (Option<&str>, Option<&str>, &str) {
-    let mut kind: Option<&str> = None;
-    let mut practice: Option<&str> = None;
-    let mut rest = body;
-    loop {
-        let (line, after) = match rest.split_once('\n') {
-            Some((l, a)) => (l.trim_end_matches('\r'), a),
-            None => (rest.trim_end_matches('\r'), ""),
-        };
-        if let Some(v) = line.strip_prefix("Kind: ")
-            && kind.is_none()
-            && !v.trim().is_empty()
-        {
-            kind = Some(v.trim());
-            rest = after;
-            continue;
-        }
-        if let Some(v) = line.strip_prefix("Practice: ")
-            && practice.is_none()
-            && !v.trim().is_empty()
-        {
-            practice = Some(v.trim());
-            rest = after;
-            continue;
-        }
-        break;
-    }
-    if kind.is_some() || practice.is_some() {
-        rest = rest.strip_prefix('\r').unwrap_or(rest);
-        rest = rest.strip_prefix('\n').unwrap_or(rest);
-    }
-    (kind, practice, rest.trim())
-}
-
-/// Maps a schema-v3 report item's `(state, outcome)` back to the compat
-/// friction status string (`open`, `resolved`, `wontfix`, `duplicate`).
-pub(crate) fn report_compat_status(state: &str, outcome: &str) -> &'static str {
-    match state {
-        "done" => match outcome {
-            "wontfix" => "wontfix",
-            "duplicate" => "duplicate",
-            _ => "resolved",
-        },
-        "cancelled" => "wontfix",
-        _ => "open",
-    }
-}
-
 pub(crate) fn report_kind_and_practice(
     body: &str,
     meta: Option<&BTreeMap<String, serde_json::Value>>,
 ) -> (String, String, String) {
-    let (body_kind, body_practice, detail) = parse_report_body_headers(body);
+    let (body_kind, body_practice, detail) = agent_wire::parse_report_body_headers(body);
     let meta_str = |k: &str| {
         meta.and_then(|m| m.get(k))
             .and_then(|v| v.as_str())
@@ -853,7 +803,7 @@ pub(crate) fn collect_friction(store: &Store) -> Result<FrictionCounts> {
 
     for r in all {
         let (kind, _, _) = report_kind_and_practice(&r.body, import_meta.get(&r.id));
-        match report_compat_status(&r.state, &r.outcome) {
+        match agent_wire::report_compat_status(&r.state, &r.outcome) {
             "open" => {
                 open_count += 1;
                 *open_by_kind.entry(kind).or_insert(0) += 1;

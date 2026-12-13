@@ -40,7 +40,7 @@ use anyhow::Result;
 
 use crate::fleet::{
     HostBuild, SessionNameFn, agent_flags, build_agent_tree, build_report, bus_time,
-    collect_friction, report_compat_status, report_kind_and_practice, resolve_since,
+    collect_friction, report_kind_and_practice, resolve_since,
 };
 use crate::{client_focus, focus, handoff, run};
 
@@ -720,7 +720,8 @@ fn collect_friction_rows(store: &Store) -> Result<Vec<FrictionRow>> {
     let votes = store.list_report_vote_counts().unwrap_or_default();
     let import_meta = store.list_report_import_meta().unwrap_or_default();
 
-    let is_open = |state: &str, outcome: &str| report_compat_status(state, outcome) == "open";
+    let is_open =
+        |state: &str, outcome: &str| agent_wire::report_compat_status(state, outcome) == "open";
     entries.sort_by(|a, b| {
         is_open(&b.state, &b.outcome)
             .cmp(&is_open(&a.state, &a.outcome))
@@ -738,7 +739,7 @@ fn collect_friction_rows(store: &Store) -> Result<Vec<FrictionRow>> {
         })
         .map(|r| {
             let seq = parse_task_id(&r.id).map(|(_, n)| n).unwrap_or(0);
-            let status = report_compat_status(&r.state, &r.outcome).to_string();
+            let status = agent_wire::report_compat_status(&r.state, &r.outcome).to_string();
             let (kind, practice_path, detail) =
                 report_kind_and_practice(&r.body, import_meta.get(&r.id));
             let vote_count = votes.get(&r.id).copied().unwrap_or(0);

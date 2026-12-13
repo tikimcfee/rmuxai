@@ -1010,15 +1010,7 @@ pub(crate) fn report_friction_notes_from_store(
             .to_string();
         let cwd = meta_str("cwd").unwrap_or("").to_string();
         let accept_note = meta_str("accept_note").unwrap_or("").to_string();
-        let status = match r.state.as_str() {
-            "done" => match r.outcome.as_str() {
-                "wontfix" => "wontfix",
-                "duplicate" => "duplicate",
-                _ => "resolved",
-            },
-            "cancelled" => "wontfix",
-            _ => "open",
-        };
+        let status = agent_bus::report_compat_status(&r.state, &r.outcome);
         let error = super::friction::parse_attached_command(&r.error_signature)
             .map(|c| c.error)
             .unwrap_or_else(|| r.error_signature.clone());

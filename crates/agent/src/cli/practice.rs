@@ -1074,6 +1074,7 @@ pub(crate) fn build_local_practice_view(
             };
             by_path.entry(p.to_string()).or_default().push(FrictionCite {
                 id: seq,
+                item_id: r.id.clone(),
                 host,
                 summary: r.title,
                 status: "open".to_string(),
@@ -1104,6 +1105,7 @@ pub(crate) fn build_local_practice_view(
             };
             by_path.entry(p).or_default().push(FrictionCite {
                 id: seq,
+                item_id: item.id,
                 host,
                 summary: item.title,
                 status: "open".to_string(),
@@ -1251,6 +1253,7 @@ pub(crate) fn fold_peer_rubbing(hosts: &mut [agent_manage::HostView]) {
                 p.to_string(),
                 FrictionCite {
                     id: f.id,
+                    item_id: f.item_id.clone(),
                     host: h.host.clone(),
                     summary: f.summary.clone(),
                     status: f.status.clone(),

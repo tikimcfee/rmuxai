@@ -1413,6 +1413,7 @@ impl Model {
                     path.to_string(),
                     agent_manage::FrictionCite {
                         id: f.id,
+                        item_id: f.item_id.clone(),
                         host: h.host.clone(),
                         summary: f.summary.clone(),
                         status: f.status.clone(),
@@ -1497,6 +1498,7 @@ impl Model {
                     path.to_string(),
                     agent_manage::FrictionCite {
                         id: f.id,
+                        item_id: f.item_id.clone(),
                         host: self.view.hosts[src_idx].host.clone(),
                         summary: f.summary.clone(),
                         status: f.status.clone(),
@@ -6623,6 +6625,7 @@ mod tests {
                             items: vec![
                                 agent_manage::FrictionCite {
                                     id: 1,
+                                    item_id: String::new(),
                                     host: "store".into(),
                                     summary: "hub cite".into(),
                                     status: "open".into(),
@@ -6630,6 +6633,7 @@ mod tests {
                                 },
                                 agent_manage::FrictionCite {
                                     id: 7,
+                                    item_id: String::new(),
                                     host: "leaf".into(),
                                     summary: "leaf cite".into(),
                                     status: "open".into(),
@@ -6695,6 +6699,7 @@ mod tests {
                         open: 1,
                         items: vec![agent_manage::FrictionCite {
                             id: 1,
+                            item_id: String::new(),
                             host: "store".into(),
                             summary: "hub cite".into(),
                             status: "open".into(),

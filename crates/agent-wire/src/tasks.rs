@@ -54,6 +54,86 @@ pub fn pre_v3_store_refusal(hub: &str) -> String {
     format!("the task store on {hub} runs an older agent (schema v2): upgrade the hub first")
 }
 
+/// Exact refusal returned by legacy `OP_FRICTION` and `OP_FRICTION_RESOLVE`
+/// handlers once friction moved to the hub task store (schema v3, design §3.3).
+pub const FRICTION_MOVED_REFUSAL: &str =
+    "friction moved to the hub task store; upgrade agent here, then run agent friction list";
+
+/// Maps a schema-v3 report item's `(state, outcome)` back to the legacy compat
+/// friction status string (`open`, `resolved`, `wontfix`, `duplicate`).
+pub fn report_compat_status(state: &str, outcome: &str) -> &'static str {
+    match state {
+        "done" => match outcome {
+            "wontfix" => "wontfix",
+            "duplicate" => "duplicate",
+            _ => "resolved",
+        },
+        "cancelled" => "wontfix",
+        _ => "open",
+    }
+}
+
+/// Encodes optional report `kind` (when non-empty and not `"other"`) and
+/// `practice_path` (when non-empty) as leading `Kind:` / `Practice:` header
+/// lines above `detail`.
+pub fn encode_report_body_headers(kind: &str, practice_path: &str, detail: &str) -> String {
+    let mut headers = Vec::new();
+    let kind = kind.trim();
+    if !kind.is_empty() && kind != "other" {
+        headers.push(format!("Kind: {kind}"));
+    }
+    let practice = practice_path.trim();
+    if !practice.is_empty() {
+        headers.push(format!("Practice: {practice}"));
+    }
+    let detail = detail.trim();
+    if headers.is_empty() {
+        detail.to_string()
+    } else if detail.is_empty() {
+        headers.join("\n")
+    } else {
+        format!("{}\n\n{detail}", headers.join("\n"))
+    }
+}
+
+/// Extracts optional leading `Kind:` / `Practice:` headers written by
+/// [`encode_report_body_headers`], returning `(kind, practice_path, detail)`.
+pub fn parse_report_body_headers(body: &str) -> (Option<&str>, Option<&str>, &str) {
+    let mut kind: Option<&str> = None;
+    let mut practice: Option<&str> = None;
+    let mut rest = body;
+    loop {
+        let (line, after) = match rest.split_once('\n') {
+            Some((l, a)) => (l.trim_end_matches('\r'), a),
+            None => (rest.trim_end_matches('\r'), ""),
+        };
+        if let Some(v) = line.strip_prefix("Kind: ")
+            && kind.is_none()
+        {
+            let v = v.trim();
+            if !v.is_empty() && !v.chars().any(char::is_whitespace) {
+                kind = Some(v);
+                rest = after;
+                continue;
+            }
+        }
+        if let Some(v) = line.strip_prefix("Practice: ")
+            && practice.is_none()
+            && !v.trim().is_empty()
+        {
+            practice = Some(v.trim());
+            rest = after;
+            continue;
+        }
+        break;
+    }
+    if kind.is_some() || practice.is_some() {
+        rest = rest.strip_prefix('\r').unwrap_or(rest);
+        rest = rest.strip_prefix('\n').unwrap_or(rest);
+    }
+    (kind, practice, rest.trim())
+}
+
 /// Lifecycle state of a [`TaskItem`] (`task_items.state`, schema v3): checks,
 /// landings and installs are badges on the item, not states.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -715,9 +715,7 @@ fn run_friction(
     _h: &dyn Handler,
     _data: &[u8],
 ) -> anyhow::Result<Option<Box<RawValue>>> {
-    anyhow::bail!(
-        "friction moved to the hub task store; upgrade agent here, then run agent friction list"
-    )
+    anyhow::bail!("{}", agent_wire::FRICTION_MOVED_REFUSAL)
 }
 
 fn run_manage(

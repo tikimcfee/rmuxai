@@ -2776,12 +2776,14 @@ fn clean_practice_proposal(p: &mut agent_wire::PracticeProposal) {
 fn clean_friction_cite(c: &mut agent_wire::FrictionCite) {
     let agent_wire::FrictionCite {
         id,
+        item_id,
         host,
         summary,
         status,
         votes,
     } = c;
     assert_clean_scalar(id);
+    sanitize_terminal_in_place(item_id);
     sanitize_terminal_in_place(host);
     sanitize_terminal_in_place(summary);
     sanitize_terminal_in_place(status);
@@ -4115,6 +4117,7 @@ mod tests {
                     open: 1,
                     items: vec![agent_wire::FrictionCite {
                         id: 4,
+                        item_id: dirty("hub-t4"),
                         host: dirty("peer"),
                         summary: dirty("cite"),
                         status: dirty("open"),
