@@ -8065,3 +8065,69 @@ fn practice_proposals_create_list_show_answer_and_caller_enforcement() {
         info.features
     );
 }
+
+// Schema v3 (S0 C0): a report records the verified caller's host as its
+// origin; naming another host is refused; list filters by kind and origin.
+#[test]
+fn v3_report_create_records_origin_and_filters() {
+    let env = TaskTestEnv::new("hub");
+    let leaf = TaskCaller::local("laptop", "worker", None);
+    let TaskReply::Item(report) = env
+        .run(
+            &leaf,
+            TaskAction::Create(TaskCreateRequest {
+                title: "wait --next returns at once".into(),
+                kind: agent_bus::TaskKind::Report,
+                error_signature: r#"{"cmd":"agent wait x --next","exit":2}"#.into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(report.kind, agent_bus::TaskKind::Report);
+    assert_eq!(report.origin_host, "laptop");
+    assert!(report.error_signature.contains("--next"));
+
+    let err = env
+        .run(
+            &leaf,
+            TaskAction::Create(TaskCreateRequest {
+                title: "forged".into(),
+                kind: agent_bus::TaskKind::Report,
+                origin_host: "hub".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains(r#"origin host "hub" is not the caller's host "laptop""#),
+        "{err:#}"
+    );
+
+    let task = env.create(&lead("hub"), "fix wait");
+    assert_eq!(task.kind, agent_bus::TaskKind::Task);
+    assert_eq!(task.origin_host, "", "tasks record no origin unless given");
+
+    let list = |req: TaskListRequest| -> Vec<String> {
+        match env.run(&lead("hub"), TaskAction::List(req)).unwrap() {
+            TaskReply::Items(items) => items.into_iter().map(|i| i.id).collect(),
+            other => panic!("unexpected reply: {other:?}"),
+        }
+    };
+    assert_eq!(
+        list(TaskListRequest {
+            kind: Some(agent_bus::TaskKind::Report),
+            ..Default::default()
+        }),
+        vec![report.id.clone()]
+    );
+    assert_eq!(
+        list(TaskListRequest {
+            origin_host: "laptop".into(),
+            ..Default::default()
+        }),
+        vec![report.id.clone()]
+    );
+}

@@ -2058,3 +2058,85 @@ fn landed_revision_column_migrates_additively_and_record_install_uses_effective_
         .unwrap();
     assert_eq!(installed.state, "installed");
 }
+
+// Schema v3 (S0 C0): the new item columns are written on create and on every
+// mutation, read back on every row read, and filter `list_task_items`.
+#[test]
+fn v3_columns_round_trip_and_filter() {
+    let (s, _, _dir) = new_test_store();
+    let report = s
+        .create_task_item(
+            "hub",
+            &NewTaskItem {
+                title: "wait --next returns at once".into(),
+                created_by: "worker@laptop-2".into(),
+                kind: "report".into(),
+                error_signature: r#"{"cmd":"agent wait x --next","exit":2}"#.into(),
+                origin_host: "laptop-2".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(report.kind, "report");
+    assert_eq!(report.origin_host, "laptop-2");
+    assert!(report.error_signature.contains("--next"));
+    let task = s
+        .create_task_item(
+            "hub",
+            &NewTaskItem {
+                title: "fix wait".into(),
+                created_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(task.kind, "task", "an empty kind is stored as task");
+
+    let (updated, ()) = s
+        .mutate_task_item(&report.id, Some(report.version), |ctx| {
+            ctx.item.resolution = "send records the turn it started".into();
+            ctx.item.outcome = "commit".into();
+            ctx.item.legacy_ref = "friction:laptop-2#13".into();
+            ctx.item.check_rev = "abc1234".into();
+            ctx.item.landed_rev = "def5678".into();
+            Ok(())
+        })
+        .unwrap();
+    let back = s.get_task_item(&report.id).unwrap().unwrap();
+    assert_eq!(back, updated);
+    assert_eq!(back.resolution, "send records the turn it started");
+    assert_eq!(back.outcome, "commit");
+    assert_eq!(back.legacy_ref, "friction:laptop-2#13");
+    assert_eq!(back.check_rev, "abc1234");
+    assert_eq!(back.landed_rev, "def5678");
+    assert_eq!(back.kind, "report", "a mutation keeps the kind");
+
+    let ids = |f: TaskItemFilter| -> Vec<String> {
+        s.list_task_items(&f)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id)
+            .collect()
+    };
+    assert_eq!(
+        ids(TaskItemFilter {
+            kind: "report".into(),
+            ..Default::default()
+        }),
+        vec![report.id.clone()]
+    );
+    assert_eq!(
+        ids(TaskItemFilter {
+            kind: "task".into(),
+            ..Default::default()
+        }),
+        vec![task.id.clone()]
+    );
+    assert_eq!(
+        ids(TaskItemFilter {
+            origin_host: "laptop-2".into(),
+            ..Default::default()
+        }),
+        vec![report.id.clone()]
+    );
+}

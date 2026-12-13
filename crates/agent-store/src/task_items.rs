@@ -473,6 +473,16 @@ pub struct TaskItemRow {
     pub updated_at: Time,
     pub closed_at: Time,
     pub version: i64,
+    /// Schema v3 (S0): `task` or `report`; empty reads as `task`.
+    pub kind: String,
+    pub resolution: String,
+    /// Schema v3: `commit|note|action|wontfix|duplicate`, empty while open.
+    pub outcome: String,
+    pub error_signature: String,
+    pub origin_host: String,
+    pub legacy_ref: String,
+    pub check_rev: String,
+    pub landed_rev: String,
 }
 
 impl TaskItemRow {
@@ -664,6 +674,10 @@ pub struct NewTaskItem {
     pub assigned_by: String,
     pub priority: i32,
     pub created_by: String,
+    /// Schema v3 (S0): `task` (empty) or `report`.
+    pub kind: String,
+    pub error_signature: String,
+    pub origin_host: String,
 }
 
 /// Input for attaching a verified revision ref inside an update transaction.
@@ -704,6 +718,10 @@ pub struct TaskItemFilter {
     pub source: String,
     pub parent_id: String,
     pub all: bool,
+    /// Schema v3 (S0): only `task` or only `report` items (empty: both).
+    pub kind: String,
+    /// Schema v3: only items filed from this host.
+    pub origin_host: String,
 }
 
 /// Filter for [`Store::list_task_artifacts`].
@@ -844,7 +862,7 @@ impl TaskMutateContext<'_> {
     }
 }
 
-const TASK_ITEM_COLUMNS: &str = "id, title, body, state, prev_state, blocked_reason, blocked_by_decision, parent_id, source, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, self_claimed, claim_run_id, green_revision, landed_revision";
+const TASK_ITEM_COLUMNS: &str = "id, title, body, state, prev_state, blocked_reason, blocked_by_decision, parent_id, source, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, self_claimed, claim_run_id, green_revision, landed_revision, kind, resolution, outcome, error_signature, origin_host, legacy_ref, check_rev, landed_rev";
 
 fn task_item_source_col(s: &Store, conn: &Connection) -> Result<&'static str> {
     if s.schema.is_none() {
@@ -893,8 +911,29 @@ fn task_item_columns(s: &Store, conn: &Connection) -> Result<String> {
     } else {
         "'' AS landed_revision"
     };
+    // Schema v3 columns read as their defaults on a store that predates them.
+    let v3: Vec<String> = [
+        ("kind", "'task'"),
+        ("resolution", "''"),
+        ("outcome", "''"),
+        ("error_signature", "''"),
+        ("origin_host", "''"),
+        ("legacy_ref", "''"),
+        ("check_rev", "''"),
+        ("landed_rev", "''"),
+    ]
+    .iter()
+    .map(|(c, d)| {
+        if cols.contains(*c) {
+            (*c).to_string()
+        } else {
+            format!("{d} AS {c}")
+        }
+    })
+    .collect();
+    let v3 = v3.join(", ");
     Ok(format!(
-        "id, title, body, state, prev_state, blocked_reason, {blocked_by_decision}, parent_id, {source}, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, {self_claimed}, {claim_run_id}, {green_revision}, {landed_revision}"
+        "id, title, body, state, prev_state, blocked_reason, {blocked_by_decision}, parent_id, {source}, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, {self_claimed}, {claim_run_id}, {green_revision}, {landed_revision}, {v3}"
     ))
 }
 
@@ -1025,6 +1064,14 @@ fn scan_task_item(row: &Row<'_>) -> rusqlite::Result<TaskItemRow> {
         claim_run_id: int(row, 22)?,
         green_revision: text(row, 23)?,
         landed_revision: text(row, 24)?,
+        kind: text(row, 25)?,
+        resolution: text(row, 26)?,
+        outcome: text(row, 27)?,
+        error_signature: text(row, 28)?,
+        origin_host: text(row, 29)?,
+        legacy_ref: text(row, 30)?,
+        check_rev: text(row, 31)?,
+        landed_rev: text(row, 32)?,
     })
 }
 
@@ -1264,7 +1311,12 @@ fn ensure_meta_initialized_tx(tx: &Connection, store_host: &str) -> Result<Strin
     Ok(host)
 }
 
-fn alloc_id_tx(tx: &Connection, store_host: &str, seq_key: &str, sep: &str) -> Result<String> {
+pub(crate) fn alloc_id_tx(
+    tx: &Connection,
+    store_host: &str,
+    seq_key: &str,
+    sep: &str,
+) -> Result<String> {
     let host = ensure_meta_initialized_tx(tx, store_host)?;
     let next: i64 = match get_meta_key(tx, seq_key)? {
         Some(raw) => raw
@@ -2052,8 +2104,9 @@ impl Store {
                 "INSERT INTO task_items (
                     id, title, body, state, prev_state, blocked_reason, blocked_by_decision,
                     parent_id, source, target_hosts, owner, claim_host, claim_agent, assigned_by,
-                    claimed_at, priority, created_by, created_at, updated_at, closed_at, version
-                ) VALUES (?, ?, ?, 'open', '', '', 0, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, '', 1)",
+                    claimed_at, priority, created_by, created_at, updated_at, closed_at, version,
+                    kind, error_signature, origin_host
+                ) VALUES (?, ?, ?, 'open', '', '', 0, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, '', 1, ?, ?, ?)",
                 params![
                     id,
                     new.title,
@@ -2069,6 +2122,9 @@ impl Store {
                     new.created_by,
                     now_str,
                     now_str,
+                    if new.kind.is_empty() { "task" } else { new.kind.as_str() },
+                    new.error_signature,
+                    new.origin_host,
                 ],
             )
             .with_context(|| format!("creating task {id}"))?;
@@ -2272,7 +2328,10 @@ impl Store {
                          blocked_by_decision = ?, parent_id = ?, source = ?, target_hosts = ?,
                          owner = ?, claim_host = ?, claim_agent = ?, assigned_by = ?,
                          claimed_at = ?, self_claimed = ?, claim_run_id = ?, green_revision = ?,
-                         landed_revision = ?, priority = ?, updated_at = ?, closed_at = ?, version = version + 1
+                         landed_revision = ?, priority = ?, updated_at = ?, closed_at = ?,
+                         kind = ?, resolution = ?, outcome = ?, error_signature = ?,
+                         origin_host = ?, legacy_ref = ?, check_rev = ?, landed_rev = ?,
+                         version = version + 1
                      WHERE id = ? AND version = ?",
                     params![
                         item.title,
@@ -2296,6 +2355,18 @@ impl Store {
                         item.priority,
                         now_str,
                         time_or_empty(&item.closed_at),
+                        if item.kind.is_empty() {
+                            "task"
+                        } else {
+                            item.kind.as_str()
+                        },
+                        item.resolution,
+                        item.outcome,
+                        item.error_signature,
+                        item.origin_host,
+                        item.legacy_ref,
+                        item.check_rev,
+                        item.landed_rev,
                         id,
                         old_version,
                     ],
@@ -3129,6 +3200,14 @@ impl Store {
         if !filter.parent_id.is_empty() {
             q += " AND parent_id = ?";
             args.push(filter.parent_id.clone().into());
+        }
+        if !filter.kind.is_empty() {
+            q += " AND kind = ?";
+            args.push(filter.kind.clone().into());
+        }
+        if !filter.origin_host.is_empty() {
+            q += " AND origin_host = ?";
+            args.push(filter.origin_host.clone().into());
         }
         q += " ORDER BY priority ASC, created_at ASC, id ASC";
         let mut items = query_all(&conn, &q, rusqlite::params_from_iter(args), scan_task_item)

@@ -26,7 +26,7 @@ use agent_bus::{
     TaskConfigReply, TaskConfigSetCheckRequest, TaskConfigSetFloorRequest,
     TaskConfigSetSourceRequest, TaskCreateRequest, TaskDecisionFloors, TaskDep, TaskDetail,
     TaskDoneRequest, TaskExportMeta, TaskExportRecord, TaskExportReply, TaskImportReply,
-    TaskImportRequest, TaskInstall, TaskInstallSource, TaskItem, TaskListRequest,
+    TaskImportRequest, TaskInstall, TaskInstallSource, TaskItem, TaskKind, TaskListRequest,
     TaskMarkArtifactsCleanedRequest, TaskNote, TaskNoteKind, TaskReadyRequest,
     TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRef, TaskRegisteredCheck, TaskReply,
     TaskRequest, TaskState, TaskStoreInfo, TaskUpdateRequest, TaskWhereReply, Time as BusTime,
@@ -111,6 +111,10 @@ impl TaskCaller {
         }
     }
 }
+
+/// Largest `error_signature` accepted on a report (schema v3): an attached
+/// failed command with its output tail fits well inside it.
+const MAX_ERROR_SIGNATURE_LEN: usize = 16 * 1024;
 
 fn store_time(t: &BusTime) -> StoreTime {
     StoreTime(t.0)
@@ -446,6 +450,22 @@ fn to_wire_item(r: TaskItemRow) -> Result<TaskItem> {
         updated_at: bus_time(&r.updated_at),
         closed_at: bus_time(&r.closed_at),
         version: r.version,
+        kind: if r.kind.is_empty() {
+            TaskKind::Task
+        } else {
+            r.kind.parse()?
+        },
+        resolution: r.resolution,
+        outcome: if r.outcome.is_empty() {
+            None
+        } else {
+            Some(r.outcome.parse()?)
+        },
+        error_signature: r.error_signature,
+        origin_host: r.origin_host,
+        legacy_ref: r.legacy_ref,
+        check_rev: r.check_rev,
+        landed_rev: r.landed_rev,
         ..Default::default()
     })
 }
@@ -481,6 +501,17 @@ fn from_wire_item(w: TaskItem) -> TaskItemRow {
         updated_at: store_time(&w.updated_at),
         closed_at: store_time(&w.closed_at),
         version: w.version,
+        kind: w.kind.as_str().to_string(),
+        resolution: w.resolution,
+        outcome: w
+            .outcome
+            .map(|o| o.as_str().to_string())
+            .unwrap_or_default(),
+        error_signature: w.error_signature,
+        origin_host: w.origin_host,
+        legacy_ref: w.legacy_ref,
+        check_rev: w.check_rev,
+        landed_rev: w.landed_rev,
     }
 }
 
@@ -1224,6 +1255,21 @@ impl AgentService {
             validate_host(h)?;
         }
         let created_by = vouch_actor(caller)?;
+        // Schema v3 (S0): a report records the host it was filed from, which
+        // is always the verified caller's host.
+        let caller_host = created_by
+            .rsplit_once('@')
+            .map(|(_, h)| h.to_string())
+            .unwrap_or_default();
+        let origin_host = match (req.kind, req.origin_host.trim()) {
+            (_, "") if req.kind == TaskKind::Report => caller_host,
+            (_, "") => String::new(),
+            (_, h) if h.eq_ignore_ascii_case(&caller_host) => caller_host,
+            (_, h) => bail!("origin host {h:?} is not the caller's host {caller_host:?}"),
+        };
+        if req.error_signature.len() > MAX_ERROR_SIGNATURE_LEN {
+            bail!("error signature exceeds {MAX_ERROR_SIGNATURE_LEN} bytes");
+        }
         let (owner, claim_host, claim_agent, assigned_by) = if req.owner.is_empty() {
             (String::new(), String::new(), String::new(), String::new())
         } else {
@@ -1245,6 +1291,9 @@ impl AgentService {
                 assigned_by,
                 priority,
                 created_by,
+                kind: req.kind.as_str().to_string(),
+                error_signature: req.error_signature,
+                origin_host,
             },
         )?;
         self.publish_changed_id(CHANGED_TASKS, &item.id);
@@ -2899,6 +2948,8 @@ impl AgentService {
             source: req.source,
             parent_id: req.parent_id,
             all: req.all,
+            kind: req.kind.map(|k| k.as_str().to_string()).unwrap_or_default(),
+            origin_host: req.origin_host,
         })?;
         let items = rows
             .into_iter()
