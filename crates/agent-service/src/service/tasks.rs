@@ -23,10 +23,11 @@ use agent_bus::{
     TaskConfigReply, TaskConfigSetCheckRequest, TaskConfigSetSourceRequest, TaskCreateRequest,
     TaskDep, TaskDetail, TaskDoneRequest, TaskExportMeta, TaskExportRecord, TaskExportReply,
     TaskImportReply, TaskImportRequest, TaskInstall, TaskInstallSource, TaskItem, TaskKind,
-    TaskLandCheck, TaskLink, TaskLinkKind, TaskListRequest, TaskMarkArtifactsCleanedRequest,
-    TaskNote, TaskNoteKind, TaskOutcome, TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRef,
-    TaskRegisteredCheck, TaskReply, TaskRequest, TaskState, TaskStoreInfo, TaskUpdateRequest,
-    TaskWhereReply, Time as BusTime, pre_v3_client_refusal, validate_agent, validate_host,
+    TaskLandCheck, TaskLandScanRequest, TaskLink, TaskLinkKind, TaskListRequest,
+    TaskMarkArtifactsCleanedRequest, TaskNote, TaskNoteKind, TaskOutcome, TaskRecordCheckRequest,
+    TaskRecordInstallRequest, TaskRef, TaskRegisteredCheck, TaskReply, TaskRequest, TaskState,
+    TaskStoreInfo, TaskUpdateRequest, TaskWhereReply, Time as BusTime, pre_v3_client_refusal,
+    validate_agent, validate_host,
 };
 use agent_source::Source as _;
 use agent_store::Time as StoreTime;
@@ -535,6 +536,7 @@ impl AgentService {
             } => self.practice_proposal_answer(caller, id, &answer_action, &note, &commit),
             TaskAction::Vote(v) => self.tasks_vote(caller, v),
             TaskAction::OutboxApply(a) => self.tasks_outbox_apply(caller, a),
+            TaskAction::LandScan(req) => self.tasks_land_scan(caller, req),
         }
     }
 
@@ -933,6 +935,7 @@ impl AgentService {
             let (ag, h) = self.canonicalize_owner_spec(&store_host, &req.owner)?;
             (format!("{ag}@{h}"), h, ag, created_by.clone())
         };
+        let resolves = req.resolves.clone();
         let item = self.storage.create_task_item(
             &store_host,
             &NewTaskItem {
@@ -956,6 +959,12 @@ impl AgentService {
             },
         )?;
         self.publish_changed_id(CHANGED_TASKS, &item.id);
+        // The reports it resolves changed links: announce them too.
+        for r in resolves {
+            if let Ok(Some(report)) = self.storage.get_task_item(&r) {
+                self.publish_changed_id(CHANGED_TASKS, &report.id);
+            }
+        }
         Ok(TaskReply::Item(to_wire_item(item)?))
     }
 
@@ -1156,6 +1165,32 @@ impl AgentService {
                 &req.id,
                 req.expected_version,
                 &validated_artifacts,
+            )?;
+            self.publish_changed_id(CHANGED_TASKS, &item.id);
+            return Ok(TaskReply::Item(to_wire_item(item)?));
+        }
+
+        // A note alone does not bump the version (design S0 §1.2), the same
+        // as a note delivered through the outbox.
+        if validated_artifacts.is_empty()
+            && !req.note.trim().is_empty()
+            && req
+                == (TaskUpdateRequest {
+                    id: req.id.clone(),
+                    note: req.note.clone(),
+                    expected_version: req.expected_version,
+                    ..Default::default()
+                })
+        {
+            let item = self.storage.add_task_note(
+                &req.id,
+                req.expected_version,
+                &NewTaskNote {
+                    kind: TaskNoteKind::Note.as_str().into(),
+                    author: author.clone(),
+                    body: req.note.clone(),
+                    meta: BTreeMap::new(),
+                },
             )?;
             self.publish_changed_id(CHANGED_TASKS, &item.id);
             return Ok(TaskReply::Item(to_wire_item(item)?));
@@ -1451,6 +1486,12 @@ impl AgentService {
                     // A resolution recorded ahead of the close (land-check
                     // prefers it), or an outcome fixed on a closed item.
                     if let Some(r) = &req.resolution {
+                        if r.trim().is_empty() && old_state.is_terminal() {
+                            bail!(
+                                "{short} is {}: it keeps a resolution; pass the new one with --resolution \"...\"",
+                                old_state.as_str()
+                            );
+                        }
                         ctx.item.resolution = r.trim().to_string();
                     }
                     if let Some(o) = req.outcome {
@@ -1600,22 +1641,16 @@ impl AgentService {
             .get_task_detail(id)?
             .ok_or_else(|| TaskNotFoundError { id: id.to_string() })?;
         let item_source = detail.item.source.trim().to_string();
-        // A source land-check has scanned is pinned to the remote it scanned:
-        // a landing for it, or a scan of it, from another remote is refused.
-        let land_urls = self.storage.get_land_urls()?;
-        for source in [item_source.as_str(), scan_source.as_str()] {
-            if source.is_empty() {
-                continue;
-            }
-            if let Some((_, pinned)) = land_urls
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(source))
-                && !pinned.eq_ignore_ascii_case(&source_url)
-            {
-                bail!(
-                    "landing {id} refused: checkout source URL {source_url:?} is not {pinned:?}, the URL source {source:?} is landed from"
-                );
-            }
+        if !scan_source.is_empty() && !scan_source.eq_ignore_ascii_case(&item_source) {
+            bail!(
+                "landing {id} refused: it records the scan of source {scan_source:?}, but {id} is for {item_source:?}"
+            );
+        }
+        // A wrong-checkout guard: a source land-check has scanned is pinned to
+        // the remote it scanned, and a landing for it from another remote is
+        // refused (the URL is the caller's word, as every landing is).
+        if !item_source.is_empty() {
+            self.check_land_url(&format!("landing {id}"), &item_source, &source_url)?;
         }
         let head = if item_source.is_empty() {
             detail.refs.iter().find(|r| r.is_head)
@@ -1798,6 +1833,13 @@ impl AgentService {
                 let mut meta = BTreeMap::new();
                 meta.insert("old_state".into(), serde_json::json!(old_state.as_str()));
                 meta.insert("new_state".into(), serde_json::json!("done"));
+                // A resolution set earlier (`task update --resolution`) stands
+                // when `task done` names none.
+                let resolution = if resolution.is_empty() {
+                    ctx.item.resolution.trim().to_string()
+                } else {
+                    resolution.clone()
+                };
                 close_item(
                     ctx,
                     &short,
@@ -1857,7 +1899,29 @@ impl AgentService {
                 None => true,
             })
             .map(to_wire_item)
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<TaskItem>>>()?;
+        // The head revision beside each check badge, so a list can say stale.
+        let heads = if items.iter().any(|it| !it.check_rev.is_empty()) {
+            self.storage.head_revisions()?
+        } else {
+            Default::default()
+        };
+        let items = items
+            .into_iter()
+            .map(|mut it| {
+                if !it.check_rev.is_empty()
+                    && let Some(refs) = heads.get(&it.id)
+                {
+                    let src = it.source.trim();
+                    it.head_rev = refs
+                        .iter()
+                        .find(|(s, _)| src.is_empty() || s.eq_ignore_ascii_case(src))
+                        .map(|(_, r)| r.clone())
+                        .unwrap_or_default();
+                }
+                it
+            })
+            .collect();
         Ok(TaskReply::Items(items))
     }
 
@@ -2655,6 +2719,9 @@ pub fn answered_for_pre_v3_client(action: &TaskAction) -> bool {
             | TaskAction::ConfigRmCheck { .. }
             | TaskAction::ConfigSetSource(_)
             | TaskAction::ConfigRmSource { .. }
+            | TaskAction::Artifacts(_)
+            | TaskAction::MarkArtifactCleaned { .. }
+            | TaskAction::MarkArtifactsCleaned(_)
     )
 }
 
@@ -2880,6 +2947,40 @@ fn note_landed_target_change(
 /// A revision shortened for messages (12 characters).
 fn short_rev(rev: &str) -> String {
     rev.chars().take(12).collect()
+}
+
+impl AgentService {
+    /// Refuses `what` when `source` is pinned to another source URL.
+    fn check_land_url(&self, what: &str, source: &str, source_url: &str) -> Result<()> {
+        let land_urls = self.storage.get_land_urls()?;
+        if let Some((_, pinned)) = land_urls
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(source))
+            && !pinned.eq_ignore_ascii_case(source_url)
+        {
+            bail!(
+                "{what} refused: checkout source URL {source_url:?} is not {pinned:?}, the URL source {source:?} is landed from"
+            );
+        }
+        Ok(())
+    }
+
+    /// Records land-check's scanned tip for a run that had nothing to land.
+    fn tasks_land_scan(&self, caller: &TaskCaller, req: TaskLandScanRequest) -> Result<TaskReply> {
+        let store_host = self.store_host()?;
+        let _ = self.caller_owner(&store_host, caller)?;
+        let source = req.source.trim();
+        let url = req.source_url.trim();
+        validate_single_line_text("source", source)?;
+        validate_single_line_text("source_url", url)?;
+        if source.is_empty() || url.is_empty() {
+            bail!("recording a land scan needs a source and a source URL");
+        }
+        let tip = validate_revision(&req.published_tip)?;
+        self.check_land_url(&format!("recording the scan of {source}"), source, url)?;
+        self.storage.record_land_scan(source, &tip, url)?;
+        self.tasks_config_show()
+    }
 }
 
 fn head_ref_for_source<'a>(refs: &'a [TaskRefRow], source: &str) -> Option<&'a TaskRefRow> {

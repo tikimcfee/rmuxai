@@ -14,7 +14,7 @@ Flags:
       --host string        Filter by host
       --json               Print as JSON
       --kind string        Filter by kind: checkout, line, agent, job, friction
-      --landed             Only artifacts on landed, installed, or done tasks
+      --landed             Only artifacts on done tasks
       --mark-cleaned int   Mark this artifact ID as cleaned
       --source string      Filter by source name
       --store string       Target task store host (default: local store or active stores)

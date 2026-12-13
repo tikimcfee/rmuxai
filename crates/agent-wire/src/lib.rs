@@ -89,10 +89,10 @@ pub use tasks::{
     TaskCheckReply, TaskCheckScriptReply, TaskClaimRequest, TaskConfigReply,
     TaskConfigSetCheckRequest, TaskConfigSetSourceRequest, TaskCreateRequest, TaskDep,
     TaskDoneRequest, TaskExportMeta, TaskExportRecord, TaskExportReply, TaskImportReply,
-    TaskImportRequest, TaskInstall, TaskInstallSource, TaskItem, TaskLandCheck, TaskListRequest,
-    TaskMarkArtifactsCleanedRequest, TaskNote, TaskNoteKind, TaskRecordCheckRequest,
-    TaskRecordInstallRequest, TaskRef, TaskRefInput, TaskRegisteredCheck, TaskReply, TaskRequest,
-    TaskState, TaskStoreInfo, TaskUpdateRequest, TaskWhereReply,
+    TaskImportRequest, TaskInstall, TaskInstallSource, TaskItem, TaskLandCheck,
+    TaskLandScanRequest, TaskListRequest, TaskMarkArtifactsCleanedRequest, TaskNote, TaskNoteKind,
+    TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRef, TaskRefInput, TaskRegisteredCheck,
+    TaskReply, TaskRequest, TaskState, TaskStoreInfo, TaskUpdateRequest, TaskWhereReply,
 };
 pub use tasks::{
     FRICTION_MOVED_REFUSAL, LegacyRecord, LegacySource, LegacyVote, OutboxAction,

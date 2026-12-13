@@ -1,17 +1,19 @@
 Task manages fleet work items stored on the task-store host (usually the
 hub) and reached from any linked host over the agent bus.
 
-Items move through: open -> in_progress -> review -> green -> landed ->
-installed -> done (with blocked and cancelled). Revision references are
-optional: a task without refs moves by state alone. When attached via
-`task update --revision`, revisions are verified locally against a checkout on
-the caller's host.
+States are open, active, blocked, done and cancelled: `claim` makes a task
+active, `done` closes it with a resolution, and a report (`kind=report`, filed
+by `agent friction add`) closes when the tasks that resolve it are done.
+Checks, landings and installs are badges on a task, not states. Revision
+references are optional; when attached via `task update --revision`, revisions
+are verified locally against a checkout on the caller's host. Items on the
+store's own host take short ids (`t12`).
 
-The normal way to move a task from `review` to `green` is
-`agent run --task <id> [--dir DIR] <check-script>` (running the source's
-registered promoted check with no arguments), which samples the revision and
-local changes before and after the run and reports the result automatically (or
-`agent task check <id> --job <n>` to re-send from a local job record).
+`agent run --task <id> [--dir DIR] <check-script>` runs the source's registered
+promoted check and, on a pass, stamps the task's check badge at the head
+revision (`agent task check <id> --job <n>` re-sends from a local job record).
+`agent task land-check` moves tasks to done when their commits land (a `Task:`
+trailer, or a passing check whose head is on the published line).
 
 Reusable spawn prompt templates moved to `agent brief`.
 
@@ -21,11 +23,12 @@ Usage:
 
 Examples:
   agent task create "Wall edges phase 4" --source glyph3d-rs --targets laptop
-  agent task ready --source glyph3d-rs
-  agent task claim hub-t1
-  agent task update hub-t1 --source glyph3d-rs --line feat --revision 60c8777e --state review --note "ready"
-  agent run --task hub-t1 --dir /srv/glyph3d-rs glyph3d-check
-  agent task show hub-t1
+  agent task list --state open --source glyph3d-rs
+  agent task claim t1
+  agent task update t1 --source glyph3d-rs --line feat --revision 60c8777e --note "ready"
+  agent run --task t1 --dir /srv/glyph3d-rs glyph3d-check
+  agent task done t1 --resolution "wall edges land in 60c8777e"
+  agent task show t1
 
 Available Commands:
   create         Create an open fleet work item

@@ -690,6 +690,14 @@ pub struct TaskItem {
         skip_serializing_if = "String::is_empty"
     )]
     pub landed_rev: String,
+    /// The head revision for the item's source, on list replies for items
+    /// with a check badge (schema v3): a check is stale when it differs.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub head_rev: String,
     /// Links to reports (`--resolves`, duplicates), both directions (schema v3).
     #[serde(
         default,
@@ -735,6 +743,7 @@ impl Default for TaskItem {
             legacy_ref: String::new(),
             check_rev: String::new(),
             landed_rev: String::new(),
+            head_rev: String::new(),
             links: Vec::new(),
             parent_open_children: None,
         }
@@ -1209,6 +1218,21 @@ pub struct TaskUpdateRequest {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub rm_resolves: Vec<String>,
+}
+
+/// Request payload for recording land-check's scanned tip when a run had
+/// nothing to land (schema v3).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskLandScanRequest {
+    /// The source scanned.
+    #[serde(default, deserialize_with = "null_default")]
+    pub source: String,
+    /// The published tip scanned to.
+    #[serde(default, deserialize_with = "null_default")]
+    pub published_tip: String,
+    /// The checkout's source URL.
+    #[serde(default, deserialize_with = "null_default")]
+    pub source_url: String,
 }
 
 /// Request payload for `task block`.
@@ -1978,6 +2002,8 @@ pub enum TaskAction {
     /// A host's queued outbox entries (schema v3); the store applies each in
     /// its own transaction, once per `idem_key`.
     OutboxApply(OutboxApplyRequest),
+    /// Land-check's scanned tip, for a run with nothing to land (schema v3).
+    LandScan(TaskLandScanRequest),
 }
 
 impl TaskAction {
