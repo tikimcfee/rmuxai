@@ -2037,3 +2037,105 @@ fn upstream_reads_behind_ahead_and_gone() {
     run_git(&work, &["switch", "--orphan", "fresh"]);
     assert_eq!(src.upstream().unwrap(), None);
 }
+
+#[test]
+fn commit_messages_split_subject_body_and_trailers_and_fail_loudly() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "noreply@example.com"]);
+    run_git(&repo, &["config", "user.name", "Test User"]);
+    let commit = |file: &str, msg: &str, date: &str| {
+        std::fs::write(repo.join(file), msg).unwrap();
+        run_git(&repo, &["add", file]);
+        let mut cmd = Command::new("git");
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().starts_with("GIT_") {
+                cmd.env_remove(k);
+            }
+        }
+        let out = cmd
+            .arg("-C")
+            .arg(&repo)
+            .args(["commit", "-q", "-m", msg])
+            .env("GIT_AUTHOR_DATE", date)
+            .env("GIT_COMMITTER_DATE", date)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        run_git(&repo, &["rev-parse", "HEAD"])
+    };
+    let c0 = commit("a.txt", "init", "2026-12-01T00:00:00Z");
+    let c1 = commit(
+        "b.txt",
+        "fix the scan range\n\nFirst run scans from the oldest open item.\nIt logs what it skipped.\n\nTask: t12\nResolves: t7\nCo-Authored-By: A Model <noreply@example.com>",
+        "2026-12-02T00:00:00Z",
+    );
+    let c2 = commit("c.txt", "subject only", "2026-12-03T00:00:00Z");
+    let c3 = commit(
+        "d.txt",
+        "folded trailer\n\nTask: t13,\n t14",
+        "2026-12-04T00:00:00Z",
+    );
+    let src = open(&repo).unwrap();
+
+    let all = src.commit_messages(Some(&c0), &c3, None, 10).unwrap();
+    assert!(!all.exceeded_cap);
+    let ids: Vec<&str> = all.commits.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, [c3.as_str(), c2.as_str(), c1.as_str()], "newest first");
+    let m1 = &all.commits[2];
+    assert_eq!(m1.subject, "fix the scan range");
+    assert_eq!(
+        m1.body,
+        "First run scans from the oldest open item.\nIt logs what it skipped."
+    );
+    assert_eq!(
+        m1.trailers,
+        vec![
+            ("Task".to_string(), "t12".to_string()),
+            ("Resolves".to_string(), "t7".to_string()),
+            (
+                "Co-Authored-By".to_string(),
+                "A Model <noreply@example.com>".to_string()
+            ),
+        ]
+    );
+    let m2 = &all.commits[1];
+    assert_eq!(m2.subject, "subject only");
+    assert!(m2.body.is_empty());
+    assert!(m2.trailers.is_empty());
+    // A folded trailer comes back unfolded, and is cut from the body.
+    let m3 = &all.commits[0];
+    assert_eq!(
+        m3.trailers,
+        vec![("Task".to_string(), "t13, t14".to_string())]
+    );
+    assert!(m3.body.is_empty(), "{:?}", m3.body);
+
+    // The cap keeps the newest and says it cut.
+    let capped = src.commit_messages(None, &c3, None, 2).unwrap();
+    assert!(capped.exceeded_cap);
+    assert_eq!(capped.commits.len(), 2);
+    assert_eq!(capped.commits[0].id, c3);
+
+    // `since` keeps only newer commits.
+    let since = 1_796_256_000 - 1; // just before 2026-12-03T00:00:00Z
+    let newer = src.commit_messages(None, &c3, Some(since), 10).unwrap();
+    let ids: Vec<&str> = newer.commits.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, [c3.as_str(), c2.as_str()]);
+
+    // A revision the source lacks is an error, never an empty answer.
+    let missing = "0123456789abcdef0123456789abcdef01234567";
+    assert!(src.commit_messages(Some(missing), &c3, None, 10).is_err());
+    assert!(src.commit_messages(None, missing, None, 10).is_err());
+    assert!(
+        src.commit_messages(None, "not-a-revision", None, 10)
+            .is_err()
+    );
+}

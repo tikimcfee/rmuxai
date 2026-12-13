@@ -12,8 +12,8 @@ use agent_bus::{
     TaskBlockRequest, TaskClaimRequest, TaskConfigSetCheckRequest, TaskConfigSetFloorRequest,
     TaskCreateRequest, TaskDoneRequest, TaskExportRecord, TaskImportRequest, TaskInstallSource,
     TaskLandCheck, TaskListRequest, TaskMarkArtifactsCleanedRequest, TaskNoteKind,
-    TaskReadyRequest, TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRefInput, TaskReply,
-    TaskRequest, TaskState, TaskUpdateRequest, Time as BusTime,
+    TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRefInput, TaskReply, TaskRequest,
+    TaskState, TaskUpdateRequest, Time as BusTime,
 };
 use agent_store::task_items::NewDecision;
 use agent_store::{PromotedScript, Store, Time, open_read_only};
@@ -185,584 +185,6 @@ fn person(host: &str, proof: Option<AnswerProof>) -> TaskCaller {
 
 fn sha(ch: char) -> String {
     std::iter::repeat_n(ch, 40).collect()
-}
-
-#[test]
-fn state_transition_matrix_and_events() {
-    let env = TaskTestEnv::with_checks("hub", &[("rmuxai", "rmuxai-check")]);
-    let c = lead("hub");
-    let p = person("hub", Some(AnswerProof::Person));
-
-    // 1. open -> in_progress via update is refused; must use claim.
-    let t = env.create(&c, "Matrix item");
-    let evs = env.events.take();
-    assert_eq!(evs.len(), 1);
-    assert_eq!(evs[0].what, CHANGED_TASKS);
-    assert_eq!(evs[0].id, t.id);
-
-    for bad_dst in [
-        TaskState::InProgress,
-        TaskState::Review,
-        TaskState::Green,
-        TaskState::Landed,
-        TaskState::Installed,
-        TaskState::Done,
-    ] {
-        assert!(
-            env.run(
-                &c,
-                TaskAction::Update(Box::new(TaskUpdateRequest {
-                    id: t.id.clone(),
-                    state: Some(bad_dst),
-                    ..Default::default()
-                })),
-            )
-            .is_err(),
-            "open -> {bad_dst} must fail"
-        );
-    }
-    assert!(
-        env.events.take().is_empty(),
-        "refused transitions must publish no events"
-    );
-
-    // open -> blocked -> open (unblock) -> cancelled -> open (reopen with note).
-    env.run(
-        &c,
-        TaskAction::Block(TaskBlockRequest {
-            id: t.id.clone(),
-            reason: "waiting".into(),
-            ..Default::default()
-        }),
-    )
-    .unwrap();
-    assert_eq!(env.events.take().len(), 1);
-
-    // Cannot unblock to wrong state.
-    let err_in_prog = env
-        .run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                state: Some(TaskState::InProgress),
-                ..Default::default()
-            })),
-        )
-        .unwrap_err();
-    let msg_in_prog = format!("{err_in_prog:#}");
-    assert!(
-        msg_in_prog.contains(&format!("agent task update {} --state open", t.id))
-            && msg_in_prog.contains(&format!("agent task claim {}", t.id)),
-        "expected exact update/claim command hint for blocked -> in_progress, got: {msg_in_prog}"
-    );
-    let err_review = env
-        .run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                state: Some(TaskState::Review),
-                ..Default::default()
-            })),
-        )
-        .unwrap_err();
-    let msg_review = format!("{err_review:#}");
-    assert!(
-        msg_review.contains(&format!("agent task update {} --state open", t.id)),
-        "expected exact update command hint for blocked -> review, got: {msg_review}"
-    );
-    let err_conflict = env
-        .run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                state: Some(TaskState::InProgress),
-                unblock: true,
-                ..Default::default()
-            })),
-        )
-        .unwrap_err();
-    let msg_conflict = format!("{err_conflict:#}");
-    assert!(
-        msg_conflict.contains(&format!("agent task update {} --state open", t.id))
-            && msg_conflict.contains("--unblock"),
-        "expected exact update/--unblock hint on conflict, got: {msg_conflict}"
-    );
-    assert!(env.events.take().is_empty());
-
-    // Unblock restores prev_state (open).
-    let TaskReply::Item(unblocked) = env
-        .run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                unblock: true,
-                ..Default::default()
-            })),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(unblocked.state, TaskState::Open);
-    assert_eq!(unblocked.prev_state, None);
-    assert_eq!(env.events.take().len(), 1);
-
-    // Cancel and reopen (reopen without note fails; with note succeeds).
-    env.run(
-        &c,
-        TaskAction::Update(Box::new(TaskUpdateRequest {
-            id: t.id.clone(),
-            state: Some(TaskState::Cancelled),
-            ..Default::default()
-        })),
-    )
-    .unwrap();
-    assert_eq!(env.events.take().len(), 1);
-    assert!(
-        env.run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                state: Some(TaskState::Open),
-                ..Default::default()
-            })),
-        )
-        .is_err(),
-        "reopen without note must fail"
-    );
-    assert!(env.events.take().is_empty());
-    let TaskReply::Item(reopened) = env
-        .run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                state: Some(TaskState::Open),
-                note: "reopening for implementation".into(),
-                ..Default::default()
-            })),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(reopened.state, TaskState::Open);
-    assert_eq!(env.events.take().len(), 1);
-
-    // 2. Claim -> in_progress -> release clears owner -> claim again -> review.
-    let worker = TaskCaller::local("laptop", "worker", None);
-    let TaskReply::Item(claimed) = env
-        .run(
-            &worker,
-            TaskAction::Claim(TaskClaimRequest {
-                id: t.id.clone(),
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(claimed.state, TaskState::InProgress);
-    assert_eq!(claimed.owner, "worker@laptop");
-    assert_eq!(claimed.claim_host, "laptop");
-    assert_eq!(claimed.claim_agent, "worker");
-    assert_eq!(env.events.take().len(), 1);
-
-    // in_progress -> green/landed/installed refused.
-    for bad in [TaskState::Green, TaskState::Landed, TaskState::Installed] {
-        assert!(
-            env.run(
-                &worker,
-                TaskAction::Update(Box::new(TaskUpdateRequest {
-                    id: t.id.clone(),
-                    state: Some(bad),
-                    ..Default::default()
-                })),
-            )
-            .is_err()
-        );
-    }
-    assert!(env.events.take().is_empty());
-
-    // Release clears owner and returns to open.
-    let TaskReply::Item(released) = env
-        .run(
-            &worker,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                release: true,
-                ..Default::default()
-            })),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(released.state, TaskState::Open);
-    assert_eq!(released.owner, "");
-    assert_eq!(env.events.take().len(), 1);
-
-    // Claim again, set target_hosts=["laptop"], attach ref, move to review.
-    env.run(
-        &worker,
-        TaskAction::Claim(TaskClaimRequest {
-            id: t.id.clone(),
-            ..Default::default()
-        }),
-    )
-    .unwrap();
-    env.events.take();
-    env.run(
-        &worker,
-        TaskAction::Update(Box::new(TaskUpdateRequest {
-            id: t.id.clone(),
-            source: Some("rmuxai".into()),
-            target_hosts: Some(vec!["laptop".into()]),
-            source_ref: Some(TaskRefInput {
-                source: "rmuxai".into(),
-                line: "feat".into(),
-                revision: sha('a'),
-                subject: "add feature".into(),
-                published: false,
-                source_url: "github.com/example/rmuxai".into(),
-            }),
-            state: Some(TaskState::Review),
-            ..Default::default()
-        })),
-    )
-    .unwrap();
-    assert_eq!(env.events.take().len(), 1);
-
-    // 3. review -> green requires RecordCheck or person --no-job + note;
-    // update --job is refused and points to `agent task check`.
-    assert!(
-        env.run(
-            &worker,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                state: Some(TaskState::Green),
-                ..Default::default()
-            })),
-        )
-        .is_err()
-    );
-    let job_err = env
-        .run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                state: Some(TaskState::Green),
-                job_id: Some(1),
-                ..Default::default()
-            })),
-        )
-        .unwrap_err();
-    assert!(
-        job_err.to_string().contains("agent task check"),
-        "update --job err = {job_err:#}"
-    );
-
-    // Passing registered promoted check moves review -> green and records green_revision.
-    env.events.take();
-    let TaskReply::CheckRecorded(chk) = env
-        .run(
-            &c,
-            TaskAction::RecordCheck(TaskRecordCheckRequest {
-                item_id: t.id.clone(),
-                job_id: 1,
-                script: "rmuxai-check".into(),
-                promoted_script: "rmuxai-check".into(),
-                sha256: "ef".repeat(32),
-                cwd: "/var/tmp".into(),
-                source_dir: "/var/tmp/wt".into(),
-                source: "rmuxai".into(),
-                revision: sha('a'),
-                local_changes: 0,
-                exit_code: Some(0),
-                not_run: false,
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert!(chk.moved_to_green, "reason = {}", chk.reason);
-    assert_eq!(chk.item.state, TaskState::Green);
-    assert_eq!(chk.item.green_revision, sha('a'));
-    assert_eq!(env.events.take().len(), 1);
-
-    // 4. green -> landed marks head ref published = true.
-    let TaskReply::Item(landed) = env
-        .run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                state: Some(TaskState::Landed),
-                land_check: Some(TaskLandCheck {
-                    published_line: "refs/remotes/origin/main".into(),
-                    published_tip: sha('b'),
-                    source_url: "github.com/example/rmuxai".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(landed.state, TaskState::Landed);
-    assert_eq!(env.events.take().len(), 1);
-    let TaskReply::Detail(detail) = env.run(&c, TaskAction::Show { id: t.id.clone() }).unwrap()
-    else {
-        panic!()
-    };
-    assert!(detail.refs[0].published);
-
-    // 5. landed -> blocked (waiting on install decision!) -> landed on answer.
-    let TaskReply::Blocked(blk) = env
-        .run(
-            &c,
-            TaskAction::Block(TaskBlockRequest {
-                id: t.id.clone(),
-                ask: Some(DecisionAskRequest {
-                    kind: DecisionKind::Install,
-                    question: "Install on laptop now?".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(blk.state, TaskState::Blocked);
-    assert_eq!(blk.needs, Some(DecisionNeeds::Relay));
-    let evs = env.events.take();
-    assert_eq!(evs.len(), 2); // tasks + decisions
-    assert_eq!(evs[0].what, CHANGED_TASKS);
-    assert_eq!(evs[1].what, CHANGED_DECISIONS);
-
-    let relayed = TaskCaller::local(
-        "hub",
-        "lead",
-        Some(AnswerProof::Relayed {
-            from_host: "phone".into(),
-            msg_ref: "hub:99".into(),
-            msg_created_at: agent_bus::time_now(),
-        }),
-    );
-    let TaskReply::DecisionAnswered(ans) = env
-        .run(
-            &relayed,
-            TaskAction::DecideAnswer(DecisionAnswerRequest {
-                id: blk.decision_id.clone(),
-                answer_verbatim: "Yes, install on laptop.".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(ans.unblocked, vec![t.id.clone()]);
-    let evs = env.events.take();
-    assert_eq!(evs.len(), 2); // decisions + unblocked task
-    assert_eq!(evs[0].what, CHANGED_DECISIONS);
-    assert_eq!(evs[1].what, CHANGED_TASKS);
-    assert_eq!(evs[1].id, t.id);
-
-    // 6. landed -> done refused while target_hosts is non-empty; landed -> installed
-    // refused until laptop install is recorded; dirty build refused.
-    assert!(
-        env.run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                state: Some(TaskState::Done),
-                ..Default::default()
-            })),
-        )
-        .is_err()
-    );
-    assert!(
-        env.run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                state: Some(TaskState::Installed),
-                ..Default::default()
-            })),
-        )
-        .is_err()
-    );
-    assert!(
-        env.run(
-            &c,
-            TaskAction::RecordInstall(TaskRecordInstallRequest {
-                item_id: t.id.clone(),
-                host: "laptop".into(),
-                build_revision: "abc1234-dirty".into(),
-                source: TaskInstallSource::Manual,
-            }),
-        )
-        .is_err()
-    );
-    assert!(env.events.take().is_empty());
-
-    // Recording laptop install moves landed -> installed automatically.
-    let TaskReply::Item(installed) = env
-        .run(
-            &c,
-            TaskAction::RecordInstall(TaskRecordInstallRequest {
-                item_id: t.id.clone(),
-                host: "laptop".into(),
-                build_revision: sha('b'),
-                source: TaskInstallSource::FleetBuild,
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(installed.state, TaskState::Installed);
-    assert_eq!(env.events.take().len(), 1);
-
-    // 7. installed goes to done or reopens to in_progress (not blocked, cancelled, or open).
-    assert!(
-        env.run(
-            &c,
-            TaskAction::Block(TaskBlockRequest {
-                id: t.id.clone(),
-                reason: "nope".into(),
-                ..Default::default()
-            }),
-        )
-        .is_err()
-    );
-    for bad in [TaskState::Cancelled, TaskState::Open] {
-        assert!(
-            env.run(
-                &c,
-                TaskAction::Update(Box::new(TaskUpdateRequest {
-                    id: t.id.clone(),
-                    state: Some(bad),
-                    ..Default::default()
-                })),
-            )
-            .is_err(),
-            "installed -> {bad} must fail"
-        );
-    }
-    assert!(env.events.take().is_empty());
-
-    let TaskReply::Item(done) = env
-        .run(
-            &c,
-            TaskAction::Done(TaskDoneRequest {
-                id: t.id.clone(),
-                note: "cleaned up".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(done.state, TaskState::Done);
-    assert_eq!(env.events.take().len(), 1);
-
-    // 8. Non-code item: in_progress -> done succeeds directly, whereas an item
-    // with code refs refuses `task done` without force_reason.
-    let non_code = env.create(&c, "Cleanup pass");
-    env.run(
-        &c,
-        TaskAction::Claim(TaskClaimRequest {
-            id: non_code.id.clone(),
-            ..Default::default()
-        }),
-    )
-    .unwrap();
-    let TaskReply::Item(nc_done) = env
-        .run(
-            &c,
-            TaskAction::Done(TaskDoneRequest {
-                id: non_code.id.clone(),
-                note: "pruned worktrees".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(nc_done.state, TaskState::Done);
-
-    // review -> green with --no-job + note succeeds for a Person; agent and missing note fail.
-    let no_job_task = env.create(&c, "Docs only");
-    env.run(
-        &c,
-        TaskAction::Claim(TaskClaimRequest {
-            id: no_job_task.id.clone(),
-            ..Default::default()
-        }),
-    )
-    .unwrap();
-    env.run(
-        &c,
-        TaskAction::Update(Box::new(TaskUpdateRequest {
-            id: no_job_task.id.clone(),
-            state: Some(TaskState::Review),
-            ..Default::default()
-        })),
-    )
-    .unwrap();
-    // Agent refused on --no-job.
-    assert!(
-        env.run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: no_job_task.id.clone(),
-                state: Some(TaskState::Green),
-                no_job: true,
-                note: "agent tried".into(),
-                ..Default::default()
-            })),
-        )
-        .is_err()
-    );
-    // Person without note refused.
-    assert!(
-        env.run(
-            &p,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: no_job_task.id.clone(),
-                state: Some(TaskState::Green),
-                no_job: true,
-                ..Default::default()
-            })),
-        )
-        .is_err()
-    );
-    // Person with note succeeds.
-    let TaskReply::Item(g2) = env
-        .run(
-            &p,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: no_job_task.id.clone(),
-                state: Some(TaskState::Green),
-                no_job: true,
-                note: "docs only, no test script".into(),
-                ..Default::default()
-            })),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(g2.state, TaskState::Green);
 }
 
 #[test]
@@ -1510,43 +932,10 @@ fn export_import_jsonl_round_trip_and_hyphenated_host_via_service() {
 }
 
 #[test]
-fn ready_queue_and_task_caller_from_bus_and_read_only_export() {
+fn task_caller_from_bus_and_read_only_export() {
     let env = TaskTestEnv::new("hub");
     let c = lead("hub");
-    let t_open = env.create(&c, "Ready");
-    let t_blocked = env.create(&c, "Blocked by decision");
-    env.run(
-        &c,
-        TaskAction::DecideAsk(DecisionAskRequest {
-            item_id: t_blocked.id.clone(),
-            blocking: true,
-            question: "Block?".into(),
-            ..Default::default()
-        }),
-    )
-    .unwrap();
-    let t_nonblock = env.create(&c, "Non-blocking decision");
-    env.run(
-        &c,
-        TaskAction::DecideAsk(DecisionAskRequest {
-            item_id: t_nonblock.id.clone(),
-            blocking: false,
-            question: "FYI?".into(),
-            ..Default::default()
-        }),
-    )
-    .unwrap();
-
-    let TaskReply::Items(ready) = env
-        .run(&c, TaskAction::Ready(TaskReadyRequest::default()))
-        .unwrap()
-    else {
-        panic!()
-    };
-    let ids: Vec<&str> = ready.iter().map(|i| i.id.as_str()).collect();
-    assert!(ids.contains(&t_open.id.as_str()));
-    assert!(ids.contains(&t_nonblock.id.as_str()));
-    assert!(!ids.contains(&t_blocked.id.as_str()));
+    let t_open = env.create(&c, "Exported");
 
     // TaskCaller::from_bus handles verified bus callers and missing bus context cleanly.
     let req = TaskRequest::new(TaskAction::List(TaskListRequest::default()))
@@ -1579,16 +968,6 @@ fn ready_queue_and_task_caller_from_bus_and_read_only_export() {
         panic!()
     };
     assert!(ro_exp.jsonl.contains(&t_open.id));
-    let TaskReply::Decisions(open_decs) = ro_svc
-        .tasks(
-            &c,
-            TaskRequest::new(TaskAction::DecideList(DecisionListRequest::default())),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(open_decs.len(), 2);
 }
 
 #[test]
@@ -2068,7 +1447,7 @@ fn owner_state_dead_ends_claim_reopen_and_blocked_release() {
     else {
         panic!()
     };
-    assert_eq!(claimed.state, TaskState::InProgress);
+    assert_eq!(claimed.state, TaskState::Active);
     assert_eq!(claimed.owner, "worker@laptop");
     assert_eq!(claimed.assigned_by, "lead@hub");
 
@@ -2078,6 +1457,7 @@ fn owner_state_dead_ends_claim_reopen_and_blocked_release() {
         TaskAction::Done(TaskDoneRequest {
             id: assigned.id.clone(),
             note: "finished".into(),
+            resolution: "finished".into(),
             ..Default::default()
         }),
     )
@@ -2116,6 +1496,7 @@ fn owner_state_dead_ends_claim_reopen_and_blocked_release() {
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: assigned.id.clone(),
             state: Some(TaskState::Cancelled),
+            resolution: Some("dropped for now".into()),
             ..Default::default()
         })),
     )
@@ -2290,8 +1671,8 @@ fn record_install_requires_verified_host_target_membership_and_records_checked_o
     };
     env.store
         .mutate_task_item(&t.id, None, |ctx| {
-            ctx.item.state = "landed".into();
-            ctx.item.green_revision = sha('a');
+            ctx.item.state = "done".into();
+            ctx.item.landed_rev = sha('a');
             Ok(())
         })
         .unwrap();
@@ -2341,7 +1722,9 @@ fn record_install_requires_verified_host_target_membership_and_records_checked_o
     else {
         panic!()
     };
-    assert_eq!(installed.state, TaskState::Installed);
+    // Installs are a badge: the item stays done.
+    assert_eq!(installed.state, TaskState::Done);
+    assert_eq!(installed.installed_hosts, vec!["laptop".to_string()]);
     let TaskReply::Detail(det) = env.run(&c, TaskAction::Show { id: t.id.clone() }).unwrap() else {
         panic!()
     };
@@ -2381,15 +1764,6 @@ fn task_update_job_is_refused_and_names_task_check() {
         }),
     )
     .unwrap();
-    env.run(
-        &remote,
-        TaskAction::Update(Box::new(TaskUpdateRequest {
-            id: t.id.clone(),
-            state: Some(TaskState::Review),
-            ..Default::default()
-        })),
-    )
-    .unwrap();
     env.events.take();
 
     // Local store-host caller, remote caller, and legacy caller are ALL refused
@@ -2400,7 +1774,6 @@ fn task_update_job_is_refused_and_names_task_check() {
                 caller,
                 TaskAction::Update(Box::new(TaskUpdateRequest {
                     id: t.id.clone(),
-                    state: Some(TaskState::Green),
                     job_id: Some(17),
                     ..Default::default()
                 })),
@@ -2413,196 +1786,26 @@ fn task_update_job_is_refused_and_names_task_check() {
     }
     assert!(env.events.take().is_empty());
 
-    // Remote agent is REFUSED `--no-job`; remote Person CAN use `--no-job` with a note.
-    let agent_err = env
-        .run(
-            &remote,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                state: Some(TaskState::Green),
-                no_job: true,
-                note: "ran tests on laptop".into(),
-                ..Default::default()
-            })),
-        )
-        .unwrap_err();
-    assert!(
-        agent_err.to_string().contains("agent run --task"),
-        "agent --no-job err = {agent_err:#}"
-    );
-    let TaskReply::Item(green_remote) = env
-        .run(
-            &remote_person,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                state: Some(TaskState::Green),
-                no_job: true,
-                note: "ran tests on laptop".into(),
-                ..Default::default()
-            })),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(green_remote.state, TaskState::Green);
-}
-
-#[test]
-fn green_to_landed_requires_verified_host_land_check_and_head_ref() {
-    let env = TaskTestEnv::new("hub");
-    let c = lead("hub");
-    let legacy = TaskCaller::unverified("lead", None);
-
-    // Task in green with NO head ref.
-    let no_ref = env.create(&c, "No ref");
-    env.store
-        .mutate_task_item(&no_ref.id, None, |ctx| {
-            ctx.item.state = "green".into();
-            Ok(())
-        })
-        .unwrap();
-    let err = env
-        .run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: no_ref.id.clone(),
-                state: Some(TaskState::Landed),
-                land_check: Some(TaskLandCheck {
-                    published_line: "refs/remotes/origin/main".into(),
-                    published_tip: sha('b'),
-                    source_url: "github.com/example/rmuxai".into(),
+    // `--no-job` is gone in schema v3: an agent and a person are both refused,
+    // and the refusal names `agent run --task`.
+    for (label, caller) in [("agent", &remote), ("person", &remote_person)] {
+        let err = env
+            .run(
+                caller,
+                TaskAction::Update(Box::new(TaskUpdateRequest {
+                    id: t.id.clone(),
+                    no_job: true,
+                    note: "ran tests on laptop".into(),
                     ..Default::default()
-                }),
-                ..Default::default()
-            })),
-        )
-        .unwrap_err();
-    assert!(err.to_string().contains("head revision"), "{err:#}");
-
-    // Attach a head ref (which drops the unchecked green item back to review),
-    // then confirm green as a person so green_revision is recorded, and verify
-    // missing land_check, empty published_line, and legacy caller are all refused.
-    let TaskReply::Item(dropped) = env
-        .run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: no_ref.id.clone(),
-                source_ref: Some(TaskRefInput {
-                    source: "rmuxai".into(),
-                    line: "feat".into(),
-                    revision: sha('a'),
-                    subject: "change".into(),
-                    published: false,
-                    source_url: "github.com/example/rmuxai".into(),
-                }),
-                ..Default::default()
-            })),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(dropped.state, TaskState::Review);
-    env.run(
-        &person("hub", Some(AnswerProof::Person)),
-        TaskAction::Update(Box::new(TaskUpdateRequest {
-            id: no_ref.id.clone(),
-            state: Some(TaskState::Green),
-            no_job: true,
-            note: "confirmed".into(),
-            ..Default::default()
-        })),
-    )
-    .unwrap();
-    env.events.take();
-
-    assert!(
-        env.run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: no_ref.id.clone(),
-                state: Some(TaskState::Landed),
-                ..Default::default()
-            })),
-        )
-        .is_err()
-    );
-    assert!(
-        env.run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: no_ref.id.clone(),
-                state: Some(TaskState::Landed),
-                land_check: Some(TaskLandCheck {
-                    published_line: "   ".into(),
-                    published_tip: String::new(),
-                    source_url: "github.com/example/rmuxai".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })),
-        )
-        .is_err()
-    );
-    assert!(
-        env.run(
-            &legacy,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: no_ref.id.clone(),
-                state: Some(TaskState::Landed),
-                land_check: Some(TaskLandCheck {
-                    published_line: "refs/remotes/origin/main".into(),
-                    published_tip: sha('b'),
-                    source_url: "github.com/example/rmuxai".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })),
-        )
-        .is_err()
-    );
+                })),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("agent run --task"),
+            "{label} --no-job err = {err:#}"
+        );
+    }
     assert!(env.events.take().is_empty());
-
-    // Verified host + non-empty published_line + head ref succeeds.
-    let TaskReply::Item(landed) = env
-        .run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: no_ref.id.clone(),
-                state: Some(TaskState::Landed),
-                land_check: Some(TaskLandCheck {
-                    published_line: "refs/remotes/origin/main".into(),
-                    published_tip: sha('b'),
-                    source_url: "github.com/example/rmuxai".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(landed.state, TaskState::Landed);
-    let TaskReply::Detail(det) = env
-        .run(
-            &c,
-            TaskAction::Show {
-                id: no_ref.id.clone(),
-            },
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert!(det.refs[0].published);
-    let note = det.notes.last().unwrap();
-    assert_eq!(note.meta.get("checked_on"), Some(&serde_json::json!("hub")));
-    assert_eq!(
-        note.meta.get("published_line"),
-        Some(&serde_json::json!("refs/remotes/origin/main"))
-    );
 }
 
 #[test]
@@ -2678,194 +1881,6 @@ fn raised_floor_after_ask_enforced_at_answer() {
         panic!()
     };
     assert_eq!(ans.decision.status, DecisionStatus::Answered);
-}
-
-#[test]
-fn ready_queue_blocking_decision_emits_task_events() {
-    let env = TaskTestEnv::new("hub");
-    let c = lead("hub");
-    let t = env.create(&c, "Ready task");
-    env.events.take();
-
-    // Non-blocking decision on task emits only CHANGED_DECISIONS.
-    env.run(
-        &c,
-        TaskAction::DecideAsk(DecisionAskRequest {
-            item_id: t.id.clone(),
-            blocking: false,
-            question: "FYI?".into(),
-            ..Default::default()
-        }),
-    )
-    .unwrap();
-    let evs = env.events.take();
-    assert_eq!(evs.len(), 1);
-    assert_eq!(evs[0].what, CHANGED_DECISIONS);
-
-    // Blocking decision on open task emits CHANGED_DECISIONS AND CHANGED_TASKS(t.id).
-    let TaskReply::Decision(d_blk) = env
-        .run(
-            &c,
-            TaskAction::DecideAsk(DecisionAskRequest {
-                item_id: t.id.clone(),
-                blocking: true,
-                question: "Block ready queue?".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    let evs = env.events.take();
-    assert_eq!(evs.len(), 2);
-    assert_eq!(evs[0].what, CHANGED_DECISIONS);
-    assert_eq!(evs[0].id, d_blk.id);
-    assert_eq!(evs[1].what, CHANGED_TASKS);
-    assert_eq!(evs[1].id, t.id);
-
-    // Answering the blocking decision on the still-open (non-blocked) task emits
-    // both CHANGED_DECISIONS and CHANGED_TASKS(t.id) because task ready changed.
-    let TaskReply::DecisionAnswered(ans) = env
-        .run(
-            &person("hub", Some(AnswerProof::Person)),
-            TaskAction::DecideAnswer(DecisionAnswerRequest {
-                id: d_blk.id.clone(),
-                answer_verbatim: "Go ahead".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert!(ans.unblocked.is_empty());
-    let evs = env.events.take();
-    assert_eq!(evs.len(), 2);
-    assert_eq!(evs[0].what, CHANGED_DECISIONS);
-    assert_eq!(evs[0].id, d_blk.id);
-    assert_eq!(evs[1].what, CHANGED_TASKS);
-    assert_eq!(evs[1].id, t.id);
-}
-
-#[test]
-fn manual_block_vs_decision_block_auto_unblock() {
-    let env = TaskTestEnv::new("hub");
-    let c = lead("hub");
-    let p = person("hub", Some(AnswerProof::Person));
-
-    // Manual block (--reason only) + later blocking decision does NOT auto-unblock.
-    let manual = env.create(&c, "Manual hold");
-    let TaskReply::Blocked(b1) = env
-        .run(
-            &c,
-            TaskAction::Block(TaskBlockRequest {
-                id: manual.id.clone(),
-                reason: "waiting on hardware".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert!(!b1.blocked_by_decision);
-
-    let TaskReply::Blocked(b2) = env
-        .run(
-            &c,
-            TaskAction::Block(TaskBlockRequest {
-                id: manual.id.clone(),
-                ask: Some(DecisionAskRequest {
-                    question: "Also choose config?".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert!(!b2.blocked_by_decision);
-
-    let TaskReply::DecisionAnswered(ans_manual) = env
-        .run(
-            &p,
-            TaskAction::DecideAnswer(DecisionAnswerRequest {
-                id: b2.decision_id,
-                answer_verbatim: "Config A".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert!(ans_manual.unblocked.is_empty());
-    let TaskReply::Detail(det) = env
-        .run(
-            &c,
-            TaskAction::Show {
-                id: manual.id.clone(),
-            },
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(det.item.state, TaskState::Blocked);
-    assert!(!det.item.blocked_by_decision);
-
-    // Explicit unblock clears it.
-    let TaskReply::Item(unblocked) = env
-        .run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: manual.id.clone(),
-                unblock: true,
-                ..Default::default()
-            })),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(unblocked.state, TaskState::Open);
-
-    // Decision block (--ask) DOES auto-unblock when answered.
-    let dec_task = env.create(&c, "Decision hold");
-    let TaskReply::Blocked(b3) = env
-        .run(
-            &c,
-            TaskAction::Block(TaskBlockRequest {
-                id: dec_task.id.clone(),
-                ask: Some(DecisionAskRequest {
-                    question: "Ship?".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert!(b3.blocked_by_decision);
-    let TaskReply::DecisionAnswered(ans_dec) = env
-        .run(
-            &p,
-            TaskAction::DecideAnswer(DecisionAnswerRequest {
-                id: b3.decision_id,
-                answer_verbatim: "Ship it".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(ans_dec.unblocked, vec![dec_task.id.clone()]);
 }
 
 #[test]
@@ -3178,7 +2193,6 @@ fn relay_timestamp_single_line_fields_and_install_40_hex_validation() {
         &c,
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: t.id.clone(),
-            state: Some(TaskState::Review),
             source_ref: Some(TaskRefInput {
                 source: "rmuxai".into(),
                 line: "main".into(),
@@ -3191,25 +2205,16 @@ fn relay_timestamp_single_line_fields_and_install_40_hex_validation() {
     )
     .unwrap();
     env.run(
-        &person("hub", Some(AnswerProof::Person)),
-        TaskAction::Update(Box::new(TaskUpdateRequest {
-            id: t.id.clone(),
-            state: Some(TaskState::Green),
-            no_job: true,
-            note: "green".into(),
-            ..Default::default()
-        })),
-    )
-    .unwrap();
-    env.run(
         &c,
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: t.id.clone(),
-            state: Some(TaskState::Landed),
+            state: Some(TaskState::Done),
+            resolution: Some("landed on main".into()),
             land_check: Some(TaskLandCheck {
                 published_line: "origin/main".into(),
                 published_tip: sha('a'),
                 source_url: "github.com/example/rmuxai".into(),
+                landed_revision: sha('a'),
                 ..Default::default()
             }),
             ..Default::default()
@@ -3294,8 +2299,8 @@ fn relay_timestamp_single_line_fields_and_install_40_hex_validation() {
 }
 
 #[test]
-fn record_check_transitions_review_to_green_and_rejects_unverified_or_non_passing() {
-    // 0. With default empty `tasks.checks`, even a promoted clean exit-0 check cannot move green.
+fn record_check_stamps_check_rev_and_rejects_unverified_or_non_passing() {
+    // 0. With default empty `tasks.checks`, even a promoted clean exit-0 check cannot pass.
     let unreg_env = TaskTestEnv::new("hub");
     let c = lead("hub");
     let head_sha = sha('a');
@@ -3329,7 +2334,6 @@ fn record_check_transitions_review_to_green_and_rejects_unverified_or_non_passin
             &c,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: ut.id.clone(),
-                state: Some(TaskState::Review),
                 source_ref: Some(TaskRefInput {
                     source: "rmuxai".into(),
                     line: "feat".into(),
@@ -3365,8 +2369,9 @@ fn record_check_transitions_review_to_green_and_rejects_unverified_or_non_passin
     else {
         panic!()
     };
-    assert!(!unreg_rep.moved_to_green);
-    assert_eq!(unreg_rep.item.state, TaskState::Review);
+    assert!(!unreg_rep.passed);
+    assert_eq!(unreg_rep.item.state, TaskState::Active);
+    assert!(unreg_rep.item.check_rev.is_empty());
     assert!(
         unreg_rep.reason.contains("no registered check")
             && unreg_rep.reason.contains("agent run --promote")
@@ -3463,28 +2468,8 @@ fn record_check_transitions_review_to_green_and_rejects_unverified_or_non_passin
         .is_err()
     );
 
-    // 3. Item in `in_progress` (not `review`) records check note without moving state.
-    let TaskReply::CheckRecorded(rep) = env.run(&c, TaskAction::RecordCheck(base.clone())).unwrap()
-    else {
-        panic!()
-    };
-    assert!(!rep.moved_to_green);
-    assert_eq!(rep.item.state, TaskState::InProgress);
-    assert!(rep.reason.contains("not review"), "reason = {}", rep.reason);
-
-    // Move item to `review`.
-    env.run(
-        &c,
-        TaskAction::Update(Box::new(TaskUpdateRequest {
-            id: t.id.clone(),
-            state: Some(TaskState::Review),
-            ..Default::default()
-        })),
-    )
-    .unwrap();
-
-    // 4. Non-passing conditions (including plain script and wrong promoted script)
-    // each leave state in `review` and record a check note.
+    // 3. Non-passing conditions (including plain script and wrong promoted script)
+    // each leave the item active with no check badge and record a check note.
     let bad_cases = [
         (
             "plain_script_not_promoted",
@@ -3551,8 +2536,9 @@ fn record_check_transitions_review_to_green_and_rejects_unverified_or_non_passin
         else {
             panic!("{label}")
         };
-        assert!(!rep.moved_to_green, "{label} should not move to green");
-        assert_eq!(rep.item.state, TaskState::Review, "{label}");
+        assert!(!rep.passed, "{label} should not pass");
+        assert_eq!(rep.item.state, TaskState::Active, "{label}");
+        assert!(rep.item.check_rev.is_empty(), "{label}");
         assert!(
             rep.reason.contains(expect_sub),
             "{label}: reason = {:?}",
@@ -3560,17 +2546,19 @@ fn record_check_transitions_review_to_green_and_rejects_unverified_or_non_passin
         );
     }
 
-    // 5. Passing registered promoted check from verified remote host `laptop`
-    // moves `review -> green`, emits CHANGED_TASKS, and records `laptop:7`,
-    // promoted script name, and sha256 in the check note and meta.
+    // 4. Passing registered promoted check from verified remote host `laptop`
+    // stamps `check_rev` without moving the state, emits CHANGED_TASKS, and
+    // records `laptop:7`, promoted script name, and sha256 in the check note
+    // and meta.
     env.events.take();
     let remote = TaskCaller::local("laptop", "worker", None);
     let TaskReply::CheckRecorded(rep) = env.run(&remote, TaskAction::RecordCheck(base)).unwrap()
     else {
         panic!()
     };
-    assert!(rep.moved_to_green);
-    assert_eq!(rep.item.state, TaskState::Green);
+    assert!(rep.passed);
+    assert_eq!(rep.item.state, TaskState::Active);
+    assert_eq!(rep.item.check_rev, head_sha);
     assert!(rep.reason.is_empty());
     let evs = env.events.take();
     assert!(
@@ -3588,7 +2576,7 @@ fn record_check_transitions_review_to_green_and_rejects_unverified_or_non_passin
         last_note.body.contains("laptop:7")
             && last_note.body.contains("promoted rmuxai-check")
             && last_note.body.contains("cdcdcdcdcdcd")
-            && last_note.body.contains("review -> green"),
+            && last_note.body.contains("check passed"),
         "body = {:?}",
         last_note.body
     );
@@ -3611,443 +2599,6 @@ fn record_check_transitions_review_to_green_and_rejects_unverified_or_non_passin
 }
 
 #[test]
-fn no_job_green_requires_person_proof_and_refuses_agents_and_relays() {
-    let env = TaskTestEnv::new("hub");
-    let c = lead("hub");
-    let p = person("hub", Some(AnswerProof::Person));
-
-    let t = env.create(&c, "Manual green guard");
-    env.run(
-        &c,
-        TaskAction::Claim(TaskClaimRequest {
-            id: t.id.clone(),
-            ..Default::default()
-        }),
-    )
-    .unwrap();
-    env.run(
-        &c,
-        TaskAction::Update(Box::new(TaskUpdateRequest {
-            id: t.id.clone(),
-            state: Some(TaskState::Review),
-            ..Default::default()
-        })),
-    )
-    .unwrap();
-
-    let no_job_req = || {
-        TaskAction::Update(Box::new(TaskUpdateRequest {
-            id: t.id.clone(),
-            state: Some(TaskState::Green),
-            no_job: true,
-            note: "manual override".into(),
-            ..Default::default()
-        }))
-    };
-
-    // 1. Agent refused, telling it to run `agent run --task`.
-    let err = env.run(&c, no_job_req()).unwrap_err();
-    assert!(
-        err.to_string().contains("agent run --task"),
-        "agent err = {err:#}"
-    );
-
-    // 2. Relayed caller refused, telling it to run `agent run --task`.
-    let relayed = TaskCaller::local(
-        "hub",
-        "lead",
-        Some(AnswerProof::Relayed {
-            from_host: "phone".into(),
-            msg_ref: "hub:1".into(),
-            msg_created_at: agent_bus::time_now(),
-        }),
-    );
-    let err = env.run(&relayed, no_job_req()).unwrap_err();
-    assert!(
-        err.to_string().contains("agent run --task"),
-        "relayed err = {err:#}"
-    );
-    let relayed_empty_agent = TaskCaller::local(
-        "hub",
-        "",
-        Some(AnswerProof::Relayed {
-            from_host: "phone".into(),
-            msg_ref: "hub:1".into(),
-            msg_created_at: agent_bus::time_now(),
-        }),
-    );
-    let err = env.run(&relayed_empty_agent, no_job_req()).unwrap_err();
-    assert!(
-        err.to_string().contains("relayed proof"),
-        "relayed proof err = {err:#}"
-    );
-
-    // 3. Legacy unverified caller and proof-less person caller refused.
-    assert!(
-        env.run(
-            &TaskCaller::unverified("", Some(AnswerProof::Person)),
-            no_job_req()
-        )
-        .is_err()
-    );
-    assert!(
-        env.run(&TaskCaller::local("hub", "", None), no_job_req())
-            .is_err()
-    );
-
-    // 4. Interactive Person proof succeeds and records proof_kind.
-    let TaskReply::Item(green) = env.run(&p, no_job_req()).unwrap() else {
-        panic!()
-    };
-    assert_eq!(green.state, TaskState::Green);
-    let TaskReply::Detail(det) = env.run(&c, TaskAction::Show { id: t.id }).unwrap() else {
-        panic!()
-    };
-    let last_note = det.notes.last().unwrap();
-    assert_eq!(
-        last_note.meta.get("proof_kind"),
-        Some(&serde_json::json!("cli_unverified_person"))
-    );
-    assert_eq!(last_note.meta.get("no_job"), Some(&serde_json::json!(true)));
-}
-
-#[test]
-fn green_revision_invalidated_on_new_head_ref_and_enforced_at_landed() {
-    let env = TaskTestEnv::with_checks("hub", &[("rmuxai", "rmuxai-check")]);
-    let c = lead("hub");
-    let p = person("hub", Some(AnswerProof::Person));
-    let commit_x = sha('1');
-    let commit_y = sha('2');
-    let commit_z = sha('3');
-
-    let TaskReply::Item(t) = env
-        .run(
-            &c,
-            TaskAction::Create(TaskCreateRequest {
-                title: "Bind green to checked revision".into(),
-                source: "rmuxai".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    env.run(
-        &c,
-        TaskAction::Claim(TaskClaimRequest {
-            id: t.id.clone(),
-            ..Default::default()
-        }),
-    )
-    .unwrap();
-    env.run(
-        &c,
-        TaskAction::Update(Box::new(TaskUpdateRequest {
-            id: t.id.clone(),
-            state: Some(TaskState::Review),
-            source_ref: Some(TaskRefInput {
-                source: "rmuxai".into(),
-                line: "feat".into(),
-                revision: commit_x.clone(),
-                subject: "revision X".into(),
-                published: false,
-                source_url: "github.com/example/rmuxai".into(),
-            }),
-            ..Default::default()
-        })),
-    )
-    .unwrap();
-
-    // 1. Passing check on commit X moves review -> green and records green_revision = X.
-    let TaskReply::CheckRecorded(rep) = env
-        .run(
-            &c,
-            TaskAction::RecordCheck(TaskRecordCheckRequest {
-                item_id: t.id.clone(),
-                job_id: 1,
-                script: "rmuxai-check".into(),
-                promoted_script: "rmuxai-check".into(),
-                sha256: "aa".repeat(32),
-                cwd: "/var/tmp".into(),
-                source_dir: "/var/tmp/wt".into(),
-                source: "rmuxai".into(),
-                revision: commit_x.clone(),
-                local_changes: 0,
-                exit_code: Some(0),
-                not_run: false,
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert!(rep.moved_to_green);
-    assert_eq!(rep.item.state, TaskState::Green);
-    assert_eq!(rep.item.green_revision, commit_x);
-
-    // 2. Re-attaching the SAME revision X (e.g. published = true) stays green.
-    let TaskReply::Item(same) = env
-        .run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                source_ref: Some(TaskRefInput {
-                    source: "rmuxai".into(),
-                    line: "feat".into(),
-                    revision: commit_x.clone(),
-                    subject: "revision X".into(),
-                    published: true,
-                    source_url: "github.com/example/rmuxai".into(),
-                }),
-                ..Default::default()
-            })),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(same.state, TaskState::Green);
-    assert_eq!(same.green_revision, commit_x);
-
-    // 3. Trying to attach revision Y and land in ONE update while green is refused.
-    let land_err = env
-        .run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                state: Some(TaskState::Landed),
-                source_ref: Some(TaskRefInput {
-                    source: "rmuxai".into(),
-                    line: "feat".into(),
-                    revision: commit_y.clone(),
-                    subject: "revision Y".into(),
-                    published: true,
-                    source_url: "github.com/example/rmuxai".into(),
-                }),
-                land_check: Some(TaskLandCheck {
-                    published_line: "origin/main".into(),
-                    published_tip: commit_y.clone(),
-                    source_url: "github.com/example/rmuxai".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })),
-        )
-        .unwrap_err();
-    assert!(
-        land_err.to_string().contains("invalidating green"),
-        "err = {land_err:#}"
-    );
-
-    // 4. Attaching revision Y while green drops the task back to review and clears green_revision with a note.
-    let TaskReply::Item(dropped) = env
-        .run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                source_ref: Some(TaskRefInput {
-                    source: "rmuxai".into(),
-                    line: "feat".into(),
-                    revision: commit_y.clone(),
-                    subject: "revision Y".into(),
-                    published: true,
-                    source_url: "github.com/example/rmuxai".into(),
-                }),
-                ..Default::default()
-            })),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(dropped.state, TaskState::Review);
-    assert!(dropped.green_revision.is_empty());
-    let TaskReply::Detail(det) = env.run(&c, TaskAction::Show { id: t.id.clone() }).unwrap() else {
-        panic!()
-    };
-    assert!(
-        det.notes
-            .last()
-            .unwrap()
-            .body
-            .contains("returned to review"),
-        "notes = {:?}",
-        det.notes
-    );
-
-    // 5. Move back to green on Y, block (prev_state = green), then attach commit Z while blocked:
-    // prev_state must drop to `review`, green_revision cleared, and unblock restores `review` (not `green`).
-    let TaskReply::Item(green_y) = env
-        .run(
-            &p,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                state: Some(TaskState::Green),
-                no_job: true,
-                note: "person checked Y".into(),
-                ..Default::default()
-            })),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(green_y.state, TaskState::Green);
-    assert_eq!(green_y.green_revision, commit_y);
-
-    env.run(
-        &c,
-        TaskAction::Update(Box::new(TaskUpdateRequest {
-            id: t.id.clone(),
-            state: Some(TaskState::Blocked),
-            note: "waiting on review".into(),
-            ..Default::default()
-        })),
-    )
-    .unwrap();
-    let TaskReply::Item(still_blocked) = env
-        .run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                source_ref: Some(TaskRefInput {
-                    source: "rmuxai".into(),
-                    line: "feat".into(),
-                    revision: commit_z.clone(),
-                    subject: "revision Z".into(),
-                    published: true,
-                    source_url: "github.com/example/rmuxai".into(),
-                }),
-                ..Default::default()
-            })),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(still_blocked.state, TaskState::Blocked);
-    assert_eq!(still_blocked.prev_state, Some(TaskState::Review));
-    assert!(still_blocked.green_revision.is_empty());
-    let TaskReply::Detail(det_b) = env.run(&c, TaskAction::Show { id: t.id.clone() }).unwrap()
-    else {
-        panic!()
-    };
-    assert!(
-        det_b
-            .notes
-            .last()
-            .unwrap()
-            .body
-            .contains("prev_state green -> review"),
-        "blocked inv notes = {:?}",
-        det_b.notes
-    );
-
-    // Unblock restores `review`, never `green`.
-    let TaskReply::Item(unblocked) = env
-        .run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                unblock: true,
-                ..Default::default()
-            })),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(unblocked.state, TaskState::Review);
-
-    // 6. Check Z to green, verify green -> landed refuses when green_revision != head_ref,
-    // and succeeds when they match.
-    let TaskReply::CheckRecorded(chk_z) = env
-        .run(
-            &c,
-            TaskAction::RecordCheck(TaskRecordCheckRequest {
-                item_id: t.id.clone(),
-                job_id: 2,
-                script: "rmuxai-check".into(),
-                promoted_script: "rmuxai-check".into(),
-                sha256: "aa".repeat(32),
-                cwd: "/var/tmp".into(),
-                source_dir: "/var/tmp/wt".into(),
-                source: "rmuxai".into(),
-                revision: commit_z.clone(),
-                local_changes: 0,
-                exit_code: Some(0),
-                not_run: false,
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert!(chk_z.moved_to_green);
-    assert_eq!(chk_z.item.green_revision, commit_z);
-
-    env.store
-        .mutate_task_item(&t.id, None, |ctx| {
-            ctx.item.green_revision = commit_x.clone();
-            Ok(())
-        })
-        .unwrap();
-    let mismatch_err = env
-        .run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                state: Some(TaskState::Landed),
-                land_check: Some(TaskLandCheck {
-                    published_line: "origin/main".into(),
-                    published_tip: commit_z.clone(),
-                    source_url: "github.com/example/rmuxai".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })),
-        )
-        .unwrap_err();
-    assert!(
-        mismatch_err
-            .to_string()
-            .contains("does not match green_revision"),
-        "mismatch err = {mismatch_err:#}"
-    );
-
-    env.store
-        .mutate_task_item(&t.id, None, |ctx| {
-            ctx.item.green_revision = commit_z.clone();
-            Ok(())
-        })
-        .unwrap();
-    let TaskReply::Item(landed) = env
-        .run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                state: Some(TaskState::Landed),
-                land_check: Some(TaskLandCheck {
-                    published_line: "origin/main".into(),
-                    published_tip: commit_z.clone(),
-                    source_url: "github.com/example/rmuxai".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(landed.state, TaskState::Landed);
-    assert_eq!(landed.green_revision, commit_z);
-}
-
-#[test]
 fn record_check_requires_item_repo_and_only_matches_item_repo_head_ref() {
     let env = TaskTestEnv::with_checks(
         "hub",
@@ -4058,7 +2609,7 @@ fn record_check_requires_item_repo_and_only_matches_item_repo_head_ref() {
     let sha_b = sha('b');
     let sha_c = sha('c');
 
-    // 1. Task with empty `item.repo` cannot go green via check even with a head ref in a registered repo.
+    // 1. Task with empty `item.repo` cannot pass a check even with a head ref in a registered repo.
     let no_repo = env.create(&c, "No item repo");
     env.run(
         &c,
@@ -4072,7 +2623,6 @@ fn record_check_requires_item_repo_and_only_matches_item_repo_head_ref() {
         &c,
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: no_repo.id.clone(),
-            state: Some(TaskState::Review),
             source_ref: Some(TaskRefInput {
                 source: "rmuxai".into(),
                 line: "feat".into(),
@@ -4108,8 +2658,9 @@ fn record_check_requires_item_repo_and_only_matches_item_repo_head_ref() {
     else {
         panic!()
     };
-    assert!(!no_repo_rep.moved_to_green);
-    assert_eq!(no_repo_rep.item.state, TaskState::Review);
+    assert!(!no_repo_rep.passed);
+    assert_eq!(no_repo_rep.item.state, TaskState::Active);
+    assert!(no_repo_rep.item.check_rev.is_empty());
     assert!(
         no_repo_rep.reason.contains("task has no source set"),
         "reason = {}",
@@ -4117,7 +2668,7 @@ fn record_check_requires_item_repo_and_only_matches_item_repo_head_ref() {
     );
 
     // 2. Task with `item.repo = "rmuxai"` and ONLY a head ref for `"other-repo"`:
-    // running `other-check` on `other-repo` stays review and names expected vs seen repo.
+    // running `other-check` on `other-repo` does not pass and names expected vs seen repo.
     let TaskReply::Item(t) = env
         .run(
             &c,
@@ -4143,7 +2694,6 @@ fn record_check_requires_item_repo_and_only_matches_item_repo_head_ref() {
         &c,
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: t.id.clone(),
-            state: Some(TaskState::Review),
             source_ref: Some(TaskRefInput {
                 source: "other-repo".into(),
                 line: "feat".into(),
@@ -4179,8 +2729,9 @@ fn record_check_requires_item_repo_and_only_matches_item_repo_head_ref() {
     else {
         panic!()
     };
-    assert!(!other_rep.moved_to_green);
-    assert_eq!(other_rep.item.state, TaskState::Review);
+    assert!(!other_rep.passed);
+    assert_eq!(other_rep.item.state, TaskState::Active);
+    assert!(other_rep.item.check_rev.is_empty());
     assert!(
         other_rep.reason.contains("rmuxai") && other_rep.reason.contains("other-repo"),
         "expected both repos in reason, got: {}",
@@ -4229,7 +2780,7 @@ fn record_check_requires_item_repo_and_only_matches_item_repo_head_ref() {
     else {
         panic!()
     };
-    assert!(!third_rep.moved_to_green);
+    assert!(!third_rep.passed);
     assert!(
         third_rep.reason.contains("third-repo")
             && third_rep.reason.contains("rmuxai")
@@ -4238,7 +2789,7 @@ fn record_check_requires_item_repo_and_only_matches_item_repo_head_ref() {
         third_rep.reason
     );
 
-    // 4. Only `rmuxai-check` on `rmuxai`'s head ref `sha_a` moves the task green.
+    // 4. Only `rmuxai-check` on `rmuxai`'s head ref `sha_a` stamps the check badge.
     let TaskReply::CheckRecorded(ok_rep) = env
         .run(
             &c,
@@ -4262,9 +2813,9 @@ fn record_check_requires_item_repo_and_only_matches_item_repo_head_ref() {
     else {
         panic!()
     };
-    assert!(ok_rep.moved_to_green, "reason = {}", ok_rep.reason);
-    assert_eq!(ok_rep.item.state, TaskState::Green);
-    assert_eq!(ok_rep.item.green_revision, sha_a);
+    assert!(ok_rep.passed, "reason = {}", ok_rep.reason);
+    assert_eq!(ok_rep.item.state, TaskState::Active);
+    assert_eq!(ok_rep.item.check_rev, sha_a);
 }
 
 #[test]
@@ -4300,7 +2851,6 @@ fn record_check_enforces_pinned_sha256_when_configured() {
         &c,
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: t.id.clone(),
-            state: Some(TaskState::Review),
             source_ref: Some(TaskRefInput {
                 source: "rmuxai".into(),
                 line: "feat".into(),
@@ -4314,7 +2864,7 @@ fn record_check_enforces_pinned_sha256_when_configured() {
     )
     .unwrap();
 
-    // Wrong content sha256 with matching promoted script name stays review.
+    // Wrong content sha256 with matching promoted script name does not pass.
     let TaskReply::CheckRecorded(wrong) = env
         .run(
             &c,
@@ -4338,15 +2888,16 @@ fn record_check_enforces_pinned_sha256_when_configured() {
     else {
         panic!()
     };
-    assert!(!wrong.moved_to_green);
-    assert_eq!(wrong.item.state, TaskState::Review);
+    assert!(!wrong.passed);
+    assert_eq!(wrong.item.state, TaskState::Active);
+    assert!(wrong.item.check_rev.is_empty());
     assert!(
         wrong.reason.contains("pinned sha256"),
         "wrong sha reason = {}",
         wrong.reason
     );
 
-    // Exact pinned sha256 moves review -> green.
+    // Exact pinned sha256 stamps the check badge.
     let TaskReply::CheckRecorded(ok) = env
         .run(
             &c,
@@ -4370,9 +2921,9 @@ fn record_check_enforces_pinned_sha256_when_configured() {
     else {
         panic!()
     };
-    assert!(ok.moved_to_green, "reason = {}", ok.reason);
-    assert_eq!(ok.item.state, TaskState::Green);
-    assert_eq!(ok.item.green_revision, head);
+    assert!(ok.passed, "reason = {}", ok.reason);
+    assert_eq!(ok.item.state, TaskState::Active);
+    assert_eq!(ok.item.check_rev, head);
 }
 
 #[test]
@@ -4421,7 +2972,6 @@ fn task_config_checks_pin_rm_floors_remote_refusal_and_record_check() {
         &local,
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: t.id.clone(),
-            state: Some(TaskState::Review),
             source_ref: Some(TaskRefInput {
                 source: "rmuxai".into(),
                 line: "feat".into(),
@@ -4558,7 +3108,7 @@ fn task_config_checks_pin_rm_floors_remote_refusal_and_record_check() {
     };
     assert_eq!(cfg2.checks["rmuxai"].sha256, sha_good);
 
-    // RecordCheck enforces the pinned sha256 from `task_meta` (wrong sha stays review, good sha moves green).
+    // RecordCheck enforces the pinned sha256 from `task_meta` (wrong sha does not pass, good sha stamps the check badge).
     let TaskReply::CheckRecorded(wrong_rep) = env
         .run(
             &remote,
@@ -4582,7 +3132,7 @@ fn task_config_checks_pin_rm_floors_remote_refusal_and_record_check() {
     else {
         panic!()
     };
-    assert!(!wrong_rep.moved_to_green);
+    assert!(!wrong_rep.passed);
     assert!(
         wrong_rep.reason.contains("pinned sha256"),
         "reason = {}",
@@ -4612,9 +3162,9 @@ fn task_config_checks_pin_rm_floors_remote_refusal_and_record_check() {
     else {
         panic!()
     };
-    assert!(ok_rep.moved_to_green, "reason = {}", ok_rep.reason);
-    assert_eq!(ok_rep.item.state, TaskState::Green);
-    assert_eq!(ok_rep.item.green_revision, head);
+    assert!(ok_rep.passed, "reason = {}", ok_rep.reason);
+    assert_eq!(ok_rep.item.state, TaskState::Active);
+    assert_eq!(ok_rep.item.check_rev, head);
 
     // 5. Removing check clears it and subsequent removal errors.
     let TaskReply::Config(cfg3) = env
@@ -4739,7 +3289,7 @@ fn task_config_checks_pin_rm_floors_remote_refusal_and_record_check() {
 }
 
 #[test]
-fn v1_jsonl_import_upgrades_and_exports_v2_neutral_names() {
+fn v1_jsonl_import_is_refused_by_a_v3_store() {
     let env = TaskTestEnv::new("hub");
     let c = lead("hub");
     let rev = sha('a');
@@ -4817,304 +3367,24 @@ fn v1_jsonl_import_upgrades_and_exports_v2_neutral_names() {
     .join("\n")
         + "\n";
 
-    let TaskReply::Import(imp) = env
+    // A v3 store refuses a pre-v3 snapshot outright (its migration, not the
+    // import, converts old rows) and imports nothing.
+    let err = env
         .run(
             &c,
             TaskAction::Import(TaskImportRequest { jsonl: v1_jsonl }),
         )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(imp.items, 1);
-    assert_eq!(imp.refs, 1);
-    assert_eq!(imp.installs, 1);
-    assert_eq!(imp.artifacts, 2);
-
-    // Imported detail has every field translated to v2 neutral names.
-    let TaskReply::Detail(det) = env
-        .run(
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("cannot import a schema v1 task snapshot"),
+        "{err:#}"
+    );
+    assert!(
+        env.run(
             &c,
             TaskAction::Show {
                 id: "legacy-hub-t1".into(),
             },
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(det.item.source, "rmuxai");
-    assert_eq!(det.refs.len(), 1);
-    assert_eq!(det.refs[0].source, "rmuxai");
-    assert_eq!(det.refs[0].line, "feat/v1");
-    assert_eq!(det.refs[0].revision, rev);
-    assert!(det.refs[0].published);
-    assert_eq!(det.refs[0].source_url, "github.com/example/rmuxai");
-    assert_eq!(det.installs.len(), 1);
-    assert_eq!(det.installs[0].build_revision, build_rev);
-    let art_kinds: Vec<TaskArtifactKind> = det.artifacts.iter().map(|a| a.kind).collect();
-    assert!(art_kinds.contains(&TaskArtifactKind::Line));
-    assert!(art_kinds.contains(&TaskArtifactKind::Checkout));
-
-    // Re-export emits ONLY v2 schema and v2 neutral keys (never old v1 names).
-    let TaskReply::Export(exp) = env.run(&c, TaskAction::Export).unwrap() else {
-        panic!()
-    };
-    let mut saw_meta = false;
-    let mut saw_item = false;
-    let mut saw_ref = false;
-    let mut saw_install = false;
-    let mut saw_art_kinds = Vec::new();
-    for line in exp.jsonl.lines() {
-        let v: serde_json::Value = serde_json::from_str(line).unwrap();
-        match v["record"].as_str().unwrap() {
-            "meta" => {
-                saw_meta = true;
-                assert_eq!(v["schema_version"], agent_bus::TASK_SCHEMA_VERSION);
-            }
-            "item" => {
-                saw_item = true;
-                assert_eq!(v["source"], "rmuxai");
-                assert!(v.get("repo").is_none(), "v2 export leaked 'repo': {v}");
-            }
-            "ref" => {
-                saw_ref = true;
-                assert_eq!(v["source"], "rmuxai");
-                assert_eq!(v["line"], "feat/v1");
-                assert_eq!(v["revision"], rev);
-                assert_eq!(v["published"], true);
-                assert_eq!(v["source_url"], "github.com/example/rmuxai");
-                for old in [
-                    "repo",
-                    "branch",
-                    "commit_sha",
-                    "pushed_origin",
-                    "origin_url",
-                ] {
-                    assert!(v.get(old).is_none(), "v2 export leaked '{old}': {v}");
-                }
-            }
-            "install" => {
-                saw_install = true;
-                assert_eq!(v["build_revision"], build_rev);
-                assert!(
-                    v.get("build_commit").is_none(),
-                    "v2 export leaked 'build_commit': {v}"
-                );
-            }
-            "artifact" => {
-                let k = v["kind"].as_str().unwrap().to_string();
-                assert!(
-                    k == "line" || k == "checkout",
-                    "v2 artifact kind leaked legacy name: {v}"
-                );
-                saw_art_kinds.push(k);
-            }
-            _ => {}
-        }
-    }
-    assert!(saw_meta && saw_item && saw_ref && saw_install);
-    assert_eq!(saw_art_kinds.len(), 2);
-}
-
-#[test]
-fn no_ref_task_moves_through_all_non_evidence_states() {
-    let env = TaskTestEnv::new("hub");
-    let c = lead("hub");
-    let p = person("hub", Some(AnswerProof::Person));
-
-    let t = env.create(&c, "Docs and ops task with no source ref");
-    assert!(t.source.is_empty());
-    assert!(t.target_hosts.is_empty());
-
-    // open -> in_progress -> review -> blocked -> review -> done
-    env.run(
-        &c,
-        TaskAction::Claim(TaskClaimRequest {
-            id: t.id.clone(),
-            ..Default::default()
-        }),
-    )
-    .unwrap();
-    env.run(
-        &c,
-        TaskAction::Update(Box::new(TaskUpdateRequest {
-            id: t.id.clone(),
-            state: Some(TaskState::Review),
-            note: "ready for review".into(),
-            ..Default::default()
-        })),
-    )
-    .unwrap();
-    env.run(
-        &c,
-        TaskAction::Block(TaskBlockRequest {
-            id: t.id.clone(),
-            reason: "waiting on feedback".into(),
-            ..Default::default()
-        }),
-    )
-    .unwrap();
-    let TaskReply::Item(unblocked) = env
-        .run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                unblock: true,
-                ..Default::default()
-            })),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(unblocked.state, TaskState::Review);
-
-    // review -> done succeeds for a ref-less, target-less task via both Update and Done.
-    let TaskReply::Item(done_from_review) = env
-        .run(
-            &c,
-            TaskAction::Done(TaskDoneRequest {
-                id: t.id.clone(),
-                note: "accepted without code changes".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(done_from_review.state, TaskState::Done);
-
-    // done -> open -> cancelled -> open -> in_progress -> review -> green (person --no-job) -> done
-    env.run(
-        &c,
-        TaskAction::Update(Box::new(TaskUpdateRequest {
-            id: t.id.clone(),
-            state: Some(TaskState::Open),
-            note: "reopen to verify cancel and green paths".into(),
-            ..Default::default()
-        })),
-    )
-    .unwrap();
-    env.run(
-        &c,
-        TaskAction::Update(Box::new(TaskUpdateRequest {
-            id: t.id.clone(),
-            state: Some(TaskState::Cancelled),
-            ..Default::default()
-        })),
-    )
-    .unwrap();
-    env.run(
-        &c,
-        TaskAction::Update(Box::new(TaskUpdateRequest {
-            id: t.id.clone(),
-            state: Some(TaskState::Open),
-            note: "reopen from cancelled".into(),
-            ..Default::default()
-        })),
-    )
-    .unwrap();
-    env.run(
-        &c,
-        TaskAction::Claim(TaskClaimRequest {
-            id: t.id.clone(),
-            ..Default::default()
-        }),
-    )
-    .unwrap();
-    env.run(
-        &c,
-        TaskAction::Update(Box::new(TaskUpdateRequest {
-            id: t.id.clone(),
-            state: Some(TaskState::Review),
-            ..Default::default()
-        })),
-    )
-    .unwrap();
-    env.run(
-        &p,
-        TaskAction::Update(Box::new(TaskUpdateRequest {
-            id: t.id.clone(),
-            state: Some(TaskState::Green),
-            no_job: true,
-            note: "reviewed by person".into(),
-            ..Default::default()
-        })),
-    )
-    .unwrap();
-
-    // Evidence-gated green -> landed still refuses without a head revision ref.
-    assert!(
-        env.run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: t.id.clone(),
-                state: Some(TaskState::Landed),
-                land_check: Some(TaskLandCheck {
-                    published_line: "origin/main".into(),
-                    published_tip: sha('a'),
-                    source_url: "github.com/example/rmuxai".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })),
-        )
-        .is_err()
-    );
-
-    // green -> done succeeds directly for a ref-less, target-less task.
-    let TaskReply::Item(done_from_green) = env
-        .run(
-            &c,
-            TaskAction::Done(TaskDoneRequest {
-                id: t.id.clone(),
-                note: "completed from green".into(),
-                ..Default::default()
-            }),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(done_from_green.state, TaskState::Done);
-
-    // A task WITH a ref still cannot jump review -> done without --force-reason.
-    let coded = env.create(&c, "Task with ref");
-    env.run(
-        &c,
-        TaskAction::Claim(TaskClaimRequest {
-            id: coded.id.clone(),
-            ..Default::default()
-        }),
-    )
-    .unwrap();
-    env.run(
-        &c,
-        TaskAction::Update(Box::new(TaskUpdateRequest {
-            id: coded.id.clone(),
-            state: Some(TaskState::Review),
-            source_ref: Some(TaskRefInput {
-                source: "rmuxai".into(),
-                line: "feat".into(),
-                revision: sha('c'),
-                subject: "code change".into(),
-                published: false,
-                source_url: String::new(),
-            }),
-            ..Default::default()
-        })),
-    )
-    .unwrap();
-    assert!(
-        env.run(
-            &c,
-            TaskAction::Done(TaskDoneRequest {
-                id: coded.id.clone(),
-                note: "skipping land".into(),
-                ..Default::default()
-            }),
         )
         .is_err()
     );
@@ -5540,7 +3810,6 @@ fn config_sources_install_skips_and_installed_hosts_on_list() {
             &local,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: created.id.clone(),
-                state: Some(TaskState::Review),
                 source_ref: Some(TaskRefInput {
                     source: "rmuxai".into(),
                     line: "main".into(),
@@ -5558,23 +3827,13 @@ fn config_sources_install_skips_and_installed_hosts_on_list() {
             &local,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: created.id.clone(),
-                state: Some(TaskState::Green),
-                no_job: true,
-                note: "checked".into(),
-                ..Default::default()
-            })),
-        )
-        .unwrap();
-    let _ = env
-        .run(
-            &local,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: created.id.clone(),
-                state: Some(TaskState::Landed),
+                state: Some(TaskState::Done),
+                resolution: Some("landed on main".into()),
                 land_check: Some(TaskLandCheck {
                     published_line: "origin/main".into(),
                     published_tip: rev.clone(),
                     source_url: "github.com/example/rmuxai".into(),
+                    landed_revision: rev.clone(),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -5623,7 +3882,7 @@ fn config_sources_install_skips_and_installed_hosts_on_list() {
         Some("host laptop runs an older build without full build_revision")
     );
 
-    // Record install on hub: task stays landed, list exposes installed_hosts = ["hub"].
+    // Record install on hub: task stays done, list exposes installed_hosts = ["hub"].
     let _ = env
         .run(
             &watcher_caller,
@@ -5639,7 +3898,7 @@ fn config_sources_install_skips_and_installed_hosts_on_list() {
         .run(
             &local,
             TaskAction::List(TaskListRequest {
-                state: Some(TaskState::Landed),
+                state: Some(TaskState::Done),
                 ..Default::default()
             }),
         )
@@ -5650,7 +3909,8 @@ fn config_sources_install_skips_and_installed_hosts_on_list() {
     assert_eq!(landed_list.len(), 1);
     assert_eq!(landed_list[0].installed_hosts, vec!["hub".to_string()]);
 
-    // Recording laptop clears its skip reason and transitions landed -> installed.
+    // Recording laptop clears its skip reason; the item stays done (installs
+    // are a badge).
     let TaskReply::Item(installed_item) = env
         .run(
             &watcher_caller,
@@ -5665,7 +3925,11 @@ fn config_sources_install_skips_and_installed_hosts_on_list() {
     else {
         panic!();
     };
-    assert_eq!(installed_item.state, TaskState::Installed);
+    assert_eq!(installed_item.state, TaskState::Done);
+    assert_eq!(
+        installed_item.installed_hosts,
+        vec!["hub".to_string(), "laptop".to_string()]
+    );
     let TaskReply::Detail(det_done) = env
         .run(
             &local,
@@ -5706,7 +3970,7 @@ fn config_sources_install_skips_and_installed_hosts_on_list() {
 }
 
 #[test]
-fn landed_and_installed_refuse_ref_attach_reopen_clears_green_and_installs() {
+fn landed_and_installed_refuse_ref_attach_reopen_clears_landing_and_installs() {
     let env = TaskTestEnv::new("hub");
     let local = person("hub", Some(AnswerProof::Person));
     let worker = lead("hub");
@@ -5740,7 +4004,6 @@ fn landed_and_installed_refuse_ref_attach_reopen_clears_green_and_installs() {
         &local,
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: created.id.clone(),
-            state: Some(TaskState::Review),
             source_ref: Some(TaskRefInput {
                 source: "rmuxai".into(),
                 line: "main".into(),
@@ -5757,22 +4020,13 @@ fn landed_and_installed_refuse_ref_attach_reopen_clears_green_and_installs() {
         &local,
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: created.id.clone(),
-            state: Some(TaskState::Green),
-            no_job: true,
-            note: "verified".into(),
-            ..Default::default()
-        })),
-    )
-    .unwrap();
-    env.run(
-        &local,
-        TaskAction::Update(Box::new(TaskUpdateRequest {
-            id: created.id.clone(),
-            state: Some(TaskState::Landed),
+            state: Some(TaskState::Done),
+            resolution: Some("landed the real fix".into()),
             land_check: Some(TaskLandCheck {
                 published_line: "origin/main".into(),
                 published_tip: rev_green.clone(),
                 source_url: "github.com/example/rmuxai".into(),
+                landed_revision: rev_green.clone(),
                 ..Default::default()
             }),
             ..Default::default()
@@ -5780,7 +4034,7 @@ fn landed_and_installed_refuse_ref_attach_reopen_clears_green_and_installs() {
     )
     .unwrap();
 
-    // Attaching an older ref while `landed` is refused, telling caller to reopen.
+    // Attaching an older ref while done is refused, telling caller to reopen.
     let err = env
         .run(
             &worker,
@@ -5799,11 +4053,11 @@ fn landed_and_installed_refuse_ref_attach_reopen_clears_green_and_installs() {
         )
         .unwrap_err();
     assert!(
-        err.to_string().contains("--state in_progress"),
+        err.to_string().contains("reopen it") && err.to_string().contains("--state open"),
         "expected reopen hint on landed ref attach, got {err:#}"
     );
 
-    // Record installs to move `landed -> installed`.
+    // Record installs (a badge: the item stays done).
     for host in ["hub", "laptop"] {
         env.run(
             &local,
@@ -5817,7 +4071,7 @@ fn landed_and_installed_refuse_ref_attach_reopen_clears_green_and_installs() {
         .unwrap();
     }
 
-    // Attaching a ref while `installed` is ALSO refused.
+    // Attaching a ref while done with installs is ALSO refused.
     let err_inst = env
         .run(
             &worker,
@@ -5836,17 +4090,18 @@ fn landed_and_installed_refuse_ref_attach_reopen_clears_green_and_installs() {
         )
         .unwrap_err();
     assert!(
-        err_inst.to_string().contains("--state in_progress"),
+        err_inst.to_string().contains("reopen it") && err_inst.to_string().contains("--state open"),
         "expected reopen hint on installed ref attach, got {err_inst:#}"
     );
 
-    // Reopening `installed -> in_progress` clears `green_revision` and all recorded installs with a note.
+    // Reopening `done -> open` clears the resolution, outcome, `landed_rev`
+    // and all recorded installs, keeping them in the transition note's meta.
     let TaskReply::Item(reopened) = env
         .run(
             &local,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: created.id.clone(),
-                state: Some(TaskState::InProgress),
+                state: Some(TaskState::Open),
                 note: "needs follow-up".into(),
                 ..Default::default()
             })),
@@ -5855,8 +4110,10 @@ fn landed_and_installed_refuse_ref_attach_reopen_clears_green_and_installs() {
     else {
         panic!();
     };
-    assert_eq!(reopened.state, TaskState::InProgress);
-    assert!(reopened.green_revision.is_empty());
+    assert_eq!(reopened.state, TaskState::Open);
+    assert!(reopened.landed_rev.is_empty());
+    assert!(reopened.resolution.is_empty());
+    assert_eq!(reopened.outcome, None);
     assert!(reopened.installed_hosts.is_empty());
     let TaskReply::Detail(det) = env
         .run(
@@ -5870,12 +4127,19 @@ fn landed_and_installed_refuse_ref_attach_reopen_clears_green_and_installs() {
         panic!();
     };
     assert!(det.installs.is_empty());
-    assert!(
-        det.notes
-            .last()
-            .unwrap()
-            .body
-            .contains("cleared green_revision and 2 recorded install(s)")
+    let reopen_note = det.notes.last().unwrap();
+    assert_eq!(reopen_note.body, "needs follow-up");
+    assert_eq!(
+        reopen_note.meta.get("cleared_landed_rev"),
+        Some(&serde_json::json!(rev_green))
+    );
+    assert_eq!(
+        reopen_note.meta.get("cleared_installs"),
+        Some(&serde_json::json!(2))
+    );
+    assert_eq!(
+        reopen_note.meta.get("cleared_resolution"),
+        Some(&serde_json::json!("landed the real fix"))
     );
 }
 
@@ -5884,7 +4148,7 @@ fn land_check_requires_matching_non_empty_source_url() {
     let env = TaskTestEnv::new("hub");
     let local = person("hub", Some(AnswerProof::Person));
 
-    let make_green = |source_url: &str| -> String {
+    let make_active = |source_url: &str| -> String {
         let TaskReply::Item(created) = env
             .run(
                 &local,
@@ -5911,7 +4175,6 @@ fn land_check_requires_matching_non_empty_source_url() {
             &local,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: created.id.clone(),
-                state: Some(TaskState::Review),
                 source_ref: Some(TaskRefInput {
                     source: "rmuxai".into(),
                     line: "main".into(),
@@ -5924,103 +4187,50 @@ fn land_check_requires_matching_non_empty_source_url() {
             })),
         )
         .unwrap();
+        created.id
+    };
+    let land = |id: &str, source_url: &str| -> Result<TaskReply> {
         env.run(
             &local,
             TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: created.id.clone(),
-                state: Some(TaskState::Green),
-                no_job: true,
-                note: "ok".into(),
+                id: id.into(),
+                state: Some(TaskState::Done),
+                resolution: Some("landed on main".into()),
+                land_check: Some(TaskLandCheck {
+                    published_line: "origin/main".into(),
+                    published_tip: sha('a'),
+                    source_url: source_url.into(),
+                    landed_revision: sha('a'),
+                    ..Default::default()
+                }),
                 ..Default::default()
             })),
         )
-        .unwrap();
-        created.id
     };
 
     // 1. Empty head ref source_url is refused.
-    let id_no_ref_url = make_green("");
-    let err1 = env
-        .run(
-            &local,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: id_no_ref_url,
-                state: Some(TaskState::Landed),
-                land_check: Some(TaskLandCheck {
-                    published_line: "origin/main".into(),
-                    published_tip: sha('a'),
-                    source_url: "github.com/example/rmuxai".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })),
-        )
-        .unwrap_err();
+    let id_no_ref_url = make_active("");
+    let err1 = land(&id_no_ref_url, "github.com/example/rmuxai").unwrap_err();
     assert!(err1.to_string().contains("has no source_url"), "{err1:#}");
 
     // 2. Empty land_check source_url is refused.
-    let id_with_url = make_green("github.com/example/rmuxai");
-    let err2 = env
-        .run(
-            &local,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: id_with_url.clone(),
-                state: Some(TaskState::Landed),
-                land_check: Some(TaskLandCheck {
-                    published_line: "origin/main".into(),
-                    published_tip: sha('a'),
-                    source_url: String::new(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })),
-        )
-        .unwrap_err();
+    let id_with_url = make_active("github.com/example/rmuxai");
+    let err2 = land(&id_with_url, "").unwrap_err();
     assert!(
         err2.to_string().contains("non-empty source_url"),
         "{err2:#}"
     );
 
     // 3. Mismatched land_check source_url is refused.
-    let err3 = env
-        .run(
-            &local,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: id_with_url.clone(),
-                state: Some(TaskState::Landed),
-                land_check: Some(TaskLandCheck {
-                    published_line: "origin/main".into(),
-                    published_tip: sha('a'),
-                    source_url: "github.com/attacker/fork".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })),
-        )
-        .unwrap_err();
+    let err3 = land(&id_with_url, "github.com/attacker/fork").unwrap_err();
     assert!(err3.to_string().contains("does not match"), "{err3:#}");
 
     // 4. Matching source_url succeeds and records source_url in the transition note.
-    let TaskReply::Item(landed) = env
-        .run(
-            &local,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: id_with_url.clone(),
-                state: Some(TaskState::Landed),
-                land_check: Some(TaskLandCheck {
-                    published_line: "origin/main".into(),
-                    published_tip: sha('a'),
-                    source_url: "github.com/example/rmuxai".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })),
-        )
-        .unwrap()
-    else {
+    let TaskReply::Item(landed) = land(&id_with_url, "github.com/example/rmuxai").unwrap() else {
         panic!();
     };
-    assert_eq!(landed.state, TaskState::Landed);
+    assert_eq!(landed.state, TaskState::Done);
+    assert_eq!(landed.landed_rev, sha('a'));
     let TaskReply::Detail(det) = env
         .run(&local, TaskAction::Show { id: id_with_url })
         .unwrap()
@@ -6078,7 +4288,6 @@ fn record_install_enforces_source_caller_host_and_store_checkout_containment() {
         &local,
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: created.id.clone(),
-            state: Some(TaskState::Review),
             source_ref: Some(TaskRefInput {
                 source: "rmuxai".into(),
                 line: "main".into(),
@@ -6091,26 +4300,35 @@ fn record_install_enforces_source_caller_host_and_store_checkout_containment() {
         })),
     )
     .unwrap();
+
+    // 0. An install on a task that has not landed is refused.
+    let not_landed_err = env
+        .run(
+            &laptop_caller,
+            TaskAction::RecordInstall(TaskRecordInstallRequest {
+                item_id: created.id.clone(),
+                host: "laptop".into(),
+                build_revision: rev_new.clone(),
+                source: TaskInstallSource::Manual,
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        not_landed_err.to_string().contains("without a landing"),
+        "expected not-landed refusal, got {not_landed_err:#}"
+    );
+
     env.run(
         &local,
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: created.id.clone(),
-            state: Some(TaskState::Green),
-            no_job: true,
-            note: "ok".into(),
-            ..Default::default()
-        })),
-    )
-    .unwrap();
-    env.run(
-        &local,
-        TaskAction::Update(Box::new(TaskUpdateRequest {
-            id: created.id.clone(),
-            state: Some(TaskState::Landed),
+            state: Some(TaskState::Done),
+            resolution: Some("landed v2".into()),
             land_check: Some(TaskLandCheck {
                 published_line: "origin/main".into(),
                 published_tip: rev_task.clone(),
                 source_url: "github.com/example/rmuxai".into(),
+                landed_revision: rev_task.clone(),
                 ..Default::default()
             }),
             ..Default::default()
@@ -6201,7 +4419,8 @@ fn record_install_enforces_source_caller_host_and_store_checkout_containment() {
     else {
         panic!();
     };
-    assert_eq!(det.item.state, TaskState::Installed);
+    assert_eq!(det.item.state, TaskState::Done);
+    assert_eq!(det.installs.len(), 3);
     let src_of = |h: &str| det.installs.iter().find(|i| i.host == h).unwrap().source;
     assert_eq!(src_of("laptop"), TaskInstallSource::Manual);
     assert_eq!(src_of("hub"), TaskInstallSource::FleetBuild);
@@ -6241,7 +4460,6 @@ fn landed_target_hosts_edit_agent_removes_with_note_person_without_and_notes_bot
         &local_person,
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: created.id.clone(),
-            state: Some(TaskState::Review),
             source_ref: Some(TaskRefInput {
                 source: "rmuxai".into(),
                 line: "main".into(),
@@ -6258,22 +4476,13 @@ fn landed_target_hosts_edit_agent_removes_with_note_person_without_and_notes_bot
         &local_person,
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: created.id.clone(),
-            state: Some(TaskState::Green),
-            no_job: true,
-            note: "ok".into(),
-            ..Default::default()
-        })),
-    )
-    .unwrap();
-    env.run(
-        &local_person,
-        TaskAction::Update(Box::new(TaskUpdateRequest {
-            id: created.id.clone(),
-            state: Some(TaskState::Landed),
+            state: Some(TaskState::Done),
+            resolution: Some("landed on main".into()),
             land_check: Some(TaskLandCheck {
                 published_line: "origin/main".into(),
                 published_tip: sha('a'),
                 source_url: "github.com/example/rmuxai".into(),
+                landed_revision: sha('a'),
                 ..Default::default()
             }),
             ..Default::default()
@@ -6968,7 +5177,6 @@ fn config_check_script_fetches_pinned_and_refuses_unpinned_or_tampered() {
 fn landed_revision_validation_reopen_clear_and_export_import_roundtrip() {
     let env = TaskTestEnv::new("hub");
     let c = TaskCaller::local("hub", "lead", None);
-    let p = person("hub", Some(AnswerProof::Person));
 
     let TaskReply::Item(created) = env
         .run(
@@ -6996,7 +5204,6 @@ fn landed_revision_validation_reopen_clear_and_export_import_roundtrip() {
         &c,
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: created.id.clone(),
-            state: Some(TaskState::Review),
             source_ref: Some(TaskRefInput {
                 source: "rmuxai".into(),
                 line: "feat".into(),
@@ -7009,17 +5216,6 @@ fn landed_revision_validation_reopen_clear_and_export_import_roundtrip() {
         })),
     )
     .unwrap();
-    env.run(
-        &p,
-        TaskAction::Update(Box::new(TaskUpdateRequest {
-            id: created.id.clone(),
-            state: Some(TaskState::Green),
-            no_job: true,
-            note: "verified".into(),
-            ..Default::default()
-        })),
-    )
-    .unwrap();
 
     // 1. Invalid match_kind refused.
     let err = env
@@ -7027,7 +5223,8 @@ fn landed_revision_validation_reopen_clear_and_export_import_roundtrip() {
             &c,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: created.id.clone(),
-                state: Some(TaskState::Landed),
+                state: Some(TaskState::Done),
+                resolution: Some("cherry-picked".into()),
                 land_check: Some(TaskLandCheck {
                     published_line: "origin/main".into(),
                     published_tip: sha('b'),
@@ -7046,13 +5243,14 @@ fn landed_revision_validation_reopen_clear_and_export_import_roundtrip() {
         "{err:#}"
     );
 
-    // 2. Non-contained match_kind without landed_revision refused.
+    // 2. A landing without landed_revision is refused.
     let err = env
         .run(
             &c,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: created.id.clone(),
-                state: Some(TaskState::Landed),
+                state: Some(TaskState::Done),
+                resolution: Some("cherry-picked".into()),
                 land_check: Some(TaskLandCheck {
                     published_line: "origin/main".into(),
                     published_tip: sha('b'),
@@ -7071,13 +5269,13 @@ fn landed_revision_validation_reopen_clear_and_export_import_roundtrip() {
         "{err:#}"
     );
 
-    // 3. Explicit match_kind without note refused.
+    // 3. A landing without a resolution (the task has none) is refused.
     let err = env
         .run(
             &c,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: created.id.clone(),
-                state: Some(TaskState::Landed),
+                state: Some(TaskState::Done),
                 land_check: Some(TaskLandCheck {
                     published_line: "origin/main".into(),
                     published_tip: sha('b'),
@@ -7087,19 +5285,24 @@ fn landed_revision_validation_reopen_clear_and_export_import_roundtrip() {
                     check_job_id: Some(7),
                     ..Default::default()
                 }),
+                note: "conflict-resolved cherry-pick".into(),
                 ..Default::default()
             })),
         )
         .unwrap_err();
-    assert!(format!("{err:#}").contains("non-empty --note"), "{err:#}");
+    assert!(
+        format!("{err:#}").contains("done needs a resolution"),
+        "{err:#}"
+    );
 
-    // 4. check_job_id on non-explicit refused, and <=0 refused.
+    // 4. check_job_id on non-explicit refused.
     let err = env
         .run(
             &c,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: created.id.clone(),
-                state: Some(TaskState::Landed),
+                state: Some(TaskState::Done),
+                resolution: Some("cherry-picked".into()),
                 land_check: Some(TaskLandCheck {
                     published_line: "origin/main".into(),
                     published_tip: sha('b'),
@@ -7118,14 +5321,15 @@ fn landed_revision_validation_reopen_clear_and_export_import_roundtrip() {
         "{err:#}"
     );
 
-    // 5. Explicit --landed-via with note and check_job_id succeeds, sets landed_revision,
+    // 5. Explicit --landed-via with note and check_job_id succeeds, sets landed_rev,
     //    and records metadata in the transition note.
     let TaskReply::Item(landed) = env
         .run(
             &c,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: created.id.clone(),
-                state: Some(TaskState::Landed),
+                state: Some(TaskState::Done),
+                resolution: Some("cherry-picked onto main".into()),
                 land_check: Some(TaskLandCheck {
                     published_line: "origin/main".into(),
                     published_tip: sha('c'),
@@ -7143,9 +5347,12 @@ fn landed_revision_validation_reopen_clear_and_export_import_roundtrip() {
     else {
         panic!()
     };
-    assert_eq!(landed.state, TaskState::Landed);
-    assert_eq!(landed.green_revision, sha('a'));
-    assert_eq!(landed.landed_revision, sha('b'));
+    assert_eq!(landed.state, TaskState::Done);
+    // No check was recorded: the badge stays empty and the landing notes check: none.
+    assert!(landed.check_rev.is_empty());
+    assert_eq!(landed.landed_rev, sha('b'));
+    assert_eq!(landed.outcome, Some(agent_bus::TaskOutcome::Commit));
+    assert_eq!(landed.resolution, "cherry-picked onto main");
 
     let TaskReply::Detail(det) = env
         .run(
@@ -7171,12 +5378,16 @@ fn landed_revision_validation_reopen_clear_and_export_import_roundtrip() {
         trans.body
     );
     assert_eq!(trans.meta.get("match_kind").unwrap(), "explicit");
-    assert_eq!(trans.meta.get("landed_revision").unwrap(), &sha('b'));
+    assert_eq!(trans.meta.get("landed_rev").unwrap(), &sha('b'));
     assert_eq!(trans.meta.get("check_job_id").unwrap(), 99);
+    assert_eq!(trans.meta.get("check").unwrap(), "none");
 
     // 5b. Sending land_check / --landed-via on an already-landed task (whether
-    //     state=Some(Landed) or state=None) must be refused loudly, never a no-op.
-    for req_state in [Some(TaskState::Landed), None] {
+    //     state=Some(Done) or state=None) must be refused loudly, never a no-op.
+    for (req_state, expect) in [
+        (Some(TaskState::Done), "is already done"),
+        (None, "pass it with state done"),
+    ] {
         let already_err = env
             .run(
                 &c,
@@ -7198,12 +5409,12 @@ fn landed_revision_validation_reopen_clear_and_export_import_roundtrip() {
             )
             .unwrap_err();
         assert!(
-            format!("{already_err:#}").contains("requires a green -> landed transition"),
+            format!("{already_err:#}").contains(expect),
             "req_state={req_state:?}: {already_err:#}"
         );
     }
 
-    // 6. Export/import round-trip preserves landed_revision.
+    // 6. Export/import round-trip preserves landed_rev.
     let TaskReply::Export(exp) = env.run(&c, TaskAction::Export).unwrap() else {
         panic!()
     };
@@ -7224,15 +5435,29 @@ fn landed_revision_validation_reopen_clear_and_export_import_roundtrip() {
     else {
         panic!()
     };
-    assert_eq!(det2.item.landed_revision, sha('b'));
+    assert_eq!(det2.item.landed_rev, sha('b'));
+    assert_eq!(det2.item.state, TaskState::Done);
 
-    // 7. Reopening landed -> in_progress clears both green_revision and landed_revision.
+    // 7. Reopening done -> open needs a note, and clears landed_rev and the
+    //    resolution.
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: created.id.clone(),
+                state: Some(TaskState::Open),
+                ..Default::default()
+            })),
+        )
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("needs a note"), "{err:#}");
     let TaskReply::Item(reopened) = env
         .run(
             &c,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: created.id.clone(),
-                state: Some(TaskState::InProgress),
+                state: Some(TaskState::Open),
+                note: "the cherry-pick was reverted".into(),
                 ..Default::default()
             })),
         )
@@ -7240,9 +5465,9 @@ fn landed_revision_validation_reopen_clear_and_export_import_roundtrip() {
     else {
         panic!()
     };
-    assert_eq!(reopened.state, TaskState::InProgress);
-    assert!(reopened.green_revision.is_empty());
-    assert!(reopened.landed_revision.is_empty());
+    assert_eq!(reopened.state, TaskState::Open);
+    assert!(reopened.landed_rev.is_empty());
+    assert!(reopened.resolution.is_empty());
 }
 
 #[test]
@@ -7311,28 +5536,29 @@ fn batch_record_check_batch_update_and_batch_land_match() {
 
     let parent = mk_task("Batch parent", "");
     let child_ready = mk_task("Child ready", &parent.id);
-    let child_late = mk_task("Child late (in_progress)", &parent.id);
+    let child_late = mk_task("Child late (open)", &parent.id);
     let child_unmerged = mk_task("Child unmerged", &parent.id);
 
-    for (t, rev, state) in [
-        (&parent, &rev_batch, TaskState::Review),
-        (&child_ready, &rev_c1, TaskState::Review),
-        (&child_late, &rev_c2, TaskState::InProgress),
-        (&child_unmerged, &rev_unmerged, TaskState::Review),
+    for (t, rev, claim) in [
+        (&parent, &rev_batch, true),
+        (&child_ready, &rev_c1, true),
+        (&child_late, &rev_c2, false),
+        (&child_unmerged, &rev_unmerged, true),
     ] {
-        env.run(
-            &c,
-            TaskAction::Claim(TaskClaimRequest {
-                id: t.id.clone(),
-                ..Default::default()
-            }),
-        )
-        .unwrap();
+        if claim {
+            env.run(
+                &c,
+                TaskAction::Claim(TaskClaimRequest {
+                    id: t.id.clone(),
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+        }
         env.run(
             &c,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: t.id.clone(),
-                state: (state != TaskState::InProgress).then_some(state),
                 source_ref: Some(TaskRefInput {
                     source: "rmuxai".into(),
                     line: "batch".into(),
@@ -7347,9 +5573,10 @@ fn batch_record_check_batch_update_and_batch_land_match() {
         .unwrap();
     }
 
-    // 1. Passing recorded check on PARENT moves PARENT + ancestor review child
-    //    `child_ready` to green, while skipping `child_late` (not review) and
-    //    `child_unmerged` (not an ancestor).
+    // 1. Passing recorded check on PARENT stamps the check badge on PARENT and
+    //    on the ancestor children `child_ready` (active) and `child_late`
+    //    (open), never moving a state, while skipping `child_unmerged` (not an
+    //    ancestor).
     env.events.take();
     let TaskReply::CheckRecorded(chk) = env
         .run(
@@ -7374,20 +5601,25 @@ fn batch_record_check_batch_update_and_batch_land_match() {
     else {
         panic!()
     };
-    assert!(chk.moved_to_green, "reason = {}", chk.reason);
-    assert_eq!(chk.item.state, TaskState::Green);
-    assert_eq!(chk.item.green_revision, rev_batch);
-    assert_eq!(chk.batch_greened.len(), 1, "{:?}", chk.batch_greened);
-    assert_eq!(chk.batch_greened[0].id, child_ready.id);
-    assert_eq!(chk.batch_greened[0].revision, rev_c1);
-    assert_eq!(chk.batch_skipped.len(), 2, "{:?}", chk.batch_skipped);
+    assert!(chk.passed, "reason = {}", chk.reason);
+    assert_eq!(chk.item.state, TaskState::Active);
+    assert_eq!(chk.item.check_rev, rev_batch);
+    assert_eq!(chk.batch_checked.len(), 2, "{:?}", chk.batch_checked);
     assert!(
-        chk.batch_skipped
+        chk.batch_checked
             .iter()
-            .any(|s| s.id == child_late.id && s.reason.contains("not review")),
+            .any(|g| g.id == child_ready.id && g.revision == rev_c1),
         "{:?}",
-        chk.batch_skipped
+        chk.batch_checked
     );
+    assert!(
+        chk.batch_checked
+            .iter()
+            .any(|g| g.id == child_late.id && g.revision == rev_c2),
+        "{:?}",
+        chk.batch_checked
+    );
+    assert_eq!(chk.batch_skipped.len(), 1, "{:?}", chk.batch_skipped);
     assert!(
         chk.batch_skipped
             .iter()
@@ -7408,75 +5640,27 @@ fn batch_record_check_batch_update_and_batch_land_match() {
     else {
         panic!()
     };
-    assert_eq!(ready_det.item.state, TaskState::Green);
-    assert_eq!(ready_det.item.green_revision, rev_c1);
+    assert_eq!(ready_det.item.state, TaskState::Active);
+    assert_eq!(ready_det.item.check_rev, rev_c1);
     let check_note = ready_det
         .notes
         .iter()
         .rev()
         .find(|n| n.kind == TaskNoteKind::Check)
-        .expect("check note on greened batch child");
+        .expect("check note on checked batch child");
     assert_eq!(check_note.meta.get("batch_parent").unwrap(), &parent.id);
     assert_eq!(check_note.meta.get("job_ref").unwrap(), "hub:77");
     assert!(check_note.body.contains("hub:77"), "{}", check_note.body);
 
-    // 2. Late child moves to review, then `--batch PARENT` moves it to green
-    //    citing hub:77; non-ancestor `child_unmerged` is refused.
-    env.run(
-        &c,
-        TaskAction::Update(Box::new(TaskUpdateRequest {
-            id: child_late.id.clone(),
-            state: Some(TaskState::Review),
-            ..Default::default()
-        })),
-    )
-    .unwrap();
-    let TaskReply::Item(late_green) = env
-        .run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: child_late.id.clone(),
-                state: Some(TaskState::Green),
-                batch_parent: Some(agent_bus::BatchGreenProof {
-                    parent_id: parent.id.clone(),
-                    parent_revision: rev_batch.clone(),
-                    source_url: "github.com/example/rmuxai".into(),
-                }),
-                ..Default::default()
-            })),
-        )
-        .unwrap()
-    else {
-        panic!()
-    };
-    assert_eq!(late_green.state, TaskState::Green);
-    assert_eq!(late_green.green_revision, rev_c2);
-
-    let err = env
-        .run(
-            &c,
-            TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: child_unmerged.id.clone(),
-                state: Some(TaskState::Green),
-                batch_parent: Some(agent_bus::BatchGreenProof {
-                    parent_id: parent.id.clone(),
-                    parent_revision: rev_batch.clone(),
-                    source_url: "github.com/example/rmuxai".into(),
-                }),
-                ..Default::default()
-            })),
-        )
-        .unwrap_err();
-    assert!(format!("{err:#}").contains("not an ancestor"), "{err:#}");
-
-    // 3. LAND_MATCH_BATCH requires parent to be landed first, and propagates
-    //    parent's rewritten landed_revision onto the child.
+    // 2. LAND_MATCH_BATCH requires parent to be landed first, and propagates
+    //    parent's rewritten landed_rev onto the child.
     let err = env
         .run(
             &c,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: child_ready.id.clone(),
-                state: Some(TaskState::Landed),
+                state: Some(TaskState::Done),
+                resolution: Some("landed with the batch".into()),
                 land_check: Some(TaskLandCheck {
                     published_line: "origin/main".into(),
                     published_tip: sha('f'),
@@ -7490,17 +5674,15 @@ fn batch_record_check_batch_update_and_batch_land_match() {
             })),
         )
         .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("expected landed or installed"),
-        "{err:#}"
-    );
+    assert!(format!("{err:#}").contains("without a landing"), "{err:#}");
 
     // Land parent as a squash commit `sha('f')`, then land child_ready via batch.
     env.run(
         &c,
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: parent.id.clone(),
-            state: Some(TaskState::Landed),
+            state: Some(TaskState::Done),
+            resolution: Some("batch squashed onto main".into()),
             land_check: Some(TaskLandCheck {
                 published_line: "origin/main".into(),
                 published_tip: sha('f'),
@@ -7518,7 +5700,8 @@ fn batch_record_check_batch_update_and_batch_land_match() {
             &c,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: child_ready.id.clone(),
-                state: Some(TaskState::Landed),
+                state: Some(TaskState::Done),
+                resolution: Some("landed with the batch".into()),
                 land_check: Some(TaskLandCheck {
                     published_line: "origin/main".into(),
                     published_tip: sha('f'),
@@ -7535,9 +5718,33 @@ fn batch_record_check_batch_update_and_batch_land_match() {
     else {
         panic!()
     };
-    assert_eq!(child_landed.state, TaskState::Landed);
-    assert_eq!(child_landed.green_revision, rev_c1);
-    assert_eq!(child_landed.landed_revision, sha('f'));
+    assert_eq!(child_landed.state, TaskState::Done);
+    assert_eq!(child_landed.check_rev, rev_c1);
+    assert_eq!(child_landed.landed_rev, sha('f'));
+    assert_eq!(child_landed.outcome, Some(agent_bus::TaskOutcome::Commit));
+
+    // A non-ancestor child cannot land via the batch.
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: child_unmerged.id.clone(),
+                state: Some(TaskState::Done),
+                resolution: Some("landed with the batch".into()),
+                land_check: Some(TaskLandCheck {
+                    published_line: "origin/main".into(),
+                    published_tip: sha('f'),
+                    source_url: "github.com/example/rmuxai".into(),
+                    match_kind: agent_bus::LAND_MATCH_BATCH.into(),
+                    landed_revision: sha('f'),
+                    batch_parent: parent.id.clone(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        )
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("not an ancestor"), "{err:#}");
 }
 
 #[test]
@@ -7625,7 +5832,6 @@ fn batch_land_match_verifies_child_ancestry_and_record_check_rejects_unknown_sha
             &c,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: t.id.clone(),
-                state: Some(TaskState::Review),
                 source_ref: Some(TaskRefInput {
                     source: "rmuxai".into(),
                     line: "batch".into(),
@@ -7671,11 +5877,11 @@ fn batch_land_match_verifies_child_ancestry_and_record_check_rejects_unknown_sha
     else {
         panic!()
     };
-    assert!(chk.moved_to_green, "reason = {}", chk.reason);
+    assert!(chk.passed, "reason = {}", chk.reason);
     assert!(
-        chk.batch_greened.is_empty(),
-        "unknown/unmerged children must not be greened: {:?}",
-        chk.batch_greened
+        chk.batch_checked.is_empty(),
+        "unknown/unmerged children must not be checked: {:?}",
+        chk.batch_checked
     );
     assert!(
         chk.batch_skipped
@@ -7685,10 +5891,10 @@ fn batch_land_match_verifies_child_ancestry_and_record_check_rejects_unknown_sha
         chk.batch_skipped
     );
 
-    // M2: Give `child_unmerged` its own passing check so it reaches `green`
-    // with `rev_unmerged`, then squash-land `parent` at `sha('f')`. Attempting
-    // to land `child_unmerged` via `LAND_MATCH_BATCH` must be refused by the
-    // store because `rev_unmerged` is not an ancestor of `parent.green_revision`.
+    // M2: Give `child_unmerged` its own passing check so it carries the check
+    // badge at `rev_unmerged`, then squash-land `parent` at `sha('f')`.
+    // Attempting to land `child_unmerged` via `LAND_MATCH_BATCH` must be
+    // refused because `rev_unmerged` is not an ancestor of the parent's head.
     let TaskReply::CheckRecorded(child_chk) = env
         .run(
             &c,
@@ -7712,13 +5918,15 @@ fn batch_land_match_verifies_child_ancestry_and_record_check_rejects_unknown_sha
     else {
         panic!()
     };
-    assert!(child_chk.moved_to_green);
+    assert!(child_chk.passed);
+    assert_eq!(child_chk.item.check_rev, rev_unmerged);
 
     env.run(
         &c,
         TaskAction::Update(Box::new(TaskUpdateRequest {
             id: parent.id.clone(),
-            state: Some(TaskState::Landed),
+            state: Some(TaskState::Done),
+            resolution: Some("batch squashed onto main".into()),
             land_check: Some(TaskLandCheck {
                 published_line: "origin/main".into(),
                 published_tip: sha('f'),
@@ -7737,7 +5945,8 @@ fn batch_land_match_verifies_child_ancestry_and_record_check_rejects_unknown_sha
             &c,
             TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: child_unmerged.id.clone(),
-                state: Some(TaskState::Landed),
+                state: Some(TaskState::Done),
+                resolution: Some("landed with the batch".into()),
                 land_check: Some(TaskLandCheck {
                     published_line: "origin/main".into(),
                     published_tip: sha('f'),
@@ -8051,12 +6260,12 @@ fn practice_proposals_create_list_show_answer_and_caller_enforcement() {
         listed3.what
     );
 
-    // 8. N1: TaskAction::Info keeps schema_version == 2 and advertises
+    // 8. N1: TaskAction::Info reports the current schema_version and advertises
     //    `practice_proposals` in additive `features`.
     let TaskReply::Info(info) = env.run(&person, TaskAction::Info).unwrap() else {
         panic!();
     };
-    assert_eq!(info.schema_version, 2);
+    assert_eq!(info.schema_version, agent_bus::TASK_SCHEMA_VERSION);
     assert!(
         info.features
             .iter()
@@ -8129,5 +6338,843 @@ fn v3_report_create_records_origin_and_filters() {
             ..Default::default()
         }),
         vec![report.id.clone()]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Schema v3 (S0): states, closing rules, links, --claim, --if-version, landing.
+// ---------------------------------------------------------------------------
+
+fn item_of(reply: Result<TaskReply>) -> agent_bus::TaskItem {
+    match reply.unwrap() {
+        TaskReply::Item(it) => it,
+        other => panic!("unexpected reply: {other:?}"),
+    }
+}
+
+fn update(id: &str) -> TaskUpdateRequest {
+    TaskUpdateRequest {
+        id: id.into(),
+        ..Default::default()
+    }
+}
+
+fn show(env: &TaskTestEnv, c: &TaskCaller, id: &str) -> agent_bus::TaskDetail {
+    match env.run(c, TaskAction::Show { id: id.into() }).unwrap() {
+        TaskReply::Detail(d) => d,
+        other => panic!("unexpected reply: {other:?}"),
+    }
+}
+
+fn changed_ids(env: &TaskTestEnv) -> Vec<String> {
+    env.events
+        .take()
+        .into_iter()
+        .filter(|e| e.what == CHANGED_TASKS)
+        .map(|e| e.id)
+        .collect()
+}
+
+fn report(env: &TaskTestEnv, c: &TaskCaller, title: &str) -> agent_bus::TaskItem {
+    item_of(env.run(
+        c,
+        TaskAction::Create(TaskCreateRequest {
+            title: title.into(),
+            kind: agent_bus::TaskKind::Report,
+            ..Default::default()
+        }),
+    ))
+}
+
+#[test]
+fn v3_transition_table_and_closing_needs_a_resolution() {
+    let env = TaskTestEnv::new("hub");
+    let c = lead("hub");
+    let t = env.create(&c, "Work");
+    assert_eq!(t.id, "hub-t1");
+    assert_eq!(t.state, TaskState::Open);
+
+    // open -> active only by claim.
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                state: Some(TaskState::Active),
+                ..update(&t.id)
+            })),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("agent task claim t1"), "{err:#}");
+    env.events.take();
+    let claimed = item_of(env.run(
+        &c,
+        TaskAction::Claim(TaskClaimRequest {
+            id: t.id.clone(),
+            ..Default::default()
+        }),
+    ));
+    assert_eq!(claimed.state, TaskState::Active);
+    assert_eq!(claimed.owner, "lead@hub");
+    assert_eq!(changed_ids(&env), vec![t.id.clone()]);
+
+    // active -> open by release clears the owner.
+    let released = item_of(env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            release: true,
+            ..update(&t.id)
+        })),
+    ));
+    assert_eq!(released.state, TaskState::Open);
+    assert!(released.owner.is_empty());
+
+    // Block from active; blocked -> open is refused while prev is active;
+    // unblock restores active.
+    env.run(
+        &c,
+        TaskAction::Claim(TaskClaimRequest {
+            id: t.id.clone(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    let blocked = item_of(env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            state: Some(TaskState::Blocked),
+            note: "waiting on hub-t9".into(),
+            ..update(&t.id)
+        })),
+    ));
+    assert_eq!(blocked.state, TaskState::Blocked);
+    assert_eq!(blocked.prev_state, Some(TaskState::Active));
+    assert_eq!(blocked.blocked_reason, "waiting on hub-t9");
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                state: Some(TaskState::Open),
+                ..update(&t.id)
+            })),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("--unblock"), "{err:#}");
+    let unblocked = item_of(env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            unblock: true,
+            ..update(&t.id)
+        })),
+    ));
+    assert_eq!(unblocked.state, TaskState::Active);
+    assert!(unblocked.blocked_reason.is_empty());
+
+    // The pre-v3 states are refused with the badges hint; --no-job too.
+    for old in [
+        TaskState::InProgress,
+        TaskState::Review,
+        TaskState::Green,
+        TaskState::Landed,
+        TaskState::Installed,
+    ] {
+        let err = env
+            .run(
+                &c,
+                TaskAction::Update(Box::new(TaskUpdateRequest {
+                    state: Some(old),
+                    ..update(&t.id)
+                })),
+            )
+            .unwrap_err();
+        assert_eq!(err.to_string(), agent_bus::TASK_PRE_V3_STATE_HINT);
+    }
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                no_job: true,
+                note: "checked by hand".into(),
+                ..update(&t.id)
+            })),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("--no-job was removed"), "{err:#}");
+
+    // Done needs a resolution: the exact refusal, and no write.
+    let before = show(&env, &c, &t.id).item.version;
+    for action in [
+        TaskAction::Done(TaskDoneRequest {
+            id: t.id.clone(),
+            ..Default::default()
+        }),
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            state: Some(TaskState::Done),
+            resolution: Some("   ".into()),
+            ..update(&t.id)
+        })),
+    ] {
+        let err = env.run(&c, action).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "t1: done needs a resolution (what changed, and the rev or file): agent task done t1 --resolution \"...\""
+        );
+    }
+    assert_eq!(show(&env, &c, &t.id).item.version, before);
+    let err = env
+        .run(
+            &c,
+            TaskAction::Done(TaskDoneRequest {
+                id: t.id.clone(),
+                resolution: "x".repeat(2001),
+                ..Default::default()
+            }),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("at most 2000"), "{err:#}");
+
+    let done = item_of(env.run(
+        &c,
+        TaskAction::Done(TaskDoneRequest {
+            id: t.id.clone(),
+            resolution: "fixed in crates/agent/src/cli/task.rs".into(),
+            ..Default::default()
+        }),
+    ));
+    assert_eq!(done.state, TaskState::Done);
+    assert_eq!(done.resolution, "fixed in crates/agent/src/cli/task.rs");
+    assert_eq!(done.outcome, Some(agent_bus::TaskOutcome::Note));
+    assert!(!done.closed_at.is_zero());
+
+    // A closed item moves only by reopening, which needs a note and clears
+    // the close.
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                state: Some(TaskState::Cancelled),
+                resolution: Some("never mind".into()),
+                ..update(&t.id)
+            })),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("reopen it first"), "{err:#}");
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                state: Some(TaskState::Open),
+                ..update(&t.id)
+            })),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("needs a note"), "{err:#}");
+    let reopened = item_of(env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            state: Some(TaskState::Open),
+            note: "the fix regressed".into(),
+            ..update(&t.id)
+        })),
+    ));
+    assert_eq!(reopened.state, TaskState::Open);
+    assert!(reopened.resolution.is_empty());
+    assert_eq!(reopened.outcome, None);
+    assert!(reopened.closed_at.is_zero());
+    assert!(reopened.owner.is_empty());
+
+    // Cancel needs a resolution too; its outcome stays unset unless given.
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                state: Some(TaskState::Cancelled),
+                ..update(&t.id)
+            })),
+        )
+        .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "t1: cancelled needs a resolution (why it stops here): agent task update t1 --state cancelled --resolution \"...\""
+    );
+    let cancelled = item_of(env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            state: Some(TaskState::Cancelled),
+            resolution: Some("superseded by hub-t5".into()),
+            ..update(&t.id)
+        })),
+    ));
+    assert_eq!(cancelled.state, TaskState::Cancelled);
+    assert_eq!(cancelled.outcome, None);
+
+    // An outcome is set only when closing.
+    let t2 = env.create(&c, "Other");
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                outcome: Some(agent_bus::TaskOutcome::Wontfix),
+                ..update(&t2.id)
+            })),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("--outcome is set when"), "{err:#}");
+    // A blocked item can close directly.
+    env.run(
+        &c,
+        TaskAction::Block(TaskBlockRequest {
+            id: t2.id.clone(),
+            reason: "parked".into(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    let closed = item_of(env.run(
+        &c,
+        TaskAction::Done(TaskDoneRequest {
+            id: t2.id.clone(),
+            resolution: "no longer needed".into(),
+            outcome: Some(agent_bus::TaskOutcome::Wontfix),
+            ..Default::default()
+        }),
+    ));
+    assert_eq!(closed.state, TaskState::Done);
+    assert_eq!(closed.outcome, Some(agent_bus::TaskOutcome::Wontfix));
+    assert!(closed.blocked_reason.is_empty());
+    assert_eq!(closed.prev_state, None);
+}
+
+#[test]
+fn v3_resolves_closes_a_report_on_its_last_done_task_and_notes_cancel_and_reopen() {
+    let env = TaskTestEnv::new("hub");
+    let c = lead("hub");
+    let r = report(&env, &c, "land-check misses squash merges");
+    let plain = env.create(&c, "Not a report");
+
+    // --resolves takes only a report.
+    let err = env
+        .run(
+            &c,
+            TaskAction::Create(TaskCreateRequest {
+                title: "bad link".into(),
+                resolves: vec![plain.id.clone()],
+                ..Default::default()
+            }),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("is not a report"), "{err:#}");
+
+    let t1 = item_of(env.run(
+        &c,
+        TaskAction::Create(TaskCreateRequest {
+            title: "Fix part one".into(),
+            resolves: vec![r.id.clone()],
+            ..Default::default()
+        }),
+    ));
+    assert!(
+        t1.links
+            .iter()
+            .any(|l| l.report_id == r.id && l.kind == agent_bus::TaskLinkKind::Resolves)
+    );
+    let t2 = env.create(&c, "Fix part two");
+    let linked = item_of(env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            add_resolves: vec![r.id.clone()],
+            ..update(&t2.id)
+        })),
+    ));
+    assert_eq!(linked.links.len(), 1);
+    // The report sees both links.
+    assert_eq!(show(&env, &c, &r.id).item.links.len(), 2);
+
+    // Landing one task leaves the report open.
+    env.store
+        .mutate_task_item(&t1.id, None, |ctx| {
+            ctx.item.landed_rev = sha('a');
+            Ok(())
+        })
+        .unwrap();
+    env.events.take();
+    item_of(env.run(
+        &c,
+        TaskAction::Done(TaskDoneRequest {
+            id: t1.id.clone(),
+            resolution: "squash patch-ids compared".into(),
+            ..Default::default()
+        }),
+    ));
+    assert_eq!(show(&env, &c, &r.id).item.state, TaskState::Open);
+    assert_eq!(changed_ids(&env), vec![t1.id.clone()]);
+
+    // The last one closes it, in the same write, with one change event.
+    item_of(env.run(
+        &c,
+        TaskAction::Done(TaskDoneRequest {
+            id: t2.id.clone(),
+            resolution: "doc updated".into(),
+            ..Default::default()
+        }),
+    ));
+    assert_eq!(changed_ids(&env), vec![t2.id.clone(), r.id.clone()]);
+    let closed = show(&env, &c, &r.id).item;
+    assert_eq!(closed.state, TaskState::Done);
+    assert_eq!(closed.outcome, Some(agent_bus::TaskOutcome::Commit));
+    assert_eq!(
+        closed.resolution,
+        format!(
+            "Resolved by t3 (landed {}): squash patch-ids compared; t4: doc updated",
+            &sha('a')[..12]
+        )
+    );
+
+    // Reopening a task notes the report and leaves it done.
+    item_of(env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            state: Some(TaskState::Open),
+            note: "regressed".into(),
+            ..update(&t2.id)
+        })),
+    ));
+    let after_reopen = show(&env, &c, &r.id);
+    assert_eq!(after_reopen.item.state, TaskState::Done);
+    assert!(
+        after_reopen.notes.iter().any(|n| n
+            .body
+            .starts_with("t4 was reopened; this report stays done")),
+        "{:?}",
+        after_reopen.notes
+    );
+
+    // A cancelled task notes the report and leaves it open.
+    let r2 = report(&env, &c, "second report");
+    let t5 = item_of(env.run(
+        &c,
+        TaskAction::Create(TaskCreateRequest {
+            title: "Try a fix".into(),
+            resolves: vec![r2.id.clone()],
+            ..Default::default()
+        }),
+    ));
+    item_of(env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            state: Some(TaskState::Cancelled),
+            resolution: Some("wrong approach".into()),
+            ..update(&t5.id)
+        })),
+    ));
+    let r2_now = show(&env, &c, &r2.id);
+    assert_eq!(r2_now.item.state, TaskState::Open);
+    assert!(
+        r2_now
+            .notes
+            .iter()
+            .any(|n| n.body == "t6 was cancelled (wrong approach); this report stays open"),
+        "{:?}",
+        r2_now.notes
+    );
+
+    // A report with a link only through a done task closes once linked.
+    let r3 = report(&env, &c, "third report");
+    let t8 = env.create(&c, "Already done");
+    item_of(env.run(
+        &c,
+        TaskAction::Done(TaskDoneRequest {
+            id: t8.id.clone(),
+            resolution: "shipped earlier".into(),
+            ..Default::default()
+        }),
+    ));
+    item_of(env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            add_resolves: vec![r3.id.clone()],
+            ..update(&t8.id)
+        })),
+    ));
+    assert_eq!(show(&env, &c, &r3.id).item.state, TaskState::Done);
+
+    // --unresolve removes a link; a missing one is refused.
+    let unlinked = item_of(env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            rm_resolves: vec![r2.id.clone()],
+            ..update(&t5.id)
+        })),
+    ));
+    assert!(unlinked.links.is_empty());
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                rm_resolves: vec![r2.id.clone()],
+                ..update(&t5.id)
+            })),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("has no resolves link"), "{err:#}");
+}
+
+#[test]
+fn v3_done_reports_parent_open_children_and_never_closes_the_parent() {
+    let env = TaskTestEnv::new("hub");
+    let c = lead("hub");
+    let parent = env.create(&c, "Batch");
+    let mk = |title: &str| {
+        item_of(env.run(
+            &c,
+            TaskAction::Create(TaskCreateRequest {
+                title: title.into(),
+                parent_id: parent.id.clone(),
+                ..Default::default()
+            }),
+        ))
+    };
+    let a = mk("child a");
+    let b = mk("child b");
+    let done_a = item_of(env.run(
+        &c,
+        TaskAction::Done(TaskDoneRequest {
+            id: a.id.clone(),
+            resolution: "a done".into(),
+            ..Default::default()
+        }),
+    ));
+    assert_eq!(done_a.parent_open_children, Some(1));
+    let done_b = item_of(env.run(
+        &c,
+        TaskAction::Done(TaskDoneRequest {
+            id: b.id.clone(),
+            resolution: "b done".into(),
+            ..Default::default()
+        }),
+    ));
+    assert_eq!(done_b.parent_open_children, Some(0));
+    assert_eq!(show(&env, &c, &parent.id).item.state, TaskState::Open);
+    // An item without a parent carries no count.
+    let lone = env.create(&c, "lone");
+    let done_lone = item_of(env.run(
+        &c,
+        TaskAction::Done(TaskDoneRequest {
+            id: lone.id.clone(),
+            resolution: "done".into(),
+            ..Default::default()
+        }),
+    ));
+    assert_eq!(done_lone.parent_open_children, None);
+}
+
+#[test]
+fn v3_create_claimed_and_if_version_fences_every_write() {
+    let env = TaskTestEnv::new("hub");
+    let c = lead("hub");
+    let claimed = item_of(env.run(
+        &c,
+        TaskAction::Create(TaskCreateRequest {
+            title: "Mine now".into(),
+            claim: true,
+            ..Default::default()
+        }),
+    ));
+    assert_eq!(claimed.state, TaskState::Active);
+    assert_eq!(claimed.owner, "lead@hub");
+    assert!(!claimed.claimed_at.is_zero());
+    let err = env
+        .run(
+            &c,
+            TaskAction::Create(TaskCreateRequest {
+                title: "conflicting".into(),
+                claim: true,
+                owner: "other@hub".into(),
+                ..Default::default()
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("--claim claims the task for you"),
+        "{err:#}"
+    );
+
+    let v = claimed.version;
+    let stale = v - 1;
+    let want = format!(
+        "t1 is at version {v}, not {stale} (--if-version {stale}): it changed since you read it (now active, owner lead@hub). Run agent task show t1 and retry with --if-version {v}."
+    );
+    let actions = [
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            title: Some("renamed".into()),
+            expected_version: Some(stale),
+            ..update(&claimed.id)
+        })),
+        TaskAction::Block(TaskBlockRequest {
+            id: claimed.id.clone(),
+            reason: "x".into(),
+            expected_version: Some(stale),
+            ..Default::default()
+        }),
+        TaskAction::Done(TaskDoneRequest {
+            id: claimed.id.clone(),
+            resolution: "x".into(),
+            expected_version: Some(stale),
+            ..Default::default()
+        }),
+    ];
+    for action in actions {
+        let err = env.run(&c, action).unwrap_err();
+        assert_eq!(err.to_string(), want);
+    }
+    assert_eq!(
+        show(&env, &c, &claimed.id).item.version,
+        v,
+        "no write on a conflict"
+    );
+
+    let renamed = item_of(env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            title: Some("renamed".into()),
+            expected_version: Some(v),
+            ..update(&claimed.id)
+        })),
+    ));
+    assert_eq!(renamed.version, v + 1);
+    assert_eq!(renamed.title, "renamed");
+
+    // Claim fences too (on an open item).
+    let open = env.create(&c, "open one");
+    let err = env
+        .run(
+            &c,
+            TaskAction::Claim(TaskClaimRequest {
+                id: open.id.clone(),
+                expected_version: Some(open.version + 3),
+                ..Default::default()
+            }),
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().starts_with(&format!(
+            "t2 is at version {}, not {}",
+            open.version,
+            open.version + 3
+        )),
+        "{err:#}"
+    );
+}
+
+/// Attaches a head ref (`sha(ch)` on `rmuxai`, with a source URL) to `id`.
+fn attach_head(env: &TaskTestEnv, c: &TaskCaller, id: &str, ch: char) {
+    item_of(env.run(
+        c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            source: Some("rmuxai".into()),
+            source_ref: Some(TaskRefInput {
+                source: "rmuxai".into(),
+                line: "feat".into(),
+                revision: sha(ch),
+                subject: "the subject".into(),
+                published: true,
+                source_url: "github.com/example/rmuxai".into(),
+            }),
+            ..update(id)
+        })),
+    ));
+}
+
+fn landing(kind: &str, rev: &str) -> TaskLandCheck {
+    TaskLandCheck {
+        published_line: "origin/main".into(),
+        published_tip: sha('f'),
+        source_url: "github.com/example/rmuxai".into(),
+        match_kind: kind.into(),
+        landed_revision: rev.into(),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn v3_landing_moves_to_done_with_landed_rev_resolution_precedence_and_check_badge() {
+    let env = TaskTestEnv::new("hub");
+    let c = lead("hub");
+
+    // A landing without a passing check still lands, and says check: none.
+    let t = env.create(&c, "Unchecked");
+    attach_head(&env, &c, &t.id, 'a');
+    let landed = item_of(env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            state: Some(TaskState::Done),
+            land_check: Some(landing("contained", &sha('a'))),
+            resolution: Some("commit subject".into()),
+            ..update(&t.id)
+        })),
+    ));
+    assert_eq!(landed.state, TaskState::Done);
+    assert_eq!(landed.landed_rev, sha('a'));
+    assert_eq!(landed.outcome, Some(agent_bus::TaskOutcome::Commit));
+    assert_eq!(landed.resolution, "commit subject");
+    let d = show(&env, &c, &t.id);
+    assert!(d.refs.iter().all(|r| r.published));
+    let note = d.notes.last().unwrap();
+    assert_eq!(note.meta.get("check"), Some(&serde_json::json!("none")));
+    assert_eq!(
+        note.meta.get("match_kind"),
+        Some(&serde_json::json!("contained"))
+    );
+
+    // A resolution recorded before the landing wins over land-check's.
+    let t2 = env.create(&c, "Checked");
+    attach_head(&env, &c, &t2.id, 'b');
+    env.store
+        .mutate_task_item(&t2.id, None, |ctx| {
+            ctx.item.check_rev = sha('b');
+            Ok(())
+        })
+        .unwrap();
+    item_of(env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            resolution: Some("the author's own words".into()),
+            ..update(&t2.id)
+        })),
+    ));
+    let landed2 = item_of(env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            state: Some(TaskState::Done),
+            land_check: Some(landing("contained", &sha('b'))),
+            resolution: Some("commit body".into()),
+            ..update(&t2.id)
+        })),
+    ));
+    assert_eq!(landed2.resolution, "the author's own words");
+    let note2 = show(&env, &c, &t2.id).notes.pop().unwrap();
+    assert_eq!(note2.meta.get("check"), Some(&serde_json::json!("passed")));
+
+    // "contained" lands the head revision itself.
+    let t3 = env.create(&c, "Mismatch");
+    attach_head(&env, &c, &t3.id, 'c');
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                state: Some(TaskState::Done),
+                land_check: Some(landing("contained", &sha('d'))),
+                resolution: Some("x".into()),
+                ..update(&t3.id)
+            })),
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("lands the head revision itself"),
+        "{err:#}"
+    );
+    // A source URL that is not the head ref's is refused.
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                state: Some(TaskState::Done),
+                land_check: Some(TaskLandCheck {
+                    source_url: "github.com/example/other".into(),
+                    ..landing("contained", &sha('c'))
+                }),
+                resolution: Some("x".into()),
+                ..update(&t3.id)
+            })),
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("does not match head revision source URL"),
+        "{err:#}"
+    );
+
+    // A trailer lands a task that has no head revision.
+    let t4 = env.create(&c, "Named in a trailer");
+    let landed4 = item_of(env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            state: Some(TaskState::Done),
+            land_check: Some(landing("trailer", &sha('e'))),
+            resolution: Some("subject of the commit".into()),
+            ..update(&t4.id)
+        })),
+    ));
+    assert_eq!(landed4.landed_rev, sha('e'));
+    // ...but a head-revision match on it is refused.
+    let t5 = env.create(&c, "No head");
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                state: Some(TaskState::Done),
+                land_check: Some(landing("patch_id", &sha('e'))),
+                resolution: Some("x".into()),
+                ..update(&t5.id)
+            })),
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("requires a head revision"),
+        "{err:#}"
+    );
+
+    // A landing needs state done, a verified host, and a non-closed item.
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                land_check: Some(landing("trailer", &sha('e'))),
+                ..update(&t5.id)
+            })),
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("pass it with state done"),
+        "{err:#}"
+    );
+    let err = env
+        .run(
+            &TaskCaller::unverified("lead", None),
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                state: Some(TaskState::Done),
+                land_check: Some(landing("trailer", &sha('e'))),
+                resolution: Some("x".into()),
+                ..update(&t5.id)
+            })),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("verified caller host"), "{err:#}");
+    let err = env
+        .run(
+            &c,
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                state: Some(TaskState::Done),
+                land_check: Some(landing("trailer", &sha('e'))),
+                resolution: Some("again".into()),
+                ..update(&t4.id)
+            })),
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("already done"), "{err:#}");
+
+    // Reopening a landed task clears its landing and installs.
+    let reopened = item_of(env.run(
+        &c,
+        TaskAction::Update(Box::new(TaskUpdateRequest {
+            state: Some(TaskState::Open),
+            note: "the landing was wrong".into(),
+            ..update(&t.id)
+        })),
+    ));
+    assert!(reopened.landed_rev.is_empty());
+    let last = show(&env, &c, &t.id).notes.pop().unwrap();
+    assert_eq!(
+        last.meta.get("cleared_landed_rev"),
+        Some(&serde_json::json!(sha('a')))
     );
 }

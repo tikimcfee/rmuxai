@@ -580,6 +580,10 @@ pub(crate) enum LandProbeOutcome {
         /// Canonical revision on the published default line that proved the
         /// landing (empty when `match_kind == LAND_MATCH_CONTAINED`).
         landed_revision: String,
+        /// Published commits a rewritten landing matched (patch-id: each
+        /// matched commit; squash: the squash commit; containment: none, the
+        /// task's own commits are on the line).
+        matched_commits: Vec<String>,
     },
     NotMatched {
         reason: String,
@@ -703,6 +707,7 @@ pub(crate) fn probe_landed_on_line(
         return Ok(LandProbeOutcome::Matched {
             match_kind: LAND_MATCH_CONTAINED,
             landed_revision: String::new(),
+            matched_commits: Vec::new(),
         });
     }
 
@@ -856,6 +861,7 @@ pub(crate) fn probe_landed_on_line(
             return Ok(LandProbeOutcome::Matched {
                 match_kind: LAND_MATCH_PATCH_ID,
                 landed_revision,
+                matched_commits: ordered_matches,
             });
         }
     }
@@ -873,6 +879,7 @@ pub(crate) fn probe_landed_on_line(
         return Ok(LandProbeOutcome::Matched {
             match_kind: LAND_MATCH_SQUASH_PATCH_ID,
             landed_revision: matches[0].to_string(),
+            matched_commits: vec![matches[0].to_string()],
         });
     }
 
@@ -924,58 +931,7 @@ pub(crate) fn probe_landed_on_line(
     })
 }
 
-/// Verifies `green -> landed` locally against the published default line
-/// (`docs/TASKS.md` section 7.2) via direct containment, per-commit patch-id,
-/// or cumulative squash patch-id.
-pub(crate) fn verify_landed(
-    src: &LocalSource,
-    revision: &str,
-    expected_source_url: &str,
-    refresh: Option<&PersonOnly>,
-) -> Result<TaskLandCheck> {
-    let revision = check_revision_id(revision, "head revision")?;
-    let expected_url = expected_source_url.trim();
-    if expected_url.is_empty() {
-        bail!(
-            "task head revision ref has no source_url (re-attach the revision from a checkout with a configured remote before landing)"
-        );
-    }
-    let checkout_url = required_remote_url(src)?;
-    if !checkout_url.eq_ignore_ascii_case(expected_url) {
-        bail!(
-            "checkout {} has source URL {} which does not match task head ref source URL {} (pass --cwd DIR for a checkout of the task's source)",
-            quote(&src.root().display().to_string()),
-            quote(&checkout_url),
-            quote(expected_url),
-        );
-    }
-    let published_line = published_default_line(src, refresh)?;
-    let mut cache = PatchIdCache::default();
-    match probe_landed_on_line(src, &revision, &published_line, &mut cache)? {
-        LandProbeOutcome::Matched {
-            match_kind,
-            landed_revision,
-        } => Ok(TaskLandCheck {
-            published_line: published_line.name,
-            published_tip: published_line.tip,
-            source_url: checkout_url,
-            match_kind: match_kind.to_string(),
-            landed_revision,
-            check_job_id: None,
-            batch_parent: String::new(),
-        }),
-        LandProbeOutcome::NotMatched { reason } => {
-            bail!(
-                "{reason}; revision {} is not contained in published default line {} (publish or merge to {}, or pass --landed-via <rev> --note \"...\", before marking landed)",
-                short_rev(&revision),
-                published_line.name,
-                published_line.name
-            );
-        }
-    }
-}
-
-/// Verifies `green -> landed --landed-via <rev>` locally:
+/// Verifies a hand-recorded landing (`--state done --landed-via <rev>`) locally:
 /// - verifies `src`'s remote URL matches `expected_source_url`,
 /// - resolves `landed_via_input` to canonical revision `L`,
 /// - resolves the published default line and verifies `L` is contained in its tip.
@@ -1046,6 +1002,6 @@ pub(crate) fn verify_landed_via(
         match_kind: LAND_MATCH_EXPLICIT.to_string(),
         landed_revision: resolved.id,
         check_job_id,
-        batch_parent: String::new(),
+        ..Default::default()
     })
 }

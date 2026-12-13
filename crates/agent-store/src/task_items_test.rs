@@ -116,17 +116,7 @@ fn two_thread_cas_claim_exactly_one_wins() {
                     let store = Store::open(&p).unwrap();
                     let owner = format!("{worker}@laptop");
                     b.wait();
-                    store.claim_task_item(
-                        &id,
-                        &owner,
-                        "laptop",
-                        worker,
-                        "",
-                        true,
-                        false,
-                        expected_ver,
-                        &owner,
-                    )
+                    store.claim_task_item(&id, &owner, "laptop", worker, "", expected_ver, &owner)
                 }));
             }
             handles.into_iter().map(|h| h.join().unwrap()).collect()
@@ -137,7 +127,7 @@ fn two_thread_cas_claim_exactly_one_wins() {
         assert_eq!(losses.len(), 1, "expected exactly 1 loser, got {results:?}");
 
         let won = wins[0].as_ref().unwrap();
-        assert_eq!(won.state, "in_progress");
+        assert_eq!(won.state, "active");
         assert_eq!(won.version, 2);
         assert!(won.owner == "worker-a@laptop" || won.owner == "worker-b@laptop");
     }
@@ -304,14 +294,17 @@ fn two_refs_atomic_single_head_per_source() {
 }
 
 #[test]
-fn ready_queue_respects_blocking_decisions_and_deps() {
+fn claim_requires_every_dependency_done() {
+    // Schema v3: `task ready` is gone and its dependency rule lives in claim:
+    // a dependency is satisfied once it is done (a landing is done; installs
+    // are a badge, friction #100), never while open, active or blocked.
     let (s, _, _dir) = new_test_store();
-    let mk = |title: &str, prio: i32, targets: Vec<&str>, deps: Vec<&str>| {
+    let mk = |title: &str, targets: Vec<&str>, deps: Vec<&str>| {
         s.create_task_item(
             "hub",
             &NewTaskItem {
                 title: title.into(),
-                priority: prio,
+                priority: 2,
                 target_hosts: targets.into_iter().map(String::from).collect(),
                 depends_on: deps.into_iter().map(String::from).collect(),
                 created_by: "lead@hub".into(),
@@ -320,158 +313,53 @@ fn ready_queue_respects_blocking_decisions_and_deps() {
         )
         .unwrap()
     };
-
-    let dep_open = mk("dep open", 2, vec![], vec![]);
-    let dep_landed_with_target = mk("dep landed needs install", 2, vec!["laptop"], vec![]);
-    let dep_landed_no_target = mk("dep landed no target", 2, vec![], vec![]);
-    let dep_done = mk("dep done", 2, vec![], vec![]);
-
-    for (id, st) in [
-        (&dep_landed_with_target.id, "landed"),
-        (&dep_landed_no_target.id, "landed"),
-        (&dep_done.id, "done"),
-    ] {
+    let set = |id: &str, st: &str, landed_rev: &str| {
         s.mutate_task_item(id, None, |ctx| {
             ctx.item.state = st.into();
+            ctx.item.landed_rev = landed_rev.into();
             Ok(())
         })
         .unwrap();
-    }
-
-    let t_nonblocking = mk("has non-blocking dec", 1, vec![], vec![&dep_done.id]);
-    let t_blocking = mk("has blocking dec", 0, vec![], vec![]);
-    let t_waiting_open_dep = mk("waits on open dep", 0, vec![], vec![&dep_open.id]);
-    let t_waiting_install_dep = mk(
-        "dep landed with target, not installed",
-        2,
-        vec![],
-        vec![&dep_landed_with_target.id],
-    );
-    let t_dep_landed_ok = mk(
-        "dep landed no target ok",
-        2,
-        vec![],
-        vec![&dep_landed_no_target.id],
-    );
-
-    // Non-blocking decision does NOT exclude from ready queue.
-    s.create_decision(
-        "hub",
-        &NewDecision {
-            item_id: t_nonblocking.id.clone(),
-            kind: "design".into(),
-            blocking: false,
-            question: "FYI?".into(),
-            question_sha256: "aa".into(),
-            needs: "relay".into(),
-            asked_by: "lead@hub".into(),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-
-    // Blocking decision DOES exclude from ready queue until answered.
-    let d_block = s
-        .create_decision(
-            "hub",
-            &NewDecision {
-                item_id: t_blocking.id.clone(),
-                kind: "design".into(),
-                blocking: true,
-                question: "Block me?".into(),
-                question_sha256: "bb".into(),
-                needs: "relay".into(),
-                asked_by: "lead@hub".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-    let ready_ids = || -> Vec<String> {
-        s.ready_task_items("", "")
-            .unwrap()
-            .into_iter()
-            .map(|t| t.id)
-            .collect()
     };
 
-    let got = ready_ids();
-    assert!(
-        got.contains(&t_nonblocking.id),
-        "non-blocking ready: {got:?}"
-    );
-    assert!(
-        got.contains(&t_dep_landed_ok.id),
-        "landed no-target dep ready: {got:?}"
-    );
-    assert!(got.contains(&dep_open.id), "dep_open ready: {got:?}");
-    assert!(!got.contains(&t_blocking.id), "blocking excluded: {got:?}");
-    assert!(
-        !got.contains(&t_waiting_open_dep.id),
-        "open dep excluded: {got:?}"
-    );
-    // A landed dependency is satisfied before its installs (friction #100).
-    assert!(
-        got.contains(&t_waiting_install_dep.id),
-        "landed-with-target dep ready: {got:?}"
-    );
-    // Priority ordering: t_nonblocking (prio 1) comes before prio 2 items.
-    assert_eq!(got[0], t_nonblocking.id);
-
-    // Answering the blocking decision makes t_blocking ready (and prio 0 puts it first).
-    s.answer_decision(
-        &d_block.id,
-        &DecisionAnswerUpdate {
-            answer_verbatim: "Go ahead".into(),
-            answered_by: "lead@hub".into(),
-            answered_host: "hub".into(),
-            proof_kind: "relayed".into(),
-            relayed_msg_ref: "hub:1".into(),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let after = ready_ids();
-    assert_eq!(after[0], t_blocking.id);
-
-    // And claimable: the claim's own dependency check agrees with the queue.
-    let claim = |id: &str| {
-        s.claim_task_item(
-            id,
-            "worker@hub",
-            "hub",
-            "worker",
-            "",
-            true,
-            true,
-            None,
-            "worker@hub",
-        )
-    };
-    claim(&t_waiting_install_dep.id).unwrap();
-    // An open dependency still blocks a claim.
-    let err = claim(&t_waiting_open_dep.id).unwrap_err();
-    assert!(err.to_string().contains("unsatisfied dependenc"), "{err:#}");
-
-    // Installing dep_landed_with_target keeps it satisfied.
-    s.record_task_install(
-        &dep_landed_with_target.id,
-        "laptop",
+    let dep_open = mk("dep open", vec![], vec![]);
+    let dep_active = mk("dep active", vec![], vec![]);
+    let dep_blocked = mk("dep blocked", vec![], vec![]);
+    let dep_cancelled = mk("dep cancelled", vec![], vec![]);
+    let dep_landed_waiting_install = mk("dep landed, install pending", vec!["laptop"], vec![]);
+    let dep_done = mk("dep done", vec![], vec![]);
+    set(&dep_active.id, "active", "");
+    set(&dep_blocked.id, "blocked", "");
+    set(&dep_cancelled.id, "cancelled", "");
+    set(
+        &dep_landed_waiting_install.id,
+        "done",
         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        "manual",
-        "lead@hub",
-        "hub",
-    )
-    .unwrap();
-    let installed = s
-        .get_task_item(&dep_landed_with_target.id)
-        .unwrap()
-        .unwrap();
-    assert!(
-        matches!(installed.state.as_str(), "landed" | "installed"),
-        "{}",
-        installed.state
     );
+    set(&dep_done.id, "done", "");
+
+    let claim =
+        |id: &str| s.claim_task_item(id, "worker@hub", "hub", "worker", "", None, "worker@hub");
+    for (label, dep) in [
+        ("open", &dep_open),
+        ("active", &dep_active),
+        ("blocked", &dep_blocked),
+        ("cancelled", &dep_cancelled),
+    ] {
+        let t = mk("waits", vec![], vec![&dep.id]);
+        let err = claim(&t.id).unwrap_err();
+        assert!(
+            err.to_string().contains("unsatisfied dependenc"),
+            "a {label} dependency must block the claim: {err:#}"
+        );
+        assert_eq!(s.get_task_item(&t.id).unwrap().unwrap().state, "open");
+    }
+    for dep in [&dep_landed_waiting_install, &dep_done] {
+        let t = mk("ready", vec![], vec![&dep.id]);
+        let claimed = claim(&t.id).unwrap();
+        assert_eq!(claimed.state, "active");
+        assert_eq!(claimed.owner, "worker@hub");
+    }
 }
 
 #[test]
@@ -538,7 +426,6 @@ fn read_only_open_of_pre_task_store_succeeds() {
             .unwrap()
             .is_empty()
     );
-    assert!(ro.ready_task_items("", "").unwrap().is_empty());
     assert!(ro.get_task_detail("hub-t1").unwrap().is_none());
     assert!(
         ro.list_task_artifacts(&TaskArtifactFilter::default())
@@ -850,8 +737,6 @@ fn preassigned_owner_can_claim_own_item() {
             "laptop",
             "other",
             "",
-            true,
-            false,
             None,
             "other@laptop",
         )
@@ -866,13 +751,11 @@ fn preassigned_owner_can_claim_own_item() {
             "laptop",
             "worker",
             "",
-            true,
-            false,
             None,
             "worker@laptop",
         )
         .unwrap();
-    assert_eq!(claimed.state, "in_progress");
+    assert_eq!(claimed.state, "active");
     assert_eq!(claimed.owner, "worker@laptop");
     assert_eq!(claimed.assigned_by, "lead@hub");
 }
@@ -959,8 +842,25 @@ fn record_install_rejects_non_target_host_and_records_checked_on() {
             },
         )
         .unwrap();
+    // An install needs a landing: a done task without landed_rev refuses.
     s.mutate_task_item(&item.id, None, |ctx| {
-        ctx.item.state = "landed".into();
+        ctx.item.state = "done".into();
+        Ok(())
+    })
+    .unwrap();
+    let err = s
+        .record_task_install(
+            &item.id,
+            "laptop",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "manual",
+            "lead@hub",
+            "hub",
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("without a landing"), "{err:#}");
+    s.mutate_task_item(&item.id, None, |ctx| {
+        ctx.item.landed_rev = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into();
         Ok(())
     })
     .unwrap();
@@ -1002,181 +902,83 @@ fn record_install_rejects_non_target_host_and_records_checked_on() {
             "hub",
         )
         .unwrap();
-    assert_eq!(updated.state, "installed");
+    // The install is a badge: the state stays done.
+    assert_eq!(updated.state, "done");
+    assert_eq!(updated.installed_hosts, vec!["laptop".to_string()]);
     let detail = s.get_task_detail(&item.id).unwrap().unwrap();
     let note = detail.notes.last().unwrap();
     assert_eq!(note.meta.get("checked_on"), Some(&serde_json::json!("hub")));
 }
 
 #[test]
-fn manual_block_does_not_auto_unblock_on_decision_answer() {
+fn block_keeps_prev_state_and_fences_on_version() {
     let (s, _, _dir) = new_test_store();
-    let manual = s
+    let item = s
         .create_task_item(
             "hub",
             &NewTaskItem {
-                title: "Manual block".into(),
+                title: "Blockable".into(),
                 priority: 2,
                 created_by: "lead@hub".into(),
                 ..Default::default()
             },
         )
         .unwrap();
-    let (blk, _) = s
-        .block_task_item(
+    let claimed = s
+        .claim_task_item(
+            &item.id,
+            "worker@hub",
             "hub",
-            &manual.id,
-            "waiting on hardware",
+            "worker",
             "",
             None,
-            "lead@hub",
+            "worker@hub",
         )
         .unwrap();
-    assert!(!blk.blocked_by_decision);
+    assert_eq!(claimed.state, "active");
 
-    // Attaching a blocking decision later preserves blocked_by_decision = false.
-    let (still_manual, dec_opt) = s
-        .block_task_item(
-            "hub",
-            &manual.id,
-            "",
-            "",
-            Some(&NewDecision {
-                item_id: manual.id.clone(),
-                kind: "design".into(),
-                blocking: true,
-                question: "Pick option?".into(),
-                question_sha256: "aa".into(),
-                needs: "relay".into(),
-                asked_by: "lead@hub".into(),
-                ..Default::default()
-            }),
-            "lead@hub",
-        )
-        .unwrap();
-    assert!(!still_manual.blocked_by_decision);
-    let dec = dec_opt.unwrap();
-
-    // Answering the decision does NOT auto-unblock the manually blocked task.
-    let (_, unblocked) = s
-        .answer_decision(
-            &dec.id,
-            &DecisionAnswerUpdate {
-                answer_verbatim: "Option A".into(),
-                answered_by: "lead@hub".into(),
-                answered_host: "hub".into(),
-                proof_kind: "relayed".into(),
-                relayed_msg_ref: "hub:1".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert!(unblocked.is_empty());
-    assert_eq!(
-        s.get_task_item(&manual.id).unwrap().unwrap().state,
-        "blocked"
-    );
-
-    // In contrast, a task blocked through a decision DOES auto-unblock.
-    let dec_blocked = s
-        .create_task_item(
-            "hub",
-            &NewTaskItem {
-                title: "Decision block".into(),
-                priority: 2,
-                created_by: "lead@hub".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let (blk2, dec2_opt) = s
-        .block_task_item(
-            "hub",
-            &dec_blocked.id,
-            "",
-            "",
-            Some(&NewDecision {
-                item_id: dec_blocked.id.clone(),
-                kind: "design".into(),
-                blocking: true,
-                question: "Proceed?".into(),
-                question_sha256: "bb".into(),
-                needs: "relay".into(),
-                asked_by: "lead@hub".into(),
-                ..Default::default()
-            }),
-            "lead@hub",
-        )
-        .unwrap();
-    assert!(blk2.blocked_by_decision);
-    let (_, unblocked2) = s
-        .answer_decision(
-            &dec2_opt.unwrap().id,
-            &DecisionAnswerUpdate {
-                answer_verbatim: "Yes".into(),
-                answered_by: "lead@hub".into(),
-                answered_host: "hub".into(),
-                proof_kind: "relayed".into(),
-                relayed_msg_ref: "hub:2".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    assert_eq!(unblocked2, vec![dec_blocked.id.clone()]);
-    let after = s.get_task_item(&dec_blocked.id).unwrap().unwrap();
-    assert_eq!(after.state, "open");
-    assert!(!after.blocked_by_decision);
-
-    // A pre-column task_items table (missing blocked_by_decision) still opens read-only
-    // and defaults blocked_by_decision to false.
-    let dir = temp_dir();
-    let path = dir.path().join("legacy_task_items.db");
-    let db = Connection::open(&path).unwrap();
-    db.execute_batch(
-        "CREATE TABLE agents (name TEXT PRIMARY KEY, session_name TEXT NOT NULL, backend TEXT NOT NULL, task_file TEXT, log_file TEXT, created_at TEXT NOT NULL, spawned_by TEXT);
-         CREATE TABLE state (agent_name TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (agent_name, key));
-         CREATE TABLE task_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-         INSERT INTO task_meta (key, value) VALUES ('schema_version', '1');
-         CREATE TABLE task_items (
-             id TEXT PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
-             state TEXT NOT NULL, prev_state TEXT NOT NULL DEFAULT '',
-             blocked_reason TEXT NOT NULL DEFAULT '', parent_id TEXT,
-             repo TEXT NOT NULL DEFAULT '', target_hosts TEXT NOT NULL DEFAULT '[]',
-             owner TEXT NOT NULL DEFAULT '', claim_host TEXT NOT NULL DEFAULT '',
-             claim_agent TEXT NOT NULL DEFAULT '', assigned_by TEXT NOT NULL DEFAULT '',
-             claimed_at TEXT NOT NULL DEFAULT '', priority INTEGER NOT NULL DEFAULT 2,
-             created_by TEXT NOT NULL, created_at TEXT NOT NULL,
-             updated_at TEXT NOT NULL, closed_at TEXT NOT NULL DEFAULT '',
-             version INTEGER NOT NULL DEFAULT 1
-         );
-         INSERT INTO task_items (id, title, state, created_by, created_at, updated_at)
-         VALUES ('hub-t1', 'Old row', 'open', 'lead@hub', '2026-12-04T12:00:00Z', '2026-12-04T12:00:00Z');",
-    )
-    .unwrap();
-    drop(db);
-
-    let ro = open_read_only(&path).unwrap();
-    let old = ro.get_task_item("hub-t1").unwrap().unwrap();
-    assert!(!old.blocked_by_decision);
-    assert!(!old.self_claimed);
-    assert_eq!(old.claim_run_id, 0);
-    assert_eq!(
-        ro.list_task_items(&TaskItemFilter::default())
-            .unwrap()
-            .len(),
-        1
-    );
-
-    // Typed TaskUpdateConflictError is returned on version mismatch.
-    let conflict = s
-        .mutate_task_item(&dec_blocked.id, Some(999), |_| Ok(()))
+    // A stale --if-version refuses with the item's state and owner now.
+    let err = s
+        .block_task_item(&item.id, "waiting on a rebuild", Some(1), "worker@hub")
         .unwrap_err();
-    let typed = conflict
+    let conflict = err
         .downcast_ref::<TaskUpdateConflictError>()
-        .expect("expected TaskUpdateConflictError");
-    assert_eq!(typed.id, dec_blocked.id);
-    assert_eq!(typed.expected, 999);
-    assert!(typed.actual.is_some());
+        .expect("a version conflict");
+    assert_eq!(conflict.expected, 1);
+    assert_eq!(conflict.actual, Some(claimed.version));
+    assert_eq!(conflict.state, "active");
+    assert_eq!(conflict.owner, "worker@hub");
+
+    let blocked = s
+        .block_task_item(
+            &item.id,
+            "waiting on a rebuild",
+            Some(claimed.version),
+            "worker@hub",
+        )
+        .unwrap();
+    assert_eq!(blocked.state, "blocked");
+    assert_eq!(blocked.prev_state, "active");
+    assert_eq!(blocked.blocked_reason, "waiting on a rebuild");
+
+    // Re-blocking keeps prev_state and takes the new reason.
+    let reblocked = s
+        .block_task_item(&item.id, "still waiting", None, "worker@hub")
+        .unwrap();
+    assert_eq!(reblocked.prev_state, "active");
+    assert_eq!(reblocked.blocked_reason, "still waiting");
+
+    // A closed item cannot be blocked.
+    s.mutate_task_item(&item.id, None, |ctx| {
+        ctx.item.state = "done".into();
+        ctx.item.prev_state.clear();
+        Ok(())
+    })
+    .unwrap();
+    let err = s
+        .block_task_item(&item.id, "too late", None, "worker@hub")
+        .unwrap_err();
+    assert!(err.to_string().contains("reopen it first"), "{err:#}");
 }
 
 #[test]
@@ -1309,15 +1111,19 @@ fn v1_to_v2_migration_preserves_refs_installs_checks_and_artifacts() {
     );
     let detail = migrated.get_task_detail("hub-t1").unwrap().unwrap();
     assert_eq!(detail.item.source, "rmuxai");
-    assert_eq!(detail.item.green_revision, sha1);
+    // One open goes v1 -> v2 -> v3: `installed` is done with its landing.
+    assert_eq!(detail.item.state, "done");
+    assert_eq!(detail.item.landed_rev, sha1);
+    assert_eq!(detail.item.outcome, "commit");
+    assert_eq!(detail.item.resolution, "landed 111111111111: v1 commit");
     assert_eq!(detail.refs[0].source, "rmuxai");
     assert_eq!(detail.refs[0].line, "task-run");
     assert_eq!(detail.refs[0].revision, sha1);
     assert!(detail.refs[0].published);
     assert_eq!(detail.refs[0].source_url, "github.com/org/rmuxai");
     assert_eq!(detail.installs[0].build_revision, sha2);
-    assert_eq!(detail.notes.len(), 1);
-    assert_eq!(detail.notes[0].kind, "check");
+    let kinds: Vec<&str> = detail.notes.iter().map(|n| n.kind.as_str()).collect();
+    assert_eq!(kinds, ["check", "import", "decision"]);
     // Legacy `branch` -> `line` and `worktree` -> `checkout` artifact kinds normalized.
     assert_eq!(detail.artifacts.len(), 2);
     assert_eq!(detail.artifacts[0].kind, "line");
@@ -1329,41 +1135,19 @@ fn v1_to_v2_migration_preserves_refs_installs_checks_and_artifacts() {
     assert_eq!(checks["rmuxai"].name, "rmuxai-check");
     assert_eq!(checks["rmuxai"].sha256, pin);
 
-    // Subsequent writes work on the migrated v2 store (including record_decision).
-    let msg_at = Time::date_utc(2026, 12, 4, 11, 30, 0, 0);
-    let (rec, shared1) = migrated
-        .record_decision(
+    // Subsequent writes work on the migrated store.
+    let created = migrated
+        .create_task_item(
             "hub",
-            &NewDecision {
-                item_id: "hub-t1".into(),
-                kind: "design".into(),
-                blocking: false,
-                question: "Neutral terms?".into(),
-                question_sha256: "feedface".into(),
-                needs: "relay".into(),
-                asked_by: "lead@hub".into(),
+            &NewTaskItem {
+                title: "After the migration".into(),
+                priority: 2,
+                created_by: "lead@hub".into(),
                 ..Default::default()
             },
-            &DecisionAnswerUpdate {
-                answer_verbatim: "Abstract now.".into(),
-                chosen_option: "A".into(),
-                answered_by: "lead@hub".into(),
-                answered_host: "hub".into(),
-                proof_kind: "relayed".into(),
-                relayed_from_host: "hub".into(),
-                relayed_msg_ref: "hub:5713".into(),
-                relayed_msg_at: msg_at,
-                ..Default::default()
-            },
-            Some(("lead@hub", "hub", "relayer's reading: abstract now")),
         )
         .unwrap();
-    assert_eq!(rec.id, "hub-d2");
-    assert_eq!(rec.status, "answered");
-    assert!(rec.recorded_after_fact);
-    assert_eq!(rec.relayed_msg_at, msg_at);
-    assert!(shared1.is_empty());
-    assert_eq!(rec.note_count, 1);
+    assert_eq!(created.id, "hub-t2");
 
     // Re-opening migrated DB is idempotent.
     drop(migrated);
@@ -1588,8 +1372,8 @@ fn record_install_normalizes_case_to_target_hosts_spelling() {
     let rev1 = "a".repeat(40);
     let rev2 = "b".repeat(40);
     s.mutate_task_item(&item.id, None, |ctx| {
-        ctx.item.state = "landed".into();
-        ctx.item.green_revision = rev1.clone();
+        ctx.item.state = "done".into();
+        ctx.item.landed_rev = rev1.clone();
         Ok(())
     })
     .unwrap();
@@ -1599,13 +1383,13 @@ fn record_install_normalizes_case_to_target_hosts_spelling() {
     let after1 = s
         .record_task_install(&item.id, "laptop", &rev1, "manual", "lead@hub", "hub")
         .unwrap();
-    assert_eq!(after1.state, "landed");
+    assert_eq!(after1.state, "done");
     assert_eq!(after1.installed_hosts, vec!["Laptop".to_string()]);
 
     let after2 = s
         .record_task_install(&item.id, "LAPTOP", &rev2, "manual", "lead@hub", "hub")
         .unwrap();
-    assert_eq!(after2.state, "landed");
+    assert_eq!(after2.state, "done");
     assert_eq!(after2.installed_hosts, vec!["Laptop".to_string()]);
 
     let det = s.get_task_detail(&item.id).unwrap().unwrap();
@@ -1946,7 +1730,7 @@ fn list_decisions_filters_asked_by_and_answered_after() {
 }
 
 #[test]
-fn landed_revision_column_migrates_additively_and_record_install_uses_effective_landed_revision() {
+fn v2_store_without_landed_revision_migrates_and_installs_check_landed_rev() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("rmuxai.db");
     let green_sha = "1".repeat(40);
@@ -2004,31 +1788,25 @@ fn landed_revision_column_migrates_additively_and_record_install_uses_effective_
         .unwrap();
     }
 
-    // Read-only open before migration defaults landed_revision to empty.
+    // Read-only open before migration reads the v2 row with v3 defaults.
     let ro = Store::open_read_only(&db_path).unwrap();
     let pre = ro.get_task_item("hub-t1").unwrap().unwrap();
-    assert_eq!(pre.green_revision, green_sha);
-    assert_eq!(pre.landed_revision, "");
-    assert_eq!(pre.effective_landed_revision(), green_sha);
+    assert_eq!(pre.state, "landed");
+    assert_eq!(pre.landed_rev, "");
     drop(ro);
 
-    // Read-write open adds landed_revision additively and upgrades schema_version to current.
+    // Read-write open migrates to v3: a landed task is done, its landing the
+    // green revision (there was no landed_revision column to prefer).
     let rw = Store::open(&db_path).unwrap();
     assert_eq!(
         rw.task_meta("hub").unwrap().schema_version,
         TASK_STORE_SCHEMA_VERSION
     );
-    rw.mutate_task_item("hub-t1", None, |ctx| {
-        ctx.item.landed_revision = landed_sha.clone();
-        Ok(())
-    })
-    .unwrap();
-    let updated = rw.get_task_item("hub-t1").unwrap().unwrap();
-    assert_eq!(updated.landed_revision, landed_sha);
-    assert_eq!(updated.effective_landed_revision(), landed_sha);
+    let migrated = rw.get_task_item("hub-t1").unwrap().unwrap();
+    assert_eq!(migrated.state, "done");
+    assert_eq!(migrated.landed_rev, green_sha);
 
-    // record_task_install_checked checks effective_landed_revision() (`landed_revision`),
-    // rejecting stale `green_revision` and accepting `landed_revision`.
+    // record_task_install_checked checks landed_rev inside its transaction.
     let err = rw
         .record_task_install_checked(
             "hub-t1",
@@ -2037,7 +1815,7 @@ fn landed_revision_column_migrates_additively_and_record_install_uses_effective_
             "fleet_build",
             "install-watcher@hub",
             "hub",
-            &green_sha,
+            &landed_sha,
         )
         .unwrap_err();
     assert!(
@@ -2053,10 +1831,11 @@ fn landed_revision_column_migrates_additively_and_record_install_uses_effective_
             "fleet_build",
             "install-watcher@hub",
             "hub",
-            &landed_sha,
+            &green_sha,
         )
         .unwrap();
-    assert_eq!(installed.state, "installed");
+    assert_eq!(installed.state, "done");
+    assert_eq!(installed.installed_hosts, vec!["hub".to_string()]);
 }
 
 // Schema v3 (S0 C0): the new item columns are written on create and on every
@@ -2139,4 +1918,678 @@ fn v3_columns_round_trip_and_filter() {
         }),
         vec![report.id.clone()]
     );
+}
+
+// ---------------------------------------------------------------------------
+// Schema v2 -> v3 migration (S0, design §2).
+// ---------------------------------------------------------------------------
+
+/// v2's `TASK_ITEMS_ADDED_COLUMNS` plus the friction column `Store::migrate`
+/// added at 62a4c5d, applied the way v2's `add_column` did.
+fn run_62a4c5d_added_columns(conn: &Connection) -> rusqlite::Result<()> {
+    for (table, column, def) in [
+        ("friction", "practice_path", "TEXT NOT NULL DEFAULT ''"),
+        (
+            "task_items",
+            "blocked_by_decision",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        ("task_items", "self_claimed", "INTEGER NOT NULL DEFAULT 0"),
+        ("task_items", "claim_run_id", "INTEGER NOT NULL DEFAULT 0"),
+        ("task_items", "green_revision", "TEXT NOT NULL DEFAULT ''"),
+        ("task_items", "landed_revision", "TEXT NOT NULL DEFAULT ''"),
+        (
+            "decisions",
+            "recorded_after_fact",
+            "INTEGER NOT NULL DEFAULT 0",
+        ),
+        ("decisions", "relayed_msg_at", "TEXT NOT NULL DEFAULT ''"),
+    ] {
+        let n: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?",
+            [table, column],
+            |r| r.get(0),
+        )?;
+        if n == 0 {
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN {column} {def}"),
+                [],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// v2's `check_schema_version_tx` at 62a4c5d (its binary version was 2): what
+/// every v2 task write ran first.
+fn v2_62a4c5d_check_schema(conn: &Connection) -> std::result::Result<(), String> {
+    let raw: String = conn
+        .query_row(
+            "SELECT value FROM task_meta WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let major: u32 = raw
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .parse()
+        .map_err(|e: std::num::ParseIntError| e.to_string())?;
+    if major > 2 {
+        return Err(format!(
+            "task store schema_version is {raw} (major {major}), which is newer than this binary supports (binary version 2); upgrade agent before writing tasks"
+        ));
+    }
+    Ok(())
+}
+
+const G4: &str = "4444444444444444444444444444444444444444";
+const G5: &str = "5555555555555555555555555555555555555555";
+const L5: &str = "5151515151515151515151515151515151515151";
+const G6: &str = "6666666666666666666666666666666666666666";
+const G7: &str = "7777777777777777777777777777777777777777";
+const G11: &str = "1111111111111111111111111111111111111111";
+const G12: &str = "1212121212121212121212121212121212121212";
+
+/// A v2 store at `path` (62a4c5d's DDL) holding an item in every v2 state.
+fn seed_v2_store(path: &std::path::Path) {
+    let conn = Connection::open(path).unwrap();
+    conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))
+        .unwrap();
+    conn.execute_batch(include_str!("../testdata/v2_open_ddl_62a4c5d.sql"))
+        .unwrap();
+    run_62a4c5d_added_columns(&conn).unwrap();
+    let t = "2026-12-01T00:00:00Z";
+    let item = |id: &str, state: &str, prev: &str, extra: &str| {
+        // extra: "green|landed|targets|bbd|owner"
+        let f: Vec<&str> = extra.split('|').collect();
+        conn.execute(
+            "INSERT INTO task_items (id, title, state, prev_state, blocked_reason, source,
+                 green_revision, landed_revision, target_hosts, blocked_by_decision, owner,
+                 created_by, created_at, updated_at, closed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'rmuxai', ?6, ?7, ?8, ?9, ?10, 'lead@hub', ?11, ?11, ?12)",
+            rusqlite::params![
+                id,
+                format!("title of {id}"),
+                state,
+                prev,
+                if state == "blocked" { "waiting" } else { "" },
+                f[0],
+                f[1],
+                if f[2].is_empty() { "[]" } else { f[2] },
+                f[3].parse::<i64>().unwrap_or(0),
+                f[4],
+                t,
+                if matches!(state, "done" | "cancelled") {
+                    t
+                } else {
+                    ""
+                },
+            ],
+        )
+        .unwrap();
+    };
+    item("hub-t1", "open", "", "||||worker@laptop");
+    item("hub-t2", "in_progress", "", "||||worker@laptop");
+    item("hub-t3", "review", "", "||||worker@laptop");
+    item("hub-t4", "green", "", &format!("{G4}||||worker@laptop"));
+    item("hub-t5", "landed", "", &format!("{G5}|{L5}|[\"laptop\"]||"));
+    item("hub-t6", "installed", "", &format!("{G6}||[\"laptop\"]||"));
+    item("hub-t7", "done", "", &format!("{G7}||||"));
+    item("hub-t8", "done", "", "||||");
+    item("hub-t9", "done", "", "||||");
+    item("hub-t10", "cancelled", "", "||||");
+    item("hub-t11", "blocked", "green", &format!("{G11}||||"));
+    item("hub-t12", "blocked", "landed", &format!("{G12}||||"));
+    item("hub-t13", "blocked", "in_progress", "|||1|");
+    item("hub-t14", "done", "", "||||");
+    conn.execute_batch(&format!(
+        r#"
+        INSERT INTO task_meta (key, value) VALUES ('store_host', 'hub');
+        INSERT INTO task_meta (key, value) VALUES ('prefixes', '["hub"]');
+        INSERT INTO task_meta (key, value) VALUES ('next_task_seq', '15');
+        INSERT INTO task_meta (key, value) VALUES ('next_decision_seq', '4');
+        INSERT INTO task_refs (item_id, source, line, revision, subject, verified_on, verified_at, published, source_url, is_head)
+        VALUES ('hub-t5', 'rmuxai', 'feat', '{G5}', 'land the thing', 'hub', '{t}', 1, 'github.com/example/rmuxai', 1);
+        INSERT INTO task_installs (item_id, host, build_revision, installed_at, source)
+        VALUES ('hub-t5', 'laptop', '{L5}', '{t}', 'fleet_build');
+        INSERT INTO task_notes (item_id, kind, author, body, meta, created_at)
+        VALUES ('hub-t7', 'transition', 'lead@hub', 'green -> landed', '{{"old_state":"green","new_state":"landed"}}', '2026-12-02T00:00:00Z');
+        INSERT INTO task_notes (item_id, kind, author, body, meta, created_at)
+        VALUES ('hub-t7', 'note', 'lead@hub', 'a long human note that a landing outranks', '{{}}', '2026-12-03T00:00:00Z');
+        INSERT INTO task_notes (item_id, kind, author, body, meta, created_at)
+        VALUES ('hub-t8', 'note', 'lead@hub', 'fixed the flaky test by removing the sleep', '{{}}', '{t}');
+        INSERT INTO task_notes (item_id, kind, author, body, meta, created_at)
+        VALUES ('hub-t8', 'note', 'lead@hub', 'ok', '{{}}', '{t}');
+        INSERT INTO task_notes (item_id, kind, author, body, meta, created_at)
+        VALUES ('hub-t9', 'note', 'lead@hub', 'short one', '{{}}', '{t}');
+        INSERT INTO task_notes (item_id, kind, author, body, meta, created_at)
+        VALUES ('hub-t14', 'transition', 'lead@hub', 'rewrote the parser to accept trailers', '{{"old_state":"in_progress","new_state":"done"}}', '{t}');
+        INSERT INTO task_notes (item_id, kind, author, body, meta, created_at)
+        VALUES ('hub-t9', 'transition', 'lead@hub', 'in_progress -> done', '{{"old_state":"in_progress","new_state":"done"}}', '{t}');
+        INSERT INTO decisions (id, item_id, kind, blocking, question, question_sha256, needs, asked_by, asked_at, status)
+        VALUES ('hub-d1', 'hub-t13', 'design', 1, 'Ship it?', 'aa', 'relay', 'lead@hub', '{t}', 'open');
+        INSERT INTO decisions (id, item_id, kind, blocking, question, question_sha256, needs, asked_by, asked_at, status,
+                               answer_verbatim, answered_by, answered_at, proof_kind, relayed_from_host, relayed_msg_ref)
+        VALUES ('hub-d2', 'hub-t2', 'design', 0, 'Which way?', 'bb', 'relay', 'lead@hub', '{t}', 'answered',
+                'Yes, go', 'lead@hub', '2026-12-02T00:00:00Z', 'relayed', 'hub', 'hub:42');
+        INSERT INTO decision_notes (decision_id, author, host, body, created_at)
+        VALUES ('hub-d2', 'lead@hub', 'hub', 'reading: go left', '{t}');
+        INSERT INTO decisions (id, kind, blocking, question, question_sha256, needs, asked_by, asked_at, status)
+        VALUES ('hub-d3', 'design', 0, 'Unlinked policy?', 'cc', 'relay', 'lead@hub', '{t}', 'open');
+        INSERT INTO friction (uid, host, filed_by, parent, cwd, build, created_at, updated_at, kind, summary, detail, command, status)
+        VALUES ('hub-0011223344556677', 'hub', 'lead@hub', '', '/tmp', 'b', '{t}', '{t}', 'bug', 'a friction', '', '', 'open');
+        INSERT INTO findings (uid, host, filed_by, project, kind, summary, status, created_at, updated_at)
+        VALUES ('hub-8899aabbccddeeff', 'hub', 'dream@hub', 'rmuxai', 'doc', 'a finding', 'open', '{t}', '{t}');
+        "#
+    ))
+    .unwrap();
+}
+
+fn table_exists(conn: &Connection, table: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+        [table],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap()
+        > 0
+}
+
+fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
+    conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = ?",
+        [table, column],
+        |r| r.get::<_, i64>(0),
+    )
+    .unwrap()
+        > 0
+}
+
+#[test]
+fn v2_to_v3_migration_maps_every_state_badge_and_resolution() {
+    let dir = temp_dir();
+    let path = dir.path().join("rmuxai.db");
+    seed_v2_store(&path);
+
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.task_meta("hub").unwrap().schema_version, 3);
+    let get = |id: &str| s.get_task_detail(id).unwrap().unwrap();
+
+    // (id, state, prev_state, check_rev, landed_rev, outcome, resolution)
+    let want: &[(&str, &str, &str, &str, &str, &str, String)] = &[
+        ("hub-t1", "open", "", "", "", "", String::new()),
+        ("hub-t2", "active", "", "", "", "", String::new()),
+        ("hub-t3", "active", "", "", "", "", String::new()),
+        ("hub-t4", "active", "", G4, "", "", String::new()),
+        (
+            "hub-t5",
+            "done",
+            "",
+            "",
+            L5,
+            "commit",
+            format!("landed {}: land the thing", &L5[..12]),
+        ),
+        (
+            "hub-t6",
+            "done",
+            "",
+            "",
+            G6,
+            "commit",
+            format!("landed {}: title of hub-t6", &G6[..12]),
+        ),
+        (
+            "hub-t7",
+            "done",
+            "",
+            "",
+            G7,
+            "commit",
+            format!("landed {}: title of hub-t7", &G7[..12]),
+        ),
+        (
+            "hub-t8",
+            "done",
+            "",
+            "",
+            "",
+            "note",
+            "fixed the flaky test by removing the sleep".into(),
+        ),
+        (
+            "hub-t9",
+            "done",
+            "",
+            "",
+            "",
+            "note",
+            "closed before v3; no resolution recorded".into(),
+        ),
+        (
+            "hub-t10",
+            "cancelled",
+            "",
+            "",
+            "",
+            "",
+            "cancelled before v3; no reason recorded".into(),
+        ),
+        ("hub-t11", "blocked", "active", G11, "", "", String::new()),
+        ("hub-t12", "blocked", "active", "", G12, "", String::new()),
+        ("hub-t13", "blocked", "active", "", "", "", String::new()),
+        (
+            "hub-t14",
+            "done",
+            "",
+            "",
+            "",
+            "note",
+            "rewrote the parser to accept trailers".into(),
+        ),
+    ];
+    for (id, state, prev, check, landed, outcome, resolution) in want {
+        let d = get(id);
+        let it = &d.item;
+        assert_eq!(
+            (
+                it.state.as_str(),
+                it.prev_state.as_str(),
+                it.check_rev.as_str(),
+                it.landed_rev.as_str(),
+                it.outcome.as_str(),
+                it.resolution.as_str()
+            ),
+            (
+                *state,
+                *prev,
+                *check,
+                *landed,
+                *outcome,
+                resolution.as_str()
+            ),
+            "{id}"
+        );
+        // Exactly one import note, naming both states.
+        let imports: Vec<_> = d.notes.iter().filter(|n| n.kind == "import").collect();
+        assert_eq!(imports.len(), 1, "{id}: {:?}", d.notes);
+        let v2_state = imports[0].meta["v2_state"].as_str().unwrap().to_string();
+        assert_eq!(
+            imports[0].body,
+            format!("v2 state {v2_state} → {state}"),
+            "{id}"
+        );
+        if matches!(*state, "done" | "cancelled") {
+            assert!(!it.closed_at.is_zero(), "{id} keeps a closed_at");
+        }
+    }
+    // The decision a block waited on is named in its reason.
+    assert_eq!(
+        get("hub-t13").item.blocked_reason,
+        "waiting (was waiting on decision hub-d1: Ship it?)"
+    );
+    // Installs and targets carry over, so the watcher still tracks them.
+    let t5 = get("hub-t5");
+    assert_eq!(t5.installs.len(), 1);
+    assert_eq!(t5.item.target_hosts, vec!["laptop".to_string()]);
+
+    // Linked decisions become decision notes; the unlinked one is not kept.
+    let t2 = get("hub-t2");
+    let dec: Vec<_> = t2.notes.iter().filter(|n| n.kind == "decision").collect();
+    assert_eq!(dec.len(), 1);
+    assert_eq!(
+        dec[0].body,
+        "decision hub-d2 (answered): Which way? — answer: Yes, go (relayed, relayed hub:42)"
+    );
+    assert_eq!(dec[0].meta["relayed_msg_ref"], "hub:42");
+    assert_eq!(
+        dec[0].meta["notes"],
+        serde_json::json!(["lead@hub: reading: go left"])
+    );
+    assert_eq!(
+        get("hub-t13")
+            .notes
+            .iter()
+            .filter(|n| n.kind == "decision")
+            .count(),
+        1
+    );
+
+    // The legacy tables and the dropped columns are gone.
+    let conn = Connection::open(&path).unwrap();
+    for table in [
+        "decisions",
+        "decision_notes",
+        "friction",
+        "friction_votes",
+        "friction_links",
+        "findings",
+    ] {
+        // `Store::open` re-runs the open-time DDL for the tables v3 has not yet
+        // stopped creating (lane C/B remove those); they come back empty.
+        if table_exists(&conn, table) {
+            let n: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(n, 0, "{table} must be empty after the migration");
+        }
+    }
+    for col in [
+        "self_claimed",
+        "claim_run_id",
+        "blocked_by_decision",
+        "green_revision",
+        "landed_revision",
+    ] {
+        assert!(!column_exists(&conn, "task_items", col), "{col} dropped");
+    }
+
+    // The backup holds the v2 store as it was.
+    let backup = Connection::open(dir.path().join("rmuxai.db.pre-v3")).unwrap();
+    let ver: String = backup
+        .query_row(
+            "SELECT value FROM task_meta WHERE key = 'schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(ver, "2");
+    let green: String = backup
+        .query_row(
+            "SELECT green_revision FROM task_items WHERE id = 'hub-t4'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(green, G4);
+    let decisions: i64 = backup
+        .query_row("SELECT COUNT(*) FROM decisions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(decisions, 3);
+    drop(backup);
+
+    // A re-open neither migrates again nor touches the backup.
+    let backup_meta = std::fs::metadata(dir.path().join("rmuxai.db.pre-v3")).unwrap();
+    drop(s);
+    let again = Store::open(&path).unwrap();
+    let d = again.get_task_detail("hub-t8").unwrap().unwrap();
+    assert_eq!(d.notes.iter().filter(|n| n.kind == "import").count(), 1);
+    assert_eq!(
+        std::fs::metadata(dir.path().join("rmuxai.db.pre-v3"))
+            .unwrap()
+            .modified()
+            .unwrap(),
+        backup_meta.modified().unwrap()
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.contains(".tmp-"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temporary backups left: {leftovers:?}"
+    );
+}
+
+#[test]
+fn concurrent_v2_openers_migrate_once() {
+    for round in 0..4 {
+        let dir = temp_dir();
+        let path = dir.path().join(format!("race_{round}.db"));
+        seed_v2_store(&path);
+        let barrier = Arc::new(Barrier::new(4));
+        let results: Vec<_> = std::thread::scope(|scope| {
+            (0..4)
+                .map(|_| {
+                    let b = Arc::clone(&barrier);
+                    let p = path.clone();
+                    scope.spawn(move || {
+                        b.wait();
+                        let st = Store::open(&p)?;
+                        assert_eq!(st.task_meta("hub")?.schema_version, 3);
+                        Ok::<_, anyhow::Error>(())
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect()
+        });
+        for (i, res) in results.into_iter().enumerate() {
+            res.unwrap_or_else(|e| panic!("round {round} opener {i} failed: {e:#}"));
+        }
+        let s = Store::open(&path).unwrap();
+        for id in ["hub-t1", "hub-t5", "hub-t13"] {
+            let d = s.get_task_detail(id).unwrap().unwrap();
+            assert_eq!(
+                d.notes.iter().filter(|n| n.kind == "import").count(),
+                1,
+                "round {round}: {id} imported once"
+            );
+        }
+    }
+}
+
+#[test]
+fn failed_v3_migration_keeps_the_store_open_refuses_tasks_and_retries() {
+    let dir = temp_dir();
+    let path = dir.path().join("rmuxai.db");
+    seed_v2_store(&path);
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "UPDATE task_items SET state = 'bogus' WHERE id = 'hub-t9'",
+            [],
+        )
+        .unwrap();
+    }
+
+    // The open succeeds and everything else works.
+    let s = Store::open(&path).unwrap();
+    s.create_agent(&crate::Agent {
+        name: "worker".into(),
+        session_name: "agent-worker".into(),
+        backend: "claude".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    // The store stays at v2 with nothing half-done, and task commands refuse
+    // with the reason.
+    assert_eq!(s.task_meta("hub").unwrap().schema_version, 2);
+    let err = s.check_task_schema_current().unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(msg.contains("migration did not finish"), "{msg}");
+    assert!(
+        msg.contains("unknown v2 state \\\"bogus\\\"") || msg.contains("bogus"),
+        "{msg}"
+    );
+    let err = s
+        .create_task_item(
+            "hub",
+            &NewTaskItem {
+                title: "refused".into(),
+                created_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("migration did not finish"),
+        "{err:#}"
+    );
+    let conn = Connection::open(&path).unwrap();
+    assert!(column_exists(&conn, "task_items", "green_revision"));
+    let n: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM task_notes WHERE kind = 'import'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 0, "the failed transaction rolled back");
+    // The backup was made before the attempt.
+    assert!(dir.path().join("rmuxai.db.pre-v3").exists());
+
+    // Fixing the row lets the next open finish and clears the reason.
+    conn.execute(
+        "UPDATE task_items SET state = 'done' WHERE id = 'hub-t9'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    drop(s);
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.task_meta("hub").unwrap().schema_version, 3);
+    s.check_task_schema_current().unwrap();
+    let conn = Connection::open(&path).unwrap();
+    let left: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM task_meta WHERE key = 'v3_migration_error'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(left, 0);
+}
+
+#[test]
+fn v2_binary_open_ddl_succeeds_on_a_migrated_v3_store_and_refuses_task_writes() {
+    let dir = temp_dir();
+    let path = dir.path().join("rmuxai.db");
+    seed_v2_store(&path);
+    drop(Store::open(&path).unwrap());
+
+    // A rolled-back v2 binary's open-time DDL runs cleanly on the v3 store.
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(include_str!("../testdata/v2_open_ddl_62a4c5d.sql"))
+        .expect("v2 open-time DDL must succeed on a migrated v3 database");
+    run_62a4c5d_added_columns(&conn).expect("v2 added columns must apply on v3");
+    // Its `INSERT OR IGNORE` leaves the version at 3, so its task writes refuse.
+    let err = v2_62a4c5d_check_schema(&conn).unwrap_err();
+    assert!(err.contains("upgrade agent before writing tasks"), "{err}");
+    drop(conn);
+
+    // The v3 binary re-opens cleanly afterwards (re-added columns are ignored).
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.task_meta("hub").unwrap().schema_version, 3);
+    let d = s.get_task_detail("hub-t5").unwrap().unwrap();
+    assert_eq!(d.item.state, "done");
+    let t = s
+        .create_task_item(
+            "hub",
+            &NewTaskItem {
+                title: "After a rollback and back".into(),
+                created_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(t.state, "open");
+    let d = s.get_task_detail("hub-t8").unwrap().unwrap();
+    assert_eq!(d.notes.iter().filter(|n| n.kind == "import").count(), 1);
+}
+
+#[test]
+fn fresh_store_starts_at_v3_without_a_backup() {
+    let dir = temp_dir();
+    let path = dir.path().join("rmuxai.db");
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.task_meta("hub").unwrap().schema_version, 3);
+    s.check_task_schema_current().unwrap();
+    assert!(!dir.path().join("rmuxai.db.pre-v3").exists());
+    let conn = Connection::open(&path).unwrap();
+    for col in ["self_claimed", "green_revision", "blocked_by_decision"] {
+        assert!(!column_exists(&conn, "task_items", col), "{col}");
+    }
+}
+
+#[test]
+fn legacy_refs_resolve_items_and_links_round_trip() {
+    let (s, _, _dir) = new_test_store();
+    let r = s
+        .create_task_item(
+            "hub",
+            &NewTaskItem {
+                title: "imported report".into(),
+                kind: "report".into(),
+                created_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    s.mutate_task_item(&r.id, None, |ctx| {
+        ctx.item.legacy_ref = "friction:laptop#13".into();
+        Ok(())
+    })
+    .unwrap();
+    // Every read and write path takes the legacy ref.
+    assert_eq!(
+        s.get_task_item("friction:laptop#13").unwrap().unwrap().id,
+        r.id
+    );
+    assert_eq!(
+        s.get_task_detail("friction:laptop#13")
+            .unwrap()
+            .unwrap()
+            .item
+            .id,
+        r.id
+    );
+    let (updated, _) = s
+        .mutate_task_item("friction:laptop#13", None, |ctx| {
+            ctx.item.title = "renamed".into();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(updated.id, r.id);
+    assert!(s.get_task_item("friction:laptop#14").unwrap().is_none());
+    // legacy_ref is unique when set.
+    let other = s
+        .create_task_item(
+            "hub",
+            &NewTaskItem {
+                title: "another".into(),
+                kind: "report".into(),
+                created_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let err = s
+        .mutate_task_item(&other.id, None, |ctx| {
+            ctx.item.legacy_ref = "friction:laptop#13".into();
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("UNIQUE"), "{err:#}");
+
+    // A task resolving the report shows the link on both ends, through the
+    // legacy ref too.
+    let t = s
+        .create_task_item(
+            "hub",
+            &NewTaskItem {
+                title: "fix".into(),
+                created_by: "lead@hub".into(),
+                resolves: vec!["friction:laptop#13".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(t.links.len(), 1);
+    assert_eq!(t.links[0].report_id, r.id);
+    assert_eq!(t.links[0].kind, "resolves");
+    let listed = s
+        .list_task_items(&TaskItemFilter {
+            kind: "report".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let rr = listed.iter().find(|x| x.id == r.id).unwrap();
+    assert_eq!(rr.links.len(), 1);
+    assert_eq!(s.open_children_count(&t.id).unwrap(), 0);
 }

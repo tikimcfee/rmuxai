@@ -101,15 +101,16 @@ registered check (agent task config checks rm first). If the store can't be
 reached it refuses too, unless --force.
 
 --task <id> [--dir DIR] <check-script> is the normal way to verify a fleet task
-and move it from `review` to `green`: the registered promoted check script runs
+and stamp its check badge: an open task is claimed for you and becomes active
+first (a blocked or closed one refuses); the registered promoted check script runs
 with no arguments in DIR (defaulting to the current directory only when it is
 inside a source directory whose source URL matches the task's head revision
 source URL), sampling its revision and local changes before and after. On exit 0
 with no local changes matching the head revision for the task's source from the
 registered promoted check (configured with `agent task config checks set` on the
-store host, optionally pinned by `sha256`), the store moves the task
-`review -> green` and records `green_revision`; otherwise it records a `check` note and leaves the
-state unchanged. If the store is unreachable when the job ends, the job row
+store host, optionally pinned by `sha256`), the store stamps the task's check
+badge (`check_rev` = the head revision); either way it records a `check` note,
+and a check never moves the task's state. If the store is unreachable when the job ends, the job row
 stays local and `agent task check <id> --job <n>` records it later.
 
 --list shows the running jobs (--all: finished ones too), and --show <id>
@@ -717,6 +718,7 @@ fn run_job(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         }
     };
     let finished = if !task_id.is_empty() {
+        claim_task_for_run(ctx, task_id, &args.store)?;
         let ts = resolve_task_source_dir(ctx, task_id, &args.dir, &args.store, &cwd)?;
         opts.source_dir = ts.source_dir;
         opts.exec_cwd = ts.exec_cwd;
@@ -776,6 +778,55 @@ fn run_job(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     Err(ExitError::new(code, err).into())
 }
 
+/// `agent run --task` runs from open or active (schema v3): an open task is
+/// claimed for the caller and activated first; any other state refuses.
+fn claim_task_for_run(ctx: &Ctx, task_id: &str, store_flag: &str) -> anyhow::Result<()> {
+    let reply = call_task_op(
+        ctx,
+        store_flag,
+        Some(task_id),
+        TaskAction::Show {
+            id: task_id.to_string(),
+        },
+        None,
+    )?;
+    let TaskReply::Detail(detail) = reply else {
+        anyhow::bail!("unexpected task show reply: {reply:?}");
+    };
+    match detail.item.state {
+        agent_bus::TaskState::Active => Ok(()),
+        agent_bus::TaskState::Open => {
+            let reply = call_task_op(
+                ctx,
+                store_flag,
+                Some(task_id),
+                TaskAction::Claim(agent_bus::TaskClaimRequest {
+                    id: task_id.to_string(),
+                    expected_version: Some(detail.item.version),
+                    ..Default::default()
+                }),
+                None,
+            )?;
+            if let TaskReply::Item(it) = reply
+                && !ctx.quiet()
+            {
+                ctx.write_err_best_effort(&format!(
+                    "agent run: claimed task {} for {} (active)\n",
+                    clean_line(&it.id),
+                    clean_line(&it.owner),
+                ));
+            }
+            Ok(())
+        }
+        other => anyhow::bail!(
+            "agent run --task runs a check on an open or active task; {} is {} (agent task update {} --unblock or --state open first)",
+            task_id,
+            other.as_str(),
+            task_id
+        ),
+    }
+}
+
 fn report_task_check(ctx: &Ctx, task_id: &str, store_flag: &str, j: &Job) {
     let batch_children = if !j.not_run
         && j.exit_code == Some(0)
@@ -818,12 +869,13 @@ fn report_task_check(ctx: &Ctx, task_id: &str, store_flag: &str, j: &Job) {
     ) {
         Ok(TaskReply::CheckRecorded(rep)) => {
             if !ctx.quiet() {
-                if rep.moved_to_green {
+                if rep.passed {
                     let batch_summary = super::task::format_batch_check_summary(&rep);
                     ctx.write_err_best_effort(&format!(
-                        "agent run: job {} moved task {} review -> green{batch_summary}\n",
+                        "agent run: job {} passed the check on task {} at {}{batch_summary}\n",
                         j.id,
                         clean_line(&rep.item.id),
+                        clean_line(&rep.item.check_rev.chars().take(12).collect::<String>()),
                     ));
                 } else {
                     ctx.write_err_best_effort(&format!(

@@ -1755,13 +1755,6 @@ mod task_contract_tests {
                 })),
             ),
             (
-                "ready",
-                TaskRequest::new(TaskAction::Ready(TaskReadyRequest {
-                    source: "glyph3d-rs".into(),
-                    parent_id: String::new(),
-                })),
-            ),
-            (
                 "show",
                 TaskRequest::new(TaskAction::Show {
                     id: "hub-t13".into(),

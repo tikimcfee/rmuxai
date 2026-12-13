@@ -188,6 +188,26 @@ pub struct RangeCommits {
     pub has_merges: bool,
 }
 
+/// One commit's message, split the way the backend's trailer parser reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitMessage {
+    pub id: String,
+    pub subject: String,
+    /// The message after the subject, without its trailer block, trimmed.
+    pub body: String,
+    /// Trailers (`Key: value`), unfolded, in order; keys as written.
+    pub trailers: Vec<(String, String)>,
+}
+
+/// Commit messages in a range, bounded by a caller-supplied cap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitMessages {
+    /// Newest first, up to the cap; merges included.
+    pub commits: Vec<CommitMessage>,
+    /// `true` when the range held more commits than the cap.
+    pub exceeded_cap: bool,
+}
+
 /// Backend-agnostic source interface for the task layer, index, and dreamers.
 pub trait Source {
     /// Backend kind implementing this source.
@@ -255,6 +275,19 @@ pub trait Source {
     /// `limit`). Any backend failure or timeout is `Err`, never empty.
     fn first_parent_range(&self, exclude: &str, include: &str, limit: usize)
     -> Result<Vec<String>>;
+
+    /// Commit messages in `exclude..include` (all of `include`'s history when
+    /// `exclude` is `None`), only commits newer than `since` (Unix seconds)
+    /// when given, newest first, up to `limit`, merges included. Trailers come
+    /// from the backend's own trailer parser. Any backend failure or timeout
+    /// is `Err`, never empty.
+    fn commit_messages(
+        &self,
+        exclude: Option<&str>,
+        include: &str,
+        since: Option<i64>,
+        limit: usize,
+    ) -> Result<CommitMessages>;
 
     /// Stable patch-ids (`git patch-id --stable`) for each canonical revision
     /// in `revisions` (`Some(patch_id)` for non-empty patches, `None` for
@@ -446,6 +479,18 @@ impl Source for LocalSource {
     ) -> Result<Vec<String>> {
         match self {
             Self::Git(g) => g.first_parent_range(exclude, include, limit),
+        }
+    }
+
+    fn commit_messages(
+        &self,
+        exclude: Option<&str>,
+        include: &str,
+        since: Option<i64>,
+        limit: usize,
+    ) -> Result<CommitMessages> {
+        match self {
+            Self::Git(g) => g.commit_messages(exclude, include, since, limit),
         }
     }
 

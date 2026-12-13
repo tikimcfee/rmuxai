@@ -20,10 +20,10 @@ use crate::time::Time;
 use crate::validate::{WireError, quote_wire};
 
 /// Current task-store schema major version (`task_meta.schema_version`).
-/// Remains at 2 so rolling back the store host never breaks `agent task` writes;
-/// additive capabilities (such as practice change proposals) are advertised via
-/// [`TaskStoreInfo::features`].
-pub const TASK_SCHEMA_VERSION: u32 = 2;
+/// Schema v3 (S0): four states plus badges, reports and links. Additive
+/// capabilities (such as practice change proposals) are advertised via
+/// [`TaskStoreInfo::features`] instead of a major bump.
+pub const TASK_SCHEMA_VERSION: u32 = 3;
 
 /// Feature name advertised in [`TaskStoreInfo::features`] when the task store
 /// serves [`TaskAction::PracticeProposalCreate`] / `List` / `Show` / `Answer`.
@@ -37,6 +37,25 @@ pub const TASK_DEFAULT_PRIORITY: i32 = 2;
 /// actions whose shape did not change in v3, and refuses the rest with one
 /// clear message (design S0 §3.1).
 pub const TASK_CLIENT_SCHEMA: u32 = 3;
+
+/// The refusal for a pre-v3 state (`in_progress` aside, which the CLI maps to
+/// `active`): those states are badges now (design S0 §8).
+pub const TASK_PRE_V3_STATE_HINT: &str = "states are open, active, blocked, done, cancelled; checks, landings and installs are badges now (agent run --task, land-check)";
+
+/// The one refusal a v3 store gives a client that predates schema v3, for the
+/// actions whose shape changed (design S0 §3.1); the manage view's
+/// `tasks_error` carries the same text.
+pub fn pre_v3_client_refusal(hub: &str) -> String {
+    format!(
+        "the task store on {hub} is at schema v3 and this client is older (v2): upgrade agent on this host (the wall and the phone bundle need a newer rmuxai pin)"
+    )
+}
+
+/// The refusal a v3 client gives a store that predates schema v3 (design S0
+/// §3.1).
+pub fn pre_v3_store_refusal(hub: &str) -> String {
+    format!("the task store on {hub} runs an older agent (schema v2): upgrade the hub first")
+}
 
 /// Lifecycle state of a [`TaskItem`] (`task_items.state`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1261,6 +1280,12 @@ pub const LAND_MATCH_EXPLICIT: &str = "explicit";
 /// Batch child landed via its parent batch task's verified landing (e.g. a
 /// squash-merged integration branch whose parent matched `landed_revision`).
 pub const LAND_MATCH_BATCH: &str = "batch";
+/// A published commit names the task in a `Task:` trailer (schema v3); the
+/// task needs no head revision.
+pub const LAND_MATCH_TRAILER: &str = "trailer";
+/// Land-check's batch record of published commits no task claimed (schema
+/// v3); the record needs no head revision.
+pub const LAND_MATCH_RECORD: &str = "record";
 
 /// Published-line containment metadata attached on `green -> landed`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1316,6 +1341,15 @@ pub struct TaskLandCheck {
         skip_serializing_if = "String::is_empty"
     )]
     pub batch_parent: String,
+    /// When set, the store records `published_tip` as the source's last
+    /// scanned tip (`task_meta.land_scan:<source>`) in this landing's own
+    /// transaction (schema v3: land-check's last landing of a run).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub scan_source: String,
 }
 
 /// Verified direct child revision whose head ref is an ancestor of a parent
@@ -1508,16 +1542,15 @@ pub struct TaskUpdateRequest {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub add_artifacts: Vec<TaskArtifactInput>,
-    /// Exit-0 `agent run` job id backing `review -> green`.
+    /// Refused since `agent task check` took over (kept so the refusal names
+    /// the replacement).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_id: Option<i64>,
-    /// Explicit `--no-job` escape hatch for `review -> green` (requires `note`).
+    /// Removed in schema v3 (refused); the field goes once nothing sets it.
     #[serde(default, skip_serializing_if = "is_false")]
     pub no_job: bool,
-    /// Optional parent batch proof backing `review -> green` via `--batch PARENT`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub batch_parent: Option<BatchGreenProof>,
-    /// Optional git ancestry metadata recorded on `green -> landed`.
+    /// Land-check's evidence for moving the task to done with a landing
+    /// (schema v3: `state` must be done).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub land_check: Option<TaskLandCheck>,
     #[serde(
@@ -1651,7 +1684,9 @@ pub struct TaskListRequest {
     pub origin_host: String,
 }
 
-/// Request payload for `task ready`.
+/// Request payload of the removed `task ready` (schema v3 dropped the action;
+/// the type stays only for its re-export in this crate's `lib.rs`, which goes
+/// in the same change that removes the remaining pre-v3 names).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskReadyRequest {
     // TODO(task-source): remove "repo" alias one release after task-source.
@@ -2176,6 +2211,13 @@ pub struct TaskConfigReply {
         skip_serializing_if = "String::is_empty"
     )]
     pub install_watcher_status: String,
+    /// The last published tip land-check scanned, per source (schema v3).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub land_scans: BTreeMap<String, String>,
 }
 
 /// Request payload for `friction +1` (a vote on a report, schema v3).
@@ -2407,7 +2449,6 @@ pub enum TaskAction {
     Block(TaskBlockRequest),
     Done(TaskDoneRequest),
     List(TaskListRequest),
-    Ready(TaskReadyRequest),
     Show {
         #[serde(default, deserialize_with = "null_default")]
         id: String,
@@ -2501,7 +2542,6 @@ impl TaskAction {
             Self::Info
                 | Self::Where { .. }
                 | Self::List(_)
-                | Self::Ready(_)
                 | Self::Show { .. }
                 | Self::Artifacts(_)
                 | Self::Export
@@ -2837,21 +2877,22 @@ pub struct TaskImportReply {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskCheckReply {
     pub item: TaskItem,
+    /// The check passed and stamped the check badge (`check_rev`).
     #[serde(default, skip_serializing_if = "is_false")]
-    pub moved_to_green: bool,
+    pub passed: bool,
     #[serde(
         default,
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub reason: String,
-    /// Direct child tasks moved `review -> green` together with this parent check.
+    /// Direct child tasks whose check badge this parent check stamped.
     #[serde(
         default,
         deserialize_with = "null_default",
         skip_serializing_if = "Vec::is_empty"
     )]
-    pub batch_greened: Vec<BatchGreenedChild>,
+    pub batch_checked: Vec<BatchGreenedChild>,
     /// Direct child tasks skipped during a parent batch check, with why.
     #[serde(
         default,

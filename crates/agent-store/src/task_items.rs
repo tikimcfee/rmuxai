@@ -14,9 +14,24 @@ use crate::sqlite::{Store, int, null_text, parse_time, query_all, query_one, tex
 use crate::tree::time_nanos;
 
 /// Current major schema version recorded in `task_meta.schema_version`.
-/// Kept at 2 (additive tables like `practice_proposals` do not bump the major
-/// version so a store-host rollback cannot break `agent task` writes).
-pub const TASK_STORE_SCHEMA_VERSION: u32 = 2;
+/// Schema v3 (S0): four states plus badges, reports, links (design S0 §2).
+/// Additive tables (like `practice_proposals`) do not bump the major version.
+pub const TASK_STORE_SCHEMA_VERSION: u32 = 3;
+
+/// The major version [`migrate_task_items_v1_to_v2`] brings a v1 store to.
+const TASK_STORE_SCHEMA_V2: u32 = 2;
+
+/// Name of the copy of a v2 store that the v2 -> v3 migration makes first
+/// (`<db>.pre-v3`): the real rollback for a broken v3 (design S0 §2.4).
+pub const PRE_V3_BACKUP_SUFFIX: &str = ".pre-v3";
+
+/// `task_meta` key holding why the v2 -> v3 migration did not run; every task
+/// command on a store still at v2 refuses with it.
+const V3_MIGRATION_ERROR_KEY: &str = "v3_migration_error";
+
+/// `task_meta` key prefix for land-check's last scanned published tip per
+/// source (`land_scan:<source>`, design S0 §9).
+const LAND_SCAN_KEY_PREFIX: &str = "land_scan:";
 
 /// Maximum sequence number accepted in `<host>-t<seq>` / `<host>-d<seq>` IDs
 /// (`2^53 - 1`, matching JSON safe integer bounds and preventing `i64` overflow).
@@ -25,21 +40,39 @@ pub const MAX_TASK_SEQ: i64 = (1_i64 << 53) - 1;
 /// Optimistic-lock conflict returned by [`Store::mutate_task_item`] when
 /// `expected_version` does not match the current row version (or the row was
 /// modified concurrently).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskUpdateConflictError {
     pub id: String,
     pub expected: i64,
     pub actual: Option<i64>,
+    /// How the error names the item (`t12` on its own store host).
+    pub short_id: String,
+    /// The item's state and owner now (schema v3, design S0 §7).
+    pub state: String,
+    pub owner: String,
 }
 
 impl std::fmt::Display for TaskUpdateConflictError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = if self.short_id.is_empty() {
+            &self.id
+        } else {
+            &self.short_id
+        };
         match self.actual {
-            Some(actual) => write!(
-                f,
-                "update conflict on {}: expected version {}, store is at version {}",
-                self.id, self.expected, actual
-            ),
+            Some(actual) => {
+                let owner = if self.owner.is_empty() {
+                    "no owner".to_string()
+                } else {
+                    format!("owner {}", self.owner)
+                };
+                write!(
+                    f,
+                    "{name} is at version {actual}, not {expected} (--if-version {expected}): it changed since you read it (now {state}, {owner}). Run agent task show {name} and retry with --if-version {actual}.",
+                    expected = self.expected,
+                    state = self.state,
+                )
+            }
             None => write!(
                 f,
                 "update conflict on {}: item was modified concurrently",
@@ -51,24 +84,14 @@ impl std::fmt::Display for TaskUpdateConflictError {
 
 impl std::error::Error for TaskUpdateConflictError {}
 
-/// Columns added to task/decision tables after initial table creation (handled
+/// Columns added to task tables after initial table creation (handled
 /// additively by `Store::migrate` and defaulted on read-only pre-column stores).
+///
+/// Schema v3 dropped `self_claimed`, `claim_run_id`, `blocked_by_decision`,
+/// `green_revision` and `landed_revision`, and the `decisions` table; none may
+/// come back here: every open would re-add them to a migrated store, and an
+/// opener racing the migration would fail on the dropped table.
 pub(crate) const TASK_ITEMS_ADDED_COLUMNS: &[(&str, &str, &str)] = &[
-    (
-        "task_items",
-        "blocked_by_decision",
-        "INTEGER NOT NULL DEFAULT 0",
-    ),
-    ("task_items", "self_claimed", "INTEGER NOT NULL DEFAULT 0"),
-    ("task_items", "claim_run_id", "INTEGER NOT NULL DEFAULT 0"),
-    ("task_items", "green_revision", "TEXT NOT NULL DEFAULT ''"),
-    ("task_items", "landed_revision", "TEXT NOT NULL DEFAULT ''"),
-    (
-        "decisions",
-        "recorded_after_fact",
-        "INTEGER NOT NULL DEFAULT 0",
-    ),
-    ("decisions", "relayed_msg_at", "TEXT NOT NULL DEFAULT ''"),
     // Schema v3 (S0, design §2.1): filled by the v2 -> v3 migration.
     ("task_items", "kind", "TEXT NOT NULL DEFAULT 'task'"),
     ("task_items", "resolution", "TEXT NOT NULL DEFAULT ''"),
@@ -99,7 +122,6 @@ pub(crate) const TASK_ITEMS_SCHEMA: &str = r#"
 		state               TEXT NOT NULL,
 		prev_state          TEXT NOT NULL DEFAULT '',
 		blocked_reason      TEXT NOT NULL DEFAULT '',
-		blocked_by_decision INTEGER NOT NULL DEFAULT 0,
 		parent_id           TEXT REFERENCES task_items(id) ON DELETE SET NULL,
 		source              TEXT NOT NULL DEFAULT '',
 		target_hosts        TEXT NOT NULL DEFAULT '[]',
@@ -108,10 +130,6 @@ pub(crate) const TASK_ITEMS_SCHEMA: &str = r#"
 		claim_agent         TEXT NOT NULL DEFAULT '',
 		assigned_by         TEXT NOT NULL DEFAULT '',
 		claimed_at          TEXT NOT NULL DEFAULT '',
-		self_claimed        INTEGER NOT NULL DEFAULT 0,
-		claim_run_id        INTEGER NOT NULL DEFAULT 0,
-		green_revision      TEXT NOT NULL DEFAULT '',
-		landed_revision     TEXT NOT NULL DEFAULT '',
 		priority            INTEGER NOT NULL DEFAULT 2,
 		created_by          TEXT NOT NULL,
 		created_at          TEXT NOT NULL,
@@ -238,7 +256,7 @@ pub(crate) const TASK_ITEMS_SCHEMA: &str = r#"
 		applied_at TEXT NOT NULL
 	);
 
-	INSERT OR IGNORE INTO task_meta (key, value) VALUES ('schema_version', '2');
+	INSERT OR IGNORE INTO task_meta (key, value) VALUES ('schema_version', '3');
 "#;
 
 fn table_columns(conn: &Connection, table: &str) -> Result<BTreeSet<String>> {
@@ -277,7 +295,7 @@ pub(crate) fn migrate_task_items_v1_to_v2(conn: &Connection) -> Result<()> {
     let res: Result<()> = (|| {
         let cur_ver = match get_meta_key(conn, "schema_version")? {
             Some(raw) => match parse_major_version(&raw) {
-                Ok(major) if major > TASK_STORE_SCHEMA_VERSION => return Ok(()),
+                Ok(major) if major > TASK_STORE_SCHEMA_V2 => return Ok(()),
                 Ok(major) => major,
                 Err(_) => return Ok(()),
             },
@@ -318,7 +336,7 @@ pub(crate) fn migrate_task_items_v1_to_v2(conn: &Connection) -> Result<()> {
         if !needs_item_rename
             && !needs_ref_rename
             && !needs_install_rename
-            && cur_ver >= TASK_STORE_SCHEMA_VERSION
+            && cur_ver >= TASK_STORE_SCHEMA_V2
         {
             return Ok(());
         }
@@ -358,11 +376,7 @@ pub(crate) fn migrate_task_items_v1_to_v2(conn: &Connection) -> Result<()> {
         )
         .context("normalizing task_artifacts kinds branch -> line and worktree -> checkout")?;
 
-        set_meta_key(
-            conn,
-            "schema_version",
-            &TASK_STORE_SCHEMA_VERSION.to_string(),
-        )?;
+        set_meta_key(conn, "schema_version", &TASK_STORE_SCHEMA_V2.to_string())?;
         Ok(())
     })();
     match res {
@@ -386,9 +400,627 @@ pub(crate) fn migrate_task_items_v1_to_v2(conn: &Connection) -> Result<()> {
 /// tables and columns, and set `schema_version = '3'`. Leaves stores above v3
 /// or with an unparsable version untouched.
 ///
-/// Lane A (S0) implements it; until then it leaves the store at v2.
-pub(crate) fn migrate_task_items_v2_to_v3(_conn: &Connection) -> Result<()> {
+/// A failed backup or migration never fails `Store::open` (agents, messages and
+/// the bus keep working): the store stays at v2 with the reason recorded in
+/// `task_meta.v3_migration_error`, every task command refuses with it, and the
+/// next open retries. Concurrent openers serialize on `BEGIN IMMEDIATE` and
+/// re-read the version under the lock, so exactly one migrates.
+pub(crate) fn migrate_task_items_v2_to_v3(conn: &Connection) -> Result<()> {
+    ensure_v3_indexes(conn)?;
+    let Some(raw) = get_meta_key(conn, "schema_version")? else {
+        return Ok(());
+    };
+    match parse_major_version(&raw) {
+        Ok(TASK_STORE_SCHEMA_V2) => {}
+        _ => return Ok(()),
+    }
+    if let Err(e) = backup_pre_v3(conn).and_then(|()| migrate_v2_to_v3_tx(conn)) {
+        set_meta_key(conn, V3_MIGRATION_ERROR_KEY, &format!("{e:#}"))
+            .context("recording why the task store v2 -> v3 migration failed")?;
+    }
     Ok(())
+}
+
+/// Indexes every v3 store has: the rollback-compatible `idx_task_items_repo`
+/// on `(source, state)` (which [`migrate_task_items_v1_to_v2`] no longer
+/// reaches on a store already at v3) and the uniqueness of non-empty
+/// `legacy_ref`s (design S0 §2.1).
+fn ensure_v3_indexes(conn: &Connection) -> Result<()> {
+    let cols = table_columns(conn, "task_items")?;
+    if cols.contains("source") {
+        // `idx_task_items_source` came from an early v2 branch: the name a
+        // rolled-back binary expects is `idx_task_items_repo`.
+        conn.execute_batch(
+            "DROP INDEX IF EXISTS idx_task_items_source;
+             CREATE INDEX IF NOT EXISTS idx_task_items_repo ON task_items(source, state);",
+        )
+        .context("ensuring idx_task_items_repo on (source, state)")?;
+    }
+    if cols.contains("legacy_ref") {
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_task_items_legacy_ref
+                 ON task_items(legacy_ref) WHERE legacy_ref <> '';",
+        )
+        .context("ensuring the unique legacy_ref index")?;
+    }
+    Ok(())
+}
+
+/// `VACUUM INTO '<db>.pre-v3'`, made once: skipped when the file exists, and
+/// published with a hard link from a private temporary file so a racing opener
+/// or an interrupted copy never leaves a partial backup under the real name.
+fn backup_pre_v3(conn: &Connection) -> Result<()> {
+    let Some(path) = conn.path().filter(|p| !p.is_empty()) else {
+        return Ok(());
+    };
+    let backup = format!("{path}{PRE_V3_BACKUP_SUFFIX}");
+    if std::path::Path::new(&backup).exists() {
+        return Ok(());
+    }
+    let tmp = format!(
+        "{backup}.tmp-{}-{}",
+        std::process::id(),
+        time_nanos(&Time::now()).replace([':', '.'], "")
+    );
+    conn.execute("VACUUM INTO ?1", [&tmp])
+        .with_context(|| format!("backing up the v2 task store to {backup}"))?;
+    let linked = std::fs::hard_link(&tmp, &backup);
+    let _ = std::fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(e) => Err(anyhow!(e).context(format!("publishing the v2 task store backup {backup}"))),
+    }
+}
+
+/// One v2 `task_items` row, as the v2 -> v3 migration reads it.
+struct V2ItemRow {
+    id: String,
+    title: String,
+    state: String,
+    prev_state: String,
+    blocked_reason: String,
+    blocked_by_decision: bool,
+    source: String,
+    green_revision: String,
+    landed_revision: String,
+    updated_at: String,
+    closed_at: String,
+}
+
+/// One `task_notes` row, as the v2 -> v3 migration reads it.
+struct V2NoteRow {
+    kind: String,
+    body: String,
+    meta: BTreeMap<String, serde_json::Value>,
+    created_at: String,
+}
+
+/// What a v2 item becomes in v3 (design S0 §2.2).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct V3Mapping {
+    state: &'static str,
+    prev_state: &'static str,
+    check_rev: String,
+    landed_rev: String,
+}
+
+/// Maps a v2 state (and, for a block, its `prev_state`) to v3 (design S0
+/// §2.2). `landed` is the revision an install must contain
+/// (`landed_revision`, else `green_revision`); `ever_landed` is whether a
+/// `done` task once moved to `landed`.
+fn map_v2_state(
+    state: &str,
+    prev_state: &str,
+    green: &str,
+    landed: &str,
+    ever_landed: bool,
+) -> Result<V3Mapping> {
+    let m = |state, check_rev: &str, landed_rev: &str| V3Mapping {
+        state,
+        prev_state: "",
+        check_rev: check_rev.to_string(),
+        landed_rev: landed_rev.to_string(),
+    };
+    Ok(match state {
+        "open" => m("open", "", ""),
+        "in_progress" | "review" => m("active", "", ""),
+        "green" => m("active", green, ""),
+        "landed" | "installed" => m("done", "", landed),
+        "done" => m("done", "", if ever_landed { landed } else { "" }),
+        "cancelled" => m("cancelled", "", ""),
+        "blocked" => {
+            // A blocked item keeps what its prev_state maps to; a prev that
+            // maps to a closed state comes back as active instead.
+            let (prev, check, lrev) = match prev_state {
+                "" | "open" => ("open", "", ""),
+                "in_progress" | "review" => ("active", "", ""),
+                "green" => ("active", green, ""),
+                "landed" | "installed" => ("active", "", landed),
+                "done" => ("active", "", if ever_landed { landed } else { "" }),
+                other => bail!("blocked item has unknown v2 prev_state {other:?}"),
+            };
+            V3Mapping {
+                state: "blocked",
+                prev_state: prev,
+                check_rev: check.to_string(),
+                landed_rev: lrev.to_string(),
+            }
+        }
+        other => bail!("unknown v2 state {other:?}"),
+    })
+}
+
+/// Shortens a revision for display (12 characters, as elsewhere in the store).
+fn short12(rev: &str) -> String {
+    rev.chars().take(12).collect()
+}
+
+/// Caps `s` at `max` characters, ending a cut text with an ellipsis.
+fn cap_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// The default body a v2 transition note got when no `--note` was given
+/// (`"<old> -> <new>"`): not a person's words.
+fn is_default_transition_body(body: &str) -> bool {
+    match body.trim().split_once(" -> ") {
+        Some((a, b)) => {
+            !a.is_empty()
+                && !b.is_empty()
+                && a.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
+                && b.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
+        }
+        None => false,
+    }
+}
+
+/// The resolution text for an item that closed before v3, and where it came
+/// from (design S0 §2.2): the landing, else the last human note (a `note`, or
+/// the `--note` given when it closed) longer than 20 characters, capped at 500,
+/// else a fixed text.
+fn v2_closed_resolution(
+    v3_state: &str,
+    landed_rev: &str,
+    landed_subject: &str,
+    notes: &[V2NoteRow],
+) -> (String, &'static str) {
+    if !landed_rev.is_empty() {
+        return (
+            cap_chars(
+                &format!("landed {}: {}", short12(landed_rev), landed_subject.trim()),
+                500,
+            ),
+            "landing",
+        );
+    }
+    let human = notes.iter().rev().find(|n| {
+        let body = n.body.trim();
+        if body.chars().count() <= 20 {
+            return false;
+        }
+        match n.kind.as_str() {
+            "note" => true,
+            "transition" => {
+                let new_state = n.meta.get("new_state").and_then(|v| v.as_str());
+                matches!(new_state, Some("done" | "cancelled")) && !is_default_transition_body(body)
+            }
+            _ => false,
+        }
+    });
+    if let Some(n) = human {
+        return (cap_chars(n.body.trim(), 500), "note");
+    }
+    if v3_state == "cancelled" {
+        (
+            "cancelled before v3; no reason recorded".to_string(),
+            "default",
+        )
+    } else {
+        (
+            "closed before v3; no resolution recorded".to_string(),
+            "default",
+        )
+    }
+}
+
+/// The v2 -> v3 migration proper, inside one `BEGIN IMMEDIATE`.
+fn migrate_v2_to_v3_tx(conn: &Connection) -> Result<()> {
+    conn.execute_batch("BEGIN IMMEDIATE;")
+        .context("starting task store v2 -> v3 migration")?;
+    let res: Result<()> = (|| {
+        let still_v2 = get_meta_key(conn, "schema_version")?
+            .and_then(|raw| parse_major_version(&raw).ok())
+            == Some(TASK_STORE_SCHEMA_V2);
+        if !still_v2 {
+            return Ok(());
+        }
+        let now = Time::now();
+        let author = "schema-v3-migration";
+        migrate_v2_items_tx(conn, now, author)?;
+        migrate_v2_decisions_tx(conn, author)?;
+        crate::task_outbox::enqueue_legacy_rows_tx(conn)
+            .context("queueing legacy friction and findings rows in this host's outbox")?;
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS decision_notes;
+             DROP TABLE IF EXISTS decisions;
+             DROP TABLE IF EXISTS friction_votes;
+             DROP TABLE IF EXISTS friction_links;
+             DROP TABLE IF EXISTS friction;
+             DROP TABLE IF EXISTS findings;",
+        )
+        .context("dropping the legacy decision, friction and findings tables")?;
+        let cols = table_columns(conn, "task_items")?;
+        for col in [
+            "self_claimed",
+            "claim_run_id",
+            "blocked_by_decision",
+            "green_revision",
+            "landed_revision",
+        ] {
+            if cols.contains(col) {
+                conn.execute_batch(&format!("ALTER TABLE task_items DROP COLUMN {col};"))
+                    .with_context(|| format!("dropping task_items.{col}"))?;
+            }
+        }
+        conn.execute(
+            "DELETE FROM task_meta WHERE key = ?",
+            [V3_MIGRATION_ERROR_KEY],
+        )
+        .context("clearing task_meta.v3_migration_error")?;
+        set_meta_key(
+            conn,
+            "schema_version",
+            &TASK_STORE_SCHEMA_VERSION.to_string(),
+        )?;
+        Ok(())
+    })();
+    match res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;")
+                .context("committing task store v2 -> v3 migration")?;
+            Ok(())
+        }
+        Err(e) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(e.context("migrating the task store from schema v2 to v3"))
+        }
+    }
+}
+
+/// Maps every v2 item to v3 (state, badges, resolution, outcome) and records
+/// one `import` note on each (design S0 §2.2).
+fn migrate_v2_items_tx(conn: &Connection, now: Time, author: &str) -> Result<()> {
+    let cols = table_columns(conn, "task_items")?;
+    let col = |name: &str, default: &str| -> String {
+        if cols.contains(name) {
+            name.to_string()
+        } else {
+            format!("{default} AS {name}")
+        }
+    };
+    let items = query_all(
+        conn,
+        &format!(
+            "SELECT id, title, state, prev_state, blocked_reason, {}, source, {}, {}, updated_at, closed_at
+             FROM task_items ORDER BY id",
+            col("blocked_by_decision", "0"),
+            col("green_revision", "''"),
+            col("landed_revision", "''"),
+        ),
+        [],
+        |r| {
+            Ok(V2ItemRow {
+                id: text(r, 0)?,
+                title: text(r, 1)?,
+                state: text(r, 2)?,
+                prev_state: text(r, 3)?,
+                blocked_reason: text(r, 4)?,
+                blocked_by_decision: int(r, 5)? != 0,
+                source: text(r, 6)?,
+                green_revision: text(r, 7)?,
+                landed_revision: text(r, 8)?,
+                updated_at: text(r, 9)?,
+                closed_at: text(r, 10)?,
+            })
+        },
+    )
+    .context("reading v2 task items")?;
+    let has_decisions = has_table_conn(conn, "decisions")?;
+    for it in items {
+        let notes = query_all(
+            conn,
+            "SELECT kind, body, meta, created_at FROM task_notes WHERE item_id = ? ORDER BY id",
+            [&it.id],
+            |r| {
+                let meta_raw = text(r, 2)?;
+                Ok(V2NoteRow {
+                    kind: text(r, 0)?,
+                    body: text(r, 1)?,
+                    meta: serde_json::from_str(&meta_raw).unwrap_or_default(),
+                    created_at: text(r, 3)?,
+                })
+            },
+        )
+        .with_context(|| format!("reading notes of v2 task {}", it.id))?;
+        let landing_note = notes.iter().rev().find(|n| {
+            n.kind == "transition"
+                && n.meta.get("new_state").and_then(|v| v.as_str()) == Some("landed")
+        });
+        let ever_landed = landing_note.is_some();
+        let mut landed = if !it.landed_revision.trim().is_empty() {
+            it.landed_revision.trim().to_string()
+        } else {
+            it.green_revision.trim().to_string()
+        };
+        if landed.is_empty()
+            && let Some(n) = landing_note
+        {
+            landed = ["landed_revision", "green_revision"]
+                .iter()
+                .find_map(|k| n.meta.get(*k).and_then(|v| v.as_str()))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+        }
+        let m = map_v2_state(
+            &it.state,
+            &it.prev_state,
+            it.green_revision.trim(),
+            &landed,
+            ever_landed,
+        )
+        .with_context(|| format!("mapping v2 task {}", it.id))?;
+
+        let mut blocked_reason = it.blocked_reason.clone();
+        if it.state == "blocked" && it.blocked_by_decision && has_decisions {
+            let dec: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT id, question FROM decisions WHERE item_id = ? AND blocking = 1
+                     ORDER BY (status = 'open') DESC, id DESC LIMIT 1",
+                    [&it.id],
+                    |r| Ok((text(r, 0)?, text(r, 1)?)),
+                )
+                .optional()
+                .with_context(|| format!("reading the decision blocking v2 task {}", it.id))?;
+            if let Some((d, q)) = dec {
+                let tail = format!("(was waiting on decision {d}: {})", q.trim());
+                blocked_reason = if blocked_reason.trim().is_empty() {
+                    tail
+                } else {
+                    format!("{} {tail}", blocked_reason.trim())
+                };
+            }
+        }
+
+        let closed = matches!(m.state, "done" | "cancelled");
+        let (resolution, resolution_from, outcome) = if closed {
+            let subject = if m.landed_rev.is_empty() {
+                String::new()
+            } else {
+                let s: Option<String> = conn
+                    .query_row(
+                        "SELECT subject FROM task_refs WHERE item_id = ? AND is_head = 1
+                         ORDER BY (lower(source) = lower(?)) DESC, id DESC LIMIT 1",
+                        params![it.id, it.source],
+                        |r| text(r, 0),
+                    )
+                    .optional()
+                    .with_context(|| format!("reading the head ref of v2 task {}", it.id))?;
+                s.filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| it.title.clone())
+            };
+            let (res, from) = v2_closed_resolution(m.state, &m.landed_rev, &subject, &notes);
+            let outcome = match (m.state, m.landed_rev.is_empty()) {
+                ("done", false) => "commit",
+                ("done", true) => "note",
+                _ => "",
+            };
+            (res, from, outcome)
+        } else {
+            (String::new(), "", "")
+        };
+        let closed_at = if closed && it.closed_at.is_empty() {
+            landing_note
+                .map(|n| n.created_at.clone())
+                .unwrap_or_else(|| it.updated_at.clone())
+        } else if closed {
+            it.closed_at.clone()
+        } else {
+            String::new()
+        };
+
+        conn.execute(
+            "UPDATE task_items
+             SET state = ?, prev_state = ?, blocked_reason = ?, check_rev = ?, landed_rev = ?,
+                 outcome = ?, resolution = ?, closed_at = ?, version = version + 1
+             WHERE id = ?",
+            params![
+                m.state,
+                m.prev_state,
+                if m.state == "blocked" {
+                    blocked_reason.as_str()
+                } else {
+                    ""
+                },
+                m.check_rev,
+                m.landed_rev,
+                outcome,
+                resolution,
+                closed_at,
+                it.id,
+            ],
+        )
+        .with_context(|| format!("migrating v2 task {}", it.id))?;
+
+        let mut meta = BTreeMap::new();
+        meta.insert("v2_state".into(), serde_json::json!(it.state));
+        meta.insert("v3_state".into(), serde_json::json!(m.state));
+        if !it.prev_state.is_empty() {
+            meta.insert("v2_prev_state".into(), serde_json::json!(it.prev_state));
+        }
+        if !m.prev_state.is_empty() {
+            meta.insert("v3_prev_state".into(), serde_json::json!(m.prev_state));
+        }
+        if !m.check_rev.is_empty() {
+            meta.insert("check_rev".into(), serde_json::json!(m.check_rev));
+        }
+        if !m.landed_rev.is_empty() {
+            meta.insert("landed_rev".into(), serde_json::json!(m.landed_rev));
+        }
+        if !resolution_from.is_empty() {
+            meta.insert("resolution_from".into(), serde_json::json!(resolution_from));
+        }
+        add_note_tx(
+            conn,
+            &it.id,
+            &NewTaskNote {
+                kind: "import".into(),
+                author: author.to_string(),
+                body: format!("v2 state {} → {}", it.state, m.state),
+                meta,
+            },
+            now,
+        )?;
+    }
+    Ok(())
+}
+
+/// Turns each decision linked to an item into one `decision` note on it
+/// (design S0 §2.3). Unlinked decisions live on only in `<db>.pre-v3` and the
+/// landing lead's `task export`.
+fn migrate_v2_decisions_tx(conn: &Connection, author: &str) -> Result<()> {
+    if !has_table_conn(conn, "decisions")? {
+        return Ok(());
+    }
+    struct Dec {
+        id: String,
+        item_id: String,
+        kind: String,
+        status: String,
+        question: String,
+        answer_verbatim: String,
+        chosen_option: String,
+        answered_by: String,
+        answered_at: String,
+        asked_by: String,
+        asked_at: String,
+        proof_kind: String,
+        relayed_from_host: String,
+        relayed_msg_ref: String,
+    }
+    let decs = query_all(
+        conn,
+        "SELECT d.id, d.item_id, d.kind, d.status, d.question, d.answer_verbatim, d.chosen_option,
+                d.answered_by, d.answered_at, d.asked_by, d.asked_at, d.proof_kind,
+                d.relayed_from_host, d.relayed_msg_ref
+         FROM decisions d JOIN task_items t ON t.id = d.item_id
+         ORDER BY d.id",
+        [],
+        |r| {
+            Ok(Dec {
+                id: text(r, 0)?,
+                item_id: text(r, 1)?,
+                kind: text(r, 2)?,
+                status: text(r, 3)?,
+                question: text(r, 4)?,
+                answer_verbatim: text(r, 5)?,
+                chosen_option: text(r, 6)?,
+                answered_by: text(r, 7)?,
+                answered_at: text(r, 8)?,
+                asked_by: text(r, 9)?,
+                asked_at: text(r, 10)?,
+                proof_kind: text(r, 11)?,
+                relayed_from_host: text(r, 12)?,
+                relayed_msg_ref: text(r, 13)?,
+            })
+        },
+    )
+    .context("reading v2 decisions linked to items")?;
+    let has_dec_notes = has_table_conn(conn, "decision_notes")?;
+    for d in decs {
+        let dnotes: Vec<String> = if has_dec_notes {
+            query_all(
+                conn,
+                "SELECT author, body FROM decision_notes WHERE decision_id = ? ORDER BY id",
+                [&d.id],
+                |r| Ok(format!("{}: {}", text(r, 0)?, text(r, 1)?)),
+            )
+            .with_context(|| format!("reading notes of decision {}", d.id))?
+        } else {
+            Vec::new()
+        };
+        let mut body = format!("decision {} ({}): {}", d.id, d.status, d.question.trim());
+        if !d.answer_verbatim.trim().is_empty() {
+            body.push_str(&format!(" — answer: {}", d.answer_verbatim.trim()));
+            let mut proof = Vec::new();
+            if !d.proof_kind.is_empty() {
+                proof.push(d.proof_kind.clone());
+            }
+            if !d.relayed_msg_ref.is_empty() {
+                proof.push(format!("relayed {}", d.relayed_msg_ref));
+            }
+            if !proof.is_empty() {
+                body.push_str(&format!(" ({})", proof.join(", ")));
+            }
+        }
+        let mut meta = BTreeMap::new();
+        for (k, v) in [
+            ("decision_id", &d.id),
+            ("decision_kind", &d.kind),
+            ("status", &d.status),
+            ("question", &d.question),
+            ("answer_verbatim", &d.answer_verbatim),
+            ("chosen_option", &d.chosen_option),
+            ("answered_by", &d.answered_by),
+            ("answered_at", &d.answered_at),
+            ("asked_by", &d.asked_by),
+            ("proof_kind", &d.proof_kind),
+            ("relayed_from_host", &d.relayed_from_host),
+            ("relayed_msg_ref", &d.relayed_msg_ref),
+        ] {
+            if !v.is_empty() {
+                meta.insert(k.to_string(), serde_json::json!(v));
+            }
+        }
+        if !dnotes.is_empty() {
+            meta.insert("notes".into(), serde_json::json!(dnotes));
+        }
+        let at = if d.answered_at.is_empty() {
+            &d.asked_at
+        } else {
+            &d.answered_at
+        };
+        add_note_tx(
+            conn,
+            &d.item_id,
+            &NewTaskNote {
+                kind: "decision".into(),
+                author: author.to_string(),
+                body,
+                meta,
+            },
+            opt_time(at),
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether `table` exists, on a plain connection.
+fn has_table_conn(conn: &Connection, table: &str) -> Result<bool> {
+    let n: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+            [table],
+            |r| int(r, 0),
+        )
+        .with_context(|| format!("checking for table {table}"))?;
+    Ok(n > 0)
 }
 
 /// Matches `agent_bus::validate_host` (`^[A-Za-z0-9][A-Za-z0-9_-]*$`).
@@ -453,7 +1085,6 @@ pub struct TaskItemRow {
     pub state: String,
     pub prev_state: String,
     pub blocked_reason: String,
-    pub blocked_by_decision: bool,
     pub parent_id: String,
     pub source: String,
     pub target_hosts: Vec<String>,
@@ -463,10 +1094,6 @@ pub struct TaskItemRow {
     pub claim_agent: String,
     pub assigned_by: String,
     pub claimed_at: Time,
-    pub self_claimed: bool,
-    pub claim_run_id: i64,
-    pub green_revision: String,
-    pub landed_revision: String,
     pub priority: i32,
     pub created_by: String,
     pub created_at: Time,
@@ -483,18 +1110,24 @@ pub struct TaskItemRow {
     pub legacy_ref: String,
     pub check_rev: String,
     pub landed_rev: String,
+    /// Links naming this item, either end (`task_links`, schema v3).
+    pub links: Vec<TaskLinkRow>,
+}
+
+/// Stored row in `task_links` (schema v3): `task_id` resolves or duplicates
+/// the report `report_id`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskLinkRow {
+    pub task_id: String,
+    pub report_id: String,
+    pub kind: String,
+    pub created_at: Time,
 }
 
 impl TaskItemRow {
-    /// Revision an installed build must contain: `landed_revision` when
-    /// recorded for a rewritten landing, otherwise `green_revision`.
-    pub fn effective_landed_revision(&self) -> &str {
-        let landed = self.landed_revision.trim();
-        if !landed.is_empty() {
-            landed
-        } else {
-            self.green_revision.trim()
-        }
+    /// Whether this is a report (`kind = 'report'`, schema v3).
+    pub fn is_report(&self) -> bool {
+        self.kind == "report"
     }
 }
 
@@ -678,6 +1311,11 @@ pub struct NewTaskItem {
     pub kind: String,
     pub error_signature: String,
     pub origin_host: String,
+    /// Create it `active`, claimed by `owner` (`--claim`, schema v3): the
+    /// dependency rule of a claim applies.
+    pub claim: bool,
+    /// Reports this task resolves (`--resolves`, schema v3).
+    pub resolves: Vec<String>,
 }
 
 /// Input for attaching a verified revision ref inside an update transaction.
@@ -784,9 +1422,11 @@ pub struct TaskMutateContext<'a> {
     pub item: &'a mut TaskItemRow,
     pub refs: &'a [TaskRefRow],
     pub installs: &'a [TaskInstallRow],
-    pub open_blocking_decisions: &'a [String],
     pub tx: &'a Transaction<'a>,
     pub now: Time,
+    /// Reports whose `resolves` links this mutation changed: the store checks
+    /// each for closing after the callback (design S0 §6).
+    relinked: BTreeSet<String>,
 }
 
 impl TaskMutateContext<'_> {
@@ -827,8 +1467,8 @@ impl TaskMutateContext<'_> {
     }
 
     /// Removes every `task_installs` row for this task inside the active
-    /// transaction (used when reopening a `landed` or `installed` task to
-    /// `in_progress`). Returns the number of rows removed.
+    /// transaction (used when reopening a landed task). Returns the number of
+    /// rows removed.
     pub fn clear_installs(&mut self) -> Result<usize> {
         let n = self
             .tx
@@ -841,10 +1481,34 @@ impl TaskMutateContext<'_> {
         Ok(n)
     }
 
-    /// Looks up the open run id for a local agent in `runs` (0 if the agent
-    /// has no open run or `runs` does not exist).
-    pub fn open_run_id(&self, agent_name: &str) -> Result<i64> {
-        open_run_id_tx(self.tx, agent_name)
+    /// Links this item to `report_id` (`resolves` or `duplicate`); returns the
+    /// report's id. The report must be `kind = 'report'`.
+    pub fn add_link(&mut self, report_id: &str, kind: &str) -> Result<String> {
+        let rid = add_link_tx(self.tx, &self.item.id, report_id, kind, self.now)?;
+        if kind == "resolves" {
+            self.relinked.insert(rid.clone());
+        }
+        Ok(rid)
+    }
+
+    /// Removes this item's `kind` link to `report_id`; returns the report's id.
+    pub fn remove_link(&mut self, report_id: &str, kind: &str) -> Result<String> {
+        let rid = remove_link_tx(self.tx, &self.item.id, report_id, kind)?;
+        if kind == "resolves" {
+            self.relinked.insert(rid.clone());
+        }
+        Ok(rid)
+    }
+
+    /// `t12` for an id on this store's own host, the full id otherwise.
+    pub fn short_id(&self, id: &str) -> String {
+        short_item_id(self.tx, id)
+    }
+
+    /// Records `tip` as land-check's last scanned tip for `source`
+    /// (`task_meta.land_scan:<source>`), in this mutation's transaction.
+    pub fn set_land_scan(&self, source: &str, tip: &str) -> Result<()> {
+        set_meta_key(self.tx, &format!("{LAND_SCAN_KEY_PREFIX}{source}"), tip)
     }
 
     /// Reads the current `is_head = 1` revision refs for this task inside the active
@@ -862,7 +1526,7 @@ impl TaskMutateContext<'_> {
     }
 }
 
-const TASK_ITEM_COLUMNS: &str = "id, title, body, state, prev_state, blocked_reason, blocked_by_decision, parent_id, source, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, self_claimed, claim_run_id, green_revision, landed_revision, kind, resolution, outcome, error_signature, origin_host, legacy_ref, check_rev, landed_rev";
+const TASK_ITEM_COLUMNS: &str = "id, title, body, state, prev_state, blocked_reason, parent_id, source, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, kind, resolution, outcome, error_signature, origin_host, legacy_ref, check_rev, landed_rev";
 
 fn task_item_source_col(s: &Store, conn: &Connection) -> Result<&'static str> {
     if s.schema.is_none() {
@@ -886,31 +1550,6 @@ fn task_item_columns(s: &Store, conn: &Connection) -> Result<String> {
     } else {
         "repo AS source"
     };
-    let blocked_by_decision = if cols.contains("blocked_by_decision") {
-        "blocked_by_decision"
-    } else {
-        "0 AS blocked_by_decision"
-    };
-    let self_claimed = if cols.contains("self_claimed") {
-        "self_claimed"
-    } else {
-        "0 AS self_claimed"
-    };
-    let claim_run_id = if cols.contains("claim_run_id") {
-        "claim_run_id"
-    } else {
-        "0 AS claim_run_id"
-    };
-    let green_revision = if cols.contains("green_revision") {
-        "green_revision"
-    } else {
-        "'' AS green_revision"
-    };
-    let landed_revision = if cols.contains("landed_revision") {
-        "landed_revision"
-    } else {
-        "'' AS landed_revision"
-    };
     // Schema v3 columns read as their defaults on a store that predates them.
     let v3: Vec<String> = [
         ("kind", "'task'"),
@@ -933,7 +1572,7 @@ fn task_item_columns(s: &Store, conn: &Connection) -> Result<String> {
     .collect();
     let v3 = v3.join(", ");
     Ok(format!(
-        "id, title, body, state, prev_state, blocked_reason, {blocked_by_decision}, parent_id, {source}, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, {self_claimed}, {claim_run_id}, {green_revision}, {landed_revision}, {v3}"
+        "id, title, body, state, prev_state, blocked_reason, parent_id, {source}, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, {v3}"
     ))
 }
 
@@ -1036,7 +1675,7 @@ fn opt_fk(s: &str) -> Option<&str> {
 }
 
 fn scan_task_item(row: &Row<'_>) -> rusqlite::Result<TaskItemRow> {
-    let targets_raw = text(row, 9)?;
+    let targets_raw = text(row, 8)?;
     Ok(TaskItemRow {
         id: text(row, 0)?,
         title: text(row, 1)?,
@@ -1044,60 +1683,31 @@ fn scan_task_item(row: &Row<'_>) -> rusqlite::Result<TaskItemRow> {
         state: text(row, 3)?,
         prev_state: text(row, 4)?,
         blocked_reason: text(row, 5)?,
-        blocked_by_decision: int(row, 6)? != 0,
-        parent_id: null_text(row, 7)?,
-        source: text(row, 8)?,
+        parent_id: null_text(row, 6)?,
+        source: text(row, 7)?,
         target_hosts: serde_json::from_str(&targets_raw).unwrap_or_default(),
         installed_hosts: Vec::new(),
-        owner: text(row, 10)?,
-        claim_host: text(row, 11)?,
-        claim_agent: text(row, 12)?,
-        assigned_by: text(row, 13)?,
-        claimed_at: opt_time(&text(row, 14)?),
-        priority: int(row, 15)? as i32,
-        created_by: text(row, 16)?,
-        created_at: parse_time(&text(row, 17)?),
-        updated_at: parse_time(&text(row, 18)?),
-        closed_at: opt_time(&text(row, 19)?),
-        version: int(row, 20)?,
-        self_claimed: int(row, 21)? != 0,
-        claim_run_id: int(row, 22)?,
-        green_revision: text(row, 23)?,
-        landed_revision: text(row, 24)?,
-        kind: text(row, 25)?,
-        resolution: text(row, 26)?,
-        outcome: text(row, 27)?,
-        error_signature: text(row, 28)?,
-        origin_host: text(row, 29)?,
-        legacy_ref: text(row, 30)?,
-        check_rev: text(row, 31)?,
-        landed_rev: text(row, 32)?,
+        owner: text(row, 9)?,
+        claim_host: text(row, 10)?,
+        claim_agent: text(row, 11)?,
+        assigned_by: text(row, 12)?,
+        claimed_at: opt_time(&text(row, 13)?),
+        priority: int(row, 14)? as i32,
+        created_by: text(row, 15)?,
+        created_at: parse_time(&text(row, 16)?),
+        updated_at: parse_time(&text(row, 17)?),
+        closed_at: opt_time(&text(row, 18)?),
+        version: int(row, 19)?,
+        kind: text(row, 20)?,
+        resolution: text(row, 21)?,
+        outcome: text(row, 22)?,
+        error_signature: text(row, 23)?,
+        origin_host: text(row, 24)?,
+        legacy_ref: text(row, 25)?,
+        check_rev: text(row, 26)?,
+        landed_rev: text(row, 27)?,
+        links: Vec::new(),
     })
-}
-
-/// Returns the open run id for `agent_name` in `runs` (matching an existing row
-/// in `agents`), or `0` if none exists.
-fn open_run_id_tx(tx: &Connection, agent_name: &str) -> Result<i64> {
-    let has_runs: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='runs'",
-        [],
-        |r| int(r, 0),
-    )?;
-    if has_runs == 0 {
-        return Ok(0);
-    }
-    let id: Option<i64> = tx
-        .query_row(
-            "SELECT id FROM runs
-             WHERE name = ? AND ended_at = ''
-               AND EXISTS (SELECT 1 FROM agents WHERE name = ?)
-             ORDER BY id DESC LIMIT 1",
-            params![agent_name, agent_name],
-            |r| int(r, 0),
-        )
-        .optional()
-        .context("looking up open run id for task claim")?;
-    Ok(id.unwrap_or(0))
 }
 
 fn scan_task_dep(row: &Row<'_>) -> rusqlite::Result<TaskDepRow> {
@@ -1233,6 +1843,14 @@ fn check_schema_version_tx(tx: &Connection) -> Result<()> {
             "task store schema_version is {raw} (major {store_major}), which is newer than this binary supports (binary version {TASK_STORE_SCHEMA_VERSION}); upgrade agent before writing tasks"
         );
     }
+    if store_major < TASK_STORE_SCHEMA_VERSION {
+        let why = get_meta_key(tx, V3_MIGRATION_ERROR_KEY)?
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "it has not run".to_string());
+        bail!(
+            "task store is at schema v{store_major} and its v{TASK_STORE_SCHEMA_VERSION} migration did not finish: {why} (it runs again the next time agent opens the store)"
+        );
+    }
     Ok(())
 }
 
@@ -1334,18 +1952,315 @@ pub(crate) fn alloc_id_tx(
     Ok(format!("{host}{sep}{next}"))
 }
 
+/// Whether `id` names an item by the pre-v3 record it was imported from
+/// (`friction:<host>#<n>` or `finding:<host>#<n>`, design S0 §4) rather than
+/// by its item id.
+pub fn is_legacy_ref(id: &str) -> bool {
+    id.starts_with("friction:") || id.starts_with("finding:")
+}
+
+/// Reads one item by id, or by its unique `legacy_ref` when `id` is one, with
+/// its links.
 fn get_item_tx(tx: &Connection, id: &str) -> Result<Option<TaskItemRow>> {
-    query_one(
+    let by = if is_legacy_ref(id) {
+        "legacy_ref"
+    } else {
+        "id"
+    };
+    let row = query_one(
         tx,
-        &format!("SELECT {TASK_ITEM_COLUMNS} FROM task_items WHERE id = ?"),
+        &format!("SELECT {TASK_ITEM_COLUMNS} FROM task_items WHERE {by} = ?"),
         [id],
         scan_task_item,
     )
-    .with_context(|| format!("reading task {id}"))
+    .with_context(|| format!("reading task {id}"))?;
+    let Some(mut row) = row else {
+        return Ok(None);
+    };
+    row.links = list_links_tx(tx, &row.id)?;
+    Ok(Some(row))
 }
 
 fn require_item_tx(tx: &Connection, id: &str) -> Result<TaskItemRow> {
     get_item_tx(tx, id)?.ok_or_else(|| anyhow!("task {id:?} not found"))
+}
+
+/// The item id `id` names (itself, or the item a legacy ref was imported as).
+fn resolve_item_id_tx(tx: &Connection, id: &str) -> Result<String> {
+    if !is_legacy_ref(id) {
+        return Ok(id.to_string());
+    }
+    let found: Option<String> = tx
+        .query_row(
+            "SELECT id FROM task_items WHERE legacy_ref = ?",
+            [id],
+            |r| text(r, 0),
+        )
+        .optional()
+        .with_context(|| format!("resolving {id}"))?;
+    found.ok_or_else(|| anyhow!("task {id:?} not found"))
+}
+
+fn scan_task_link(row: &Row<'_>) -> rusqlite::Result<TaskLinkRow> {
+    Ok(TaskLinkRow {
+        task_id: text(row, 0)?,
+        report_id: text(row, 1)?,
+        kind: text(row, 2)?,
+        created_at: parse_time(&text(row, 3)?),
+    })
+}
+
+/// Every link naming `id`, either end.
+fn list_links_tx(tx: &Connection, id: &str) -> Result<Vec<TaskLinkRow>> {
+    query_all(
+        tx,
+        "SELECT task_id, report_id, kind, created_at FROM task_links
+         WHERE task_id = ?1 OR report_id = ?1
+         ORDER BY created_at, task_id, report_id, kind",
+        [id],
+        scan_task_link,
+    )
+    .with_context(|| format!("reading links of {id}"))
+}
+
+/// Adds a `resolves` (task -> report) or `duplicate` (report -> report) link.
+/// The far end must be a report (design S0 §6); an existing link is kept.
+pub fn add_link_tx(
+    tx: &Connection,
+    task_id: &str,
+    report_id: &str,
+    kind: &str,
+    now: Time,
+) -> Result<String> {
+    let report = require_item_tx(tx, report_id)?;
+    if !report.is_report() {
+        bail!(
+            "{} is not a report: {} links only to a report (kind=report)",
+            report.id,
+            if kind == "duplicate" {
+                "--dup"
+            } else {
+                "--resolves"
+            }
+        );
+    }
+    if report.id == task_id {
+        bail!("{task_id} cannot link to itself");
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO task_links (task_id, report_id, kind, created_at) VALUES (?, ?, ?, ?)",
+        params![task_id, report.id, kind, time_nanos(&now)],
+    )
+    .with_context(|| format!("linking {task_id} {kind} {}", report.id))?;
+    Ok(report.id)
+}
+
+/// Removes a link; refuses one that does not exist.
+pub fn remove_link_tx(
+    tx: &Connection,
+    task_id: &str,
+    report_id: &str,
+    kind: &str,
+) -> Result<String> {
+    let report_id = resolve_item_id_tx(tx, report_id)?;
+    let n = tx
+        .execute(
+            "DELETE FROM task_links WHERE task_id = ? AND report_id = ? AND kind = ?",
+            params![task_id, report_id, kind],
+        )
+        .with_context(|| format!("unlinking {task_id} {kind} {report_id}"))?;
+    if n == 0 {
+        bail!("{task_id} has no {kind} link to {report_id}");
+    }
+    Ok(report_id)
+}
+
+/// How many of `parent`'s children are neither done nor cancelled (the S1
+/// router's seam, design S0 §6).
+pub fn open_children_count_tx(tx: &Connection, parent: &str) -> Result<u32> {
+    let n: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM task_items WHERE parent_id = ? AND state NOT IN ('done', 'cancelled')",
+            [parent],
+            |r| int(r, 0),
+        )
+        .with_context(|| format!("counting open children of {parent}"))?;
+    Ok(u32::try_from(n).unwrap_or(u32::MAX))
+}
+
+/// The `--if-version` refusal for `item`, which is not at `expected`.
+fn conflict_error(tx: &Connection, item: &TaskItemRow, expected: i64) -> TaskUpdateConflictError {
+    TaskUpdateConflictError {
+        id: item.id.clone(),
+        expected,
+        actual: Some(item.version),
+        short_id: short_item_id(tx, &item.id),
+        state: item.state.clone(),
+        owner: item.owner.clone(),
+    }
+}
+
+/// `t12` for an id on this store's own host, the full id otherwise.
+fn short_item_id(tx: &Connection, id: &str) -> String {
+    let host = get_meta_key(tx, "store_host")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    match parse_task_id(id) {
+        Ok((h, seq)) if !host.is_empty() && h.eq_ignore_ascii_case(&host) => format!("t{seq}"),
+        _ => id.to_string(),
+    }
+}
+
+/// Most characters a resolution may hold (design S0 §6).
+pub const MAX_RESOLUTION_CHARS: usize = 2000;
+
+/// The report closing and noting a task's change sets off, inside the
+/// transaction that made it (design S0 §6), returning the reports it changed:
+/// - each open report in `candidates` whose `resolves` tasks are now all done
+///   closes as done: outcome `commit` if any of them landed, else `note`, and a
+///   resolution naming each task and its resolution;
+/// - a report linked to a task that just entered cancelled gets a note and
+///   stays open;
+/// - a done report linked to a task that just reopened gets a note only.
+fn settle_linked_reports_tx(
+    tx: &Connection,
+    task: &TaskItemRow,
+    old_state: &str,
+    candidates: &BTreeSet<String>,
+    author: &str,
+    now: Time,
+) -> Result<Vec<String>> {
+    let mut touched = Vec::new();
+    let resolves_of = |task_id: &str| -> Result<Vec<String>> {
+        query_all(
+            tx,
+            "SELECT report_id FROM task_links WHERE task_id = ? AND kind = 'resolves' ORDER BY report_id",
+            [task_id],
+            |r| text(r, 0),
+        )
+        .with_context(|| format!("reading reports {task_id} resolves"))
+    };
+    let short_task = short_item_id(tx, &task.id);
+    let entered = |s: &str| task.state == s && old_state != s;
+    let reopened = matches!(old_state, "done" | "cancelled") && task.state == "open";
+    if entered("cancelled") || reopened {
+        for rid in resolves_of(&task.id)? {
+            let Some(report) = get_item_tx(tx, &rid)? else {
+                continue;
+            };
+            let report_closed = matches!(report.state.as_str(), "done" | "cancelled");
+            let body = if reopened {
+                if !report_closed {
+                    continue;
+                }
+                format!(
+                    "{short_task} was reopened; this report stays {} (reopen it if the fix no longer holds)",
+                    report.state
+                )
+            } else {
+                if report_closed {
+                    continue;
+                }
+                format!(
+                    "{short_task} was cancelled ({}); this report stays open",
+                    task.resolution.trim()
+                )
+            };
+            add_note_tx(
+                tx,
+                &rid,
+                &NewTaskNote {
+                    kind: "note".into(),
+                    author: author.to_string(),
+                    body,
+                    meta: BTreeMap::from([("linked_task".to_string(), serde_json::json!(task.id))]),
+                },
+                now,
+            )?;
+            touched.push(rid);
+        }
+    }
+    let mut candidates = candidates.clone();
+    if entered("done") {
+        candidates.extend(resolves_of(&task.id)?);
+    }
+    for rid in candidates {
+        let Some(report) = get_item_tx(tx, &rid)? else {
+            continue;
+        };
+        if matches!(report.state.as_str(), "done" | "cancelled") {
+            continue;
+        }
+        let tasks: Vec<TaskItemRow> = query_all(
+            tx,
+            &format!(
+                "SELECT {TASK_ITEM_COLUMNS} FROM task_items
+                 WHERE id IN (SELECT task_id FROM task_links WHERE report_id = ? AND kind = 'resolves')
+                 ORDER BY id"
+            ),
+            [&rid],
+            scan_task_item,
+        )
+        .with_context(|| format!("reading tasks that resolve {rid}"))?;
+        if tasks.is_empty() || tasks.iter().any(|t| t.state != "done") {
+            continue;
+        }
+        let parts: Vec<String> = tasks
+            .iter()
+            .map(|t| {
+                let s = short_item_id(tx, &t.id);
+                let res = t.resolution.trim();
+                if t.landed_rev.is_empty() {
+                    format!("{s}: {res}")
+                } else {
+                    format!("{s} (landed {}): {res}", short12(&t.landed_rev))
+                }
+            })
+            .collect();
+        let resolution = cap_chars(
+            &format!("Resolved by {}", parts.join("; ")),
+            MAX_RESOLUTION_CHARS,
+        );
+        let outcome = if tasks.iter().any(|t| !t.landed_rev.is_empty()) {
+            "commit"
+        } else {
+            "note"
+        };
+        let now_str = time_nanos(&now);
+        let n = tx
+            .execute(
+                "UPDATE task_items
+                 SET state = 'done', prev_state = '', blocked_reason = '', resolution = ?,
+                     outcome = ?, closed_at = ?, updated_at = ?, version = version + 1
+                 WHERE id = ? AND version = ?",
+                params![resolution, outcome, now_str, now_str, rid, report.version],
+            )
+            .with_context(|| format!("closing report {rid}"))?;
+        if n != 1 {
+            bail!("closing report {rid}: it was modified concurrently");
+        }
+        let mut meta = BTreeMap::new();
+        meta.insert("old_state".into(), serde_json::json!(report.state));
+        meta.insert("new_state".into(), serde_json::json!("done"));
+        meta.insert(
+            "resolved_by".into(),
+            serde_json::json!(tasks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>()),
+        );
+        add_note_tx(
+            tx,
+            &rid,
+            &NewTaskNote {
+                kind: "transition".into(),
+                author: author.to_string(),
+                body: resolution,
+                meta,
+            },
+            now,
+        )?;
+        touched.push(rid);
+    }
+    Ok(touched)
 }
 
 fn get_decision_tx(tx: &Connection, id: &str) -> Result<Option<DecisionRow>> {
@@ -1362,19 +2277,9 @@ fn require_decision_tx(tx: &Connection, id: &str) -> Result<DecisionRow> {
     get_decision_tx(tx, id)?.ok_or_else(|| anyhow!("decision {id:?} not found"))
 }
 
-fn list_open_blocking_decisions_tx(tx: &Connection, item_id: &str) -> Result<Vec<String>> {
-    query_all(
-        tx,
-        "SELECT id FROM decisions WHERE item_id = ? AND status = 'open' AND blocking = 1 ORDER BY id ASC",
-        [item_id],
-        |r| text(r, 0),
-    )
-    .with_context(|| format!("checking blocking decisions for {item_id}"))
-}
-
-/// A dependency is satisfied once its code is on the default line (`landed`),
-/// not only once it is installed: stacked work can then be claimed while a lead
-/// batches installs (friction #100). Keep `ready_task_items`'s query in step.
+/// A dependency is satisfied once it is done (schema v3: a landing is done, and
+/// installs are a badge, so stacked work can be claimed while a lead batches
+/// installs, friction #100).
 fn list_unsatisfied_deps_tx(tx: &Connection, item_id: &str) -> Result<Vec<(String, String)>> {
     query_all(
         tx,
@@ -1382,7 +2287,7 @@ fn list_unsatisfied_deps_tx(tx: &Connection, item_id: &str) -> Result<Vec<(Strin
          FROM task_deps d
          JOIN task_items t ON t.id = d.depends_on
          WHERE d.item_id = ?
-           AND t.state NOT IN ('landed', 'installed', 'done')
+           AND t.state <> 'done'
          ORDER BY d.depends_on ASC",
         [item_id],
         |r| Ok((text(r, 0)?, text(r, 1)?)),
@@ -1453,6 +2358,36 @@ fn attach_installed_hosts(
         }
     }
     Ok(())
+}
+
+/// Populates `links` (both ends) on each item, when the store has links.
+fn attach_links(store: &Store, conn: &Connection, items: &mut [TaskItemRow]) -> Result<()> {
+    if items.is_empty() || !has_table(store, conn, "task_links")? {
+        return Ok(());
+    }
+    let n: i64 = conn
+        .query_row("SELECT COUNT(*) FROM task_links", [], |r| int(r, 0))
+        .context("counting task links")?;
+    if n == 0 {
+        return Ok(());
+    }
+    for it in items.iter_mut() {
+        it.links = list_links_tx(conn, &it.id)?;
+    }
+    Ok(())
+}
+
+/// The column that `id` names an item by: its unique `legacy_ref` for
+/// `friction:`/`finding:` ids on a store that has the column, else `id`.
+fn item_key_column(store: &Store, conn: &Connection, id: &str) -> Result<&'static str> {
+    if !is_legacy_ref(id) {
+        return Ok("id");
+    }
+    if store.schema.is_none() || table_columns(conn, "task_items")?.contains("legacy_ref") {
+        Ok("legacy_ref")
+    } else {
+        Ok("id")
+    }
 }
 
 /// Ensures adding `item_id -> depends_on` introduces no cycle in `task_deps`.
@@ -1733,9 +2668,11 @@ pub struct TaskCheckInput {
     pub exit_code: Option<i32>,
     pub not_run: bool,
     pub author: String,
+    /// `--if-version`: record only while the item is at this version.
+    pub expected_version: Option<i64>,
 }
 
-/// Input to [`Store::record_batch_child_green`].
+/// Input to [`Store::record_batch_child_check`].
 #[derive(Clone, Debug)]
 pub struct BatchChildGreenInput {
     pub child_id: String,
@@ -1782,6 +2719,20 @@ impl Store {
             let _ = parse_major_version(&raw)?;
         }
         Ok(())
+    }
+
+    /// Refuses unless the task store is at this binary's schema: a store whose
+    /// v3 migration failed refuses reads with the recorded reason too, rather
+    /// than serving rows in v2 states (design S0 §2).
+    pub fn check_task_schema_current(&self) -> Result<()> {
+        let conn = self.conn();
+        if !has_table(self, &conn, "task_meta")? {
+            return Ok(());
+        }
+        if get_meta_key(&conn, "schema_version")?.is_none() {
+            return Ok(());
+        }
+        check_schema_version_tx(&conn)
     }
 
     /// Reads `task_meta` (returns sensible defaults on a pre-task read-only store).
@@ -2040,6 +2991,29 @@ impl Store {
         })
     }
 
+    /// Land-check's last scanned published tip per source (empty on a store
+    /// without any).
+    pub fn get_land_scans(&self) -> Result<BTreeMap<String, String>> {
+        let conn = self.conn();
+        if !has_table(self, &conn, "task_meta")? {
+            return Ok(BTreeMap::new());
+        }
+        let rows = query_all(
+            &conn,
+            "SELECT key, value FROM task_meta WHERE key LIKE 'land\\_scan:%' ESCAPE '\\' ORDER BY key",
+            [],
+            |r| Ok((text(r, 0)?, text(r, 1)?)),
+        )
+        .context("reading task_meta.land_scan entries")?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(k, v)| {
+                k.strip_prefix(LAND_SCAN_KEY_PREFIX)
+                    .map(|s| (s.to_string(), v))
+            })
+            .collect())
+    }
+
     /// Reads the store host's install watcher status (`""`, `"running"`, or
     /// `"stopped: <reason>"`) from `task_meta.install_watcher_status`.
     pub fn get_install_watcher_status(&self) -> Result<String> {
@@ -2095,22 +3069,50 @@ impl Store {
                     bail!("dependency task {dep:?} not found");
                 }
             }
+            if new.claim && new.owner.is_empty() {
+                bail!("creating a claimed task needs an owner");
+            }
+            if new.claim && !new.depends_on.is_empty() {
+                let unsatisfied: Vec<String> = new
+                    .depends_on
+                    .iter()
+                    .filter_map(|d| match get_item_tx(tx, d) {
+                        Ok(Some(dep)) if dep.state != "done" => {
+                            Some(Ok(format!("{} ({})", dep.id, dep.state)))
+                        }
+                        Ok(_) => None,
+                        Err(e) => Some(Err(e)),
+                    })
+                    .collect::<Result<_>>()?;
+                if !unsatisfied.is_empty() {
+                    bail!(
+                        "cannot create it claimed: unsatisfied dependenc(y/ies) {} (create it open and claim it once they are done)",
+                        unsatisfied.join(", ")
+                    );
+                }
+            }
             let id = alloc_id_tx(tx, store_host, "next_task_seq", "-t")?;
             let now = Time::now();
             let now_str = time_nanos(&now);
             let targets_json =
                 serde_json::to_string(&new.target_hosts).context("encoding target_hosts")?;
+            let (state, claimed_at) = if new.claim {
+                ("active", now_str.as_str())
+            } else {
+                ("open", "")
+            };
             tx.execute(
                 "INSERT INTO task_items (
-                    id, title, body, state, prev_state, blocked_reason, blocked_by_decision,
+                    id, title, body, state, prev_state, blocked_reason,
                     parent_id, source, target_hosts, owner, claim_host, claim_agent, assigned_by,
                     claimed_at, priority, created_by, created_at, updated_at, closed_at, version,
                     kind, error_signature, origin_host
-                ) VALUES (?, ?, ?, 'open', '', '', 0, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, '', 1, ?, ?, ?)",
+                ) VALUES (?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 1, ?, ?, ?)",
                 params![
                     id,
                     new.title,
                     new.body,
+                    state,
                     opt_fk(&new.parent_id),
                     new.source,
                     targets_json,
@@ -2118,6 +3120,7 @@ impl Store {
                     new.claim_host,
                     new.claim_agent,
                     new.assigned_by,
+                    claimed_at,
                     new.priority,
                     new.created_by,
                     now_str,
@@ -2131,13 +3134,33 @@ impl Store {
             for dep in &new.depends_on {
                 add_dep_tx(tx, &id, dep, now)?;
             }
+            for r in &new.resolves {
+                add_link_tx(tx, &id, r, "resolves", now)?;
+            }
+            if new.claim {
+                let mut meta = BTreeMap::new();
+                meta.insert("old_state".into(), serde_json::json!("open"));
+                meta.insert("new_state".into(), serde_json::json!("active"));
+                meta.insert("owner".into(), serde_json::json!(new.owner));
+                add_note_tx(
+                    tx,
+                    &id,
+                    &NewTaskNote {
+                        kind: "claim".into(),
+                        author: new.created_by.clone(),
+                        body: format!("created claimed by {}", new.owner),
+                        meta,
+                    },
+                    now,
+                )?;
+            }
             require_item_tx(tx, &id)
         })
     }
 
-    /// Atomically claims an `open`, unowned, unblocked task with satisfied deps
-    /// using an optimistic-lock CAS on `version`, recording `self_claimed` and
-    /// (for store-host owners) `claim_run_id` in the same transaction.
+    /// Atomically claims an `open` task (unowned, or pre-assigned to `owner`)
+    /// whose dependencies are all done, moving it to `active` with an
+    /// optimistic-lock CAS on `version` (schema v3, design S0 §8).
     #[allow(clippy::too_many_arguments)]
     pub fn claim_task_item(
         &self,
@@ -2146,21 +3169,17 @@ impl Store {
         claim_host: &str,
         claim_agent: &str,
         assigned_by: &str,
-        self_claimed: bool,
-        is_local_owner: bool,
         expected_version: Option<i64>,
         author: &str,
     ) -> Result<TaskItemRow> {
         self.in_write_tx(|tx| {
             check_schema_version_tx(tx)?;
             let item = require_item_tx(tx, id)?;
+            let id = item.id.as_str();
             if let Some(v) = expected_version
                 && item.version != v
             {
-                bail!(
-                    "claim conflict on {id}: expected version {v}, store is at version {}",
-                    item.version
-                );
+                return Err(conflict_error(tx, &item, v).into());
             }
             if item.state != "open" {
                 bail!(
@@ -2170,13 +3189,6 @@ impl Store {
             }
             if !item.owner.is_empty() && item.owner != owner {
                 bail!("cannot claim {id}: already owned by {}", item.owner);
-            }
-            let blockers = list_open_blocking_decisions_tx(tx, id)?;
-            if !blockers.is_empty() {
-                bail!(
-                    "cannot claim {id}: blocked by open decision(s) {}",
-                    blockers.join(", ")
-                );
             }
             let unsatisfied = list_unsatisfied_deps_tx(tx, id)?;
             if !unsatisfied.is_empty() {
@@ -2194,19 +3206,13 @@ impl Store {
             } else {
                 item.assigned_by.as_str()
             };
-            let claim_run_id = if is_local_owner {
-                open_run_id_tx(tx, claim_agent)?
-            } else {
-                0
-            };
             let now = Time::now();
             let now_str = time_nanos(&now);
             let n = tx
                 .execute(
                     "UPDATE task_items
-                     SET state = 'in_progress', owner = ?, claim_host = ?, claim_agent = ?,
-                         assigned_by = ?, claimed_at = ?, self_claimed = ?, claim_run_id = ?,
-                         updated_at = ?, version = version + 1
+                     SET state = 'active', owner = ?, claim_host = ?, claim_agent = ?,
+                         assigned_by = ?, claimed_at = ?, updated_at = ?, version = version + 1
                      WHERE id = ? AND state = 'open' AND (owner = '' OR owner = ?) AND version = ?",
                     params![
                         owner,
@@ -2214,8 +3220,6 @@ impl Store {
                         claim_agent,
                         effective_assigned_by,
                         now_str,
-                        i64::from(self_claimed),
-                        claim_run_id,
                         now_str,
                         id,
                         owner,
@@ -2228,7 +3232,7 @@ impl Store {
             }
             let mut meta = BTreeMap::new();
             meta.insert("old_state".into(), serde_json::json!("open"));
-            meta.insert("new_state".into(), serde_json::json!("in_progress"));
+            meta.insert("new_state".into(), serde_json::json!("active"));
             meta.insert("owner".into(), serde_json::json!(owner));
             if !effective_assigned_by.is_empty() {
                 meta.insert(
@@ -2266,16 +3270,11 @@ impl Store {
             if let Some(v) = expected_version
                 && item.version != v
             {
-                return Err(TaskUpdateConflictError {
-                    id: id.to_string(),
-                    expected: v,
-                    actual: Some(item.version),
-                }
-                .into());
+                return Err(conflict_error(tx, &item, v).into());
             }
             let now = Time::now();
             for art in artifacts {
-                add_artifact_tx(tx, id, art, now)?;
+                add_artifact_tx(tx, &item.id, art, now)?;
             }
             Ok(item)
         })
@@ -2289,34 +3288,48 @@ impl Store {
         expected_version: Option<i64>,
         f: impl FnOnce(&mut TaskMutateContext<'_>) -> Result<R>,
     ) -> Result<(TaskItemRow, R)> {
+        self.mutate_task_item_settling(id, expected_version, "", f)
+            .map(|(item, r, _)| (item, r))
+    }
+
+    /// Like [`Self::mutate_task_item`], then settles the reports linked to the
+    /// item in the same transaction (closing a report on its last done task, a
+    /// note when a linked task is cancelled or reopened; design S0 §6). Returns
+    /// the reports it changed, for their change events; `author` signs their
+    /// notes.
+    pub fn mutate_task_item_settling<R>(
+        &self,
+        id: &str,
+        expected_version: Option<i64>,
+        author: &str,
+        f: impl FnOnce(&mut TaskMutateContext<'_>) -> Result<R>,
+    ) -> Result<(TaskItemRow, R, Vec<String>)> {
         self.in_write_tx(|tx| {
             check_schema_version_tx(tx)?;
             let mut item = require_item_tx(tx, id)?;
+            let id = item.id.clone();
+            let id = id.as_str();
             let old_version = item.version;
+            let old_state = item.state.clone();
             if let Some(v) = expected_version
                 && old_version != v
             {
-                return Err(TaskUpdateConflictError {
-                    id: id.to_string(),
-                    expected: v,
-                    actual: Some(old_version),
-                }
-                .into());
+                return Err(conflict_error(tx, &item, v).into());
             }
             let refs = list_refs_tx(tx, id)?;
             let installs = list_installs_tx(tx, id)?;
-            let open_blocking_decisions = list_open_blocking_decisions_tx(tx, id)?;
             let now = Time::now();
-            let result = {
+            let (result, relinked) = {
                 let mut ctx = TaskMutateContext {
                     item: &mut item,
                     refs: &refs,
                     installs: &installs,
-                    open_blocking_decisions: &open_blocking_decisions,
                     tx,
                     now,
+                    relinked: BTreeSet::new(),
                 };
-                f(&mut ctx)?
+                let r = f(&mut ctx)?;
+                (r, ctx.relinked)
             };
             let targets_json =
                 serde_json::to_string(&item.target_hosts).context("encoding target_hosts")?;
@@ -2325,10 +3338,9 @@ impl Store {
                 .execute(
                     "UPDATE task_items
                      SET title = ?, body = ?, state = ?, prev_state = ?, blocked_reason = ?,
-                         blocked_by_decision = ?, parent_id = ?, source = ?, target_hosts = ?,
+                         parent_id = ?, source = ?, target_hosts = ?,
                          owner = ?, claim_host = ?, claim_agent = ?, assigned_by = ?,
-                         claimed_at = ?, self_claimed = ?, claim_run_id = ?, green_revision = ?,
-                         landed_revision = ?, priority = ?, updated_at = ?, closed_at = ?,
+                         claimed_at = ?, priority = ?, updated_at = ?, closed_at = ?,
                          kind = ?, resolution = ?, outcome = ?, error_signature = ?,
                          origin_host = ?, legacy_ref = ?, check_rev = ?, landed_rev = ?,
                          version = version + 1
@@ -2339,7 +3351,6 @@ impl Store {
                         item.state,
                         item.prev_state,
                         item.blocked_reason,
-                        i64::from(item.blocked_by_decision),
                         opt_fk(&item.parent_id),
                         item.source,
                         targets_json,
@@ -2348,10 +3359,6 @@ impl Store {
                         item.claim_agent,
                         item.assigned_by,
                         time_or_empty(&item.claimed_at),
-                        i64::from(item.self_claimed),
-                        item.claim_run_id,
-                        item.green_revision,
-                        item.landed_revision,
                         item.priority,
                         now_str,
                         time_or_empty(&item.closed_at),
@@ -2377,111 +3384,70 @@ impl Store {
                     id: id.to_string(),
                     expected: old_version,
                     actual: None,
+                    ..Default::default()
                 }
                 .into());
             }
             let updated = require_item_tx(tx, id)?;
-            Ok((updated, result))
+            let touched =
+                settle_linked_reports_tx(tx, &updated, &old_state, &relinked, author, now)?;
+            let updated = if touched.is_empty() {
+                updated
+            } else {
+                require_item_tx(tx, id)?
+            };
+            Ok((updated, result, touched))
         })
     }
 
-    /// Blocks `id`, optionally linking an existing open decision or atomically
-    /// creating a new `blocking = 1` decision in the same transaction.
+    /// Blocks `id` (open or active; an already blocked item keeps its
+    /// `prev_state` and takes the new reason), fenced on `expected_version`.
     pub fn block_task_item(
         &self,
-        store_host: &str,
         id: &str,
         reason: &str,
-        link_decision_id: &str,
-        new_decision: Option<&NewDecision>,
+        expected_version: Option<i64>,
         author: &str,
-    ) -> Result<(TaskItemRow, Option<DecisionRow>)> {
+    ) -> Result<TaskItemRow> {
         self.in_write_tx(|tx| {
             check_schema_version_tx(tx)?;
             let item = require_item_tx(tx, id)?;
+            let id = item.id.as_str();
+            if let Some(v) = expected_version
+                && item.version != v
+            {
+                return Err(conflict_error(tx, &item, v).into());
+            }
             let prev_state = match item.state.as_str() {
-                "open" | "in_progress" | "review" | "green" | "landed" => item.state.clone(),
+                "open" | "active" => item.state.clone(),
                 "blocked" => item.prev_state.clone(),
                 other => bail!(
-                    "cannot block {id}: state {other:?} cannot transition to \"blocked\""
+                    "cannot block {id}: state {other:?} cannot transition to \"blocked\" (reopen it first)"
                 ),
             };
             let now = Time::now();
-            let linked_decision = if let Some(ask) = new_decision {
-                let mut d = ask.clone();
-                d.item_id = id.to_string();
-                d.blocking = true;
-                Some(insert_decision_tx(tx, store_host, &d, now)?)
-            } else if !link_decision_id.is_empty() {
-                let dec = require_decision_tx(tx, link_decision_id)?;
-                if dec.status != "open" {
-                    bail!(
-                        "cannot block {id} on decision {link_decision_id}: decision status is {:?}, expected \"open\"",
-                        dec.status
-                    );
-                }
-                if !dec.item_id.is_empty() && dec.item_id != id {
-                    bail!(
-                        "cannot block {id} on decision {link_decision_id}: decision is already linked to {}",
-                        dec.item_id
-                    );
-                }
-                tx.execute(
-                    "UPDATE decisions SET item_id = ?, blocking = 1 WHERE id = ?",
-                    params![id, link_decision_id],
-                )
-                .with_context(|| format!("linking decision {link_decision_id} to {id}"))?;
-                Some(require_decision_tx(tx, link_decision_id)?)
-            } else {
-                None
-            };
-
             let blocked_reason = if !reason.is_empty() {
                 reason.to_string()
-            } else if let Some(d) = &linked_decision {
-                d.question.clone()
             } else {
                 item.blocked_reason.clone()
             };
-
-            let blocked_by_decision = if item.state == "blocked" {
-                // Preserve manual block (false) even if a decision is attached later;
-                // a manual block always requires an explicit unblock.
-                item.blocked_by_decision
-            } else {
-                linked_decision.is_some()
-            };
-
             let now_str = time_nanos(&now);
             let n = tx
                 .execute(
                     "UPDATE task_items
                      SET state = 'blocked', prev_state = ?, blocked_reason = ?,
-                         blocked_by_decision = ?, updated_at = ?, version = version + 1
+                         updated_at = ?, version = version + 1
                      WHERE id = ? AND version = ?",
-                    params![
-                        prev_state,
-                        blocked_reason,
-                        i64::from(blocked_by_decision),
-                        now_str,
-                        id,
-                        item.version
-                    ],
+                    params![prev_state, blocked_reason, now_str, id, item.version],
                 )
                 .with_context(|| format!("blocking task {id}"))?;
             if n != 1 {
                 bail!("block conflict on {id}: item was modified concurrently");
             }
-
             let mut meta = BTreeMap::new();
             meta.insert("old_state".into(), serde_json::json!(item.state));
             meta.insert("new_state".into(), serde_json::json!("blocked"));
-            if let Some(d) = &linked_decision {
-                meta.insert("decision_id".into(), serde_json::json!(d.id));
-            }
-            let note_body = if let Some(d) = &linked_decision {
-                format!("blocked on decision {}: {}", d.id, blocked_reason)
-            } else if !blocked_reason.is_empty() {
+            let note_body = if !blocked_reason.is_empty() {
                 format!("blocked: {blocked_reason}")
             } else {
                 "blocked".to_string()
@@ -2490,21 +3456,22 @@ impl Store {
                 tx,
                 id,
                 &NewTaskNote {
-                    kind: if linked_decision.is_some() {
-                        "decision".into()
-                    } else {
-                        "transition".into()
-                    },
+                    kind: "transition".into(),
                     author: author.to_string(),
                     body: note_body,
                     meta,
                 },
                 now,
             )?;
-
-            let updated = require_item_tx(tx, id)?;
-            Ok((updated, linked_decision))
+            require_item_tx(tx, id)
         })
+    }
+
+    /// How many of `parent`'s children are neither done nor cancelled (the S1
+    /// router's seam, design S0 §6).
+    pub fn open_children_count(&self, parent: &str) -> Result<u32> {
+        let conn = self.conn();
+        open_children_count_tx(&conn, parent)
     }
 
     /// Upserts a host install row in `task_installs`. Refuses any `host` not
@@ -2575,21 +3542,20 @@ impl Store {
         self.in_write_tx(|tx| {
             check_schema_version_tx(tx)?;
             let item = require_item_tx(tx, item_id)?;
-            if item.state != "landed" && item.state != "installed" {
+            let item_id = item.id.as_str();
+            if item.state != "done" || item.landed_rev.trim().is_empty() {
                 bail!(
-                    "cannot record install on {item_id}: state is {:?}, expected \"landed\" or \"installed\"",
+                    "cannot record install on {item_id}: it is {} without a landing (installs are recorded on done tasks that land-check stamped with landed_rev)",
                     item.state
                 );
             }
             if let Some(expected_rev) = expected_landed_revision
-                && !item
-                    .effective_landed_revision()
-                    .eq_ignore_ascii_case(expected_rev)
+                && !item.landed_rev.trim().eq_ignore_ascii_case(expected_rev)
             {
                 bail!(
                     "cannot record install on {item_id}: landed revision changed concurrently (expected {:?}, store has {:?})",
                     expected_rev,
-                    item.effective_landed_revision(),
+                    item.landed_rev,
                 );
             }
             let Some(canonical_target) = item
@@ -2623,20 +3589,11 @@ impl Store {
             .with_context(|| format!("recording install for {item_id} on {canonical_target}"))?;
 
             let installs = list_installs_tx(tx, item_id)?;
-            let all_installed = !item.target_hosts.is_empty()
-                && item
-                    .target_hosts
-                    .iter()
-                    .all(|h| installs.iter().any(|ins| ins.host.eq_ignore_ascii_case(h)));
-
-            let new_state = if item.state == "landed" && all_installed {
-                "installed"
-            } else {
-                item.state.as_str()
-            };
+            // The install badge is part of the item: bump its version so views
+            // re-read it (schema v3: no state moves).
             tx.execute(
-                "UPDATE task_items SET state = ?, updated_at = ?, version = version + 1 WHERE id = ? AND version = ?",
-                params![new_state, now_str, item_id, item.version],
+                "UPDATE task_items SET updated_at = ?, version = version + 1 WHERE id = ? AND version = ?",
+                params![now_str, item_id, item.version],
             )
             .with_context(|| format!("updating task {item_id} after install"))?;
 
@@ -2645,19 +3602,11 @@ impl Store {
             meta.insert("build_revision".into(), serde_json::json!(build_revision));
             meta.insert("source".into(), serde_json::json!(source));
             meta.insert("checked_on".into(), serde_json::json!(checked_on));
-            if new_state != item.state {
-                meta.insert("old_state".into(), serde_json::json!(item.state));
-                meta.insert("new_state".into(), serde_json::json!(new_state));
-            }
             add_note_tx(
                 tx,
                 item_id,
                 &NewTaskNote {
-                    kind: if new_state != item.state {
-                        "transition".into()
-                    } else {
-                        "note".into()
-                    },
+                    kind: "note".into(),
                     author: author.to_string(),
                     body: format!("installed {build_revision} on {canonical_target} ({source})"),
                     meta,
@@ -2671,10 +3620,11 @@ impl Store {
     }
 
     /// Records a deduplicated install-check skip note for a still-waiting
-    /// target host on a `landed` task. Returns `Ok(true)` when a new note was
-    /// recorded, or `Ok(false)` when the item is no longer `landed`, the host
-    /// is already installed (or not a target), or the latest skip note for
-    /// that host already carried the exact same `reason`.
+    /// target host on a landed (done, `landed_rev` set) task. Returns
+    /// `Ok(true)` when a new note was recorded, or `Ok(false)` when the item is
+    /// no longer landed, the host is already installed (or not a target), or
+    /// the latest skip note for that host already carried the exact same
+    /// `reason`.
     pub fn record_task_install_skip(
         &self,
         item_id: &str,
@@ -2690,7 +3640,8 @@ impl Store {
         self.in_write_tx(|tx| {
             check_schema_version_tx(tx)?;
             let item = require_item_tx(tx, item_id)?;
-            if item.state != "landed" {
+            let item_id = item.id.as_str();
+            if item.state != "done" || item.landed_rev.trim().is_empty() {
                 return Ok(false);
             }
             let Some(target_host) = item
@@ -2777,6 +3728,11 @@ impl Store {
         self.in_write_tx(|tx| {
             check_schema_version_tx(tx)?;
             let item = require_item_tx(tx, &input.item_id)?;
+            if let Some(v) = input.expected_version
+                && item.version != v
+            {
+                return Err(conflict_error(tx, &item, v).into());
+            }
             let head_refs = query_all(
                 tx,
                 &format!(
@@ -2901,8 +3857,8 @@ impl Store {
                     }
                 }
             }
-            if item.state != "review" {
-                failures.push(format!("task is {}, not review", item.state));
+            if matches!(item.state.as_str(), "done" | "cancelled") {
+                failures.push(format!("task is {} (reopen it to check it again)", item.state));
             }
 
             let moved_to_green = failures.is_empty();
@@ -2954,31 +3910,28 @@ impl Store {
                 let checked_revision = matching_ref
                     .map(|r| r.revision.as_str())
                     .unwrap_or(input.revision.as_str());
-                tx.execute(
-                    "UPDATE task_items SET state = 'green', green_revision = ?, updated_at = ?, version = version + 1 WHERE id = ? AND state = 'review' AND version = ?",
-                    params![checked_revision, now_str, input.item_id, item.version],
-                )
-                .with_context(|| format!("moving task {} review -> green", input.item_id))?;
-                meta.insert("old_state".into(), serde_json::json!("review"));
-                meta.insert("new_state".into(), serde_json::json!("green"));
-                meta.insert(
-                    "green_revision".into(),
-                    serde_json::json!(checked_revision),
-                );
+                let n = tx
+                    .execute(
+                        "UPDATE task_items SET check_rev = ?, updated_at = ?, version = version + 1 WHERE id = ? AND version = ?",
+                        params![checked_revision, now_str, item.id, item.version],
+                    )
+                    .with_context(|| format!("stamping the check badge on {}", item.id))?;
+                if n != 1 {
+                    bail!("check conflict on {}: item was modified concurrently", item.id);
+                }
+                meta.insert("check_rev".into(), serde_json::json!(checked_revision));
                 let short_rev: String = checked_revision.chars().take(12).collect();
                 format!(
-                    "check passed (job {job_ref}, {script_desc}, revision {short_rev}, no local changes): moved review -> green"
+                    "check passed (job {job_ref}, {script_desc}, revision {short_rev}, no local changes)"
                 )
             } else {
                 meta.insert("reason".into(), serde_json::json!(reason));
-                format!(
-                    "check recorded without moving to green (job {job_ref}, {script_desc}): {reason}"
-                )
+                format!("check did not pass (job {job_ref}, {script_desc}): {reason}")
             };
 
             add_note_tx(
                 tx,
-                &input.item_id,
+                &item.id,
                 &NewTaskNote {
                     kind: "check".into(),
                     author: input.author.clone(),
@@ -2988,21 +3941,22 @@ impl Store {
                 now,
             )?;
 
-            let updated = require_item_tx(tx, &input.item_id)?;
+            let updated = require_item_tx(tx, &item.id)?;
             Ok((updated, moved_to_green, reason))
         })
     }
 
-    /// Moves a direct `review` child of `input.batch_parent` to `green` citing
-    /// the parent batch task's passing recorded check job.
+    /// Stamps the check badge (`check_rev`) on a direct child of
+    /// `input.batch_parent` citing the parent batch task's passing recorded
+    /// check job (schema v3: no state moves).
     ///
-    /// Re-verifies inside the write transaction that the child is still in
-    /// `review`, still has `parent_id == input.batch_parent`, matches
+    /// Re-verifies inside the write transaction that the child is still open,
+    /// active or blocked, still has `parent_id == input.batch_parent`, matches
     /// `input.expected_source`, and still has head revision
     /// `input.expected_revision`. Returns `Ok(Err(reason))` without mutating
     /// when a precondition no longer holds (e.g. concurrent edit), or
-    /// `Ok(Ok(updated))` when moved `review -> green`.
-    pub fn record_batch_child_green(
+    /// `Ok(Ok(updated))` when stamped.
+    pub fn record_batch_child_check(
         &self,
         input: &BatchChildGreenInput,
     ) -> Result<std::result::Result<TaskItemRow, String>> {
@@ -3015,8 +3969,8 @@ impl Store {
                     item.parent_id, input.batch_parent
                 )));
             }
-            if item.state != "review" {
-                return Ok(Err(format!("state is {}, not review", item.state)));
+            if matches!(item.state.as_str(), "done" | "cancelled") {
+                return Ok(Err(format!("state is {}", item.state)));
             }
             let item_source = item.source.trim();
             if item_source.is_empty()
@@ -3056,10 +4010,10 @@ impl Store {
             let now_str = time_nanos(&now);
             let changed = tx
                 .execute(
-                    "UPDATE task_items SET state = 'green', green_revision = ?, updated_at = ?, version = version + 1 WHERE id = ? AND state = 'review' AND version = ?",
-                    params![head.revision, now_str, input.child_id, item.version],
+                    "UPDATE task_items SET check_rev = ?, updated_at = ?, version = version + 1 WHERE id = ? AND version = ?",
+                    params![head.revision, now_str, item.id, item.version],
                 )
-                .with_context(|| format!("moving batch child {} review -> green", input.child_id))?;
+                .with_context(|| format!("stamping the check badge on batch child {}", item.id))?;
             if changed == 0 {
                 return Ok(Err("concurrent state/version change".to_string()));
             }
@@ -3070,9 +4024,7 @@ impl Store {
                 "batch_revision".into(),
                 serde_json::json!(input.batch_revision),
             );
-            meta.insert("old_state".into(), serde_json::json!("review"));
-            meta.insert("new_state".into(), serde_json::json!("green"));
-            meta.insert("green_revision".into(), serde_json::json!(head.revision));
+            meta.insert("check_rev".into(), serde_json::json!(head.revision));
             meta.insert("passed".into(), serde_json::json!(true));
             if !input.job_ref.is_empty() {
                 meta.insert("job_ref".into(), serde_json::json!(input.job_ref));
@@ -3126,7 +4078,7 @@ impl Store {
             }
             details.push(format!("child revision {short_child} is ancestor"));
             let mut body = format!(
-                "batch check passed via {} ({}): moved review -> green",
+                "batch check passed via {} ({})",
                 input.batch_parent,
                 details.join(", "),
             );
@@ -3159,9 +4111,10 @@ impl Store {
             return Ok(None);
         }
         let cols = task_item_columns(self, &conn)?;
+        let by = item_key_column(self, &conn, id)?;
         let Some(mut item) = query_one(
             &conn,
-            &format!("SELECT {cols} FROM task_items WHERE id = ?"),
+            &format!("SELECT {cols} FROM task_items WHERE {by} = ?"),
             [id],
             scan_task_item,
         )
@@ -3170,6 +4123,7 @@ impl Store {
             return Ok(None);
         };
         attach_installed_hosts(self, &conn, std::slice::from_mut(&mut item))?;
+        attach_links(self, &conn, std::slice::from_mut(&mut item))?;
         Ok(Some(item))
     }
 
@@ -3213,49 +4167,7 @@ impl Store {
         let mut items = query_all(&conn, &q, rusqlite::params_from_iter(args), scan_task_item)
             .context("listing task items")?;
         attach_installed_hosts(self, &conn, &mut items)?;
-        Ok(items)
-    }
-
-    /// Ready queue: `state = 'open'`, `owner = ''`, zero open `blocking = 1`
-    /// decisions, and every `depends_on` in a satisfied terminal state
-    /// (`done`, `installed`, or `landed` when `target_hosts = '[]'`), sorted
-    /// by `(priority ASC, created_at ASC, id ASC)`.
-    pub fn ready_task_items(&self, source: &str, parent_id: &str) -> Result<Vec<TaskItemRow>> {
-        let conn = self.conn();
-        if !has_table(self, &conn, "task_items")? {
-            return Ok(Vec::new());
-        }
-        let cols = task_item_columns(self, &conn)?;
-        let source_col = task_item_source_col(self, &conn)?;
-        let mut q = format!(
-            "SELECT {cols}
-             FROM task_items
-             WHERE state = 'open'
-               AND owner = ''
-               AND NOT EXISTS (
-                   SELECT 1 FROM decisions d
-                   WHERE d.item_id = task_items.id AND d.status = 'open' AND d.blocking = 1
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM task_deps dep
-                   JOIN task_items dep_item ON dep_item.id = dep.depends_on
-                   WHERE dep.item_id = task_items.id
-                     AND dep_item.state NOT IN ('landed', 'installed', 'done')
-               )"
-        );
-        let mut args: Vec<rusqlite::types::Value> = Vec::new();
-        if !source.is_empty() {
-            q += &format!(" AND {source_col} = ?");
-            args.push(source.to_string().into());
-        }
-        if !parent_id.is_empty() {
-            q += " AND parent_id = ?";
-            args.push(parent_id.to_string().into());
-        }
-        q += " ORDER BY priority ASC, created_at ASC, id ASC";
-        let mut items = query_all(&conn, &q, rusqlite::params_from_iter(args), scan_task_item)
-            .context("querying ready task items")?;
-        attach_installed_hosts(self, &conn, &mut items)?;
+        attach_links(self, &conn, &mut items)?;
         Ok(items)
     }
 
@@ -3267,9 +4179,10 @@ impl Store {
             return Ok(None);
         }
         let cols = task_item_columns(self, &conn)?;
+        let by = item_key_column(self, &conn, id)?;
         let Some(mut item) = query_one(
             &conn,
-            &format!("SELECT {cols} FROM task_items WHERE id = ?"),
+            &format!("SELECT {cols} FROM task_items WHERE {by} = ?"),
             [id],
             scan_task_item,
         )
@@ -3277,6 +4190,9 @@ impl Store {
         else {
             return Ok(None);
         };
+        attach_links(self, &conn, std::slice::from_mut(&mut item))?;
+        let id = item.id.clone();
+        let id = id.as_str();
         let ref_cols = task_ref_columns(self, &conn)?;
         let install_cols = task_install_columns(self, &conn)?;
         let dec_cols = decision_columns(self, &conn)?;
@@ -3304,15 +4220,19 @@ impl Store {
         )
         .with_context(|| format!("reading children for {id}"))?;
         attach_installed_hosts(self, &conn, &mut children)?;
-        let decisions = query_all(
-            &conn,
-            &format!(
-                "SELECT {dec_cols} FROM decisions WHERE item_id = ? ORDER BY asked_at ASC, id ASC"
-            ),
-            [id],
-            scan_decision,
-        )
-        .with_context(|| format!("reading decisions for {id}"))?;
+        let decisions = if has_table_conn(&conn, "decisions")? {
+            query_all(
+                &conn,
+                &format!(
+                    "SELECT {dec_cols} FROM decisions WHERE item_id = ? ORDER BY asked_at ASC, id ASC"
+                ),
+                [id],
+                scan_decision,
+            )
+            .with_context(|| format!("reading decisions for {id}"))?
+        } else {
+            Vec::new()
+        };
         let notes = query_all(
             &conn,
             &format!(
@@ -3721,47 +4641,10 @@ impl Store {
                 bail!("decision {id} was answered or its needs changed concurrently");
             }
 
-            let mut unblocked = Vec::new();
-            if !dec.item_id.is_empty() && dec.blocking {
-                let remaining = list_open_blocking_decisions_tx(tx, &dec.item_id)?;
-                if remaining.is_empty()
-                    && let Some(item) = get_item_tx(tx, &dec.item_id)?
-                    && item.state == "blocked"
-                    && item.blocked_by_decision
-                {
-                    let restore = if item.prev_state.is_empty() {
-                        "open"
-                    } else {
-                        item.prev_state.as_str()
-                    };
-                    tx.execute(
-                        "UPDATE task_items
-                         SET state = ?, prev_state = '', blocked_reason = '',
-                             blocked_by_decision = 0, updated_at = ?, version = version + 1
-                         WHERE id = ? AND state = 'blocked' AND blocked_by_decision = 1",
-                        params![restore, now_str, item.id],
-                    )
-                    .with_context(|| format!("auto-unblocking task {}", item.id))?;
-                    let mut meta = BTreeMap::new();
-                    meta.insert("old_state".into(), serde_json::json!("blocked"));
-                    meta.insert("new_state".into(), serde_json::json!(restore));
-                    meta.insert("decision_id".into(), serde_json::json!(id));
-                    add_note_tx(
-                        tx,
-                        &item.id,
-                        &NewTaskNote {
-                            kind: "decision".into(),
-                            author: ans.answered_by.clone(),
-                            body: format!("unblocked by decision {id}"),
-                            meta,
-                        },
-                        now,
-                    )?;
-                    unblocked.push(item.id);
-                }
-            }
+            // Schema v3: a block never waits on a decision, so an answer
+            // unblocks nothing (decisions go entirely with lane C's deletions).
             let updated = require_decision_tx(tx, id)?;
-            Ok((updated, unblocked))
+            Ok((updated, Vec::new()))
         })
     }
 
@@ -4036,6 +4919,12 @@ impl Store {
                 snapshot.meta.schema_version
             );
         }
+        if snapshot.meta.schema_version < TASK_STORE_SCHEMA_VERSION {
+            bail!(
+                "cannot import a schema v{} task snapshot into a v{TASK_STORE_SCHEMA_VERSION} store: import it with the agent that exported it, then open the store with this one so its migration converts it",
+                snapshot.meta.schema_version
+            );
+        }
         self.in_write_tx(|tx| {
             check_schema_version_tx(tx)?;
             let local_host = ensure_meta_initialized_tx(tx, store_host)?;
@@ -4082,18 +4971,14 @@ impl Store {
                 }
                 let targets_json =
                     serde_json::to_string(&item.target_hosts).context("encoding target_hosts")?;
-                let imported_run_id = if item.claim_host == local_host {
-                    item.claim_run_id.max(0)
-                } else {
-                    0
-                };
                 tx.execute(
                     "INSERT INTO task_items (
-                        id, title, body, state, prev_state, blocked_reason, blocked_by_decision,
+                        id, title, body, state, prev_state, blocked_reason,
                         parent_id, source, target_hosts, owner, claim_host, claim_agent, assigned_by,
-                        claimed_at, self_claimed, claim_run_id, green_revision, landed_revision, priority, created_by,
-                        created_at, updated_at, closed_at, version
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        claimed_at, priority, created_by, created_at, updated_at, closed_at, version,
+                        kind, resolution, outcome, error_signature, origin_host, legacy_ref,
+                        check_rev, landed_rev
+                    ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     params![
                         item.id,
                         item.title,
@@ -4101,7 +4986,6 @@ impl Store {
                         item.state,
                         item.prev_state,
                         item.blocked_reason,
-                        i64::from(item.blocked_by_decision),
                         item.source,
                         targets_json,
                         item.owner,
@@ -4109,20 +4993,41 @@ impl Store {
                         item.claim_agent,
                         item.assigned_by,
                         time_or_empty(&item.claimed_at),
-                        i64::from(item.self_claimed),
-                        imported_run_id,
-                        item.green_revision,
-                        item.landed_revision,
                         item.priority,
                         item.created_by,
                         time_nanos(&item.created_at),
                         time_nanos(&item.updated_at),
                         time_or_empty(&item.closed_at),
                         item.version.max(1),
+                        if item.kind.is_empty() {
+                            "task"
+                        } else {
+                            item.kind.as_str()
+                        },
+                        item.resolution,
+                        item.outcome,
+                        item.error_signature,
+                        item.origin_host,
+                        item.legacy_ref,
+                        item.check_rev,
+                        item.landed_rev,
                     ],
                 )
                 .with_context(|| format!("importing task item {}", item.id))?;
                 counts.items += 1;
+            }
+            // Links, once every item exists (each link is carried on its
+            // `task_id` end).
+            for item in &snapshot.items {
+                for l in item.links.iter().filter(|l| l.task_id == item.id) {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO task_links (task_id, report_id, kind, created_at) VALUES (?, ?, ?, ?)",
+                        params![l.task_id, l.report_id, l.kind, time_nanos(&l.created_at)],
+                    )
+                    .with_context(|| {
+                        format!("importing link {} {} {}", l.task_id, l.kind, l.report_id)
+                    })?;
+                }
             }
             // Pass 2: wire parent_id links and validate acyclicity.
             for item in &snapshot.items {

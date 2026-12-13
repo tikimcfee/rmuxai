@@ -215,7 +215,15 @@ pub(crate) fn parse_task_states(raw_list: &[String]) -> anyhow::Result<Vec<TaskS
             if trimmed.is_empty() {
                 continue;
             }
-            let st = TaskState::from_str(trimmed)?;
+            let st = match trimmed {
+                // Schema v3: `in_progress` is `active`; the old evidence states
+                // are badges now.
+                "in_progress" => TaskState::Active,
+                "review" | "green" | "landed" | "installed" => {
+                    anyhow::bail!("{}", agent_bus::TASK_PRE_V3_STATE_HINT)
+                }
+                other => TaskState::from_str(other)?,
+            };
             if !out.contains(&st) {
                 out.push(st);
             }
@@ -423,12 +431,14 @@ fn format_watch_line(from_state: Option<TaskState>, item: &TaskItem) -> String {
         meta.push(clean_line(&item.source));
     }
     meta.push(format!("v{}", item.version));
-    let eff_rev = item.effective_landed_revision();
-    if !eff_rev.is_empty() {
-        let short: String = eff_rev.chars().take(12).collect();
-        meta.push(format!("ref {short}"));
+    if !item.landed_rev.is_empty() {
+        let short: String = item.landed_rev.chars().take(12).collect();
+        meta.push(format!("landed {short}"));
+    } else if !item.check_rev.is_empty() {
+        let short: String = item.check_rev.chars().take(12).collect();
+        meta.push(format!("check {short}"));
     }
-    if item.state == TaskState::Landed && !item.target_hosts.is_empty() {
+    if !item.landed_rev.is_empty() && !item.target_hosts.is_empty() {
         meta.push(format!(
             "installs {}/{}",
             item.installed_hosts.len(),

@@ -20,26 +20,27 @@ use agent_bus::{
     DecisionNeeds, DecisionNote, DecisionNoteRequest, DecisionOption, DecisionRecordReply,
     DecisionRecordRequest, DecisionSetNeedsRequest, DecisionStatus, HOST_NOT_VERIFIED,
     LAND_MATCH_BATCH, LAND_MATCH_CONTAINED, LAND_MATCH_EXPLICIT, LAND_MATCH_PATCH_ID,
-    LAND_MATCH_SQUASH_PATCH_ID, MAX_CHECK_SCRIPT_BYTES, ProofKind, TASK_DEFAULT_PRIORITY,
-    TASK_SCHEMA_VERSION, TaskAction, TaskArtifact, TaskArtifactKind, TaskArtifactsRequest,
-    TaskBlockReply, TaskBlockRequest, TaskCheckReply, TaskCheckScriptReply, TaskClaimRequest,
-    TaskConfigReply, TaskConfigSetCheckRequest, TaskConfigSetFloorRequest,
-    TaskConfigSetSourceRequest, TaskCreateRequest, TaskDecisionFloors, TaskDep, TaskDetail,
-    TaskDoneRequest, TaskExportMeta, TaskExportRecord, TaskExportReply, TaskImportReply,
-    TaskImportRequest, TaskInstall, TaskInstallSource, TaskItem, TaskKind, TaskListRequest,
-    TaskMarkArtifactsCleanedRequest, TaskNote, TaskNoteKind, TaskReadyRequest,
-    TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRef, TaskRegisteredCheck, TaskReply,
-    TaskRequest, TaskState, TaskStoreInfo, TaskUpdateRequest, TaskWhereReply, Time as BusTime,
-    validate_agent, validate_host,
+    LAND_MATCH_RECORD, LAND_MATCH_SQUASH_PATCH_ID, LAND_MATCH_TRAILER, MAX_CHECK_SCRIPT_BYTES,
+    ProofKind, TASK_DEFAULT_PRIORITY, TASK_PRE_V3_STATE_HINT, TASK_SCHEMA_VERSION, TaskAction,
+    TaskArtifact, TaskArtifactKind, TaskArtifactsRequest, TaskBlockReply, TaskBlockRequest,
+    TaskCheckReply, TaskCheckScriptReply, TaskClaimRequest, TaskConfigReply,
+    TaskConfigSetCheckRequest, TaskConfigSetFloorRequest, TaskConfigSetSourceRequest,
+    TaskCreateRequest, TaskDecisionFloors, TaskDep, TaskDetail, TaskDoneRequest, TaskExportMeta,
+    TaskExportRecord, TaskExportReply, TaskImportReply, TaskImportRequest, TaskInstall,
+    TaskInstallSource, TaskItem, TaskKind, TaskLandCheck, TaskLink, TaskLinkKind, TaskListRequest,
+    TaskMarkArtifactsCleanedRequest, TaskNote, TaskNoteKind, TaskOutcome, TaskRecordCheckRequest,
+    TaskRecordInstallRequest, TaskRef, TaskRegisteredCheck, TaskReply, TaskRequest, TaskState,
+    TaskStoreInfo, TaskUpdateRequest, TaskWhereReply, Time as BusTime, validate_agent,
+    validate_host,
 };
 use agent_source::Source as _;
 use agent_store::Time as StoreTime;
 use agent_store::task_items::{
     BatchChildGreenInput, DecisionAnswerUpdate, DecisionFilter, DecisionNoteRow, DecisionOptionRow,
-    DecisionRow, MAX_TASK_SEQ, NewDecision, NewTaskArtifact, NewTaskItem, NewTaskNote, NewTaskRef,
-    RegisteredCheck, TaskArtifactFilter, TaskArtifactRow, TaskCheckInput, TaskDepRow,
-    TaskDetailRow, TaskInstallRow, TaskItemFilter, TaskItemRow, TaskMeta, TaskNoteRow, TaskRefRow,
-    TaskSnapshot, parse_decision_id, parse_task_id,
+    DecisionRow, MAX_RESOLUTION_CHARS, MAX_TASK_SEQ, NewDecision, NewTaskArtifact, NewTaskItem,
+    NewTaskNote, NewTaskRef, RegisteredCheck, TaskArtifactFilter, TaskArtifactRow, TaskCheckInput,
+    TaskDepRow, TaskDetailRow, TaskInstallRow, TaskItemFilter, TaskItemRow, TaskLinkRow, TaskMeta,
+    TaskNoteRow, TaskRefRow, TaskSnapshot, parse_decision_id, parse_task_id,
 };
 use agent_store::{
     NewPracticeProposal, PRACTICE_PROPOSAL_ACTION_ACCEPT, PRACTICE_PROPOSAL_ACTION_COMMENT,
@@ -430,7 +431,6 @@ fn to_wire_item(r: TaskItemRow) -> Result<TaskItem> {
         state: r.state.parse()?,
         prev_state,
         blocked_reason: r.blocked_reason,
-        blocked_by_decision: r.blocked_by_decision,
         parent_id: r.parent_id,
         source: r.source,
         target_hosts: r.target_hosts,
@@ -440,10 +440,6 @@ fn to_wire_item(r: TaskItemRow) -> Result<TaskItem> {
         claim_agent: r.claim_agent,
         assigned_by: r.assigned_by,
         claimed_at: bus_time(&r.claimed_at),
-        self_claimed: r.self_claimed,
-        claim_run_id: r.claim_run_id,
-        green_revision: r.green_revision,
-        landed_revision: r.landed_revision,
         priority: r.priority,
         created_by: r.created_by,
         created_at: bus_time(&r.created_at),
@@ -466,6 +462,18 @@ fn to_wire_item(r: TaskItemRow) -> Result<TaskItem> {
         legacy_ref: r.legacy_ref,
         check_rev: r.check_rev,
         landed_rev: r.landed_rev,
+        links: r
+            .links
+            .into_iter()
+            .map(|l| {
+                Ok(TaskLink {
+                    task_id: l.task_id,
+                    report_id: l.report_id,
+                    kind: l.kind.parse()?,
+                    created_at: bus_time(&l.created_at),
+                })
+            })
+            .collect::<Result<Vec<_>>>()?,
         ..Default::default()
     })
 }
@@ -481,7 +489,6 @@ fn from_wire_item(w: TaskItem) -> TaskItemRow {
             .map(|s| s.as_str().to_string())
             .unwrap_or_default(),
         blocked_reason: w.blocked_reason,
-        blocked_by_decision: w.blocked_by_decision,
         parent_id: w.parent_id,
         source: w.source,
         target_hosts: w.target_hosts,
@@ -491,10 +498,6 @@ fn from_wire_item(w: TaskItem) -> TaskItemRow {
         claim_agent: w.claim_agent,
         assigned_by: w.assigned_by,
         claimed_at: store_time(&w.claimed_at),
-        self_claimed: w.self_claimed,
-        claim_run_id: w.claim_run_id,
-        green_revision: w.green_revision,
-        landed_revision: w.landed_revision,
         priority: w.priority,
         created_by: w.created_by,
         created_at: store_time(&w.created_at),
@@ -512,6 +515,16 @@ fn from_wire_item(w: TaskItem) -> TaskItemRow {
         legacy_ref: w.legacy_ref,
         check_rev: w.check_rev,
         landed_rev: w.landed_rev,
+        links: w
+            .links
+            .into_iter()
+            .map(|l| TaskLinkRow {
+                task_id: l.task_id,
+                report_id: l.report_id,
+                kind: l.kind.as_str().to_string(),
+                created_at: store_time(&l.created_at),
+            })
+            .collect(),
     }
 }
 
@@ -804,7 +817,6 @@ impl AgentService {
             TaskAction::Block(b) => self.tasks_block(caller, b),
             TaskAction::Done(d) => self.tasks_done(caller, d),
             TaskAction::List(l) => self.tasks_list(l),
-            TaskAction::Ready(r) => self.tasks_ready(r),
             TaskAction::Show { id } => self.tasks_show(&id),
             TaskAction::Artifacts(a) => self.tasks_artifacts(a),
             TaskAction::MarkArtifactCleaned { artifact_id } => {
@@ -1012,12 +1024,14 @@ impl AgentService {
             .collect();
         let sources = self.effective_sources()?;
         let install_watcher_status = self.storage.get_install_watcher_status()?;
+        let land_scans = self.storage.get_land_scans()?;
         Ok(TaskConfigReply {
             store_host,
             checks,
             sources,
             floors,
             install_watcher_status,
+            land_scans,
         })
     }
 
@@ -1242,7 +1256,6 @@ impl AgentService {
             kind: found.unwrap_or("").to_string(),
         }))
     }
-
     fn tasks_create(&self, caller: &TaskCaller, req: TaskCreateRequest) -> Result<TaskReply> {
         let store_host = self.store_host()?;
         if req.title.trim().is_empty() {
@@ -1270,7 +1283,15 @@ impl AgentService {
         if req.error_signature.len() > MAX_ERROR_SIGNATURE_LEN {
             bail!("error signature exceeds {MAX_ERROR_SIGNATURE_LEN} bytes");
         }
-        let (owner, claim_host, claim_agent, assigned_by) = if req.owner.is_empty() {
+        let (owner, claim_host, claim_agent, assigned_by) = if req.claim {
+            if !req.owner.is_empty() {
+                bail!(
+                    "--claim claims the task for you: leave out --owner, or create it with --owner and no --claim"
+                );
+            }
+            let (ag, h) = self.caller_owner(&store_host, caller)?;
+            (format!("{ag}@{h}"), h, ag, String::new())
+        } else if req.owner.is_empty() {
             (String::new(), String::new(), String::new(), String::new())
         } else {
             let (ag, h) = self.canonicalize_owner_spec(&store_host, &req.owner)?;
@@ -1294,56 +1315,51 @@ impl AgentService {
                 kind: req.kind.as_str().to_string(),
                 error_signature: req.error_signature,
                 origin_host,
+                claim: req.claim,
+                resolves: req.resolves,
             },
         )?;
         self.publish_changed_id(CHANGED_TASKS, &item.id);
         Ok(TaskReply::Item(to_wire_item(item)?))
     }
 
+    /// The `(agent, host)` a claim by this caller records: the vouched agent on
+    /// its verified host, or `person` for a person at a terminal.
+    fn caller_owner(&self, store_host: &str, caller: &TaskCaller) -> Result<(String, String)> {
+        let Some(raw_host) = &caller.verified_host else {
+            bail!(
+                "cannot claim task without a verified host (pass --as <agent@host> or upgrade caller)"
+            );
+        };
+        validate_host(raw_host)?;
+        let host = self.canonicalize_owner_host(store_host, raw_host);
+        let agent = if caller.agent.trim().is_empty() {
+            "person".to_string()
+        } else {
+            let raw = caller.agent.trim();
+            let name = raw.rsplit_once('@').map_or(raw, |(n, _)| n);
+            validate_agent(name)?;
+            name.to_string()
+        };
+        Ok((agent, host))
+    }
+
     fn tasks_claim(&self, caller: &TaskCaller, req: TaskClaimRequest) -> Result<TaskReply> {
         let store_host = self.store_host()?;
         let author = vouch_actor(caller)?;
-        let (owner, claim_host, claim_agent, assigned_by, self_claimed) = if !req
-            .as_owner
-            .is_empty()
-        {
+        let (owner, claim_host, claim_agent, assigned_by) = if !req.as_owner.is_empty() {
             let (ag, h) = self.canonicalize_owner_spec(&store_host, &req.as_owner)?;
-            (format!("{ag}@{h}"), h, ag, author.clone(), false)
+            (format!("{ag}@{h}"), h, ag, author.clone())
         } else {
-            let Some(raw_host) = &caller.verified_host else {
-                bail!(
-                    "cannot claim task without a verified host (pass --as <agent@host> or upgrade caller)"
-                );
-            };
-            validate_host(raw_host)?;
-            let host = self.canonicalize_owner_host(&store_host, raw_host);
-            let is_person = caller.agent.trim().is_empty();
-            let agent = if is_person {
-                "person".to_string()
-            } else {
-                let raw = caller.agent.trim();
-                let name = raw.rsplit_once('@').map_or(raw, |(n, _)| n);
-                validate_agent(name)?;
-                name.to_string()
-            };
-            (
-                format!("{agent}@{host}"),
-                host,
-                agent,
-                String::new(),
-                !is_person,
-            )
+            let (ag, h) = self.caller_owner(&store_host, caller)?;
+            (format!("{ag}@{h}"), h, ag, String::new())
         };
-        let is_local_owner =
-            agent_bus::canonical_host(self.cfg.bus_dir(), &store_host, &claim_host) == store_host;
         let item = self.storage.claim_task_item(
             &req.id,
             &owner,
             &claim_host,
             &claim_agent,
             &assigned_by,
-            self_claimed,
-            is_local_owner,
             req.expected_version,
             &author,
         )?;
@@ -1361,6 +1377,15 @@ impl AgentService {
                 req.id,
             );
         }
+        if req.no_job {
+            bail!(
+                "--no-job was removed in schema v3: run the registered check (`agent run --task {} [--dir DIR] <check-script>`); a landing without one still records, with check: none",
+                req.id
+            );
+        }
+        if let Some(s) = req.state {
+            refuse_pre_v3_state(s)?;
+        }
         let has_mutation = req.title.is_some()
             || req.body.is_some()
             || req.state.is_some()
@@ -1372,13 +1397,18 @@ impl AgentService {
             || req.owner.is_some()
             || req.release
             || req.source_ref.is_some()
+            || req.land_check.is_some()
+            || req.resolution.is_some()
+            || req.outcome.is_some()
             || !req.add_deps.is_empty()
             || !req.rm_deps.is_empty()
             || !req.add_artifacts.is_empty()
+            || !req.add_resolves.is_empty()
+            || !req.rm_resolves.is_empty()
             || !req.note.trim().is_empty();
         if !has_mutation {
             bail!(
-                "empty task update on {}: specify at least one field, state transition, ref, dep, artifact, or note",
+                "empty task update on {}: specify at least one field, state transition, ref, dep, artifact, link, or note",
                 req.id
             );
         }
@@ -1398,6 +1428,9 @@ impl AgentService {
             for h in hosts {
                 validate_host(h)?;
             }
+        }
+        if let Some(r) = &req.resolution {
+            validate_resolution_len(&req.id, r)?;
         }
         if req.release && req.owner.is_some() {
             bail!("cannot set both owner and release in the same update");
@@ -1477,10 +1510,13 @@ impl AgentService {
             && req.owner.is_none()
             && !req.release
             && req.source_ref.is_none()
-            && req.batch_parent.is_none()
             && req.land_check.is_none()
+            && req.resolution.is_none()
+            && req.outcome.is_none()
             && req.add_deps.is_empty()
             && req.rm_deps.is_empty()
+            && req.add_resolves.is_empty()
+            && req.rm_resolves.is_empty()
             && req.note.trim().is_empty();
         if artifact_only {
             let item = self.storage.add_task_artifacts(
@@ -1492,189 +1528,33 @@ impl AgentService {
             return Ok(TaskReply::Item(to_wire_item(item)?));
         }
 
-        // Pre-verify `--batch PARENT` evidence outside the write transaction so
-        // we never open nested SQLite connections or run git commands while
-        // holding a write lock.
-        struct VerifiedBatchGreen {
-            parent_id: String,
-            parent_source: String,
-            parent_revision: String,
-            parent_source_url: String,
-            proof_source_url: String,
-            evidence: ParentCheckEvidence,
-            store_src: Option<agent_source::LocalSource>,
-        }
-        let verified_batch_green: Option<VerifiedBatchGreen> = if let Some(bp) = &req.batch_parent {
-            if req.no_job {
-                bail!("cannot combine --batch with --no-job on {}", req.id);
+        // A landing (land-check's write) is verified before the write
+        // transaction, so no git command runs while it holds the lock.
+        let verified_land = match &req.land_check {
+            Some(lc) => {
+                if req.state != Some(TaskState::Done) {
+                    bail!(
+                        "land_check / --landed-via moves {} to done: pass it with state done",
+                        req.id
+                    );
+                }
+                Some(self.verify_landing(caller, &req.id, lc)?)
             }
-            if req.state != Some(TaskState::Green) {
-                bail!(
-                    "--batch requires `--state green` on {} (moves review -> green citing the parent check job)",
-                    req.id
-                );
-            }
-            let Some(vh) = &caller.verified_host else {
-                bail!(
-                    "review -> green with --batch requires a verified caller host on {}",
-                    req.id
-                );
-            };
-            validate_host(vh)?;
-            let parent_id = bp.parent_id.trim();
-            if parent_id.is_empty() {
-                bail!("batch_parent.parent_id cannot be empty on {}", req.id);
-            }
-            let parent_rev = validate_revision(&bp.parent_revision)?;
-            let proof_source_url = bp.source_url.trim().to_string();
-            validate_single_line_text("batch_parent.source_url", &proof_source_url)?;
-
-            let parent_detail = self
-                .storage
-                .get_task_detail(parent_id)?
-                .ok_or_else(|| anyhow!("batch parent task {parent_id:?} not found"))?;
-            if !matches!(
-                parent_detail.item.state.as_str(),
-                "green" | "landed" | "installed"
-            ) {
-                bail!(
-                    "cannot green {} via batch parent {parent_id}: parent state is {:?}, expected green, landed, or installed",
-                    req.id,
-                    parent_detail.item.state
-                );
-            }
-            let parent_source = parent_detail.item.source.trim().to_string();
-            if parent_source.is_empty() {
-                bail!(
-                    "cannot green {} via batch parent {parent_id}: parent has no source set",
-                    req.id
-                );
-            }
-            if parent_detail.item.green_revision.trim().is_empty()
-                || !parent_detail
-                    .item
-                    .green_revision
-                    .eq_ignore_ascii_case(&parent_rev)
-            {
-                let want: String = parent_detail.item.green_revision.chars().take(12).collect();
-                let got: String = parent_rev.chars().take(12).collect();
-                bail!(
-                    "cannot green {} via batch parent {parent_id}: parent green_revision is {:?}, not {:?}",
-                    req.id,
-                    want,
-                    got
-                );
-            }
-            let Some(evidence) =
-                find_passing_parent_check(&parent_detail, &parent_detail.item.green_revision)
-            else {
-                let short: String = parent_rev.chars().take(12).collect();
-                bail!(
-                    "cannot green {} via batch parent {parent_id}: parent has no recorded passing check job for revision {short}",
-                    req.id
-                );
-            };
-            let parent_source_url = head_ref_for_source(&parent_detail.refs, &parent_source)
-                .map(|r| r.source_url.trim().to_string())
-                .unwrap_or_default();
-            if !parent_source_url.is_empty()
-                && !proof_source_url.is_empty()
-                && !parent_source_url.eq_ignore_ascii_case(&proof_source_url)
-            {
-                bail!(
-                    "cannot green {} via batch parent {parent_id}: source URL {:?} does not match parent head ref URL {:?}",
-                    req.id,
-                    proof_source_url,
-                    parent_source_url
-                );
-            }
-            let store_src = self.open_store_source_containing(&parent_source, &parent_rev)?;
-            Some(VerifiedBatchGreen {
-                parent_id: parent_detail.item.id,
-                parent_source,
-                parent_revision: parent_detail.item.green_revision,
-                parent_source_url,
-                proof_source_url,
-                evidence,
-                store_src,
-            })
-        } else {
-            None
+            None => None,
         };
 
-        // Pre-verify `LAND_MATCH_BATCH` parent landing before entering the write tx.
-        struct VerifiedBatchLand {
-            parent_id: String,
-            parent_source: String,
-            parent_source_url: String,
-            parent_green_revision: String,
-            parent_effective_landed_rev: String,
-            store_src: Option<agent_source::LocalSource>,
-        }
-        let verified_batch_land: Option<VerifiedBatchLand> = if let Some(lc) = &req.land_check
-            && lc.match_kind.trim() == LAND_MATCH_BATCH
-        {
-            let parent_id = lc.batch_parent.trim();
-            if parent_id.is_empty() {
-                bail!(
-                    "green -> landed with match_kind \"batch\" requires land_check.batch_parent on {}",
-                    req.id
-                );
-            }
-            let parent_detail = self
-                .storage
-                .get_task_detail(parent_id)?
-                .ok_or_else(|| anyhow!("batch parent task {parent_id:?} not found"))?;
-            if !matches!(parent_detail.item.state.as_str(), "landed" | "installed") {
-                bail!(
-                    "green -> landed via batch parent {parent_id} refused on {}: parent state is {:?}, expected landed or installed",
-                    req.id,
-                    parent_detail.item.state
-                );
-            }
-            let parent_green_rev = parent_detail.item.green_revision.trim().to_string();
-            if parent_green_rev.is_empty() {
-                bail!(
-                    "green -> landed via batch parent {parent_id} refused on {}: parent has no green_revision",
-                    req.id
-                );
-            }
-            let eff_rev = parent_detail.item.effective_landed_revision().to_string();
-            if eff_rev.is_empty() {
-                bail!(
-                    "green -> landed via batch parent {parent_id} refused on {}: parent has no landed or green revision",
-                    req.id
-                );
-            }
-            let parent_source = parent_detail.item.source.trim().to_string();
-            let parent_source_url = head_ref_for_source(&parent_detail.refs, &parent_source)
-                .map(|r| r.source_url.trim().to_string())
-                .unwrap_or_default();
-            let store_src = self.open_store_source_containing(&parent_source, &parent_green_rev)?;
-            Some(VerifiedBatchLand {
-                parent_id: parent_detail.item.id,
-                parent_source,
-                parent_source_url,
-                parent_green_revision: parent_green_rev,
-                parent_effective_landed_rev: eff_rev,
-                store_src,
-            })
-        } else {
-            None
-        };
-
-        let (item, _) = self
-            .storage
-            .mutate_task_item(&req.id, req.expected_version, |ctx| {
+        let (item, _, touched) = self.storage.mutate_task_item_settling(
+            &req.id,
+            req.expected_version,
+            &author,
+            |ctx| {
                 let old_state: TaskState = ctx.item.state.parse()?;
-                let mut prev_state: Option<TaskState> = if ctx.item.prev_state.is_empty() {
+                let prev_state: Option<TaskState> = if ctx.item.prev_state.is_empty() {
                     None
                 } else {
                     Some(ctx.item.prev_state.parse()?)
                 };
-                let old_source = ctx.item.source.clone();
-                let old_green_revision = ctx.item.green_revision.clone();
-                let old_landed_revision = ctx.item.landed_revision.clone();
+                let short = ctx.short_id(&ctx.item.id.clone());
                 // Set when a note below takes `req.note` as its body, so the
                 // note isn't also recorded on its own at the end.
                 let mut note_consumed = false;
@@ -1692,104 +1572,8 @@ impl AgentService {
                     ctx.item.priority = p;
                 }
                 if let Some(hosts) = &req.target_hosts {
-                    if old_state == TaskState::Landed {
-                        let old_targets = ctx.item.target_hosts.clone();
-                        let removed: Vec<String> = old_targets
-                            .iter()
-                            .filter(|old| !hosts.iter().any(|h| h.eq_ignore_ascii_case(old)))
-                            .cloned()
-                            .collect();
-                        let added: Vec<String> = hosts
-                            .iter()
-                            .filter(|h| !old_targets.iter().any(|old| old.eq_ignore_ascii_case(h)))
-                            .cloned()
-                            .collect();
-                        let mut target_note_meta = BTreeMap::new();
-                        if !removed.is_empty() {
-                            // A goodwill check, not security:
-                            // an agent may drop targets from a landed task, saying
-                            // why in a note the timeline keeps; a person at a
-                            // terminal may without one.
-                            if !caller.agent.trim().is_empty() {
-                                if req.note.trim().is_empty() {
-                                    bail!(
-                                        "removing target host(s) {} from landed task {} needs --note saying why (it goes in the task's timeline)",
-                                        removed.join(", "),
-                                        ctx.item.id,
-                                    );
-                                }
-                                target_note_meta.insert(
-                                    "removed_by_agent".into(),
-                                    serde_json::json!(caller.agent.trim()),
-                                );
-                            } else {
-                            match &caller.proof {
-                                Some(p @ (AnswerProof::Person | AnswerProof::UiDirect)) => {
-                                    target_note_meta.insert(
-                                        "proof_kind".into(),
-                                        serde_json::json!(p.kind().as_str()),
-                                    );
-                                }
-                                Some(AnswerProof::Relayed { .. }) => {
-                                    bail!(
-                                        "relayed proof cannot remove target host(s) {} from landed task {}; confirm directly as a person at an interactive terminal",
-                                        removed.join(", "),
-                                        ctx.item.id,
-                                    );
-                                }
-                                Some(AnswerProof::Signed { .. }) => {
-                                    bail!(
-                                        "cannot verify signed proof on {}: no signing is configured",
-                                        ctx.item.id
-                                    );
-                                }
-                                None => {
-                                    bail!(
-                                        "removing target host(s) {} from landed task {} requires a person at an interactive terminal",
-                                        removed.join(", "),
-                                        ctx.item.id,
-                                    );
-                                }
-                            }
-                            }
-                        }
-                        if !removed.is_empty() || !added.is_empty() {
-                            target_note_meta.insert(
-                                "old_targets".into(),
-                                serde_json::json!(&old_targets),
-                            );
-                            target_note_meta.insert(
-                                "new_targets".into(),
-                                serde_json::json!(hosts),
-                            );
-                            if !added.is_empty() {
-                                target_note_meta.insert("added".into(), serde_json::json!(&added));
-                            }
-                            if !removed.is_empty() {
-                                target_note_meta
-                                    .insert("removed".into(), serde_json::json!(&removed));
-                            }
-                            let mut parts = Vec::new();
-                            if !added.is_empty() {
-                                parts.push(format!("added {}", added.join(", ")));
-                            }
-                            if !removed.is_empty() {
-                                parts.push(format!("removed {}", removed.join(", ")));
-                            }
-                            let mut body =
-                                format!("updated target_hosts while landed ({})", parts.join("; "));
-                            if !req.note.trim().is_empty() {
-                                body.push_str(": ");
-                                body.push_str(req.note.trim());
-                                note_consumed = true;
-                            }
-                            ctx.add_note(&NewTaskNote {
-                                kind: TaskNoteKind::Note.as_str().into(),
-                                author: author.clone(),
-                                body,
-                                meta: target_note_meta,
-                            })?;
-                        }
+                    if old_state == TaskState::Done && !ctx.item.landed_rev.is_empty() {
+                        note_consumed |= note_landed_target_change(ctx, caller, &author, &req, hosts)?;
                     }
                     ctx.item.target_hosts = hosts.clone();
                 }
@@ -1804,18 +1588,33 @@ impl AgentService {
                 for dep in &req.rm_deps {
                     ctx.remove_dep(dep)?;
                 }
+                for r in &req.add_resolves {
+                    let rid = ctx.add_link(r, TaskLinkKind::Resolves.as_str())?;
+                    ctx.add_note(&NewTaskNote {
+                        kind: TaskNoteKind::Note.as_str().into(),
+                        author: author.clone(),
+                        body: format!("resolves {}", ctx.short_id(&rid)),
+                        meta: BTreeMap::from([("resolves".to_string(), serde_json::json!(rid))]),
+                    })?;
+                }
+                for r in &req.rm_resolves {
+                    let rid = ctx.remove_link(r, TaskLinkKind::Resolves.as_str())?;
+                    ctx.add_note(&NewTaskNote {
+                        kind: TaskNoteKind::Note.as_str().into(),
+                        author: author.clone(),
+                        body: format!("no longer resolves {}", ctx.short_id(&rid)),
+                        meta: BTreeMap::from([("unresolves".to_string(), serde_json::json!(rid))]),
+                    })?;
+                }
 
-                let mut has_refs_after = !ctx.refs.is_empty();
                 if let Some(new_ref) = &validated_ref {
-                    if matches!(old_state, TaskState::Landed | TaskState::Installed) {
+                    if old_state.is_terminal() {
                         bail!(
-                            "cannot attach a revision ref while {} is {:?}: reopen the task (`--state in_progress`) to change its revision",
-                            ctx.item.id,
+                            "cannot attach a revision ref while {short} is {}: reopen it (`agent task update {short} --state open --note \"...\"`) to change its revision",
                             old_state.as_str(),
                         );
                     }
                     ctx.attach_ref(new_ref)?;
-                    has_refs_after = true;
                     let mut meta = BTreeMap::new();
                     meta.insert("source".into(), serde_json::json!(new_ref.source));
                     meta.insert("line".into(), serde_json::json!(new_ref.line));
@@ -1837,92 +1636,18 @@ impl AgentService {
                     ctx.add_artifact(art)?;
                 }
 
-                let head_refs_after = ctx.head_refs()?;
-                let was_green_or_blocked_green = old_state == TaskState::Green
-                    || (old_state == TaskState::Blocked && prev_state == Some(TaskState::Green));
-                let green_invalidated_reason: Option<String> = if was_green_or_blocked_green {
-                    if let Some(new_ref) = &validated_ref {
-                        let same_revision = !old_green_revision.is_empty()
-                            && new_ref.revision.eq_ignore_ascii_case(&old_green_revision);
-                        let source_changed =
-                            !ctx.item.source.trim().eq_ignore_ascii_case(old_source.trim());
-                        let ref_for_other_source = !ctx.item.source.trim().is_empty()
-                            && !new_ref.source.eq_ignore_ascii_case(ctx.item.source.trim());
-                        if !same_revision || source_changed || ref_for_other_source {
-                            let prev_short = if old_green_revision.is_empty() {
-                                "(none)"
-                            } else {
-                                &old_green_revision[..old_green_revision.len().min(12)]
-                            };
-                            Some(format!(
-                                "head revision updated to {}@{} (green was on {prev_short}); returned to review",
-                                new_ref.source,
-                                &new_ref.revision[..12],
-                            ))
-                        } else {
-                            None
-                        }
-                    } else if !ctx.item.source.trim().eq_ignore_ascii_case(old_source.trim()) {
-                        Some(format!(
-                            "task source changed from {old_source:?} to {:?}; returned to review",
-                            ctx.item.source
-                        ))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                if let Some(ref inv_reason) = green_invalidated_reason
-                    && old_state == TaskState::Blocked
-                    && prev_state == Some(TaskState::Green)
-                {
-                    prev_state = Some(TaskState::Review);
-                    ctx.item.prev_state = TaskState::Review.as_str().to_string();
-                    ctx.item.green_revision.clear();
-                    ctx.item.landed_revision.clear();
-                    let mut inv_meta = BTreeMap::new();
-                    inv_meta.insert("old_prev_state".into(), serde_json::json!("green"));
-                    inv_meta.insert("new_prev_state".into(), serde_json::json!("review"));
-                    if !old_green_revision.is_empty() {
-                        inv_meta.insert(
-                            "invalidated_green_revision".into(),
-                            serde_json::json!(old_green_revision),
-                        );
-                    }
-                    ctx.add_note(&NewTaskNote {
-                        kind: TaskNoteKind::Transition.as_str().into(),
-                        author: author.clone(),
-                        body: format!("{inv_reason} (prev_state green -> review)"),
-                        meta: inv_meta,
-                    })?;
-                }
-
                 let clearing_owner = req.release || matches!(&req.owner, Some(o) if o.is_empty());
                 let effective_prev_state =
-                    if clearing_owner && prev_state == Some(TaskState::InProgress) {
+                    if clearing_owner && prev_state == Some(TaskState::Active) {
                         Some(TaskState::Open)
                     } else {
                         prev_state
                     };
 
-                if let Some(ref inv_reason) = green_invalidated_reason
-                    && old_state == TaskState::Green
-                    && matches!(req.state, Some(TaskState::Green | TaskState::Landed))
-                {
-                    bail!(
-                        "cannot move {} to {:?} after invalidating green: {inv_reason}",
-                        ctx.item.id,
-                        req.state.unwrap().as_str(),
-                    );
-                }
-
                 let target_state = if req.unblock {
                     if old_state != TaskState::Blocked {
                         bail!(
-                            "cannot unblock {}: state is {:?}, expected \"blocked\"",
-                            ctx.item.id,
+                            "cannot unblock {short}: state is {:?}, expected \"blocked\"",
                             old_state.as_str()
                         );
                     }
@@ -1931,51 +1656,27 @@ impl AgentService {
                         && explicit != restored
                     {
                         bail!(
-                            "`--unblock` restores prev_state {:?}, conflicting with `--state {}`; run `agent task update {} --state {}` or `agent task update {} --unblock`",
+                            "`--unblock` restores prev_state {:?}, conflicting with `--state {}`; run `agent task update {short} --state {}` or `agent task update {short} --unblock`",
                             restored.as_str(),
                             explicit.as_str(),
-                            ctx.item.id,
                             restored.as_str(),
-                            ctx.item.id
                         );
                     }
                     restored
-                } else if green_invalidated_reason.is_some()
-                    && old_state == TaskState::Green
-                    && req.state.is_none()
-                {
-                    TaskState::Review
-                } else if clearing_owner && req.state.is_none() && old_state == TaskState::InProgress
-                {
+                } else if clearing_owner && req.state.is_none() && old_state == TaskState::Active {
                     TaskState::Open
                 } else {
                     req.state.unwrap_or(old_state)
                 };
 
-                if clearing_owner && target_state == TaskState::InProgress {
+                if clearing_owner && target_state == TaskState::Active {
                     bail!(
-                        "cannot clear owner on {} while remaining in_progress; release or transition to open",
-                        ctx.item.id
+                        "cannot clear owner on {short} while it stays active; release it or move it to open"
                     );
                 }
-
-                if req.batch_parent.is_some()
-                    && (old_state != TaskState::Review || target_state != TaskState::Green)
-                {
+                if req.outcome.is_some() && !target_state.is_terminal() {
                     bail!(
-                        "--batch requires a review -> green transition on {} (current state is {:?})",
-                        ctx.item.id,
-                        old_state.as_str(),
-                    );
-                }
-
-                if req.land_check.is_some()
-                    && (old_state != TaskState::Green || target_state != TaskState::Landed)
-                {
-                    bail!(
-                        "land_check / --landed-via requires a green -> landed transition on {} (current state is {:?})",
-                        ctx.item.id,
-                        old_state.as_str(),
+                        "--outcome is set when {short} closes: pass it with --state done or cancelled (or agent task done {short})"
                     );
                 }
 
@@ -1990,679 +1691,76 @@ impl AgentService {
                     );
 
                     match (old_state, target_state) {
-                        (TaskState::Open, TaskState::InProgress) => {
+                        (TaskState::Open, TaskState::Active) => {
                             bail!(
-                                "cannot transition open -> in_progress via update; use `task claim` for atomic claiming"
+                                "cannot move {short} open -> active with update: claim it (`agent task claim {short}`)"
                             );
                         }
-                        (TaskState::Open, TaskState::Blocked | TaskState::Cancelled) => {}
+                        (TaskState::Open | TaskState::Active, TaskState::Blocked) => {}
+                        (TaskState::Active, TaskState::Open) => {}
                         (
-                            TaskState::InProgress,
-                            TaskState::Open
-                            | TaskState::Review
-                            | TaskState::Blocked
-                            | TaskState::Cancelled,
-                        ) => {}
-                        (TaskState::InProgress, TaskState::Done) => {
-                            if !ctx.open_blocking_decisions.is_empty() {
-                                bail!(
-                                    "cannot transition in_progress -> done while blocking decision(s) {} remain open",
-                                    ctx.open_blocking_decisions.join(", ")
-                                );
-                            }
-                            if has_refs_after || !ctx.item.target_hosts.is_empty() {
-                                bail!(
-                                    "cannot transition in_progress -> done while task has revision refs or target_hosts; move to review or use `task done` with force_reason"
-                                );
-                            }
-                        }
-                        (
-                            TaskState::Review,
-                            TaskState::InProgress | TaskState::Blocked | TaskState::Cancelled,
-                        ) => {}
-                        (TaskState::Review, TaskState::Done) => {
-                            if !ctx.open_blocking_decisions.is_empty() {
-                                bail!(
-                                    "cannot transition review -> done while blocking decision(s) {} remain open",
-                                    ctx.open_blocking_decisions.join(", ")
-                                );
-                            }
-                            if has_refs_after || !ctx.item.target_hosts.is_empty() {
-                                bail!(
-                                    "cannot transition review -> done while task has revision refs or target_hosts; run the registered check to move to green"
-                                );
-                            }
-                        }
-                        (TaskState::Review, TaskState::Green) => {
-                            if req.no_job {
-                                let Some(vh) = &caller.verified_host else {
-                                    bail!(
-                                        "cannot move {} review -> green with --no-job from an unverified legacy caller; run the registered check with `agent run --task {} [--dir DIR] <check-script>`",
-                                        ctx.item.id,
-                                        ctx.item.id,
-                                    );
-                                };
-                                validate_host(vh)?;
-                                if !caller.agent.trim().is_empty() {
-                                    bail!(
-                                        "only a person at an interactive terminal may move {} review -> green with --no-job; agents must run the registered check with `agent run --task {} [--dir DIR] <check-script>`",
-                                        ctx.item.id,
-                                        ctx.item.id,
-                                    );
-                                }
-                                match &caller.proof {
-                                    Some(p @ (AnswerProof::Person | AnswerProof::UiDirect)) => {
-                                        transition_meta.insert(
-                                            "proof_kind".into(),
-                                            serde_json::json!(p.kind().as_str()),
-                                        );
-                                    }
-                                    Some(AnswerProof::Relayed { .. }) => {
-                                        bail!(
-                                            "relayed proof cannot move {} review -> green with --no-job; run the registered check with `agent run --task {} [--dir DIR] <check-script>` or confirm directly as a person at a terminal",
-                                            ctx.item.id,
-                                            ctx.item.id,
-                                        );
-                                    }
-                                    Some(AnswerProof::Signed { .. }) => {
-                                        bail!(
-                                            "cannot verify signed proof on {}: no signing is configured",
-                                            ctx.item.id
-                                        );
-                                    }
-                                    None => {
-                                        bail!(
-                                            "only a person at an interactive terminal may move {} review -> green with --no-job; run the registered check with `agent run --task {} [--dir DIR] <check-script>`",
-                                            ctx.item.id,
-                                            ctx.item.id,
-                                        );
-                                    }
-                                }
-                                if req.note.trim().is_empty() {
-                                    bail!(
-                                        "review -> green with --no-job requires a non-empty note explaining why"
-                                    );
-                                }
-                                let item_source = ctx.item.source.trim();
-                                let checked_head = if !item_source.is_empty() {
-                                    head_refs_after
-                                        .iter()
-                                        .find(|r| r.source.eq_ignore_ascii_case(item_source))
-                                } else {
-                                    head_refs_after.first()
-                                };
-                                ctx.item.green_revision = checked_head
-                                    .map(|r| r.revision.clone())
-                                    .unwrap_or_default();
-                                if !ctx.item.green_revision.is_empty() {
-                                    transition_meta.insert(
-                                        "green_revision".into(),
-                                        serde_json::json!(ctx.item.green_revision),
-                                    );
-                                }
-                                transition_meta
-                                    .insert("no_job".into(), serde_json::json!(true));
-                            } else if let Some(ref bg) = verified_batch_green {
-                                if ctx.item.parent_id != bg.parent_id {
-                                    bail!(
-                                        "cannot green {} via batch parent {}: task parent_id is {:?}",
-                                        ctx.item.id,
-                                        bg.parent_id,
-                                        ctx.item.parent_id,
-                                    );
-                                }
-                                let item_source = ctx.item.source.trim();
-                                if item_source.is_empty()
-                                    || !item_source.eq_ignore_ascii_case(&bg.parent_source)
-                                {
-                                    bail!(
-                                        "cannot green {} via batch parent {}: source {:?} does not match parent source {:?}",
-                                        ctx.item.id,
-                                        bg.parent_id,
-                                        item_source,
-                                        bg.parent_source,
-                                    );
-                                }
-                                let checked_head = head_refs_after
-                                    .iter()
-                                    .find(|r| r.source.eq_ignore_ascii_case(item_source))
-                                    .ok_or_else(|| {
-                                        anyhow!(
-                                            "cannot green {} via batch parent {}: task has no head revision for source {:?}",
-                                            ctx.item.id,
-                                            bg.parent_id,
-                                            item_source,
-                                        )
-                                    })?;
-                                let child_url = checked_head.source_url.trim();
-                                if !child_url.is_empty()
-                                    && !bg.proof_source_url.is_empty()
-                                    && !child_url.eq_ignore_ascii_case(&bg.proof_source_url)
-                                {
-                                    bail!(
-                                        "cannot green {} via batch parent {}: child head ref source URL {:?} does not match checkout URL {:?}",
-                                        ctx.item.id,
-                                        bg.parent_id,
-                                        child_url,
-                                        bg.proof_source_url,
-                                    );
-                                }
-                                if !child_url.is_empty()
-                                    && !bg.parent_source_url.is_empty()
-                                    && !child_url.eq_ignore_ascii_case(&bg.parent_source_url)
-                                {
-                                    bail!(
-                                        "cannot green {} via batch parent {}: child head ref source URL {:?} does not match parent head ref URL {:?}",
-                                        ctx.item.id,
-                                        bg.parent_id,
-                                        child_url,
-                                        bg.parent_source_url,
-                                    );
-                                }
-                                if let Some(ref store_src) = bg.store_src {
-                                    match store_src
-                                        .contains(&checked_head.revision, &bg.parent_revision)
-                                    {
-                                        Ok(true) => {}
-                                        Ok(false) => {
-                                            let child_short: String =
-                                                checked_head.revision.chars().take(12).collect();
-                                            let parent_short: String =
-                                                bg.parent_revision.chars().take(12).collect();
-                                            bail!(
-                                                "cannot green {} via batch parent {}: child head revision {child_short} is not an ancestor of parent checked revision {parent_short}",
-                                                ctx.item.id,
-                                                bg.parent_id,
-                                            );
-                                        }
-                                        Err(e) => {
-                                            bail!(
-                                                "cannot green {} via batch parent {}: verifying ancestry on store checkout failed: {e:#}",
-                                                ctx.item.id,
-                                                bg.parent_id,
-                                            );
-                                        }
-                                    }
-                                }
-                                ctx.item.green_revision = checked_head.revision.clone();
-                                transition_meta.insert(
-                                    "batch_parent".into(),
-                                    serde_json::json!(&bg.parent_id),
-                                );
-                                transition_meta.insert(
-                                    "batch_revision".into(),
-                                    serde_json::json!(&bg.parent_revision),
-                                );
-                                transition_meta.insert(
-                                    "green_revision".into(),
-                                    serde_json::json!(&ctx.item.green_revision),
-                                );
-                                transition_meta.insert(
-                                    "job_ref".into(),
-                                    serde_json::json!(&bg.evidence.job_ref),
-                                );
-                                if let Some(jid) = bg.evidence.job_id {
-                                    transition_meta.insert("job_id".into(), serde_json::json!(jid));
-                                }
-                                if !bg.evidence.job_host.is_empty() {
-                                    transition_meta.insert(
-                                        "job_host".into(),
-                                        serde_json::json!(&bg.evidence.job_host),
-                                    );
-                                }
-                                if !bg.evidence.script.is_empty() {
-                                    transition_meta.insert(
-                                        "script".into(),
-                                        serde_json::json!(&bg.evidence.script),
-                                    );
-                                }
-                                if !bg.evidence.promoted_script.is_empty() {
-                                    transition_meta.insert(
-                                        "promoted_script".into(),
-                                        serde_json::json!(&bg.evidence.promoted_script),
-                                    );
-                                }
-                                if !bg.evidence.sha256.is_empty() {
-                                    transition_meta.insert(
-                                        "sha256".into(),
-                                        serde_json::json!(&bg.evidence.sha256),
-                                    );
-                                }
-                                let parent_short: String =
-                                    bg.parent_revision.chars().take(12).collect();
-                                let child_short: String =
-                                    checked_head.revision.chars().take(12).collect();
-                                transition_default_body = Some(format!(
-                                    "batch check passed via {} (job {}, parent revision {parent_short}, child revision {child_short} is ancestor): moved review -> green",
-                                    bg.parent_id, bg.evidence.job_ref,
-                                ));
-                            } else {
-                                bail!(
-                                    "review -> green requires a passing registered check (`agent run --task {} [--dir DIR] <check-script>` or `agent task check {} --job <n>`), `--batch <parent>`, or a person passing --no-job --note",
-                                    ctx.item.id,
-                                    ctx.item.id,
-                                );
-                            }
-                        }
-                        (
-                            TaskState::Green,
-                            TaskState::InProgress | TaskState::Blocked | TaskState::Cancelled,
+                            TaskState::Open | TaskState::Active | TaskState::Blocked,
+                            TaskState::Done | TaskState::Cancelled,
                         ) => {
-                            if let Some(ref inv_reason) = green_invalidated_reason {
-                                transition_default_body = Some(inv_reason.clone());
-                                if !old_green_revision.is_empty() {
-                                    transition_meta.insert(
-                                        "invalidated_green_revision".into(),
-                                        serde_json::json!(old_green_revision),
-                                    );
+                            let resolution = match &verified_land {
+                                // Land-check's resolution precedence starts
+                                // with one the task already has (design S0 §9).
+                                Some(_) if !ctx.item.resolution.trim().is_empty() => {
+                                    ctx.item.resolution.clone()
                                 }
-                            }
-                        }
-                        (TaskState::Green, TaskState::Done) => {
-                            if !ctx.open_blocking_decisions.is_empty() {
-                                bail!(
-                                    "cannot transition green -> done while blocking decision(s) {} remain open",
-                                    ctx.open_blocking_decisions.join(", ")
-                                );
-                            }
-                            if has_refs_after || !ctx.item.target_hosts.is_empty() {
-                                bail!(
-                                    "cannot transition green -> done while task has revision refs or target_hosts; land the revision first"
-                                );
-                            }
-                        }
-                        (TaskState::Green, TaskState::Review)
-                            if green_invalidated_reason.is_some() =>
-                        {
-                            if let Some(ref inv_reason) = green_invalidated_reason {
-                                transition_default_body = Some(inv_reason.clone());
-                            }
-                            if !old_green_revision.is_empty() {
-                                transition_meta.insert(
-                                    "invalidated_green_revision".into(),
-                                    serde_json::json!(old_green_revision),
-                                );
-                            }
-                        }
-                        (TaskState::Green, TaskState::Landed) => {
-                            let Some(vh) = &caller.verified_host else {
-                                bail!("green -> landed requires a verified caller host");
+                                _ => req
+                                    .resolution
+                                    .clone()
+                                    .filter(|r| !r.trim().is_empty())
+                                    .unwrap_or_else(|| ctx.item.resolution.clone()),
                             };
-                            validate_host(vh)?;
-                            let Some(lc) = &req.land_check else {
-                                bail!(
-                                    "green -> landed requires land_check with a non-empty published_line"
-                                );
-                            };
-                            validate_identity_text(
-                                "land_check.published_line",
-                                &lc.published_line,
+                            if let Some(land) = &verified_land {
+                                apply_landing(ctx, land, &mut transition_meta)?;
+                                transition_default_body = Some(land.note_body.clone());
+                            }
+                            close_item(
+                                ctx,
+                                &short,
+                                target_state,
+                                &resolution,
+                                req.outcome,
+                                &mut transition_meta,
                             )?;
-                            let published_line = lc.published_line.trim();
-                            if published_line.is_empty() {
-                                bail!(
-                                    "green -> landed requires land_check with a non-empty published_line"
-                                );
-                            }
-                            let item_source = ctx.item.source.trim();
-                            let head_ref = if !item_source.is_empty() {
-                                head_refs_after
-                                    .iter()
-                                    .find(|r| r.source.eq_ignore_ascii_case(item_source))
-                                    .ok_or_else(|| {
-                                        anyhow!(
-                                            "green -> landed requires a head revision for source {item_source:?} on {}",
-                                            ctx.item.id
-                                        )
-                                    })?
-                            } else {
-                                head_refs_after.first().ok_or_else(|| {
-                                    anyhow!(
-                                        "green -> landed requires at least one head revision on {}",
-                                        ctx.item.id
-                                    )
-                                })?
-                            };
-                            if ctx.item.green_revision.is_empty() {
-                                bail!(
-                                    "green -> landed refused on {}: no green_revision recorded (re-run the check with `agent run --task {}` or confirm with `--no-job` after attaching a head revision)",
-                                    ctx.item.id,
-                                    ctx.item.id,
-                                );
-                            }
-                            if !head_ref
-                                .revision
-                                .eq_ignore_ascii_case(&ctx.item.green_revision)
-                            {
-                                let head_short: String =
-                                    head_ref.revision.chars().take(12).collect();
-                                let green_short: String =
-                                    ctx.item.green_revision.chars().take(12).collect();
-                                bail!(
-                                    "green -> landed refused on {}: head revision {head_short} does not match green_revision {green_short}",
-                                    ctx.item.id,
-                                );
-                            }
-                            let lc_source_url = lc.source_url.trim();
-                            if lc_source_url.is_empty() {
-                                bail!(
-                                    "green -> landed requires land_check with a non-empty source_url"
-                                );
-                            }
-                            validate_identity_text("land_check.source_url", lc_source_url)?;
-                            let head_source_url = head_ref.source_url.trim();
-                            if head_source_url.is_empty() {
-                                bail!(
-                                    "green -> landed refused on {}: head revision ref has no source_url (re-attach the revision from a checkout with a configured remote)",
-                                    ctx.item.id,
-                                );
-                            }
-                            if !lc_source_url.eq_ignore_ascii_case(head_source_url) {
-                                bail!(
-                                    "green -> landed refused on {}: land check checkout source URL {:?} does not match head revision source URL {:?}",
-                                    ctx.item.id,
-                                    lc_source_url,
-                                    head_source_url,
-                                );
-                            }
-                            let match_kind = match lc.match_kind.trim() {
-                                "" | LAND_MATCH_CONTAINED => LAND_MATCH_CONTAINED,
-                                LAND_MATCH_PATCH_ID => LAND_MATCH_PATCH_ID,
-                                LAND_MATCH_SQUASH_PATCH_ID => LAND_MATCH_SQUASH_PATCH_ID,
-                                LAND_MATCH_EXPLICIT => LAND_MATCH_EXPLICIT,
-                                LAND_MATCH_BATCH => LAND_MATCH_BATCH,
-                                other => bail!(
-                                    "green -> landed refused on {}: invalid land_check.match_kind {:?} (expected contained, patch_id, squash_patch_id, explicit, or batch)",
-                                    ctx.item.id,
-                                    other,
-                                ),
-                            };
-                            if match_kind == LAND_MATCH_BATCH {
-                                let Some(ref bl) = verified_batch_land else {
-                                    bail!(
-                                        "green -> landed with match_kind \"batch\" requires land_check.batch_parent on {}",
-                                        ctx.item.id
-                                    );
-                                };
-                                if ctx.item.parent_id != bl.parent_id {
-                                    bail!(
-                                        "green -> landed via batch parent {} refused on {}: task parent_id is {:?}",
-                                        bl.parent_id,
-                                        ctx.item.id,
-                                        ctx.item.parent_id,
-                                    );
-                                }
-                                if !bl.parent_source.is_empty()
-                                    && !ctx
-                                        .item
-                                        .source
-                                        .trim()
-                                        .eq_ignore_ascii_case(&bl.parent_source)
-                                {
-                                    bail!(
-                                        "green -> landed via batch parent {} refused on {}: source {:?} does not match parent source {:?}",
-                                        bl.parent_id,
-                                        ctx.item.id,
-                                        ctx.item.source,
-                                        bl.parent_source,
-                                    );
-                                }
-                                if !bl.parent_source_url.is_empty()
-                                    && !lc_source_url.eq_ignore_ascii_case(&bl.parent_source_url)
-                                {
-                                    bail!(
-                                        "green -> landed via batch parent {} refused on {}: checkout source URL {:?} does not match parent head ref URL {:?}",
-                                        bl.parent_id,
-                                        ctx.item.id,
-                                        lc_source_url,
-                                        bl.parent_source_url,
-                                    );
-                                }
-                                let raw_landed = lc.landed_revision.trim();
-                                if !raw_landed.eq_ignore_ascii_case(&bl.parent_effective_landed_rev)
-                                {
-                                    bail!(
-                                        "green -> landed via batch parent {} refused on {}: landed_revision {:?} does not match parent effective landed revision {:?}",
-                                        bl.parent_id,
-                                        ctx.item.id,
-                                        raw_landed,
-                                        bl.parent_effective_landed_rev,
-                                    );
-                                }
-                                if let Some(ref store_src) = bl.store_src {
-                                    match store_src
-                                        .contains(&ctx.item.green_revision, &bl.parent_green_revision)
-                                    {
-                                        Ok(true) => {}
-                                        Ok(false) => {
-                                            let child_short: String = ctx
-                                                .item
-                                                .green_revision
-                                                .chars()
-                                                .take(12)
-                                                .collect();
-                                            let parent_short: String = bl
-                                                .parent_green_revision
-                                                .chars()
-                                                .take(12)
-                                                .collect();
-                                            bail!(
-                                                "green -> landed via batch parent {} refused on {}: child green_revision {child_short} is not an ancestor of parent green_revision {parent_short}",
-                                                bl.parent_id,
-                                                ctx.item.id,
-                                            );
-                                        }
-                                        Err(e) => {
-                                            bail!(
-                                                "green -> landed via batch parent {} refused on {}: verifying ancestry on store checkout failed: {e:#}",
-                                                bl.parent_id,
-                                                ctx.item.id,
-                                            );
-                                        }
-                                    }
-                                }
-                                transition_meta
-                                    .insert("batch_parent".into(), serde_json::json!(&bl.parent_id));
-                            }
-                            if match_kind == LAND_MATCH_EXPLICIT && req.note.trim().is_empty() {
-                                bail!(
-                                    "green -> landed with --landed-via requires a non-empty --note on {}",
-                                    ctx.item.id,
-                                );
-                            }
-                            let landed_rev = if match_kind == LAND_MATCH_CONTAINED {
-                                let raw = lc.landed_revision.trim();
-                                if !raw.is_empty() {
-                                    let validated = validate_revision(raw)?;
-                                    if !validated.eq_ignore_ascii_case(&ctx.item.green_revision) {
-                                        bail!(
-                                            "green -> landed refused on {}: match_kind \"contained\" cannot carry a different landed_revision",
-                                            ctx.item.id,
-                                        );
-                                    }
-                                }
-                                ctx.item.landed_revision.clear();
-                                None
-                            } else {
-                                let raw = lc.landed_revision.trim();
-                                if raw.is_empty() {
-                                    bail!(
-                                        "green -> landed refused on {}: match_kind {match_kind:?} requires a non-empty land_check.landed_revision",
-                                        ctx.item.id,
-                                    );
-                                }
-                                let validated = validate_revision(raw)?;
-                                if validated.eq_ignore_ascii_case(&ctx.item.green_revision) {
-                                    ctx.item.landed_revision.clear();
-                                } else {
-                                    ctx.item.landed_revision = validated.clone();
-                                }
-                                Some(validated)
-                            };
-                            if let Some(jid) = lc.check_job_id {
-                                if jid <= 0 {
-                                    bail!(
-                                        "green -> landed refused on {}: check_job_id must be positive, got {jid}",
-                                        ctx.item.id,
-                                    );
-                                }
-                                if match_kind != LAND_MATCH_EXPLICIT {
-                                    bail!(
-                                        "green -> landed refused on {}: check_job_id is only allowed with --landed-via (explicit match)",
-                                        ctx.item.id,
-                                    );
-                                }
-                                transition_meta.insert("check_job_id".into(), serde_json::json!(jid));
-                            }
-                            ctx.mark_head_refs_published()?;
-                            transition_meta.insert("checked_on".into(), serde_json::json!(vh));
-                            transition_meta.insert(
-                                "published_line".into(),
-                                serde_json::json!(published_line),
-                            );
-                            transition_meta.insert(
-                                "source_url".into(),
-                                serde_json::json!(lc_source_url),
-                            );
-                            transition_meta.insert(
-                                "green_revision".into(),
-                                serde_json::json!(ctx.item.green_revision),
-                            );
-                            transition_meta
-                                .insert("match_kind".into(), serde_json::json!(match_kind));
-                            if let Some(ref lrev) = landed_rev {
-                                transition_meta
-                                    .insert("landed_revision".into(), serde_json::json!(lrev));
-                                let short: String = lrev.chars().take(12).collect();
-                                transition_default_body = Some(match (match_kind, lc.check_job_id) {
-                                    (LAND_MATCH_EXPLICIT, Some(jid)) => {
-                                        format!("green -> landed via {short} (check job {jid})")
-                                    }
-                                    (LAND_MATCH_EXPLICIT, None) => {
-                                        format!("green -> landed via {short}")
-                                    }
-                                    (LAND_MATCH_BATCH, _) => {
-                                        format!(
-                                            "green -> landed via batch {} ({short})",
-                                            lc.batch_parent.trim()
-                                        )
-                                    }
-                                    (kind, _) => {
-                                        format!("green -> landed via {kind} ({short})")
-                                    }
-                                });
-                            }
-                            if !lc.published_tip.trim().is_empty() {
-                                let tip = validate_revision(&lc.published_tip)?;
-                                transition_meta
-                                    .insert("published_tip".into(), serde_json::json!(tip));
-                            }
                         }
-                        (TaskState::Landed | TaskState::Installed, TaskState::InProgress) => {
-                            let cleared_installs = ctx.clear_installs()?;
-                            if !old_green_revision.is_empty() {
-                                transition_meta.insert(
-                                    "cleared_green_revision".into(),
-                                    serde_json::json!(&old_green_revision),
-                                );
-                            }
-                            if !old_landed_revision.is_empty() {
-                                transition_meta.insert(
-                                    "cleared_landed_revision".into(),
-                                    serde_json::json!(&old_landed_revision),
-                                );
-                            }
-                            if cleared_installs > 0 {
-                                transition_meta.insert(
-                                    "cleared_installs".into(),
-                                    serde_json::json!(cleared_installs),
-                                );
-                            }
-                            ctx.item.green_revision.clear();
-                            ctx.item.landed_revision.clear();
-                            let cleared_fields = if !old_landed_revision.is_empty() {
-                                "green_revision, landed_revision, and"
-                            } else {
-                                "green_revision and"
-                            };
-                            transition_default_body = Some(format!(
-                                "reopened {} -> in_progress (cleared {cleared_fields} {cleared_installs} recorded install(s))",
-                                old_state.as_str(),
-                            ));
-                        }
-                        (TaskState::Landed, TaskState::Blocked) => {}
-                        (TaskState::Landed, TaskState::Installed) => {
-                            if ctx.item.target_hosts.is_empty() {
-                                bail!(
-                                    "cannot transition landed -> installed when target_hosts is empty; mark done instead"
-                                );
-                            }
-                            let missing: Vec<&str> = ctx
-                                .item
-                                .target_hosts
-                                .iter()
-                                .filter(|h| {
-                                    !ctx.installs
-                                        .iter()
-                                        .any(|ins| ins.host.eq_ignore_ascii_case(h))
-                                })
-                                .map(String::as_str)
-                                .collect();
-                            if !missing.is_empty() {
-                                bail!(
-                                    "cannot transition landed -> installed: missing verified installs for host(s) {}",
-                                    missing.join(", ")
-                                );
-                            }
-                        }
-                        (TaskState::Landed, TaskState::Done) => {
-                            if !ctx.item.target_hosts.is_empty() {
-                                bail!(
-                                    "cannot transition landed -> done while target_hosts {:?} still require install",
-                                    ctx.item.target_hosts
-                                );
-                            }
-                        }
-                        (TaskState::Installed, TaskState::Done) => {}
-                        (TaskState::Blocked, TaskState::Cancelled) => {}
                         (TaskState::Blocked, dst) => {
                             let expected = effective_prev_state.unwrap_or(TaskState::Open);
                             if dst != expected {
-                                if expected == TaskState::Open && dst == TaskState::InProgress {
+                                if expected == TaskState::Open && dst == TaskState::Active {
                                     bail!(
-                                        "cannot transition blocked -> {:?}: run `agent task update {} --state open` (or `--unblock`), then `agent task claim {}` (or `--state cancelled`)",
-                                        dst.as_str(),
-                                        ctx.item.id,
-                                        ctx.item.id
+                                        "cannot move {short} blocked -> active: run `agent task update {short} --unblock` (it returns to open), then `agent task claim {short}`"
                                     );
                                 }
                                 bail!(
-                                    "cannot transition blocked -> {:?}: run `agent task update {} --state {}` (or `--unblock`) to restore prev_state {:?}, or `--state cancelled`",
+                                    "cannot move {short} blocked -> {}: run `agent task update {short} --unblock` to restore {}, or close it with a resolution",
                                     dst.as_str(),
-                                    ctx.item.id,
                                     expected.as_str(),
-                                    expected.as_str()
-                                );
-                            }
-                            if !ctx.open_blocking_decisions.is_empty() {
-                                bail!(
-                                    "cannot unblock {}: open blocking decision(s) {} must be answered first",
-                                    ctx.item.id,
-                                    ctx.open_blocking_decisions.join(", ")
                                 );
                             }
                         }
                         (TaskState::Done | TaskState::Cancelled, TaskState::Open) => {
                             if req.note.trim().is_empty() {
                                 bail!(
-                                    "reopening a {:?} task to open requires a non-empty note",
+                                    "reopening {short} ({}) needs a note saying why: agent task update {short} --state open --note \"...\"",
                                     old_state.as_str()
                                 );
                             }
+                            reopen_item(ctx, &mut transition_meta)?;
+                        }
+                        (TaskState::Done | TaskState::Cancelled, to) => {
+                            bail!(
+                                "cannot move {short} {} -> {}: reopen it first (`agent task update {short} --state open --note \"...\"`)",
+                                old_state.as_str(),
+                                to.as_str()
+                            );
                         }
                         (from, to) => {
                             bail!(
-                                "invalid state transition {:?} -> {:?}",
+                                "invalid state transition {:?} -> {:?} on {short}",
                                 from.as_str(),
                                 to.as_str()
                             );
@@ -2670,42 +1768,15 @@ impl AgentService {
                     }
 
                     if target_state == TaskState::Blocked {
-                        ctx.item.prev_state = if old_state == TaskState::Green
-                            && green_invalidated_reason.is_some()
-                        {
-                            TaskState::Review.as_str().to_string()
-                        } else {
-                            old_state.as_str().to_string()
-                        };
-                        ctx.item.blocked_by_decision = false;
+                        ctx.item.prev_state = old_state.as_str().to_string();
                         if !req.note.trim().is_empty() {
                             ctx.item.blocked_reason = req.note.clone();
-                        }
-                        if green_invalidated_reason.is_some() {
-                            ctx.item.green_revision.clear();
-                            ctx.item.landed_revision.clear();
                         }
                     } else if old_state == TaskState::Blocked {
                         ctx.item.prev_state.clear();
                         ctx.item.blocked_reason.clear();
-                        ctx.item.blocked_by_decision = false;
                     }
-                    if !matches!(
-                        target_state,
-                        TaskState::Green
-                            | TaskState::Blocked
-                            | TaskState::Landed
-                            | TaskState::Installed
-                            | TaskState::Done
-                    ) {
-                        ctx.item.green_revision.clear();
-                        ctx.item.landed_revision.clear();
-                    }
-                    if target_state == TaskState::Green {
-                        ctx.item.landed_revision.clear();
-                    }
-
-                    if old_state == TaskState::InProgress && target_state == TaskState::Open {
+                    if old_state == TaskState::Active && target_state == TaskState::Open {
                         clear_owner(ctx.item);
                     }
                     if target_state.is_terminal() {
@@ -2727,6 +1798,8 @@ impl AgentService {
                             Some(prefix) => format!("{prefix}: {}", req.note),
                             None => req.note.clone(),
                         }
+                    } else if target_state.is_terminal() {
+                        transition_default_body.unwrap_or_else(|| ctx.item.resolution.clone())
                     } else {
                         transition_default_body.unwrap_or_else(|| {
                             format!("{} -> {}", old_state.as_str(), target_state.as_str())
@@ -2738,6 +1811,18 @@ impl AgentService {
                         body,
                         meta: transition_meta,
                     })?;
+                } else {
+                    if verified_land.is_some() {
+                        bail!("{short} is already {}: land-check lands open, active or blocked tasks", old_state.as_str());
+                    }
+                    // A resolution recorded ahead of the close (land-check
+                    // prefers it), or an outcome fixed on a closed item.
+                    if let Some(r) = &req.resolution {
+                        ctx.item.resolution = r.trim().to_string();
+                    }
+                    if let Some(o) = req.outcome {
+                        ctx.item.outcome = o.as_str().to_string();
+                    }
                 }
 
                 if req.release {
@@ -2745,7 +1830,7 @@ impl AgentService {
                     clear_owner(ctx.item);
                     let mut prev_reset = false;
                     if ctx.item.state == TaskState::Blocked.as_str()
-                        && ctx.item.prev_state == TaskState::InProgress.as_str()
+                        && ctx.item.prev_state == TaskState::Active.as_str()
                     {
                         ctx.item.prev_state = TaskState::Open.as_str().to_string();
                         prev_reset = true;
@@ -2770,19 +1855,10 @@ impl AgentService {
                     ctx.item.claim_agent = ag.clone();
                     ctx.item.assigned_by = author.clone();
                     ctx.item.claimed_at = ctx.now;
-                    ctx.item.self_claimed = false;
-                    ctx.item.claim_run_id =
-                        if agent_bus::canonical_host(self.cfg.bus_dir(), &store_host, h)
-                            == store_host
-                        {
-                            ctx.open_run_id(ag)?
-                        } else {
-                            0
-                        };
                 } else if matches!(&req.owner, Some(o) if o.is_empty()) {
                     clear_owner(ctx.item);
                     if ctx.item.state == TaskState::Blocked.as_str()
-                        && ctx.item.prev_state == TaskState::InProgress.as_str()
+                        && ctx.item.prev_state == TaskState::Active.as_str()
                     {
                         ctx.item.prev_state = TaskState::Open.as_str().to_string();
                     }
@@ -2798,138 +1874,318 @@ impl AgentService {
                 }
 
                 Ok(())
-            })?;
+            },
+        )?;
+        self.publish_item_change(item, &touched)
+    }
+
+    /// Publishes the change events for `item` and the reports its write
+    /// settled, and replies with the item (with the parent's open-children
+    /// count when it just closed as done under a parent: the S1 seam).
+    fn publish_item_change(&self, item: TaskItemRow, touched: &[String]) -> Result<TaskReply> {
         self.publish_changed_id(CHANGED_TASKS, &item.id);
-        Ok(TaskReply::Item(to_wire_item(item)?))
+        for rid in touched {
+            self.publish_changed_id(CHANGED_TASKS, rid);
+        }
+        let parent_open = if item.state == TaskState::Done.as_str() && !item.parent_id.is_empty() {
+            Some(self.storage.open_children_count(&item.parent_id)?)
+        } else {
+            None
+        };
+        let mut wire = to_wire_item(item)?;
+        wire.parent_open_children = parent_open;
+        Ok(TaskReply::Item(wire))
+    }
+
+    /// Verifies land-check's evidence for moving `id` to done with a landing
+    /// (design S0 §9), outside the write transaction.
+    fn verify_landing(
+        &self,
+        caller: &TaskCaller,
+        id: &str,
+        lc: &TaskLandCheck,
+    ) -> Result<VerifiedLanding> {
+        let Some(vh) = &caller.verified_host else {
+            bail!("landing {id} requires a verified caller host");
+        };
+        validate_host(vh)?;
+        validate_identity_text("land_check.published_line", &lc.published_line)?;
+        let published_line = lc.published_line.trim().to_string();
+        if published_line.is_empty() {
+            bail!("landing {id} requires land_check with a non-empty published_line");
+        }
+        let source_url = lc.source_url.trim().to_string();
+        if source_url.is_empty() {
+            bail!("landing {id} requires land_check with a non-empty source_url");
+        }
+        validate_identity_text("land_check.source_url", &source_url)?;
+        let match_kind = match lc.match_kind.trim() {
+            "" | LAND_MATCH_CONTAINED => LAND_MATCH_CONTAINED,
+            LAND_MATCH_PATCH_ID => LAND_MATCH_PATCH_ID,
+            LAND_MATCH_SQUASH_PATCH_ID => LAND_MATCH_SQUASH_PATCH_ID,
+            LAND_MATCH_EXPLICIT => LAND_MATCH_EXPLICIT,
+            LAND_MATCH_BATCH => LAND_MATCH_BATCH,
+            LAND_MATCH_TRAILER => LAND_MATCH_TRAILER,
+            LAND_MATCH_RECORD => LAND_MATCH_RECORD,
+            other => bail!(
+                "landing {id} refused: invalid land_check.match_kind {other:?} (expected contained, patch_id, squash_patch_id, explicit, batch, trailer, or record)"
+            ),
+        };
+        let raw_landed = lc.landed_revision.trim();
+        if raw_landed.is_empty() {
+            bail!(
+                "landing {id} refused: land_check.landed_revision (the published commit) is required"
+            );
+        }
+        let landed_rev = validate_revision(raw_landed)?;
+        if let Some(jid) = lc.check_job_id {
+            if jid <= 0 {
+                bail!("landing {id} refused: check_job_id must be positive, got {jid}");
+            }
+            if match_kind != LAND_MATCH_EXPLICIT {
+                bail!(
+                    "landing {id} refused: check_job_id is only allowed with --landed-via (explicit match)"
+                );
+            }
+        }
+        let published_tip = if lc.published_tip.trim().is_empty() {
+            String::new()
+        } else {
+            validate_revision(&lc.published_tip)?
+        };
+        let scan_source = lc.scan_source.trim().to_string();
+        if !scan_source.is_empty() {
+            validate_single_line_text("land_check.scan_source", &scan_source)?;
+            if published_tip.is_empty() {
+                bail!(
+                    "landing {id} refused: recording a scanned tip needs land_check.published_tip"
+                );
+            }
+        }
+        let detail = self
+            .storage
+            .get_task_detail(id)?
+            .ok_or_else(|| TaskNotFoundError { id: id.to_string() })?;
+        let item_source = detail.item.source.trim().to_string();
+        let head = if item_source.is_empty() {
+            detail.refs.iter().find(|r| r.is_head)
+        } else {
+            head_ref_for_source(&detail.refs, &item_source)
+        };
+        // A trailer names the task itself and a batch record stands for
+        // commits no task claimed, so neither needs a head revision; every
+        // other match proves the task's own head revision landed.
+        if match_kind != LAND_MATCH_TRAILER && match_kind != LAND_MATCH_RECORD {
+            let Some(head) = head else {
+                bail!(
+                    "landing {id} via {match_kind} requires a head revision{}",
+                    if item_source.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" for source {item_source:?}")
+                    }
+                );
+            };
+            let head_url = head.source_url.trim();
+            if head_url.is_empty() {
+                bail!(
+                    "landing {id} refused: head revision ref has no source_url (re-attach the revision from a checkout with a configured remote)"
+                );
+            }
+            if !head_url.eq_ignore_ascii_case(&source_url) {
+                bail!(
+                    "landing {id} refused: land check checkout source URL {source_url:?} does not match head revision source URL {head_url:?}"
+                );
+            }
+            if match_kind == LAND_MATCH_CONTAINED
+                && !landed_rev.eq_ignore_ascii_case(&head.revision)
+            {
+                bail!(
+                    "landing {id} refused: match_kind \"contained\" lands the head revision itself, not {}",
+                    &landed_rev[..12]
+                );
+            }
+        }
+        let mut batch_parent = String::new();
+        if match_kind == LAND_MATCH_BATCH {
+            let parent_id = lc.batch_parent.trim();
+            if parent_id.is_empty() {
+                bail!("landing {id} via a batch requires land_check.batch_parent");
+            }
+            if detail.item.parent_id != parent_id {
+                bail!(
+                    "landing {id} via batch parent {parent_id} refused: its parent is {:?}",
+                    detail.item.parent_id
+                );
+            }
+            let parent = self
+                .storage
+                .get_task_detail(parent_id)?
+                .ok_or_else(|| anyhow!("batch parent task {parent_id:?} not found"))?;
+            if parent.item.state != TaskState::Done.as_str() || parent.item.landed_rev.is_empty() {
+                bail!(
+                    "landing {id} via batch parent {parent_id} refused: the parent is {} without a landing",
+                    parent.item.state
+                );
+            }
+            if !parent.item.landed_rev.eq_ignore_ascii_case(&landed_rev) {
+                bail!(
+                    "landing {id} via batch parent {parent_id} refused: landed revision {} is not the parent's {}",
+                    &landed_rev[..12],
+                    short_rev(&parent.item.landed_rev)
+                );
+            }
+            let parent_source = parent.item.source.trim();
+            if !parent_source.is_empty() && !parent_source.eq_ignore_ascii_case(&item_source) {
+                bail!(
+                    "landing {id} via batch parent {parent_id} refused: source {item_source:?} does not match parent source {parent_source:?}"
+                );
+            }
+            if let (Some(child_head), Some(parent_head)) =
+                (head, head_ref_for_source(&parent.refs, parent_source))
+                && let Some(store_src) =
+                    self.open_store_source_containing(parent_source, &parent_head.revision)?
+            {
+                match store_src.contains(&child_head.revision, &parent_head.revision) {
+                    Ok(true) => {}
+                    Ok(false) => bail!(
+                        "landing {id} via batch parent {parent_id} refused: its head revision {} is not an ancestor of the parent's {}",
+                        short_rev(&child_head.revision),
+                        short_rev(&parent_head.revision)
+                    ),
+                    Err(e) => bail!(
+                        "landing {id} via batch parent {parent_id} refused: verifying ancestry on the store checkout failed: {e:#}"
+                    ),
+                }
+            }
+            batch_parent = parent_id.to_string();
+        }
+        let head_rev = head.map(|h| h.revision.clone()).unwrap_or_default();
+        let check_passed =
+            !head_rev.is_empty() && detail.item.check_rev.eq_ignore_ascii_case(&head_rev);
+        let short = short_rev(&landed_rev);
+        let note_body = match (match_kind, lc.check_job_id) {
+            (LAND_MATCH_EXPLICIT, Some(jid)) => format!("landed via {short} (check job {jid})"),
+            (LAND_MATCH_EXPLICIT, None) => format!("landed via {short}"),
+            (LAND_MATCH_BATCH, _) => format!("landed via batch {batch_parent} ({short})"),
+            (LAND_MATCH_CONTAINED, _) => format!("landed {short}"),
+            (kind, _) => format!("landed via {kind} ({short})"),
+        };
+        Ok(VerifiedLanding {
+            published_line,
+            published_tip,
+            source_url,
+            match_kind,
+            landed_rev,
+            check_job_id: lc.check_job_id,
+            batch_parent,
+            checked_on: vh.clone(),
+            check_passed,
+            note_body,
+            scan_source,
+        })
     }
 
     fn tasks_block(&self, caller: &TaskCaller, req: TaskBlockRequest) -> Result<TaskReply> {
-        let store_host = self.store_host()?;
-        let floors = self.configured_floors()?;
-        if !req.decision_id.is_empty() && req.ask.is_some() {
-            bail!("specify either decision_id or ask when blocking a task, not both");
+        if !req.decision_id.is_empty() || req.ask.is_some() {
+            bail!(
+                "decisions were removed in schema v3: block with a reason (agent task block {} --reason \"...\") and record the call in a note, citing the person's message number",
+                req.id
+            );
         }
         validate_single_line_text("reason", &req.reason)?;
         let author = vouch_actor(caller)?;
-        let new_decision = match &req.ask {
-            Some(ask) => {
-                let (needs, sha) = validate_decision_ask(ask, &floors)?;
-                Some(NewDecision {
-                    item_id: req.id.clone(),
-                    kind: ask.kind.as_str().to_string(),
-                    blocking: true,
-                    question: ask.question.clone(),
-                    question_sha256: sha,
-                    options: ask.options.iter().cloned().map(from_wire_option).collect(),
-                    recommendation: ask.recommendation.clone(),
-                    needs: needs.as_str().to_string(),
-                    asked_by: author.clone(),
-                })
-            }
-            None => None,
-        };
-
-        let (item, decision) = self.storage.block_task_item(
-            &store_host,
-            &req.id,
-            &req.reason,
-            &req.decision_id,
-            new_decision.as_ref(),
-            &author,
-        )?;
+        let item =
+            self.storage
+                .block_task_item(&req.id, &req.reason, req.expected_version, &author)?;
         self.publish_changed_id(CHANGED_TASKS, &item.id);
-        let (decision_id, needs) = match decision {
-            Some(d) => {
-                self.publish_changed_id(CHANGED_DECISIONS, &d.id);
-                let n: DecisionNeeds = d.needs.parse()?;
-                (d.id, Some(n))
-            }
-            None => (String::new(), None),
-        };
         Ok(TaskReply::Blocked(TaskBlockReply {
             item_id: item.id,
             state: TaskState::Blocked,
-            decision_id,
-            needs,
+            decision_id: String::new(),
+            needs: None,
             blocked_reason: item.blocked_reason,
-            blocked_by_decision: item.blocked_by_decision,
+            blocked_by_decision: false,
         }))
     }
 
     fn tasks_done(&self, caller: &TaskCaller, req: TaskDoneRequest) -> Result<TaskReply> {
         let author = vouch_actor(caller)?;
-        let forced = !req.force_reason.trim().is_empty();
-        let (item, _) = self.storage.mutate_task_item(&req.id, None, |ctx| {
-            let old_state: TaskState = ctx.item.state.parse()?;
-            if !matches!(
-                old_state,
-                TaskState::InProgress
-                    | TaskState::Review
-                    | TaskState::Green
-                    | TaskState::Landed
-                    | TaskState::Installed
-            ) {
-                bail!(
-                    "cannot mark {} done from state {:?}: allowed from in_progress, review, green, landed or installed",
-                    ctx.item.id,
-                    old_state.as_str()
-                );
-            }
-            if !forced {
-                if !ctx.open_blocking_decisions.is_empty() {
+        // `force_reason` predates resolutions; it reads as one.
+        let resolution = if req.resolution.trim().is_empty() {
+            req.force_reason.trim().to_string()
+        } else {
+            req.resolution.trim().to_string()
+        };
+        validate_resolution_len(&req.id, &resolution)?;
+        let duplicate_of = req.duplicate_of.trim().to_string();
+        if !duplicate_of.is_empty()
+            && req.outcome.is_some()
+            && req.outcome != Some(TaskOutcome::Duplicate)
+        {
+            bail!(
+                "{}: a duplicate closes with outcome duplicate, not {}",
+                req.id,
+                req.outcome.map(|o| o.as_str()).unwrap_or_default()
+            );
+        }
+        let outcome = if duplicate_of.is_empty() {
+            req.outcome
+        } else {
+            Some(TaskOutcome::Duplicate)
+        };
+        let (item, _, touched) = self.storage.mutate_task_item_settling(
+            &req.id,
+            req.expected_version,
+            &author,
+            |ctx| {
+                let old_state: TaskState = ctx.item.state.parse()?;
+                let short = ctx.short_id(&ctx.item.id.clone());
+                if old_state.is_terminal() {
                     bail!(
-                        "cannot mark {} done: open blocking decision(s) {} exist (answer them or pass force_reason)",
-                        ctx.item.id,
-                        ctx.open_blocking_decisions.join(", ")
-                    );
-                }
-                if matches!(
-                    old_state,
-                    TaskState::InProgress | TaskState::Review | TaskState::Green
-                ) && (!ctx.refs.is_empty() || !ctx.item.target_hosts.is_empty())
-                {
-                    bail!(
-                        "cannot mark {} done directly from {:?}: task has unlanded revision refs or target_hosts (pass force_reason to override)",
-                        ctx.item.id,
+                        "cannot mark {short} done: it is already {} (reopen it first)",
                         old_state.as_str()
                     );
                 }
-                if old_state == TaskState::Landed && !ctx.item.target_hosts.is_empty() {
-                    bail!(
-                        "cannot mark {} done from landed while target_hosts {:?} are configured (record installs or pass force_reason)",
-                        ctx.item.id,
-                        ctx.item.target_hosts
-                    );
+                if !duplicate_of.is_empty() {
+                    if !ctx.item.is_report() {
+                        bail!("{short} is not a report: only a report closes as a duplicate");
+                    }
+                    let rid = ctx.add_link(&duplicate_of, TaskLinkKind::Duplicate.as_str())?;
+                    let _ = rid;
                 }
-            }
-            ctx.item.state = TaskState::Done.as_str().to_string();
-            ctx.item.closed_at = ctx.now;
-            let mut meta = BTreeMap::new();
-            meta.insert("old_state".into(), serde_json::json!(old_state.as_str()));
-            meta.insert("new_state".into(), serde_json::json!("done"));
-            if forced {
-                meta.insert(
-                    "force_reason".into(),
-                    serde_json::json!(req.force_reason.trim()),
-                );
-            }
-            let body = if !req.note.is_empty() {
-                req.note.clone()
-            } else if forced {
-                format!("done (forced: {})", req.force_reason.trim())
-            } else {
-                format!("{} -> done", old_state.as_str())
-            };
-            ctx.add_note(&NewTaskNote {
-                kind: TaskNoteKind::Transition.as_str().into(),
-                author: author.clone(),
-                body,
-                meta,
-            })?;
-            Ok(())
-        })?;
-        self.publish_changed_id(CHANGED_TASKS, &item.id);
-        Ok(TaskReply::Item(to_wire_item(item)?))
+                let mut meta = BTreeMap::new();
+                meta.insert("old_state".into(), serde_json::json!(old_state.as_str()));
+                meta.insert("new_state".into(), serde_json::json!("done"));
+                close_item(
+                    ctx,
+                    &short,
+                    TaskState::Done,
+                    &resolution,
+                    outcome,
+                    &mut meta,
+                )?;
+                if old_state == TaskState::Blocked {
+                    ctx.item.prev_state.clear();
+                    ctx.item.blocked_reason.clear();
+                }
+                ctx.item.state = TaskState::Done.as_str().to_string();
+                ctx.item.closed_at = ctx.now;
+                let body = if req.note.trim().is_empty() {
+                    ctx.item.resolution.clone()
+                } else {
+                    req.note.clone()
+                };
+                ctx.add_note(&NewTaskNote {
+                    kind: TaskNoteKind::Transition.as_str().into(),
+                    author: author.clone(),
+                    body,
+                    meta,
+                })?;
+                Ok(())
+            },
+        )?;
+        self.publish_item_change(item, &touched)
     }
 
     fn tasks_list(&self, req: TaskListRequest) -> Result<TaskReply> {
@@ -2959,15 +2215,6 @@ impl AgentService {
                 }
                 None => true,
             })
-            .map(to_wire_item)
-            .collect::<Result<Vec<_>>>()?;
-        Ok(TaskReply::Items(items))
-    }
-
-    fn tasks_ready(&self, req: TaskReadyRequest) -> Result<TaskReply> {
-        let rows = self.storage.ready_task_items(&req.source, &req.parent_id)?;
-        let items = rows
-            .into_iter()
             .map(to_wire_item)
             .collect::<Result<Vec<_>>>()?;
         Ok(TaskReply::Items(items))
@@ -3155,6 +2402,7 @@ impl AgentService {
                 exit_code: req.exit_code,
                 not_run: req.not_run,
                 author: author.clone(),
+                expected_version: req.expected_version,
             },
             |source| {
                 lookup_check(&checks, source).map(|c| RegisteredCheck {
@@ -3176,7 +2424,7 @@ impl AgentService {
             })?;
             if !children.is_empty() {
                 let parent_source = item.source.trim().to_string();
-                let checked_rev = item.green_revision.trim().to_string();
+                let checked_rev = item.check_rev.trim().to_string();
                 let parent_detail = self.storage.get_task_detail(&item.id)?;
                 let parent_source_url = parent_detail
                     .as_ref()
@@ -3207,14 +2455,9 @@ impl AgentService {
                     .ok()
                     .flatten();
 
+                // `list_task_items` without `all` leaves out closed children;
+                // the store re-checks each one inside its write.
                 for child in children {
-                    if child.state != "review" {
-                        batch_skipped.push(BatchSkippedChild {
-                            id: child.id,
-                            reason: format!("state is {}, not review", child.state),
-                        });
-                        continue;
-                    }
                     let child_source = child.source.trim();
                     if child_source.is_empty() || !child_source.eq_ignore_ascii_case(&parent_source)
                     {
@@ -3298,7 +2541,7 @@ impl AgentService {
 
                     match self
                         .storage
-                        .record_batch_child_green(&BatchChildGreenInput {
+                        .record_batch_child_check(&BatchChildGreenInput {
                             child_id: child.id.clone(),
                             batch_parent: item.id.clone(),
                             batch_revision: checked_rev.clone(),
@@ -3317,7 +2560,7 @@ impl AgentService {
                             self.publish_changed_id(CHANGED_TASKS, &updated.id);
                             batch_greened.push(BatchGreenedChild {
                                 id: updated.id,
-                                revision: updated.green_revision,
+                                revision: updated.check_rev,
                                 version: updated.version,
                             });
                         }
@@ -3334,9 +2577,9 @@ impl AgentService {
 
         Ok(TaskReply::CheckRecorded(TaskCheckReply {
             item: to_wire_item(item)?,
-            moved_to_green,
+            passed: moved_to_green,
             reason,
-            batch_greened,
+            batch_checked: batch_greened,
             batch_skipped,
         }))
     }
@@ -3387,16 +2630,16 @@ impl AgentService {
             );
         }
 
-        // Verify the task has a landed `green_revision`, and when this source
+        // Verify the task landed (done with `landed_rev`), and when this source
         // has a registered checkout on the store host, re-verify containment on
         // the store host's own checkout before recording.
         let current = self
             .storage
             .get_task_item(&req.item_id)?
             .ok_or_else(|| anyhow!("task {:?} not found", req.item_id))?;
-        if current.state != "landed" && current.state != "installed" {
+        if current.state != TaskState::Done.as_str() || current.landed_rev.trim().is_empty() {
             bail!(
-                "cannot record install on {}: state is {:?}, expected \"landed\" or \"installed\"",
+                "cannot record install on {}: it is {} without a landing (installs are recorded on done tasks that land-check stamped with landed_rev)",
                 req.item_id,
                 current.state
             );
@@ -3413,20 +2656,8 @@ impl AgentService {
                 current.target_hosts
             );
         }
-        let has_rewritten_landed = !current.landed_revision.trim().is_empty();
-        let target_rev_raw = current.effective_landed_revision();
-        if target_rev_raw.is_empty() {
-            bail!(
-                "cannot record install on {}: task has no green_revision (re-land the task with a verified green revision first)",
-                req.item_id,
-            );
-        }
-        let target_rev = validate_revision(target_rev_raw)?;
-        let rev_label = if has_rewritten_landed {
-            "landed_revision"
-        } else {
-            "green_revision"
-        };
+        let target_rev = validate_revision(current.landed_rev.trim())?;
+        let rev_label = "landed_rev";
         if let Some(checkout_dir) = self.effective_source_dir(&current.source)? {
             let src =
                 agent_source::open(std::path::Path::new(&checkout_dir)).with_context(|| {
@@ -4299,17 +3530,242 @@ fn clear_owner(item: &mut TaskItemRow) {
     item.claim_agent.clear();
     item.assigned_by.clear();
     item.claimed_at = StoreTime::zero();
-    item.self_claimed = false;
-    item.claim_run_id = 0;
 }
 
-struct ParentCheckEvidence {
-    job_ref: String,
-    job_id: Option<i64>,
-    job_host: String,
-    script: String,
-    promoted_script: String,
-    sha256: String,
+/// Refuses a pre-v3 state in a request (design S0 §8).
+fn refuse_pre_v3_state(s: TaskState) -> Result<()> {
+    match s {
+        TaskState::InProgress
+        | TaskState::Review
+        | TaskState::Green
+        | TaskState::Landed
+        | TaskState::Installed => bail!("{TASK_PRE_V3_STATE_HINT}"),
+        _ => Ok(()),
+    }
+}
+
+/// Refuses a resolution longer than the store keeps.
+fn validate_resolution_len(id: &str, resolution: &str) -> Result<()> {
+    let n = resolution.trim().chars().count();
+    if n > MAX_RESOLUTION_CHARS {
+        bail!("{id}: the resolution is {n} characters; at most {MAX_RESOLUTION_CHARS}");
+    }
+    Ok(())
+}
+
+/// Records a close into done or cancelled on `ctx.item` (design S0 §6): a
+/// non-empty resolution is required; the outcome defaults to `commit` for a
+/// landed done item and `note` for any other done item, and stays unset for a
+/// cancel unless given. The caller sets the state and writes the note.
+fn close_item(
+    ctx: &mut agent_store::task_items::TaskMutateContext<'_>,
+    short: &str,
+    target: TaskState,
+    resolution: &str,
+    outcome: Option<TaskOutcome>,
+    meta: &mut BTreeMap<String, serde_json::Value>,
+) -> Result<()> {
+    let resolution = resolution.trim();
+    if resolution.is_empty() {
+        if target == TaskState::Done {
+            bail!(
+                "{short}: done needs a resolution (what changed, and the rev or file): agent task done {short} --resolution \"...\""
+            );
+        }
+        bail!(
+            "{short}: cancelled needs a resolution (why it stops here): agent task update {short} --state cancelled --resolution \"...\""
+        );
+    }
+    validate_resolution_len(short, resolution)?;
+    let outcome = match (target, outcome) {
+        (_, Some(o)) => o.as_str(),
+        (TaskState::Done, None) if !ctx.item.landed_rev.is_empty() => TaskOutcome::Commit.as_str(),
+        (TaskState::Done, None) => TaskOutcome::Note.as_str(),
+        _ => "",
+    };
+    ctx.item.resolution = resolution.to_string();
+    ctx.item.outcome = outcome.to_string();
+    meta.insert("resolution".into(), serde_json::json!(resolution));
+    if !outcome.is_empty() {
+        meta.insert("outcome".into(), serde_json::json!(outcome));
+    }
+    Ok(())
+}
+
+/// Reopening clears what the close and any landing recorded, keeping them in
+/// the transition note (design S0 §8): a later landing stamps afresh.
+fn reopen_item(
+    ctx: &mut agent_store::task_items::TaskMutateContext<'_>,
+    meta: &mut BTreeMap<String, serde_json::Value>,
+) -> Result<()> {
+    for (k, v) in [
+        ("cleared_resolution", &ctx.item.resolution),
+        ("cleared_outcome", &ctx.item.outcome),
+        ("cleared_landed_rev", &ctx.item.landed_rev),
+    ] {
+        if !v.is_empty() {
+            meta.insert(k.into(), serde_json::json!(v));
+        }
+    }
+    let had_landing = !ctx.item.landed_rev.is_empty();
+    ctx.item.resolution.clear();
+    ctx.item.outcome.clear();
+    ctx.item.landed_rev.clear();
+    if had_landing {
+        let n = ctx.clear_installs()?;
+        if n > 0 {
+            meta.insert("cleared_installs".into(), serde_json::json!(n));
+        }
+    }
+    Ok(())
+}
+
+/// Land-check's verified evidence for one landing (design S0 §9).
+struct VerifiedLanding {
+    published_line: String,
+    published_tip: String,
+    source_url: String,
+    match_kind: &'static str,
+    landed_rev: String,
+    check_job_id: Option<i64>,
+    batch_parent: String,
+    checked_on: String,
+    /// Whether the check badge matches the head revision that landed.
+    check_passed: bool,
+    note_body: String,
+    /// Source whose scanned tip this landing records (`published_tip`).
+    scan_source: String,
+}
+
+/// Stamps a verified landing on `ctx.item`: `landed_rev`, the head refs
+/// published, and the evidence in the transition note. A landing without a
+/// passing check is still a landing; the note says `check: none`.
+fn apply_landing(
+    ctx: &mut agent_store::task_items::TaskMutateContext<'_>,
+    land: &VerifiedLanding,
+    meta: &mut BTreeMap<String, serde_json::Value>,
+) -> Result<()> {
+    ctx.item.landed_rev = land.landed_rev.clone();
+    ctx.mark_head_refs_published()?;
+    meta.insert("landed_rev".into(), serde_json::json!(land.landed_rev));
+    meta.insert("match_kind".into(), serde_json::json!(land.match_kind));
+    meta.insert(
+        "published_line".into(),
+        serde_json::json!(land.published_line),
+    );
+    meta.insert("source_url".into(), serde_json::json!(land.source_url));
+    meta.insert("checked_on".into(), serde_json::json!(land.checked_on));
+    if !land.published_tip.is_empty() {
+        meta.insert(
+            "published_tip".into(),
+            serde_json::json!(land.published_tip),
+        );
+    }
+    if let Some(jid) = land.check_job_id {
+        meta.insert("check_job_id".into(), serde_json::json!(jid));
+    }
+    if !land.batch_parent.is_empty() {
+        meta.insert("batch_parent".into(), serde_json::json!(land.batch_parent));
+    }
+    meta.insert(
+        "check".into(),
+        serde_json::json!(if land.check_passed { "passed" } else { "none" }),
+    );
+    if !land.scan_source.is_empty() {
+        ctx.set_land_scan(&land.scan_source, &land.published_tip)?;
+    }
+    Ok(())
+}
+
+/// The note for a change to a landed item's install targets. Removing a
+/// target is goodwill-guarded, not secured: an agent says why in `--note`; a
+/// person at a terminal may without one. Returns whether it used `req.note`.
+fn note_landed_target_change(
+    ctx: &mut agent_store::task_items::TaskMutateContext<'_>,
+    caller: &TaskCaller,
+    author: &str,
+    req: &TaskUpdateRequest,
+    hosts: &[String],
+) -> Result<bool> {
+    let old_targets = ctx.item.target_hosts.clone();
+    let removed: Vec<String> = old_targets
+        .iter()
+        .filter(|old| !hosts.iter().any(|h| h.eq_ignore_ascii_case(old)))
+        .cloned()
+        .collect();
+    let added: Vec<String> = hosts
+        .iter()
+        .filter(|h| !old_targets.iter().any(|old| old.eq_ignore_ascii_case(h)))
+        .cloned()
+        .collect();
+    if removed.is_empty() && added.is_empty() {
+        return Ok(false);
+    }
+    let mut meta = BTreeMap::new();
+    if !removed.is_empty() {
+        if !caller.agent.trim().is_empty() {
+            if req.note.trim().is_empty() {
+                bail!(
+                    "removing target host(s) {} from landed task {} needs --note saying why (it goes in the task's timeline)",
+                    removed.join(", "),
+                    ctx.item.id,
+                );
+            }
+            meta.insert(
+                "removed_by_agent".into(),
+                serde_json::json!(caller.agent.trim()),
+            );
+        } else {
+            match &caller.proof {
+                Some(p @ (AnswerProof::Person | AnswerProof::UiDirect)) => {
+                    meta.insert("proof_kind".into(), serde_json::json!(p.kind().as_str()));
+                }
+                Some(AnswerProof::Relayed { .. }) => bail!(
+                    "relayed proof cannot remove target host(s) {} from landed task {}; confirm directly as a person at an interactive terminal",
+                    removed.join(", "),
+                    ctx.item.id,
+                ),
+                Some(AnswerProof::Signed { .. }) => bail!(
+                    "cannot verify signed proof on {}: no signing is configured",
+                    ctx.item.id
+                ),
+                None => bail!(
+                    "removing target host(s) {} from landed task {} requires a person at an interactive terminal",
+                    removed.join(", "),
+                    ctx.item.id,
+                ),
+            }
+        }
+    }
+    meta.insert("old_targets".into(), serde_json::json!(&old_targets));
+    meta.insert("new_targets".into(), serde_json::json!(hosts));
+    let mut parts = Vec::new();
+    if !added.is_empty() {
+        meta.insert("added".into(), serde_json::json!(&added));
+        parts.push(format!("added {}", added.join(", ")));
+    }
+    if !removed.is_empty() {
+        meta.insert("removed".into(), serde_json::json!(&removed));
+        parts.push(format!("removed {}", removed.join(", ")));
+    }
+    let mut body = format!("updated target_hosts while landed ({})", parts.join("; "));
+    let used_note = !req.note.trim().is_empty();
+    if used_note {
+        body.push_str(": ");
+        body.push_str(req.note.trim());
+    }
+    ctx.add_note(&NewTaskNote {
+        kind: TaskNoteKind::Note.as_str().into(),
+        author: author.to_string(),
+        body,
+        meta,
+    })?;
+    Ok(used_note)
+}
+
+/// A revision shortened for messages (12 characters).
+fn short_rev(rev: &str) -> String {
+    rev.chars().take(12).collect()
 }
 
 fn head_ref_for_source<'a>(refs: &'a [TaskRefRow], source: &str) -> Option<&'a TaskRefRow> {
@@ -4320,78 +3776,6 @@ fn head_ref_for_source<'a>(refs: &'a [TaskRefRow], source: &str) -> Option<&'a T
         refs.iter()
             .find(|r| r.is_head && r.source.eq_ignore_ascii_case(trimmed))
     }
-}
-
-/// Finds the newest passing recorded `check` note on `parent` whose
-/// `green_revision` matches `expected_revision` and carries a non-empty
-/// `job_ref`.
-fn find_passing_parent_check(
-    parent: &TaskDetailRow,
-    expected_revision: &str,
-) -> Option<ParentCheckEvidence> {
-    let want = expected_revision.trim();
-    if want.is_empty() {
-        return None;
-    }
-    for n in parent.notes.iter().rev() {
-        if n.kind != "check" {
-            continue;
-        }
-        if n.meta.get("passed") != Some(&serde_json::Value::Bool(true)) {
-            continue;
-        }
-        let rev_ok = n
-            .meta
-            .get("green_revision")
-            .and_then(|v| v.as_str())
-            .is_some_and(|r| r.eq_ignore_ascii_case(want));
-        if !rev_ok {
-            continue;
-        }
-        let job_ref = n
-            .meta
-            .get("job_ref")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("");
-        if job_ref.is_empty() {
-            continue;
-        }
-        let job_id = n.meta.get("job_id").and_then(|v| v.as_i64());
-        let job_host = n
-            .meta
-            .get("job_host")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let script = n
-            .meta
-            .get("script")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let promoted_script = n
-            .meta
-            .get("promoted_script")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let sha256 = n
-            .meta
-            .get("sha256")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        return Some(ParentCheckEvidence {
-            job_ref: job_ref.to_string(),
-            job_id,
-            job_host,
-            script,
-            promoted_script,
-            sha256,
-        });
-    }
-    None
 }
 
 /// Converts a stored [`PracticeProposalRecord`] to its [`PracticeProposal`] wire form.

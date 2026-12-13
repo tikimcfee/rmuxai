@@ -59,9 +59,42 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail};
 
 use crate::{
-    BackendKind, PersonOnly, PublishedLine, RangeCommits, ResolvedRevision, RevisionSummary,
-    Source, SourceFile, WorktreeState,
+    BackendKind, CommitMessage, CommitMessages, PersonOnly, PublishedLine, RangeCommits,
+    ResolvedRevision, RevisionSummary, Source, SourceFile, WorktreeState,
 };
+
+/// `%b` without its trailer block: the trailing lines git printed as the
+/// commit's trailers (`raw_trailers`, folded as written) and the blank lines
+/// before them, trimmed.
+fn body_without_trailers(body: &str, raw_trailers: &str) -> String {
+    let trailer_lines: HashSet<&str> = raw_trailers
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let mut lines: Vec<&str> = body.lines().collect();
+    if !trailer_lines.is_empty() {
+        while let Some(last) = lines.last() {
+            let l = last.trim_end();
+            if l.is_empty() || trailer_lines.contains(l) {
+                lines.pop();
+            } else {
+                break;
+            }
+        }
+    }
+    lines.join("\n").trim().to_string()
+}
+
+/// `Key: value` lines of `%(trailers:only,unfold)`, in order.
+fn parse_trailers(unfolded: &str) -> Vec<(String, String)> {
+    unfolded
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .filter(|(k, _)| !k.is_empty())
+        .collect()
+}
 
 mod linked;
 mod write;
@@ -2505,6 +2538,61 @@ impl Source for GitSource {
             ids.push(check_revision_id(trimmed, "first-parent revision")?);
         }
         Ok(ids)
+    }
+
+    fn commit_messages(
+        &self,
+        exclude: Option<&str>,
+        include: &str,
+        since: Option<i64>,
+        limit: usize,
+    ) -> Result<CommitMessages> {
+        let inc = check_revision_id(include, "include revision")?;
+        let range = match exclude {
+            Some(e) => format!("{}..{inc}", check_revision_id(e, "exclude revision")?),
+            None => inc,
+        };
+        let fetch_cap = limit.saturating_add(1);
+        let max_count_arg = format!("--max-count={fetch_cap}");
+        let since_arg = since.map(|s| format!("--since=@{s}"));
+        // One record per commit: id, subject, body, the raw trailer block (to
+        // cut it from the body) and the trailers unfolded (to parse them).
+        let format = "--format=%H%x1f%s%x1f%b%x1f%(trailers:only)%x1f%(trailers:only,unfold)%x1e";
+        let mut args = vec!["log", &max_count_arg, format];
+        if let Some(a) = since_arg.as_deref() {
+            args.push(a);
+        }
+        args.extend(["--end-of-options", range.as_str(), "--"]);
+        let out = self.readonly(&args)?;
+        let mut commits = Vec::new();
+        for rec in out.split('\x1e') {
+            let rec = rec.trim_start_matches('\n');
+            if rec.is_empty() {
+                continue;
+            }
+            let fields: Vec<&str> = rec.split('\x1f').collect();
+            let [raw_id, subject, body, raw_trailers, trailers] = fields[..] else {
+                bail!(
+                    "git log in {} printed a commit record with {} fields, not 5",
+                    self.root.display(),
+                    fields.len()
+                );
+            };
+            commits.push(CommitMessage {
+                id: check_revision_id(raw_id.trim(), "commit revision")?,
+                subject: subject.to_string(),
+                body: body_without_trailers(body, raw_trailers),
+                trailers: parse_trailers(trailers),
+            });
+        }
+        let exceeded_cap = commits.len() > limit;
+        if exceeded_cap {
+            commits.truncate(limit);
+        }
+        Ok(CommitMessages {
+            commits,
+            exceeded_cap,
+        })
     }
 
     fn patch_ids_for_revisions(

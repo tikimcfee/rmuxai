@@ -9,13 +9,14 @@ use agent_base::gostd::os;
 use agent_base::gostd::strconv::quote;
 use agent_fleet::run as job;
 use agent_bus::{
-    AnswerProof, BatchChildProof, BatchGreenProof, DEFAULT_RPC_TIMEOUT, DecisionAskRequest,
-    DecisionKind, DecisionNeeds, LAND_MATCH_BATCH, LAND_MATCH_PATCH_ID, LAND_MATCH_SQUASH_PATCH_ID,
-    RpcClient, TaskAction, TaskArtifact, TaskArtifactInput, TaskArtifactKind, TaskArtifactsRequest,
+    AnswerProof, BatchChildProof, DEFAULT_RPC_TIMEOUT, DecisionAskRequest, DecisionKind,
+    DecisionNeeds, LAND_MATCH_BATCH, LAND_MATCH_PATCH_ID, LAND_MATCH_RECORD,
+    LAND_MATCH_SQUASH_PATCH_ID, LAND_MATCH_TRAILER, RpcClient,
+    TaskAction, TaskArtifact, TaskArtifactInput, TaskArtifactKind, TaskArtifactsRequest,
     TaskBlockRequest, TaskCheckReply, TaskClaimRequest, TaskConfigReply,
     TaskConfigSetCheckRequest, TaskConfigSetFloorRequest, TaskConfigSetSourceRequest,
     TaskCreateRequest, TaskDetail, TaskDoneRequest, TaskImportRequest, TaskInstallSource,
-    TaskItem, TaskLandCheck, TaskListRequest, TaskReadyRequest, TaskRecordCheckRequest,
+    TaskItem, TaskKind, TaskLandCheck, TaskListRequest, TaskOutcome, TaskRecordCheckRequest,
     TaskRecordInstallRequest, TaskReply, TaskState, TaskUpdateRequest,
 };
 use agent_source::{PersonOnly, Source as _};
@@ -29,8 +30,7 @@ use super::decide::{format_decision_summary_line, parse_decision_option};
 use super::flags;
 use super::root::Ctx;
 use super::task_route::{
-    call_task_artifacts, call_task_list, call_task_op, call_task_op_as, call_task_ready,
-    caller_actor, clean_inline_multiline, clean_line, clean_multiline_indented,
+    call_task_artifacts, call_task_list, call_task_op, call_task_op_as, caller_actor, clean_inline_multiline, clean_line, clean_multiline_indented,
     is_agent_or_ai_caller, local_holds_task_store, local_verified_host,
 };
 use super::task_source;
@@ -80,7 +80,6 @@ pub fn def() -> Def {
             block_def(),
             done_def(),
             list_def(),
-            ready_def(),
             show_def(),
             super::task_watch::watch_def(),
             artifacts_def(),
@@ -301,36 +300,38 @@ pub fn run_claim(ctx: &Ctx, args: &ClaimArgs) -> anyhow::Result<()> {
 
 pub const UPDATE: Doc = Doc {
     use_line: "update <id>",
-    short: "Update a task's state, fields, verified revision ref, deps, or notes",
+    short: "Update a task's state, fields, verified revision ref, deps, links, or notes",
     long: r#"Update mutates fields or state on a work item and appends a timeline note.
 
-Attaching a revision (`--revision REV`) verifies the revision locally in a
-source checkout (`--cwd`, default current directory): short IDs expand to their
-canonical revision ID, unknown revisions fail loudly, `--line` must contain the
-revision, and `published` is checked against local tracking state with no
-network traffic unless a person at an interactive terminal passes `--refresh`
-(requires a terminal on stdin; refused for agents and non-interactive callers).
+States are open, active, blocked, done and cancelled. Closing (`--state done`
+or `--state cancelled`) needs `--resolution "..."`: what changed, and the rev or
+file. `--outcome` (commit, note, action, wontfix, duplicate) defaults to
+`commit` for a landed task and `note` otherwise. Reopening (`--state open`)
+needs `--note` saying why. Checks, landings and installs are badges, not
+states: `agent run --task` stamps the check, `agent task land-check` the
+landing, and the install watcher the installs.
 
-Moving to `--state landed` checks locally whether the task's head revision is
-published on the default line (by ancestry containment, per-commit
-`git patch-id --stable`, or cumulative squash patch-id). When rewritten history
-cannot be matched automatically (for example conflict-resolved cherry-picks or
-batch squashes), pass `--landed-via <rev> --note "..."` (with optional
-`--job <n>` to record a check job ID in the transition note).
+`--resolves R` links the task to report R (repeatable); R closes once every
+task that resolves it is done. `--unresolve R` removes the link.
 
-The normal way to move `review -> green` is
-`agent run --task <id> [--dir DIR] <check-script>` (or
-`agent task check <id> --job <n>` to re-send a finished local job row), running
-the source's registered promoted check with no arguments. For a batch child whose
-head revision is an ancestor of its parent batch task's checked revision, pass
-`--state green --batch <parent-id>` to green it citing the parent's passing
-check job. `--state green --no-job --note` remains available only for a person
-at an interactive terminal."#,
-    example: r#"  agent task update hub-t1 --source glyph3d-rs --line wall-ui --revision 60c8777e --state review --note "ready for review"
-  agent task update hub-t2 --state green --batch hub-t1 --cwd /srv/glyph3d-rs
-  agent task update hub-t1 --state green --no-job --note "checked manually"
-  agent task update hub-t1 --state landed --cwd /srv/glyph3d-rs
-  agent task update hub-t1 --state landed --landed-via a1b2c3d4 --note "cherry-picked with conflict resolution"
+Attaching a revision (`--revision REV`, or `--rev`) verifies the revision
+locally in a source checkout (`--cwd`, default current directory): short IDs
+expand to their canonical revision ID, unknown revisions fail loudly, `--line`
+must contain the revision, and `published` is checked against local tracking
+state with no network traffic unless a person at an interactive terminal
+passes `--refresh` (requires a terminal on stdin; refused for agents and
+non-interactive callers).
+
+When rewritten history cannot be matched by land-check (for example
+conflict-resolved cherry-picks), record the landing by hand with
+`--state done --landed-via <rev> --resolution "..."` (with optional `--job <n>`
+to record a check job ID in the transition note).
+
+`--if-version N` applies the update only while the task is at version N."#,
+    example: r#"  agent task update hub-t1 --source glyph3d-rs --line wall-ui --revision 60c8777e --note "ready for review"
+  agent task update hub-t1 --resolves hub-t7
+  agent task update hub-t1 --state done --resolution "fixed in crates/agent/src/cli/task.rs (abc1234)"
+  agent task update hub-t1 --state done --landed-via a1b2c3d4 --resolution "cherry-picked with conflict resolution"
   agent task update hub-t1 --release --note "handing off""#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
@@ -342,7 +343,7 @@ pub struct UpdateArgs {
         long = "state",
         value_name = "string",
         default_value = "",
-        help = "New state: open, in_progress, review, green, landed, installed, blocked, done, cancelled"
+        help = "New state: open, active, blocked, done, cancelled"
     )]
     pub state: String,
     #[arg(
@@ -357,6 +358,36 @@ pub struct UpdateArgs {
         help = "Timeline note to append"
     )]
     pub note: String,
+    #[arg(
+        long = "resolution",
+        value_name = "string",
+        default_value = "",
+        help = "What changed, and the rev or file (required with --state done or cancelled; before landing, land-check uses it)"
+    )]
+    pub resolution: String,
+    #[arg(
+        long = "outcome",
+        value_name = "string",
+        default_value = "",
+        help = "How it closed: commit, note, action, wontfix, duplicate (with --state done or cancelled)"
+    )]
+    pub outcome: String,
+    #[arg(
+        long = "resolves",
+        value_name = "strings",
+        value_delimiter = ',',
+        action = ArgAction::Append,
+        help = "Report ID(s) this task resolves (comma-separated; repeatable)"
+    )]
+    pub resolves: Vec<String>,
+    #[arg(
+        long = "unresolve",
+        value_name = "strings",
+        value_delimiter = ',',
+        action = ArgAction::Append,
+        help = "Report ID(s) this task no longer resolves (comma-separated)"
+    )]
+    pub unresolve: Vec<String>,
     #[arg(
         long = "title",
         value_name = "string",
@@ -390,6 +421,7 @@ pub struct UpdateArgs {
     pub line: String,
     #[arg(
         long = "revision",
+        visible_alias = "rev",
         alias = "commit",
         value_name = "string",
         default_value = "",
@@ -401,13 +433,13 @@ pub struct UpdateArgs {
         alias = "dir",
         value_name = "string",
         default_value = "",
-        help = "Local source checkout directory for --revision or --state landed (default: current directory, else --source's checkout registered on the store host)"
+        help = "Local source checkout directory for --revision or --landed-via (default: current directory, else --source's checkout registered on the store host)"
     )]
     pub cwd: String,
     #[arg(
         long = "refresh",
         alias = "fetch",
-        help = "Refresh remote tracking state before verifying --revision or --state landed (requires an interactive terminal; refused for agents)"
+        help = "Refresh remote tracking state before verifying --revision or --landed-via (requires an interactive terminal; refused for agents)"
     )]
     pub refresh: bool,
     #[arg(
@@ -440,7 +472,7 @@ pub struct UpdateArgs {
         help = "Assign or reassign owner (name@host)"
     )]
     pub owner: String,
-    #[arg(long = "release", help = "Release ownership (moves in_progress -> open)")]
+    #[arg(long = "release", help = "Release ownership (moves active -> open)")]
     pub release: bool,
     #[arg(
         long = "add-dep",
@@ -469,7 +501,7 @@ pub struct UpdateArgs {
         long = "landed-via",
         value_name = "string",
         default_value = "",
-        help = "Published default-line revision that landed a rewritten task (requires --state landed and --note)"
+        help = "Published default-line revision that landed the task, recorded by hand (requires --state done)"
     )]
     pub landed_via: String,
     #[arg(
@@ -481,25 +513,14 @@ pub struct UpdateArgs {
     )]
     pub job: i64,
     #[arg(
-        long = "no-job",
-        help = "Move review -> green without a passing check (person at a terminal only; requires --note)"
-    )]
-    pub no_job: bool,
-    #[arg(
-        long = "batch",
-        value_name = "string",
-        default_value = "",
-        help = "Parent batch task ID whose recorded passing check greens this child (requires --state green)"
-    )]
-    pub batch: String,
-    #[arg(
-        long = "version",
+        long = "if-version",
+        alias = "version",
         value_name = "int",
         default_value = "0",
         value_parser = flags::parse_int,
-        help = "Require the item to be at this version (CAS check)"
+        help = "Apply only while the task is at this version (from agent task show)"
     )]
-    pub version: i64,
+    pub if_version: i64,
     #[arg(
         long = "store",
         value_name = "string",
@@ -531,7 +552,7 @@ fn refresh_capability(ctx: &Ctx, refresh: bool) -> anyhow::Result<Option<PersonO
     Ok(Some(PersonOnly::from_person_check(ctx.is_person())?))
 }
 
-/// The checkout `task update` verifies `--revision` or `--state landed` in:
+/// The checkout `task update` verifies `--revision` or `--landed-via` in:
 /// `--cwd`, the current directory, or `source`'s registered checkout.
 fn open_update_source_for(
     ctx: &Ctx,
@@ -548,50 +569,91 @@ fn open_update_source_for(
     )
 }
 
+/// `--if-version N` (or the hidden `--version N`): `Some(N)` when given.
+fn if_version(ctx: &Ctx, n: i64) -> Option<i64> {
+    (ctx.changed("if-version") || n > 0).then_some(n)
+}
+
+/// Parses `--state`, accepting `in_progress` as `active` (with a hint on
+/// stderr) and refusing the pre-v3 states with the badges hint (design S0 §8).
+pub(crate) fn parse_cli_state(ctx: &Ctx, raw: &str) -> anyhow::Result<Option<TaskState>> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    match raw {
+        "in_progress" => {
+            let _ = writeln!(
+                ctx.err(),
+                "hint: --state in_progress is now active (states are open, active, blocked, done, cancelled)"
+            );
+            Ok(Some(TaskState::Active))
+        }
+        "review" | "green" | "landed" | "installed" => anyhow::bail!("{PRE_V3_STATE_HINT}"),
+        other => Ok(Some(TaskState::from_str(other)?)),
+    }
+}
+
+/// The refusal `--state` names on an old state: the canonical text lives
+/// with the service's transition table.
+const PRE_V3_STATE_HINT: &str = agent_bus::TASK_PRE_V3_STATE_HINT;
+
+/// Goodwill guard, CLI only, until `friction resolve` is pre-allowed for
+/// agents (design S0 decision 4): every CLI close of a report other than
+/// `agent friction resolve` refuses, so closing a report never slips through
+/// the pre-allowed `task done`. The service does not check this.
+fn refuse_report_close(ctx: &Ctx, store: &str, id: &str) -> anyhow::Result<()> {
+    let reply = call_task_op(
+        ctx,
+        store,
+        Some(id),
+        TaskAction::Show { id: id.to_string() },
+        None,
+    )?;
+    let TaskReply::Detail(detail) = reply else {
+        anyhow::bail!("unexpected task show reply: {reply:?}");
+    };
+    if detail.item.kind == TaskKind::Report {
+        anyhow::bail!(
+            "{id} is a report: close it with agent friction resolve {id} --resolution \"...\""
+        );
+    }
+    Ok(())
+}
+
+/// Parses `--outcome` (empty: none).
+fn parse_cli_outcome(raw: &str) -> anyhow::Result<Option<TaskOutcome>> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(TaskOutcome::from_str(raw)?))
+}
+
 pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
     let id = args.args[0].trim();
     let landed_via = args.landed_via.trim();
     let has_landed_via = ctx.changed("landed-via") || !landed_via.is_empty();
-    let batch_parent_id = args.batch.trim();
-    let has_batch = ctx.changed("batch") || !batch_parent_id.is_empty();
     let has_job = ctx.changed("job") || args.job != 0;
     if has_job && !has_landed_via {
         anyhow::bail!(
-            "`task update --job` is no longer supported for review -> green (use it with --landed-via, or run `agent run --task {id} [--dir DIR] <check-script>` / `agent task check {id} --job {}` to record check evidence)",
+            "`task update --job` records a check job with --landed-via only: run `agent run --task {id} [--dir DIR] <check-script>` (or `agent task check {id} --job {}`) to record check evidence",
             args.job
         );
     }
     let person_refresh = refresh_capability(ctx, args.refresh)?;
-    let state = if !args.state.trim().is_empty() {
-        Some(TaskState::from_str(args.state.trim())?)
-    } else {
-        None
-    };
-
-    if has_batch {
-        if batch_parent_id.is_empty() {
-            anyhow::bail!("--batch cannot be empty");
-        }
-        if state != Some(TaskState::Green) {
-            anyhow::bail!("--batch requires --state green");
-        }
-        if args.no_job {
-            anyhow::bail!("cannot combine --batch with --no-job");
-        }
-        if has_landed_via {
-            anyhow::bail!("cannot combine --batch with --landed-via");
-        }
+    let state = parse_cli_state(ctx, &args.state)?;
+    let outcome = parse_cli_outcome(&args.outcome)?;
+    if matches!(state, Some(TaskState::Done | TaskState::Cancelled)) {
+        refuse_report_close(ctx, &args.store, id)?;
     }
 
     if has_landed_via {
         if landed_via.is_empty() {
             anyhow::bail!("--landed-via cannot be empty");
         }
-        if state != Some(TaskState::Landed) {
-            anyhow::bail!("--landed-via requires --state landed");
-        }
-        if args.note.trim().is_empty() {
-            anyhow::bail!("--landed-via requires a non-empty --note");
+        if state != Some(TaskState::Done) {
+            anyhow::bail!("--landed-via records a landing: pass it with --state done");
         }
     }
     let landed_via_job = if has_job {
@@ -628,127 +690,14 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
         None
     };
 
-    let batch_parent = if has_batch {
-        let parent_reply = call_task_op(
-            ctx,
-            &args.store,
-            Some(batch_parent_id),
-            TaskAction::Show {
-                id: batch_parent_id.to_string(),
-            },
-            None,
-        )?;
-        let TaskReply::Detail(parent_detail) = parent_reply else {
-            anyhow::bail!("unexpected task show reply for batch parent {batch_parent_id}: {parent_reply:?}");
-        };
-        if !matches!(
-            parent_detail.item.state,
-            TaskState::Green | TaskState::Landed | TaskState::Installed
-        ) {
-            anyhow::bail!(
-                "cannot green {} via batch parent {}: parent state is {:?}, expected green, landed, or installed",
-                quote(id),
-                quote(&parent_detail.item.id),
-                parent_detail.item.state.as_str(),
-            );
-        }
-        let parent_rev = parent_detail.item.green_revision.trim().to_string();
-        if parent_rev.is_empty() {
-            anyhow::bail!(
-                "cannot green {} via batch parent {}: parent has no green_revision recorded",
-                quote(id),
-                quote(&parent_detail.item.id),
-            );
-        }
-        let parent_source = parent_detail.item.source.trim().to_string();
-        if parent_source.is_empty() {
-            anyhow::bail!(
-                "cannot green {} via batch parent {}: parent has no source set",
-                quote(id),
-                quote(&parent_detail.item.id),
-            );
-        }
-
-        let (child_rev, child_url) = if let Some(ref r) = source_ref {
-            (r.revision.clone(), r.source_url.clone())
-        } else {
-            let show_reply = call_task_op(
-                ctx,
-                &args.store,
-                Some(id),
-                TaskAction::Show { id: id.to_string() },
-                None,
-            )?;
-            let TaskReply::Detail(detail) = show_reply else {
-                anyhow::bail!("unexpected task show reply while verifying --batch: {show_reply:?}");
-            };
-            let head = detail
-                .refs
-                .iter()
-                .find(|r| r.is_head && r.source.eq_ignore_ascii_case(&parent_source))
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "cannot green {} via batch parent {}: task has no head revision ref for source {parent_source:?} (attach one with --revision REV)",
-                        quote(id),
-                        quote(&parent_detail.item.id),
-                    )
-                })?;
-            (head.revision.clone(), head.source_url.clone())
-        };
-
-        let src = match opened_source.take() {
-            Some(s) => s,
-            None => open_update_source_for(ctx, args, &parent_source)?,
-        };
-        let checkout_url = task_source::required_remote_url(&src).unwrap_or_default();
-        if !child_url.trim().is_empty()
-            && !checkout_url.is_empty()
-            && !checkout_url.eq_ignore_ascii_case(child_url.trim())
-        {
-            anyhow::bail!(
-                "checkout {} has source URL {} which does not match task head ref source URL {}",
-                quote(&src.root().display().to_string()),
-                quote(&checkout_url),
-                quote(child_url.trim()),
-            );
-        }
-        if !src.contains(&child_rev, &parent_rev).with_context(|| {
-            format!(
-                "checking whether child revision {} is an ancestor of batch parent {}'s checked revision {}",
-                short_sha(&child_rev, 12),
-                parent_detail.item.id,
-                short_sha(&parent_rev, 12),
-            )
-        })? {
-            anyhow::bail!(
-                "cannot green {} via batch parent {}: child revision {} is not an ancestor of parent checked revision {}",
-                quote(id),
-                quote(&parent_detail.item.id),
-                short_sha(&child_rev, 12),
-                short_sha(&parent_rev, 12),
-            );
-        }
-        Some(BatchGreenProof {
-            parent_id: parent_detail.item.id,
-            parent_revision: parent_rev,
-            source_url: if !checkout_url.is_empty() {
-                checkout_url
-            } else {
-                child_url
-            },
-        })
-    } else {
-        None
-    };
-
-    let land_check = if state == Some(TaskState::Landed) {
-        let (revision, expected_source_url, source_for_checkout) = if let Some(ref r) = source_ref {
+    let land_check = if has_landed_via {
+        let (expected_source_url, source_for_checkout) = if let Some(ref r) = source_ref {
             let src_name = if args.source.trim().is_empty() {
                 r.source.clone()
             } else {
                 args.source.clone()
             };
-            (r.revision.clone(), r.source_url.clone(), src_name)
+            (r.source_url.clone(), src_name)
         } else {
             let show_reply = call_task_op(
                 ctx,
@@ -758,43 +707,34 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
                 None,
             )?;
             let TaskReply::Detail(detail) = show_reply else {
-                anyhow::bail!("unexpected task show reply while checking landed: {show_reply:?}");
+                anyhow::bail!("unexpected task show reply while checking --landed-via: {show_reply:?}");
             };
             let item_source = detail.item.source.trim();
-            let (rev, url) = detail
+            let url = detail
                 .refs
                 .iter()
                 .find(|r| {
                     r.is_head
-                        && !item_source.is_empty()
-                        && r.source.eq_ignore_ascii_case(item_source)
+                        && (item_source.is_empty() || r.source.eq_ignore_ascii_case(item_source))
                 })
-                .or_else(|| {
-                    detail
-                        .refs
-                        .iter()
-                        .find(|r| r.is_head && item_source.is_empty())
-                })
-                .map(|r| (r.revision.clone(), r.source_url.clone()))
+                .map(|r| r.source_url.clone())
                 .ok_or_else(|| {
-                    if item_source.is_empty() {
-                        anyhow::anyhow!(
-                            "cannot mark {} landed: task has no head revision ref (attach one with --revision REV)",
-                            quote(id)
-                        )
-                    } else {
-                        anyhow::anyhow!(
-                            "cannot mark {} landed: task has no head revision ref for source {item_source:?} (attach one with --revision REV)",
-                            quote(id)
-                        )
-                    }
+                    anyhow::anyhow!(
+                        "cannot record a landing on {}: task has no head revision ref{} (attach one with --revision REV)",
+                        quote(id),
+                        if item_source.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" for source {item_source:?}")
+                        }
+                    )
                 })?;
             let src_name = if args.source.trim().is_empty() {
                 item_source.to_string()
             } else {
                 args.source.clone()
             };
-            (rev, url, src_name)
+            (url, src_name)
         };
         let src = match opened_source {
             Some(s) => s,
@@ -805,22 +745,13 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
         } else {
             person_refresh.as_ref()
         };
-        if has_landed_via {
-            Some(task_source::verify_landed_via(
-                &src,
-                landed_via,
-                &expected_source_url,
-                land_refresh,
-                landed_via_job,
-            )?)
-        } else {
-            Some(task_source::verify_landed(
-                &src,
-                &revision,
-                &expected_source_url,
-                land_refresh,
-            )?)
-        }
+        Some(task_source::verify_landed_via(
+            &src,
+            landed_via,
+            &expected_source_url,
+            land_refresh,
+            landed_via_job,
+        )?)
     } else {
         None
     };
@@ -829,11 +760,6 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
     for raw in &args.add_artifact {
         add_artifacts.push(parse_artifact_input(raw, &ctx.cfg().host)?);
     }
-
-    let sent_landed_revision = land_check
-        .as_ref()
-        .map(|lc| lc.landed_revision.clone())
-        .unwrap_or_default();
 
     let req = TaskUpdateRequest {
         id: id.to_string(),
@@ -861,17 +787,19 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
         add_deps: non_empty(&args.add_dep),
         rm_deps: non_empty(&args.rm_dep),
         add_artifacts,
-        job_id: None,
-        no_job: args.no_job,
-        batch_parent,
         land_check,
         note: args.note.clone(),
-        expected_version: (ctx.changed("version") || args.version > 0).then_some(args.version),
+        expected_version: if_version(ctx, args.if_version),
+        resolution: (ctx.changed("resolution") || !args.resolution.is_empty())
+            .then(|| args.resolution.clone()),
+        outcome,
+        add_resolves: non_empty(&args.resolves),
+        rm_resolves: non_empty(&args.unresolve),
         ..Default::default()
     };
 
     let targets_edited = ctx.changed("targets") || !args.targets.is_empty();
-    let reply = if (state == Some(TaskState::Green) && args.no_job) || targets_edited {
+    let reply = if targets_edited {
         let proof = ctx.is_person().then_some(AnswerProof::Person);
         let caller_agent = match &proof {
             Some(AnswerProof::Person) => String::new(),
@@ -904,16 +832,6 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
     let TaskReply::Item(item) = reply else {
         anyhow::bail!("unexpected task update reply: {reply:?}");
     };
-    if !sent_landed_revision.is_empty()
-        && !sent_landed_revision.eq_ignore_ascii_case(&item.green_revision)
-        && item.landed_revision.is_empty()
-    {
-        let _ = writeln!(
-            ctx.err(),
-            "warning: store host did not persist landed_revision {} (older store host: upgrade it so install checks track rewritten landings)",
-            short_sha(&sent_landed_revision, 12),
-        );
-    }
     if args.json {
         return ctx.print_json(&item);
     }
@@ -1011,13 +929,14 @@ check evidence (the same `record_check` call `agent run --task` makes at job
 end). Use this to report a job whose store call failed while the store was
 unreachable.
 
-The store moves `review -> green` (recording `green_revision`) only when the
-job ran the source's registered promoted check script by name with no arguments,
-exited 0, had no local changes (`local_changes == 0`), matched the task's head
-revision, and the task is in `review`; otherwise it records a `check` note and
-leaves the state unchanged. When a parent batch task moves `review -> green`,
-every direct `review` child for the same source whose head revision is an
-ancestor of the checked revision moves `review -> green` with it."#,
+The check passes, and the store stamps the task's check badge (`check_rev` =
+the head revision), only when the job ran the source's registered promoted check
+script by name with no arguments, exited 0, had no local changes
+(`local_changes == 0`), matched the task's head revision, and the task is open,
+active or blocked. Either way it records a `check` note; a check never moves a
+state. When a parent batch task's check passes, every direct open, active or
+blocked child for the same source whose head revision is an ancestor of the
+checked revision gets its check badge stamped too."#,
     example: r#"  agent task check hub-t1 --job 17
   agent task check hub-t1 --job 17 --json"#,
     args: ArgRule::Exact(1),
@@ -1033,6 +952,15 @@ pub struct CheckArgs {
         help = "Local `agent run` job ID to report to the task store"
     )]
     pub job: Option<i64>,
+    #[arg(
+        long = "if-version",
+        alias = "version",
+        value_name = "int",
+        default_value = "0",
+        value_parser = flags::parse_int,
+        help = "Record only while the task is at this version (from agent task show)"
+    )]
+    pub if_version: i64,
     #[arg(
         long = "store",
         value_name = "string",
@@ -1112,7 +1040,7 @@ pub fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
         exit_code: j.exit_code,
         not_run: j.not_run,
         batch_children,
-        ..Default::default()
+        expected_version: if_version(ctx, args.if_version),
     };
     let reply = call_task_op(
         ctx,
@@ -1127,12 +1055,13 @@ pub fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
     if args.json {
         return ctx.print_json(&rep);
     }
-    if rep.moved_to_green {
+    if rep.passed {
         let batch_summary = format_batch_check_summary(&rep);
         ctx.write_out(&format!(
-            "Recorded check for task {} (job {}: moved review -> green, v{}){batch_summary}.\n",
+            "Recorded check for task {} (job {}: passed at {}, v{}){batch_summary}.\n",
             clean_line(&rep.item.id),
             job_id,
+            short_sha(&rep.item.check_rev, 12),
             rep.item.version,
         ))
     } else {
@@ -1146,9 +1075,9 @@ pub fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
     }
 }
 
-/// Scans direct `review` children of `parent_id` and returns verified
-/// `BatchChildProof` entries for those whose head revision is an ancestor of
-/// `checked_rev` inside `source_dir`.
+/// Scans the open, active and blocked direct children of `parent_id` and
+/// returns verified `BatchChildProof` entries for those whose head revision is
+/// an ancestor of `checked_rev` inside `source_dir`.
 pub(crate) fn collect_batch_child_proofs(
     ctx: &Ctx,
     store_flag: &str,
@@ -1163,7 +1092,6 @@ pub(crate) fn collect_batch_child_proofs(
         ctx,
         store_flag,
         TaskListRequest {
-            state: Some(TaskState::Review),
             parent_id: parent_id.to_string(),
             ..Default::default()
         },
@@ -1219,20 +1147,20 @@ pub(crate) fn collect_batch_child_proofs(
     proofs
 }
 
-/// Formats a human-readable suffix describing any batch children greened or
-/// skipped alongside a parent check.
+/// Formats a human-readable suffix describing any batch children whose check
+/// badge a parent check stamped, or skipped.
 pub(crate) fn format_batch_check_summary(rep: &TaskCheckReply) -> String {
     let mut parts = Vec::new();
-    if !rep.batch_greened.is_empty() {
+    if !rep.batch_checked.is_empty() {
         let ids: Vec<String> = rep
-            .batch_greened
+            .batch_checked
             .iter()
             .map(|c| clean_line(&c.id))
             .collect();
         parts.push(format!(
             "+ {} batch {}: {}",
-            rep.batch_greened.len(),
-            if rep.batch_greened.len() == 1 {
+            rep.batch_checked.len(),
+            if rep.batch_checked.len() == 1 {
                 "child"
             } else {
                 "children"
@@ -1259,21 +1187,32 @@ pub(crate) fn format_batch_check_summary(rep: &TaskCheckReply) -> String {
 
 pub const LAND_CHECK: Doc = Doc {
     use_line: "land-check --source <source> [--dir DIR]",
-    short: "Move green tasks whose revisions are published on the default line to landed",
+    short: "Move tasks whose work is published on the default line to done",
     long: r#"Land-check inspects a local checkout of `<source>` (`--dir`, default current
-directory) and finds every `green` task for `<source>` whose `green_revision`
-has landed on the published default line — by direct ancestry containment,
-per-commit `git patch-id --stable` (cherry-pick or rebase), or cumulative
-squash patch-id (`merge-base..green_revision`), bounded by the task's base.
+directory) and records what reached the published default line:
 
-Each matched task is moved `green -> landed` with its land check (one store
-call per task). When a parent batch task lands (including via squash patch-id),
-any green direct child whose `green_revision` is an ancestor of the parent's
-`green_revision` lands with it, inheriting the parent's `landed_revision`.
-Partially matched tasks, unmatched tasks, or tasks missing a `green_revision`
-are left in `green` with the reason printed (use
-`agent task update <id> --state landed --landed-via <rev> --note "..."` when
-conflict resolution changed the diff).
+- Commits since the last scan carry trailers: `Task: t12` moves task t12 to
+  done; `Resolves: t7` closes report t7 (with a `Task:` in the same commit it
+  links the task to the report, which then closes with the task). Use the short
+  id (`t12`); a full id also works.
+- An open, active or blocked task for `<source>` whose check passed at its head
+  revision moves to done when that revision is on the line: by ancestry,
+  per-commit `git patch-id --stable` (cherry-pick or rebase), or cumulative
+  squash patch-id. A batch child whose head is an ancestor of its landed
+  parent's head lands with it.
+- Commits with no trailer that no task claimed are recorded: as a note on the
+  one parent every landed task shares, or on a new done task
+  `Landed batch <source> <old>..<new>`.
+
+Each landing stamps `landed_rev` (the published commit), outcome `commit`, and a
+resolution: the one the task already has, else the commit body without its
+trailers, else the commit subject. A task that lands without a passing check is
+still recorded; its check badge shows `none`.
+
+The scan starts at the tip the last run recorded (from the merge-base when
+history was rewritten); a first run scans commits newer than the oldest open
+item for `<source>`, at most 500, and says what it skipped. The new tip is
+recorded with the run's last landing.
 
 Read-only by default (no network traffic); `--refresh` refreshes remote tracking
 state first and requires a person at an interactive terminal."#,
@@ -1289,7 +1228,7 @@ pub struct LandCheckArgs {
         long = "source",
         value_name = "string",
         default_value = "",
-        help = "Source name whose green tasks should be checked for landing"
+        help = "Source name whose tasks and commits should be checked for landing"
     )]
     pub source: String,
     #[arg(
@@ -1318,6 +1257,9 @@ pub struct LandCheckArgs {
     pub args: Vec<String>,
 }
 
+/// Most commits one land-check run reads (design S0 §9).
+const LAND_SCAN_CAP: usize = 500;
+
 #[derive(Debug, Clone, Serialize)]
 struct LandCheckLanded {
     id: String,
@@ -1338,16 +1280,169 @@ struct LandCheckLeft {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct LandCheckUntracked {
+    /// `<12-char rev> <subject>`, oldest first.
+    commits: Vec<String>,
+    /// The shared parent noted, or the batch record created.
+    recorded_on: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct LandCheckSummary {
     source: String,
     published_line: String,
     published_tip: String,
+    /// Where the commit scan started (`<rev>`, `since <time>`, or empty).
+    scanned_from: String,
+    scanned: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    skipped_older: bool,
     landed: Vec<LandCheckLanded>,
     left: Vec<LandCheckLeft>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    linked: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    untracked: Option<LandCheckUntracked>,
+    /// Whether the run recorded `published_tip` as the next scan's start.
+    scan_recorded: bool,
 }
 
 pub fn land_check_def() -> Def {
     leaf!(LAND_CHECK, LandCheckArgs, run_land_check)
+}
+
+/// Where a run's commit scan starts.
+enum ScanStart {
+    /// `exclude..tip`.
+    From(String),
+    /// Commits newer than this Unix time (a first run).
+    Since(i64),
+    /// No commits to read.
+    Nothing,
+}
+
+/// The scan start for `source` (design S0 §9), and a line saying why when it
+/// is not the plain continuation.
+fn land_scan_start(
+    src: &agent_source::LocalSource,
+    old_tip: Option<&str>,
+    tip: &str,
+    items: &[TaskItem],
+) -> anyhow::Result<(ScanStart, Option<String>)> {
+    let first_run = |why: Option<String>| -> (ScanStart, Option<String>) {
+        let oldest = items
+            .iter()
+            .filter(|it| !it.created_at.is_zero())
+            .min_by_key(|it| it.created_at.0);
+        match oldest {
+            Some(it) => {
+                let secs = it.created_at.0.timestamp();
+                let line = format!(
+                    "{}scanning commits newer than the oldest open item {} ({})",
+                    why.map(|w| format!("{w}; ")).unwrap_or_default(),
+                    it.id,
+                    it.created_at.0.format("%Y-%m-%dT%H:%M:%SZ"),
+                );
+                (ScanStart::Since(secs), Some(line))
+            }
+            None => (
+                ScanStart::Nothing,
+                Some(format!(
+                    "{}no open items for this source: no commits to scan",
+                    why.map(|w| format!("{w}; ")).unwrap_or_default()
+                )),
+            ),
+        }
+    };
+    let Some(old) = old_tip.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(first_run(Some("first scan".to_string())));
+    };
+    if old.eq_ignore_ascii_case(tip) {
+        return Ok((ScanStart::Nothing, None));
+    }
+    if !src.has_revision(old)? {
+        return Ok(first_run(Some(format!(
+            "the last scanned tip {} is not in this checkout",
+            short_sha(old, 12)
+        ))));
+    }
+    if src.contains(old, tip)? {
+        return Ok((ScanStart::From(old.to_string()), None));
+    }
+    match src.merge_base(old, tip)? {
+        Some(base) => {
+            let line = format!(
+                "history was rewritten since {}: scanning from the merge-base {}",
+                short_sha(old, 12),
+                short_sha(&base, 12)
+            );
+            Ok((ScanStart::From(base), Some(line)))
+        }
+        None => Ok(first_run(Some(format!(
+            "history was rewritten since {} (no common ancestor)",
+            short_sha(old, 12)
+        )))),
+    }
+}
+
+/// A trailer's task ids: `t12` expands against `store_host`; a full id is kept;
+/// anything else is an error naming the token.
+fn trailer_task_ids(value: &str, store_host: &str) -> Vec<Result<String, String>> {
+    value
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|tok| {
+            let short = tok
+                .strip_prefix('t')
+                .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && !n.starts_with('0'));
+            if short.is_some() {
+                if store_host.is_empty() {
+                    return Err(format!("{tok}: the store host is unknown, so a short id cannot expand"));
+                }
+                return Ok(format!("{store_host}-{tok}"));
+            }
+            match agent_store::task_items::parse_task_id(tok) {
+                Ok(_) => Ok(tok.to_string()),
+                Err(_) => Err(format!(
+                    "{tok} is not a task id (use the short id, like t269)"
+                )),
+            }
+        })
+        .collect()
+}
+
+/// A commit's resolution: its body without trailers, else its subject,
+/// capped at what the store keeps.
+fn commit_resolution(c: &agent_source::CommitMessage) -> String {
+    let text = if c.body.trim().is_empty() {
+        c.subject.trim()
+    } else {
+        c.body.trim()
+    };
+    cap_text(text, agent_store::task_items::MAX_RESOLUTION_CHARS)
+}
+
+fn cap_text(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+/// One landing write a run makes.
+struct PlannedLanding {
+    id: String,
+    revision: String,
+    req: TaskUpdateRequest,
+    parent_id: String,
+    target_hosts: Vec<String>,
+    /// Head revision of an auto-landed task (its commits are on the line).
+    head: String,
+    /// Published commits a rewritten landing matched.
+    matched: Vec<String>,
 }
 
 pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
@@ -1368,17 +1463,249 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
     )?;
     let checkout_url = task_source::required_remote_url(&src)?;
     let published_line = task_source::published_default_line(&src, person_refresh.as_ref())?;
+    let tip = published_line.tip.clone();
+
+    let reply = call_task_op(ctx, &args.store, None, TaskAction::ConfigShow, None)?;
+    let TaskReply::Config(cfg) = reply else {
+        anyhow::bail!("unexpected task config reply: {reply:?}");
+    };
+    let store_host = cfg.store_host.clone();
+    let old_tip = cfg
+        .land_scans
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(source))
+        .map(|(_, v)| v.clone());
 
     let items = call_task_list(
         ctx,
         &args.store,
         TaskListRequest {
-            state: Some(TaskState::Green),
             source: source.to_string(),
             ..Default::default()
         },
     )?;
+    let mut versions: std::collections::HashMap<String, i64> =
+        items.iter().map(|it| (it.id.clone(), it.version)).collect();
 
+    // 1. The commits since the last scan.
+    let (start, range_note) = land_scan_start(&src, old_tip.as_deref(), &tip, &items)?;
+    if let Some(line) = &range_note {
+        let _ = writeln!(ctx.err(), "land-check: {line}");
+    }
+    let (scanned_from, scan) = match &start {
+        ScanStart::From(x) => (
+            x.clone(),
+            Some(src.commit_messages(Some(x), &tip, None, LAND_SCAN_CAP)?),
+        ),
+        ScanStart::Since(secs) => (
+            format!("since {secs}"),
+            Some(src.commit_messages(None, &tip, Some(*secs), LAND_SCAN_CAP)?),
+        ),
+        ScanStart::Nothing => (String::new(), None),
+    };
+    let (commits, skipped_older) = match scan {
+        Some(s) => (s.commits, s.exceeded_cap),
+        None => (Vec::new(), false),
+    };
+    if skipped_older && let Some(oldest) = commits.last() {
+        let _ = writeln!(
+            ctx.err(),
+            "land-check: read the newest {LAND_SCAN_CAP} commits; older ones before {} were skipped",
+            short_sha(&oldest.id, 12)
+        );
+    }
+
+    let mut landed = Vec::new();
+    let mut left = Vec::new();
+    let mut linked = Vec::new();
+
+    // 2. Trailers, oldest commit first (the newest naming an item wins).
+    let mut trailer_tasks: std::collections::BTreeMap<String, &agent_source::CommitMessage> =
+        std::collections::BTreeMap::new();
+    let mut direct_reports: std::collections::BTreeMap<String, &agent_source::CommitMessage> =
+        std::collections::BTreeMap::new();
+    let mut links: Vec<(String, String)> = Vec::new();
+    let mut untracked: Vec<&agent_source::CommitMessage> = Vec::new();
+    for c in commits.iter().rev() {
+        let mut tasks = Vec::new();
+        let mut reports = Vec::new();
+        let mut any_trailer = false;
+        for (key, value) in &c.trailers {
+            let is_task = key.eq_ignore_ascii_case("task");
+            if !is_task && !key.eq_ignore_ascii_case("resolves") {
+                continue;
+            }
+            any_trailer = true;
+            for id in trailer_task_ids(value, &store_host) {
+                match (id, is_task) {
+                    (Ok(id), true) => tasks.push(id),
+                    (Ok(id), false) => reports.push(id),
+                    (Err(reason), _) => left.push(LandCheckLeft {
+                        id: format!("{key}: {value}"),
+                        revision: c.id.clone(),
+                        reason,
+                    }),
+                }
+            }
+        }
+        if !any_trailer {
+            untracked.push(c);
+            continue;
+        }
+        for t in &tasks {
+            trailer_tasks.insert(t.clone(), c);
+            for r in &reports {
+                links.push((t.clone(), r.clone()));
+            }
+        }
+        if tasks.is_empty() {
+            for r in reports {
+                direct_reports.insert(r, c);
+            }
+        }
+    }
+
+    let show = |id: &str| -> anyhow::Result<TaskDetail> {
+        match call_task_op(
+            ctx,
+            &args.store,
+            Some(id),
+            TaskAction::Show { id: id.to_string() },
+            None,
+        )? {
+            TaskReply::Detail(d) => Ok(d),
+            other => anyhow::bail!("unexpected task show reply: {other:?}"),
+        }
+    };
+    let land_req = |id: &str, version: Option<i64>, kind: &str, rev: &str, resolution: String, batch_parent: &str| {
+        TaskUpdateRequest {
+            id: id.to_string(),
+            state: Some(TaskState::Done),
+            land_check: Some(TaskLandCheck {
+                published_line: published_line.name.clone(),
+                published_tip: tip.clone(),
+                source_url: checkout_url.clone(),
+                match_kind: kind.to_string(),
+                landed_revision: rev.to_string(),
+                batch_parent: batch_parent.to_string(),
+                ..Default::default()
+            }),
+            resolution: Some(resolution),
+            expected_version: version,
+            ..Default::default()
+        }
+    };
+
+    // Links first, so a report closes with the task that resolves it.
+    for (task_id, report_id) in &links {
+        match call_task_op(
+            ctx,
+            &args.store,
+            Some(task_id),
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: task_id.clone(),
+                add_resolves: vec![report_id.clone()],
+                ..Default::default()
+            })),
+            None,
+        ) {
+            Ok(TaskReply::Item(it)) => {
+                versions.insert(it.id.clone(), it.version);
+                linked.push(format!("{task_id} resolves {report_id}"));
+            }
+            Ok(other) => left.push(LandCheckLeft {
+                id: task_id.clone(),
+                revision: String::new(),
+                reason: format!("unexpected task update reply: {other:?}"),
+            }),
+            Err(e) => left.push(LandCheckLeft {
+                id: task_id.clone(),
+                revision: String::new(),
+                reason: format!("linking {report_id}: {e:#}"),
+            }),
+        }
+    }
+
+    let mut plan: Vec<PlannedLanding> = Vec::new();
+    for (id, c) in &trailer_tasks {
+        let detail = match show(id) {
+            Ok(d) => d,
+            Err(e) => {
+                left.push(LandCheckLeft {
+                    id: id.clone(),
+                    revision: c.id.clone(),
+                    reason: format!("{e:#}"),
+                });
+                continue;
+            }
+        };
+        if detail.item.state.is_terminal() {
+            left.push(LandCheckLeft {
+                id: id.clone(),
+                revision: c.id.clone(),
+                reason: format!("already {}", detail.item.state.as_str()),
+            });
+            continue;
+        }
+        let version = versions.get(id).copied().unwrap_or(detail.item.version);
+        plan.push(PlannedLanding {
+            id: id.clone(),
+            revision: c.id.clone(),
+            req: land_req(id, Some(version), LAND_MATCH_TRAILER, &c.id, commit_resolution(c), ""),
+            parent_id: detail.item.parent_id.clone(),
+            target_hosts: detail.item.target_hosts.clone(),
+            head: String::new(),
+            matched: Vec::new(),
+        });
+    }
+    for (id, c) in &direct_reports {
+        let detail = match show(id) {
+            Ok(d) => d,
+            Err(e) => {
+                left.push(LandCheckLeft {
+                    id: id.clone(),
+                    revision: c.id.clone(),
+                    reason: format!("{e:#}"),
+                });
+                continue;
+            }
+        };
+        if detail.item.kind != TaskKind::Report {
+            left.push(LandCheckLeft {
+                id: id.clone(),
+                revision: c.id.clone(),
+                reason: format!("{id} is not a report: name a task with Task:"),
+            });
+            continue;
+        }
+        if detail.item.state.is_terminal() {
+            left.push(LandCheckLeft {
+                id: id.clone(),
+                revision: c.id.clone(),
+                reason: format!("already {}", detail.item.state.as_str()),
+            });
+            continue;
+        }
+        plan.push(PlannedLanding {
+            id: id.clone(),
+            revision: c.id.clone(),
+            req: land_req(
+                id,
+                Some(detail.item.version),
+                LAND_MATCH_TRAILER,
+                &c.id,
+                commit_resolution(c),
+                "",
+            ),
+            parent_id: detail.item.parent_id.clone(),
+            target_hosts: detail.item.target_hosts.clone(),
+            head: String::new(),
+            matched: Vec::new(),
+        });
+    }
+
+    // 3. Auto-done without a trailer: a task whose check passed at its head,
+    // with that head on the line.
     struct MatchedCandidate {
         id: String,
         parent_id: String,
@@ -1387,6 +1714,8 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
         match_kind: &'static str,
         landed_revision: String,
         batch_parent: String,
+        matched: Vec<String>,
+        target_hosts: Vec<String>,
     }
     struct UnmatchedChild {
         left_index: usize,
@@ -1394,97 +1723,72 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
         version: i64,
         parent_id: String,
         revision: String,
+        target_hosts: Vec<String>,
     }
-
-    let mut landed = Vec::new();
-    let mut left = Vec::new();
     let mut matched_candidates: Vec<MatchedCandidate> = Vec::new();
     let mut unmatched_children: Vec<UnmatchedChild> = Vec::new();
     let mut patch_cache = task_source::PatchIdCache::default();
-    let mut warned_older_store = false;
-
-    for item in items {
-        let rev = item.green_revision.trim().to_string();
-        if rev.is_empty() {
-            left.push(LandCheckLeft {
-                id: item.id,
-                revision: String::new(),
-                reason: "no green_revision recorded".to_string(),
-            });
+    for item in &items {
+        if item.kind == TaskKind::Report || trailer_tasks.contains_key(&item.id) {
             continue;
         }
-        // Tie the `--dir` checkout to the task's head ref `source_url` before
-        // checking containment or calling Update.
-        let head_source_url = match call_task_op(
-            ctx,
-            &args.store,
-            Some(&item.id),
-            TaskAction::Show {
-                id: item.id.clone(),
-            },
-            None,
-        ) {
-            Ok(TaskReply::Detail(detail)) => {
-                let item_source = detail.item.source.trim();
-                let head_ref = detail
-                    .refs
-                    .iter()
-                    .find(|r| {
-                        r.is_head
-                            && !item_source.is_empty()
-                            && r.source.eq_ignore_ascii_case(item_source)
-                    })
-                    .or_else(|| {
-                        detail
-                            .refs
-                            .iter()
-                            .find(|r| r.is_head && item_source.is_empty())
-                    });
-                match head_ref {
-                    Some(r) => r.source_url.trim().to_string(),
-                    None => {
-                        left.push(LandCheckLeft {
-                            id: item.id,
-                            revision: rev,
-                            reason: format!("task has no head revision ref for source {source:?}"),
-                        });
-                        continue;
-                    }
-                }
-            }
-            Ok(other) => {
-                left.push(LandCheckLeft {
-                    id: item.id,
-                    revision: rev,
-                    reason: format!("unexpected task show reply: {other:?}"),
-                });
-                continue;
-            }
+        let check = item.check_rev.trim();
+        if check.is_empty() {
+            continue;
+        }
+        let detail = match show(&item.id) {
+            Ok(d) => d,
             Err(e) => {
                 left.push(LandCheckLeft {
-                    id: item.id,
-                    revision: rev,
+                    id: item.id.clone(),
+                    revision: check.to_string(),
                     reason: format!("{e:#}"),
                 });
                 continue;
             }
         };
-        if head_source_url.is_empty() {
+        let item_source = detail.item.source.trim();
+        let Some(head) = detail.refs.iter().find(|r| {
+            r.is_head && (item_source.is_empty() || r.source.eq_ignore_ascii_case(item_source))
+        }) else {
             left.push(LandCheckLeft {
-                id: item.id,
+                id: item.id.clone(),
+                revision: check.to_string(),
+                reason: format!("task has no head revision ref for source {source:?}"),
+            });
+            continue;
+        };
+        let rev = head.revision.clone();
+        if !check.eq_ignore_ascii_case(&rev) {
+            left.push(LandCheckLeft {
+                id: item.id.clone(),
+                revision: rev.clone(),
+                reason: format!(
+                    "check is stale (passed at {}, head is {}): run the check again with agent run --task {}",
+                    short_sha(check, 12),
+                    short_sha(&rev, 12),
+                    item.id
+                ),
+            });
+            continue;
+        }
+        let head_url = head.source_url.trim();
+        if head_url.is_empty() {
+            left.push(LandCheckLeft {
+                id: item.id.clone(),
                 revision: rev,
                 reason: "head revision ref has no source_url (re-attach from a checkout with a configured remote)".to_string(),
             });
             continue;
         }
-        if !checkout_url.eq_ignore_ascii_case(&head_source_url) {
+        if !checkout_url.eq_ignore_ascii_case(head_url) {
             left.push(LandCheckLeft {
-                id: item.id,
+                id: item.id.clone(),
                 revision: rev,
                 reason: format!(
                     "checkout source URL {} does not match task head ref source URL {}",
                     quote(&checkout_url),
-                    quote(&head_source_url),
+                    quote(head_url),
                 ),
             });
             continue;
@@ -1493,52 +1797,49 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
             Ok(task_source::LandProbeOutcome::Matched {
                 match_kind,
                 landed_revision,
+                matched_commits,
             }) => {
                 matched_candidates.push(MatchedCandidate {
-                    id: item.id,
+                    id: item.id.clone(),
                     parent_id: item.parent_id.trim().to_string(),
                     version: item.version,
                     revision: rev,
                     match_kind,
                     landed_revision,
                     batch_parent: String::new(),
+                    matched: matched_commits,
+                    target_hosts: item.target_hosts.clone(),
                 });
             }
             Ok(task_source::LandProbeOutcome::NotMatched { reason }) => {
                 let left_index = left.len();
                 let parent_id = item.parent_id.trim().to_string();
-                let item_id = item.id.clone();
-                let version = item.version;
                 left.push(LandCheckLeft {
-                    id: item.id,
+                    id: item.id.clone(),
                     revision: rev.clone(),
                     reason,
                 });
                 if !parent_id.is_empty() {
                     unmatched_children.push(UnmatchedChild {
                         left_index,
-                        id: item_id,
-                        version,
+                        id: item.id.clone(),
+                        version: item.version,
                         parent_id,
                         revision: rev,
+                        target_hosts: item.target_hosts.clone(),
                     });
                 }
             }
-            Err(e) => {
-                left.push(LandCheckLeft {
-                    id: item.id,
-                    revision: rev,
-                    reason: format!("{e:#}"),
-                });
-            }
+            Err(e) => left.push(LandCheckLeft {
+                id: item.id.clone(),
+                revision: rev,
+                reason: format!("{e:#}"),
+            }),
         }
     }
 
-    // Batch landing propagation: if a green direct child did not match
-    // directly (for example when its parent batch branch was squash-merged
-    // onto the published line), check whether its parent matched in this run
-    // or is already landed/installed for the same source URL and its
-    // `green_revision` is an ancestor of the parent's `green_revision`.
+    // Batch children land with a parent that landed in this run or before
+    // (same source URL), when their head is an ancestor of the parent's head.
     if !unmatched_children.is_empty() {
         let mut landed_parents: std::collections::HashMap<String, (String, String)> =
             std::collections::HashMap::new();
@@ -1550,73 +1851,58 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
             };
             landed_parents.insert(cand.id.clone(), (cand.revision.clone(), eff));
         }
-        let mut fetched_parents: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let mut promoted_left_indices: std::collections::HashSet<usize> =
-            std::collections::HashSet::new();
+        let mut fetched: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut promoted: std::collections::HashSet<usize> = std::collections::HashSet::new();
         for child in unmatched_children {
             if !landed_parents.contains_key(&child.parent_id)
-                && fetched_parents.insert(child.parent_id.clone())
-                && let Ok(TaskReply::Detail(pdetail)) = call_task_op(
-                    ctx,
-                    &args.store,
-                    Some(&child.parent_id),
-                    TaskAction::Show {
-                        id: child.parent_id.clone(),
-                    },
-                    None,
-                )
-                && matches!(pdetail.item.state, TaskState::Landed | TaskState::Installed)
+                && fetched.insert(child.parent_id.clone())
+                && let Ok(pdetail) = show(&child.parent_id)
+                && pdetail.item.state == TaskState::Done
+                && !pdetail.item.landed_rev.trim().is_empty()
                 && pdetail.item.source.eq_ignore_ascii_case(source)
-                && !pdetail.item.green_revision.trim().is_empty()
-            {
-                let p_url = pdetail
+                && let Some(phead) = pdetail
                     .refs
                     .iter()
                     .find(|r| r.is_head && r.source.eq_ignore_ascii_case(source))
-                    .map(|r| r.source_url.trim().to_string())
-                    .unwrap_or_default();
-                if p_url.is_empty() || checkout_url.eq_ignore_ascii_case(&p_url) {
+            {
+                let p_url = phead.source_url.trim();
+                if p_url.is_empty() || checkout_url.eq_ignore_ascii_case(p_url) {
                     landed_parents.insert(
                         pdetail.item.id.clone(),
-                        (
-                            pdetail.item.green_revision.clone(),
-                            pdetail.item.effective_landed_revision().to_string(),
-                        ),
+                        (phead.revision.clone(), pdetail.item.landed_rev.clone()),
                     );
                 }
             }
-            if let Some((parent_green, parent_eff_landed)) = landed_parents.get(&child.parent_id)
-                && !parent_eff_landed.is_empty()
-                && src.contains(&child.revision, parent_green).unwrap_or(false)
+            if let Some((parent_head, parent_landed)) = landed_parents.get(&child.parent_id)
+                && !parent_landed.is_empty()
+                && src.contains(&child.revision, parent_head).unwrap_or(false)
             {
-                promoted_left_indices.insert(child.left_index);
+                promoted.insert(child.left_index);
                 matched_candidates.push(MatchedCandidate {
                     id: child.id,
                     parent_id: child.parent_id.clone(),
                     version: child.version,
                     revision: child.revision,
                     match_kind: LAND_MATCH_BATCH,
-                    landed_revision: parent_eff_landed.clone(),
+                    landed_revision: parent_landed.clone(),
                     batch_parent: child.parent_id,
+                    matched: Vec::new(),
+                    target_hosts: child.target_hosts,
                 });
             }
         }
-        if !promoted_left_indices.is_empty() {
+        if !promoted.is_empty() {
             let mut idx = 0usize;
             left.retain(|_| {
-                let keep = !promoted_left_indices.contains(&idx);
+                let keep = !promoted.contains(&idx);
                 idx += 1;
                 keep
             });
         }
     }
 
-    // If a direct child matched the exact same rewritten published revision as
-    // its batch parent (e.g., a single-child non-FF merge batch squash-merged
-    // onto `main`, where `main..parent` and `main..child` have identical diff
-    // and patch-id) and the child's green_revision is an ancestor of the
-    // parent's green_revision, land the child via `LAND_MATCH_BATCH` rather
-    // than treating parent + child as an ambiguous patch-id collision.
+    // A child that matched the same rewritten revision as its parent lands
+    // through the parent, not as an ambiguous patch-id collision.
     let matched_by_id: std::collections::HashMap<String, (String, String)> = matched_candidates
         .iter()
         .map(|c| {
@@ -1633,21 +1919,19 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
             cand.match_kind,
             LAND_MATCH_PATCH_ID | LAND_MATCH_SQUASH_PATCH_ID
         ) && !cand.parent_id.is_empty()
-            && let Some((parent_green, parent_eff_landed)) = matched_by_id.get(&cand.parent_id)
-            && !parent_eff_landed.is_empty()
-            && cand.landed_revision.eq_ignore_ascii_case(parent_eff_landed)
-            && src.contains(&cand.revision, parent_green).unwrap_or(false)
+            && let Some((parent_head, parent_landed)) = matched_by_id.get(&cand.parent_id)
+            && !parent_landed.is_empty()
+            && cand.landed_revision.eq_ignore_ascii_case(parent_landed)
+            && src.contains(&cand.revision, parent_head).unwrap_or(false)
         {
             cand.match_kind = LAND_MATCH_BATCH;
             cand.batch_parent = cand.parent_id.clone();
-            cand.landed_revision = parent_eff_landed.clone();
+            cand.landed_revision = parent_landed.clone();
         }
     }
 
-    // If two or more green tasks with distinct `green_revision`s match the
-    // exact same rewritten published revision by patch-id/squash, refuse to guess
-    // which one landed and leave them in `green` with an actionable message.
-    // Batch children intentionally share their parent's `landed_revision`.
+    // Two tasks with distinct heads matching the same rewritten revision:
+    // refuse to guess which one landed.
     let mut claims_by_landed: std::collections::HashMap<String, Vec<(String, String)>> =
         std::collections::HashMap::new();
     for cand in &matched_candidates {
@@ -1662,12 +1946,12 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
                 .push((cand.id.clone(), cand.revision.to_ascii_lowercase()));
         }
     }
-
-    // Land parents / direct matches BEFORE batch children so the store sees
-    // the parent in `landed` when validating each child's `LAND_MATCH_BATCH`.
+    // Parents and direct matches before batch children, so the store sees the
+    // parent done when it checks a child's batch landing.
     matched_candidates.sort_by_key(|c| usize::from(c.match_kind == LAND_MATCH_BATCH));
-
-    let mut ambiguous_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut ambiguous: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let messages: std::collections::HashMap<&str, &agent_source::CommitMessage> =
+        commits.iter().map(|c| (c.id.as_str(), c)).collect();
     for cand in matched_candidates {
         if matches!(
             cand.match_kind,
@@ -1675,16 +1959,16 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
         ) && !cand.landed_revision.is_empty()
             && let Some(claimants) = claims_by_landed.get(&cand.landed_revision.to_ascii_lowercase())
         {
-            let distinct_green_revs: std::collections::BTreeSet<&str> =
+            let distinct: std::collections::BTreeSet<&str> =
                 claimants.iter().map(|(_, r)| r.as_str()).collect();
-            if distinct_green_revs.len() > 1 {
+            if distinct.len() > 1 {
                 let ids: Vec<&str> = claimants.iter().map(|(id, _)| id.as_str()).collect();
-                ambiguous_ids.insert(cand.id.clone());
+                ambiguous.insert(cand.id.clone());
                 left.push(LandCheckLeft {
                     id: cand.id,
                     revision: cand.revision,
                     reason: format!(
-                        "ambiguous patch-id match: published revision {} matches multiple green tasks ({}) — verify and land explicitly with --landed-via {} --note \"...\"",
+                        "ambiguous patch-id match: published revision {} matches several tasks ({}): record it by hand with agent task update <id> --state done --landed-via {} --resolution \"...\"",
                         short_sha(&cand.landed_revision, 12),
                         ids.join(", "),
                         short_sha(&cand.landed_revision, 12),
@@ -1693,73 +1977,265 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
                 continue;
             }
         }
-        if cand.match_kind == LAND_MATCH_BATCH && ambiguous_ids.contains(&cand.batch_parent) {
+        if cand.match_kind == LAND_MATCH_BATCH && ambiguous.contains(&cand.batch_parent) {
             left.push(LandCheckLeft {
                 id: cand.id,
                 revision: cand.revision,
                 reason: format!(
-                    "batch parent {} was left in green due to ambiguous patch-id match",
+                    "batch parent {} was left open by an ambiguous patch-id match",
                     cand.batch_parent,
                 ),
             });
             continue;
         }
-
-        let req = TaskUpdateRequest {
-            id: cand.id.clone(),
-            state: Some(TaskState::Landed),
-            land_check: Some(TaskLandCheck {
-                published_line: published_line.name.clone(),
-                published_tip: published_line.tip.clone(),
-                source_url: checkout_url.clone(),
-                match_kind: cand.match_kind.to_string(),
-                landed_revision: cand.landed_revision.clone(),
-                check_job_id: None,
-                batch_parent: cand.batch_parent.clone(),
-            }),
-            expected_version: Some(cand.version),
-            ..Default::default()
+        let landed_rev = if cand.landed_revision.is_empty() {
+            cand.revision.clone()
+        } else {
+            cand.landed_revision.clone()
         };
+        let resolution = match messages.get(landed_rev.as_str()) {
+            Some(c) => commit_resolution(c),
+            None => match src.commit_messages(None, &landed_rev, None, 1) {
+                Ok(m) if !m.commits.is_empty() => commit_resolution(&m.commits[0]),
+                _ => format!("landed {}", short_sha(&landed_rev, 12)),
+            },
+        };
+        plan.push(PlannedLanding {
+            id: cand.id.clone(),
+            revision: cand.revision.clone(),
+            req: land_req(
+                &cand.id,
+                Some(versions.get(&cand.id).copied().unwrap_or(cand.version)),
+                cand.match_kind,
+                &landed_rev,
+                resolution,
+                &cand.batch_parent,
+            ),
+            parent_id: cand.parent_id,
+            target_hosts: cand.target_hosts,
+            head: cand.revision,
+            matched: cand.matched,
+        });
+    }
+
+    // 4. Commits no trailer and no landing claimed.
+    let claimed = |c: &agent_source::CommitMessage| -> bool {
+        plan.iter().any(|p| {
+            p.matched.iter().any(|m| m.eq_ignore_ascii_case(&c.id))
+                || p.req
+                    .land_check
+                    .as_ref()
+                    .is_some_and(|lc| lc.landed_revision.eq_ignore_ascii_case(&c.id))
+                || (!p.head.is_empty() && src.contains(&c.id, &p.head).unwrap_or(false))
+        })
+    };
+    let untracked: Vec<&agent_source::CommitMessage> =
+        untracked.into_iter().filter(|c| !claimed(c)).collect();
+
+    // 5. Write: every landing; the last write of the run records the scanned
+    // tip, and only when every write before it went through.
+    let mut all_ok = left.iter().all(|l| !l.reason.starts_with("linking "));
+    let mut scan_recorded = false;
+    let mut landed_items: Vec<(String, String, Vec<String>)> = Vec::new(); // (id, parent, targets)
+    let mut recorded_on = String::new();
+    let land = |p: PlannedLanding,
+                    record_scan: bool,
+                    landed: &mut Vec<LandCheckLanded>,
+                    left: &mut Vec<LandCheckLeft>|
+     -> Option<(String, String, Vec<String>)> {
+        let mut req = p.req;
+        if record_scan && let Some(lc) = req.land_check.as_mut() {
+            lc.scan_source = source.to_string();
+        }
+        let kind = req
+            .land_check
+            .as_ref()
+            .map(|lc| lc.match_kind.clone())
+            .unwrap_or_default();
+        let landed_rev = req
+            .land_check
+            .as_ref()
+            .map(|lc| lc.landed_revision.clone())
+            .unwrap_or_default();
         match call_task_op(
             ctx,
             &args.store,
-            Some(&cand.id),
+            Some(&p.id),
             TaskAction::Update(Box::new(req)),
             None,
         ) {
-            Ok(TaskReply::Item(updated)) => {
-                if !warned_older_store
-                    && !cand.landed_revision.is_empty()
-                    && !cand.landed_revision.eq_ignore_ascii_case(&cand.revision)
-                    && updated.landed_revision.is_empty()
-                {
-                    warned_older_store = true;
-                    let _ = writeln!(
-                        ctx.err(),
-                        "warning: store host did not persist landed_revision (older store host: upgrade it so install checks track rewritten landings)",
-                    );
-                }
+            Ok(TaskReply::Item(it)) => {
                 landed.push(LandCheckLanded {
-                    id: updated.id,
-                    revision: cand.revision,
-                    match_kind: cand.match_kind.to_string(),
-                    landed_revision: cand.landed_revision,
-                    version: updated.version,
+                    id: it.id.clone(),
+                    revision: p.revision,
+                    match_kind: kind,
+                    landed_revision: landed_rev,
+                    version: it.version,
                 });
+                Some((it.id, p.parent_id, p.target_hosts))
             }
             Ok(other) => {
                 left.push(LandCheckLeft {
-                    id: cand.id,
-                    revision: cand.revision,
+                    id: p.id,
+                    revision: p.revision,
                     reason: format!("unexpected task update reply: {other:?}"),
                 });
+                None
             }
             Err(e) => {
                 left.push(LandCheckLeft {
-                    id: cand.id,
-                    revision: cand.revision,
+                    id: p.id,
+                    revision: p.revision,
                     reason: format!("{e:#}"),
                 });
+                None
+            }
+        }
+    };
+    let last = plan.pop();
+    for p in plan {
+        match land(p, false, &mut landed, &mut left) {
+            Some(x) => landed_items.push(x),
+            None => all_ok = false,
+        }
+    }
+    // Whether the pending last landing would leave every landed task under
+    // one parent (then untracked commits go in a note on it).
+    let shared_parent = |items: &[(String, String, Vec<String>)], extra: Option<&String>| {
+        let mut parents = items.iter().map(|(_, p, _)| p.as_str()).chain(extra.map(String::as_str));
+        let first = parents.next()?;
+        if first.is_empty() || !parents.all(|p| p == first) {
+            return None;
+        }
+        Some(first.to_string())
+    };
+    let needs_record = !untracked.is_empty()
+        && shared_parent(&landed_items, last.as_ref().map(|p| &p.parent_id)).is_none();
+    if let Some(p) = last {
+        let record_scan = all_ok && !needs_record;
+        match land(p, record_scan, &mut landed, &mut left) {
+            Some(x) => {
+                landed_items.push(x);
+                scan_recorded = record_scan;
+            }
+            None => all_ok = false,
+        }
+    }
+    let untracked_lines: Vec<String> = untracked
+        .iter()
+        .map(|c| format!("{} {}", short_sha(&c.id, 12), clean_line(&c.subject)))
+        .collect();
+    let range_label = format!(
+        "{}..{}",
+        match &start {
+            ScanStart::From(x) => short_sha(x, 12),
+            _ => String::new(),
+        },
+        short_sha(&tip, 12)
+    );
+    if !untracked.is_empty() {
+        match shared_parent(&landed_items, None).filter(|_| !needs_record) {
+            Some(parent) => {
+                let note = cap_text(
+                    &format!(
+                        "landed with {source} {range_label}: {} untracked commit(s): {}",
+                        untracked_lines.len(),
+                        untracked_lines.join("; ")
+                    ),
+                    agent_store::task_items::MAX_RESOLUTION_CHARS,
+                );
+                match call_task_op(
+                    ctx,
+                    &args.store,
+                    Some(&parent),
+                    TaskAction::Update(Box::new(TaskUpdateRequest {
+                        id: parent.clone(),
+                        note,
+                        ..Default::default()
+                    })),
+                    None,
+                ) {
+                    Ok(_) => recorded_on = parent,
+                    Err(e) => left.push(LandCheckLeft {
+                        id: parent,
+                        revision: String::new(),
+                        reason: format!("noting untracked commits: {e:#}"),
+                    }),
+                }
+            }
+            None => {
+                let mut targets: Vec<String> = Vec::new();
+                for (_, _, t) in &landed_items {
+                    for h in t {
+                        if !targets.iter().any(|x| x.eq_ignore_ascii_case(h)) {
+                            targets.push(h.clone());
+                        }
+                    }
+                }
+                let subjects: Vec<String> =
+                    untracked.iter().map(|c| clean_line(&c.subject)).collect();
+                let created = call_task_op(
+                    ctx,
+                    &args.store,
+                    None,
+                    TaskAction::Create(TaskCreateRequest {
+                        title: format!("Landed batch {source} {range_label}"),
+                        source: source.to_string(),
+                        target_hosts: targets,
+                        ..Default::default()
+                    }),
+                    None,
+                );
+                match created {
+                    Ok(TaskReply::Item(rec)) => {
+                        let mut req = land_req(
+                            &rec.id,
+                            Some(rec.version),
+                            LAND_MATCH_RECORD,
+                            &tip,
+                            cap_text(
+                                &format!(
+                                    "Landed {} untracked commit(s): {}",
+                                    subjects.len(),
+                                    subjects.join("; ")
+                                ),
+                                agent_store::task_items::MAX_RESOLUTION_CHARS,
+                            ),
+                            "",
+                        );
+                        req.note = untracked_lines.join("\n");
+                        match land(
+                            PlannedLanding {
+                                id: rec.id.clone(),
+                                revision: tip.clone(),
+                                req,
+                                parent_id: String::new(),
+                                target_hosts: Vec::new(),
+                                head: String::new(),
+                                matched: Vec::new(),
+                            },
+                            all_ok,
+                            &mut landed,
+                            &mut left,
+                        ) {
+                            Some(_) => {
+                                scan_recorded = all_ok;
+                                recorded_on = rec.id;
+                            }
+                            None => recorded_on = rec.id,
+                        }
+                    }
+                    Ok(other) => left.push(LandCheckLeft {
+                        id: "(batch record)".into(),
+                        revision: tip.clone(),
+                        reason: format!("unexpected task create reply: {other:?}"),
+                    }),
+                    Err(e) => left.push(LandCheckLeft {
+                        id: "(batch record)".into(),
+                        revision: tip.clone(),
+                        reason: format!("creating the batch record: {e:#}"),
+                    }),
+                }
             }
         }
     }
@@ -1767,42 +2243,50 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
     let summary = LandCheckSummary {
         source: source.to_string(),
         published_line: published_line.name.clone(),
-        published_tip: published_line.tip.clone(),
+        published_tip: tip.clone(),
+        scanned_from,
+        scanned: commits.len(),
+        skipped_older,
         landed,
         left,
+        linked,
+        untracked: (!untracked_lines.is_empty()).then(|| LandCheckUntracked {
+            commits: untracked_lines.clone(),
+            recorded_on: recorded_on.clone(),
+        }),
+        scan_recorded,
     };
     if args.json {
         return ctx.print_json(&summary);
     }
 
     let mut out = format!(
-        "Land check for {} against {} (tip {}): {} landed, {} left.\n",
+        "Land check for {} against {} (tip {}): {} landed, {} left; {} commit(s) scanned{}.\n",
         clean_line(&summary.source),
         clean_line(&summary.published_line),
         short_sha(&summary.published_tip, 12),
         summary.landed.len(),
         summary.left.len(),
-    );
-    for l in &summary.landed {
-        if l.landed_revision.is_empty() {
-            let _ = writeln!(
-                out,
-                "  landed {} ({}, v{})",
-                clean_line(&l.id),
-                short_sha(&l.revision, 12),
-                l.version,
-            );
+        summary.scanned,
+        if summary.scan_recorded {
+            ", tip recorded"
         } else {
-            let _ = writeln!(
-                out,
-                "  landed {} ({} via {} -> {}, v{})",
-                clean_line(&l.id),
-                short_sha(&l.revision, 12),
-                clean_line(&l.match_kind),
-                short_sha(&l.landed_revision, 12),
-                l.version,
-            );
-        }
+            ""
+        },
+    );
+    for l in &summary.linked {
+        let _ = writeln!(out, "  linked {}", clean_line(l));
+    }
+    for l in &summary.landed {
+        let _ = writeln!(
+            out,
+            "  landed {} ({} via {} -> {}, v{})",
+            clean_line(&l.id),
+            short_sha(&l.revision, 12),
+            clean_line(&l.match_kind),
+            short_sha(&l.landed_revision, 12),
+            l.version,
+        );
     }
     for l in &summary.left {
         let rev_label = if l.revision.is_empty() {
@@ -1816,6 +2300,18 @@ pub fn run_land_check(ctx: &Ctx, args: &LandCheckArgs) -> anyhow::Result<()> {
             clean_line(&l.id),
             rev_label,
             clean_line(&l.reason),
+        );
+    }
+    if let Some(u) = &summary.untracked {
+        let _ = writeln!(
+            out,
+            "  untracked: {} commit(s) recorded on {}",
+            u.commits.len(),
+            if u.recorded_on.is_empty() {
+                "(not recorded)".to_string()
+            } else {
+                clean_line(&u.recorded_on)
+            }
         );
     }
     ctx.write_out(&out)
@@ -2571,68 +3067,6 @@ pub fn run_list(ctx: &Ctx, args: &ListArgs) -> anyhow::Result<()> {
             .iter()
             .any(|it| it.state == TaskState::Landed && !it.target_hosts.is_empty());
     ctx.write_out(&format_task_table_with(&items, show_waiting))
-}
-
-// `agent task ready`
-
-pub const READY: Doc = Doc {
-    use_line: "ready",
-    short: "List open, unblocked, dependency-satisfied tasks ready to claim",
-    long: "Ready lists unclaimed `open` tasks with zero open blocking decisions and all dependencies satisfied, sorted by priority then creation time.",
-    example: r#"  agent task ready
-  agent task ready --source glyph3d-rs --json"#,
-    args: ArgRule::None,
-    ..Doc::DEFAULT
-};
-
-#[derive(clap::Args, Debug, Clone)]
-pub struct ReadyArgs {
-    // TODO(task-source): remove "repo" flag alias one release after task-source.
-    #[arg(
-        long = "source",
-        alias = "repo",
-        value_name = "string",
-        default_value = "",
-        help = "Filter by source name"
-    )]
-    pub source: String,
-    #[arg(
-        long = "parent",
-        value_name = "string",
-        default_value = "",
-        help = "Filter by parent task ID"
-    )]
-    pub parent: String,
-    #[arg(
-        long = "store",
-        value_name = "string",
-        default_value = "",
-        help = "Target task store host (default: local store or all active stores)"
-    )]
-    pub store: String,
-    #[arg(long = "json", help = "Print ready tasks as JSON")]
-    pub json: bool,
-    #[arg(hide = true)]
-    pub args: Vec<String>,
-}
-
-pub fn ready_def() -> Def {
-    leaf!(READY, ReadyArgs, run_ready)
-}
-
-pub fn run_ready(ctx: &Ctx, args: &ReadyArgs) -> anyhow::Result<()> {
-    let req = TaskReadyRequest {
-        source: args.source.clone(),
-        parent_id: args.parent.clone(),
-    };
-    let items = call_task_ready(ctx, &args.store, req)?;
-    if args.json {
-        return ctx.print_json(&items);
-    }
-    if items.is_empty() {
-        return ctx.write_out("No ready tasks.\n");
-    }
-    ctx.write_out(&format_task_table(&items))
 }
 
 // `agent task show`

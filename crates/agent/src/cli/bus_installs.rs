@@ -9,12 +9,12 @@
 //!   `CHANGED_TASKS`).
 //! - Reacts to:
 //!   - `Alive(up: true)` for each host — including its own host once at start;
-//!   - a task transitioning to `landed` or changing `target_hosts`;
+//!   - a task landing (done with `landed_rev`) or changing `target_hosts`;
 //!   - `task config sources` changes on this store host.
 //! - Reads each host's running build (`OP_FLEET` for peers; local `buildinfo`
 //!   for this host), skips builds with local changes or missing full
 //!   `build_revision`, and checks revision containment against
-//!   `item.green_revision` through `agent-source` on the store host's
+//!   `item.landed_rev` through `agent-source` on the store host's
 //!   registered checkout for `rmuxai`.
 //! - Records each verified install through `AgentService::tasks`
 //!   (`TaskAction::RecordInstall` with `source = fleet_build`) as
@@ -89,7 +89,7 @@ pub struct InstallCheckSkipped {
     pub reason: String,
 }
 
-/// Event-driven install watcher running beside [`super::bus_claims::ClaimWatcher`]
+/// Event-driven install watcher
 /// on hosts serving the fleet task store (`serve_tasks`).
 pub struct InstallWatcher {
     inner: Arc<Inner>,
@@ -104,9 +104,9 @@ struct Inner {
     cancel: CancelFn,
     state: Mutex<WatcherState>,
     liveness: Mutex<LivenessState>,
-    /// Tracks observed `(state, target_hosts, green_revision)` per task and
-    /// `config.sources` so `CHANGED_TASKS` triggers re-checks on transitions
-    /// to `landed`, `target_hosts` edits, and `config sources` changes without
+    /// Tracks observed `(state, target_hosts, landed_rev)` per task and
+    /// `config.sources` so `CHANGED_TASKS` triggers re-checks on landings,
+    /// `target_hosts` edits, and `config sources` changes without
     /// looping on our own skip/install notes.
     seen: Mutex<SeenState>,
     /// Event-driven progress counters for deterministic test synchronization
@@ -132,8 +132,7 @@ struct LivenessState {
 struct TaskCheckSignature {
     state: TaskState,
     target_hosts: Vec<String>,
-    green_revision: String,
-    landed_revision: String,
+    landed_rev: String,
 }
 
 #[derive(Default)]
@@ -433,12 +432,13 @@ impl Inner {
         if let Ok(TaskReply::Items(items)) = self.svc.tasks(
             &caller,
             TaskRequest::new(TaskAction::List(TaskListRequest {
-                state: Some(TaskState::Landed),
+                state: Some(TaskState::Done),
+                all: true,
                 ..Default::default()
             })),
         ) {
             for item in items {
-                if item.source.eq_ignore_ascii_case(WATCHED_SOURCE) {
+                if is_landed(&item) && item.source.eq_ignore_ascii_case(WATCHED_SOURCE) {
                     seen.tasks.insert(item.id.clone(), task_sig(&item));
                 }
             }
@@ -471,13 +471,14 @@ impl Inner {
         if let Ok(TaskReply::Items(items)) = self.svc.tasks(
             &caller,
             TaskRequest::new(TaskAction::List(TaskListRequest {
-                state: Some(TaskState::Landed),
+                state: Some(TaskState::Done),
+                all: true,
                 ..Default::default()
             })),
         ) {
             let mut seen = self.seen.lock().unwrap();
             for item in items {
-                if !item.source.eq_ignore_ascii_case(WATCHED_SOURCE) {
+                if !is_landed(&item) || !item.source.eq_ignore_ascii_case(WATCHED_SOURCE) {
                     continue;
                 }
                 seen.tasks.insert(item.id.clone(), task_sig(&item));
@@ -555,8 +556,8 @@ impl Inner {
             return;
         }
 
-        // Single-task change: only re-check when a `rmuxai` task transitions
-        // into `landed`, changes `target_hosts`, or changes `green_revision`.
+        // Single-task change: only re-check when a `rmuxai` task lands,
+        // changes `target_hosts`, or changes `landed_rev`.
         let detail = match self.svc.tasks(
             &caller,
             TaskRequest::new(TaskAction::Show {
@@ -577,8 +578,7 @@ impl Inner {
         let should_check = {
             let mut seen = self.seen.lock().unwrap();
             let prev = seen.tasks.insert(detail.item.id.clone(), sig.clone());
-            if detail.item.state != TaskState::Landed
-                || !detail.item.source.eq_ignore_ascii_case(WATCHED_SOURCE)
+            if !is_landed(&detail.item) || !detail.item.source.eq_ignore_ascii_case(WATCHED_SOURCE)
             {
                 false
             } else {
@@ -686,7 +686,8 @@ impl Inner {
             None => match self.svc.tasks(
                 &caller,
                 TaskRequest::new(TaskAction::List(TaskListRequest {
-                    state: Some(TaskState::Landed),
+                    state: Some(TaskState::Done),
+                    all: true,
                     ..Default::default()
                 })),
             ) {
@@ -703,8 +704,7 @@ impl Inner {
 
         let mut waiting: Vec<(TaskDetail, String)> = Vec::new();
         for item in items {
-            if item.state != TaskState::Landed || !item.source.eq_ignore_ascii_case(WATCHED_SOURCE)
-            {
+            if !is_landed(&item) || !item.source.eq_ignore_ascii_case(WATCHED_SOURCE) {
                 continue;
             }
             let Some(target_host) = item
@@ -729,7 +729,7 @@ impl Inner {
                 }),
             ) {
                 Ok(TaskReply::Detail(detail)) => {
-                    if detail.item.state == TaskState::Landed
+                    if is_landed(&detail.item)
                         && !detail
                             .installs
                             .iter()
@@ -845,22 +845,17 @@ impl Inner {
             if ctx.is_done() {
                 return false;
             }
-            // Install checks use `landed_revision` when recorded for a rewritten
-            // landing (cherry-pick/rebase/squash/--landed-via), otherwise `green_revision`.
-            let target_rev_raw = detail.item.effective_landed_revision();
+            // Install checks use the published commit that landed the task.
+            let target_rev_raw = detail.item.landed_rev.trim();
             if target_rev_raw.is_empty() {
                 self.record_skip(
                     &detail.item.id,
                     &target_host,
-                    "task has no green_revision recorded",
+                    "task has no landed_rev recorded",
                 );
                 continue;
             }
-            let target_label = if !detail.item.landed_revision.trim().is_empty() {
-                "landed_revision"
-            } else {
-                "green_revision"
-            };
+            let target_label = "landed_rev";
             let target_rev = match check_revision_id(target_rev_raw, target_label) {
                 Ok(r) => r,
                 Err(e) => {
@@ -975,7 +970,7 @@ impl Inner {
 ///
 /// Reads each waiting target's running build (`local_build` for this store
 /// host; `OP_FLEET` via `rpc` for remote hosts), checks containment against
-/// `item.green_revision` on the store host's registered checkout, and records
+/// `item.landed_rev` on the store host's registered checkout, and records
 /// verified installs (or skip notes).
 pub(crate) fn run_install_check_once(
     svc: &AgentService,
@@ -1003,9 +998,9 @@ pub(crate) fn run_install_check_once(
             else {
                 anyhow::bail!("unexpected task show reply for {id}");
             };
-            if d.item.state != TaskState::Landed {
+            if !is_landed(&d.item) {
                 anyhow::bail!(
-                    "task {} is {}, not landed",
+                    "task {} is {} without a landing (installs are checked on done tasks with landed_rev)",
                     d.item.id,
                     d.item.state.as_str()
                 );
@@ -1016,7 +1011,8 @@ pub(crate) fn run_install_check_once(
             let TaskReply::Items(items) = svc.tasks(
                 &caller,
                 TaskRequest::new(TaskAction::List(TaskListRequest {
-                    state: Some(TaskState::Landed),
+                    state: Some(TaskState::Done),
+                    all: true,
                     ..Default::default()
                 })),
             )?
@@ -1025,7 +1021,10 @@ pub(crate) fn run_install_check_once(
             };
             let mut out = Vec::new();
             for it in items {
-                if !it.source.eq_ignore_ascii_case(WATCHED_SOURCE) || it.target_hosts.is_empty() {
+                if !is_landed(&it)
+                    || !it.source.eq_ignore_ascii_case(WATCHED_SOURCE)
+                    || it.target_hosts.is_empty()
+                {
                     continue;
                 }
                 let TaskReply::Detail(d) =
@@ -1033,7 +1032,7 @@ pub(crate) fn run_install_check_once(
                 else {
                     continue;
                 };
-                if d.item.state == TaskState::Landed {
+                if is_landed(&d.item) {
                     out.push(d);
                 }
             }
@@ -1083,20 +1082,17 @@ pub(crate) fn run_install_check_once(
             continue;
         };
 
-        let target_raw = detail.item.effective_landed_revision();
+        let target_raw = detail.item.landed_rev.trim().to_string();
+        let target_raw = target_raw.as_str();
         if target_raw.is_empty() {
             summary.skipped.push(InstallCheckSkipped {
                 item_id: detail.item.id,
                 host: String::new(),
-                reason: "task has no green_revision recorded".to_string(),
+                reason: "task has no landed_rev recorded".to_string(),
             });
             continue;
         }
-        let target_label = if !detail.item.landed_revision.trim().is_empty() {
-            "landed_revision"
-        } else {
-            "green_revision"
-        };
+        let target_label = "landed_rev";
         let target_rev = match check_revision_id(target_raw, target_label) {
             Ok(r) => r,
             Err(e) => {
@@ -1281,9 +1277,14 @@ fn task_sig(item: &TaskItem) -> TaskCheckSignature {
     TaskCheckSignature {
         state: item.state,
         target_hosts: item.target_hosts.clone(),
-        green_revision: item.green_revision.clone(),
-        landed_revision: item.landed_revision.clone(),
+        landed_rev: item.landed_rev.clone(),
     }
+}
+
+/// Whether `item` landed (schema v3: done with `landed_rev`), the only items
+/// the watcher records installs on.
+fn is_landed(item: &TaskItem) -> bool {
+    item.state == TaskState::Done && !item.landed_rev.trim().is_empty()
 }
 
 fn validate_host_build(canon_host: &str, hb: &HostBuild) -> Result<String, String> {

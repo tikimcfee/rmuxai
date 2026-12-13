@@ -8,8 +8,8 @@ use agent_base::util::sanitize_terminal;
 use agent_bus::{
     AnswerProof, Conn, Context, Decision, DecisionListRequest, OP_TASKS, RpcClient,
     TASK_FEATURE_PRACTICE_PROPOSALS, TASK_SCHEMA_VERSION, TaskAction, TaskArtifact,
-    TaskArtifactKind, TaskArtifactsRequest, TaskItem, TaskListRequest, TaskReadyRequest, TaskReply,
-    TaskRequest, TaskStoreInfo, Time as BusTime, is_no_bus, is_unanswered, validate_host,
+    TaskArtifactKind, TaskArtifactsRequest, TaskItem, TaskListRequest, TaskReply, TaskRequest,
+    TaskStoreInfo, Time as BusTime, is_no_bus, is_unanswered, validate_host,
 };
 use agent_service::TaskCaller;
 use agent_store::HANDOVER_SENDER;
@@ -322,7 +322,6 @@ fn action_needs_v2_store(action: &TaskAction) -> bool {
                     .any(|a| matches!(a.kind, TaskArtifactKind::Checkout | TaskArtifactKind::Line))
         }
         TaskAction::List(r) => !r.source.is_empty(),
-        TaskAction::Ready(r) => !r.source.is_empty(),
         TaskAction::Artifacts(r) => {
             !r.source.is_empty()
                 || matches!(
@@ -916,43 +915,6 @@ pub(crate) fn call_task_list_with_stores_live_as(
         });
     }
     Ok((stores, all))
-}
-
-/// Dispatches `task ready`, fanning out across multiple stores when `--store`
-/// is omitted on a multi-store fleet.
-pub(crate) fn call_task_ready(
-    ctx: &Ctx,
-    store_flag: &str,
-    req: TaskReadyRequest,
-) -> anyhow::Result<Vec<TaskItem>> {
-    if !store_flag.trim().is_empty() || local_holds_task_store(ctx) {
-        return match call_task_op(ctx, store_flag, None, TaskAction::Ready(req), None)? {
-            TaskReply::Items(items) => Ok(items),
-            other => anyhow::bail!("unexpected task ready reply: {other:?}"),
-        };
-    }
-    let client = connect_bus_for_tasks(ctx)?;
-    let stores = discovered_stores_or_err(&client)?;
-    let caller_agent = caller_actor(ctx);
-    let wire = TaskRequest::new(TaskAction::Ready(req)).with_from(&caller_agent);
-    let bctx = Context::background();
-    let mut all = Vec::new();
-    for host in &stores {
-        ensure_v2_store_for_action(ctx, &client, &bctx, Some(host), &caller_agent, &wire.action)?;
-        match client.call_tasks(&bctx, Some(host), &wire)? {
-            TaskReply::Items(items) => all.extend(items),
-            other => anyhow::bail!("unexpected task ready reply from {host}: {other:?}"),
-        }
-    }
-    if stores.len() > 1 {
-        all.sort_by(|a, b| {
-            a.priority
-                .cmp(&b.priority)
-                .then_with(|| a.created_at.cmp(&b.created_at))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-    }
-    Ok(all)
 }
 
 /// Dispatches `task artifacts` query, fanning out when `--store` and `item_id`
