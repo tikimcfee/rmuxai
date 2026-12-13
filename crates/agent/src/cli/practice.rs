@@ -11,8 +11,8 @@ use agent_bus::{
     CHANGED_PRACTICE, DEFAULT_RPC_TIMEOUT, RpcClient, TaskAction, TaskReply, TaskRequest,
 };
 use agent_practice::materialize::{
-    ApplyOptions, PlanAction, execute_apply, load_applied_manifest, load_applied_manifest_checked,
-    plan_apply,
+    ApplyOptions, OverlayVerSource, PlanAction, RepoOverlayStatus, execute_apply,
+    load_applied_manifest, load_applied_manifest_checked, plan_apply, repo_overlay_statuses,
 };
 use agent_practice::render::{RenderOptions, render_bundle};
 use agent_practice::snapshot::{
@@ -166,6 +166,7 @@ struct PracticeStatusJson {
     drift: bool,
     harnesses: std::collections::BTreeMap<String, u64>,
     stale_agents: Vec<StaleAgentOut>,
+    repo_overlays: Vec<RepoOverlayStatus>,
 }
 
 fn run_status(ctx: &Ctx, args: &StatusArgs) -> anyhow::Result<()> {
@@ -217,6 +218,10 @@ fn run_status(ctx: &Ctx, args: &StatusArgs) -> anyhow::Result<()> {
             .map_or_else(String::new, |a| a.meta.git_rev.clone()),
         applied_ver,
         drift,
+        repo_overlays: applied
+            .as_ref()
+            .map(|m| repo_overlay_statuses(m, active_ver))
+            .unwrap_or_default(),
         harnesses: applied.map(|m| m.harnesses).unwrap_or_default(),
         stale_agents,
     };
@@ -280,6 +285,32 @@ fn run_status(ctx: &Ctx, args: &StatusArgs) -> anyhow::Result<()> {
                 tags.push(format!("cli {}", a.cli_version));
             }
             out += &format!("    {} ({}): {}\n", a.name, a.backend, tags.join(", "));
+        }
+    }
+    if !report.repo_overlays.is_empty() {
+        let stale = report.repo_overlays.iter().filter(|o| o.stale).count();
+        let missing = report.repo_overlays.iter().filter(|o| o.missing).count();
+        let mut counts = format!("{}", report.repo_overlays.len());
+        if stale > 0 {
+            counts += &format!(", {stale} stale");
+        }
+        if missing > 0 {
+            counts += &format!(", {missing} gone");
+        }
+        out += &format!("  repo overlays ({counts}):\n");
+        for o in &report.repo_overlays {
+            let ver = match o.ver_source {
+                OverlayVerSource::Applied => format!("v{}", o.practice_ver),
+                OverlayVerSource::Header => format!("v{} (from its header)", o.practice_ver),
+                OverlayVerSource::Unknown => "version unknown".to_string(),
+            };
+            let mut tags = String::new();
+            if o.missing {
+                tags += " [gone: the next apply forgets it]";
+            } else if o.stale {
+                tags += " [stale]";
+            }
+            out += &format!("    {} {ver}{tags}\n", o.root);
         }
     }
     ctx.write_out(&out)
@@ -820,7 +851,16 @@ fn run_apply(ctx: &Ctx, args: &ApplyArgs) -> anyhow::Result<()> {
             PlanAction::Blocked { path, reason } => {
                 out += &format!("  [BLOCK]  {path}: {reason}\n");
             }
+            PlanAction::ForgetRepo { repo_root } => {
+                let verb = if args.apply { "forgot" } else { "forget" };
+                out += &format!(
+                    "  [forget] {verb} repo {repo_root}: its directory is gone (applied.json record only)\n"
+                );
+            }
         }
+    }
+    for note in &plan.notes {
+        out += &format!("  [note]   {note}\n");
     }
     if !plan.backups.is_empty() {
         out += "\nBackups created before adoption:\n";
