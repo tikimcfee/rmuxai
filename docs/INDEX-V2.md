@@ -91,9 +91,9 @@ runs     (id, kind, config jsonb, fingerprint, started, finished, coverage jsonb
 queries  (id, at, caller, text, results jsonb, ms jsonb)
 ```
 
-`corpus` is one of `code`, `prose`, `session`, `memory`, `friction`. Ids
-are shared across corpora (`rmuxai:crates/...`, `session:claude:<id>`,
-`friction:<uid>`, `memory:<project>/<file>`), so an edge can join any
+`corpus` is one of `code`, `prose`, `session`, `pasted`, `memory`, `work`.
+Ids are shared across corpora (`rmuxai:crates/...`, `session:claude:<id>`,
+`work:<item id>`, `memory:<project>/<file>`), so an edge can join any
 two: a session `touched` a file, a memory note `noted-in` a file, a
 research note `documents` a concept.
 
@@ -111,15 +111,16 @@ research behind it, the refutation, the session where it broke.
 - **sessions**: every Claude and agy session, as full text with its
   secrets redacted, chunked (below); what was pasted into them is a
   corpus of its own, **pasted**.
-- **memory and friction**: memory directories' notes and the friction
-  box, each note or entry an entity.
+- **memory and work**: memory directories' notes, and the task store's
+  work items (every report, and the tasks that are closed), each note or
+  item an entity.
 
 Each corpus is retrieved and reranked on its own, then grouped; a
 corpus with nothing good says so in one line rather than padding the
 answer.
 
-**Built** for code, prose, memory and friction (sessions are iteration
-4); `pg/side.rs`, `sync_with` and `search_grouped`.
+**Built** for code, prose, memory and work (sessions are iteration
+4); `pg/side.rs`, `sync_with`, `sync_side_ids` and `search_grouped`.
 
 - **Where prose ends**: by entity, not by project. A document (file kind
   `doc`: Markdown, text, reStructuredText) and its sections are prose
@@ -145,32 +146,68 @@ answer.
   paragraph), its text goes into chunks, and each backticked path in it
   that resolves to a crawled file gives a `noted-in` edge (file → note:
   the file is noted in it).
-- **friction**: this host's friction entries, read through
-  `agent_store` (the agent's own store, or `[friction].store` opened read
-  only), each `friction:<uid>`: the summary its title, the detail, the
-  failed command's error and the resolution its text, its status, kind
-  and filer its signature, the project of the directory it was filed
-  from; backticked paths give `reported-in` edges.
+- **work** (S2; before it, `friction`, reports alone): the task store's
+  work items as problem-and-fix documents, each `work:<item id>`:
+  - which: every report (open ones too, so intake finds what is already
+    filed) and every closed task (done or cancelled); an open task isn't
+    one.
+  - its title `[DONE:commit] <id> (<source>): <title>` (`[OPEN:report]`,
+    `[CANCELLED]`, ...); its seed `Problem: <title>. <first sentence>.
+    Fix: <resolution> (<landed rev>)`.
+  - its text: the title, body (a report's without its kind header), the
+    error (an attached command's), the resolution, the landed revision,
+    the legacy record (`legacy_ref`, and the friction uid of an imported
+    one, so an old number still finds it) and the human notes (`note`
+    rows only: no transitions, claims, votes or imports).
+  - its edges: backticked paths in its body and resolution give
+    `reported-in` edges; a task → report link gives `resolves` (or, a
+    report duplicating another, `duplicates`), from either end, while
+    both are in the corpus.
+  - its status `<state>, <kind>, <outcome>, by <who> <when>`; its content
+    key includes the item's version.
+  - where it is read: the task store here when this agent holds it (or
+    any item), `[friction].store` opened read only, else the hub's over
+    the bus (`OP_TASKS`: one list of all kinds, no notes, so no item is
+    read alone; when the hub doesn't answer, the corpus keeps the rows it
+    has). The first sync with it removes the `friction:*` rows and their
+    edges. `--corpus friction` and a `[corpora.friction]` (or
+    `[embedder.corpus]`, `[reranker.depth]`) entry mean `work`.
 - Both are written by the sync from what the CLI read (`crawl` and
   `sync` read them each time): a note no longer there is removed, and a
   sync from code that doesn't read them leaves them alone. Their edges
   carry their corpus as origin, apart from the ledger's. Both are
   personal: in the local database only, never in fixtures, docs or
   commits.
+- **The work corpus between syncs**: `agent index watch` follows the
+  task events on the same transport as `agent task watch` (control.sock's
+  `events_subscribe`, else bus.sock's subscription; no polling). Each
+  `ChangedEvent{what: "tasks", id}` queues that id for the watcher's one
+  writer, which reads the item again and writes or removes its row alone
+  (`sync_side_ids`: the full sync's write steps, under its lock, for
+  those ids; other rows untouched). The socket line `{"work": ["id",
+  ...]}` is the same queue; `*` reads every item (on subscribing, a
+  reconnect, dropped events, a host back). A feed whose transport ended
+  starts again after the next tidy, which catches up meanwhile.
+- **Search on intake**: `friction add`, `task create` and `spawn
+  --task-id` list up to three `work` items like the new one (by its
+  title and error) under `Seen before:`, one line each (id, state, seed),
+  from this host's index (its server, else a lexical search here). With
+  no index, or an error, one line on stderr and the command goes on;
+  `-q` and `--json` leave it out.
 - **Grouped answers**: `search` with no `--kind` answers by corpus
-  (code, prose, memory, friction, session, and pasted when it matched),
+  (code, prose, memory, work, session, and pasted when it matched),
   each group with its own limit and
   share of `--budget` (`[corpora.NAME]` `limit` and `budget`: code 8 and
-  700 tokens, prose 5 and 450, memory 3 and 200, friction 3 and 150),
+  700 tokens, prose 5 and 450, memory 3 and 200, work 3 and 150),
   and a corpus with no match says `nothing good here` in one line.
   `--corpus a,b` restricts it. Two fused statements: code and prose as
   one flat search (its order serves both groups, and its first `--limit`
-  are `hits`, as before groups existed), memory and friction as another
+  are `hits`, as before groups existed), memory and work as another
   (each reranked on its own). `--json` keeps `hits` and adds `groups`
   (`corpus`, `hits`, `candidates`, `budget`, `note`) and a `corpus` on
   each hit.
 - **The flat mode is unchanged**: `--kind file` (and any `--kind`) is one
-  list over code and prose; memory and friction never enter it (every
+  list over code and prose; memory and work never enter it (every
   list filters by corpus: `entities.corpus`, and a chunk's `meta`, so no
   join). Its reranker reranks the flat list's top `[reranker].flat_depth`
   (50) as one pool. The term frequencies count crawled chunks only. On
@@ -723,7 +760,7 @@ the one writer.
   once). The words' document counts wait for the next full sync, which
   recounts them.
 - **The tidy**: a full crawl (edges across projects, importance, new
-  projects) and a full sync (memory, friction, sessions, word counts).
+  projects) and a full sync (memory, work, sessions, word counts).
   It runs once all has been quiet for `tidy_quiet_s` (10 min), at most
   every `tidy_every_s` (1 h), and at start, which catches up on what
   changed while nothing watched. Importance moves many rows a little,
@@ -1397,15 +1434,15 @@ The sections:
 | `[search]` | RRF's `rrf_k` (60); the default `limit` (10, what `--limit` 0 or none gives); `list_depth` (300 a list); `per_file` (2); `files_depth_factor` (8, for `--kind file`); `local_lists` (the copies scoped to the caller's project); the rarest-term budgets `chunk_budget` (4,000), `card_budget` (8,000), `trigram_terms` (4); `trigram_threshold` (0.6); `ts_rank_cd`'s `rank_weights` (D, C, B, A: 0.1, 0.2, 0.4, 1.0) and `rank_normalization` (1); `hnsw_ef_search` (100); the label n-grams' `label_max_words` (6) and `labels_per_run` (25); `exact_limit` (20); `rare_files` (3); `lexical` (`auto`: bm25 where the schema has pg_search's indexes, else fts; or `fts`, `bm25`, `both`); `archived` (none: projects kept only for history, whose results the pg store ranks after every other project's, before the reranker's pool is cut and again after it, each marked `(archived project: history only)`; a search that names one, by `--project`, `--under`, a caller working in it, or its name in the query, ranks it as usual; out of the fingerprint while empty) |
 | `[lists]` | each list's weight in fusion, by name (`lexical`, `all words`, `full text`, `trigram`, `semantic`, `label`, `bm25`, `bm25 full text`); a `here` copy takes its list's; 1 when unnamed |
 | `[priors]` | the pins (`pin_exact` 2, `pin_label` 1, `pin_rare` 1.5), `section` (−0.002), `importance` (0.004), `out_of_the_way` (−0.008), `fixture` (−0.03), `test` (−0.004), and the multipliers `own_project` (3) and `dependency` (2) |
-| `[corpora.NAME]` | `boost`, multiplying a positive score in that corpus (1), and its group's `limit` and `budget` (code 8 and 700 tokens, prose 5 and 450, memory 3 and 200, friction 3 and 150, session 3 and 300) |
+| `[corpora.NAME]` | `boost`, multiplying a positive score in that corpus (1), and its group's `limit` and `budget` (code 8 and 700 tokens, prose 5 and 450, memory 3 and 200, work 3 and 150, session 3 and 300; `friction` is read as `work`) |
 | `[sessions]` | `off`, `skip_cwd` (`style-distill`), `only_cwd` (a trial), `include_subagents` (false), `max_mb` (200), `chunk_chars` (2,000), `overlap_chars` (200); see "Sessions as full text" |
 | `[memory]` | `dirs`: the note directories (`~/.claude/projects/*/memory`, `{data}/memory`; `~` home, `*` one directory, `{data}` the agent's data directory) |
-| `[friction]` | `store` (another agent's `rmuxai.db`, read only; "" this agent's) and `off` |
+| `[friction]` | the work corpus's source (the table keeps its old name): `store` (another agent's `rmuxai.db`, read only; "" this agent's, or the hub's over the bus on a host without the task store) and `off` |
 | `[chunks]` | the cut (`max_lines` 400, `max_bytes` 32,768), `lexeme_floor` (50) and the `file_kinds` cut into chunks. A cut other than the default becomes part of each file's chunk key, so the next sync cuts every file again; a new floor recounts `lexemes` |
 | `[cards]` | `children` named in a card's search text (200), `symbols` after `defines:` in the embedded card (60), `max_chars` (2,000), `asks` (false, the default: a model's asks stay stored, and the summarizer still writes them, but they are in no card, vector or text search, since blind 2 found they add nothing to the top 5; true: in the card, after the names, so in its vector, and in the text search); a change rewrites the cards and re-queues their vectors at the next sync (switching `asks` re-embeds the summarized cards: about 5,400 took about 4 minutes) |
 | `[summaries]` | `withhold`: entity id prefixes (`"project:docs/notes/"`) whose model summaries stay out of the live index, their seeds showing; empty by default. Which summaries go live, not how they are written (`[llm.summaries]`). An answer that echoes the scrub's placeholder (`[redacted]`) fails summarize's check ("placeholder echo") |
 | `[embedder]` | `model` (`bge-small-en-v1.5`, `qwen3-embedding-0.6b` or `coderankembed`; another is refused), `model_dir` (the Hugging Face cache's when empty; `embed --model-dir` wins), `batch` (512), `dims` (0: the model's; a Matryoshka cut), `query_instruction` ("": the model's), `max_tokens` (2,048), `[embedder.chunks]` (`enabled` false, `window_chars` 3,500, `header` full), `[embedder.corpus]` (a model per corpus); and, left out of the fingerprint, `endpoint` with `served`, `backend` (candle: the server first, the CPU behind it; http: the server only), `timeout_ms` (1,500), `batch_timeout_s` (60), `recheck_s` (30) and `keep` (models kept current, not searched); see "A code-trained embedder" |
-| `[reranker]` | `enabled` (false), `endpoint` (`http://127.0.0.1:8100`), `model` (`Qwen/Qwen3-Reranker-4B`), `instruction`, `timeout_ms`, and `depth` per corpus (code 50, prose 20, session 20, memory 10, friction 10), `doc_chars` (1,500), `max_tokens_per_doc` (512), `keep_pins` (true), `flat_depth` (50, a flat search's one pool); see "Reranker" |
+| `[reranker]` | `enabled` (false), `endpoint` (`http://127.0.0.1:8100`), `model` (`Qwen/Qwen3-Reranker-4B`), `instruction`, `timeout_ms`, and `depth` per corpus (code 50, prose 20, session 20, memory 10, work 10), `doc_chars` (1,500), `max_tokens_per_doc` (512), `keep_pins` (true), `flat_depth` (50, a flat search's one pool); see "Reranker" |
 | `[serve]` | `workers` (4) and `socket` ("" for `index.sock` beside `index.db`) of `agent index serve` |
 | `[store]` | the store a command uses when neither `--store` nor `AGENT_INDEX_STORE` says: `kind` ("" is sqlite, or `pg`), and the pg store's `url` and `schema` when `AGENT_INDEX_PG` and `AGENT_INDEX_PG_SCHEMA` aren't set ("" is `idx`); not in the fingerprint |
 | `[ledger]` | `path`: the crawl's ledger ("" is `index.db` beside the binary's `rmuxai.db`, which ties it to one copy of the binary); every sync of a schema should use the ledger the schema was built from; not in the fingerprint |

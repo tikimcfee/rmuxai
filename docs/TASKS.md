@@ -493,11 +493,14 @@ on `<source>`'s default line and closes landed work automatically:
   - `OP_MANAGE` and `OP_FLEET` project hub `kind = report` items into
     `HostView.friction` / `FleetHost.friction` (carrying `item_id`; empty on
     explicit leaves).
-  - `agent index` keeps the `friction` corpus name and reads hub reports locally
-    or over `OP_TASKS` with identical doc IDs (`friction:<legacy_uid or item_id>`)
-    and metadata (`kind`, `cwd`, `accept_note`) on hub and leaves. On a hub
-    error during leaf `index sync`, the error is logged to stderr and existing
-    `friction` corpus docs are preserved (`keep: true`) rather than dropped.
+  - `agent index` reads every report and closed task into its `work` corpus
+    (S2; `friction` before it, still an alias of `--corpus work`), locally or
+    over `OP_TASKS` (one list), as `work:<item id>`. On a hub error during a
+    leaf's `index sync`, the error is logged to stderr and the corpus keeps
+    its rows (`keep: true`) rather than dropping them. `agent index watch`
+    upserts an item's row on its task event; `friction add`, `task create`
+    and `spawn --task-id` print `Seen before:` from it (docs/INDEX-V2.md,
+    "work").
   - `agent practice status` / `view` reads open hub reports for rubbing counts
     (omitted cleanly if the hub is unreachable).
 - **Shared UI-free model (`crates/agent-manager-core`, `crates/agent-manage`,
