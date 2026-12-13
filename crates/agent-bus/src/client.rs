@@ -3294,6 +3294,7 @@ pub(crate) fn clean_fleet_host(h: &mut FleetHost) {
         history,
         data,
         llm_usage,
+        outbox,
     } = h;
     sanitize_terminal_in_place(host);
     sanitize_terminal_in_place(bus_instance);
@@ -3351,6 +3352,10 @@ pub(crate) fn clean_fleet_host(h: &mut FleetHost) {
     }
     if let Some(u) = llm_usage {
         clean_llm_usage(u);
+    }
+    if let Some(agent_wire::FleetOutbox { waiting, refused }) = outbox {
+        assert_clean_scalar(waiting);
+        assert_clean_scalar(refused);
     }
 }
 
@@ -4326,6 +4331,10 @@ mod tests {
             history: dirty_history,
             data: Some(dirty_data),
             llm_usage: Some(dirty_llm),
+            outbox: Some(agent_wire::FleetOutbox {
+                waiting: 2,
+                refused: 1,
+            }),
         };
 
         let fh_json = serde_json::to_string(&hostile_fh).unwrap();
@@ -4925,6 +4934,7 @@ mod tests {
             history,
             data: Some(data),
             llm_usage: Some(llm_usage),
+            outbox: None,
         }
     }
 

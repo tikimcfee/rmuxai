@@ -906,27 +906,46 @@ fn side_notes(
     let dirs = side::expand_dirs(&cfg.memory.dirs, &data);
     let mut notes = side::memory_notes(&dirs, &data, &projects);
     if !cfg.friction.off {
-        let filter = agent_store::models::FrictionFilter::default();
-        let entries = if cfg.friction.store.is_empty() {
-            ctx.store()?.list_friction(&filter)?
+        if !cfg.friction.store.is_empty() {
+            let store = agent_store::Store::open_read_only(&cfg.friction.store)?;
+            notes.extend(report_friction_notes_from_store(&store, &projects)?);
         } else {
-            agent_store::Store::open_read_only(&cfg.friction.store)?.list_friction(&filter)?
-        };
-        for f in entries {
-            let e = side::FrictionEntry {
-                uid: f.uid,
-                kind: f.kind,
-                status: f.status,
-                summary: f.summary,
-                detail: f.detail,
-                resolution: f.resolution,
-                accept_note: f.accept_note,
-                cwd: f.cwd,
-                filed_by: f.filed_by,
-                created_at: f.created_at.to_string(),
-                error: f.command.map(|c| c.error).unwrap_or_default(),
-            };
-            notes.push(side::friction_note(&e, &projects));
+            let local_notes = report_friction_notes_from_store(ctx.store()?, &projects)?;
+            if !local_notes.is_empty() || super::task_route::local_holds_task_store(ctx) {
+                notes.extend(local_notes);
+            } else if let Ok(agent_bus::TaskReply::Items(items)) = super::task_route::call_task_op(
+                ctx,
+                "",
+                None,
+                agent_bus::TaskAction::List(agent_bus::TaskListRequest {
+                    kind: Some(agent_bus::TaskKind::Report),
+                    all: true,
+                    ..Default::default()
+                }),
+                None,
+            ) {
+                for item in items {
+                    let (body_kind, _, detail) = super::friction::parse_report_body(&item.body);
+                    let error = super::friction::parse_attached_command(&item.error_signature)
+                        .map(|c| c.error)
+                        .unwrap_or_else(|| item.error_signature.clone());
+                    let e = side::FrictionEntry {
+                        uid: item.id,
+                        kind: body_kind.unwrap_or("other").to_string(),
+                        status: super::friction::report_compat_status(item.state, item.outcome)
+                            .to_string(),
+                        summary: item.title,
+                        detail: detail.to_string(),
+                        resolution: item.resolution,
+                        accept_note: String::new(),
+                        cwd: String::new(),
+                        filed_by: item.created_by,
+                        created_at: agent_store::Time(item.created_at.0).to_string(),
+                        error,
+                    };
+                    notes.push(side::friction_note(&e, &projects));
+                }
+            }
         }
     }
     let mut report = None;
@@ -952,6 +971,73 @@ fn side_notes(
         report = Some(rep);
     }
     Ok((notes, report))
+}
+
+/// Projects schema-v3 `kind = 'report'` task rows from `store` into index
+/// `friction` corpus [`agent_index::pg::side::SideNote`]s, keeping doc ids as
+/// `friction:<legacy uid or item id>`.
+pub(crate) fn report_friction_notes_from_store(
+    store: &agent_store::Store,
+    projects: &[(String, String)],
+) -> anyhow::Result<Vec<agent_index::pg::sync::SideNote>> {
+    use agent_index::pg::side;
+    let rows = store.list_task_items(&agent_store::task_items::TaskItemFilter {
+        kind: "report".to_string(),
+        all: true,
+        ..Default::default()
+    })?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let import_meta = store.list_report_import_meta().unwrap_or_default();
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let meta = import_meta.get(&r.id);
+        let meta_str = |k: &str| {
+            meta.and_then(|m| m.get(k))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        };
+        let (body_kind, _, detail) = super::friction::parse_report_body(&r.body);
+        let uid = meta_str("legacy_uid")
+            .map(str::to_string)
+            .unwrap_or_else(|| r.id.clone());
+        let kind = meta_str("kind")
+            .or_else(|| meta_str("friction_kind"))
+            .or(body_kind)
+            .unwrap_or("other")
+            .to_string();
+        let cwd = meta_str("cwd").unwrap_or("").to_string();
+        let accept_note = meta_str("accept_note").unwrap_or("").to_string();
+        let status = match r.state.as_str() {
+            "done" => match r.outcome.as_str() {
+                "wontfix" => "wontfix",
+                "duplicate" => "duplicate",
+                _ => "resolved",
+            },
+            "cancelled" => "wontfix",
+            _ => "open",
+        };
+        let error = super::friction::parse_attached_command(&r.error_signature)
+            .map(|c| c.error)
+            .unwrap_or_else(|| r.error_signature.clone());
+        let e = side::FrictionEntry {
+            uid,
+            kind,
+            status: status.to_string(),
+            summary: r.title,
+            detail: detail.to_string(),
+            resolution: r.resolution,
+            accept_note,
+            cwd,
+            filed_by: r.created_by,
+            created_at: r.created_at.to_string(),
+            error,
+        };
+        out.push(side::friction_note(&e, projects));
+    }
+    Ok(out)
 }
 
 fn cwd() -> anyhow::Result<PathBuf> {

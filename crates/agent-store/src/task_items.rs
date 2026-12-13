@@ -1730,7 +1730,7 @@ fn get_item_tx(tx: &Connection, id: &str) -> Result<Option<TaskItemRow>> {
     Ok(Some(row))
 }
 
-fn require_item_tx(tx: &Connection, id: &str) -> Result<TaskItemRow> {
+pub(crate) fn require_item_tx(tx: &Connection, id: &str) -> Result<TaskItemRow> {
     get_item_tx(tx, id)?.ok_or_else(|| anyhow!("task {id:?} not found"))
 }
 
@@ -1838,7 +1838,11 @@ pub fn open_children_count_tx(tx: &Connection, parent: &str) -> Result<u32> {
 }
 
 /// The `--if-version` refusal for `item`, which is not at `expected`.
-fn conflict_error(tx: &Connection, item: &TaskItemRow, expected: i64) -> TaskUpdateConflictError {
+pub(crate) fn conflict_error(
+    tx: &Connection,
+    item: &TaskItemRow,
+    expected: i64,
+) -> TaskUpdateConflictError {
     TaskUpdateConflictError {
         id: item.id.clone(),
         expected,

@@ -3,16 +3,17 @@
 use std::sync::{Arc, Mutex};
 
 use agent_service::SpawnOptions;
+use agent_store::task_items::{NewTaskItem, TaskItemRow};
 use agent_store::{
-    DREAM_ABANDONED, DREAM_COMMITTED, DREAM_OPEN, DreamWorker, FRICTION_ACCEPTED, FRICTION_OPEN,
-    Friction, ROLE_CRITIC, ROLE_DREAMER, ROLE_GENERATOR, ROLE_SWEEPER, Time, WORKER_DONE,
-    WORKER_FAILED, WORKER_RUNNING,
+    DREAM_ABANDONED, DREAM_COMMITTED, DREAM_OPEN, DreamWorker, ROLE_CRITIC, ROLE_DREAMER,
+    ROLE_GENERATOR, ROLE_SWEEPER, Time, WORKER_DONE, WORKER_FAILED, WORKER_RUNNING,
 };
 
 use super::{
     CRITIC_MODELS, Presence, SYNTH_MODELS, Step, WORKER_IDLE_LIMIT, WORKER_RUN_LIMIT, given_up,
     next_step,
 };
+use crate::cli::bus_identity::{BusSettings, save_bus_settings};
 use crate::cli::testenv::TestEnv;
 
 fn run(env: &mut TestEnv, words: &[&str]) -> String {
@@ -31,21 +32,39 @@ fn be(env: &mut TestEnv, agent: &str) {
     env.ctx.set_caller_chain(|| Ok(Vec::new()));
 }
 
-fn file_friction(env: &TestEnv, uid: &str, summary: &str) -> Friction {
-    let now = Time::now();
-    let mut f = Friction {
-        uid: uid.into(),
-        host: "local".into(),
-        filed_by: "user".into(),
-        created_at: now,
-        updated_at: now,
-        kind: "bug".into(),
-        summary: summary.into(),
-        status: FRICTION_OPEN.into(),
-        ..Default::default()
-    };
-    env.store().add_friction(&mut f).unwrap();
-    f
+fn enable_local_task_store(env: &mut TestEnv) {
+    env.no_bus();
+    std::fs::create_dir_all(env.ctx.cfg().bus_dir()).unwrap();
+    save_bus_settings(
+        &env.ctx,
+        &BusSettings {
+            listen: "127.0.0.1:7422".into(),
+            remote_ops: agent_bus::DEFAULT_REMOTE_OPS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            task_store: None,
+            non_agent_namespaces: None,
+        },
+    )
+    .unwrap();
+}
+
+fn file_report(env: &TestEnv, summary: &str) -> TaskItemRow {
+    env.store()
+        .create_task_item(
+            "local",
+            &NewTaskItem {
+                title: summary.into(),
+                body: "Kind: bug".into(),
+                source: "rmuxai".into(),
+                created_by: "person@local".into(),
+                kind: "report".into(),
+                origin_host: "local".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
 }
 
 fn worker(agent: &str, role: &str, status: &str) -> DreamWorker {
@@ -306,10 +325,13 @@ struct Global {
     spawns: Arc<Mutex<Vec<SpawnOptions>>>,
     id: i64,
     machine: String,
-    friction: Friction,
+    #[allow(dead_code)]
+    friction: TaskItemRow,
+    #[allow(dead_code)]
+    dup_target: TaskItemRow,
 }
 
-/// A host with a scoped project and a friction entry, and a global dream
+/// A host with a scoped project and friction reports, and a global dream
 /// started on it with its workers recorded instead of spawned.
 fn start_global() -> Global {
     start_global_seeded(&[])
@@ -319,6 +341,7 @@ fn start_global() -> Global {
 /// (name, content), as a person or a lead left them.
 fn start_global_seeded(files: &[(&str, &str)]) -> Global {
     let mut env = TestEnv::with_termd_private();
+    enable_local_task_store(&mut env);
     let spawns = Arc::new(Mutex::new(Vec::new()));
     env.ctx.dream_spawns = Some(Arc::clone(&spawns));
     let mem = super::super::dream::machine_memory_dir(&env.ctx);
@@ -332,7 +355,22 @@ fn start_global_seeded(files: &[(&str, &str)]) -> Global {
         &mut env,
         &["dream", "scope", "add", &proj.to_string_lossy()],
     );
-    let friction = file_friction(&env, "local-1", "wait misses a turn");
+    let friction = file_report(&env, "wait misses a turn");
+    let dup_target = file_report(&env, "wait misses an early turn");
+    // In C0 before lane A enables open->done, tasks_done requires active/in_progress.
+    env.store()
+        .claim_task_item(
+            &dup_target.id,
+            "dream-1@local",
+            "local",
+            "dream-1",
+            "",
+            false,
+            true,
+            None,
+            "dream-1@local",
+        )
+        .unwrap();
     let out = run(&mut env, &["dream", "run", "--global"]);
     let d = env.store().list_dreams(1).unwrap().remove(0);
     assert_eq!(d.status, DREAM_OPEN, "{out}");
@@ -382,6 +420,7 @@ fn start_global_seeded(files: &[(&str, &str)]) -> Global {
         id: d.id,
         machine,
         friction,
+        dup_target,
     }
 }
 
@@ -459,19 +498,19 @@ fn a_global_dream_proposes_judges_applies_and_commits() {
     );
 
     be(&mut g.env, &synth);
-    let draft = g.draft("build.md", &FACT.replace("CITES", "friction:local-1"));
+    let draft = g.draft("build.md", &FACT.replace("CITES", "friction:local-t1"));
     let machine = g.machine.clone();
     let put = format!(
-        r#"{{"op":"put","dir":"{machine}","file":"build.md","expect_version":"new","draft":"{draft}","why":"filed and seen","citations":["friction:local-1"]}}"#
+        r#"{{"op":"put","dir":"{machine}","file":"build.md","expect_version":"new","draft":"{draft}","why":"filed and seen","citations":["friction:local-t1"]}}"#
     );
     assert_eq!(
         g.idea("put", &put).0,
         "Recorded idea #1: memory put ".to_string() + &machine + "/build.md.\n"
     );
-    let accept = r#"{"op":"accept","id":1,"note":"real","citations":["friction:local-1"]}"#;
+    let dup = r#"{"op":"dup","id":"local-t2","other":"local-t1","note":"same issue","citations":["friction:local-t1"]}"#;
     assert_eq!(
-        g.idea("accept", accept).0,
-        "Recorded idea #2: friction accept #1.\n"
+        g.idea("dup", dup).0,
+        "Recorded idea #2: friction dup local-t2 local-t1.\n"
     );
     // Changing the draft afterwards changes nothing: its content was read.
     std::fs::write(&draft, "scribbled over").unwrap();
@@ -515,7 +554,7 @@ fn a_global_dream_proposes_judges_applies_and_commits() {
         &mut g.env,
         &["dream", "judge", "1", "approve", "--why", "looks right"],
     );
-    assert!(err.contains("approving needs --checked naming a source you read among the idea's citations (friction:local-1)"), "{err}");
+    assert!(err.contains("approving needs --checked naming a source you read among the idea's citations (friction:local-t1)"), "{err}");
     let err = run_err(
         &mut g.env,
         &[
@@ -547,7 +586,7 @@ fn a_global_dream_proposes_judges_applies_and_commits() {
             "--why",
             "x",
             "--checked",
-            "friction:local-1",
+            "friction:local-t1",
             "--evidence",
             "7",
         ],
@@ -563,7 +602,7 @@ fn a_global_dream_proposes_judges_applies_and_commits() {
             "--why",
             "the entry says so",
             "--checked",
-            "friction:local-1",
+            "friction:local-t1",
             "--evidence",
             "4",
         ],
@@ -587,7 +626,7 @@ fn a_global_dream_proposes_judges_applies_and_commits() {
             "--why",
             "filed, still happening",
             "--checked",
-            "friction:local-1",
+            "friction:local-t1",
         ],
     );
 
@@ -598,11 +637,16 @@ fn a_global_dream_proposes_judges_applies_and_commits() {
     assert_eq!(d.status, DREAM_COMMITTED);
     assert_eq!(
         std::fs::read_to_string(std::path::Path::new(&machine).join("build.md")).unwrap(),
-        FACT.replace("CITES", "friction:local-1"),
+        FACT.replace("CITES", "friction:local-t1"),
         "what the critic judged is what was written"
     );
-    let f = g.env.store().get_friction(g.friction.id).unwrap().unwrap();
-    assert_eq!(f.status, FRICTION_ACCEPTED);
+    let f = g
+        .env
+        .store()
+        .get_task_item(&g.dup_target.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(f.state, "done");
     assert!(d.diary.contains("idea #1 memory put"), "{}", d.diary);
     assert!(
         d.diary.contains(&format!(
@@ -613,7 +657,8 @@ fn a_global_dream_proposes_judges_applies_and_commits() {
         d.diary
     );
     assert!(
-        d.diary.contains("applied: accepted friction #1"),
+        d.diary
+            .contains("applied: closed friction local-t2 as a duplicate of local-t1"),
         "{}",
         d.diary
     );
@@ -653,7 +698,7 @@ fn verbs_check_the_callers_role() {
     let synth = format!("dream-{id}-synth");
     let machine = g.machine.clone();
     be(&mut g.env, &synth);
-    let draft = g.draft("d.md", &FACT.replace("CITES", "friction:local-1"));
+    let draft = g.draft("d.md", &FACT.replace("CITES", "friction:local-t1"));
     for (words, want) in [
         (
             vec![
@@ -671,8 +716,8 @@ fn verbs_check_the_callers_role() {
             "agent dream memory put is for a dream's dreamer",
         ),
         (
-            vec!["dream", "friction", "accept", "1"],
-            "agent dream friction accept is for a dream's dreamer",
+            vec!["dream", "friction", "dup", "local-t2", "local-t1"],
+            "agent dream friction dup is for a dream's dreamer",
         ),
         (
             vec!["dream", "commit"],
@@ -804,14 +849,14 @@ fn a_dream_keeps_a_citation_no_dream_reviewed_and_adds_none() {
     let version = agent_dream::memory::version(lead.as_bytes());
     let reworded = lead
         .replace("Each checkout", "Every checkout")
-        .replace("claude:lead-live", "claude:lead-live, friction:local-1");
+        .replace("claude:lead-live", "claude:lead-live, friction:local-t1");
     let put_citing = |file: &str, version: &str, draft: &str, cites: &str| {
         format!(
             r#"{{"op":"put","dir":"{machine}","file":"{file}","expect_version":"{version}","draft":"{draft}","why":"w","citations":["{cites}"]}}"#
         )
     };
     let put = |file: &str, version: &str, draft: &str| {
-        put_citing(file, version, draft, "friction:local-1")
+        put_citing(file, version, draft, "friction:local-t1")
     };
     let carried = g.draft("carried.md", &reworded);
     let (_, res) = g.idea("carried", &put("other.md", "new", &carried));
@@ -822,7 +867,7 @@ fn a_dream_keeps_a_citation_no_dream_reviewed_and_adds_none() {
     );
     let added = g.draft(
         "added.md",
-        &reworded.replace("friction:local-1", "friction:local-1, claude:nobody"),
+        &reworded.replace("friction:local-t1", "friction:local-t1, claude:nobody"),
     );
     let (_, res) = g.idea("added", &put("build.md", &version, &added));
     let err = format!("{:#}", res.unwrap_err());
@@ -862,7 +907,7 @@ fn a_dream_keeps_a_citation_no_dream_reviewed_and_adds_none() {
     );
     run(&mut g.env, &["dream", "done"]);
     be(&mut g.env, &format!("dream-{id}-critic"));
-    for (idea, checked) in [("1", "friction:local-1"), ("2", "claude:lead-live")] {
+    for (idea, checked) in [("1", "friction:local-t1"), ("2", "claude:lead-live")] {
         run(
             &mut g.env,
             &[
@@ -898,15 +943,15 @@ fn ideas_are_checked_before_they_are_recorded() {
     let id = g.id;
     be(&mut g.env, &format!("dream-{id}-synth"));
     let machine = g.machine.clone();
-    let good = g.draft("good.md", &FACT.replace("CITES", "friction:local-1"));
+    let good = g.draft("good.md", &FACT.replace("CITES", "friction:local-t1"));
     let uncited = g.draft(
         "uncited.md",
-        &FACT.replace("CITES", "friction:local-1, claude:nobody"),
+        &FACT.replace("CITES", "friction:local-t1, claude:nobody"),
     );
     // Friction #62: a note inside the source line, which memory put refuses.
     let malformed = g.draft(
         "malformed.md",
-        &FACT.replace("CITES", "friction:local-1 (seen twice, in dream 10)"),
+        &FACT.replace("CITES", "friction:local-t1 (seen twice, in dream 10)"),
     );
     // Friction #69: an uncited index line for a memory that isn't there.
     let ghost_index = g.draft(
@@ -925,7 +970,7 @@ fn ideas_are_checked_before_they_are_recorded() {
         )
     };
     let outside = g.env.dir.path().join("outside.md");
-    std::fs::write(&outside, FACT.replace("CITES", "friction:local-1")).unwrap();
+    std::fs::write(&outside, FACT.replace("CITES", "friction:local-t1")).unwrap();
     let outside = outside.to_string_lossy().into_owned();
     let put = |dir: &str, file: &str, draft: &str, cites: &str| {
         format!(
@@ -935,7 +980,7 @@ fn ideas_are_checked_before_they_are_recorded() {
     for (json, want) in [
         ("not json".to_string(), "isn't an idea"),
         (
-            r#"{"op":"accept","id":1,"note":"n","citations":["friction:local-1"],"extra":1}"#
+            r#"{"op":"dup","id":"local-t2","other":"local-t1","note":"n","citations":["friction:local-t1"],"extra":1}"#
                 .to_string(),
             "unknown field `extra`",
         ),
@@ -944,12 +989,12 @@ fn ideas_are_checked_before_they_are_recorded() {
                 "/srv/elsewhere/memory",
                 "a.md",
                 &good,
-                r#""friction:local-1""#,
+                r#""friction:local-t1""#,
             ),
             "/srv/elsewhere/memory is no memory directory of dream",
         ),
         (
-            put(&machine, "a.md", &outside, r#""friction:local-1""#),
+            put(&machine, "a.md", &outside, r#""friction:local-t1""#),
             "isn't a file in your dream's directory",
         ),
         (
@@ -961,15 +1006,15 @@ fn ideas_are_checked_before_they_are_recorded() {
             "not recorded: report:r1 cites nothing",
         ),
         (
-            put(&machine, "a.md", &uncited, r#""friction:local-1""#),
+            put(&machine, "a.md", &uncited, r#""friction:local-t1""#),
             "not recorded: claude:nobody cites nothing",
         ),
         (
-            put(&machine, "a.md", &malformed, r#""friction:local-1""#),
+            put(&machine, "a.md", &malformed, r#""friction:local-t1""#),
             "not recorded: refusing a.md",
         ),
         (
-            put(&machine, "a.md", &good, r#""friction:local-1""#).replace(
+            put(&machine, "a.md", &good, r#""friction:local-t1""#).replace(
                 r#""expect_version":"new""#,
                 r#""expect_version":"0123abcd""#,
             ),
@@ -981,13 +1026,13 @@ fn ideas_are_checked_before_they_are_recorded() {
             "uncited MEMORY.md put may only add or reword lines for memories that exist; cite sources for: - [Ghost](ghost.md) — none",
         ),
         (
-            r#"{"op":"accept","id":7,"note":"n","citations":["friction:local-1"]}"#.to_string(),
-            "there is no friction #7",
+            r#"{"op":"dup","id":"local-t7","other":"local-t1","note":"n","citations":["friction:local-t1"]}"#.to_string(),
+            "there is no friction report local-t7",
         ),
         (
-            r#"{"op":"dup","id":1,"other":8,"note":"n","citations":["friction:local-1"]}"#
+            r#"{"op":"dup","id":"local-t1","other":"local-t8","note":"n","citations":["friction:local-t1"]}"#
                 .to_string(),
-            "there is no friction #8",
+            "there is no friction report local-t8",
         ),
     ] {
         let (_, res) = g.idea("bad", &json);
@@ -1005,7 +1050,7 @@ fn ideas_are_checked_before_they_are_recorded() {
             &format!("{machine}/"),
             "a.md",
             &good,
-            r#""friction:local-1""#,
+            r#""friction:local-t1""#,
         ),
     );
     res.unwrap();
@@ -1015,7 +1060,7 @@ fn ideas_are_checked_before_they_are_recorded() {
     );
     let (_, res) = g.idea(
         "again",
-        &put(&machine, "a.md", &good, r#""friction:local-1""#),
+        &put(&machine, "a.md", &good, r#""friction:local-t1""#),
     );
     assert!(format!("{:#}", res.unwrap_err()).contains("idea #1 already changes a.md"));
     let votes = g.env.store().idea_votes(1).unwrap();
@@ -1025,7 +1070,7 @@ fn ideas_are_checked_before_they_are_recorded() {
     let mem = std::path::Path::new(&machine);
     std::fs::write(
         mem.join("build.md"),
-        FACT.replace("CITES", "friction:local-1"),
+        FACT.replace("CITES", "friction:local-t1"),
     )
     .unwrap();
     // The machine's index starts empty: the heading may come with the line.
@@ -1095,32 +1140,32 @@ fn a_version_conflict_skips_the_idea_and_the_rest_applies() {
     let machine = g.machine.clone();
     std::fs::write(
         std::path::Path::new(&machine).join("build.md"),
-        FACT.replace("CITES", "friction:local-1"),
+        FACT.replace("CITES", "friction:local-t1"),
     )
     .unwrap();
-    let v = agent_dream::memory::version(FACT.replace("CITES", "friction:local-1").as_bytes());
+    let v = agent_dream::memory::version(FACT.replace("CITES", "friction:local-t1").as_bytes());
     be(&mut g.env, &format!("dream-{id}-synth"));
     let draft = g.draft(
         "build.md",
         &FACT
             .replace("Each checkout", "Every checkout")
-            .replace("CITES", "friction:local-1"),
+            .replace("CITES", "friction:local-t1"),
     );
     g.idea(
         "put",
-        &format!(r#"{{"op":"put","dir":"{machine}","file":"build.md","expect_version":"{v}","draft":"{draft}","why":"w","citations":["friction:local-1"]}}"#),
-    )
-    .1
-    .unwrap();
-    g.idea(
-        "accept",
-        r#"{"op":"accept","id":1,"note":"real","citations":["friction:local-1"]}"#,
+        &format!(r#"{{"op":"put","dir":"{machine}","file":"build.md","expect_version":"{v}","draft":"{draft}","why":"w","citations":["friction:local-t1"]}}"#),
     )
     .1
     .unwrap();
     g.idea(
         "dup",
-        r#"{"op":"dup","id":1,"other":1,"note":"n","citations":["friction:local-1"]}"#,
+        r#"{"op":"dup","id":"local-t2","other":"local-t1","note":"same","citations":["friction:local-t1"]}"#,
+    )
+    .1
+    .unwrap();
+    g.idea(
+        "self-dup",
+        r#"{"op":"dup","id":"local-t1","other":"local-t1","note":"n","citations":["friction:local-t1"]}"#,
     )
     .1
     .unwrap_err();
@@ -1136,7 +1181,7 @@ fn a_version_conflict_skips_the_idea_and_the_rest_applies() {
             "--why",
             "ok",
             "--checked",
-            "friction:local-1",
+            "friction:local-t1",
         ],
     );
     run(
@@ -1145,7 +1190,7 @@ fn a_version_conflict_skips_the_idea_and_the_rest_applies() {
     );
     // Someone changes the file before the dream applies.
     let changed = FACT
-        .replace("CITES", "friction:local-1")
+        .replace("CITES", "friction:local-t1")
         .replace("own", "very own");
     std::fs::write(std::path::Path::new(&machine).join("build.md"), &changed).unwrap();
     let out = run(&mut g.env, &["dream", "done"]);
@@ -1160,7 +1205,8 @@ fn a_version_conflict_skips_the_idea_and_the_rest_applies() {
         d.diary
     );
     assert!(
-        d.diary.contains("idea #2 friction accept #1") && d.diary.contains("rejected by"),
+        d.diary.contains("idea #2 friction dup local-t2 local-t1")
+            && d.diary.contains("rejected by"),
         "{}",
         d.diary
     );
@@ -1169,9 +1215,14 @@ fn a_version_conflict_skips_the_idea_and_the_rest_applies() {
         changed,
         "left as someone left it"
     );
-    assert_eq!(
-        g.env.store().get_friction(1).unwrap().unwrap().status,
-        FRICTION_OPEN
+    assert_ne!(
+        g.env
+            .store()
+            .get_task_item("local-t2")
+            .unwrap()
+            .unwrap()
+            .state,
+        "done"
     );
 }
 
@@ -1186,7 +1237,7 @@ fn applied_ideas_that_break_the_guards_are_put_back() {
     // (The snapshot is the dream's, taken when it opened: so write them
     // under a project memory the dream will snapshot on first write.)
     let dir = std::path::Path::new(&machine);
-    let a = FACT.replace("CITES", "friction:local-1");
+    let a = FACT.replace("CITES", "friction:local-t1");
     let b = a.replace("name: build", "name: build2");
     std::fs::write(dir.join("a.md"), &a).unwrap();
     std::fs::write(dir.join("b.md"), &b).unwrap();
@@ -1199,15 +1250,15 @@ fn applied_ideas_that_break_the_guards_are_put_back() {
     let v = agent_dream::memory::version(a.as_bytes());
     g.idea(
         "rm",
-        &format!(r#"{{"op":"remove","dir":"{machine}","file":"a.md","expect_version":"{v}","why":"b keeps it","citations":["friction:local-1"]}}"#),
+        &format!(r#"{{"op":"remove","dir":"{machine}","file":"a.md","expect_version":"{v}","why":"b keeps it","citations":["friction:local-t1"]}}"#),
     )
     .1
     .unwrap();
     // A friction triage proposed before it: it applies only after the
     // memory guards pass, so here it never does.
     g.idea(
-        "accept",
-        r#"{"op":"accept","id":1,"note":"real","citations":["friction:local-1"]}"#,
+        "dup",
+        r#"{"op":"dup","id":"local-t2","other":"local-t1","note":"same","citations":["friction:local-t1"]}"#,
     )
     .1
     .unwrap();
@@ -1224,7 +1275,7 @@ fn applied_ideas_that_break_the_guards_are_put_back() {
                 "--why",
                 "ok",
                 "--checked",
-                "friction:local-1",
+                "friction:local-t1",
             ],
         );
     }
@@ -1239,7 +1290,7 @@ fn applied_ideas_that_break_the_guards_are_put_back() {
     assert_eq!(d.status, DREAM_ABANDONED);
     assert!(
         d.diary.contains(
-            "idea #2 friction accept #1: not applied: the memory changes broke commit's guards"
+            "idea #2 friction dup local-t2 local-t1: not applied: the memory changes broke commit's guards"
         ),
         "{}",
         d.diary
@@ -1249,9 +1300,14 @@ fn applied_ideas_that_break_the_guards_are_put_back() {
         a,
         "put back"
     );
-    assert_eq!(
-        g.env.store().get_friction(1).unwrap().unwrap().status,
-        FRICTION_OPEN,
+    assert_ne!(
+        g.env
+            .store()
+            .get_task_item("local-t2")
+            .unwrap()
+            .unwrap()
+            .state,
+        "done",
         "nothing applied"
     );
     let ideas = g.env.store().dream_ideas(id).unwrap();
@@ -1275,15 +1331,15 @@ fn friction_applies_after_the_memory_changes_pass() {
     // The friction idea comes first by id, but applies after the memory
     // change and the guards.
     g.idea(
-        "accept",
-        r#"{"op":"accept","id":1,"note":"real","citations":["friction:local-1"]}"#,
+        "dup",
+        r#"{"op":"dup","id":"local-t2","other":"local-t1","note":"same","citations":["friction:local-t1"]}"#,
     )
     .1
     .unwrap();
-    let draft = g.draft("build.md", &FACT.replace("CITES", "friction:local-1"));
+    let draft = g.draft("build.md", &FACT.replace("CITES", "friction:local-t1"));
     g.idea(
         "put",
-        &format!(r#"{{"op":"put","dir":"{machine}","file":"build.md","expect_version":"new","draft":"{draft}","why":"w","citations":["friction:local-1"]}}"#),
+        &format!(r#"{{"op":"put","dir":"{machine}","file":"build.md","expect_version":"new","draft":"{draft}","why":"w","citations":["friction:local-t1"]}}"#),
     )
     .1
     .unwrap();
@@ -1300,7 +1356,7 @@ fn friction_applies_after_the_memory_changes_pass() {
                 "--why",
                 "ok",
                 "--checked",
-                "friction:local-1",
+                "friction:local-t1",
             ],
         );
     }
@@ -1311,12 +1367,17 @@ fn friction_applies_after_the_memory_changes_pass() {
     );
     assert!(std::path::Path::new(&machine).join("build.md").exists());
     assert_eq!(
-        g.env.store().get_friction(1).unwrap().unwrap().status,
-        FRICTION_ACCEPTED
+        g.env
+            .store()
+            .get_task_item("local-t2")
+            .unwrap()
+            .unwrap()
+            .state,
+        "done"
     );
     let d = g.env.store().get_dream(id).unwrap().unwrap();
     // The diary keeps id order whatever order they applied in.
-    let one = d.diary.find("idea #1 friction accept").unwrap();
+    let one = d.diary.find("idea #1 friction dup").unwrap();
     let two = d.diary.find("idea #2 memory put").unwrap();
     assert!(one < two, "{}", d.diary);
 }
@@ -1329,8 +1390,8 @@ fn run_picks_up_a_step_left_undone() {
     let synth = format!("dream-{id}-synth");
     be(&mut g.env, &synth);
     g.idea(
-        "accept",
-        r#"{"op":"accept","id":1,"note":"real","citations":["friction:local-1"]}"#,
+        "dup",
+        r#"{"op":"dup","id":"local-t2","other":"local-t1","note":"same","citations":["friction:local-t1"]}"#,
     )
     .1
     .unwrap();
@@ -1374,9 +1435,14 @@ fn run_picks_up_a_step_left_undone() {
     let ws = g.env.store().dream_workers(id).unwrap();
     let critic = ws.iter().find(|w| w.role == ROLE_CRITIC).unwrap();
     assert_eq!(critic.status, WORKER_FAILED);
-    assert_eq!(
-        g.env.store().get_friction(1).unwrap().unwrap().status,
-        FRICTION_OPEN,
+    assert_ne!(
+        g.env
+            .store()
+            .get_task_item("local-t2")
+            .unwrap()
+            .unwrap()
+            .state,
+        "done",
         "nothing applied"
     );
 }

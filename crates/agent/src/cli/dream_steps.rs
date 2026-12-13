@@ -10,9 +10,7 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use agent_dream::ideas::{
-    self, OP_ACCEPT, OP_DUP, OP_LINK, OP_PUT, OP_REMOVE, Synthesis, SynthesisIn,
-};
+use agent_dream::ideas::{self, OP_DUP, OP_PUT, OP_REMOVE, Synthesis, SynthesisIn};
 use agent_dream::{gather, memory};
 use agent_store::{
     CALLER_SYNTHESIS, Dream, DreamIdea, DreamWorker, IDEA_APPLIED, IDEA_APPROVED, IDEA_PROPOSED,
@@ -24,13 +22,11 @@ use serde::Serialize;
 
 use super::command::{ArgRule, Def, Doc};
 use super::dream::{
-    ANY_ROLE, Known, agent_alive, describe_worker, memory_problems, own_worker, record_memory,
-    restore_memory, spawn_worker, stamp_now, triage_accept, triage_dup, triage_link,
+    ANY_ROLE, Known, agent_alive, describe_worker, lookup_report_for_dream, memory_problems,
+    own_worker, record_memory, restore_memory, spawn_worker, stamp_now, triage_dup,
 };
 use super::dream_memory::snapshot_dir_for;
 use super::flags;
-use super::friction::FrictionAcceptArgs;
-use super::friction_links::FrictionLinkArgs;
 use super::root::Ctx;
 
 /// The models the global dream's synthesizer runs on, each at its effort,
@@ -676,32 +672,11 @@ fn apply_one(ctx: &Ctx, d: &Dream, s: &Synthesis) -> anyhow::Result<String> {
             note,
             ..
         } => {
-            let id_s = id.to_string();
-            match op.as_str() {
-                OP_ACCEPT => triage_accept(
-                    ctx,
-                    d,
-                    &FrictionAcceptArgs {
-                        note: note.clone(),
-                        args: vec![id_s],
-                    },
-                )?,
-                OP_DUP => triage_dup(ctx, d, &id_s, other, note)?,
-                OP_LINK => triage_link(
-                    ctx,
-                    d,
-                    &FrictionLinkArgs {
-                        note: note.clone(),
-                        args: vec![id_s, other.clone()],
-                    },
-                )?,
-                _ => anyhow::bail!("{op} is no friction triage"),
+            if op != OP_DUP {
+                anyhow::bail!("{op} is no friction triage");
             }
-            Ok(match op.as_str() {
-                OP_ACCEPT => format!("accepted friction #{id}"),
-                OP_DUP => format!("closed friction #{id} as a duplicate of #{other}"),
-                _ => format!("linked friction #{id} to {other}"),
-            })
+            triage_dup(ctx, d, id, other, note)?;
+            Ok(format!("closed friction {id} as a duplicate of {other}"))
         }
     }
 }
@@ -891,17 +866,11 @@ pub fn run_idea(ctx: &Ctx, args: &IdeaArgs) -> anyhow::Result<()> {
             }
         }
         Synthesis::Friction { op, id, other, .. } => {
-            if store.get_friction(*id)?.is_none() {
-                anyhow::bail!("there is no friction #{id} on this host");
+            if lookup_report_for_dream(ctx, id)?.is_none() {
+                anyhow::bail!("there is no friction report {id}");
             }
-            if op == OP_DUP
-                && other
-                    .parse::<i64>()
-                    .ok()
-                    .and_then(|o| store.get_friction(o).ok().flatten())
-                    .is_none()
-            {
-                anyhow::bail!("there is no friction #{other} on this host to be the original");
+            if op == OP_DUP && lookup_report_for_dream(ctx, other)?.is_none() {
+                anyhow::bail!("there is no friction report {other} to be the original");
             }
         }
     }

@@ -7,7 +7,7 @@ use tempfile::tempdir;
 
 use crate::gotime::Time;
 use crate::manage::UsageRow;
-use crate::models::{Agent, CommandRecord, Friction, StateEntry};
+use crate::models::{Agent, CommandRecord, StateEntry};
 use crate::session_reports::{PUBLISHED_SESSION_EVENTS, SessionReport};
 use crate::sqlite::Store;
 use crate::store_seq::{
@@ -16,6 +16,7 @@ use crate::store_seq::{
     STORE_SLICE_SEQ_TABLE, StoreSeqReader, StoreWriteBarrier, TRACKED_SEQ_SLICES,
     TRACKED_SEQ_TABLES, TRACKED_TABLE_SLICES, TRIGGER_SCHEMA_VERSION, canonicalize_db_path,
 };
+use crate::task_items::NewTaskItem;
 use crate::tree::open_read_only;
 
 fn open_temp_store() -> (tempfile::TempDir, std::path::PathBuf, Store) {
@@ -44,21 +45,21 @@ fn write_seq_advances_on_tracked_tables_and_rolls_back() {
     let after_agent = store.write_seq().unwrap().unwrap();
     assert!(after_agent > 0, "create_agent must advance store_meta.seq");
 
-    // Friction add advances seq.
-    let mut f = Friction {
-        uid: "u1".into(),
-        host: "workstation".into(),
-        filed_by: "alpha".into(),
-        summary: "test friction".into(),
-        kind: "bug".into(),
-        status: "open".into(),
-        created_at: Time::now(),
-        updated_at: Time::now(),
-        ..Default::default()
-    };
-    store.add_friction(&mut f).unwrap();
-    let after_friction = store.write_seq().unwrap().unwrap();
-    assert!(after_friction > after_agent);
+    // Task report creation advances seq.
+    store
+        .create_task_item(
+            "workstation",
+            &NewTaskItem {
+                kind: "report".into(),
+                title: "test report".into(),
+                created_by: "alpha".into(),
+                origin_host: "workstation".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let after_report = store.write_seq().unwrap().unwrap();
+    assert!(after_report > after_agent);
 
     // State set, update, and delete advance seq.
     store
@@ -70,7 +71,7 @@ fn write_seq_advances_on_tracked_tables_and_rolls_back() {
         })
         .unwrap();
     let after_set = store.write_seq().unwrap().unwrap();
-    assert!(after_set > after_friction);
+    assert!(after_set > after_report);
     store
         .set_state(&StateEntry {
             agent_name: "alpha".into(),
@@ -344,7 +345,7 @@ fn trigger_ver_upgrades_only_and_never_downgrades() {
              DROP TABLE IF EXISTS store_slice_seq;
              CREATE TABLE store_meta (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL DEFAULT 0);
              INSERT INTO store_meta (id, seq) VALUES (1, 42);
-             CREATE TRIGGER \"_rmux_seq_ins_friction\" AFTER INSERT ON \"friction\"
+             CREATE TRIGGER \"_rmux_seq_ins_agents\" AFTER INSERT ON \"agents\"
                 BEGIN UPDATE store_meta SET seq = seq + 1 WHERE id = 1; END;
              CREATE TRIGGER \"_rmux_seq_ins_command_log\" AFTER INSERT ON \"command_log\"
                 BEGIN UPDATE store_meta SET seq = seq + 1 WHERE id = 1; END;",
@@ -613,27 +614,7 @@ fn per_slice_counters_track_all_five_slices_independently() {
     assert!(s2.slices[SEQ_SLICE_SESSIONS] > 0);
     assert_eq!(s2.slices[SEQ_SLICE_FRICTION], 0);
 
-    // 3. Friction slice (`friction`).
-    let mut f = Friction {
-        uid: "u-slice".into(),
-        host: "workstation".into(),
-        filed_by: "alpha".into(),
-        summary: "slice test".into(),
-        kind: "bug".into(),
-        status: "open".into(),
-        created_at: Time::now(),
-        updated_at: Time::now(),
-        ..Default::default()
-    };
-    store.add_friction(&mut f).unwrap();
-    let s3 = reader.read_snapshot().unwrap().unwrap();
-    assert_eq!(s3.slices[SEQ_SLICE_AGENTS], s2.slices[SEQ_SLICE_AGENTS]);
-    assert_eq!(s3.slices[SEQ_SLICE_SESSIONS], s2.slices[SEQ_SLICE_SESSIONS]);
-    assert!(s3.slices[SEQ_SLICE_FRICTION] > 0);
-    assert_eq!(s3.slices[SEQ_SLICE_TASKS], 0);
-    assert_eq!(s3.slices[SEQ_SLICE_DECISIONS], 0);
-
-    // 4. Tasks slice (`task_meta` / `task_items`).
+    // 3. Tasks slice (`task_meta` / `task_items`, including friction reports in v3).
     {
         let conn = store.conn();
         conn.execute(
@@ -643,7 +624,9 @@ fn per_slice_counters_track_all_five_slices_independently() {
         .unwrap();
     }
     let s4 = reader.read_snapshot().unwrap().unwrap();
-    assert_eq!(s4.slices[SEQ_SLICE_FRICTION], s3.slices[SEQ_SLICE_FRICTION]);
+    assert_eq!(s4.slices[SEQ_SLICE_AGENTS], s2.slices[SEQ_SLICE_AGENTS]);
+    assert_eq!(s4.slices[SEQ_SLICE_SESSIONS], s2.slices[SEQ_SLICE_SESSIONS]);
+    assert_eq!(s4.slices[SEQ_SLICE_FRICTION], 0);
     assert!(s4.slices[SEQ_SLICE_TASKS] > 0);
     assert_eq!(s4.slices[SEQ_SLICE_DECISIONS], 0);
 
@@ -811,18 +794,18 @@ fn store_seq_reader_sees_cross_connection_writes_replacement_symlink_and_legacy_
 
     // Commit on a separate connection; dedicated read-only reader sees it immediately.
     let writer = Store::open(&db_path).unwrap();
-    let mut f = Friction {
-        uid: "u-cross".into(),
-        host: "workstation".into(),
-        filed_by: "a".into(),
-        summary: "cross-conn".into(),
-        kind: "bug".into(),
-        status: "open".into(),
-        created_at: Time::now(),
-        updated_at: Time::now(),
-        ..Default::default()
-    };
-    writer.add_friction(&mut f).unwrap();
+    writer
+        .create_task_item(
+            "workstation",
+            &NewTaskItem {
+                kind: "report".into(),
+                title: "cross-conn".into(),
+                created_by: "a".into(),
+                origin_host: "workstation".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let seq1 = reader.read_seq().unwrap().unwrap();
     assert!(seq1 > 0);
     assert_eq!(store.write_seq().unwrap(), Some(seq1));
@@ -833,18 +816,17 @@ fn store_seq_reader_sees_cross_connection_writes_replacement_symlink_and_legacy_
     {
         let alt = Store::open(&alt_path).unwrap();
         for i in 0..5 {
-            let mut f = Friction {
-                uid: format!("u-alt-{i}"),
-                host: "workstation".into(),
-                filed_by: "b".into(),
-                summary: format!("alt-{i}"),
-                kind: "bug".into(),
-                status: "open".into(),
-                created_at: Time::now(),
-                updated_at: Time::now(),
-                ..Default::default()
-            };
-            alt.add_friction(&mut f).unwrap();
+            alt.create_task_item(
+                "workstation",
+                &NewTaskItem {
+                    kind: "report".into(),
+                    title: format!("alt-{i}"),
+                    created_by: "b".into(),
+                    origin_host: "workstation".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
         }
         assert!(alt.write_seq().unwrap().unwrap() >= 5);
     }
@@ -904,17 +886,17 @@ fn migrate_upgrades_existing_db_past_end_reason_early_return() {
         upgraded.trigger_ver().unwrap(),
         Some(TRIGGER_SCHEMA_VERSION)
     );
-    let mut f = Friction {
-        uid: "u-upg".into(),
-        host: "workstation".into(),
-        filed_by: "a".into(),
-        summary: "after upgrade".into(),
-        kind: "bug".into(),
-        status: "open".into(),
-        created_at: Time::now(),
-        updated_at: Time::now(),
-        ..Default::default()
-    };
-    upgraded.add_friction(&mut f).unwrap();
+    upgraded
+        .create_task_item(
+            "workstation",
+            &NewTaskItem {
+                kind: "report".into(),
+                title: "after upgrade".into(),
+                created_by: "a".into(),
+                origin_host: "workstation".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     assert!(upgraded.write_seq().unwrap().unwrap() > 0);
 }

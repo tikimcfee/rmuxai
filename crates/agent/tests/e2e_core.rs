@@ -426,12 +426,19 @@ fn e2e_cleanup_ended_and_manage_view() {
     );
 }
 
-// friction add (exit 3 on a similar entry), +1, list, show; task; history
+// friction add (exit 3 on a similar report), +1, list, show; brief; history
 // records it all.
 #[test]
 fn e2e_friction_task_history() {
     require_termd!();
     let h = Host::new("hub");
+    let bus_dir = h.data_dir().join("bus");
+    std::fs::create_dir_all(&bus_dir).unwrap();
+    std::fs::write(
+        bus_dir.join("settings.json"),
+        r#"{"listen":"127.0.0.1:0","task_store":true,"remote_ops":["tasks"]}"#,
+    )
+    .unwrap();
     let o = h
         .run(&[
             "friction",
@@ -441,7 +448,7 @@ fn e2e_friction_task_history() {
             "missing",
         ])
         .ok("friction add");
-    assert_eq!(o.stdout, "Filed friction #1 (missing).\n");
+    assert_eq!(o.stdout, "Filed report hub-t1 (missing).\n");
     let o = h.run(&[
         "friction",
         "add",
@@ -452,30 +459,29 @@ fn e2e_friction_task_history() {
     assert_eq!(o.code, 3, "{o:?}");
     assert_eq!(
         o.stdout,
-        "Similar entries:\n  #1 missing +0 logs can't show just one turn\n"
+        "Similar reports:\n  hub-t1 missing logs can't show just one turn\n"
     );
     assert_eq!(
         o.stderr,
-        "Error: not filed: it looks like #1; if it's the same, agent friction +1 1 \"your note\"; if not, re-run with --new\n"
+        "Error: not filed: it looks like hub-t1; if it's the same, agent friction +1 hub-t1 \"your note\"; if not, re-run with --new\n"
     );
     let o = h
-        .run(&["friction", "+1", "1", "hit it again"])
+        .run(&["friction", "+1", "hub-t1", "hit it again"])
         .ok("friction +1");
     assert!(
-        o.stdout
-            .starts_with("Voted on friction #1 (missing, now +1)"),
+        o.stdout.starts_with("Voted on report hub-t1 (now +1)"),
         "{}",
         o.stdout
     );
     let o = h.run(&["friction", "list"]).ok("friction list");
     assert_eq!(
         o.stdout,
-        "ID KIND    VOTES  AGE BY   SUMMARY\n#1 missing    +1  now user logs can't show just one turn\n"
+        "ID     HOST  AGE BY         SUMMARY\nhub-t1 hub   now person@hub logs can't show just one turn\n"
     );
-    let o = h.run(&["friction", "show", "1"]).ok("friction show");
+    let o = h.run(&["friction", "show", "hub-t1"]).ok("friction show");
     assert!(
         o.stdout.starts_with(
-            "#1 missing, open, +1: logs can't show just one turn\nFiled by user on hub, "
+            "hub-t1 missing, open, +1 (v1): logs can't show just one turn\nFiled by person@hub on hub, "
         ),
         "{}",
         o.stdout
@@ -490,7 +496,7 @@ fn e2e_friction_task_history() {
 
     let o = h.run(&["history", "--failed"]).ok("history --failed");
     assert!(
-        o.stdout.contains("  3 friction add 'logs cannot show just one turn' --kind missing  # not filed: it looks like #1"),
+        o.stdout.contains("  3 friction add 'logs cannot show just one turn' --kind missing  # not filed: it looks like hub-t1"),
         "{}",
         o.stdout
     );

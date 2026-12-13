@@ -32,6 +32,9 @@ mod rpc;
 mod slash;
 mod status;
 mod submit;
+mod task_outbox;
+#[cfg(test)]
+mod task_outbox_test;
 mod tasks;
 #[cfg(test)]
 mod tasks_test;

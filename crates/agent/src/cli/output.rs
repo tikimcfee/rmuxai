@@ -390,6 +390,10 @@ pub fn unknown_command(cmd: &Cmd, name: &str) -> anyhow::Error {
             }
             _ => {}
         }
+    } else if cmd.path_below_root() == "friction" && name == "accept" {
+        return anyhow::anyhow!(
+            "unknown command \"accept\" for \"agent friction\": friction accept was removed; use agent task claim ID"
+        );
     }
     let mut msg = format!(
         "unknown command {} for {}",

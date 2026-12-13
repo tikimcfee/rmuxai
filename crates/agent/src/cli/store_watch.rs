@@ -2151,7 +2151,10 @@ mod tests {
     use std::sync::{Arc, Condvar, Mutex, mpsc};
     use std::time::{Duration, Instant};
 
-    use agent_store::{CommandRecord, Friction, Store, StoreSeqReader, StoreWriteBarrier, Time};
+    use agent_store::task_items::NewTaskItem;
+    use agent_store::{
+        CommandRecord, OutboxVoteInput, Store, StoreSeqReader, StoreWriteBarrier, Time,
+    };
 
     use super::{StoreBackstopStatus, StoreFileWatcher, read_bus_snapshot, wal_path_for};
 
@@ -2184,19 +2187,19 @@ mod tests {
         label
     }
 
-    fn add_friction(store: &Store, uid: &str) {
-        let mut f = Friction {
-            uid: uid.into(),
-            host: "workstation".into(),
-            filed_by: "worker".into(),
-            summary: format!("item-{uid}"),
-            kind: "bug".into(),
-            status: "open".into(),
-            created_at: Time::now(),
-            updated_at: Time::now(),
-            ..Default::default()
-        };
-        store.add_friction(&mut f).unwrap();
+    fn add_report(store: &Store, tag: &str) {
+        store
+            .create_task_item(
+                "workstation",
+                &NewTaskItem {
+                    kind: "report".into(),
+                    title: format!("item-{tag}"),
+                    created_by: "worker".into(),
+                    origin_host: "workstation".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
     }
 
     #[test]
@@ -2239,7 +2242,7 @@ mod tests {
 
         let store = Store::open(&db_path).unwrap();
         for i in 0..8 {
-            add_friction(&store, &format!("seed-{i}"));
+            add_report(&store, &format!("seed-{i}"));
         }
 
         let wake_count = Arc::new((Mutex::new(0usize), Condvar::new()));
@@ -2290,7 +2293,7 @@ mod tests {
             store.wal_checkpoint("PASSIVE").unwrap();
             std::fs::metadata(&wal_path).unwrap().len()
         };
-        add_friction(&store, "inplace-1");
+        add_report(&store, "inplace-1");
         let wal_size_after = std::fs::metadata(&wal_path).unwrap().len();
         assert_eq!(
             wal_size_before, wal_size_after,
@@ -2314,7 +2317,7 @@ mod tests {
         }
         let calls_before = *wake_count.0.lock().unwrap();
         let reopened = Store::open(&db_path).unwrap();
-        add_friction(&reopened, "after-recreate");
+        add_report(&reopened, "after-recreate");
         assert!(
             wait_counter(&wake_count, calls_before + 1) > calls_before,
             "watcher must wake after -wal unlink and recreate"
@@ -2326,7 +2329,7 @@ mod tests {
         );
 
         // 3. Subsequent write on the newly created `-wal` inode must ALSO wake.
-        add_friction(&reopened, "second-after-recreate");
+        add_report(&reopened, "second-after-recreate");
         assert_eq!(
             host_ver.wait_ver(4, WAIT),
             4,
@@ -2368,7 +2371,7 @@ mod tests {
         .unwrap();
 
         // 1. Write via the real target file -> watcher watching canonical target wakes!
-        add_friction(&store, "via-symlink");
+        add_report(&store, "via-symlink");
         assert_eq!(
             host_ver.wait_ver(2, WAIT),
             2,
@@ -2380,7 +2383,7 @@ mod tests {
         {
             let alt = Store::open(&alt_db).unwrap();
             for i in 0..5 {
-                add_friction(&alt, &format!("restored-{i}"));
+                add_report(&alt, &format!("restored-{i}"));
             }
         }
         drop(store);
@@ -2532,22 +2535,28 @@ mod tests {
         let t2 = std::thread::spawn(move || {
             let s = Store::open(&db_t2).unwrap();
             for i in 0..25 {
-                let mut f = Friction {
-                    uid: format!("conc-fr-{i}"),
-                    host: "local".into(),
-                    filed_by: "worker".into(),
-                    summary: format!("conc friction {i}"),
-                    kind: "bug".into(),
-                    status: "open".into(),
-                    created_at: Time::now(),
-                    updated_at: Time::now(),
-                    ..Default::default()
-                };
-                s.add_friction(&mut f).unwrap();
-                f.status = "accepted".into();
-                f.accepted_by = "worker".into();
-                s.update_friction(&f)
-                    .unwrap_or_else(|e| panic!("update_friction {i} failed under watcher: {e:#}"));
+                let row = s
+                    .create_task_item(
+                        "local",
+                        &NewTaskItem {
+                            kind: "report".into(),
+                            title: format!("conc report {i}"),
+                            created_by: "worker".into(),
+                            origin_host: "local".into(),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap_or_else(|e| panic!("create_task_item {i} failed under watcher: {e:#}"));
+                s.record_report_vote(&OutboxVoteInput {
+                    target_id: row.id.clone(),
+                    voter: "worker@local".into(),
+                    note: String::new(),
+                    error_signature: String::new(),
+                    expected_version: None,
+                    idem_key: None,
+                    created_at: Some(Time::now()),
+                })
+                .unwrap_or_else(|e| panic!("record_report_vote {i} failed under watcher: {e:#}"));
                 let mut rec = CommandRecord {
                     started_at: Time::now(),
                     duration_ms: 1,
@@ -2708,18 +2717,18 @@ mod tests {
         assert!(!watcher.is_barrier_pending());
         assert!(status.is_running());
 
-        // 2. Now simulate a timed-out barrier during a TRACKED `friction` write,
-        //    then COMMIT the friction write: the commit's OS event observes the
+        // 2. Now simulate a timed-out barrier during a TRACKED `task_items` write,
+        //    then COMMIT the report write: the commit's OS event observes the
         //    new seq, clears `barrier_pending` + degraded status, and emits
-        //    exact `Changed("friction")`!
+        //    exact `Changed("tasks")`!
         fail_next.store(true, Ordering::SeqCst);
         spill.execute_batch("BEGIN IMMEDIATE;").unwrap();
         for i in 0..10 {
             spill
                 .execute(
-                    "INSERT INTO friction (uid, host, filed_by, parent, cwd, build, created_at, updated_at, kind, summary, detail, command, status) \
-                     VALUES (?1, 'local', 'w', '', '/tmp', '', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'bug', 'spilled', ?2, '', 'open')",
-                    rusqlite::params![format!("spill-f-{i}"), big],
+                    "INSERT INTO task_items (id, title, body, state, kind, created_by, created_at, updated_at, version) \
+                     VALUES (?1, 'spilled', ?2, 'open', 'report', 'w', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1)",
+                    rusqlite::params![format!("local-t{}", 100 + i), big],
                 )
                 .unwrap();
         }
@@ -2738,7 +2747,7 @@ mod tests {
         let e2 = ev_rx.recv_timeout(WAIT).unwrap();
         assert!(matches!(
             e2.event,
-            agent_wire::KindedEvent::Changed(ref c) if c.what == agent_bus::CHANGED_FRICTION
+            agent_wire::KindedEvent::Changed(ref c) if c.what == agent_bus::CHANGED_TASKS
         ));
         wait_status(
             &status,
@@ -2799,7 +2808,7 @@ mod tests {
         // Commit a row while the fake pipe (not watching the dir) is active, then
         // inject `IN_Q_OVERFLOW`. The loop MUST re-arm a real inotify watch on
         // `dir` and wake the funnel to catch the commit!
-        add_friction(&store, "during-overflow");
+        add_report(&store, "during-overflow");
         let ev = libc::inotify_event {
             wd: -1,
             mask: libc::IN_Q_OVERFLOW,
@@ -2823,7 +2832,7 @@ mod tests {
         );
 
         // Now verify the freshly re-armed REAL inotify watch catches a new commit!
-        add_friction(&store, "after-overflow-rearm");
+        add_report(&store, "after-overflow-rearm");
         assert_eq!(
             host_ver.wait_ver(3, WAIT),
             3,

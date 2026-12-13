@@ -1,10 +1,12 @@
 //! Tests of `agent dream` (docs/DREAMING.md; no Go file).
 use std::time::Duration;
 
+use agent_store::task_items::{NewTaskItem, TaskItemRow};
 use agent_store::{
-    DREAM_ABANDONED, DREAM_COMMITTED, DreamItem, FRICTION_OPEN, Friction, StateEntry, Time,
+    DREAM_ABANDONED, DREAM_COMMITTED, DreamItem, OutboxVoteInput, StateEntry, Time,
 };
 
+use crate::cli::bus_identity::{BusSettings, save_bus_settings};
 use crate::cli::logs::logs_test::write_test_file;
 use crate::cli::sessions::sessions_test::{claude_transcript, setup_sessions};
 use crate::cli::testenv::TestEnv;
@@ -20,27 +22,46 @@ fn run_err(env: &mut TestEnv, words: &[&str]) -> String {
     format!("{:#}", res.expect_err(&format!("{words:?} succeeded")))
 }
 
-fn file_friction(env: &TestEnv, uid: &str, summary: &str) -> Friction {
-    let now = Time::now();
-    let mut f = Friction {
-        uid: uid.into(),
-        host: "local".into(),
-        filed_by: "user".into(),
-        created_at: now,
-        updated_at: now,
-        kind: "bug".into(),
-        summary: summary.into(),
-        status: FRICTION_OPEN.into(),
-        ..Default::default()
-    };
-    env.store().add_friction(&mut f).unwrap();
-    f
+fn enable_local_task_store(env: &mut TestEnv) {
+    env.no_bus();
+    std::fs::create_dir_all(env.ctx.cfg().bus_dir()).unwrap();
+    save_bus_settings(
+        &env.ctx,
+        &BusSettings {
+            listen: "127.0.0.1:7422".into(),
+            remote_ops: agent_bus::DEFAULT_REMOTE_OPS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            task_store: None,
+            non_agent_namespaces: None,
+        },
+    )
+    .unwrap();
+}
+
+fn file_report(env: &TestEnv, summary: &str) -> TaskItemRow {
+    env.store()
+        .create_task_item(
+            "local",
+            &NewTaskItem {
+                title: summary.into(),
+                body: "Kind: bug".into(),
+                source: "rmuxai".into(),
+                created_by: "person@local".into(),
+                kind: "report".into(),
+                origin_host: "local".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap()
 }
 
 #[test]
 fn dream_gather_run_list_and_show() {
     crate::require_termd!();
     let (mut env, home) = setup_sessions();
+    enable_local_task_store(&mut env);
     // A finished session with a memory directory beside it, in a project
     // directory; another out of scope; another from before the floor.
     let shop = env.dir.path().join("shop");
@@ -73,7 +94,7 @@ fn dream_gather_run_list_and_show() {
     );
     std::fs::create_dir_all(&memory).unwrap();
     write_test_file(&format!("{memory}/MEMORY.md"), "- [a](a.md) — a\n");
-    file_friction(&env, "local-1", "wait misses a turn");
+    let r1 = file_report(&env, "wait misses a turn");
 
     // Nothing is in scope yet: gather finds nothing, run starts nothing.
     let none = "Nothing is in scope for dreaming. agent dream scope add <dir> adds a project directory: sessions run in it or below it are reviewed, with their memory and commits.\n";
@@ -282,9 +303,17 @@ fn dream_gather_run_list_and_show() {
         out,
         "Nothing for a dream over the machine (global): no project dream has committed, and no friction, root session or handoff changed since the last global dream.\n"
     );
-    let mut f = env.store().get_friction(1).unwrap().unwrap();
-    f.updated_at = Time::now();
-    env.store().update_friction(&f).unwrap();
+    env.store()
+        .record_report_vote(&OutboxVoteInput {
+            target_id: r1.id.clone(),
+            voter: "lead@local".into(),
+            note: "hit again".into(),
+            error_signature: String::new(),
+            expected_version: None,
+            idem_key: None,
+            created_at: None,
+        })
+        .unwrap();
     let out = run(&mut env, &["dream", "gather", "--global"]);
     assert!(out.contains("1 friction entry"), "{out}");
     assert!(!out.contains("project dream"), "{out}");
@@ -306,6 +335,7 @@ fn dream_gather_run_list_and_show() {
 fn dream_verbs_act_on_the_callers_open_dream() {
     crate::require_termd!();
     let mut env = TestEnv::with_termd_private();
+    enable_local_task_store(&mut env);
     env.ctx.set_caller_chain(|| Ok(Vec::new()));
 
     let err = run_err(&mut env, &["dream", "note", "hello"]);
@@ -316,16 +346,13 @@ fn dream_verbs_act_on_the_callers_open_dream() {
         "{err}"
     );
 
-    let a = file_friction(
-        &env,
-        "local-1",
-        "wait --next misses a turn that ended before it began",
-    );
-    let b = file_friction(&env, "local-2", "the next wait misses an early turn");
-    let d = env
-        .store()
-        .open_dream("local", &[], |id| format!("dream-{id}"))
+    let a = file_report(&env, "wait --next misses a turn that ended before it began");
+    let b = file_report(&env, "the next wait misses an early turn");
+    // In C0 before lane A enables open->done, tasks_done requires active/in_progress.
+    env.store()
+        .claim_task_item(&b.id, "dream-1@local", "local", "dream-1", "", false, true, None, "dream-1@local")
         .unwrap();
+    let d = env.store().open_dream("local", &[], |id| format!("dream-{id}")).unwrap();
     env.store()
         .create_agent(&agent_store::Agent {
             name: d.agent.clone(),
@@ -356,71 +383,23 @@ fn dream_verbs_act_on_the_callers_open_dream() {
         "Noted in dream #1's diary.\n"
     );
 
-    let out = run(
-        &mut env,
-        &[
-            "dream",
-            "friction",
-            "accept",
-            &a.id.to_string(),
-            "--note",
-            "real",
-        ],
-    );
-    assert!(out.starts_with("Accepted friction #1"), "{out}");
-    assert_eq!(
-        env.store().get_friction(a.id).unwrap().unwrap().accepted_by,
-        "dream-1"
-    );
-    let out = run(
-        &mut env,
-        &[
-            "dream",
-            "friction",
-            "dup",
-            &b.id.to_string(),
-            &a.id.to_string(),
-        ],
-    );
-    assert!(
-        out.starts_with("Closed friction #2 as a duplicate of #1"),
-        "{out}"
-    );
+    let out = run(&mut env, &["dream", "friction", "dup", &b.id, &a.id]);
+    assert!(out.starts_with(&format!("Closed report {} as a duplicate of {}", b.id, a.id)), "{out}");
 
-    let out = run(
-        &mut env,
-        &[
-            "dream",
-            "limitation",
-            "wait --next misses a turn that ended before it began",
-        ],
-    );
-    assert!(out.starts_with("Not filed: it looks like #1"), "{out}");
-    let out = run(
-        &mut env,
-        &[
-            "dream",
-            "limitation",
-            "the digest can't show subagent transcripts",
-        ],
-    );
-    assert_eq!(out, "Filed friction #3 (other).\n");
-    let filed = env.store().get_friction(3).unwrap().unwrap();
-    assert_eq!(
-        (filed.kind.as_str(), filed.filed_by.as_str()),
-        ("other", "dream-1")
-    );
-    assert!(
-        filed.detail.contains("Filed by dream #1 (dream-1)."),
-        "{}",
-        filed.detail
-    );
+    let out = run(&mut env, &["dream", "limitation", "wait --next misses a turn that ended before it began"]);
+    assert!(out.starts_with(&format!("Not filed: it looks like {}", a.id)), "{out}");
+    let out = run(&mut env, &["dream", "limitation", "the digest can't show subagent transcripts"]);
+    assert_eq!(out, "Filed report local-t3 (other).\n");
+    let filed = env.store().get_task_item("local-t3").unwrap().unwrap();
+    assert_eq!(filed.kind, "report");
+    assert_eq!(filed.created_by, "dream-1@local");
+    assert!(filed.body.contains("Filed by dream #1 (dream-1)."), "{}", filed.body);
 
     // What the dream triaged is recorded as it left it.
     let items = env.store().dream_items(d.id).unwrap();
     let mut keys: Vec<&str> = items.iter().map(|i| i.key.as_str()).collect();
     keys.sort();
-    let mut want = vec!["local-1", "local-2", filed.uid.as_str()];
+    let mut want = vec![a.id.as_str(), b.id.as_str(), filed.id.as_str()];
     want.sort();
     assert_eq!(keys, want);
 
@@ -431,20 +410,12 @@ fn dream_verbs_act_on_the_callers_open_dream() {
     let got = env.store().get_dream(d.id).unwrap().unwrap();
     assert_eq!(got.status, DREAM_COMMITTED);
     assert!(got.diary.ends_with(" read 3 sessions"), "{}", got.diary);
-    let a_now = env.store().get_friction(a.id).unwrap().unwrap();
+    let a_now = env.store().get_task_item(&a.id).unwrap().unwrap();
     assert!(
         env.store()
-            .is_reviewed(
-                "friction",
-                &a_now.uid,
-                &format!(
-                    "{}+{}",
-                    a_now.updated_at.utc().format_rfc3339_nano(),
-                    a_now.votes
-                )
-            )
+            .is_reviewed("friction", &a_now.id, &format!("{}+0", a_now.updated_at.utc().format_rfc3339_nano()))
             .unwrap(),
-        "the accepted entry is reviewed as the dream left it"
+        "the triaged report is reviewed as the dream left it"
     );
 
     let err = run_err(&mut env, &["dream", "note", "late"]);
@@ -557,6 +528,7 @@ fn dream_commit_guards_memory_and_its_citations() {
 fn dream_gather_carries_evidence() {
     crate::require_termd!();
     let (mut env, home) = setup_sessions();
+    enable_local_task_store(&mut env);
     let shop = env.dir.path().join("shop");
     std::fs::create_dir_all(&shop).unwrap();
     let shop = shop.to_string_lossy().into_owned();
@@ -737,6 +709,7 @@ fn dream_roster_note_cites_only_the_dreams_sessions() {
 fn dream_scope_maps_removed_worktrees_to_their_repo() {
     crate::require_termd!();
     let (mut env, home) = setup_sessions();
+    enable_local_task_store(&mut env);
     let shop = env.dir.path().join("shop");
     std::fs::create_dir_all(&shop).unwrap();
     let shop = shop.to_string_lossy().into_owned();
@@ -797,6 +770,7 @@ fn dream_scope_maps_removed_worktrees_to_their_repo() {
 fn a_run_picks_the_project_whose_last_dream_is_oldest() {
     crate::require_termd!();
     let (mut env, home) = setup_sessions();
+    enable_local_task_store(&mut env);
     let mut dirs = Vec::new();
     for name in ["alpha", "beta"] {
         let d = env.dir.path().join(name);
@@ -1294,6 +1268,7 @@ fn a_skip_proposal_waits_for_a_person() {
 fn a_roots_project_owns_its_removed_worktrees_by_name() {
     crate::require_termd!();
     let (mut env, home) = setup_sessions();
+    enable_local_task_store(&mut env);
     let root = env.dir.path().join("dev");
     std::fs::create_dir_all(root.join("shop")).unwrap();
     std::fs::create_dir_all(root.join("shopping")).unwrap();

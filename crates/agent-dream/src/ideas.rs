@@ -16,8 +16,6 @@ pub const OP_PUT: &str = "put";
 pub const OP_REMOVE: &str = "remove";
 /// A friction triage's ops, as `agent dream friction` names them.
 pub const OP_DUP: &str = "dup";
-pub const OP_LINK: &str = "link";
-pub const OP_ACCEPT: &str = "accept";
 
 /// A synthesis idea as the generator writes it (the `--from` file of
 /// `agent dream idea`), before it is checked.
@@ -38,7 +36,7 @@ pub struct SynthesisIn {
     pub why: Option<String>,
     // A friction triage.
     #[serde(default)]
-    pub id: Option<i64>,
+    pub id: Option<serde_json::Value>,
     #[serde(default)]
     pub other: Option<serde_json::Value>,
     #[serde(default)]
@@ -67,7 +65,7 @@ pub enum Synthesis {
     },
     Friction {
         op: String,
-        id: i64,
+        id: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         other: String,
         note: String,
@@ -91,9 +89,9 @@ impl Synthesis {
                 format!("memory {op} {}/{file}", dir.trim_end_matches('/'))
             }
             Synthesis::Friction { op, id, other, .. } if other.is_empty() => {
-                format!("friction {op} #{id}")
+                format!("friction {op} {id}")
             }
-            Synthesis::Friction { op, id, other, .. } => format!("friction {op} #{id} {other}"),
+            Synthesis::Friction { op, id, other, .. } => format!("friction {op} {id} {other}"),
         }
     }
 }
@@ -182,7 +180,7 @@ pub fn check_synthesis(raw: SynthesisIn, content: Option<String>) -> Result<Synt
                 citations,
             })
         }
-        OP_DUP | OP_LINK | OP_ACCEPT => {
+        OP_DUP => {
             none_of(
                 &[
                     ("\"dir\"", raw.dir.is_some()),
@@ -193,29 +191,26 @@ pub fn check_synthesis(raw: SynthesisIn, content: Option<String>) -> Result<Synt
                 ],
                 &op,
             )?;
-            let Some(id) = raw.id.filter(|id| *id > 0) else {
-                bail!("a {op} idea needs \"id\", a friction entry's number");
+            let id = match &raw.id {
+                Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+                Some(serde_json::Value::Number(n)) if n.as_i64().is_some_and(|v| v > 0) => {
+                    n.to_string()
+                }
+                _ => bail!("a {op} idea needs \"id\", a friction report id"),
             };
             let other = match &raw.other {
                 None => String::new(),
                 Some(serde_json::Value::String(s)) => s.trim().to_string(),
-                Some(serde_json::Value::Number(n)) => n.to_string(),
-                Some(v) => bail!("\"other\" is {v}: a friction entry's number, or id@host"),
+                Some(serde_json::Value::Number(n)) if n.as_i64().is_some_and(|v| v > 0) => {
+                    n.to_string()
+                }
+                Some(v) => bail!("\"other\" is {v}: a friction report id"),
             };
-            match op.as_str() {
-                OP_ACCEPT if !other.is_empty() => bail!("an accept idea takes no \"other\""),
-                OP_DUP if !other.parse::<i64>().is_ok_and(|o| o > 0) => {
-                    bail!("a dup idea needs \"other\", the original entry's number on this host")
-                }
-                OP_DUP if other == id.to_string() => bail!("an entry isn't a duplicate of itself"),
-                OP_LINK
-                    if other
-                        .split_once('@')
-                        .is_none_or(|(i, h)| i.is_empty() || h.is_empty()) =>
-                {
-                    bail!("a link idea needs \"other\", the entry on another host as id@host")
-                }
-                _ => {}
+            if other.is_empty() {
+                bail!("a dup idea needs \"other\", the original report's id");
+            }
+            if other == id {
+                bail!("an entry isn't a duplicate of itself");
             }
             let note = need(&raw.note, "note", &op)?;
             Ok(Synthesis::Friction {
@@ -226,8 +221,8 @@ pub fn check_synthesis(raw: SynthesisIn, content: Option<String>) -> Result<Synt
                 citations,
             })
         }
-        "" => bail!("an idea needs \"op\": put, remove, dup, link or accept"),
-        _ => bail!("{op:?} is no idea op: put, remove, dup, link or accept"),
+        "" => bail!("an idea needs \"op\": put, remove or dup"),
+        _ => bail!("{op:?} is no idea op: put, remove or dup"),
     }
 }
 

@@ -25,14 +25,8 @@
 //! - Session reports, every session's last hook report (the global hook):
 //!   `record_session_report`, `session_reports`.
 //! - Command log: `log_command`, `list_commands` (newest first).
-//! - Friction box: `add_friction`, `get_friction` (None if none),
-//!   `list_friction` (most votes, then newest, first), `last_friction_id`
-//!   (0 if none), `update_friction`, `add_friction_vote`,
-//!   `list_friction_votes` (oldest first), `add_friction_link` (or update the
-//!   existing one), `list_friction_links` (0: every link),
-//!   `update_friction_link`, `delete_friction_link`.
 //! - `rename_host` rewrites references to another host renamed from old to
-//!   new: agents' spawned_by and friction links.
+//!   new: agents' spawned_by and their runs' parent.
 //! - Lifecycle: `close`.
 
 /// The Go name of the store.

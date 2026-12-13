@@ -1,34 +1,28 @@
-List shows friction entries, one line each: id, status (unless open), kind,
-votes, age, who filed it, and the summary. Most votes first, then newest.
-By default it lists open and accepted entries.
+List shows friction reports (kind=report) from the hub task store, one line
+each: id, state (unless all open), host, age, who filed it, and the summary.
+By default it lists non-terminal reports; --all includes closed ones.
 
-An entry linked to the same problem on another host ends with the links,
-checked over the bus: [= #34@workstation], and a stale one is flagged, e.g.
-[= #34@workstation !out of step] (agent friction show says what to run).
-
---status takes open, accepted, resolved, wontfix, duplicate, or all, or
-several separated by commas.
-
---host lists another host's entries, read over the bus, with the same
-filters; their links are what that host records, not checked from here.
-A host whose agent predates it says so.
+--host filters reports by the host they were filed from (origin_host).
+--status takes open, active, blocked, done, cancelled, resolved, wontfix,
+duplicate, all, or several separated by commas.
 
 Usage:
   agent friction list [flags]
 
 Examples:
   agent friction list
-  agent friction list --status all --kind help
+  agent friction list --all --kind help
   agent friction list --by lead --json
   agent friction list --host laptop-2
 
 Flags:
-      --by string       Only entries filed by this agent ("user" for people)
+      --all             Include closed reports (done and cancelled)
+      --by string       Only reports filed by this agent ("user" for people)
   -h, --help            help for list
-      --host string     List another host's entries, over the bus
+      --host string     Only reports filed from this host (origin_host)
       --json            Print as JSON
       --kind string     Only this kind
-      --status string   open, accepted, resolved, wontfix, duplicate, all; comma-separated (default: list open,accepted; export all)
+      --status string   open, active, blocked, done, cancelled, resolved, wontfix, duplicate, all; comma-separated
 
 Global Flags:
       --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)

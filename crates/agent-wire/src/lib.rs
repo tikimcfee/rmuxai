@@ -52,19 +52,19 @@ pub use events::{
 pub use fleet::{
     AgentRow, Backup, ClaudeLimits, DEFAULT_HISTORY, DEFAULT_STALE_DAYS, DEFAULT_VIEW_SESSIONS,
     DEFAULT_VIEW_USAGE_BUDGET_MS, DEPARTED_LIMIT, DataReport, ExtraUsage, FleetAgent, FleetFinding,
-    FleetFriction, FleetHandoff, FleetHost, FleetJob, FleetLongSession, FleetReport, FleetRequest,
-    FleetView, Footprint, FrictionRow, HistoryRow, HostView, Limit, LlmUsage, ManageRequest,
-    ManageView, ManageViewRequest, MoneyUsage, OP_VIEW, QuotaBar, QuotaBars, SNAPSHOT_PATH,
-    SessionRow, SessionState, Slice, TaskArtifactRow, TaskDepRow, TaskDetail, TaskInstallRow,
-    TaskNoteRow, TaskRefRow, TaskRegisteredCheckRow, TaskRow, Tokens, Usage, canonical_slices,
-    host_slices, is_all_host_slices, is_all_slices, parse_slices,
+    FleetFriction, FleetHandoff, FleetHost, FleetJob, FleetLongSession, FleetOutbox, FleetReport,
+    FleetRequest, FleetView, Footprint, FrictionRow, HistoryRow, HostView, Limit, LlmUsage,
+    ManageRequest, ManageView, ManageViewRequest, MoneyUsage, OP_VIEW, QuotaBar, QuotaBars,
+    SNAPSHOT_PATH, SessionRow, SessionState, Slice, TaskArtifactRow, TaskDepRow, TaskDetail,
+    TaskInstallRow, TaskNoteRow, TaskRefRow, TaskRegisteredCheckRow, TaskRow, Tokens, Usage,
+    canonical_slices, host_slices, is_all_host_slices, is_all_slices, parse_slices,
 };
 pub use local_ops::{
     FrictionPeerOutcome, FrictionPeerResult, FrictionResolveRequest, FrictionResolveResponse,
     ManageBackupRequest, ManageBackupResponse, ManagePruneRequest, ManagePruneResponse,
     ManageTrackRequest, ManageTrackResponse, ManageUntrackRequest, ManageUntrackResponse,
     OP_FRICTION_RESOLVE, OP_MANAGE_BACKUP, OP_MANAGE_PRUNE, OP_MANAGE_TRACK, OP_MANAGE_UNTRACK,
-    OP_PRACTICE_EDIT, OP_PRACTICE_PROPOSAL_ANSWER, OP_PRACTICE_PROPOSE,
+    OP_OUTBOX_APPENDED, OP_PRACTICE_EDIT, OP_PRACTICE_PROPOSAL_ANSWER, OP_PRACTICE_PROPOSE,
 };
 pub use practice_view::{
     ChangelogEntry, FrictionCite, PROPOSAL_ACTION_ACCEPT, PROPOSAL_ACTION_COMMENT,
