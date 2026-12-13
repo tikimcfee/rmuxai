@@ -378,6 +378,19 @@ pub fn root_args(cmd: &Cmd, _m: &ArgMatches, args: &[String]) -> anyhow::Result<
 /// The error for a word that isn't one of cmd's subcommands: close ones if any,
 /// and where to see them all.
 pub fn unknown_command(cmd: &Cmd, name: &str) -> anyhow::Error {
+    if !cmd.has_parent() {
+        match name {
+            "decide" => {
+                return anyhow::anyhow!(
+                    "agent decide was removed: record the call in your task note or handoff, citing the person's message number"
+                );
+            }
+            "findings" => {
+                return anyhow::anyhow!("findings are reports now: agent friction list");
+            }
+            _ => {}
+        }
+    }
     let mut msg = format!(
         "unknown command {} for {}",
         go_quote(name),

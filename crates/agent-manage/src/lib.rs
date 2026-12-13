@@ -14,14 +14,14 @@ pub use agent_base::util::{
 };
 pub use agent_wire::{
     AgentRow, Backup, ChangelogEntry, DEFAULT_HISTORY, DEFAULT_STALE_DAYS, DEFAULT_VIEW_SESSIONS,
-    DEFAULT_VIEW_USAGE_BUDGET_MS, DEPARTED_LIMIT, DataReport, DecisionDetail, DecisionNoteRow,
-    DecisionOptionRow, DecisionRow, Footprint, FrictionCite, FrictionRow, HistoryRow, HostView,
-    LlmUsage, MESSAGE_LINES_KEPT, ManageRequest as Request, ManageView as View, ManageViewRequest,
-    MessageLine, OP_VIEW, PracticeBaseline, PracticeItem, PracticeProposal, PracticeRubbing,
-    PracticeView, ProposalNote, RenderedSet, RosterPickDefault, RosterView, RosterViewEntry,
-    SessionRow, SessionState, Slice, SpawnDefault, StoreCommit, TaskArtifactRow, TaskDepRow,
-    TaskDetail, TaskInstallRow, TaskNoteRow, TaskRefRow, TaskRegisteredCheckRow, TaskRow, Time,
-    Tokens, Usage, canonical_slices, host_slices, is_all_host_slices, is_all_slices, parse_slices,
+    DEFAULT_VIEW_USAGE_BUDGET_MS, DEPARTED_LIMIT, DataReport, Footprint, FrictionCite, FrictionRow,
+    HistoryRow, HostView, LlmUsage, MESSAGE_LINES_KEPT, ManageRequest as Request,
+    ManageView as View, ManageViewRequest, MessageLine, OP_VIEW, PracticeBaseline, PracticeItem,
+    PracticeProposal, PracticeRubbing, PracticeView, ProposalNote, RenderedSet, RosterPickDefault,
+    RosterView, RosterViewEntry, SessionRow, SessionState, Slice, SpawnDefault, StoreCommit,
+    TaskArtifactRow, TaskDepRow, TaskDetail, TaskInstallRow, TaskNoteRow, TaskRefRow,
+    TaskRegisteredCheckRow, TaskRow, Time, Tokens, Usage, canonical_slices, host_slices,
+    is_all_host_slices, is_all_slices, parse_slices,
 };
 
 pub mod llm_usage;
@@ -191,7 +191,14 @@ mod tests {
         assert!(h.sessions.is_empty() && h.data.tables.is_empty() && h.slices.is_empty());
         assert!(h.messages.is_empty());
         let r: Request = serde_json::from_str("{}").unwrap();
-        assert_eq!(r, Request::default());
+        assert_eq!(r.schema, 0, "empty wire request decodes as pre-v3 schema 0");
+        assert_eq!(
+            r,
+            Request {
+                schema: 0,
+                ..Request::default()
+            }
+        );
         assert_eq!(r.history, DEFAULT_HISTORY);
         assert_eq!(r.stale_days, DEFAULT_STALE_DAYS);
         assert!(r.only.is_empty() && r.wants(Slice::Agents) && r.wants(Slice::Usage));
@@ -409,15 +416,14 @@ mod tests {
     }
 
     #[test]
-    fn task_and_decision_rows_and_details_round_trip() {
+    fn task_rows_and_details_round_trip() {
         let task = TaskRow {
             id: "hub-t17".into(),
-            title: "Tasks and decisions in shared model".into(),
+            title: "Tasks in shared model".into(),
             body: "Wire View, Model, pages, offers".into(),
-            state: "in_progress".into(),
+            state: "active".into(),
             prev_state: String::new(),
             blocked_reason: String::new(),
-            blocked_by_decision: false,
             parent_id: "hub-t1".into(),
             source: "rmuxai".into(),
             target_hosts: vec!["hub".into(), "laptop".into()],
@@ -428,33 +434,13 @@ mod tests {
             created_at: "2026-12-04T10:00:00Z".into(),
             updated_at: "2026-12-04T11:00:00Z".into(),
             version: 3,
+            kind: "task".into(),
+            resolution: String::new(),
+            outcome: String::new(),
+            check_rev: "abc1234".into(),
+            landed_rev: String::new(),
+            origin_host: String::new(),
             ..TaskRow::default()
-        };
-        let dec = DecisionRow {
-            id: "hub-d4".into(),
-            item_id: "hub-t17".into(),
-            kind: "design".into(),
-            blocking: true,
-            question: "Ship Tasks page first?".into(),
-            options: vec![
-                DecisionOptionRow {
-                    key: "A".into(),
-                    label: "Yes".into(),
-                    detail: "Include both tabs".into(),
-                },
-                DecisionOptionRow {
-                    key: "B".into(),
-                    label: "No".into(),
-                    detail: String::new(),
-                },
-            ],
-            recommendation: "A".into(),
-            needs: "relay".into(),
-            asked_by: "worker@hub".into(),
-            asked_at: "2026-12-04T10:30:00Z".into(),
-            status: "open".into(),
-            note_count: 1,
-            ..DecisionRow::default()
         };
         let td = TaskDetail {
             item: task.clone(),
@@ -473,7 +459,6 @@ mod tests {
                 depends_on: "hub-t6".into(),
                 created_at: "2026-12-04T10:00:00Z".into(),
             }],
-            decisions: vec![dec.clone()],
             notes: vec![TaskNoteRow {
                 id: 5,
                 item_id: "hub-t17".into(),
@@ -488,32 +473,15 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&td).unwrap()).unwrap();
         assert_eq!(td_back, td);
 
-        let dd = DecisionDetail {
-            decision: dec.clone(),
-            notes: vec![DecisionNoteRow {
-                id: 2,
-                decision_id: "hub-d4".into(),
-                author: "lead@hub".into(),
-                host: "hub".into(),
-                body: "checking with operator".into(),
-                created_at: "2026-12-04T10:40:00Z".into(),
-            }],
-            shared_msg_decisions: vec![],
-        };
-        let dd_back: DecisionDetail =
-            serde_json::from_str(&serde_json::to_string(&dd).unwrap()).unwrap();
-        assert_eq!(dd_back, dd);
-
         let view = View {
             at: "2026-12-04T12:00:00Z".into(),
             host: "hub".into(),
             hosts: vec![],
             tasks_host: "hub".into(),
             tasks_error: String::new(),
-            decisions_error: "decisions store timeout".into(),
+            decisions_error: "decisions were removed in schema v3".into(),
             stage_display: Some(true),
             tasks: vec![task],
-            decisions: vec![dec],
         };
         let v_back: View = serde_json::from_str(&serde_json::to_string(&view).unwrap()).unwrap();
         assert_eq!(v_back, view);
@@ -521,7 +489,7 @@ mod tests {
         let old_view: View =
             serde_json::from_str(r#"{"at":"2026-12-04T12:00:00Z","host":"hub","hosts":[]}"#)
                 .unwrap();
-        assert!(old_view.tasks.is_empty() && old_view.decisions.is_empty());
+        assert!(old_view.tasks.is_empty());
         assert_eq!(old_view.tasks_host, "");
         assert_eq!(old_view.decisions_error, "");
         assert_eq!(old_view.stage_display, None);

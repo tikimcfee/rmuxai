@@ -1368,8 +1368,7 @@ impl Ctx {
     }
 
     /// Whether a person runs this command: the one check behind everything
-    /// only a person may do (`send --force`, a direct `decide answer` and
-    /// `set-needs`, `--refresh`). Stdin is a terminal, the walk finished and
+    /// only a person may do (`send --force`, `--refresh`). Stdin is a terminal, the walk finished and
     /// found no agent (caller_walk is Silent: not under an agent's pane, by
     /// cgroup or ancestry, nor in a Claude Code background session), and no
     /// agent or AI CLI environment is set (AGENT_NAME, AI_AGENT, CLAUDECODE:

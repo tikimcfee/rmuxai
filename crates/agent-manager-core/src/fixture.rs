@@ -8,9 +8,9 @@ use std::collections::BTreeMap;
 
 use agent_manage::llm_usage::{ClaudeLimits, ExtraUsage, Limit, MoneyUsage, QuotaBar, QuotaBars};
 use agent_manage::{
-    AgentRow, Backup, DataReport, DecisionOptionRow, DecisionRow, Footprint, FrictionRow,
-    HistoryRow, HostView, LlmUsage, MessageLine, RosterPickDefault, RosterView, RosterViewEntry,
-    SessionRow, SessionState, Slice, SpawnDefault, TaskRow, Time, Tokens, Usage, View,
+    AgentRow, Backup, DataReport, Footprint, FrictionRow, HistoryRow, HostView, LlmUsage,
+    MessageLine, RosterPickDefault, RosterView, RosterViewEntry, SessionRow, SessionState, Slice,
+    SpawnDefault, TaskRow, Time, Tokens, Usage, View,
 };
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 
@@ -798,8 +798,8 @@ pub fn view(now: DateTime<Utc>) -> View {
         },
         TaskRow {
             id: "hub-t2".to_string(),
-            title: "Wire Tasks and Decisions pages in manager".to_string(),
-            body: "Add Tasks and Decisions slices, selective refresh, and offers.".to_string(),
+            title: "Wire Tasks page in manager".to_string(),
+            body: "Add Tasks slice, selective refresh, and offers.".to_string(),
             state: "in_progress".to_string(),
             parent_id: "hub-t1".to_string(),
             source: "rmuxai".to_string(),
@@ -831,8 +831,7 @@ pub fn view(now: DateTime<Utc>) -> View {
             title: "Wall phase 4 edges layout".to_string(),
             state: "blocked".to_string(),
             prev_state: "in_progress".to_string(),
-            blocked_reason: "waiting on decision hub-d1".to_string(),
-            blocked_by_decision: true,
+            blocked_reason: "waiting on layout design".to_string(),
             parent_id: "hub-t1".to_string(),
             source: "glyph3d-rs".to_string(),
             owner: "lead-gui@hub".to_string(),
@@ -850,7 +849,10 @@ pub fn view(now: DateTime<Utc>) -> View {
             parent_id: "hub-t1".to_string(),
             source: "rmuxai".to_string(),
             owner: "builder@hub".to_string(),
-            green_revision: "35c1c83abcdef01234567890".to_string(),
+            check_rev: "35c1c83abcdef01234567890".to_string(),
+            landed_rev: "35c1c83abcdef01234567890".to_string(),
+            resolution: "Promoted into workspace".to_string(),
+            outcome: "commit".to_string(),
             priority: 2,
             created_by: "lead@hub".to_string(),
             created_at: ts(now - Duration::days(2)),
@@ -858,80 +860,6 @@ pub fn view(now: DateTime<Utc>) -> View {
             closed_at: ts(now - Duration::hours(6)),
             version: 5,
             ..TaskRow::default()
-        },
-    ];
-
-    let decisions = vec![
-        DecisionRow {
-            id: "hub-d1".to_string(),
-            item_id: "hub-t4".to_string(),
-            kind: "design".to_string(),
-            blocking: true,
-            question: "Ship phase 4 edges before folding?".to_string(),
-            options: vec![
-                DecisionOptionRow {
-                    key: "A".to_string(),
-                    label: "Edges first".to_string(),
-                    detail: "Keep team edges visible right away".to_string(),
-                },
-                DecisionOptionRow {
-                    key: "B".to_string(),
-                    label: "Fold first".to_string(),
-                    detail: String::new(),
-                },
-            ],
-            recommendation: "A".to_string(),
-            needs: "relay".to_string(),
-            asked_by: "lead-gui@hub".to_string(),
-            asked_at: ts(now - Duration::hours(2)),
-            status: "open".to_string(),
-            note_count: 1,
-            ..DecisionRow::default()
-        },
-        DecisionRow {
-            id: "hub-d2".to_string(),
-            item_id: "hub-t1".to_string(),
-            kind: "install".to_string(),
-            blocking: false,
-            question: "Install updated agent binary on hub and restart bus?".to_string(),
-            options: vec![
-                DecisionOptionRow {
-                    key: "yes".to_string(),
-                    label: "Install now".to_string(),
-                    detail: String::new(),
-                },
-                DecisionOptionRow {
-                    key: "hold".to_string(),
-                    label: "Hold until 3b lands".to_string(),
-                    detail: String::new(),
-                },
-            ],
-            recommendation: "hold".to_string(),
-            needs: "person".to_string(),
-            asked_by: "lead@hub".to_string(),
-            asked_at: ts(now - Duration::minutes(45)),
-            status: "open".to_string(),
-            ..DecisionRow::default()
-        },
-        DecisionRow {
-            id: "hub-d3".to_string(),
-            item_id: "hub-t5".to_string(),
-            kind: "design".to_string(),
-            blocking: false,
-            question: "Keep relaunch-watch feature off by default?".to_string(),
-            needs: "relay".to_string(),
-            asked_by: "builder@hub".to_string(),
-            asked_at: ts(now - Duration::days(2)),
-            status: "answered".to_string(),
-            answer_verbatim: "Yes, keep libc out of default features.".to_string(),
-            answer_kind: "verbatim".to_string(),
-            answered_by: "lead@hub".to_string(),
-            answered_host: "hub".to_string(),
-            answered_at: ts(now - Duration::hours(36)),
-            proof_kind: "relayed".to_string(),
-            relayed_from_host: "phone".to_string(),
-            relayed_msg_ref: "hub:19".to_string(),
-            ..DecisionRow::default()
         },
     ];
 
@@ -944,7 +872,6 @@ pub fn view(now: DateTime<Utc>) -> View {
         decisions_error: String::new(),
         stage_display: Some(true),
         tasks,
-        decisions,
     }
 }
 
