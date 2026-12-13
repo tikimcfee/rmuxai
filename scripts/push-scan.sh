@@ -6,7 +6,7 @@
 # Usable from any git repository.
 #
 # Usage:
-#   scripts/push-scan.sh [--base <ref>] [--builtin-only]
+#   scripts/push-scan.sh [--base <ref>] [--head <ref>] [--builtin-only]
 #
 # Environment:
 #   PUSH_SCAN_PATTERNS   Path to private extended-regex patterns file
@@ -38,6 +38,7 @@ die() {
 }
 
 base=""
+head_ref="HEAD"
 builtin_only=0
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -48,6 +49,15 @@ while [[ $# -gt 0 ]]; do
             ;;
         --base=*)
             base="${1#--base=}"
+            shift
+            ;;
+        --head)
+            [[ $# -ge 2 ]] || die "--head requires a git ref"
+            head_ref="$2"
+            shift 2
+            ;;
+        --head=*)
+            head_ref="${1#--head=}"
             shift
             ;;
         --builtin-only)
@@ -83,6 +93,12 @@ if [[ "$base" == -* ]]; then
 fi
 if ! base_sha="$(git rev-parse --verify --quiet "${base}^{commit}")"; then
     die "base ref '${base}' does not resolve to a commit"
+fi
+if [[ "$head_ref" == -* ]]; then
+    die "invalid head ref: '$head_ref'"
+fi
+if ! head_sha="$(git rev-parse --verify --quiet "${head_ref}^{commit}")"; then
+    die "head ref '${head_ref}' does not resolve to a commit"
 fi
 
 tmp_dir="$(mktemp -d /tmp/push-scan.XXXXXX)"
@@ -122,7 +138,7 @@ fi
 #    handles diff.noprefix, diff.renames=copies, log.showRoot=false, and quoted
 #    paths, scans binary files via --text, and never drops a '+' line.
 git -c core.quotePath=false log --root --no-renames -p -m --no-textconv --text \
-    --no-color --no-ext-diff --format= -U0 --src-prefix=a/ --dst-prefix=b/ "${base_sha}..HEAD" -- \
+    --no-color --no-ext-diff --format= -U0 --src-prefix=a/ --dst-prefix=b/ "${base_sha}..${head_sha}" -- \
 | tr '\000' ' ' \
 | LC_ALL=C awk -v labels="$labels_file" -v text="$text_file" '
     BEGIN {
@@ -220,9 +236,9 @@ while IFS= read -r -d '' status; do
             printf '%s\n' "$path" >> "$text_file"
             ;;
     esac
-done < <(git -c core.quotePath=false log --root --no-renames -m --name-status --diff-filter=A -z --format= "${base_sha}..HEAD" --)
+done < <(git -c core.quotePath=false log --root --no-renames -m --name-status --diff-filter=A -z --format= "${base_sha}..${head_sha}" --)
 
-# 3. Commit messages in <base>..HEAD (author/committer headers are intentionally
+# 3. Commit messages in <base>..<head> (author/committer headers are intentionally
 #    not scanned).
 while IFS= read -r sha; do
     [[ -n "$sha" ]] || continue
@@ -231,7 +247,7 @@ while IFS= read -r sha; do
         printf 'commit %s\n' "$short_sha" >> "$labels_file"
         printf '%s\n' "$line" >> "$text_file"
     done < <(git log -1 --format='%B' "$sha")
-done < <(git rev-list "${base_sha}..HEAD" --)
+done < <(git rev-list "${base_sha}..${head_sha}" --)
 
 # Helper: run grep -a -i -E -n -o with given args on a file, appending
 # "<recno>\t<match>" to hits_file. Optional awk filter excludes allowed
@@ -279,7 +295,7 @@ if [[ -s "$text_file" ]]; then
 fi
 
 if [[ ! -s "$hits_file" ]]; then
-    printf 'push-scan: clean (%s..HEAD)\n' "$base"
+    printf 'push-scan: clean (%s..%s)\n' "$base" "$head_ref"
     exit 0
 fi
 

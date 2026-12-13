@@ -1,4 +1,4 @@
-.PHONY: all build test test-vendor install macos arm64 clean lint fmt lint-embed test-embed wt-start wt-clean push-scan test-scripts
+.PHONY: all build build-tools test test-vendor install install-tools macos arm64 clean lint fmt lint-embed test-embed wt-start wt-clean push-scan disk-sweep test-scripts
 
 # `agent` (the CLI) and `agent-busd` (the Zenoh bus server it starts) live in one Cargo
 # workspace at the repository root (`crates/`).
@@ -27,6 +27,13 @@ build:
 	cp $(CARGO_TARGET_DIR)/release/agent $(BUILD_DIR)/agent
 	cp $(CARGO_TARGET_DIR)/release/agent-busd $(BUILD_DIR)/agent-busd
 	@echo "Built $(BUILD_DIR)/agent and $(BUILD_DIR)/agent-busd"
+
+build-tools:
+	@mkdir -p $(BUILD_DIR)
+	$(CARGO) build --release -p push-scan -p disk-sweep
+	cp $(CARGO_TARGET_DIR)/release/push-scan $(BUILD_DIR)/push-scan
+	cp $(CARGO_TARGET_DIR)/release/disk-sweep $(BUILD_DIR)/disk-sweep
+	@echo "Built $(BUILD_DIR)/push-scan and $(BUILD_DIR)/disk-sweep"
 
 # Build agent-busd first so the tests that need a real bus (`agent_bus::installed_busd()`)
 # find the workspace build in `$(CARGO_TARGET_DIR)/debug/agent-busd` (`AGENT_BUSD` overrides).
@@ -82,6 +89,13 @@ install:
 	  cp $(BUILD_DIR)/$$b $(BINDIR)/$$b.new && mv -f $(BINDIR)/$$b.new $(BINDIR)/$$b || exit 1; \
 	done
 	@echo "Installed $(BINDIR)/agent and $(BINDIR)/agent-busd (the store: $(BINDIR)/.rmuxai; the binaries they replaced: agent.prev, agent-busd.prev)"
+
+install-tools: build-tools
+	@mkdir -p $(BINDIR)
+	@for b in push-scan disk-sweep; do \
+	  cp $(BUILD_DIR)/$$b $(BINDIR)/$$b.new && mv -f $(BINDIR)/$$b.new $(BINDIR)/$$b || exit 1; \
+	done
+	@echo "Installed $(BINDIR)/push-scan and $(BINDIR)/disk-sweep"
 
 # macOS build of `agent` and `agent-busd` with an embedded Info.plist (__TEXT,__info_plist) and
 # an Apple-issued signature. The process that dials the LAN is agent-busd, and it needs both to
@@ -159,8 +173,12 @@ wt-clean:
 	./scripts/wt.sh clean "$(NAME)" $(if $(FORCE),--force)
 
 push-scan:
-	./scripts/push-scan.sh $(if $(BASE),--base "$(BASE)")
+	$(CARGO) run --quiet -p push-scan -- $(if $(BASE),--base "$(BASE)") $(if $(HEAD),--head "$(HEAD)")
+
+disk-sweep:
+	$(CARGO) run --quiet -p disk-sweep -- $(if $(APPLY),--apply)
 
 test-scripts:
+	$(CARGO) test -p push-scan -p disk-sweep
 	./scripts/test-wt.sh
 	./scripts/test-push-scan.sh

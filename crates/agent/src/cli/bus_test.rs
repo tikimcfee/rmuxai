@@ -3477,3 +3477,82 @@ fn bus_ops_plain_and_json_match_contract() {
     let (_, res) = env.run(&["bus", "ops", "extra"]);
     assert!(res.is_err(), "unexpected positional arg should be refused");
 }
+
+#[test]
+fn stale_busd_binary_surfaces_in_status_and_fails_restart() {
+    assert!(!exe_is_deleted(None));
+    assert!(!exe_is_deleted(Some(Path::new("/usr/local/bin/agent-busd"))));
+    assert!(exe_is_deleted(Some(Path::new(
+        "/usr/local/bin/agent-busd (deleted)"
+    ))));
+
+    let Some(b) = TestBus::start() else {
+        eprintln!("skipping: no agent-busd");
+        return;
+    };
+    let env = TestEnv::new();
+    env.ctx.set_termd(Arc::new(NoTerm));
+    env.ctx.set_caller_chain(|| Ok(Vec::new()));
+    let me = env.ctx.cfg().host.clone();
+    let (dir, host) = (b.dir.path().to_path_buf(), b.host.clone());
+    env.ctx
+        .set_bus_connect(move || agent_bus::connect_local(&dir, &host));
+    let _sub = b
+        .conn
+        .serve(&agent_bus::subject_local(&me, "bus"), move |m| {
+            let info = BusInfo {
+                host: me.clone(),
+                client_url: "tcp/127.0.0.1:12345".into(),
+                remote_ops: vec![agent_bus::OP_TASKS.into()],
+                ..Default::default()
+            };
+            let _ = m.respond(serde_json::to_vec(&info).unwrap());
+        })
+        .unwrap();
+    b.conn.flush().unwrap();
+
+    struct ClearOverride;
+    impl Drop for ClearOverride {
+        fn drop(&mut self) {
+            TEST_STALE_BUSD.with(|c| *c.borrow_mut() = None);
+            crate::cli::bus_identity::set_test_restart_bus(None);
+        }
+    }
+    let _guard = ClearOverride;
+    TEST_STALE_BUSD.with(|c| {
+        *c.borrow_mut() = Some(Some((
+            4242,
+            "/home/user/.local/bin/agent-busd (deleted)".to_string(),
+        )));
+    });
+
+    bus_status(&env.ctx, false).unwrap();
+    let text_out = env.take_out();
+    assert!(
+        text_out.contains("warning: agent-busd (pid 4242) is running a deleted binary"),
+        "expected deleted binary warning in human bus status:\n{text_out}"
+    );
+
+    bus_status(&env.ctx, true).unwrap();
+    let json_out: serde_json::Value = serde_json::from_str(&env.take_out()).unwrap();
+    assert_eq!(json_out["busd_stale_binary"], serde_json::json!(true));
+    assert_eq!(json_out["busd_stale_pid"], serde_json::json!(4242));
+
+    crate::cli::bus_identity::set_test_restart_bus(Some(Box::new(|_| Ok(()))));
+    let rargs = crate::cli::bus_identity::BusRestartArgs {
+        listen: String::new(),
+        remote_ops: Vec::new(),
+        task_store: String::new(),
+        non_agent_namespaces: String::new(),
+        args: Vec::new(),
+    };
+    let restart_res = crate::cli::bus_identity::bus_restart(&env.ctx, &rargs, &|_| false);
+    let err = format!(
+        "{:#}",
+        restart_res.expect_err("bus restart must fail when agent-busd stays on a deleted binary")
+    );
+    assert!(
+        err.contains("4242") && err.contains("deleted binary"),
+        "expected stale binary error on bus restart, got: {err}"
+    );
+}

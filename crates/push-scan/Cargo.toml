@@ -1,0 +1,14 @@
+[package]
+name = "push-scan"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Standalone zero-DB streaming git push and tracked-tree hygiene scanner"
+
+[dependencies]
+regex.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

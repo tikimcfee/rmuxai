@@ -36,7 +36,21 @@ spawn.models and spawn.effort apply when --model / --effort are omitted; the
 caller's local spawn config does not apply to remote hosts."#,
     example: r#"  agent config
   agent config --json
-  agent config --backend claude -q --json"#,
+  agent config --backend claude -q --json
+  agent config check"#,
+    args: ArgRule::Exact(0),
+    ..Doc::DEFAULT
+};
+
+pub const CHECK_DOC: Doc = Doc {
+    use_line: "check",
+    short: "Exit 0 iff config.json exists and loads with no warnings",
+    long: r#"Check verifies that <data dir>/config.json exists and loads cleanly with zero
+unknown-key warnings. Exits 0 when clean, non-zero otherwise.
+
+With --json, prints {"ok", "path", "exists", "warnings"}."#,
+    example: r#"  agent config check
+  agent config check --json"#,
     args: ArgRule::Exact(0),
     ..Doc::DEFAULT
 };
@@ -52,7 +66,49 @@ pub struct Args {
 }
 
 pub fn def() -> Def {
-    leaf!(DOC, Args, run)
+    Def {
+        subs: vec![check_def()],
+        ..leaf!(DOC, Args, run)
+    }
+}
+
+pub fn check_def() -> Def {
+    leaf!(CHECK_DOC, Args, run_check)
+}
+
+#[derive(Debug, Serialize)]
+struct ConfigCheckOut {
+    ok: bool,
+    path: String,
+    exists: bool,
+    warnings: Vec<String>,
+}
+
+pub fn run_check(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
+    let report = build_report(ctx);
+    let ok = report.exists && report.warnings.is_empty();
+    if args.json {
+        ctx.print_json(&ConfigCheckOut {
+            ok,
+            path: report.path.clone(),
+            exists: report.exists,
+            warnings: report.warnings.clone(),
+        })?;
+    } else if ok {
+        ctx.write_out(&format!("config-check: clean ({})\n", report.path))?;
+    }
+    if !report.exists {
+        anyhow::bail!("config.json not found at {}", report.path);
+    }
+    if !report.warnings.is_empty() {
+        anyhow::bail!(
+            "config.json at {} has {} warning(s): {}",
+            report.path,
+            report.warnings.len(),
+            report.warnings.join("; ")
+        );
+    }
+    Ok(())
 }
 
 #[derive(Debug, Serialize)]

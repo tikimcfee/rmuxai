@@ -2297,6 +2297,41 @@ pub(super) struct WatchedBusProcesses {
     pub(super) session_err: Option<anyhow::Error>,
 }
 
+/// Checks whether `proc_exe` reports an unlinked/replaced executable (Linux
+/// appends `" (deleted)"` to `/proc/<pid>/exe` after the binary on disk is
+/// replaced).
+pub(super) fn exe_is_deleted(exe: Option<&Path>) -> bool {
+    exe.is_some_and(|p| p.to_string_lossy().ends_with(" (deleted)"))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_STALE_BUSD: std::cell::RefCell<Option<Option<(i32, String)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Checks whether our verified `agent-busd` for `bus_dir` is still executing a
+/// replaced/unlinked binary (`(deleted)` in `/proc/<pid>/exe`), returning
+/// `Some((pid, exe_path))` when stale.
+pub(super) fn stale_busd_binary(bus_dir: &Path) -> Option<(i32, String)> {
+    #[cfg(test)]
+    if let Some(override_val) = TEST_STALE_BUSD.with(|c| c.borrow().clone()) {
+        return override_val;
+    }
+    let pid = agent_bus::ready_pid(bus_dir)?;
+    if !is_our_busd_pid(pid, bus_dir) {
+        return None;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let exe = agent_base::util::proc_exe(pid);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let exe: Option<PathBuf> = None;
+    if exe_is_deleted(exe.as_deref()) {
+        return Some((pid, exe?.to_string_lossy().into_owned()));
+    }
+    None
+}
+
 /// Checks whether a process executable path and command line belong to our
 /// `agent-busd` for `bus_dir`. Pure helper for [`is_our_busd_pid`].
 pub(super) fn is_busd_command(exe: Option<&Path>, args: &[String], bus_dir: &Path) -> bool {
@@ -3524,6 +3559,13 @@ struct BusStatusOut {
     /// The systemd user unit that runs it (agent bus service), if one does.
     #[serde(skip_serializing_if = "String::is_empty")]
     unit: String,
+    /// True when the running `agent-busd` is still executing a replaced/deleted
+    /// executable (`(deleted)` in `/proc/<pid>/exe`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    busd_stale_binary: bool,
+    /// PID of `agent-busd` when `busd_stale_binary` is true.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    busd_stale_pid: Option<i32>,
 }
 
 /// Each trusted peer's ssh destination, for bus status.
@@ -3673,6 +3715,10 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         out.trusted = info.trusted;
         out.remote_ops = info.remote_ops;
         out.unit = super::bus_service::running_unit(ctx).unwrap_or_default();
+        if let Some((pid, _exe)) = stale_busd_binary(std::path::Path::new(&cfg.bus_dir())) {
+            out.busd_stale_binary = true;
+            out.busd_stale_pid = Some(pid);
+        }
         return ctx.print_json(&out);
     }
     if no_bus {
@@ -3767,6 +3813,11 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
     }
     if let Some(unit) = super::bus_service::running_unit(ctx) {
         out += &format!("  run by systemd unit {unit} (agent bus service)\n");
+    }
+    if let Some((pid, exe)) = stale_busd_binary(std::path::Path::new(&cfg.bus_dir())) {
+        out += &format!(
+            "  warning: agent-busd (pid {pid}) is running a deleted binary ({exe}); run `agent bus restart`\n"
+        );
     }
     let ssh = ssh_by_peer(ctx);
     if !ssh.is_empty() {

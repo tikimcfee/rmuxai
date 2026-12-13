@@ -889,6 +889,13 @@ pub fn bus_restart(
     }
     check_bus_settings(&s)?;
     restart_bus_fn(ctx, &s)?;
+    if let Some((pid, exe)) =
+        super::bus::stale_busd_binary(std::path::Path::new(&ctx.cfg().bus_dir()))
+    {
+        anyhow::bail!(
+            "bus restarted, but agent-busd (pid {pid}) is still running a deleted binary ({exe})"
+        );
+    }
     if let Err(e) = save_bus_settings(ctx, &s) {
         return Err(e.context(format!(
             "the bus restarted ({s}), but saving its settings failed"

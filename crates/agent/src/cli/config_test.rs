@@ -567,3 +567,57 @@ fn spawn_local_remote_resume_and_conflict_config_behavior() {
 
     let _ = Arc::strong_count(env.service());
 }
+
+#[test]
+fn config_check_verifies_presence_and_zero_warnings() {
+    let mut env = TestEnv::new();
+
+    // Missing config.json fails both human and --json modes.
+    let (out, res) = env.run(&["config", "check"]);
+    assert!(
+        out.is_empty(),
+        "missing config should not print clean: {out}"
+    );
+    let err = format!("{:#}", res.expect_err("missing config.json must fail"));
+    assert!(err.contains("not found"), "expected not-found error: {err}");
+
+    let (json_out, res) = env.run(&["config", "check", "--json"]);
+    assert!(
+        res.is_err(),
+        "missing config.json --json must exit non-zero"
+    );
+    let v: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["exists"], false);
+    assert_eq!(v["warnings"], serde_json::json!([]));
+
+    // Valid config.json with zero warnings passes cleanly.
+    write_config(&env, r#"{"quiet": false, "backend": "claude"}"#);
+    let (out, res) = env.run(&["config", "check"]);
+    res.unwrap();
+    assert!(
+        out.contains("config-check: clean"),
+        "expected clean summary, got: {out}"
+    );
+    let (json_out, res) = env.run(&["config", "check", "--json"]);
+    res.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["exists"], true);
+    assert_eq!(v["warnings"], serde_json::json!([]));
+
+    // Unknown key causes config check to fail even though config.json exists.
+    write_config(&env, r#"{"backend": "claude", "bogus_key": 1}"#);
+    let (_out, res) = env.run(&["config", "check"]);
+    let err = format!("{:#}", res.expect_err("unknown key must fail config check"));
+    assert!(
+        err.contains("bogus_key"),
+        "expected warning detail in error: {err}"
+    );
+    let (json_out, res) = env.run(&["config", "check", "--json"]);
+    assert!(res.is_err(), "warnings must fail config check --json");
+    let v: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(v["ok"], false);
+    assert_eq!(v["exists"], true);
+    assert_eq!(v["warnings"].as_array().unwrap().len(), 1);
+}

@@ -248,6 +248,7 @@ pub const READS: &[&str] = &[
     "practice status",
     "bus ops",
     "config",
+    "config check",
     "bus status",
     "session list",
     "template list",
