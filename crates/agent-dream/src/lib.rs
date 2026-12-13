@@ -62,7 +62,7 @@ pub fn brief_critic(digest_path: &str) -> String {
 }
 
 /// The brief the global dream's sweeper gets: read wide and cheap first,
-/// file findings, leave notes for the synthesizer.
+/// file reports, leave notes for the synthesizer.
 pub const BRIEF_SWEEP: &str = include_str!("brief_sweep.md");
 
 /// The sweeper's brief for a global dream whose digest is at `digest_path`.

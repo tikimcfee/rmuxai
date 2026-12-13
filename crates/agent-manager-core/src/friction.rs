@@ -20,7 +20,7 @@ pub struct FrictionKey {
 }
 
 pub fn is_open(f: &FrictionRow) -> bool {
-    f.status != "resolved"
+    !matches!(f.status.as_str(), "resolved" | "wontfix" | "duplicate")
 }
 
 /// The friction list's columns, as the header shows them. The order sorts each host's
@@ -32,7 +32,6 @@ pub enum Column {
     Status,
     Votes,
     Summary,
-    Links,
 }
 
 impl sort::Column for Column {
@@ -42,7 +41,6 @@ impl sort::Column for Column {
         Column::Status,
         Column::Votes,
         Column::Summary,
-        Column::Links,
     ];
     const DEFAULT: &'static str = "open first, most votes, newest";
     fn label(self) -> &'static str {
@@ -52,7 +50,6 @@ impl sort::Column for Column {
             Column::Status => "status",
             Column::Votes => "votes",
             Column::Summary => "summary",
-            Column::Links => "linked",
         }
     }
     fn natural(self) -> Natural {
@@ -71,12 +68,12 @@ impl sort::Column for Column {
 /// How the friction list is ordered.
 pub type Order = SortOrder<Column>;
 
-/// Open, accepted, anything else, then resolved.
+/// Open, active, anything else, then resolved.
 pub fn status_rank(status: &str) -> u32 {
     match status {
         "open" => 0,
-        "accepted" => 1,
-        "resolved" => 3,
+        "active" => 1,
+        "resolved" | "wontfix" | "duplicate" => 3,
         _ => 2,
     }
 }
@@ -89,7 +86,6 @@ pub fn value(f: &FrictionRow, c: Column) -> Value {
         Column::Status => Value::Rank(status_rank(&f.status)),
         Column::Votes => Value::Num(f.votes),
         Column::Summary => sort::text(&f.summary),
-        Column::Links => sort::text(&f.links.join(" ")),
     }
 }
 
@@ -137,7 +133,6 @@ pub struct FrictionCells {
     pub status: String,
     pub votes: String,
     pub summary: String,
-    pub links: String,
 }
 
 pub fn cells(f: &FrictionRow) -> FrictionCells {
@@ -151,7 +146,6 @@ pub fn cells(f: &FrictionRow) -> FrictionCells {
             String::new()
         },
         summary: f.summary.clone(),
-        links: f.links.join(" "),
     }
 }
 
@@ -181,8 +175,8 @@ pub fn detail(view: &View, host: usize, index: usize, now: DateTime<Utc>) -> Str
         }
     ));
     out.push_str(&format!("votes    {}\n", f.votes));
-    if !f.links.is_empty() {
-        out.push_str(&format!("linked   {}\n", f.links.join(", ")));
+    if !f.item_id.is_empty() {
+        out.push_str(&format!("item     {}\n", f.item_id));
     }
     if !f.resolution.is_empty() {
         out.push_str(&format!("resolved {}\n", f.resolution));
@@ -250,6 +244,6 @@ mod tests {
         assert_eq!(hub_ids(&v, &ls), [34, 36, 29, 37, 38, 21, 17]);
         assert!(matches!(ls[0], FrictionLine::Host { open: 5, .. }));
         let d = detail(&v, 0, 0, fixture::default_now());
-        assert!(d.contains("linked   4@phone") && d.contains("2d ago"));
+        assert!(d.contains("item     hub-t134") && d.contains("2d ago"));
     }
 }

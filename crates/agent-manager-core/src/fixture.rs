@@ -449,6 +449,7 @@ fn data(rng: &mut Rng, now: DateTime<Utc>, sessions: &[SessionRow], dir: &str) -
 fn friction(now: DateTime<Utc>) -> Vec<FrictionRow> {
     let f = |id: i64, kind: &str, status: &str, votes: i64, summary: &str, days: i64| FrictionRow {
         id,
+        item_id: format!("hub-t{}", 100 + id),
         kind: kind.to_string(),
         status: status.to_string(),
         summary: summary.to_string(),
@@ -463,7 +464,6 @@ fn friction(now: DateTime<Utc>) -> Vec<FrictionRow> {
     let mut out = vec![
         FrictionRow {
             detail: "Ran `agent wait helper --next` right after a send that was held. It returned the previous turn at once, so the coordinator read a stale _result.".to_string(),
-            links: vec!["4@phone".to_string()],
             ..f(34, "bug", "open", 5, "wait --next returns the previous turn when the send was held", 2)
         },
         f(36, "missing", "open", 3, "logs can't show just one turn", 5),
@@ -473,8 +473,8 @@ fn friction(now: DateTime<Utc>) -> Vec<FrictionRow> {
         },
         f(38, "help", "open", 0, "agent help run doesn't mention --memory-high", 0),
         FrictionRow {
-            status: "accepted".to_string(),
-            ..f(29, "error", "accepted", 2, "send fails with 'input box never showed the message' over a dialog", 12)
+            status: "active".to_string(),
+            ..f(29, "error", "active", 2, "send fails with 'input box never showed the message' over a dialog", 12)
         },
         FrictionRow {
             resolution: "status reads the trust prompt (abc1234)".to_string(),
@@ -765,13 +765,13 @@ pub fn view(now: DateTime<Utc>) -> View {
         usage_pending: 14,
         friction: vec![FrictionRow {
             id: 4,
+            item_id: "hub-t104".to_string(),
             kind: "bug".to_string(),
             status: "open".to_string(),
             summary: "wait --next returns the previous turn when the send was held".to_string(),
             filed_by: "phone-shell".to_string(),
             created_at: ts(now - Duration::days(3)),
             votes: 2,
-            links: vec!["34@hub".to_string()],
             ..FrictionRow::default()
         }],
         history: history(&mut rng, now, &["phone-shell", "phone-shell-ui"], 40),
@@ -785,7 +785,7 @@ pub fn view(now: DateTime<Utc>) -> View {
             id: "hub-t1".to_string(),
             title: "Fleet task layer & shared model".to_string(),
             body: "Parent epic covering store, bus, CLI, and UI convergence.".to_string(),
-            state: "in_progress".to_string(),
+            state: "active".to_string(),
             source: "rmuxai".to_string(),
             target_hosts: vec!["hub".to_string(), "laptop".to_string()],
             owner: "lead@hub".to_string(),
@@ -800,7 +800,7 @@ pub fn view(now: DateTime<Utc>) -> View {
             id: "hub-t2".to_string(),
             title: "Wire Tasks page in manager".to_string(),
             body: "Add Tasks slice, selective refresh, and offers.".to_string(),
-            state: "in_progress".to_string(),
+            state: "active".to_string(),
             parent_id: "hub-t1".to_string(),
             source: "rmuxai".to_string(),
             owner: "builder@hub".to_string(),
@@ -830,7 +830,7 @@ pub fn view(now: DateTime<Utc>) -> View {
             id: "hub-t4".to_string(),
             title: "Wall phase 4 edges layout".to_string(),
             state: "blocked".to_string(),
-            prev_state: "in_progress".to_string(),
+            prev_state: "active".to_string(),
             blocked_reason: "waiting on layout design".to_string(),
             parent_id: "hub-t1".to_string(),
             source: "glyph3d-rs".to_string(),

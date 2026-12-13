@@ -178,8 +178,6 @@ pub const CHANGED_SESSIONS: &str = "sessions";
 pub const CHANGED_DATA: &str = "data";
 /// A [`ChangedEvent`]'s `what`: `agent run` jobs changed (`create_job`, end, or gone).
 pub const CHANGED_JOBS: &str = "jobs";
-/// A [`ChangedEvent`]'s `what`: findings or finding routing owners changed.
-pub const CHANGED_FINDINGS: &str = "findings";
 /// A [`ChangedEvent`]'s `what`: agent state or host-level agent metadata changed.
 pub const CHANGED_STATE: &str = "state";
 /// A [`ChangedEvent`]'s `what`: agents slice tables (`agents`, `runs`,

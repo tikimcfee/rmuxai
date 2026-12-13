@@ -1,6 +1,5 @@
-Start opens a run on <item>: a friction entry (its number, or
-friction:<uid>), open or accepted; finding:<number>, an open finding
-(agent findings list), whose citations come with it; or dream:<dream id>,
+Start opens a run on <item>: a friction report (its number or
+friction:<uid>), or dream:<dream id>,
 something a committed dream noticed in its diary, with --summary saying
 what it is. Its sources are the item itself and each --source. --scope is the ceiling (ask, fix, commit,
 branch). From fix up, --repo names the scoped repo it works in: a worktree
@@ -15,7 +14,6 @@ Usage:
 
 Examples:
   agent dream act start 61 --scope fix --repo ~/dev/rmuxai --check "make lint test"
-  agent dream act start finding:7 --scope fix --repo ~/dev/app --check "make test"
   agent dream act start dream:14 --scope ask --summary "..." --source claude:3f3a9c
 
 Flags:

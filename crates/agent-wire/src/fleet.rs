@@ -1604,6 +1604,13 @@ impl SessionRow {
 pub struct FrictionRow {
     #[serde(default)]
     pub id: i64,
+    /// Hub work-item id backing this report (`<hub>-t<n>`, schema v3).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub item_id: String,
     #[serde(default)]
     pub kind: String,
     #[serde(default)]
@@ -1781,10 +1788,6 @@ pub struct TaskRow {
         skip_serializing_if = "String::is_empty"
     )]
     pub claimed_at: String,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub self_claimed: bool,
-    #[serde(default, skip_serializing_if = "is_zero_i64")]
-    pub claim_run_id: i64,
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -1876,8 +1879,6 @@ impl Default for TaskRow {
             claim_agent: String::new(),
             assigned_by: String::new(),
             claimed_at: String::new(),
-            self_claimed: false,
-            claim_run_id: 0,
             green_revision: String::new(),
             priority: default_task_priority(),
             created_by: String::new(),
@@ -2108,8 +2109,6 @@ impl From<crate::tasks::TaskItem> for TaskRow {
             claim_agent: t.claim_agent,
             assigned_by: t.assigned_by,
             claimed_at: t.claimed_at.format_or_empty(),
-            self_claimed: t.self_claimed,
-            claim_run_id: t.claim_run_id,
             green_revision: t.green_revision,
             priority: t.priority,
             created_by: t.created_by,

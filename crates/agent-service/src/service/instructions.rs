@@ -65,11 +65,13 @@ Don't default to your own harness and model: each one sees a problem differently
 - `agent template list|start|resume [NAME] [--host HOST]` (local `add`/`remove`): start or resume pre-approved agent templates across hosts.
 - `agent revive NAME [--handoff FILE]`: continue an ended `claude` or `agy` agent on its conversation and re-brief it from its handoff doc.
 
-## When the agent tool gets in your way
+## Work and problems
 
-Check `agent friction list` first, vote on a match with `agent friction +1 ID`, or file one and carry on (`agent friction link ID ID@HOST` links cross-host duplicates):
+Check `agent friction list` first, vote with `agent friction +1 ID`, or file/close work:
 
     agent friction add "summary" --kind help|error|missing|bug|docs|brief|handover|skill|other
+    agent friction resolve <id> --resolution "<root cause + fix + commit/file path>"
+    agent task done <id> --resolution "<what changed + rev/path>" [--outcome commit|note|action]
 "#
     )
 }
@@ -144,8 +146,7 @@ You are agent {qname} on host {qhost}, started by {by} through rmuxai. Run `agen
 /// and sessions to find its peers), deliver
 /// messages that
 /// the recipient's own permission prompts still guard, or file and vote on
-/// friction, which only writes a note, and link entries to the same problem
-/// on other hosts (unlink is left out: it erases a link on both hosts).
+/// friction, which only writes a note.
 /// approve/deny, keys, and send --force
 /// are left out: they would let one agent answer another agent's prompts,
 /// which is the user's call. So are spawn and cleanup, which start and stop
@@ -172,17 +173,8 @@ pub const AGENT_SAFE_COMMANDS: &[&str] = &[
     "history",
     "friction add",
     "friction +1",
-    "friction accept",
     "friction list",
     "friction show",
-    "friction link",
-    "friction links",
-    // Findings: an owner reads and closes what was routed to it, and any
-    // agent files what it finds (owner set stays a person's).
-    "findings list",
-    "findings show",
-    "findings add",
-    "findings resolve",
     // Not bare "roster": safe commands match as a prefix, so it would allow
     // roster set, disable and remove too. "roster list" is the same read.
     "roster list",
@@ -202,12 +194,15 @@ pub const AGENT_SAFE_COMMANDS: &[&str] = &[
     "index misses",
     // Fleet tasks: work items. task export and task import stay prompted.
     "task list",
-    "task ready",
     "task show",
+    "task get",
     "task watch",
     "task create",
+    "task add",
     "task claim",
     "task update",
+    "task note",
+    "task outbox",
     "task check",
     "task land-check",
     "task install-check",
@@ -238,9 +233,6 @@ pub const DREAM_READ_COMMANDS: &[&str] = &[
     "history",
     "friction list",
     "friction show",
-    // What is already found and open (it files through dream finding).
-    "findings list",
-    "findings show",
     "roster list",
     "roster show",
     // The index, read only: what a dream checks a claim against (no crawl,
@@ -251,7 +243,6 @@ pub const DREAM_READ_COMMANDS: &[&str] = &[
     "index related",
     "index stale",
     "task list",
-    "task ready",
     "task show",
     "dream state",
     "dream claims",
@@ -1663,25 +1654,32 @@ mod tests {
         });
         let brief = s.agent_instructions("lead", "", "claude", "");
         for want in [
-            "## When the agent tool gets in your way",
+            "## Work and problems",
             "`agent friction list`",
             "`agent friction +1 ID`",
             "    agent friction add \"summary\" --kind help|error|missing|bug|docs|brief|handover|skill|other\n",
-            "`agent friction link ID ID@HOST`",
+            "    agent friction resolve <id> --resolution \"<root cause + fix + commit/file path>\"\n",
+            "    agent task done <id> --resolution \"<what changed + rev/path>\" [--outcome commit|note|action]\n",
         ] {
             assert!(brief.contains(want), "briefing lacks {want:?}");
+        }
+        for gone in ["friction link", "agent decide", "agent findings"] {
+            assert!(
+                !brief.contains(gone),
+                "briefing must not reference removed command {gone:?}"
+            );
         }
 
         let prefixes = s.allowed_command_prefixes();
         for want in [
             "agent friction add",
             "/opt/x/agent friction +1",
-            "agent friction accept",
-            "/opt/x/agent friction accept",
             "agent friction list",
             "agent friction show",
-            "agent friction link",
-            "/opt/x/agent friction links",
+            "agent task add",
+            "agent task get",
+            "agent task note",
+            "agent task outbox",
             "agent history",
             "agent capture",
             "/opt/x/agent capture",
@@ -1696,19 +1694,19 @@ mod tests {
             );
         }
         for p in &prefixes {
-            // A finding is closed by the agent it was routed to, and agents may
-            // claim friction with `friction accept`, while closing friction
-            // (`friction resolve`) and naming owners stay prompted.
+            // Closing friction (`friction resolve`) stays prompted until its
+            // dedicated pre-allow commit.
             assert!(
-                !((p.contains("resolve") && !p.contains("findings resolve"))
-                    || p == "agent friction"
-                    || p == "agent findings"
-                    || p.contains("findings owner")),
-                "pre-allowed {p:?}: resolving friction and naming owners is for people"
+                !(p.contains("resolve") || p == "agent friction"),
+                "pre-allowed {p:?}: resolving friction stays prompted"
             );
             assert!(
-                !p.contains("unlink"),
-                "pre-allowed {p:?}: unlink erases a link on both hosts"
+                !p.contains("friction accept")
+                    && !p.contains("friction link")
+                    && !p.contains("task ready")
+                    && !p.contains("findings")
+                    && !p.contains("decide"),
+                "pre-allowed {p:?}: removed command must not be pre-allowed"
             );
             assert!(
                 p != "agent send" && p != "/opt/x/agent send",
@@ -2131,7 +2129,8 @@ mod tests {
         // A full assigned-work block: many big tasks with non-ASCII text.
         let tasks: Vec<TaskDetail> = (1..=15)
             .map(|i| {
-                let mut t = sample_detail(&format!("hub-t{i}"), &"Ü".repeat(120), TaskState::Blocked);
+                let mut t =
+                    sample_detail(&format!("hub-t{i}"), &"Ü".repeat(120), TaskState::Blocked);
                 t.item.blocked_reason = "→".repeat(100);
                 t
             })

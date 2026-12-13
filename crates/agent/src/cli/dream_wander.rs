@@ -1,7 +1,7 @@
 //! The digest's `## wander` section: a few picks made at random and by
 //! staleness across everything a dream may read (files in the scoped
 //! repos, memory files, sessions older than the dream's window, closed
-//! friction and findings), so a dream looks where nobody pointed it. The
+//! friction), so a dream looks where nobody pointed it. The
 //! owner, 2026-12-02: "A dream doesn't limit itself to what the brain saw in
 //! the last 10 minutes... it brings up any and anything, sometimes the
 //! weirdest of things." The picks are leads; each says how to read it, with
@@ -10,7 +10,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use agent_store::{DREAM_KIND_GLOBAL, Dream, FINDING_FIXED, FindingFilter, FrictionFilter};
+use agent_store::{DREAM_KIND_GLOBAL, Dream, FrictionFilter};
 use chrono::{DateTime, Utc};
 
 use agent_dream::gather::{self, Gathered};
@@ -19,13 +19,12 @@ use super::root::Ctx;
 
 /// How many of each a global dream's wander picks (a project dream's, in
 /// parentheses): files in the repos, memory files at random, the oldest
-/// memory files, old sessions, closed friction, fixed findings.
+/// memory files, old sessions, closed friction.
 const FILES: (usize, usize) = (8, 4);
 const MEMORY: (usize, usize) = (4, 2);
 const OLDEST_MEMORY: (usize, usize) = (2, 1);
 const OLD_SESSIONS: (usize, usize) = (3, 1);
 const CLOSED_FRICTION: usize = 2;
-const FIXED_FINDINGS: usize = 2;
 /// The most files one repo offers (its `git ls-files`, first lines).
 const FILES_PER_REPO: usize = 20_000;
 
@@ -249,24 +248,6 @@ pub(crate) fn format(ctx: &Ctx, d: &Dream, g: &Gathered, projects: &[String]) ->
                 let _ = writeln!(
                     b,
                     "- friction #{id}, resolved: {} (does it still hold?)\n  read: `agent friction show {id}`",
-                    gather::one_line(&summary, 100)
-                );
-            }
-        }
-        // Fixed findings: is the fix still in?
-        if let Ok(all) = store.list_findings(&FindingFilter {
-            all: true,
-            ..Default::default()
-        }) {
-            let fixed: Vec<(i64, String)> = all
-                .into_iter()
-                .filter(|f| f.status == FINDING_FIXED)
-                .map(|f| (f.id, f.summary))
-                .collect();
-            for (id, summary) in rng.pick(&fixed, FIXED_FINDINGS) {
-                let _ = writeln!(
-                    b,
-                    "- finding #{id}, fixed: {} (is the fix still in?)\n  read: `agent findings show {id}`",
                     gather::one_line(&summary, 100)
                 );
             }

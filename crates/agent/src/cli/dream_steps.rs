@@ -628,16 +628,12 @@ pub(crate) fn apply(ctx: &Ctx, d: &Dream) -> anyhow::Result<String> {
         ideas.len()
     );
     store.commit_dream(d.id)?;
-    let mut said = format!(
+    let said = format!(
         "Applied dream #{}'s ideas ({tally}) and committed it: its {} item{} count as reviewed.\n",
         d.id,
         d.items,
         if d.items == 1 { "" } else { "s" }
     );
-    // Its findings opened with it: each goes to its project's owner.
-    for line in super::findings::route_dream(ctx, d.id)? {
-        said += &format!("{line}\n");
-    }
     Ok(said)
 }
 
@@ -1268,15 +1264,13 @@ pub fn run_done(ctx: &Ctx, _args: &DoneArgs) -> anyhow::Result<()> {
         let approved = ideas.iter().filter(|i| i.status == IDEA_APPROVED).count();
         format!("{approved} of {} ideas approved", ideas.len())
     } else if w.role == ROLE_SWEEPER {
-        let filed = store
-            .list_findings(&agent_store::FindingFilter {
-                all: true,
-                dream_id: d.id,
-                ..Default::default()
-            })?
-            .len();
+        let filed = d
+            .diary
+            .lines()
+            .filter(|line| line.contains(" filed report "))
+            .count();
         format!(
-            "swept, {filed} finding{} filed",
+            "swept, {filed} report{} filed",
             if filed == 1 { "" } else { "s" }
         )
     } else {
