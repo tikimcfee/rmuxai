@@ -192,19 +192,16 @@ fn test_pre_tool_use_allows_dream_verbs_for_the_open_dream_only() {
         !allowed("dream-1", &dreamer, &format!("{bin} friction accept 3")),
         "plain friction accept is not on a dream's read-only list"
     );
-    // Regular agents can claim and upvote friction entries unprompted, while
-    // closing them (`friction resolve`) stays prompted.
+    // Regular agents can claim tasks and upvote friction unprompted, while
+    // `friction accept` was removed (replaced by `task claim`) and closing
+    // friction (`friction resolve`) stays prompted until its dedicated commit.
     assert!(
-        allowed("worker", &other, &format!("{bin} friction accept 3")),
-        "regular agent may claim friction with friction accept"
+        !allowed("worker", &other, &format!("{bin} friction accept 3")),
+        "removed friction accept is not pre-allowed"
     );
     assert!(
-        allowed(
-            "worker",
-            &other,
-            &format!("{bin} friction accept 3 --note claiming")
-        ),
-        "regular agent may claim friction with --note"
+        allowed("worker", &other, &format!("{bin} task claim hub-t3")),
+        "regular agent may claim work with task claim"
     );
     assert!(
         allowed("worker", &other, &format!("{bin} friction +1 3")),
