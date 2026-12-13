@@ -841,12 +841,8 @@ impl AgentService {
                 note,
                 commit,
             } => self.practice_proposal_answer(caller, id, &answer_action, &note, &commit),
-            // Schema v3 (S0): lane B serves these; until then they refuse.
-            TaskAction::Vote(_) | TaskAction::OutboxApply(_) => {
-                bail!(
-                    "this task store does not serve votes or outbox entries yet (schema v3 in progress)"
-                )
-            }
+            TaskAction::Vote(v) => self.tasks_vote(caller, v),
+            TaskAction::OutboxApply(a) => self.tasks_outbox_apply(caller, a),
         }
     }
 
