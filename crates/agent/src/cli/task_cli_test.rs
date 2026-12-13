@@ -3753,6 +3753,119 @@ fn legacy_flags_and_artifact_aliases_work_and_emit_v2_neutral_json() {
 }
 
 #[test]
+fn task_note_and_a_note_only_update_queue_in_the_outbox_while_the_hub_is_unreachable() {
+    let mut env = TestEnv::new();
+    env.change_cfg(|c| c.host = "laptop".into());
+    env.ctx.set_termd(Arc::new(NoTerm));
+    env.ctx.set_caller_chain(|| Ok(Vec::new()));
+    env.no_bus();
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.set("AGENT_NAME", "worker");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+
+    let out = run_cli(
+        &env,
+        &["task", "note", "hub-t1", "seen it"],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(out.contains("queued as outbox #1"), "{out}");
+    let out = run_cli(
+        &env,
+        &["task", "update", "hub-t1", "--note", "seen it again"],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    assert!(out.contains("queued as outbox #2"), "{out}");
+
+    // Anything more than a note needs the hub: it fails and queues nothing.
+    for args in [
+        &[
+            "task", "update", "hub-t1", "--note", "x", "--title", "renamed",
+        ][..],
+        &[
+            "task",
+            "update",
+            "hub-t1",
+            "--note",
+            "x",
+            "--if-version",
+            "3",
+        ][..],
+        &["task", "update", "hub-t1", "--title", "renamed"][..],
+    ] {
+        let err = run_cli(&env, args, Some(false), None).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("no task store reachable"),
+            "{args:?}: {err:#}"
+        );
+    }
+    let rows = env.store().list_pending_task_outbox().unwrap();
+    let actions: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|r| serde_json::from_str(&r.action).unwrap())
+        .collect();
+    assert_eq!(actions.len(), 2, "{actions:?}");
+    assert_eq!(actions[0]["op"], "note", "{actions:?}");
+    assert_eq!(actions[0]["id"], "hub-t1", "{actions:?}");
+    assert_eq!(actions[0]["note"], "seen it");
+    assert_eq!(actions[1]["note"], "seen it again");
+}
+
+#[test]
+fn task_done_and_cancel_refuse_a_report_until_friction_resolve() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.set("AGENT_NAME", "worker");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+    let report = env
+        .store()
+        .create_task_item(
+            "hub",
+            &agent_store::task_items::NewTaskItem {
+                title: "it trips".into(),
+                created_by: "lead@hub".into(),
+                kind: "report".into(),
+                origin_host: "hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let id = report.id.as_str();
+    let want =
+        format!("{id} is a report: close it with agent friction resolve {id} --resolution \"...\"");
+    for args in [
+        &["task", "done", id, "--resolution", "fixed"][..],
+        &[
+            "task",
+            "update",
+            id,
+            "--state",
+            "done",
+            "--resolution",
+            "fixed",
+        ][..],
+        &[
+            "task",
+            "update",
+            id,
+            "--state",
+            "cancelled",
+            "--resolution",
+            "dup",
+        ][..],
+    ] {
+        let err = run_cli(&env, args, Some(false), None).unwrap_err();
+        assert_eq!(format!("{err:#}"), want, "{args:?}");
+    }
+    assert_eq!(show_detail(&env, id).item.state, TaskState::Open);
+}
+
+#[test]
 fn no_ref_task_cli_lifecycle_moves_cleanly_without_source() {
     let env = store_env("hub");
     let mut vars = agent_termd::testing::EnvGuard::lock();
