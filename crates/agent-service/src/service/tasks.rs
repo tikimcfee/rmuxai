@@ -1740,9 +1740,13 @@ impl AgentService {
                         short_rev(&child_head.revision),
                         short_rev(&parent_head.revision)
                     ),
-                    Err(e) => bail!(
-                        "landing {id} via batch parent {parent_id} refused: verifying ancestry on the store checkout failed: {e:#}"
-                    ),
+                    // `.context` keeps the git error in the chain, so a
+                    // timeout stays retryable (see `refusal`).
+                    Err(e) => {
+                        return Err(e.context(format!(
+                            "landing {id} via batch parent {parent_id}: verifying ancestry on the store checkout failed"
+                        )));
+                    }
                 }
             }
             batch_parent = parent_id.to_string();
@@ -2708,10 +2712,17 @@ fn clear_owner(item: &mut TaskItemRow) {
 /// carries a task item or state is refused.
 /// Marks a write's error as the store's refusal ([`TaskRefused`], carried
 /// across the bus as `refused`) unless it is a failure a retry may get past:
-/// a storage or I/O error, or a version conflict. Land-check withholds its
-/// scan tip on anything not refused (design S0 §9).
-fn refusal(err: anyhow::Error) -> anyhow::Error {
-    if agent_store::task_items::is_retryable_store_error(&err) {
+/// a storage or I/O error, a version conflict, a moved scan tip, or a git
+/// timeout on the store checkout. Land-check withholds its scan tip on
+/// anything not refused (design S0 §9).
+///
+/// It reads the error's types, so a write path that wraps an underlying
+/// error must keep it in the chain (`.context(...)`), never format it into
+/// a new message (`bail!("... failed: {e:#}")` would turn a retryable
+/// failure into a refusal).
+pub(crate) fn refusal(err: anyhow::Error) -> anyhow::Error {
+    if agent_store::task_items::is_retryable_store_error(&err) || agent_source::is_timeout_err(&err)
+    {
         err
     } else {
         anyhow::Error::new(agent_bus::TaskRefused(format!("{err:#}")))

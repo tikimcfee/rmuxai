@@ -545,10 +545,20 @@ fn backup_pre_v3(conn: &Connection) -> Result<()> {
 /// `task_meta` key: [`v2_data_fingerprint`] when `<db>.pre-v3` was made.
 const V3_BACKUP_FINGERPRINT_KEY: &str = "v3_backup_fingerprint";
 
-/// A cheap fingerprint of the v2 data a backup holds: per table its row count
-/// and largest rowid, and for items their version sum and latest update, so a
-/// v2 write since the backup changes it.
+/// A fingerprint of the v2 data a backup holds: per table its row count and
+/// a stable hash (FNV-1a) of every row's values, so any v2 write since the
+/// backup (an insert, or an in-place update such as a friction resolve or a
+/// decision answer) changes it. It reads the tables only while a v2 store's
+/// migration is pending or failing.
 fn v2_data_fingerprint(conn: &Connection) -> Result<String> {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    fn feed(h: &mut u64, bytes: &[u8]) {
+        for b in bytes {
+            *h ^= u64::from(*b);
+            *h = h.wrapping_mul(FNV_PRIME);
+        }
+    }
     let mut parts = Vec::new();
     for table in [
         "task_items",
@@ -567,15 +577,43 @@ fn v2_data_fingerprint(conn: &Connection) -> Result<String> {
         if !has_table_conn(conn, table)? {
             continue;
         }
-        let sql = if table == "task_items" {
-            "SELECT COUNT(*) || ':' || IFNULL(MAX(rowid), 0) || ':' || IFNULL(SUM(version), 0) || ':' || IFNULL(MAX(updated_at), '') FROM task_items".to_string()
-        } else {
-            format!("SELECT COUNT(*) || ':' || IFNULL(MAX(rowid), 0) FROM {table}")
-        };
-        let v: String = conn
-            .query_row(&sql, [], |r| r.get(0))
+        let mut stmt = conn
+            .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
             .with_context(|| format!("fingerprinting {table}"))?;
-        parts.push(format!("{table}={v}"));
+        let cols = stmt.column_count();
+        let mut rows = stmt
+            .query([])
+            .with_context(|| format!("fingerprinting {table}"))?;
+        let (mut n, mut h) = (0u64, FNV_OFFSET);
+        while let Some(row) = rows
+            .next()
+            .with_context(|| format!("fingerprinting {table}"))?
+        {
+            n += 1;
+            for i in 0..cols {
+                use rusqlite::types::ValueRef;
+                match row.get_ref(i)? {
+                    ValueRef::Null => feed(&mut h, b"\x00n"),
+                    ValueRef::Integer(v) => {
+                        feed(&mut h, b"\x00i");
+                        feed(&mut h, &v.to_le_bytes());
+                    }
+                    ValueRef::Real(v) => {
+                        feed(&mut h, b"\x00r");
+                        feed(&mut h, &v.to_le_bytes());
+                    }
+                    ValueRef::Text(v) => {
+                        feed(&mut h, b"\x00t");
+                        feed(&mut h, v);
+                    }
+                    ValueRef::Blob(v) => {
+                        feed(&mut h, b"\x00b");
+                        feed(&mut h, v);
+                    }
+                }
+            }
+        }
+        parts.push(format!("{table}={n}:{h:016x}"));
     }
     Ok(parts.join(","))
 }

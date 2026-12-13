@@ -6143,3 +6143,19 @@ fn an_existing_link_added_again_changes_nothing_on_the_report() {
         "no second resolves note"
     );
 }
+
+#[test]
+fn a_retryable_error_kept_in_the_chain_is_never_marked_refused() {
+    use super::tasks::refusal;
+    let io = || std::io::Error::other("disk busy");
+    // Kept in the chain with `.context`: still retryable.
+    let kept = anyhow::Error::new(io()).context("verifying ancestry on the store checkout failed");
+    assert!(!agent_bus::is_refused(&refusal(kept)));
+    // Formatted into a new message: the type is gone, so it reads as a refusal.
+    let formatted = anyhow::anyhow!("verifying ancestry failed: {:#}", anyhow::Error::new(io()));
+    assert!(agent_bus::is_refused(&refusal(formatted)));
+    // A domain refusal stays one, with its text unchanged.
+    let refused = refusal(anyhow::anyhow!("t1 is not a report"));
+    assert!(agent_bus::is_refused(&refused));
+    assert_eq!(format!("{refused:#}"), "t1 is not a report");
+}

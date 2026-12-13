@@ -2484,6 +2484,29 @@ fn a_failing_migration_copies_the_backup_again_only_after_a_v2_write() {
     drop(Store::open(&path).unwrap());
     drop(Store::open(&path).unwrap());
     assert_eq!(inode(), first, "no copy without a change");
+    // An in-place v2 update outside task_items (a decision answered) counts.
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE decisions SET status = 'answered', answer_verbatim = 'yes' WHERE id = 'hub-d1'",
+            [],
+        )
+        .unwrap();
+    drop(Store::open(&path).unwrap());
+    let second = inode();
+    assert_ne!(second, first, "replaced after an in-place decision answer");
+    let answered: String = Connection::open(&backup)
+        .unwrap()
+        .query_row(
+            "SELECT status FROM decisions WHERE id = 'hub-d1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(answered, "answered");
+    drop(Store::open(&path).unwrap());
+    assert_eq!(inode(), second, "and kept again until the next write");
+    let first = second;
     // A v2 write since the backup: the next attempt replaces it.
     Connection::open(&path)
         .unwrap()
