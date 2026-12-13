@@ -1266,9 +1266,24 @@ mod tests {
 
     #[test]
     fn parse_task_states_deduplicates_and_validates() {
-        let parsed = parse_task_states(&["green,landed".to_string(), "green".to_string()]).unwrap();
-        assert_eq!(parsed, vec![TaskState::Green, TaskState::Landed]);
+        let parsed = parse_task_states(&["done,active".to_string(), "done".to_string()]).unwrap();
+        assert_eq!(parsed, vec![TaskState::Done, TaskState::Active]);
         assert!(parse_task_states(&["idle".to_string()]).is_err());
+    }
+
+    #[test]
+    fn parse_task_states_maps_in_progress_and_refuses_pre_v3_states() {
+        let parsed =
+            parse_task_states(&["in_progress,active".to_string(), "open".to_string()]).unwrap();
+        assert_eq!(parsed, vec![TaskState::Active, TaskState::Open]);
+        for old in ["review", "green", "landed", "installed"] {
+            let err = parse_task_states(&[old.to_string()]).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                agent_bus::TASK_PRE_V3_STATE_HINT,
+                "state {old}"
+            );
+        }
     }
 
     #[test]
@@ -1277,20 +1292,40 @@ mod tests {
             id: "hub-t5".into(),
             title: "Ship batch".into(),
             source: "rmuxai".into(),
-            state: TaskState::Green,
+            state: TaskState::Active,
             version: 4,
-            green_revision: "abcdef0123456789abcdef0123456789abcdef01".into(),
+            check_rev: "abcdef0123456789abcdef0123456789abcdef01".into(),
             ..Default::default()
         };
-        let line = format_watch_line(Some(TaskState::Review), &item);
+        let line = format_watch_line(Some(TaskState::Open), &item);
         assert_eq!(
             line,
-            "hub-t5: review -> green (rmuxai, v4, ref abcdef012345) Ship batch"
+            "hub-t5: open -> active (rmuxai, v4, check abcdef012345) Ship batch"
         );
         let initial = format_watch_line(None, &item);
         assert_eq!(
             initial,
-            "hub-t5: green (rmuxai, v4, ref abcdef012345) Ship batch"
+            "hub-t5: active (rmuxai, v4, check abcdef012345) Ship batch"
+        );
+    }
+
+    #[test]
+    fn format_watch_line_shows_landed_rev_and_installs() {
+        let item = TaskItem {
+            id: "hub-t6".into(),
+            source: "rmuxai".into(),
+            state: TaskState::Done,
+            version: 7,
+            check_rev: "1111111111111111111111111111111111111111".into(),
+            landed_rev: "abcdef0123456789abcdef0123456789abcdef01".into(),
+            target_hosts: vec!["alpha".into(), "beta".into()],
+            installed_hosts: vec!["alpha".into()],
+            ..Default::default()
+        };
+        let line = format_watch_line(Some(TaskState::Active), &item);
+        assert_eq!(
+            line,
+            "hub-t6: active -> done (rmuxai, v7, landed abcdef012345, installs 1/2)"
         );
     }
 }

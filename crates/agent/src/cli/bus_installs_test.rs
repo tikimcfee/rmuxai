@@ -230,7 +230,6 @@ impl StoreHost {
                 &caller,
                 TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
                     id: created.id.clone(),
-                    state: Some(TaskState::Review),
                     source_ref: Some(TaskRefInput {
                         source: source.to_string(),
                         line: "main".to_string(),
@@ -243,32 +242,24 @@ impl StoreHost {
                 }))),
             )
             .unwrap();
-        let _ = self
-            .svc()
-            .tasks(
-                &caller,
-                TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
-                    id: created.id.clone(),
-                    state: Some(TaskState::Green),
-                    no_job: true,
-                    note: "manual person green for test".to_string(),
-                    ..Default::default()
-                }))),
-            )
-            .unwrap();
+        // Schema v3: a task lands by moving to done with a verified landing
+        // ("contained": the head revision itself is the landed revision).
         let TaskReply::Item(landed) = self
             .svc()
             .tasks(
                 &caller,
                 TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
                     id: created.id.clone(),
-                    state: Some(TaskState::Landed),
+                    state: Some(TaskState::Done),
                     land_check: Some(TaskLandCheck {
                         published_line: "origin/main".to_string(),
                         published_tip: rev.to_string(),
                         source_url: "github.com/example/rmuxai".to_string(),
+                        match_kind: agent_bus::LAND_MATCH_CONTAINED.to_string(),
+                        landed_revision: rev.to_string(),
                         ..Default::default()
                     }),
+                    resolution: Some(format!("landed {title} in the install test")),
                     ..Default::default()
                 }))),
             )
@@ -276,7 +267,8 @@ impl StoreHost {
         else {
             panic!("expected landed Item");
         };
-        assert_eq!(landed.state, TaskState::Landed);
+        assert_eq!(landed.state, TaskState::Done);
+        assert_eq!(landed.landed_rev, rev);
         landed
     }
 
@@ -300,7 +292,8 @@ impl StoreHost {
             .tasks(
                 &self.person_caller(),
                 TaskRequest::new(TaskAction::List(agent_bus::TaskListRequest {
-                    state: Some(TaskState::Landed),
+                    state: Some(TaskState::Done),
+                    all: true,
                     ..Default::default()
                 })),
             )
@@ -309,6 +302,29 @@ impl StoreHost {
             panic!("expected Items");
         };
         items
+            .into_iter()
+            .filter(|it| !it.landed_rev.is_empty())
+            .collect()
+    }
+
+    /// Asserts `id` is done and landed and every target host has installed:
+    /// recording installs never moves state (there is no installed state).
+    fn assert_all_installed(&self, id: &str) -> TaskDetail {
+        let det = self.show(id);
+        assert_eq!(det.item.state, TaskState::Done, "{id} stays done");
+        assert!(!det.item.landed_rev.is_empty(), "{id} keeps its landed_rev");
+        assert!(!det.item.target_hosts.is_empty());
+        for target in &det.item.target_hosts {
+            assert!(
+                det.item
+                    .installed_hosts
+                    .iter()
+                    .any(|h| h.eq_ignore_ascii_case(target)),
+                "{id}: target {target} not installed: installed_hosts={:?}",
+                det.item.installed_hosts
+            );
+        }
+        det
     }
 }
 
@@ -444,8 +460,9 @@ fn install_watcher_checks_own_host_build_at_start() {
     assert_eq!(w_dirty.installs_recorded(), 0);
     assert_eq!(w_dirty.skips_recorded(), 1);
     let det_dirty = store.show(&t_dirty.id);
-    assert_eq!(det_dirty.item.state, TaskState::Landed);
+    assert_eq!(det_dirty.item.state, TaskState::Done);
     assert!(det_dirty.installs.is_empty());
+    assert!(det_dirty.item.installed_hosts.is_empty());
     let rendered = format_task_detail(&det_dirty);
     assert!(
         rendered.contains("hub: waiting (") && rendered.contains("local changes"),
@@ -453,8 +470,8 @@ fn install_watcher_checks_own_host_build_at_start() {
     );
     w_dirty.stop();
 
-    // Second: clean local build containing rev_task at start records fleet_build install
-    // and transitions landed -> installed automatically.
+    // Second: clean local build containing rev_task at start records a fleet_build
+    // install automatically; every target installed, the task stays done.
     let (_logs2, log2) = capture_log();
     let w_clean = InstallWatcher::start_with(
         bus.connect(),
@@ -474,8 +491,7 @@ fn install_watcher_checks_own_host_build_at_start() {
         "clean startup check must finish"
     );
     assert_eq!(w_clean.installs_recorded(), 1);
-    let det_clean = store.show(&t_dirty.id);
-    assert_eq!(det_clean.item.state, TaskState::Installed);
+    let det_clean = store.assert_all_installed(&t_dirty.id);
     assert_eq!(det_clean.installs.len(), 1);
     assert_eq!(det_clean.installs[0].host, "hub");
     assert_eq!(det_clean.installs[0].build_revision, repo.rev_new);
@@ -485,8 +501,7 @@ fn install_watcher_checks_own_host_build_at_start() {
 }
 
 #[test]
-fn install_watcher_alive_up_records_install_refuses_dirty_and_uncontained_and_transitions_installed()
- {
+fn install_watcher_alive_up_records_install_refuses_dirty_and_uncontained_until_all_installed() {
     let repo = ScratchSource::new();
     let bus = crate::require_bus!(TestBus::start_as("hub"));
     let store = StoreHost::on_bus(&bus);
@@ -536,27 +551,29 @@ fn install_watcher_alive_up_records_install_refuses_dirty_and_uncontained_and_tr
     .unwrap();
     assert!(watcher.wait_checks(1, WAIT_TIMEOUT));
     let after_start = store.show(&item.id);
-    assert_eq!(after_start.item.state, TaskState::Landed);
+    assert_eq!(after_start.item.state, TaskState::Done);
     assert_eq!(after_start.installs.len(), 1);
     assert_eq!(after_start.installs[0].host, "hub");
     let landed_table = format_task_table_with(&store.list_landed(), true);
     assert!(
-        landed_table.contains("1/2 waiting"),
-        "landed list should report 1/2 waiting:\n{landed_table}"
+        landed_table.contains("BADGES") && landed_table.contains("installs 1/2"),
+        "landed list should report installs 1/2 in its badges:\n{landed_table}"
     );
 
-    // 1. laptop comes up running rev_old (does NOT contain rev_task) -> refused, stays landed.
+    // 1. laptop comes up running rev_old (does NOT contain rev_task) -> refused, still waiting.
     let mut alive1 = peer_conn.declare_alive(&subject_alive("laptop")).unwrap();
     peer_conn.flush().unwrap();
     assert!(watcher.wait_checks(2, WAIT_TIMEOUT));
     let det1 = store.show(&item.id);
-    assert_eq!(det1.item.state, TaskState::Landed);
+    assert_eq!(det1.item.state, TaskState::Done);
     assert_eq!(det1.installs.len(), 1);
     let shown1 = format_task_detail(&det1);
     assert!(
         shown1.contains("hub: installed ")
             && shown1.contains("laptop: waiting (")
-            && shown1.contains("does not contain revision"),
+            && shown1.contains("does not contain revision")
+            && shown1.contains("installs: 1/2 (waiting: laptop)")
+            && shown1.contains("install checkout: "),
         "task show should list hub installed and laptop waiting with uncontained reason:\n{shown1}"
     );
 
@@ -574,7 +591,7 @@ fn install_watcher_alive_up_records_install_refuses_dirty_and_uncontained_and_tr
     peer_conn.flush().unwrap();
     assert!(watcher.wait_checks(3, WAIT_TIMEOUT));
     let det2 = store.show(&item.id);
-    assert_eq!(det2.item.state, TaskState::Landed);
+    assert_eq!(det2.item.state, TaskState::Done);
     assert_eq!(det2.installs.len(), 1);
     let shown2 = format_task_detail(&det2);
     assert!(
@@ -582,7 +599,8 @@ fn install_watcher_alive_up_records_install_refuses_dirty_and_uncontained_and_tr
         "task show should list laptop waiting due to local changes:\n{shown2}"
     );
 
-    // 3. laptop restarts running clean rev_new (contains rev_task) -> recorded and landed -> installed!
+    // 3. laptop restarts running clean rev_new (contains rev_task) -> recorded; every
+    //    target has installed and the task stays done.
     let ev_before_down2 = watcher.events_handled();
     alive2.undeclare().unwrap();
     peer_conn.flush().unwrap();
@@ -595,14 +613,14 @@ fn install_watcher_alive_up_records_install_refuses_dirty_and_uncontained_and_tr
     let _alive3 = peer_conn.declare_alive(&subject_alive("laptop")).unwrap();
     peer_conn.flush().unwrap();
     assert!(watcher.wait_checks(4, WAIT_TIMEOUT));
-    let det3 = store.show(&item.id);
-    assert_eq!(det3.item.state, TaskState::Installed);
+    let det3 = store.assert_all_installed(&item.id);
     assert_eq!(det3.installs.len(), 2);
     assert!(det3.install_skips.is_empty());
     let shown3 = format_task_detail(&det3);
     assert!(
         shown3.contains("hub: installed ")
             && shown3.contains("laptop: installed ")
+            && shown3.contains("installs: 2/2")
             && !shown3.contains("waiting"),
         "task show should list both targets installed:\n{shown3}"
     );
@@ -651,7 +669,7 @@ fn install_watcher_no_registered_checkout_gives_no_auto_install_and_task_show_hi
     assert_eq!(watcher.installs_recorded(), 0);
 
     let detail = store.show(&item.id);
-    assert_eq!(detail.item.state, TaskState::Landed);
+    assert_eq!(detail.item.state, TaskState::Done);
     assert!(detail.installs.is_empty());
     assert!(detail.registered_source_dir.is_empty());
     let shown = format_task_detail(&detail);
@@ -703,7 +721,7 @@ fn install_watcher_skips_older_peer_without_build_revision_and_explains_in_task_
     assert_eq!(watcher.skips_recorded(), 1);
 
     let det = store.show(&item.id);
-    assert_eq!(det.item.state, TaskState::Landed);
+    assert_eq!(det.item.state, TaskState::Done);
     assert!(det.installs.is_empty());
     let shown = format_task_detail(&det);
     assert!(
@@ -772,20 +790,20 @@ fn install_watcher_start_or_log_logs_and_returns_none_on_closed_conn() {
 }
 
 #[test]
-fn install_watcher_uses_green_revision_not_head_ref_and_skips_empty_green() {
+fn install_watcher_uses_landed_rev_not_head_ref_and_ignores_done_without_landing() {
     let repo = ScratchSource::new();
     let bus = crate::require_bus!(TestBus::start_as("hub"));
     let store = StoreHost::on_bus(&bus);
     store.register_source("rmuxai", &repo.work);
 
     // Create a landed task at `rev_new`, then simulate a corrupted/swapped head ref
-    // pointing at `rev_old` directly in SQLite: watcher MUST check `green_revision`
+    // pointing at `rev_old` directly in SQLite: watcher MUST check `landed_rev`
     // (`rev_new`), NOT head ref (`rev_old`), so a build at `rev_task` does NOT qualify!
-    let t_green = store.create_landed_task("Green pinned", "rmuxai", &repo.rev_new, &["hub"]);
+    let t_landed = store.create_landed_task("Landed pinned", "rmuxai", &repo.rev_new, &["hub"]);
     store
         .env
         .store()
-        .mutate_task_item(&t_green.id, None, |ctx| {
+        .mutate_task_item(&t_landed.id, None, |ctx| {
             ctx.attach_ref(&agent_store::task_items::NewTaskRef {
                 source: "rmuxai".into(),
                 line: "main".into(),
@@ -798,13 +816,15 @@ fn install_watcher_uses_green_revision_not_head_ref_and_skips_empty_green() {
         })
         .unwrap();
 
-    // Also create a landed task with empty `green_revision`: must be skipped cleanly.
-    let t_empty = store.create_landed_task("Empty green", "rmuxai", &repo.rev_old, &["hub"]);
+    // Also a done task whose `landed_rev` is empty: it never landed, so the
+    // watcher leaves it alone (no install, no skip) even though the build at
+    // `rev_task` contains its head ref (`rev_old`).
+    let t_empty = store.create_landed_task("Done unlanded", "rmuxai", &repo.rev_old, &["hub"]);
     store
         .env
         .store()
         .mutate_task_item(&t_empty.id, None, |ctx| {
-            ctx.item.green_revision.clear();
+            ctx.item.landed_rev.clear();
             Ok(())
         })
         .unwrap();
@@ -826,21 +846,24 @@ fn install_watcher_uses_green_revision_not_head_ref_and_skips_empty_green() {
     assert!(watcher.wait_checks(1, WAIT_TIMEOUT));
     assert_eq!(watcher.installs_recorded(), 0);
 
-    let det_green = store.show(&t_green.id);
-    assert_eq!(det_green.item.state, TaskState::Landed);
+    let det_landed = store.show(&t_landed.id);
+    assert_eq!(det_landed.item.state, TaskState::Done);
     assert!(
-        format_task_detail(&det_green).contains("does not contain revision"),
-        "watcher must check green_revision (rev_new), not head ref (rev_old):\n{}",
-        format_task_detail(&det_green)
+        format_task_detail(&det_landed).contains("does not contain revision"),
+        "watcher must check landed_rev (rev_new), not head ref (rev_old):\n{}",
+        format_task_detail(&det_landed)
     );
 
     let det_empty = store.show(&t_empty.id);
-    assert_eq!(det_empty.item.state, TaskState::Landed);
+    assert_eq!(det_empty.item.state, TaskState::Done);
+    assert!(det_empty.item.landed_rev.is_empty());
+    assert!(det_empty.installs.is_empty());
     assert!(
-        format_task_detail(&det_empty).contains("no green_revision recorded"),
-        "watcher must skip when green_revision is empty:\n{}",
-        format_task_detail(&det_empty)
+        det_empty.install_skips.is_empty(),
+        "a done task without landed_rev is not an install candidate: {:?}",
+        det_empty.install_skips
     );
+    assert_eq!(watcher.skips_recorded(), 1, "only the landed task skips");
     watcher.stop();
 }
 
@@ -885,21 +908,23 @@ fn install_watcher_reacts_to_landed_target_hosts_and_config_sources_changes() {
     .unwrap();
     assert!(watcher.wait_checks(1, WAIT_TIMEOUT));
 
-    // 1. Task transitions to `landed` targeting `hub` while no checkout is registered.
+    // 1. Task lands (done with landed_rev) targeting `hub` while no checkout is registered.
     let checks_before_land1 = watcher.checks_completed();
     let item = store.create_landed_task("Event-driven retry", "rmuxai", &repo.rev_task, &["hub"]);
     assert!(watcher.wait_checks(checks_before_land1 + 1, WAIT_TIMEOUT));
-    assert_eq!(store.show(&item.id).item.state, TaskState::Landed);
+    let det1 = store.show(&item.id);
+    assert_eq!(det1.item.state, TaskState::Done);
+    assert!(det1.item.installed_hosts.is_empty());
 
     // 2. Registering `config sources set rmuxai <dir>` publishes CHANGED_TASKS ->
-    //    watcher reacts immediately and installs `hub` -> `landed -> installed`!
+    //    watcher reacts immediately and installs `hub` (every target installed).
     let checks_before_cfg = watcher.checks_completed();
     store.register_source("rmuxai", &repo.work);
     assert!(watcher.wait_checks(checks_before_cfg + 1, WAIT_TIMEOUT));
-    assert_eq!(store.show(&item.id).item.state, TaskState::Installed);
+    store.assert_all_installed(&item.id);
 
-    // 3. A second task lands targeting `hub` + `laptop`: watcher reacts to the `landed`
-    //    transition immediately (no Alive(up) needed!) and installs BOTH `hub` and `laptop`!
+    // 3. A second task lands targeting `hub` + `laptop`: watcher reacts to the landing
+    //    immediately (no Alive(up) needed!) and installs BOTH `hub` and `laptop`!
     let checks_before_land = watcher.checks_completed();
     let item2 = store.create_landed_task(
         "Immediate on land",
@@ -908,11 +933,10 @@ fn install_watcher_reacts_to_landed_target_hosts_and_config_sources_changes() {
         &["hub", "laptop"],
     );
     assert!(watcher.wait_checks(checks_before_land + 2, WAIT_TIMEOUT));
-    let det2 = store.show(&item2.id);
-    assert_eq!(det2.item.state, TaskState::Installed);
+    let det2 = store.assert_all_installed(&item2.id);
     assert_eq!(det2.installs.len(), 2);
 
-    // 4. A third task lands targeting only `offline` (stays landed), then `laptop` is added
+    // 4. A third task lands targeting only `offline` (stays waiting), then `laptop` is added
     //    via `target_hosts` update -> watcher reacts to the `target_hosts` edit and installs `laptop`!
     let checks_before_item3 = watcher.checks_completed();
     let item3 =
@@ -934,7 +958,16 @@ fn install_watcher_reacts_to_landed_target_hosts_and_config_sources_changes() {
     // Watcher re-checks waiting targets on the target_hosts edit and installs `laptop`!
     assert!(watcher.wait_checks(checks_before_add + 2, WAIT_TIMEOUT));
     let det3 = store.show(&item3.id);
-    assert_eq!(det3.item.state, TaskState::Landed);
+    assert_eq!(det3.item.state, TaskState::Done);
+    assert!(
+        !det3
+            .item
+            .installed_hosts
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case("offline")),
+        "offline is still waiting: {:?}",
+        det3.item.installed_hosts
+    );
     assert!(
         det3.installs.iter().any(|i| i.host == "laptop"),
         "expected laptop installed after target_hosts edit: {:?}",
@@ -977,7 +1010,8 @@ fn install_watcher_failed_fleet_records_skip_and_retries_on_next_alive_and_insta
     peer_conn.flush().unwrap();
     assert!(watcher.wait_checks(2, WAIT_TIMEOUT));
     let det_fail = store.show(&item.id);
-    assert_eq!(det_fail.item.state, TaskState::Landed);
+    assert_eq!(det_fail.item.state, TaskState::Done);
+    assert!(det_fail.item.installed_hosts.is_empty());
     assert!(
         format_task_detail(&det_fail).contains("could not reach laptop:"),
         "expected failed fleet skip note:\n{}",
@@ -985,7 +1019,7 @@ fn install_watcher_failed_fleet_records_skip_and_retries_on_next_alive_and_insta
     );
 
     // 2. Now `laptop` serves OP_FLEET with clean rev_new and re-announces Alive(up)
-    //    -> retries cleanly and moves `landed -> installed`!
+    //    -> retries cleanly and records the install (state stays done).
     let _peer_rpc = serve_rpc(
         &peer_conn,
         "laptop",
@@ -1006,7 +1040,7 @@ fn install_watcher_failed_fleet_records_skip_and_retries_on_next_alive_and_insta
     let _alive2 = peer_conn.declare_alive(&subject_alive("laptop")).unwrap();
     peer_conn.flush().unwrap();
     assert!(watcher.wait_checks(3, WAIT_TIMEOUT));
-    assert_eq!(store.show(&item.id).item.state, TaskState::Installed);
+    store.assert_all_installed(&item.id);
     watcher.stop();
 
     // 3. On-demand `run_install_check_once` ("I just fetched the store checkout"):
@@ -1032,8 +1066,8 @@ fn install_watcher_failed_fleet_records_skip_and_retries_on_next_alive_and_insta
     assert_eq!(summary.checked_tasks, 1);
     assert_eq!(summary.installed.len(), 1);
     assert_eq!(summary.installed[0].host, "laptop");
-    assert_eq!(summary.installed[0].state, "installed");
-    assert_eq!(store.show(&item2.id).item.state, TaskState::Installed);
+    assert_eq!(summary.installed[0].state, "done");
+    store.assert_all_installed(&item2.id);
 }
 
 #[test]
@@ -1100,15 +1134,15 @@ fn install_watcher_closed_subscription_logs_once_and_reports_stopped_in_config_s
 }
 
 #[test]
-fn install_watcher_moves_batch_parent_and_children_to_installed_together() {
+fn install_watcher_installs_batch_parent_and_children_together() {
     let bus = crate::require_bus!(TestBus::start_as("hub"));
     let repo = ScratchSource::new();
     let store = StoreHost::on_bus(&bus);
     store.register_source("rmuxai", &repo.work);
 
     let caller = store.person_caller();
-    // Create landed parent (at `rev_task`) and landed child (whose own
-    // `green_revision` is `rev_old`, landed via squash `landed_revision = rev_task`).
+    // Create landed parent (at `rev_task`) and landed child (whose own head
+    // revision is `rev_old`, landed via the batch match at `landed_revision = rev_task`).
     let parent = store.create_landed_task("Batch parent", "rmuxai", &repo.rev_task, &["hub"]);
     let TaskReply::Item(child_created) = store
         .svc()
@@ -1142,7 +1176,6 @@ fn install_watcher_moves_batch_parent_and_children_to_installed_together() {
             &caller,
             TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: child_created.id.clone(),
-                state: Some(TaskState::Review),
                 source_ref: Some(TaskRefInput {
                     source: "rmuxai".into(),
                     line: "batch".into(),
@@ -1155,26 +1188,14 @@ fn install_watcher_moves_batch_parent_and_children_to_installed_together() {
             }))),
         )
         .unwrap();
-    let _ = store
+    let TaskReply::Item(child_landed) = store
         .svc()
         .tasks(
             &caller,
             TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
                 id: child_created.id.clone(),
-                state: Some(TaskState::Green),
-                no_job: true,
-                note: "test green".into(),
-                ..Default::default()
-            }))),
-        )
-        .unwrap();
-    let _ = store
-        .svc()
-        .tasks(
-            &caller,
-            TaskRequest::new(TaskAction::Update(Box::new(TaskUpdateRequest {
-                id: child_created.id.clone(),
-                state: Some(TaskState::Landed),
+                state: Some(TaskState::Done),
+                resolution: Some("landed with its batch".into()),
                 land_check: Some(TaskLandCheck {
                     published_line: "origin/main".into(),
                     published_tip: repo.rev_task.clone(),
@@ -1187,7 +1208,12 @@ fn install_watcher_moves_batch_parent_and_children_to_installed_together() {
                 ..Default::default()
             }))),
         )
-        .unwrap();
+        .unwrap()
+    else {
+        panic!("expected landed child Item");
+    };
+    assert_eq!(child_landed.state, TaskState::Done);
+    assert_eq!(child_landed.landed_rev, repo.rev_task);
 
     // Start InstallWatcher with local build at `rev_new` (contains `rev_task`).
     let nc = bus.connect();
@@ -1206,10 +1232,8 @@ fn install_watcher_moves_batch_parent_and_children_to_installed_together() {
     )
     .unwrap();
     assert!(watcher.wait_checks(1, WAIT_TIMEOUT));
-    assert_eq!(store.show(&parent.id).item.state, TaskState::Installed);
-    assert_eq!(
-        store.show(&child_created.id).item.state,
-        TaskState::Installed
-    );
+    assert_eq!(watcher.installs_recorded(), 2);
+    store.assert_all_installed(&parent.id);
+    store.assert_all_installed(&child_created.id);
     watcher.stop();
 }
