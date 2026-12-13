@@ -769,7 +769,8 @@ fn wait_stop_bounded(stop: &BusStop, max_wait: Duration) {
 pub fn run_bus_run(ctx: &Ctx, args: &BusRunArgs) -> anyhow::Result<()> {
     let stop = BusStop::for_signals()?;
     let args = run_settings(ctx, args, &|f| ctx.changed(f))?;
-    serve_bus(ctx, &args, None, &stop)
+    let log_path = std::path::Path::new(&ctx.cfg().bus_dir()).join(agent_bus::BUS_LOG_FILE);
+    serve_bus_with_log(ctx, &args, None, &stop, Some(&log_path))
 }
 
 /// What bus run runs with: its flags, and with --saved the saved settings
@@ -832,6 +833,81 @@ pub fn run_settings(
     Ok(args)
 }
 
+/// `MakeWriter` that buffers each formatted tracing event and emits it in a
+/// single `write(2)` onto an `O_APPEND` file descriptor so `agent bus run` and
+/// `agent-busd` sharing `bus.log` never interleave partial lines.
+#[derive(Clone)]
+struct SingleWriteAppendFile {
+    file: Arc<std::fs::File>,
+}
+
+impl SingleWriteAppendFile {
+    fn open(path: &std::path::Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)?;
+        Ok(Self {
+            file: Arc::new(file),
+        })
+    }
+}
+
+struct SingleWriteGuard {
+    file: Arc<std::fs::File>,
+    buf: Vec<u8>,
+}
+
+impl std::io::Write for SingleWriteGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for SingleWriteGuard {
+    fn drop(&mut self) {
+        if !self.buf.is_empty() {
+            let mut file_ref: &std::fs::File = &self.file;
+            let _ = std::io::Write::write_all(&mut file_ref, &self.buf);
+        }
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SingleWriteAppendFile {
+    type Writer = SingleWriteGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        SingleWriteGuard {
+            file: Arc::clone(&self.file),
+            buf: Vec::with_capacity(256),
+        }
+    }
+}
+
+fn init_bus_run_logging(log_path: &std::path::Path) {
+    let Ok(writer) = SingleWriteAppendFile::open(log_path) else {
+        return;
+    };
+    let default_filter = "warn,agent_bus=info,agent::cli::bus_stream=info";
+    let filter = match std::env::var("RUST_LOG") {
+        Ok(val) if !val.trim().is_empty() => tracing_subscriber::EnvFilter::try_new(val)
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(default_filter)),
+        _ => tracing_subscriber::EnvFilter::new(default_filter),
+    };
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_ansi(false)
+        .with_writer(writer)
+        .try_init();
+}
+
 /// Serves the bus as bus run does, with agent-busd at busd (None: beside
 /// this binary, else on PATH), until stop says to.
 pub fn serve_bus(
@@ -839,6 +915,19 @@ pub fn serve_bus(
     args: &BusRunArgs,
     busd: Option<std::path::PathBuf>,
     stop: &BusStop,
+) -> anyhow::Result<()> {
+    serve_bus_with_log(ctx, args, busd, stop, None)
+}
+
+/// Like [`serve_bus`], optionally initialising `agent bus run` tracing to
+/// `log_path` (an explicit path, e.g. `<bus_dir>/bus.log`, or `None` for tests
+/// that do not want a global file subscriber).
+pub fn serve_bus_with_log(
+    ctx: &Ctx,
+    args: &BusRunArgs,
+    busd: Option<std::path::PathBuf>,
+    stop: &BusStop,
+    log_path: Option<&std::path::Path>,
 ) -> anyhow::Result<()> {
     let cfg = ctx.cfg();
     let host = cfg.host.clone();
@@ -896,6 +985,9 @@ pub fn serve_bus(
         remote_ops: Some(args.remote_ops.clone()),
         busd_path: busd.clone(),
     })?);
+    if let Some(path) = log_path {
+        init_bus_run_logging(path);
+    }
     cleanup_retired_mux_files(ctx);
 
     let Some(nc) = connect_own_bus(ctx, &d, stop)? else {

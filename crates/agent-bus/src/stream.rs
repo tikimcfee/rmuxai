@@ -2550,6 +2550,8 @@ struct LinkState {
     ready_hosts: HashSet<String>,
     link_ver: HashMap<String, u64>,
     down_reasons: HashMap<String, &'static str>,
+    last_down_at: HashMap<String, Instant>,
+    last_up_at: HashMap<String, Instant>,
     /// Per-host down reason armed before `probe("wake" | "network")` tagged with
     /// the probe's generation (L8 + Round 2 E): consumed by that host's next
     /// liveliness DELETE, cleared on its next `up`, or cleared by the session
@@ -2580,6 +2582,8 @@ impl LinkState {
             ready_hosts: HashSet::new(),
             link_ver: HashMap::new(),
             down_reasons: HashMap::new(),
+            last_down_at: HashMap::new(),
+            last_up_at: HashMap::new(),
             pending_probe_down_reason: HashMap::new(),
             cleared_probe_gens: HashSet::new(),
             next_watcher_id: 1,
@@ -2616,7 +2620,20 @@ impl LinkState {
         {
             self.down_reasons.remove(host);
             self.pending_probe_down_reason.remove(host);
+            let since_down_ms = self
+                .last_down_at
+                .get(host)
+                .map(|t| t.elapsed().as_millis() as u64);
+            self.last_up_at.insert(host.to_string(), Instant::now());
             let ver = self.bump_ver(host);
+            tracing::info!(
+                host,
+                up = true,
+                reason = "",
+                ver,
+                since_down_ms,
+                "wake-timeline: host_ready"
+            );
             self.broadcast(LinkFeedEvent::Link {
                 host: host.to_string(),
                 up: true,
@@ -2645,7 +2662,20 @@ impl LinkState {
             && reason != "not_ready";
         if was_ready || upgrading_not_ready {
             self.down_reasons.insert(host.to_string(), reason);
+            let since_up_ms = self
+                .last_up_at
+                .get(host)
+                .map(|t| t.elapsed().as_millis() as u64);
+            self.last_down_at.insert(host.to_string(), Instant::now());
             let ver = self.bump_ver(host);
+            tracing::info!(
+                host,
+                up = false,
+                reason,
+                ver,
+                since_up_ms,
+                "wake-timeline: host_ready"
+            );
             self.broadcast(LinkFeedEvent::Link {
                 host: host.to_string(),
                 up: false,
@@ -2947,6 +2977,15 @@ impl LinkTracker {
             .insert(host.into());
     }
 
+    /// Milliseconds since `host` last became ready (`up = true`), for
+    /// `wake-timeline: stream_open` correlation.
+    pub fn since_host_up_ms(&self, host: &str) -> Option<u64> {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.last_up_at
+            .get(host)
+            .map(|t| t.elapsed().as_millis() as u64)
+    }
+
     /// Runs one attached bus session, following `rmux/*/alive` and
     /// `rmux/*/serves/stream` strictly via liveliness subscription events (B3,
     /// zero `alive_now` calls), until the subscription closes or `session_ctx` /
@@ -3108,6 +3147,17 @@ impl LinkTracker {
                     if st.session_id != session_id {
                         break;
                     }
+                    let since_down_ms = st
+                        .last_down_at
+                        .get(alive_host)
+                        .map(|t| t.elapsed().as_millis() as u64);
+                    tracing::info!(
+                        host = alive_host,
+                        key = "alive",
+                        action = if deleted { "delete" } else { "put" },
+                        since_down_ms,
+                        "wake-timeline: liveliness"
+                    );
                     if !deleted {
                         st.alive_hosts.insert(alive_host.to_string());
                         st.seen_hosts.insert(alive_host.to_string());
@@ -3139,6 +3189,17 @@ impl LinkTracker {
                 if st.session_id != session_id {
                     break;
                 }
+                let since_down_ms = st
+                    .last_down_at
+                    .get(serves_host)
+                    .map(|t| t.elapsed().as_millis() as u64);
+                tracing::info!(
+                    host = serves_host,
+                    key = "serves_stream",
+                    action = if deleted { "delete" } else { "put" },
+                    since_down_ms,
+                    "wake-timeline: liveliness"
+                );
                 if !deleted {
                     st.serves_stream_hosts.insert(serves_host.to_string());
                     st.seen_hosts.insert(serves_host.to_string());
@@ -5303,5 +5364,53 @@ mod wire_tests {
         let err = tracker.clamp_error_to_gate("host-b", StreamErrorCode::HostOffline, "stopping");
         assert_eq!(err.code, StreamErrorCode::BusDown);
         assert_eq!(err.message, "stopping");
+    }
+
+    #[test]
+    fn wake_timeline_host_ready_emits_up_and_down_lines() {
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        struct BufGuard(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for BufGuard {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
+            type Writer = BufGuard;
+            fn make_writer(&'a self) -> Self::Writer {
+                BufGuard(Arc::clone(&self.0))
+            }
+        }
+
+        let buf = BufWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(buf.clone())
+            .finish();
+        let tracker = LinkTracker::new("host-a", None);
+
+        tracing::subscriber::with_default(subscriber, || {
+            let mut st = tracker.state.lock().unwrap();
+            st.alive_hosts.insert("host-b".to_string());
+            st.serves_stream_hosts.insert("host-b".to_string());
+            st.maybe_mark_ready("host-b");
+            st.alive_hosts.remove("host-b");
+            st.maybe_mark_down("host-b", None);
+        });
+
+        assert!(tracker.since_host_up_ms("host-b").is_some());
+        let logged = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logged.contains("wake-timeline: host_ready")
+                && logged.contains("host=\"host-b\"")
+                && logged.contains("up=true")
+                && logged.contains("up=false"),
+            "expected host_ready up/down lines in:\n{logged}"
+        );
     }
 }

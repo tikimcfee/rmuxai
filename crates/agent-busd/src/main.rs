@@ -39,8 +39,8 @@ use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_bus::zconfig::{self, RouterSpec};
@@ -409,6 +409,13 @@ async fn serve_router(
             if t.is_multicast() || t.whatami() != WhatAmI::Router {
                 return;
             }
+            let (probe_seq, since_probe_ms) = probe::since_last_probe();
+            tracing::info!(
+                zid = %t.zid(),
+                probe_seq,
+                since_probe_ms,
+                "wake-timeline: link_down"
+            );
             let _ = transport_tx.send(PeerEvent::RouterDelete(*t.zid()));
         })
         .await
@@ -427,8 +434,8 @@ async fn serve_router(
                 return;
             }
             let link = event.link();
+            let from_history = !link_history_done_cb.load(Ordering::Acquire);
             if is_peer_unicast_link(link) {
-                let from_history = !link_history_done_cb.load(Ordering::Acquire);
                 let _ = peer_tx.send(PeerEvent::LinkPut {
                     zid: *link.zid(),
                     from_history,
@@ -455,7 +462,19 @@ async fn serve_router(
             else {
                 return;
             };
-            if zenoh_link_tls::mark_link_established(src, dst) {
+            let backoff_reset = zenoh_link_tls::mark_link_established(src, dst);
+            let (probe_seq, since_probe_ms) = probe::since_last_probe();
+            tracing::info!(
+                zid = %link.zid(),
+                %src,
+                %dst,
+                from_history,
+                backoff_reset,
+                probe_seq,
+                since_probe_ms,
+                "wake-timeline: link_up"
+            );
+            if backoff_reset {
                 tracing::debug!(%src, %dst, "peer TLS transport established; backoff reset");
             }
         })
@@ -1033,13 +1052,66 @@ fn check_bus_dir(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `MakeWriter` that buffers each formatted event and emits it in a single
+/// `write(2)` onto an `O_APPEND` file descriptor so concurrent writers
+/// (`agent-busd` and `agent bus run` sharing `bus.log`) never interleave lines.
+#[derive(Clone)]
+struct SingleWriteAppendFile {
+    file: Arc<std::fs::File>,
+}
+
+impl SingleWriteAppendFile {
+    fn open(path: &Path) -> std::io::Result<Self> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(path)?;
+        Ok(Self {
+            file: Arc::new(file),
+        })
+    }
+}
+
+struct SingleWriteGuard {
+    file: Arc<std::fs::File>,
+    buf: Vec<u8>,
+}
+
+impl Write for SingleWriteGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for SingleWriteGuard {
+    fn drop(&mut self) {
+        if !self.buf.is_empty() {
+            let mut file_ref: &std::fs::File = &self.file;
+            let _ = file_ref.write_all(&self.buf);
+        }
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SingleWriteAppendFile {
+    type Writer = SingleWriteGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        SingleWriteGuard {
+            file: Arc::clone(&self.file),
+            buf: Vec::with_capacity(256),
+        }
+    }
+}
+
 fn init_logging(dir: &Path) -> anyhow::Result<()> {
     let log_path = dir.join(BUS_LOG_FILE);
-    let log_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(&log_path)
+    let writer = SingleWriteAppendFile::open(&log_path)
         .map_err(|e| anyhow::anyhow!("opening {}: {e}", log_path.display()))?;
     let filter = match std::env::var("RUST_LOG") {
         Ok(val) if !val.trim().is_empty() => {
@@ -1050,7 +1122,7 @@ fn init_logging(dir: &Path) -> anyhow::Result<()> {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_ansi(false)
-        .with_writer(Mutex::new(log_file))
+        .with_writer(writer)
         .try_init();
     Ok(())
 }
@@ -1481,6 +1553,8 @@ fn parse_bool(s: &str) -> Result<bool, ()> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
 
     fn s(items: &[&str]) -> Vec<String> {
@@ -1946,5 +2020,47 @@ mod tests {
             .await,
             "stalled shutdown step must time out and return false"
         );
+    }
+
+    #[test]
+    fn single_write_append_file_writes_complete_lines_with_0600_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(BUS_LOG_FILE);
+        let writer = SingleWriteAppendFile::open(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "bus.log must be mode 0600");
+
+        let mut threads = Vec::new();
+        for tid in 0..4usize {
+            let w = writer.clone();
+            threads.push(std::thread::spawn(move || {
+                let subscriber = tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_writer(w)
+                    .finish();
+                tracing::subscriber::with_default(subscriber, || {
+                    for seq in 0..10usize {
+                        tracing::info!(tid, seq, "wake-timeline: concurrent_line");
+                    }
+                });
+            }));
+        }
+        for th in threads {
+            th.join().unwrap();
+        }
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(
+            lines.len(),
+            40,
+            "expected 40 complete lines, got:\n{content}"
+        );
+        for line in lines {
+            assert!(
+                line.contains("wake-timeline: concurrent_line"),
+                "interleaved or malformed line: {line:?}"
+            );
+        }
     }
 }
