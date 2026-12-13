@@ -1604,6 +1604,13 @@ impl SessionRow {
 pub struct FrictionRow {
     #[serde(default)]
     pub id: i64,
+    /// Hub work-item id backing this report (`<hub>-t<n>`, schema v3).
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub item_id: String,
     #[serde(default)]
     pub kind: String,
     #[serde(default)]

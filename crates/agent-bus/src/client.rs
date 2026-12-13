@@ -2566,6 +2566,7 @@ fn clean_session_row(s: &mut agent_wire::SessionRow) {
 fn clean_friction_row(f: &mut agent_wire::FrictionRow) {
     let agent_wire::FrictionRow {
         id,
+        item_id,
         kind,
         status,
         summary,
@@ -2578,6 +2579,7 @@ fn clean_friction_row(f: &mut agent_wire::FrictionRow) {
         practice_path,
     } = f;
     assert_clean_scalar(id);
+    sanitize_terminal_in_place(item_id);
     sanitize_terminal_in_place(kind);
     sanitize_terminal_in_place(status);
     sanitize_terminal_in_place(summary);
@@ -3939,6 +3941,7 @@ mod tests {
         }];
         let dirty_friction = vec![agent_wire::FrictionRow {
             id: 9,
+            item_id: dirty("hub-t9"),
             kind: dirty("bug"),
             status: dirty("open"),
             summary: dirty("sum"),
@@ -4541,6 +4544,7 @@ mod tests {
         let friction: Vec<agent_wire::FrictionRow> = (0..friction_count)
             .map(|i| agent_wire::FrictionRow {
                 id: 100 + i as i64,
+                item_id: format!("bench-host-t{}", 100 + i),
                 kind: if i.is_multiple_of(3) { "bug" } else { "docs" }.to_string(),
                 status: "open".to_string(),
                 summary: format!("Friction item #{i}: stream cursor edge case on reconnect"),

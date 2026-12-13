@@ -449,6 +449,7 @@ fn data(rng: &mut Rng, now: DateTime<Utc>, sessions: &[SessionRow], dir: &str) -
 fn friction(now: DateTime<Utc>) -> Vec<FrictionRow> {
     let f = |id: i64, kind: &str, status: &str, votes: i64, summary: &str, days: i64| FrictionRow {
         id,
+        item_id: format!("hub-t{}", 100 + id),
         kind: kind.to_string(),
         status: status.to_string(),
         summary: summary.to_string(),
@@ -765,6 +766,7 @@ pub fn view(now: DateTime<Utc>) -> View {
         usage_pending: 14,
         friction: vec![FrictionRow {
             id: 4,
+            item_id: "hub-t104".to_string(),
             kind: "bug".to_string(),
             status: "open".to_string(),
             summary: "wait --next returns the previous turn when the send was held".to_string(),

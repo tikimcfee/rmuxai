@@ -738,6 +738,7 @@ fn collect_friction_rows(store: &Store) -> Result<Vec<FrictionRow>> {
         })
         .map(|f| FrictionRow {
             id: f.id,
+            item_id: String::new(),
             kind: f.kind,
             status: f.status,
             summary: f.summary,
