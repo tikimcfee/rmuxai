@@ -5811,6 +5811,16 @@ fn v3_store_refuses_pre_v3_clients_except_unchanged_shapes() {
             limit_closed: 0,
             include_closed: false,
         },
+        // A v2 leaf's `agent cleanup` marks its agent artifacts cleaned.
+        TaskAction::Artifacts(agent_bus::TaskArtifactsRequest {
+            item_id: t.id.clone(),
+            ..Default::default()
+        }),
+        TaskAction::MarkArtifactsCleaned(agent_bus::TaskMarkArtifactsCleanedRequest {
+            kind: agent_bus::TaskArtifactKind::Agent,
+            host: "hub".into(),
+            ref_value: "worker@hub".into(),
+        }),
     ] {
         env.svc
             .tasks(&c, pre_v3(action.clone()))
@@ -5848,7 +5858,6 @@ fn v3_store_refuses_pre_v3_clients_except_unchanged_shapes() {
         }),
         TaskAction::Export,
         TaskAction::Import(TaskImportRequest::default()),
-        TaskAction::Artifacts(Default::default()),
         TaskAction::RecordCheck(TaskRecordCheckRequest {
             item_id: t.id.clone(),
             ..Default::default()

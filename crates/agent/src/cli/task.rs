@@ -41,25 +41,28 @@ pub const DOC: Doc = Doc {
     long: r#"Task manages fleet work items stored on the task-store host (usually the
 hub) and reached from any linked host over the agent bus.
 
-Items move through: open -> in_progress -> review -> green -> landed ->
-installed -> done (with blocked and cancelled). Revision references are
-optional: a task without refs moves by state alone. When attached via
-`task update --revision`, revisions are verified locally against a checkout on
-the caller's host.
+States are open, active, blocked, done and cancelled: `claim` makes a task
+active, `done` closes it with a resolution, and a report (`kind=report`, filed
+by `agent friction add`) closes when the tasks that resolve it are done.
+Checks, landings and installs are badges on a task, not states. Revision
+references are optional; when attached via `task update --revision`, revisions
+are verified locally against a checkout on the caller's host. Items on the
+store's own host take short ids (`t12`).
 
-The normal way to move a task from `review` to `green` is
-`agent run --task <id> [--dir DIR] <check-script>` (running the source's
-registered promoted check with no arguments), which samples the revision and
-local changes before and after the run and reports the result automatically (or
-`agent task check <id> --job <n>` to re-send from a local job record).
+`agent run --task <id> [--dir DIR] <check-script>` runs the source's registered
+promoted check and, on a pass, stamps the task's check badge at the head
+revision (`agent task check <id> --job <n>` re-sends from a local job record).
+`agent task land-check` moves tasks to done when their commits land (a `Task:`
+trailer, or a passing check whose head is on the published line).
 
 Reusable spawn prompt templates moved to `agent brief`."#,
     example: r#"  agent task create "Wall edges phase 4" --source glyph3d-rs --targets laptop
-  agent task ready --source glyph3d-rs
-  agent task claim hub-t1
-  agent task update hub-t1 --source glyph3d-rs --line feat --revision 60c8777e --state review --note "ready"
-  agent run --task hub-t1 --dir /srv/glyph3d-rs glyph3d-check
-  agent task show hub-t1"#,
+  agent task list --state open --source glyph3d-rs
+  agent task claim t1
+  agent task update t1 --source glyph3d-rs --line feat --revision 60c8777e --note "ready"
+  agent run --task t1 --dir /srv/glyph3d-rs glyph3d-check
+  agent task done t1 --resolution "wall edges land in 60c8777e"
+  agent task show t1"#,
     args: ArgRule::Any,
     ..Doc::DEFAULT
 };
@@ -3507,7 +3510,7 @@ pub const ARTIFACTS: Doc = Doc {
 pub struct ArtifactsArgs {
     #[arg(
         long = "landed",
-        help = "Only artifacts on landed, installed, or done tasks"
+        help = "Only artifacts on done tasks"
     )]
     pub landed: bool,
     #[arg(long = "uncleaned", help = "Only artifacts not yet marked cleaned")]
@@ -3805,7 +3808,7 @@ pub fn run_config_show(ctx: &Ctx, args: &ConfigShowArgs) -> anyhow::Result<()> {
 pub const CONFIG_CHECKS: Doc = Doc {
     use_line: "checks",
     short: "Register or remove promoted check scripts per source",
-    long: "Checks manages the source -> promoted-script registry in `task_meta` on the store host. Registering a check lets `agent run --task` move `review -> green` for that source.",
+    long: "Checks manages the source -> promoted-script registry in `task_meta` on the store host. Registering a check lets `agent run --task` stamp a task's check badge for that source.",
     example: r#"  agent task config checks set rmuxai rmuxai-check --pin
   agent task config checks rm rmuxai"#,
     args: ArgRule::Any,
@@ -3823,7 +3826,7 @@ pub const CONFIG_CHECKS_SET: Doc = Doc {
     use_line: "set <source> <promoted-name>",
     short: "Register a promoted check script for a source on the store host",
     long: r#"Set registers `<promoted-name>` as the check script that can move tasks for
-`<source>` from `review` to `green` (stored in `task_meta`, store host only).
+`<source>`: a pass stamps their check badge (stored in `task_meta`, store host only).
 
 With `--promote <file>`, promotes `<file>` as `<promoted-name>` on this store
 host first (pass `--force` to replace a different script already promoted under
@@ -3999,7 +4002,7 @@ pub fn run_config_checks_set(ctx: &Ctx, args: &ConfigChecksSetArgs) -> anyhow::R
 pub const CONFIG_CHECKS_RM: Doc = Doc {
     use_line: "rm <source>",
     short: "Remove a source's registered check on the store host",
-    long: "Rm removes `<source>` from the task store's registered checks (store host only). Without a registered check, check-driven `review -> green` is disabled for that source.",
+    long: "Rm removes `<source>` from the task store's registered checks (store host only). Without a registered check, `agent run --task` stamps no check badge for that source.",
     example: "  agent task config checks rm rmuxai",
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
@@ -4339,7 +4342,11 @@ fn item_badges(it: &TaskItem, show_waiting: bool) -> String {
         badges.push("report".to_string());
     }
     if !it.check_rev.is_empty() {
-        badges.push(format!("check@{}", short_sha(&it.check_rev, 7)));
+        if !it.head_rev.is_empty() && !it.head_rev.eq_ignore_ascii_case(&it.check_rev) {
+            badges.push(format!("check-stale@{}", short_sha(&it.check_rev, 7)));
+        } else {
+            badges.push(format!("check@{}", short_sha(&it.check_rev, 7)));
+        }
     }
     if !it.landed_rev.is_empty() {
         badges.push(format!("landed@{}", short_sha(&it.landed_rev, 7)));

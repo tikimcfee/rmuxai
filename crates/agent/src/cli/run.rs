@@ -236,7 +236,7 @@ pub struct Args {
         long = "task",
         value_name = "string",
         default_value = "",
-        help = "Fleet task ID to record this check against (moves review -> green on exit 0 with no local changes)"
+        help = "Fleet task ID to record this check against (on exit 0 with no local changes, stamps its check badge; an open task is claimed first)"
     )]
     pub task: String,
     #[arg(

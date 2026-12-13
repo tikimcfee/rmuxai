@@ -70,10 +70,10 @@ state transition (or newly created matching task). With --timeout, watch
 exits 2 on timeout (matching `agent wait`).
 
 --json prints one compact JSON object per matching transition (NDJSON)."#,
-    example: r#"  agent task watch --source rmuxai --state green
-  agent task watch --source rmuxai --state landed,installed --follow
-  agent task watch hub-t1 --state green --timeout 30m
-  agent task watch --parent hub-t10 --state review --json"#,
+    example: r#"  agent task watch --source rmuxai --state done
+  agent task watch --source rmuxai --state done,cancelled --follow
+  agent task watch t1 --state done --timeout 30m
+  agent task watch --parent t10 --state blocked --json"#,
     args: ArgRule::Any,
     ..Doc::DEFAULT
 };

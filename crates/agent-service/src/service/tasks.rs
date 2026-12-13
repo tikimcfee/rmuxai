@@ -935,6 +935,7 @@ impl AgentService {
             let (ag, h) = self.canonicalize_owner_spec(&store_host, &req.owner)?;
             (format!("{ag}@{h}"), h, ag, created_by.clone())
         };
+        let resolves = req.resolves.clone();
         let item = self.storage.create_task_item(
             &store_host,
             &NewTaskItem {
@@ -958,6 +959,12 @@ impl AgentService {
             },
         )?;
         self.publish_changed_id(CHANGED_TASKS, &item.id);
+        // The reports it resolves changed links: announce them too.
+        for r in resolves {
+            if let Ok(Some(report)) = self.storage.get_task_item(&r) {
+                self.publish_changed_id(CHANGED_TASKS, &report.id);
+            }
+        }
         Ok(TaskReply::Item(to_wire_item(item)?))
     }
 
@@ -1158,6 +1165,32 @@ impl AgentService {
                 &req.id,
                 req.expected_version,
                 &validated_artifacts,
+            )?;
+            self.publish_changed_id(CHANGED_TASKS, &item.id);
+            return Ok(TaskReply::Item(to_wire_item(item)?));
+        }
+
+        // A note alone does not bump the version (design S0 §1.2), the same
+        // as a note delivered through the outbox.
+        if validated_artifacts.is_empty()
+            && !req.note.trim().is_empty()
+            && req
+                == (TaskUpdateRequest {
+                    id: req.id.clone(),
+                    note: req.note.clone(),
+                    expected_version: req.expected_version,
+                    ..Default::default()
+                })
+        {
+            let item = self.storage.add_task_note(
+                &req.id,
+                req.expected_version,
+                &NewTaskNote {
+                    kind: TaskNoteKind::Note.as_str().into(),
+                    author: author.clone(),
+                    body: req.note.clone(),
+                    meta: BTreeMap::new(),
+                },
             )?;
             self.publish_changed_id(CHANGED_TASKS, &item.id);
             return Ok(TaskReply::Item(to_wire_item(item)?));
@@ -1453,6 +1486,12 @@ impl AgentService {
                     // A resolution recorded ahead of the close (land-check
                     // prefers it), or an outcome fixed on a closed item.
                     if let Some(r) = &req.resolution {
+                        if r.trim().is_empty() && old_state.is_terminal() {
+                            bail!(
+                                "{short} is {}: it keeps a resolution; pass the new one with --resolution \"...\"",
+                                old_state.as_str()
+                            );
+                        }
                         ctx.item.resolution = r.trim().to_string();
                     }
                     if let Some(o) = req.outcome {
@@ -1794,6 +1833,13 @@ impl AgentService {
                 let mut meta = BTreeMap::new();
                 meta.insert("old_state".into(), serde_json::json!(old_state.as_str()));
                 meta.insert("new_state".into(), serde_json::json!("done"));
+                // A resolution set earlier (`task update --resolution`) stands
+                // when `task done` names none.
+                let resolution = if resolution.is_empty() {
+                    ctx.item.resolution.trim().to_string()
+                } else {
+                    resolution.clone()
+                };
                 close_item(
                     ctx,
                     &short,
@@ -1853,7 +1899,29 @@ impl AgentService {
                 None => true,
             })
             .map(to_wire_item)
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<Vec<TaskItem>>>()?;
+        // The head revision beside each check badge, so a list can say stale.
+        let heads = if items.iter().any(|it| !it.check_rev.is_empty()) {
+            self.storage.head_revisions()?
+        } else {
+            Default::default()
+        };
+        let items = items
+            .into_iter()
+            .map(|mut it| {
+                if !it.check_rev.is_empty()
+                    && let Some(refs) = heads.get(&it.id)
+                {
+                    let src = it.source.trim();
+                    it.head_rev = refs
+                        .iter()
+                        .find(|(s, _)| src.is_empty() || s.eq_ignore_ascii_case(src))
+                        .map(|(_, r)| r.clone())
+                        .unwrap_or_default();
+                }
+                it
+            })
+            .collect();
         Ok(TaskReply::Items(items))
     }
 
@@ -2651,6 +2719,9 @@ pub fn answered_for_pre_v3_client(action: &TaskAction) -> bool {
             | TaskAction::ConfigRmCheck { .. }
             | TaskAction::ConfigSetSource(_)
             | TaskAction::ConfigRmSource { .. }
+            | TaskAction::Artifacts(_)
+            | TaskAction::MarkArtifactCleaned { .. }
+            | TaskAction::MarkArtifactsCleaned(_)
     )
 }
 

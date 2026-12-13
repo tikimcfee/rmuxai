@@ -610,6 +610,14 @@ pub struct TaskItem {
         skip_serializing_if = "String::is_empty"
     )]
     pub landed_rev: String,
+    /// The head revision for the item's source, on list replies for items
+    /// with a check badge (schema v3): a check is stale when it differs.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub head_rev: String,
     /// Links to reports (`--resolves`, duplicates), both directions (schema v3).
     #[serde(
         default,
@@ -655,6 +663,7 @@ impl Default for TaskItem {
             legacy_ref: String::new(),
             check_rev: String::new(),
             landed_rev: String::new(),
+            head_rev: String::new(),
             links: Vec::new(),
             parent_open_children: None,
         }

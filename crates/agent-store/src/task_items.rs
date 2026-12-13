@@ -3,7 +3,7 @@
 //! Named `task_items` to stay clearly separate from the legacy `tasks` table
 //! (reusable spawn prompt snippets in `sqlite.rs`), which stays untouched.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
@@ -32,6 +32,17 @@ const V3_MIGRATION_ERROR_KEY: &str = "v3_migration_error";
 /// `task_meta` key prefix for land-check's last scanned published tip per
 /// source (`land_scan:<source>`, design S0 §9).
 const LAND_SCAN_KEY_PREFIX: &str = "land_scan:";
+
+/// Bumps `id`'s version and `updated_at` for a change outside its own row
+/// (a link to or from it), so version-gated views refresh.
+pub(crate) fn bump_item_tx(tx: &Connection, id: &str, now: Time) -> Result<()> {
+    tx.execute(
+        "UPDATE task_items SET version = version + 1, updated_at = ? WHERE id = ?",
+        params![time_nanos(&now), id],
+    )
+    .with_context(|| format!("bumping task {id} for a link change"))?;
+    Ok(())
+}
 
 /// Writes `land_scan:<source>` and `land_url:<source>`, the source name
 /// lowercased so every spelling of it reads and writes one key.
@@ -425,7 +436,10 @@ fn backup_pre_v3(conn: &Connection) -> Result<()> {
         return Ok(());
     };
     let backup = format!("{path}{PRE_V3_BACKUP_SUFFIX}");
-    if std::path::Path::new(&backup).exists() {
+    // After a failed attempt the store stayed v2 and may have taken writes
+    // since: the retry replaces the backup rather than keeping a stale one.
+    let retry = get_meta_key(conn, V3_MIGRATION_ERROR_KEY)?.is_some();
+    if std::path::Path::new(&backup).exists() && !retry {
         return Ok(());
     }
     let tmp = format!(
@@ -433,11 +447,17 @@ fn backup_pre_v3(conn: &Connection) -> Result<()> {
         std::process::id(),
         time_nanos(&Time::now()).replace([':', '.'], "")
     );
-    conn.execute("VACUUM INTO ?1", [&tmp])
-        .with_context(|| format!("backing up the v2 task store to {backup}"))?;
-    let linked = std::fs::hard_link(&tmp, &backup);
+    if let Err(e) = conn.execute("VACUUM INTO ?1", [&tmp]) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(anyhow!(e).context(format!("backing up the v2 task store to {backup}")));
+    }
+    let published = if retry {
+        std::fs::rename(&tmp, &backup)
+    } else {
+        std::fs::hard_link(&tmp, &backup)
+    };
     let _ = std::fs::remove_file(&tmp);
-    match linked {
+    match published {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
         Err(e) => Err(anyhow!(e).context(format!("publishing the v2 task store backup {backup}"))),
@@ -640,10 +660,10 @@ fn migrate_v2_to_v3_tx(conn: &Connection) -> Result<()> {
             }
         }
         conn.execute(
-            "DELETE FROM task_meta WHERE key = ?",
+            "DELETE FROM task_meta WHERE key IN (?, 'next_decision_seq')",
             [V3_MIGRATION_ERROR_KEY],
         )
-        .context("clearing task_meta.v3_migration_error")?;
+        .context("clearing task_meta.v3_migration_error and next_decision_seq")?;
         set_meta_key(
             conn,
             "schema_version",
@@ -843,6 +863,16 @@ fn migrate_v2_items_tx(conn: &Connection, now: Time, author: &str) -> Result<()>
         }
         if !m.landed_rev.is_empty() {
             meta.insert("landed_rev".into(), serde_json::json!(m.landed_rev));
+        }
+        // A v2 revision the mapping did not carry (a done row with no
+        // `-> landed` transition) is kept here, never dropped.
+        for (key, v2) in [
+            ("v2_landed_revision", it.landed_revision.trim()),
+            ("v2_green_revision", it.green_revision.trim()),
+        ] {
+            if !v2.is_empty() && v2 != m.landed_rev && v2 != m.check_rev {
+                meta.insert(key.into(), serde_json::json!(v2));
+            }
         }
         if !resolution_from.is_empty() {
             meta.insert("resolution_from".into(), serde_json::json!(resolution_from));
@@ -1281,6 +1311,9 @@ pub struct TaskMutateContext<'a> {
     /// Reports whose `resolves` links this mutation changed: the store checks
     /// each for closing after the callback (design S0 §6).
     relinked: BTreeSet<String>,
+    /// The far end of every link this mutation added or removed: bumped and
+    /// announced with the item (design S0 §1.2).
+    link_ends: BTreeSet<String>,
 }
 
 impl TaskMutateContext<'_> {
@@ -1342,6 +1375,7 @@ impl TaskMutateContext<'_> {
         if kind == "resolves" {
             self.relinked.insert(rid.clone());
         }
+        self.link_ends.insert(rid.clone());
         Ok(rid)
     }
 
@@ -1351,6 +1385,7 @@ impl TaskMutateContext<'_> {
         if kind == "resolves" {
             self.relinked.insert(rid.clone());
         }
+        self.link_ends.insert(rid.clone());
         Ok(rid)
     }
 
@@ -2788,7 +2823,8 @@ impl Store {
                 add_dep_tx(tx, &id, dep, now)?;
             }
             for r in &new.resolves {
-                add_link_tx(tx, &id, r, "resolves", now)?;
+                let rid = add_link_tx(tx, &id, r, "resolves", now)?;
+                bump_item_tx(tx, &rid, now)?;
             }
             if new.claim {
                 let mut meta = BTreeMap::new();
@@ -2933,6 +2969,46 @@ impl Store {
         })
     }
 
+    /// Head revisions per item: `(source, revision)` for each `is_head = 1`
+    /// ref, newest first.
+    pub fn head_revisions(&self) -> Result<HashMap<String, Vec<(String, String)>>> {
+        let conn = self.conn();
+        let rows = query_all(
+            &conn,
+            "SELECT item_id, source, revision FROM task_refs WHERE is_head = 1 ORDER BY id DESC",
+            [],
+            |r| Ok((text(r, 0)?, text(r, 1)?, text(r, 2)?)),
+        )
+        .context("reading head revisions")?;
+        let mut out: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        for (item, source, rev) in rows {
+            out.entry(item).or_default().push((source, rev));
+        }
+        Ok(out)
+    }
+
+    /// Appends a note to `id` without bumping its version (design S0 §1.2: a
+    /// note alone is no change a `--if-version` fence guards), fenced on
+    /// `expected_version` when given.
+    pub fn add_task_note(
+        &self,
+        id: &str,
+        expected_version: Option<i64>,
+        note: &NewTaskNote,
+    ) -> Result<TaskItemRow> {
+        self.in_write_tx(|tx| {
+            check_schema_version_tx(tx)?;
+            let item = require_item_tx(tx, id)?;
+            if let Some(v) = expected_version
+                && item.version != v
+            {
+                return Err(conflict_error(tx, &item, v).into());
+            }
+            add_note_tx(tx, &item.id, note, Time::now())?;
+            Ok(item)
+        })
+    }
+
     /// Runs a validated mutation over `id` inside a single `BEGIN IMMEDIATE`
     /// transaction with optimistic-lock CAS (`version = version + 1`).
     pub fn mutate_task_item<R>(
@@ -2972,7 +3048,7 @@ impl Store {
             let refs = list_refs_tx(tx, id)?;
             let installs = list_installs_tx(tx, id)?;
             let now = Time::now();
-            let (result, relinked) = {
+            let (result, relinked, link_ends) = {
                 let mut ctx = TaskMutateContext {
                     item: &mut item,
                     refs: &refs,
@@ -2980,9 +3056,10 @@ impl Store {
                     tx,
                     now,
                     relinked: BTreeSet::new(),
+                    link_ends: BTreeSet::new(),
                 };
                 let r = f(&mut ctx)?;
-                (r, ctx.relinked)
+                (r, ctx.relinked, ctx.link_ends)
             };
             let targets_json =
                 serde_json::to_string(&item.target_hosts).context("encoding target_hosts")?;
@@ -3042,8 +3119,14 @@ impl Store {
                 .into());
             }
             let updated = require_item_tx(tx, id)?;
-            let touched =
+            let mut touched =
                 settle_linked_reports_tx(tx, &updated, &old_state, &relinked, author, now)?;
+            for end in &link_ends {
+                if *end != updated.id && !touched.contains(end) {
+                    bump_item_tx(tx, end, now)?;
+                    touched.push(end.clone());
+                }
+            }
             let updated = if touched.is_empty() {
                 updated
             } else {

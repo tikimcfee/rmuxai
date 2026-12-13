@@ -759,8 +759,25 @@ fn run_index(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Opti
 }
 
 fn run_tasks(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
-    let mut req: TaskRequest = serde_json::from_slice(data)
-        .map_err(|e| anyhow::anyhow!("malformed {OP_TASKS} request: {e}"))?;
+    let mut req: TaskRequest = match serde_json::from_slice(data) {
+        Ok(req) => req,
+        Err(e) => {
+            // A pre-v3 client's removed action or state fails to decode: it
+            // gets the upgrade text, not a decode error (design S0 §3.1).
+            let schema = serde_json::from_slice::<serde_json::Value>(data)
+                .ok()
+                .and_then(|v| v.get("schema").and_then(serde_json::Value::as_u64))
+                .unwrap_or(0);
+            if schema < u64::from(crate::TASK_CLIENT_SCHEMA) {
+                let host = match h.tasks(ctx, TaskRequest::new(crate::TaskAction::Info)) {
+                    Ok(TaskReply::Info(i)) if !i.store_host.is_empty() => i.store_host,
+                    _ => "this hub".to_string(),
+                };
+                anyhow::bail!("{}", crate::pre_v3_client_refusal(&host));
+            }
+            anyhow::bail!("malformed {OP_TASKS} request: {e}");
+        }
+    };
     req.from = vouch(ctx, OP_TASKS, "from", &req.from)?;
     encode_opt(OP_TASKS, h.tasks(ctx, req)?)
 }
@@ -1900,6 +1917,79 @@ mod tests {
         .unwrap();
         let (_, key_v3) = manage_cache_key(&v3);
         assert_ne!(key_v3, key_c);
+    }
+
+    #[test]
+    fn a_pre_v3_tasks_request_that_fails_to_decode_gets_the_upgrade_text() {
+        struct InfoHandler;
+        impl Handler for InfoHandler {
+            fn list(&self, _: &Context, _: ListRequest) -> anyhow::Result<ListResponse> {
+                unreachable!()
+            }
+            fn status(&self, _: &Context, _: StatusRequest) -> anyhow::Result<StatusResponse> {
+                unreachable!()
+            }
+            fn capture(&self, _: &Context, _: CaptureRequest) -> anyhow::Result<CaptureResponse> {
+                unreachable!()
+            }
+            fn send(&self, _: &Context, _: SendRequest) -> anyhow::Result<Option<SendResponse>> {
+                unreachable!()
+            }
+            fn respond(&self, _: &Context, _: RespondRequest) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            fn deliver(&self, _: &Context, _: RespondRequest) -> anyhow::Result<DeliverResponse> {
+                unreachable!()
+            }
+            fn keys(&self, _: &Context, _: KeysRequest) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            fn spawn(&self, _: &Context, _: SpawnRequest) -> anyhow::Result<SpawnResponse> {
+                unreachable!()
+            }
+            fn friction(
+                &self,
+                _: &Context,
+                _: FrictionRequest,
+            ) -> anyhow::Result<FrictionResponse> {
+                unreachable!()
+            }
+            fn logs(&self, _: &Context, _: LogsRequest) -> anyhow::Result<LogsResponse> {
+                unreachable!()
+            }
+            fn resume(&self, _: &Context, _: ResumeRequest) -> anyhow::Result<ResumeResponse> {
+                unreachable!()
+            }
+            fn tasks(&self, _: &Context, req: TaskRequest) -> anyhow::Result<TaskReply> {
+                assert_eq!(req.action, crate::TaskAction::Info);
+                Ok(TaskReply::Info(crate::TaskStoreInfo {
+                    store_host: "hub".into(),
+                    schema_version: 3,
+                    ..Default::default()
+                }))
+            }
+        }
+        let ctx = Context::background();
+        // A v2 client's removed action and removed state: no `schema` field.
+        for raw in [
+            br#"{"action":"decide_list","from":"lead@laptop"}"#.as_slice(),
+            br#"{"action":"ready","from":"lead@laptop"}"#,
+            br#"{"action":"list","state":"in_progress"}"#,
+        ] {
+            let err = run_tasks(&ctx, &InfoHandler, raw).unwrap_err();
+            assert_eq!(
+                format!("{err:#}"),
+                crate::pre_v3_client_refusal("hub"),
+                "{}",
+                String::from_utf8_lossy(raw)
+            );
+        }
+        // A v3 client's malformed request is still a decode error.
+        let err = run_tasks(&ctx, &InfoHandler, br#"{"action":"ready","schema":3}"#).unwrap_err();
+        assert!(
+            format!("{err:#}").starts_with("malformed tasks request"),
+            "{err:#}"
+        );
     }
 
     #[test]
