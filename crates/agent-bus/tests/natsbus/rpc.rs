@@ -1230,8 +1230,12 @@ fn test_dispatch_local_reuses_cache_budget_caller_and_rejects_stream() {
                 ..Default::default()
             })
         }
-        fn respond(&self, _: &Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
-            Ok(())
+        fn respond(
+            &self,
+            _: &Context,
+            _: agent_bus::RespondRequest,
+        ) -> anyhow::Result<agent_bus::RespondResponse> {
+            Ok(agent_bus::RespondResponse::default())
         }
         fn deliver(
             &self,
@@ -1451,8 +1455,12 @@ fn test_dispatch_local_with_slot_does_not_decrement_or_underflow_local_budget() 
         fn send(&self, _: &Context, _: SendRequest) -> anyhow::Result<agent_bus::SendResponse> {
             Ok(agent_bus::SendResponse::default())
         }
-        fn respond(&self, _: &Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
-            Ok(())
+        fn respond(
+            &self,
+            _: &Context,
+            _: agent_bus::RespondRequest,
+        ) -> anyhow::Result<agent_bus::RespondResponse> {
+            Ok(agent_bus::RespondResponse::default())
         }
         fn deliver(
             &self,
@@ -1635,7 +1643,11 @@ fn test_call_raw_sanitizes_json_and_rejects_stream() {
         fn send(&self, _: &Context, _: SendRequest) -> anyhow::Result<agent_bus::SendResponse> {
             anyhow::bail!("unused")
         }
-        fn respond(&self, _: &Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
+        fn respond(
+            &self,
+            _: &Context,
+            _: agent_bus::RespondRequest,
+        ) -> anyhow::Result<agent_bus::RespondResponse> {
             anyhow::bail!("unused")
         }
         fn deliver(
@@ -1902,7 +1914,11 @@ fn test_rpc_transcript_in_flight_budget_isolated_from_status() {
         fn send(&self, _: &Context, _: SendRequest) -> anyhow::Result<agent_bus::SendResponse> {
             unreachable!()
         }
-        fn respond(&self, _: &Context, _: RespondRequest) -> anyhow::Result<()> {
+        fn respond(
+            &self,
+            _: &Context,
+            _: RespondRequest,
+        ) -> anyhow::Result<agent_bus::RespondResponse> {
             unreachable!()
         }
         fn deliver(
@@ -2034,7 +2050,11 @@ fn test_rpc_server_stop_cancels_in_flight_handler_promptly() {
         fn send(&self, _: &Context, _: SendRequest) -> anyhow::Result<agent_bus::SendResponse> {
             unreachable!()
         }
-        fn respond(&self, _: &Context, _: RespondRequest) -> anyhow::Result<()> {
+        fn respond(
+            &self,
+            _: &Context,
+            _: RespondRequest,
+        ) -> anyhow::Result<agent_bus::RespondResponse> {
             unreachable!()
         }
         fn deliver(

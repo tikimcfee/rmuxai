@@ -243,7 +243,7 @@ fn run_transcript_with_out_fd(
         shape: Shape {
             talk: args.talk,
             results: Results::parse(&args.results, args.talk && !ctx.changed("results"))?,
-            scrub: args.scrub || super::logs::in_dream(ctx),
+            scrub: args.scrub || super::logs::in_confined_run(ctx),
             rpc_bounded: false,
         },
     };

@@ -33,11 +33,11 @@ use crate::contract::{
     LogsResponse, OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_INDEX, OP_KEYS, OP_LOGS, OP_MANAGE,
     OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE,
     OP_STATUS, OP_STREAM, OP_TRANSCRIPT, ProbeRequest, ProbeResponse, RESPONSE_DELIVER,
-    RPCResponse, RespondRequest, RestartRequest, RestartResponse, ResumeRequest, ResumeResponse,
-    ReviveRequest, ReviveResponse, STAGE_STAGE, SUBJECT_ROOT, SendRequest, SendResponse,
-    SpawnRequest, SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse,
-    StatusRequest, StatusResponse, TranscriptRequest, TranscriptResponse, TranscriptSession,
-    TranscriptStreamFrame, subject_local, subject_rpc_from, validate_host,
+    RPCResponse, RespondRequest, RespondResponse, RestartRequest, RestartResponse, ResumeRequest,
+    ResumeResponse, ReviveRequest, ReviveResponse, STAGE_STAGE, SUBJECT_ROOT, SendRequest,
+    SendResponse, SpawnRequest, SpawnResponse, StageRequest, StageResponse, StateRequest,
+    StateResponse, StatusRequest, StatusResponse, TranscriptRequest, TranscriptResponse,
+    TranscriptSession, TranscriptStreamFrame, subject_local, subject_rpc_from, validate_host,
 };
 use crate::daemon::BUS_URL_FILE;
 use crate::runtime::{Context, ContextError, block_on};
@@ -1475,15 +1475,19 @@ impl RpcClient {
         Ok(resp)
     }
 
-    /// Answers a remote agent's permission prompt.
+    /// Answers a remote agent's waiting prompt.
     pub fn respond(
         &self,
         ctx: &Context,
         ref_: &AgentRef,
         mut req: RespondRequest,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<RespondResponse> {
         req.agent = ref_.name.clone();
-        self.call_agent_unit(ctx, ref_, OP_RESPOND, &req)
+        let mut resp: RespondResponse = self.call_agent(ctx, ref_, OP_RESPOND, &req)?;
+        resp.tool = clean(&resp.tool);
+        resp.detail = clean(&resp.detail);
+        resp.backend = clean(&resp.backend);
+        Ok(resp)
     }
 
     /// Types the messages held for a remote agent if it is at its prompt.

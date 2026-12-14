@@ -105,7 +105,8 @@ impl Store {
             .context(WAL)?;
 
         let s = Store::with_conn(conn, None);
-        s.migrate().context("running migrations")?;
+        s.migrate(Some(db_path.as_ref()))
+            .context("running migrations")?;
         Ok(s)
     }
 
@@ -120,7 +121,7 @@ impl Store {
     }
 
     /// migrate creates the database schema.
-    fn migrate(&self) -> Result<()> {
+    fn migrate(&self, db_path: Option<&Path>) -> Result<()> {
         let schema = String::from(
             r#"
 	CREATE TABLE IF NOT EXISTS agents (
@@ -175,7 +176,7 @@ impl Store {
             + TASK_OUTBOX_SCHEMA;
 
         let conn = self.conn();
-        check_pre_v3_task_store(&conn)?;
+        check_pre_v3_task_store(&conn, db_path)?;
         conn.execute_batch(&schema)?;
         for (table, column, def) in [
             ("agents", "spawned_by", "TEXT"),

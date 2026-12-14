@@ -120,6 +120,7 @@ impl Interrupts {
     /// leave the process's signal dispositions alone, so Ctrl-C still ends
     /// it. `wake`, when given, is what stops the loop instead: a descriptor
     /// the caller makes readable (and keeps open while the loop runs).
+    #[cfg(any(target_os = "linux", test))]
     pub(crate) fn inert(wake: Option<libc::c_int>) -> Interrupts {
         Interrupts {
             int: libc::SIG_DFL,

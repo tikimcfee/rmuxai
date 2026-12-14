@@ -1915,7 +1915,7 @@ fn slow_store_budget_short_circuits_brief_and_cleanup_stops_after_unreachable() 
             &self,
             _: &agent_bus::Context,
             _: agent_bus::RespondRequest,
-        ) -> anyhow::Result<()> {
+        ) -> anyhow::Result<agent_bus::RespondResponse> {
             unreachable!()
         }
         fn deliver(

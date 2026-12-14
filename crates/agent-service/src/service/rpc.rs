@@ -13,12 +13,12 @@ use agent_bus::{
     FileWatch, FleetHost, FleetRequest, Handler, KeysRequest, KeysResponse, LogsRequest,
     LogsResponse, MAX_STATE_REPLY, OP_CLEANUP, OP_FLEET, OP_LOGS, OP_RESTART, OP_RESUME, OP_REVIVE,
     OP_TRANSCRIPT, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY, RESPONSE_TEXT,
-    RespondRequest, RestartRequest, RestartResponse, ResumeRequest, ResumeResponse, ReviveRequest,
-    ReviveResponse, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, SendRequest, SendResponse, SpawnRequest,
-    SpawnResponse, SpawnTaskStatus, StageDisplay, StageRequest, StageResponse, StagedInfo,
-    StagedTerminalInfo, StateEntryInfo, StateRequest, StateResponse, StatusRequest, StatusResponse,
-    TaskArtifactKind, TaskReply, TaskRequest, TranscriptRequest, TranscriptResponse,
-    parse_agent_ref, validate_task_id,
+    RespondRequest, RespondResponse, RestartRequest, RestartResponse, ResumeRequest,
+    ResumeResponse, ReviveRequest, ReviveResponse, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE,
+    SendRequest, SendResponse, SpawnRequest, SpawnResponse, SpawnTaskStatus, StageDisplay,
+    StageRequest, StageResponse, StagedInfo, StagedTerminalInfo, StateEntryInfo, StateRequest,
+    StateResponse, StatusRequest, StatusResponse, TaskArtifactKind, TaskReply, TaskRequest,
+    TranscriptRequest, TranscriptResponse, parse_agent_ref, validate_task_id,
 };
 use agent_store::Agent;
 
@@ -339,23 +339,42 @@ impl Handler for RpcHandler {
         })
     }
 
-    fn respond(&self, _ctx: &Context, req: RespondRequest) -> Result<()> {
+    fn respond(&self, _ctx: &Context, req: RespondRequest) -> Result<RespondResponse> {
         let opts = PermissionOptions {
             force: req.force,
             expect_tool: req.expect_tool,
         };
+        let backend = self
+            .s
+            .agent(&req.agent)
+            .map(|a| a.backend)
+            .unwrap_or_default();
         if req.response == RESPONSE_TEXT {
-            return self
+            let info = self
                 .s
                 .respond_text(&req.agent, &req.text, opts)
-                .map(|_| ())
-                .map_err(remote_err);
+                .map_err(remote_err)?;
+            return Ok(RespondResponse {
+                as_text: true,
+                tool: info.tool,
+                detail: info.detail,
+                backend,
+                is_trust_or_dialog: false,
+            });
         }
         let resp = parse_permission_response(&req.response)?;
-        self.s
+        let (info, as_text) = self
+            .s
             .respond_keyword_or_text(&req.agent, resp, &req.text, opts)
-            .map(|_| ())
-            .map_err(remote_err)
+            .map_err(remote_err)?;
+        let is_trust_or_dialog = info.is_trust_prompt() || info.is_dialog();
+        Ok(RespondResponse {
+            as_text,
+            tool: info.tool,
+            detail: info.detail,
+            backend,
+            is_trust_or_dialog,
+        })
     }
 
     /// Deliver types the messages held for an agent here, for another host's

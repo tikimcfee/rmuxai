@@ -4048,8 +4048,12 @@ mod tests {
             })
         }
 
-        fn respond(&self, _: &Context, _: RespondRequest) -> anyhow::Result<()> {
-            Ok(())
+        fn respond(
+            &self,
+            _: &Context,
+            _: RespondRequest,
+        ) -> anyhow::Result<agent_bus::RespondResponse> {
+            Ok(agent_bus::RespondResponse::default())
         }
 
         fn deliver(&self, _: &Context, _: RespondRequest) -> anyhow::Result<DeliverResponse> {

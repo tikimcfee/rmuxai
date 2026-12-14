@@ -2,8 +2,6 @@
 //! runs it: what it says it answered, the hint after a deny, the status it
 //! records, and the refusals once nothing waits.
 
-use std::time::{Duration, Instant};
-
 use agent_service::{
     AGENT_STATUS_IDLE, AGENT_STATUS_PROCESSING, AGENT_STATUS_WAITING, StatusReport,
 };
@@ -21,23 +19,14 @@ fn draw_prompt(env: &TestEnv) {
     )
     .unwrap();
     t.send_special_key("rpc-cli-worker", "Enter").unwrap();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let screen = t.capture("rpc-cli-worker", 0).unwrap_or_default();
+    env.wait_screen("rpc-cli-worker", 0, |screen| {
         let last = screen
             .lines()
             .rev()
             .find(|l| !l.trim().is_empty())
             .unwrap_or("");
-        if last.trim() == "Esc to cancel" && screen.contains("2. No") {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the dialog never showed:\n{screen}"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
+        last.trim() == "Esc to cancel" && screen.contains("2. No")
+    });
 }
 
 fn waiting_on(env: &TestEnv, detail: &str) {
@@ -217,6 +206,14 @@ fn respond_guards_freeform_at_permission_and_trust_prompts_and_routes_remote_ove
     crate::require_termd!();
     let mut env = TestEnv::setup_cli();
 
+    // Park the fake shell in `cat >/dev/null` first so typing `"yes"` at a
+    // question prompt doesn't invoke `/usr/bin/yes` in the bare shell!
+    let t = env.termd_ops();
+    t.send_keys("rpc-cli-worker", "printf 'READY_CAT\\n'; cat >/dev/null")
+        .unwrap();
+    t.send_special_key("rpc-cli-worker", "Enter").unwrap();
+    env.wait_screen("rpc-cli-worker", 0, |s| s.contains("READY_CAT"));
+
     // 1. Freeform reply (e.g. typo `aprove` or multi-word `deny please`) is refused at a permission prompt.
     waiting_on(&env, "permission: Bash: rm -rf build");
     for bad in [
@@ -316,10 +313,73 @@ fn respond_guards_freeform_at_permission_and_trust_prompts_and_routes_remote_ove
         "AskUserQuestion",
     ]);
     res.unwrap();
-    assert_eq!(out, "Responded to worker@h1's prompt.\n");
+    assert_eq!(
+        out,
+        "Responded to worker@h1's AskUserQuestion prompt (question: Pick port).\n"
+    );
     assert_eq!(
         env.service().status_info("worker").unwrap().status,
         AGENT_STATUS_PROCESSING,
         "owning host must record `responded` over OP_RESPOND"
+    );
+
+    // 6. Remote shorthand `yes` reports "Approved ..." at a permission prompt
+    //    and "Responded to ..." at a question prompt (exact outcome from owning host).
+    env.termd_ops()
+        .send_special_key("rpc-cli-worker", "ctrl+c")
+        .unwrap();
+    draw_prompt(&env);
+    waiting_on(&env, "permission: Bash: git push");
+    let (out, res) = env.run(&["respond", "worker@h1", "yes"]);
+    res.unwrap();
+    assert_eq!(
+        out,
+        "Approved worker@h1's Bash prompt (permission: Bash: git push).\n"
+    );
+    env.service()
+        .report(
+            "worker",
+            StatusReport {
+                status: AGENT_STATUS_WAITING,
+                detail: "question: Confirm deploy?".into(),
+                tool: "AskUserQuestion".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (out, res) = env.run(&["respond", "worker@h1", "yes"]);
+    res.unwrap();
+    assert_eq!(
+        out,
+        "Responded to worker@h1's AskUserQuestion prompt (question: Confirm deploy?).\n"
+    );
+
+    // 7. Freeform respond re-checks the live screen and refuses if the agent
+    //    is already back at its idle input prompt (unless --force).
+    let t = env.termd_ops();
+    t.send_special_key("rpc-cli-worker", "ctrl+c").unwrap();
+    t.send_keys(
+        "rpc-cli-worker",
+        r"clear; stty -echo; printf '────────────\n❯ \n────────────\n? for shortcuts\n'; cat >/dev/null",
+    )
+    .unwrap();
+    t.send_special_key("rpc-cli-worker", "Enter").unwrap();
+    env.wait_screen("rpc-cli-worker", 0, |s| s.contains("? for shortcuts"));
+    env.service()
+        .report(
+            "worker",
+            StatusReport {
+                status: AGENT_STATUS_WAITING,
+                detail: "question: Already answered?".into(),
+                tool: "AskUserQuestion".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (_, res) = env.run(&["respond", "worker", "2"]);
+    let err = format!("{:#}", res.unwrap_err());
+    assert!(
+        err.contains("back at its input prompt"),
+        "expected idle-prompt screen re-check refusal, got: {err}"
     );
 }

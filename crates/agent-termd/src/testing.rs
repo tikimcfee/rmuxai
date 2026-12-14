@@ -540,6 +540,64 @@ impl std::ops::Deref for TestClient {
     }
 }
 
+impl TestClient {
+    /// Event-driven wait until `capture(session, lines)` satisfies `pred`,
+    /// driven by `g3d-termd` `OUTPUT` frames (zero sleeps).
+    pub fn wait_screen(
+        &self,
+        session: &str,
+        lines: i32,
+        timeout: Duration,
+        mut pred: impl FnMut(&str) -> bool,
+    ) -> Result<String> {
+        let cur = self.client.capture(session, lines).unwrap_or_default();
+        if pred(&cur) {
+            return Ok(cur);
+        }
+        let sock = crate::paths::socket_path(self.client.namespace());
+        let mut sub = g3d::Client::connect(&sock, "rmuxai-test-wait")
+            .map_err(|e| anyhow::anyhow!("connect termd {}: {e}", sock.display()))?;
+        sub.set_read_timeout(Some(timeout))
+            .map_err(|e| anyhow::anyhow!("set read timeout: {e}"))?;
+        let _: g3d_wire::SubscribeReply = sub
+            .request(g3d_wire::Op::Subscribe(g3d_wire::Subscribe {
+                id: session.to_owned(),
+                mode: g3d_wire::Mode::Raw,
+                role: g3d_wire::Role::Watch,
+                history_rows: Some(0),
+                flow: Some(g3d_wire::Flow::Lossy),
+                cols: None,
+                rows: None,
+                if_vacant: None,
+                transient: None,
+                lease: None,
+                viewport: None,
+                state_events: None,
+                suspended: None,
+                last_created_at: None,
+            }))
+            .map_err(|e| anyhow::anyhow!("subscribe {session:?}: {e}"))?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let screen = self.client.capture(session, lines).unwrap_or_default();
+            if pred(&screen) {
+                return Ok(screen);
+            }
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                bail!("timed out waiting for screen output in {session:?}:\n{screen}");
+            };
+            let _ = sub.set_read_timeout(Some(rem));
+            if let Err(e) = sub.next_frame() {
+                let screen = self.client.capture(session, lines).unwrap_or_default();
+                if pred(&screen) {
+                    return Ok(screen);
+                }
+                bail!("waiting for screen output in {session:?}: {e}\nscreen:\n{screen}");
+            }
+        }
+    }
+}
+
 impl Drop for TestClient {
     fn drop(&mut self) {
         if self.stop_on_drop {

@@ -663,9 +663,14 @@ impl Handler for FakeRpc {
         })
     }
 
-    fn respond(&self, ctx: &Context, req: RespondRequest) -> anyhow::Result<()> {
+    fn respond(
+        &self,
+        ctx: &Context,
+        req: RespondRequest,
+    ) -> anyhow::Result<agent_bus::RespondResponse> {
         self.record(RecordedReq::Respond(req.clone()));
-        self.check(ctx, &req.agent)
+        self.check(ctx, &req.agent)?;
+        Ok(agent_bus::RespondResponse::default())
     }
 
     fn deliver(&self, ctx: &Context, req: RespondRequest) -> anyhow::Result<DeliverResponse> {

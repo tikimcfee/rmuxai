@@ -1,6 +1,5 @@
-//! `agent fleet` (no Go file: new in the Rust build; docs/FLEET.md, "`agent
-//! fleet`"; the work is agent_fleet::fleet). It is also what this host's bus
-//! answers op `fleet` with (remote_ops.rs).
+//! `agent fleet` (`docs/FLEET.md`; the work is `agent_fleet::fleet`). It is also
+//! what this host's bus answers op `fleet` with (`remote_ops.rs`).
 use std::time::Duration;
 
 use agent_bus::{FleetAgent, FleetHost, FleetView, RpcClient};
@@ -167,6 +166,10 @@ fn write_flat_jsonl(ctx: &Ctx, view: &FleetView) -> anyhow::Result<()> {
     for h in &view.hosts {
         if h.reachable {
             push_flat_agents(&h.host, &h.agents, &mut rows);
+        } else if !h.error.is_empty() {
+            ctx.hint(format!("{}: unreachable ({})", h.host, h.error));
+        } else {
+            ctx.hint(format!("{}: unreachable", h.host));
         }
     }
     let mut buf = String::new();

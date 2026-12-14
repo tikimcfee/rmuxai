@@ -1250,6 +1250,7 @@ fn run_over_bus_sock(
 
 /// What a task event says changed, for a subscriber that reads the items
 /// again itself (the index watcher's work feed).
+#[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum TaskChange {
     /// This item changed.
@@ -1267,6 +1268,7 @@ pub(crate) enum TaskChange {
 /// (false), or `cancel` (a descriptor the caller keeps open) becomes
 /// readable; an error when it can't subscribe or the link breaks. It never
 /// installs signal handlers: Ctrl-C still ends the process that runs it.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn follow_task_changes(
     control_sock: &std::path::Path,
     connect: &super::root::BusConnector,
@@ -1279,6 +1281,7 @@ pub(crate) fn follow_task_changes(
     follow_over_bus_sock(connect, cancel, on)
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn follow_over_control_sock(
     stream: UnixStream,
     cancel: libc::c_int,
@@ -1340,6 +1343,7 @@ fn follow_over_control_sock(
 /// Cancels `cancel_fn` once `cancel` is readable, on a thread that ends then
 /// or when the returned descriptor is dropped (its pipe closes); join it
 /// after dropping that.
+#[cfg(any(target_os = "linux", test))]
 fn cancel_when_readable(
     cancel: libc::c_int,
     cancel_fn: agent_bus::CancelFn,
@@ -1376,6 +1380,7 @@ fn cancel_when_readable(
     Ok((done_wr, handle))
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn follow_over_bus_sock(
     connect: &super::root::BusConnector,
     cancel: libc::c_int,

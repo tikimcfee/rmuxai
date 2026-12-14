@@ -61,8 +61,12 @@ impl Handler for TasksFakeHandler {
     ) -> anyhow::Result<agent_bus::SendResponse> {
         Ok(Default::default())
     }
-    fn respond(&self, _: &Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
-        Ok(())
+    fn respond(
+        &self,
+        _: &Context,
+        _: agent_bus::RespondRequest,
+    ) -> anyhow::Result<agent_bus::RespondResponse> {
+        Ok(agent_bus::RespondResponse::default())
     }
     fn deliver(
         &self,

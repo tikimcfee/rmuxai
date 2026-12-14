@@ -429,10 +429,14 @@ pub fn check_bus_settings_from(s: &BusSettings, source: BusOpsSource<'_>) -> any
                 .map(|op| quote(op))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let cleaned = cleaned_remote_ops_csv(&s.remote_ops);
-            anyhow::bail!(
-                "bus/settings.json ({path}) lists unknown op(s) {bad}, which this build doesn't serve: remove them from {path} or run `agent bus restart --remote-ops {cleaned}`"
-            );
+            match cleaned_remote_ops_csv(&s.remote_ops) {
+                Some(cleaned) => anyhow::bail!(
+                    "bus/settings.json ({path}) lists unknown op(s) {bad}, which this build doesn't serve: remove them from {path} or run `agent bus start --remote-ops {cleaned}` (or `agent bus restart --remote-ops {cleaned}` if the bus is running)"
+                ),
+                None => anyhow::bail!(
+                    "bus/settings.json ({path}) lists only unknown op(s) {bad}, which this build doesn't serve: remove them from {path} and pass an explicit --remote-ops list to `agent bus start` (see `agent bus restart --help` for the valid ops)"
+                ),
+            }
         }
         BusOpsSource::RunningBus => {
             let bad = unknown
@@ -440,24 +444,28 @@ pub fn check_bus_settings_from(s: &BusSettings, source: BusOpsSource<'_>) -> any
                 .map(|op| quote(op))
                 .collect::<Vec<_>>()
                 .join(", ");
-            let cleaned = cleaned_remote_ops_csv(&s.remote_ops);
-            anyhow::bail!(
-                "the running bus serves unknown op(s) {bad}, which this build doesn't serve: pass a cleaned list with `agent bus restart --remote-ops {cleaned}`"
-            );
+            match cleaned_remote_ops_csv(&s.remote_ops) {
+                Some(cleaned) => anyhow::bail!(
+                    "the running bus serves unknown op(s) {bad}, which this build doesn't serve: pass a cleaned list with `agent bus restart --remote-ops {cleaned}`"
+                ),
+                None => anyhow::bail!(
+                    "the running bus serves only unknown op(s) {bad}, which this build doesn't serve: pass an explicit --remote-ops list to `agent bus restart` (see `agent bus restart --help` for the valid ops)"
+                ),
+            }
         }
     }
 }
 
-fn cleaned_remote_ops_csv(ops: &[String]) -> String {
+fn cleaned_remote_ops_csv(ops: &[String]) -> Option<String> {
     let valid: Vec<&str> = ops
         .iter()
         .map(String::as_str)
         .filter(|op| agent_bus::ALL_OPS.contains(op))
         .collect();
     if valid.is_empty() {
-        agent_bus::DEFAULT_REMOTE_OPS.join(",")
+        None
     } else {
-        valid.join(",")
+        Some(valid.join(","))
     }
 }
 
@@ -652,6 +660,9 @@ fn apply_trust_change(ctx: &Ctx, no_restart: bool) -> anyhow::Result<()> {
         )),
         Ok(None) => ctx.write_out("The bus isn't running; agent bus start applies the change.\n"),
         Ok(Some(s)) => {
+            if let Err(e) = check_bus_settings_from(&s, BusOpsSource::RunningBus) {
+                return Err(e.context("the change is saved, but restarting the bus failed"));
+            }
             if let Err(e) = restart_bus_fn(ctx, &s) {
                 return Err(e.context("the change is saved, but restarting the bus failed"));
             }
@@ -853,6 +864,9 @@ pub fn run_bus_rename(ctx: &Ctx, args: &BusRenameArgs) -> anyhow::Result<()> {
     }
 
     let running = running_bus_settings(ctx)?;
+    if let Some(s) = &running {
+        check_bus_settings_from(s, BusOpsSource::RunningBus)?;
+    }
     let log = BusLogMark::now(ctx);
     if running.is_some() {
         stop_running_bus(ctx).map_err(|e| e.context("rename stops and starts the bus"))?;
@@ -943,6 +957,9 @@ pub fn run_bus_reissue(ctx: &Ctx, args: &BusReissueArgs) -> anyhow::Result<()> {
     }
 
     let running = running_bus_settings(ctx)?;
+    if let Some(s) = &running {
+        check_bus_settings_from(s, BusOpsSource::RunningBus)?;
+    }
     let log = BusLogMark::now(ctx);
     if running.is_some() {
         stop_running_bus(ctx).map_err(|e| e.context("reissue stops and starts the bus"))?;

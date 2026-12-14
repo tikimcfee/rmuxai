@@ -1023,7 +1023,11 @@ impl Handler for StubHandler {
     fn send(&self, _: &Context, _: SendRequest) -> anyhow::Result<SendResponse> {
         unimplemented!()
     }
-    fn respond(&self, _: &Context, _: RespondRequest) -> anyhow::Result<()> {
+    fn respond(
+        &self,
+        _: &Context,
+        _: RespondRequest,
+    ) -> anyhow::Result<agent_bus::RespondResponse> {
         unimplemented!()
     }
     fn deliver(&self, _: &Context, _: RespondRequest) -> anyhow::Result<DeliverResponse> {

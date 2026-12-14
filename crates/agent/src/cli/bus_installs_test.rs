@@ -356,7 +356,11 @@ impl Handler for PeerFleetHandler {
     ) -> anyhow::Result<agent_bus::SendResponse> {
         unreachable!()
     }
-    fn respond(&self, _: &agent_bus::Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
+    fn respond(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::RespondRequest,
+    ) -> anyhow::Result<agent_bus::RespondResponse> {
         unreachable!()
     }
     fn deliver(

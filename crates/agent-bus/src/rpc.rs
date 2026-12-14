@@ -21,12 +21,12 @@ use crate::contract::{
     MAX_TRANSCRIPT_SESSION_TOKEN, OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_INDEX, OP_KEYS, OP_LOGS,
     OP_MANAGE, OP_PRACTICE, OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER, OP_SEND,
     OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_STREAM, OP_TASKS, OP_TRANSCRIPT, PracticeReply,
-    PracticeRequest, RESPONSE_DELIVER, RPCResponse, RespondRequest, RestartRequest,
-    RestartResponse, ResumeRequest, ResumeResponse, ReviveRequest, ReviveResponse, STAGE_ACTIONS,
-    STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, SendRequest, SendResponse, SpawnRequest, SpawnResponse,
-    StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest, StatusResponse,
-    TaskReply, TaskRequest, TranscriptRequest, TranscriptResponse, parse_agent_ref, validate_agent,
-    validate_host, validate_transcript_session_id,
+    PracticeRequest, RESPONSE_DELIVER, RPCResponse, RespondRequest, RespondResponse,
+    RestartRequest, RestartResponse, ResumeRequest, ResumeResponse, ReviveRequest, ReviveResponse,
+    STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, SendRequest, SendResponse, SpawnRequest,
+    SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest,
+    StatusResponse, TaskReply, TaskRequest, TranscriptRequest, TranscriptResponse, parse_agent_ref,
+    validate_agent, validate_host, validate_transcript_session_id,
 };
 use crate::runtime::{CancelFn, Context};
 
@@ -121,7 +121,7 @@ pub trait Handler: Send + Sync + 'static {
     fn status(&self, ctx: &Context, req: StatusRequest) -> anyhow::Result<StatusResponse>;
     fn capture(&self, ctx: &Context, req: CaptureRequest) -> anyhow::Result<CaptureResponse>;
     fn send(&self, ctx: &Context, req: SendRequest) -> anyhow::Result<SendResponse>;
-    fn respond(&self, ctx: &Context, req: RespondRequest) -> anyhow::Result<()>;
+    fn respond(&self, ctx: &Context, req: RespondRequest) -> anyhow::Result<RespondResponse>;
     fn deliver(&self, ctx: &Context, req: RespondRequest) -> anyhow::Result<DeliverResponse>;
     fn keys(&self, ctx: &Context, req: KeysRequest) -> anyhow::Result<()>;
     /// Types into a terminal by its id (a keys request with `terminal`).
@@ -468,8 +468,7 @@ fn run_respond(
     if req.response == RESPONSE_DELIVER {
         return encode_opt(OP_RESPOND, h.deliver(ctx, req)?);
     }
-    h.respond(ctx, req)?;
-    Ok(None)
+    encode_opt(OP_RESPOND, h.respond(ctx, req)?)
 }
 
 fn run_keys(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
@@ -1813,7 +1812,7 @@ mod tests {
             fn send(&self, _: &Context, _: SendRequest) -> anyhow::Result<SendResponse> {
                 unreachable!()
             }
-            fn respond(&self, _: &Context, _: RespondRequest) -> anyhow::Result<()> {
+            fn respond(&self, _: &Context, _: RespondRequest) -> anyhow::Result<RespondResponse> {
                 unreachable!()
             }
             fn deliver(&self, _: &Context, _: RespondRequest) -> anyhow::Result<DeliverResponse> {

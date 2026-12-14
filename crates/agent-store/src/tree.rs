@@ -211,6 +211,7 @@ impl Store {
         let path = db_path.as_ref();
         let reading = || format!("reading {}", path.display());
         let conn = Store::open_read_only_conn(path).with_context(reading)?;
+        crate::task_items::check_pre_v3_task_store(&conn, Some(path))?;
         let schema = read_schema(&conn).with_context(reading)?;
         Ok(Store::from_read_only(conn, schema))
     }

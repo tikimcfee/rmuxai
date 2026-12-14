@@ -1626,6 +1626,39 @@ impl AgentService {
                     "agent {name} is waiting on a permission prompt{what}, not a question: use `agent respond {name} approve`, `always`, or `deny` (--force types raw text anyway)"
                 );
             }
+            // Re-check the live screen right before typing so a question prompt
+            // that a person just answered (or that turned into a trust prompt)
+            // cannot receive raw text into a fresh input box.
+            if let Ok(screen) = self.ops_for(&agent)?.capture(&agent.session_name, 0)
+                && let Ok(provider) = self.provider(&agent)
+            {
+                if let Some(tp) = provider.as_trust_prompter()
+                    && tp.trust_prompt(&screen).is_some()
+                {
+                    bail!(
+                        "agent {name} shows its workspace trust prompt, not a question: use `agent respond {name} approve` or `deny` (--force types raw text anyway)"
+                    );
+                }
+                if let Some(qp) = provider.as_question_prompter() {
+                    if !qp.question_prompt_visible(&screen) {
+                        bail!(
+                            "agent {name} has no question prompt on screen; it may have just been answered (agent status {name} -v shows what it's doing; --force types raw text anyway)"
+                        );
+                    }
+                } else if provider
+                    .as_turn_end_reader()
+                    .and_then(|te| te.at_prompt(&screen))
+                    .is_some()
+                    || provider
+                        .as_input_reader()
+                        .and_then(|ir| ir.input_text(&screen))
+                        .is_some()
+                {
+                    bail!(
+                        "agent {name} is back at its input prompt, not waiting on a question; it may have just been answered (agent status {name} -v shows what it's doing; --force types raw text anyway)"
+                    );
+                }
+            }
         }
         let ops = self.ops_for_as(&agent, "rmuxai-auto/respond")?;
         if !text.is_empty() {

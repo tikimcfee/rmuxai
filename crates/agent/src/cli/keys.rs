@@ -492,19 +492,7 @@ mod tests {
     }
 
     fn screen_shows(env: &crate::cli::testenv::TestEnv, session: &str, want: &str) -> String {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            let screen = env
-                .ctx
-                .termd()
-                .unwrap()
-                .capture(session, 50)
-                .unwrap_or_default();
-            if screen.contains(want) || std::time::Instant::now() > deadline {
-                return screen;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+        env.wait_screen(session, 50, |screen| screen.contains(want))
     }
 
     #[test]

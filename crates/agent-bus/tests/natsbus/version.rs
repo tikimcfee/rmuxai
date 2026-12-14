@@ -49,7 +49,11 @@ impl Handler for VersionedReadHandler {
     ) -> anyhow::Result<agent_bus::SendResponse> {
         anyhow::bail!("unused")
     }
-    fn respond(&self, _: &Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
+    fn respond(
+        &self,
+        _: &Context,
+        _: agent_bus::RespondRequest,
+    ) -> anyhow::Result<agent_bus::RespondResponse> {
         anyhow::bail!("unused")
     }
     fn deliver(

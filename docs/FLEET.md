@@ -1,6 +1,6 @@
 # Fleet features
 
-What the Rust `agent` adds to the Go tool, and how each piece decides. One rule runs
+How the fleet commands decide. One rule runs
 through all of it: **decide from state, never from log lines.** State means the store
 (SQLite), the CLIs' own session registries and transcripts' metadata, systemd, git, and
 replies from other hosts' buses.

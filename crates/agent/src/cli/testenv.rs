@@ -598,6 +598,15 @@ impl TestEnv {
         self.ctx.termd().expect("the test termd client")
     }
 
+    /// Event-driven wait until `capture(session, lines)` satisfies `pred`,
+    /// woken by `g3d-termd` output frames (zero sleeps).
+    pub fn wait_screen(&self, session: &str, lines: i32, pred: impl FnMut(&str) -> bool) -> String {
+        let (client, _) = self.termd.as_ref().expect("TestEnv has no termd");
+        client
+            .wait_screen(session, lines, std::time::Duration::from_secs(20), pred)
+            .expect("waiting for screen output")
+    }
+
     /// Runs a command line (the words after "agent") on this env's Ctx, as
     /// the CLI would (setup included: change the config through
     /// ctx.base_cfg), and returns its stdout and result (Go: stdout(t, func()

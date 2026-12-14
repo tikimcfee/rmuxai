@@ -1292,16 +1292,7 @@ fn fresh_store_starts_at_v3_without_a_backup() {
 
 #[test]
 fn pre_v3_store_fails_open_with_clear_message() {
-    for (ver, want) in [
-        (
-            "2",
-            "task store is schema v2; open it once with rmuxai build f532c23 to migrate to v3",
-        ),
-        (
-            "1",
-            "task store is schema v1; open it once with rmuxai build f532c23 to migrate to v3",
-        ),
-    ] {
+    for ver in ["2", "1"] {
         let dir = temp_dir();
         let path = dir.path().join("rmuxai.db");
         let conn = Connection::open(&path).unwrap();
@@ -1313,12 +1304,26 @@ fn pre_v3_store_fails_open_with_clear_message() {
         .unwrap();
         drop(conn);
 
+        let want = format!(
+            "task store ({}) is schema v{ver}; discard it, or drain it on rmuxai build f532c23 against an f532c23 hub before upgrading to v3",
+            path.display()
+        );
         let err = match Store::open(&path) {
             Ok(_) => panic!("expected Store::open to refuse v{ver} DB"),
             Err(e) => e,
         };
         let msg = format!("{err:#}");
-        assert!(msg.contains(want), "v{ver} err = {msg}");
+        assert!(msg.contains(&want), "v{ver} open err = {msg}");
+
+        let ro_err = match Store::open_read_only(&path) {
+            Ok(_) => panic!("expected Store::open_read_only to refuse v{ver} DB"),
+            Err(e) => e,
+        };
+        let ro_msg = format!("{ro_err:#}");
+        assert!(
+            ro_msg.contains(&want),
+            "v{ver} open_read_only err = {ro_msg}"
+        );
     }
 }
 

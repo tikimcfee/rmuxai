@@ -1328,7 +1328,7 @@ fn invalid_ops_name_source_and_cleaned_fix_and_config_check_catches_them() {
     assert!(
         err.contains("bus/settings.json")
             && err.contains(r#""list", "friction", "template""#)
-            && err.contains("agent bus restart --remote-ops status,fleet"),
+            && err.contains("agent bus start --remote-ops status,fleet"),
         "start_settings err = {err}"
     );
     let run_err = err_text(run_settings(
@@ -1345,8 +1345,26 @@ fn invalid_ops_name_source_and_cleaned_fix_and_config_check_catches_them() {
     ));
     assert!(
         run_err.contains("bus/settings.json")
-            && run_err.contains("agent bus restart --remote-ops status,fleet"),
+            && run_err.contains("agent bus start --remote-ops status,fleet"),
         "run_settings err = {run_err}"
+    );
+
+    // 1b. If every saved op is retired, do NOT widen the suggestion to all ops.
+    let all_retired = BusSettings {
+        listen: String::new(),
+        remote_ops: vec!["list".into(), "friction".into()],
+        task_store: None,
+        non_agent_namespaces: None,
+    };
+    let all_retired_err = err_text(check_bus_settings_from(
+        &all_retired,
+        BusOpsSource::SavedFile("/tmp/settings.json"),
+    ));
+    assert!(
+        all_retired_err.contains("lists only unknown op(s)")
+            && !all_retired_err.contains("spawn")
+            && !all_retired_err.contains("cleanup"),
+        "all_retired_err must not widen to all ops: {all_retired_err}"
     );
 
     // 2. `agent config check` fails when bus/settings.json lists unknown ops.
@@ -1362,7 +1380,8 @@ fn invalid_ops_name_source_and_cleaned_fix_and_config_check_catches_them() {
         "config check err = {cfg_err}"
     );
 
-    // 3. Running bus reporting removed ops fails naming the running bus + cleaned fix.
+    // 3. Running bus reporting removed ops fails naming the running bus + cleaned fix,
+    //    and rename/reissue/trust-apply fail BEFORE stopping the bus.
     let Some(()) = b.running_bus(BusInfo {
         host: "local".into(),
         client_url: "unixsock-stream/bus.sock".into(),
@@ -1378,6 +1397,33 @@ fn invalid_ops_name_source_and_cleaned_fix_and_config_check_catches_them() {
             && restart_err.contains(r#""list", "template""#)
             && restart_err.contains("agent bus restart --remote-ops status"),
         "bus_restart err = {restart_err}"
+    );
+    let rename_err = err_text(run_bus_rename(
+        b.ctx(),
+        &BusRenameArgs {
+            url: String::new(),
+            args: vec!["renamed-local".into()],
+        },
+    ));
+    assert!(
+        rename_err.contains("the running bus serves unknown op(s)"),
+        "bus_rename must validate ops before stopping bus: {rename_err}"
+    );
+    let reissue_err = err_text(run_bus_reissue(
+        b.ctx(),
+        &BusReissueArgs {
+            url: String::new(),
+            args: Vec::new(),
+        },
+    ));
+    assert!(
+        reissue_err.contains("the running bus serves unknown op(s)"),
+        "bus_reissue must validate ops before stopping bus: {reissue_err}"
+    );
+    let trust_apply_err = err_text(apply_trust_change(b.ctx(), false));
+    assert!(
+        trust_apply_err.contains("the running bus serves unknown op(s)"),
+        "apply_trust_change must validate ops before stopping bus: {trust_apply_err}"
     );
 
     // 4. left_out_ops filters unknown ops out of its suggested restart command.

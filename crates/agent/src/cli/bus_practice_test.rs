@@ -362,7 +362,11 @@ fn watcher_rejects_tampered_bundle_without_mutating_local_snapshot() {
         ) -> anyhow::Result<agent_bus::SendResponse> {
             anyhow::bail!("unused")
         }
-        fn respond(&self, _: &Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
+        fn respond(
+            &self,
+            _: &Context,
+            _: agent_bus::RespondRequest,
+        ) -> anyhow::Result<agent_bus::RespondResponse> {
             anyhow::bail!("unused")
         }
         fn deliver(

@@ -184,7 +184,7 @@ pub fn def() -> Def {
 pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let arg = &args.args[0];
     if args.screen {
-        if in_dream(ctx) || in_act(ctx) {
+        if in_confined_run(ctx) {
             anyhow::bail!(
                 "--screen reads the live terminal screen unscrubbed, so it is refused inside a confined dream or act run (read scrubbed logs only)"
             );
@@ -233,7 +233,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
             Some(super::sessions::parse_since(&args.since, Local::now())?)
         },
         sessions: true,
-        scrub: args.scrub || in_dream(ctx),
+        scrub: args.scrub || in_confined_run(ctx),
     };
     // Another host's logs come scrubbed by that host (serve_logs), its terminal log as redacted
     // lines; only here does --terminal refuse --scrub (the raw log can't be).
@@ -460,8 +460,15 @@ pub(crate) fn in_dream(ctx: &Ctx) -> bool {
     !matches!(store.open_dream_worker(&caller), Ok(None))
 }
 
+/// Whether the caller is a worker of a confined `dream` or `dream act` run.
+/// Fails closed on store errors so confined workers always read scrubbed logs
+/// and cannot bypass scrubbing via `--screen` or `--terminal`.
+pub(crate) fn in_confined_run(ctx: &Ctx) -> bool {
+    in_dream(ctx) || in_act(ctx)
+}
+
 /// Whether the caller is a worker of an open `dream act` run. Fails closed
-/// on store errors so confined act workers cannot read unscrubbed screens.
+/// on store errors so confined act workers cannot read unscrubbed output.
 fn in_act(ctx: &Ctx) -> bool {
     let caller = ctx.caller_agent();
     if caller.is_empty() {
@@ -2003,8 +2010,6 @@ fn run_screen(
 
 #[cfg(test)]
 mod screen_test {
-    use std::time::{Duration, Instant};
-
     use crate::cli::testenv::TestEnv;
 
     #[test]
@@ -2018,15 +2023,7 @@ mod screen_test {
         )
         .unwrap();
         t.send_special_key("rpc-cli-worker", "Enter").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !t
-            .capture("rpc-cli-worker", 0)
-            .unwrap_or_default()
-            .contains("gap-a      gap-b")
-        {
-            assert!(Instant::now() < deadline, "the output never showed");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        env.wait_screen("rpc-cli-worker", 0, |s| s.contains("gap-a      gap-b"));
 
         let (out, res) = env.run(&["logs", "worker", "--screen", "--lines", "10"]);
         res.unwrap();

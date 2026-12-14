@@ -1087,9 +1087,21 @@ fn a_dreams_agent_reads_transcripts_scrubbed() {
 }
 
 #[test]
-fn a_dream_act_worker_cannot_read_screen() {
+fn a_dream_act_worker_reads_scrubbed_and_cannot_read_raw_terminal() {
     let mut act_env = TestEnv::setup_cli_private();
     act_env.forbid_bus();
+    let path_buf = act_env.dir.path().join("act-secret.jsonl");
+    std::fs::write(
+        &path_buf,
+        concat!(
+            r#"{"type":"user","timestamp":"2026-08-01T12:00:00Z","message":{"role":"user","content":"my password is hunter2 thanks"}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-08-01T12:00:01Z","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    let path = path_buf.to_string_lossy().into_owned();
     act_env
         .store()
         .create_agent(&agent_store::Agent {
@@ -1111,6 +1123,29 @@ fn a_dream_act_worker_cannot_read_screen() {
         .unwrap();
     act_env.set_env("AGENT_NAME", "act-1");
     act_env.ctx.set_caller_chain(|| Ok(Vec::new()));
+
+    // Local transcripts and transcript stream are scrubbed automatically.
+    let out = run(&mut act_env, &["logs", &path, "--full"]);
+    assert!(
+        !out.contains("hunter2") && out.contains("my password is [redacted: secret]"),
+        "act logs must scrub secrets:\n{out}"
+    );
+    let out = run(&mut act_env, &["transcript", &path]);
+    assert!(
+        !out.contains("hunter2") && out.contains("[redacted: secret]"),
+        "act transcript must scrub secrets:\n{out}"
+    );
+
+    // Raw `--terminal` and live `--screen` are both refused.
+    let (_out, term_res) = act_env.run(&["logs", "act-1", "--terminal"]);
+    let term_err = format!(
+        "{:#}",
+        term_res.expect_err("act --terminal must be refused")
+    );
+    assert!(
+        term_err.contains("--terminal") && term_err.contains("scrubbed"),
+        "expected act --terminal scrub refusal, got: {term_err}"
+    );
     let (_out, res) = act_env.run(&["logs", "someone", "--screen"]);
     let act_screen_err = format!("{:#}", res.expect_err("act --screen must be refused"));
     assert!(

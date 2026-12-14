@@ -813,10 +813,16 @@ fn parse_major_version(raw: &str) -> Result<u32> {
         .with_context(|| format!("invalid task_meta.schema_version {raw:?}"))
 }
 
-/// Refuses pre-v3 task stores before `TASK_ITEMS_SCHEMA` runs, so opening one
-/// produces an actionable upgrade error instead of a raw SQLite error on
-/// missing v3 columns.
-pub(crate) fn check_pre_v3_task_store(conn: &Connection) -> Result<()> {
+/// Refuses pre-v3 task stores before `TASK_ITEMS_SCHEMA` runs (or on
+/// read-only open), so opening one produces an actionable error naming the DB
+/// path instead of a raw SQLite error on missing v3 columns.
+pub(crate) fn check_pre_v3_task_store(
+    conn: &Connection,
+    db_path: Option<&std::path::Path>,
+) -> Result<()> {
+    let where_str = db_path
+        .map(|p| format!(" ({})", p.display()))
+        .unwrap_or_default();
     let has_meta: bool = conn
         .query_row(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_meta'",
@@ -840,7 +846,7 @@ pub(crate) fn check_pre_v3_task_store(conn: &Connection) -> Result<()> {
             && store_major < TASK_STORE_SCHEMA_VERSION
         {
             bail!(
-                "task store is schema v{store_major}; open it once with rmuxai build f532c23 to migrate to v{TASK_STORE_SCHEMA_VERSION}"
+                "task store{where_str} is schema v{store_major}; discard it, or drain it on rmuxai build f532c23 against an f532c23 hub before upgrading to v{TASK_STORE_SCHEMA_VERSION}"
             );
         }
         return Ok(());
@@ -864,7 +870,7 @@ pub(crate) fn check_pre_v3_task_store(conn: &Connection) -> Result<()> {
             .context("checking task_items.landed_rev column")?;
         if has_landed_rev == 0 {
             bail!(
-                "task store is pre-v{TASK_STORE_SCHEMA_VERSION}; open it once with rmuxai build f532c23 to migrate to v{TASK_STORE_SCHEMA_VERSION}"
+                "task store{where_str} is pre-v{TASK_STORE_SCHEMA_VERSION}; discard it, or drain it on rmuxai build f532c23 against an f532c23 hub before upgrading to v{TASK_STORE_SCHEMA_VERSION}"
             );
         }
     }
@@ -896,7 +902,7 @@ fn check_schema_version_tx(tx: &Connection) -> Result<()> {
     }
     if store_major < TASK_STORE_SCHEMA_VERSION {
         bail!(
-            "task store is schema v{store_major} ({raw}); open it once with a pre-Cut-4d build (f532c23) to migrate to v{TASK_STORE_SCHEMA_VERSION}"
+            "task store is schema v{store_major} ({raw}); discard it, or drain it on rmuxai build f532c23 against an f532c23 hub before upgrading to v{TASK_STORE_SCHEMA_VERSION}"
         );
     }
     Ok(())

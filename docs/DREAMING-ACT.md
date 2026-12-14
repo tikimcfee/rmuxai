@@ -306,7 +306,7 @@ next to the binary, so the canary sits in the same directory:
 4. **Smoke test** `agent.next`, each step timed: `--version`; `fleet` and
    `status` of every agent, matching `agent`'s; a synthetic hook event of
    each kind, answered within 1 s with the current binary's output;
-   `spawn act-canary-<run> --backend shell`, `send`, `logs --screen`, `cleanup`;
+   `spawn act-canary-<run> --backend shell`, `send`, `logs --talk`, `cleanup`;
    `dream gather --dry-run`. Any failure leaves `agent` untouched.
 5. **Switch**: rename `agent` to `agent.prev`, `agent.next` to `agent`
    (atomic, so a hook runs one or the other). A changed `agent-busd` is

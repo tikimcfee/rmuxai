@@ -1,6 +1,6 @@
 //! `agent respond`: answer an agent's waiting prompt (approve, always, deny, or freeform reply).
 use agent_base::types::PermissionResponse;
-use agent_bus::{AgentRef, RESPONSE_TEXT, RespondRequest};
+use agent_bus::{AgentRef, RESPONSE_TEXT, RespondRequest, RespondResponse};
 use agent_service::{Context, PermissionOptions, one_line, permission_response_name};
 
 use super::command::{ArgRule, Def, Doc};
@@ -160,7 +160,7 @@ fn respond_freeform(
     expect: &str,
 ) -> anyhow::Result<()> {
     let (r, remote) = parse_target(ctx, name)?;
-    if remote {
+    let (tool, detail) = if remote {
         let req = RespondRequest {
             agent: String::new(),
             response: RESPONSE_TEXT.to_string(),
@@ -168,25 +168,27 @@ fn respond_freeform(
             expect_tool: expect.to_string(),
             text: reply.to_string(),
         };
-        call_remote(ctx, &r.host, |c| c.respond(&Context::background(), &r, req))?;
-        return ctx.write_out(&format!("Responded to {name}'s prompt.\n"));
-    }
-    let info = ctx.service()?.respond_text(
-        &r.name,
-        reply,
-        PermissionOptions {
-            force,
-            expect_tool: expect.to_string(),
-        },
-    )?;
-    let prompt = if !info.tool.is_empty() {
-        format!("{} prompt", info.tool)
+        let rr = call_remote(ctx, &r.host, |c| c.respond(&Context::background(), &r, req))?;
+        (rr.tool, rr.detail)
+    } else {
+        let info = ctx.service()?.respond_text(
+            &r.name,
+            reply,
+            PermissionOptions {
+                force,
+                expect_tool: expect.to_string(),
+            },
+        )?;
+        (info.tool, info.detail)
+    };
+    let prompt = if !tool.is_empty() {
+        format!("{tool} prompt")
     } else {
         "prompt".to_string()
     };
     let mut line = format!("Responded to {name}'s {prompt}");
-    if !info.detail.is_empty() {
-        line += &format!(" ({})", one_line(&info.detail));
+    if !detail.is_empty() {
+        line += &format!(" ({})", one_line(&detail));
     }
     ctx.write_out(&(line + ".\n"))
 }
@@ -201,9 +203,8 @@ fn respond_permission(
     expect: &str,
 ) -> anyhow::Result<()> {
     let (r, remote) = parse_target(ctx, name)?;
-    let (info, sent_as_text) = if remote {
-        remote_respond(ctx, &r, resp, fallback_text, force, expect)?;
-        (None, !fallback_text.is_empty())
+    let outcome = if remote {
+        remote_respond(ctx, &r, resp, fallback_text, force, expect)?
     } else {
         let (info, as_text) = ctx.service()?.respond_keyword_or_text(
             &r.name,
@@ -214,27 +215,39 @@ fn respond_permission(
                 expect_tool: expect.to_string(),
             },
         )?;
-        (Some(info), as_text)
+        let is_trust_or_dialog = info.is_trust_prompt() || info.is_dialog();
+        let backend = ctx
+            .service()?
+            .agent(&r.name)
+            .map(|a| a.backend)
+            .unwrap_or_default();
+        RespondResponse {
+            as_text,
+            tool: info.tool,
+            detail: info.detail,
+            backend,
+            is_trust_or_dialog,
+        }
     };
-    let verb = if sent_as_text { "Responded to" } else { verb };
-    let prompt = match &info {
-        Some(i) if !i.tool.is_empty() => format!("{} prompt", i.tool),
-        _ => "prompt".to_string(),
+    let verb = if outcome.as_text {
+        "Responded to"
+    } else {
+        verb
+    };
+    let prompt = if !outcome.tool.is_empty() {
+        format!("{} prompt", outcome.tool)
+    } else {
+        "prompt".to_string()
     };
     let mut line = format!("{verb} {name}'s {prompt}");
-    if let Some(i) = &info
-        && !i.detail.is_empty()
-    {
-        line += &format!(" ({})", one_line(&i.detail));
+    if !outcome.detail.is_empty() {
+        line += &format!(" ({})", one_line(&outcome.detail));
     }
     ctx.write_out(&(line + ".\n"))?;
-    if !sent_as_text
+    if !outcome.as_text
         && resp == PermissionResponse::Deny
-        && let Some(i) = &info
-        && !i.is_trust_prompt()
-        && !i.is_dialog()
-        && let Ok(a) = ctx.service()?.agent(&r.name)
-        && a.backend == "claude"
+        && !outcome.is_trust_or_dialog
+        && outcome.backend == "claude"
     {
         ctx.hint(format!(
             "denying cancels Claude's turn: tell it what to do instead with agent send {name} \"...\""
@@ -250,7 +263,7 @@ fn remote_respond(
     fallback_text: &str,
     force: bool,
     expect: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<RespondResponse> {
     let response = permission_response_name(resp)?;
     let req = RespondRequest {
         agent: String::new(),

@@ -67,6 +67,34 @@ pub const RESPONSE_DELIVER: &str = "deliver";
 pub const RESPONSE_TEXT: &str = "text";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RespondResponse {
+    /// True when the owning host typed a literal text reply (question prompt or
+    /// `RESPONSE_TEXT`), false when it pressed a permission/trust/dialog key.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub as_text: bool,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub tool: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub detail: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub backend: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_trust_or_dialog: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliverResponse {
     #[serde(default)]
     pub typed: i64,

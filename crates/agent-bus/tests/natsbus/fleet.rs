@@ -66,8 +66,12 @@ impl Handler for FleetFakeHandler {
     fn send(&self, _ctx: &Context, _req: SendRequest) -> anyhow::Result<SendResponse> {
         Ok(SendResponse::default())
     }
-    fn respond(&self, _ctx: &Context, _req: RespondRequest) -> anyhow::Result<()> {
-        Ok(())
+    fn respond(
+        &self,
+        _ctx: &Context,
+        _req: RespondRequest,
+    ) -> anyhow::Result<agent_bus::RespondResponse> {
+        Ok(agent_bus::RespondResponse::default())
     }
     fn deliver(&self, _ctx: &Context, _req: RespondRequest) -> anyhow::Result<DeliverResponse> {
         Ok(DeliverResponse::default())
