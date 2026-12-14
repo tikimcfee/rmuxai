@@ -3,8 +3,6 @@
 #[path = "service/common.rs"]
 mod common;
 
-#[path = "service/adopt_test.rs"]
-mod adopt_test;
 #[path = "service/agent_service_test.rs"]
 mod agent_service_test;
 #[path = "service/agy_confined_test.rs"]

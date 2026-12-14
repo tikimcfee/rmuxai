@@ -1042,14 +1042,12 @@ fn work_note_shape() {
     );
     assert_eq!(r.note_edges, std::slice::from_ref(&edge));
     assert_eq!(t.note_edges, [edge]);
-    // A cancelled item without an outcome, and the legacy record and notes.
+    // A cancelled item without an outcome, and its human notes.
     let old = WorkItem {
         id: "hub-t7".into(),
         kind: "report".into(),
         state: "cancelled".into(),
         title: "old box entry".into(),
-        legacy_ref: "friction:hub#12".into(),
-        legacy_uid: "hub-ab12".into(),
         notes: vec![WorkNote {
             author: "lead@hub".into(),
             at: "2026-12-01".into(),
@@ -1059,11 +1057,6 @@ fn work_note_shape() {
     };
     let o = work_note(&old, &[]);
     assert!(o.title.starts_with("[CANCELLED] hub-t7: "), "{}", o.title);
-    assert!(
-        o.body.contains("friction:hub#12") && o.body.contains("hub-ab12"),
-        "{}",
-        o.body
-    );
     assert!(
         o.body
             .contains("Note by lead@hub 2026-12-01: seen again with --next")

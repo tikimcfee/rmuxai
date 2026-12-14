@@ -116,7 +116,7 @@ pub struct RosterViewEntry {
 /// (`HostView.roster`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RosterView {
-    /// Built-in harnesses this host can launch (`claude`, `agy`, `aider`, `shell`).
+    /// Built-in harnesses this host can launch (`claude`, `agy`, `shell`).
     #[serde(
         default,
         deserialize_with = "null_default",

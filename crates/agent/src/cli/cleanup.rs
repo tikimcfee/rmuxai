@@ -18,16 +18,15 @@ use super::status::status_words;
 pub const DOC: Doc = Doc {
     use_line: "cleanup <name> [<name>...] | --ended [--dry-run]",
     short: "Stop agents and delete their records",
-    long: r#"Cleanup removes the named agents: for a spawned agent it asks an idle CLI to
-exit, snapshots its scrollback, and kills its session in the agent's recorded
-termd namespace (leaving the namespace daemon itself running, since other
-sessions may live there and g3d-termd idle-exit owns stopping empty daemons);
-for an adopted session (agent adopt) it leaves the pre-existing session running.
-In both cases it deletes the agent's record, queued messages, state, and files
-while keeping its log file and list of transcripts, for agent logs, and marks
-any matching task agent artifact cleaned (best effort, never failing if the
-store is down). It prints one line per name ("cleaned up", "refused", or
-"failed"), and exits 1 if any of them wasn't cleaned up.
+    long: r#"Cleanup removes the named agents: it asks an idle CLI to exit, snapshots its
+scrollback, and kills its session in the agent's recorded termd namespace
+(leaving the namespace daemon itself running, since other sessions may live
+there and g3d-termd idle-exit owns stopping empty daemons). It deletes the
+agent's record, queued messages, state, and files while keeping its log file
+and list of transcripts, for agent logs, and marks any matching task agent
+artifact cleaned (best effort, never failing if the store is down). It prints
+one line per name ("cleaned up", "refused", or "failed"), and exits 1 if any
+of them wasn't cleaned up.
 
 Anyone may clean up any agent, with one exception: inside an agent
 (AGENT_NAME set), you can't clean up yourself, since your session would be
@@ -327,11 +326,7 @@ fn cleanup_one(
         "removed its record, state, queued messages, and files; its log stays (agent logs {name})"
     );
     if killed {
-        if agent.adopted {
-            did = format!("left session {} running; {did}", agent.session_name);
-        } else {
-            did = format!("killed session {}; {did}", agent.session_name);
-        }
+        did = format!("killed session {}; {did}", agent.session_name);
     }
     if unfocused {
         did += "; it had focus, so nothing has now";
@@ -520,10 +515,6 @@ fn session_fate(ctx: &Ctx, agent: &Agent) -> anyhow::Result<String> {
             agent.session_name
         ),
         Ok(false) => format!("its session {} is already gone", agent.session_name),
-        Ok(true) if agent.adopted => format!(
-            "adopted: its session {} stays running, and only the record goes",
-            agent.session_name
-        ),
         Ok(true) => format!("kills its session {}", agent.session_name),
     })
 }

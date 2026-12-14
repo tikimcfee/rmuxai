@@ -1,6 +1,6 @@
 # rmuxai
 
-`agent` is a CLI that runs AI coding agents (Claude Code, agy, aider, or any
+`agent` is a CLI that runs AI coding agents (Claude Code, agy, or any
 CLI you describe in JSON) in their own `g3d-termd` sessions, and lets them
 coordinate: spawn helpers, message each other, wait on each other, share
 state. You can attach to any session to watch an agent work, and steer it
@@ -11,15 +11,16 @@ What it adds over a pile of terminal windows:
   (idle, processing, waiting on a permission prompt, ended) comes from the
   CLI's own hooks and session records, not from scraping the screen. A
   coordinator can wait for a helper's turn to end, then read its reply.
-  `agent statuses` says what each status means.
-- **Permission prompts you can answer remotely**, after seeing the full tool
-  call: `agent status -v`, then `agent approve --expect <tool>`.
+  `agent help status` and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#statuses-and-end-reasons)
+  explain each status and end reason.
+- **Prompts you can answer remotely**, after seeing the full tool call:
+  `agent status -v`, then `agent respond NAME approve|deny [--expect <tool>]`.
 - **A friction box.** Agents (and people) file what got in their way with
   `agent friction add`; resolved entries are the tool's changelog.
 - **A bus across machines, fleet view, and memory-scoped jobs.** Pair hosts
-  like SSH keys, address agents as `name@host`, start pre-approved cross-host
-  templates, see stuck agents and stale handoffs in `agent fleet`, and run
-  heavy builds in memory-limited scopes with `agent run`.
+  like SSH keys, address agents as `name@host`, see stuck agents and stale
+  handoffs in `agent fleet`, and run heavy builds in memory-limited scopes
+  with `agent run`.
 
 Agents learn the tool from [`CLAUDE.md`](CLAUDE.md), the manual they read
 (its reference half is in [`docs/CLI-REFERENCE.md`](docs/CLI-REFERENCE.md)
@@ -30,7 +31,7 @@ How it works inside: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) and
 ## Install
 
 Needs Rust 1.96+ and `g3d-termd` (`g3d` for interactive `agent attach`). The
-CLIs you want to run (`claude`, `agy`, `aider`) must be on your `PATH`.
+CLIs you want to run (`claude`, `agy`) must be on your `PATH`.
 
 ```bash
 make build                     # builds bin/agent
@@ -42,35 +43,29 @@ The bus between machines needs one more program, `agent-busd` (the server
 build` and `make install` build and install both. Everything on one machine
 works without the bus.
 
-All data lives next to the binary, in `.rmuxai/` (the database, templates,
-promoted scripts, logs, per-agent files, bus keys). Here that's `~/.local/bin/.rmuxai/`, with
-`agent-busd` beside `agent`. Each copy of the binary has its own data, so use
-one copy per machine. Delete the folder to reset.
+All data lives next to the binary, in `.rmuxai/` (the database, promoted
+scripts, practice snapshots, logs, per-agent files, bus keys). Here that's
+`~/.local/bin/.rmuxai/`, with `agent-busd` beside `agent`. Each copy of the
+binary has its own data, so use one copy per machine. Delete the folder to
+reset.
 
 A static `linux-arm64` binary: `make arm64` builds `bin/linux-arm64/agent`
 (needs `cargo-zigbuild` and the `aarch64-unknown-linux-musl` target). There is
 no Windows build; use Linux under WSL.
 
-Install the `agent` skill for the CLIs found on your machine (and register
-Claude Code's global hook in one step):
-
-```bash
-agent skill install            # installs SKILL.md for claude and/or agy, plus Claude's hook
-agent skill install --harness claude   # or agy: installs for that one, found or not
-agent skill show               # prints the concise skill text
-```
-
-Or manage Claude Code's hook directly:
+Register Claude Code's global hook (and apply your Practice Store rules and
+skills, including the `agent` skill, to Claude Code and agy):
 
 ```bash
 agent hooks install            # adds "<this binary> hook" to ~/.claude/settings.json
 agent hooks status             # per event: installed, missing, or another binary's
+agent practice apply           # unpacks rules and skills (including agent SKILL.md) for detected harnesses
 ```
 
 Claude Code then runs `agent hook` for every session on the machine. It
 works out from the running processes whether the session is an agent's:
-an agent's gets its status reported, held messages handed over, and its
-safe `agent` commands approved; any other session is only recorded, so
+an agent's gets its status reported, held messages handed over, and dream/act
+confinement enforced when confined; any other session is only recorded, so
 `agent sessions` can say how it ended, and never sees output from the hook.
 `install` leaves your other hooks and settings alone, backs the file up to
 `.rmuxai/backups/` first, and does nothing when it's already current;
@@ -139,7 +134,7 @@ $ agent send helper "Run the shell command: curl -sI https://example.com" \
     && agent wait helper --for idle,waiting --next --timeout 10m
 Sent to helper (it was idle).
 helper: waiting
-hint: helper is asking: permission: Bash: curl -sI https://example.com; agent status helper -v shows all of it, then agent approve helper or agent deny helper
+hint: helper is asking: permission: Bash: curl -sI https://example.com; agent status helper -v shows all of it, then agent respond helper approve or agent respond helper deny
 ```
 
 `waiting` means it is blocked on a person: here, a permission prompt. See
@@ -154,13 +149,13 @@ helper: waiting
   tool:   Bash
   input:  command: curl -sI https://example.com
           description: Fetch HTTP headers from example.com
-$ agent approve helper --expect Bash
+$ agent respond helper approve --expect Bash
 Approved helper's Bash prompt (permission: Bash: curl -sI https://example.com).
 ```
 
 `--expect Bash` refuses if a different prompt replaced the one you read.
-`agent deny helper` answers no (for Claude, that cancels the turn). Wait
-again, then read its reply:
+`agent respond helper deny` answers no (for Claude, that cancels the turn).
+Wait again, then read its reply:
 
 ```console
 $ agent wait helper --for idle,waiting --timeout 10m
@@ -179,8 +174,7 @@ cleaned up "helper": killed session agent-helper; removed its record, state, que
 
 Other ways in:
 - `agent spawn builder --backend claude tasks/build.md` sends the agent a
-  request to read that file as its first message; `--brief <name>` sends a
-  brief saved with `agent brief set`.
+  request to read that file as its first message.
 - `agent spawn lead --backend claude --resume <session> --attach` brings
   a Claude or agy session you ran in a terminal into the workgroup: quit
   that CLI, and the agent continues the same conversation in its own
@@ -189,29 +183,22 @@ Other ways in:
   helper until its turn ends`) and a hook hands it over: Claude's Stop when
   the turn ends, agy's PostInvocation when its current step ends;
   `agent send helper --now "..."` types it in at once instead.
-- `agent queue helper "..."` delivers when the agent is next idle: for a
-  Claude or agy agent it does what `send` does; for others, only while
-  `agent watch` runs somewhere on the host.
 - `agent wait a b c --for idle,waiting --next` waits on several agents at
   once and prints a line as each one gets there (`--any`: the first).
 - `agent wait --any --for waiting` blocks until any agent on the host is at
   a prompt and says which one and what it's asking; `agent wait --follow
   --for waiting` prints each new prompt until Ctrl-C, for a spare terminal.
-- `agent adopt <name>` (or `agent adopt <name> --session <session>`) gives
-  an existing `g3d-termd` session a seat on the bus without restarting what is
-  running in it; `agent cleanup <name>` unregisters it and leaves the
-  session running. `agent resume` refuses an adopted agent: if its CLI
-  exits, start it there yourself (`claude -c` continues its conversation).
 - `agent spawn builder --backend claude --handoff docs/lanes/builder.md
-  tasks/build.md` records the agent's handoff doc; if it ends, `agent revive
-  builder` continues its session (or takes over a CLI you started in its pane)
-  and re-briefs it from that doc. A Claude session is named `<agent>` at
-  launch; an agy conversation is renamed after its first turn.
+  tasks/build.md` records the agent's handoff doc; `agent restart builder`
+  restarts it at a turn boundary (or brings an ended agent back) on fresh
+  rules/CLI and re-briefs it from that doc, and `agent resume builder`
+  continues an ended session without a re-brief. A Claude session is named
+  `<agent>` at launch; an agy conversation is renamed after its first turn.
 - `agent run build.sh` runs a heavy build or test script in its own
   memory-limited systemd scope (recording the script, sha256, limits, and exit
   code in `jobs`) so an OOM kills the job instead of the agent's terminal.
 - Agents run these same commands. An agent's helpers show nested under their
-  parent in `agent list`. Any agent may resume, revive or clean up any agent
+  parent in `agent fleet`. Any agent may resume, restart, or clean up any agent
   (not itself, for cleanup); by custom it cleans up the helpers it spawned and
   leaves others' alone unless asked.
 
@@ -219,7 +206,7 @@ Every command has details and tested examples in `agent help <command>`.
 
 ### Other backends
 
-Built in: `claude`, `aider`, `agy`. Anything else is a JSON file:
+Built in: `claude`, `agy`. Anything else is a JSON file:
 
 ```json
 {
@@ -236,7 +223,7 @@ agent spawn worker --backend-config my-cli.json
 agent status worker --backend-config my-cli.json   # pass it again: it isn't remembered yet
 ```
 
-Status for aider and custom backends comes from matching these patterns
+Status for custom backends comes from matching these patterns
 against the screen, so it can be `unknown`.
 
 ## Two machines
@@ -296,47 +283,33 @@ hub$ agent bus status
 hub: bus running (clients on unixsock-stream//home/user/.local/bin/.rmuxai/bus/bus.sock)
   hub, accepting peer links on 0.0.0.0:7422
   linked peers: 1; trusted: mac
-  remote ops allowed: list, status, capture, send, respond, friction, logs, fleet, template, manage, roster
+  remote ops allowed: status, capture, send, respond, keys, spawn, logs, resume, fleet, manage, roster, stage, state, index, tasks, practice, cleanup, revive, restart, stream, transcript
 ```
 
 Then address agents on the other machine as `name@host`:
 
 ```bash
-agent list --host hub
+agent fleet --host hub
 agent send builder@hub "run the tests"
 agent wait builder@hub --for idle,waiting --next --timeout 30m
 agent status builder@hub -v
-agent approve builder@hub --expect Bash
+agent respond builder@hub approve --expect Bash
 agent deliver builder@hub            # type its held messages now, if it is at its prompt
 agent logs builder@hub --talk        # what it did and said, from its transcript
-agent capture builder@hub            # its screen
+agent logs builder@hub --screen      # its screen
 ```
 
-Peers may call only the ops in `--remote-ops`, which by default is every op.
-To let other machines start or resume pre-approved agents on a hub whose list
-leaves open spawn out, define a template on the hub (stored locally in
-`.rmuxai/templates.json`; `add` requires `--backend` and `--cwd`, with
-optional `--brief`, `--model` and `--effort`):
-
-```bash
-hub$ agent template add builder --backend claude --cwd /home/user/project --brief docs/lanes/builder.md
-mac$ agent template list --host hub
-mac$ agent template start builder --host hub    # or: agent template resume builder --host hub
-```
-
-Started by a person, the agent has no parent; started by an agent, its parent
-is `<caller>@<caller-host>` so replies go back.
-
-Open `keys`, `spawn` and `resume` are served to peers by default: a
-linked host can type into terminals on the hub and start processes there as
-the bus's user (spawn an agent, then approve its prompts). To narrow that,
-give the hub a shorter list: `agent bus restart --remote-ops
-list,status,capture,send,respond,friction,logs,fleet,template,manage,roster,state,stream`
+Peers may call only the ops in `--remote-ops`, which by default is every op
+(`agent bus ops` lists them). Open `keys`, `spawn` and `resume` are served to
+peers by default: a linked host can type into terminals on the hub and start
+processes there as the bus's user (spawn an agent, then answer its prompts).
+To narrow that, give the hub a shorter list: `agent bus restart --remote-ops
+status,capture,send,respond,logs,fleet,manage,roster,state,tasks,stream`
 (`remote ops allowed` then lists it). The bus saves its settings, so a later
 `agent bus start`, after a reboot say, runs with the same ops (on Linux,
 `agent bus service install` makes a systemd user unit start it at boot, and
-`--resume a,b` resumes those agents after it); a list saved by an earlier
-`agent` stays as saved, so restart with the whole list to serve every op.
+`--resume a,b` resumes those agents after it); a saved list stays as saved, so
+restart with the whole list to serve every op.
 `agent spawn builder@hub --backend claude --cwd /home/user/project` starts
 one on the hub; `--cwd` and a task file are paths on the hub.
 `agent resume builder@hub` starts an
@@ -346,9 +319,9 @@ state list builder@hub`) reads its state as a local read would, with
 secrets in the values redacted. `agent attach builder@hub` opens its session
 in your terminal over the bus byte stream (`<data dir>/bus/stream.sock`, op
 `stream`, with local `g3d --fd`); external `g3d-termd` viewers dial
-`stream.sock` directly. Clean
-it up on the hub. `state set`, `state clear`, `queue`, and `revive` are per
-host: ask the agent to `send` or set what you need, or run them there. The bus's security model
+`stream.sock` directly. `agent cleanup builder@hub` cleans it up remotely over
+the bus; `state set` and `state clear` are per host (ask the agent to set what
+you need, or run them there). The bus's security model
 (TLS 1.3 with pinned certificates, a key per host, no shared secrets) is
 described in [`docs/HOSTS.md`](docs/HOSTS.md) and
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
@@ -381,19 +354,14 @@ bus prints a note about it in its `rmux-bus` session
 | Command | Shows |
 |---|---|
 | `agent` | Who you are, this host, your agents and their status (and held messages), the bus, messages held for you |
-| `agent list` | Every agent here in a nested tree with status, backend, parent, and session; `--host H` for another machine |
-| `agent fleet [--host H] [--json] [--report]` | Agent tree across this host and trusted peers with stuck flags, focus, running jobs, stale handoff docs, friction, and optional 7-day `--report` ([`docs/FLEET.md`](docs/FLEET.md)) |
+| `agent fleet [--host H] [--json] [--flat] [--report]` | Agent tree across this host and trusted peers with stuck flags, focus, running jobs, stale handoff docs, friction, and optional 7-day `--report` ([`docs/FLEET.md`](docs/FLEET.md)) |
 | `agent focus [NAME] [--clear] [--host H] [--follow] [--json]` | Show, set, or follow which agent has focus on a host (over the bus, or polling this host's store) |
 | `agent run --list [--all]` / `agent run --show ID` | Running (or finished) `agent run` jobs, limits, exit codes, and the exact script run |
 | `agent status NAME -v` | Status and what it means, where it came from, last event, and a pending prompt's full tool call |
-| `agent statuses` | Every status and end reason (`ended (quit)`, `ended (gone)`, ...) with what it means |
 | `agent hooks status` | Whether Claude Code runs this binary's hook on every event, and the hook's last errors |
-| `agent capture NAME` | The agent's screen now, plus scrollback, as plain text; `--raw` keeps colors and styling; `--json` gives the cells as data |
-| `agent logs NAME` | What it did, from its CLI's own transcript: prompts, thinking, tool calls, replies. Works after cleanup. `--terminal` for the raw terminal log |
-| `agent history` | Every `agent` command run on this host, by whom, and its exit code; `--failed` for failures |
+| `agent logs NAME` | What it did, from its CLI's own transcript: prompts, thinking, tool calls, replies (works after cleanup). `--screen` (`--raw`, `--json`) shows the live terminal screen; `--terminal` prints the raw terminal log |
 | `agent wait --follow --for waiting` | A line each time any agent here is at a new prompt, with what it's asking |
 | `agent events` | Status events as they're reported (needs a running bus); `--all-kinds` adds spawns and removals, Claude sessions, store changes and hosts up and down |
-| `agent manage view [--json]` | Fleet snapshot across hosts (agents, sessions, friction, history, data, usage, tasks) |
 | `agent sessions [--json] [--all\|--limit N] [--since 2h] [--project P]` | The agent sessions on this host, newest 25 by default (`--json`: all), workgroup agents' and the Claude Code, agy and Kimi sessions people ran, in one shape ([`docs/EVENTS.md`](docs/EVENTS.md)) |
 | `agent transcript NAME --follow` | One session's events (by agent name, session id or path) as JSON lines, live: what a display reads ([`docs/EVENTS.md`](docs/EVENTS.md)) |
 | `agent friction list` | Open requests and complaints about the tool |
@@ -416,24 +384,22 @@ add` found a similar entry (`agent run` exits with its script's exit code).
 | Bus on the Mac never links; `.rmuxai/bus/bus.log` says `no route to host` | macOS blocks LAN connections from `agent-busd` in a background daemon without its own Local Network permission | `make macos && make install` on the Mac, allow the alert on the first `agent bus start` |
 | `make macos` fails in `codesign` with `errSecInternalComponent` | The shell isn't in the Mac's GUI login session (where the login keychain is unlocked) | Build in a terminal on the Mac, or in a `g3d-termd` daemon started in the GUI session |
 | `no bus answering for host "X"` | X's bus is down, not linked to yours, or doesn't allow that op | `agent bus status` on both machines; check the firewall and the `--url` in the hub's bundle |
-| `agent fleet` shows a linked host as `unreachable` | Its bus doesn't list `fleet` in `--remote-ops` (settings saved before `fleet` existed win over the defaults) | On that host: `agent bus restart --remote-ops <its list>,fleet,template,manage,roster` |
+| `agent fleet` shows a linked host as `unreachable` | Its bus doesn't list `fleet` in `--remote-ops` (a saved list wins over the defaults) | On that host: `agent bus restart --remote-ops <its list>,fleet,manage,roster` |
 | `agent bus status` says not running, though `rmux-bus` exists | The session name is shared by every data dir; another copy of `agent` owns it | Use that copy, or stop its bus first |
-| Queued messages never arrive (aider, custom backends) | No `agent watch` is running (`queue` says so) | Run `agent watch` in a spare terminal, or `agent send` instead |
-| A held message hasn't arrived | The agent's turn (agy: its current step) is still running, or ended with no hook (Esc, Ctrl+C, deny), or something covers its input line (`it isn't on screen`) | `agent status NAME -v` shows `held:`; a deliverer types it 10s after the turn ends; `agent deliver NAME` (or `NAME@host`, over the bus) types it now if the agent is at its prompt; `agent capture NAME` shows what covers the input line |
-| Agent stays `waiting` | A permission prompt, or a question for the user | `agent status NAME -v`, then `approve`/`deny`; for a question (e.g. AskUserQuestion), `agent capture NAME` and answer with `agent keys` |
-| `send` refused | The agent's session has ended, or it is at a dialog (the Enter would answer it) and the message can't be held (`--now`, or not a Claude or agy agent) | Answer the dialog first; for an ended agent, `agent revive NAME` or `agent resume NAME`, or `agent logs NAME` then `agent cleanup NAME` |
-| Status `ended (...)` or the session is gone | No CLI runs the agent's session any more: `quit` (it ended and said so), `gone` (it crashed, `g3d-termd` was stopped, or the machine rebooted), ... (`agent statuses` lists them all) | `agent resume NAME` continues its session (claude and agy), `agent revive NAME` continues it (or takes over a CLI restarted in its pane) and re-briefs from its handoff doc, `agent resume --all` every one a reboot ended (`--dry-run` first); `agent logs NAME` shows how it ended; `agent cleanup NAME` removes the record, `agent cleanup --ended` every ended one (`--dry-run` first) |
-| After `agent revive`, an agy agent says it runs without hooks | A person started `agy` by hand in its pane, without `agent`'s `--add-dir` hooks | Quit `agy` in its pane and run `agent revive NAME` again so `agent` launches it |
+| A held message hasn't arrived | The agent's turn (agy: its current step) is still running, or ended with no hook (Esc, Ctrl+C, deny), or something covers its input line (`it isn't on screen`) | `agent status NAME -v` shows `held:`; a deliverer types it 10s after the turn ends; `agent deliver NAME` (or `NAME@host`, over the bus) types it now if the agent is at its prompt; `agent logs NAME --screen` shows what covers the input line |
+| Agent stays `waiting` | A permission prompt, or a question for the user | `agent status NAME -v`, then `agent respond NAME approve\|deny`; for a question (e.g. AskUserQuestion), `agent logs NAME --screen` and `agent respond NAME <reply>` |
+| `send` refused | The agent's session has ended, or it is at a dialog (the Enter would answer it) and the message can't be held (`--now`, or not a Claude or agy agent) | Answer the dialog first; for an ended agent, `agent resume NAME` or `agent restart NAME`, or `agent logs NAME` then `agent cleanup NAME` |
+| Status `ended (...)` or the session is gone | No CLI runs the agent's session any more: `quit` (it ended and said so), `gone` (it crashed, `g3d-termd` was stopped, or the machine rebooted), ... ([`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#statuses-and-end-reasons) lists them all) | `agent resume NAME` continues its session (claude and agy), `agent restart NAME` continues it and re-briefs from its handoff doc, `agent resume --all` resumes every one a reboot ended (`--dry-run` first); `agent logs NAME` shows how it ended; `agent cleanup NAME` removes the record, `agent cleanup --ended` every ended one (`--dry-run` first) |
+| After `agent restart`, an agy agent says it runs without hooks | A person started `agy` by hand in its pane, without `agent`'s `--add-dir` hooks | Quit `agy` in its pane and run `agent restart NAME` again so `agent` launches it |
 | `agent run` says `runs without memory limits` or `couldn't ask systemd to spare g3d-termd's units` | On macOS or Linux without a user `systemd` manager, jobs run plainly with provenance only; where `systemd-oomd` watches the root-owned user slice, user `g3d-termd` units carry no `user.oomd_avoid` xattr | On Linux with a user `systemd`, the job's own `MemoryMax` + `MemorySwapMax=0` scope protects the terminal (`agent run --show ID` shows what applied) |
 | `spawn --backend claude` says Claude Code's settings don't run this binary's hook | The global hook isn't installed, or runs another copy of `agent` (one hook serves one binary: its store hears the sessions) | `agent hooks install`; for another copy, spawn with the copy the hook runs, or `agent hooks install --force` (that copy's agents then stop reporting) |
 | A Claude agent's status never changes, or held messages never arrive | Its CLI started before `agent hooks install`, or the hook is failing | `agent hooks status` shows the last errors; restart the agent's CLI to load the hook |
-| A session `agent-NAME` with no agent record | Leftover session | `agent session kill agent-NAME` |
-| Status `unknown` | aider and custom backends have no hooks; the screen matched no pattern | `agent capture NAME`; adjust the backend's patterns |
+| A session `agent-NAME` with no agent record | Leftover session | `g3d --ns agents kill agent-NAME` |
+| Status `unknown` | Custom backends have no hooks; the screen matched no pattern | `agent logs NAME --screen`; adjust the backend's patterns |
 | A long message arrives in Claude as pasted content | Claude takes typed input over 800 characters, or with 3+ line breaks, as a paste, i.e. material. `send` hands such a message over by hook instead, but only to a Claude CLI the hook reaches | `agent hooks status`; restart the agent's CLI (`agent resume`) so it runs the hook |
 | `send` says it typed a short line in place of the message, but the hook didn't take the whole message | The hook doesn't reach the session the agent's conversation runs in now | `agent status NAME -v` (a session sent to the background with `/bg` is followed through its transcript; `agent hooks status` shows hook errors) |
-| `send` says the message is still in the input box after 3 Enters; `status` shows `unsent:` | Claude took each Enter as a newline or ignored it. `send` waits for the box to show the text before pressing Enter, and presses again while it stays (see ARCHITECTURE, "Submitting a typed message") | Don't send it again: `agent capture NAME` shows it, `agent key agent-NAME Enter` submits it |
+| `send` says the message is still in the input box after 3 Enters; `status` shows `unsent:` | Claude took each Enter as a newline or ignored it. `send` waits for the box to show the text before pressing Enter, and presses again while it stays (see ARCHITECTURE, "Submitting a typed message") | Don't send it again: `agent logs NAME --screen` shows it, `agent keys agent-NAME --key Enter` submits it |
 
 Known gaps are listed in [`docs/CLI-REFERENCE.md`](docs/CLI-REFERENCE.md) ("Warts"); open requests are in
 `agent friction list`. If the tool gets in your way, `agent friction add
-"..."`. The same problem filed on two hosts is linked with `agent friction
-link ID ID@HOST`, so resolving either resolves both.
+"..."`. Duplicate reports are closed with `agent friction resolve ID --dup OTHER_ID`.

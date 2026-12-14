@@ -33,7 +33,7 @@ Inter-agent messages previously arrived late and piecemeal due to four coupled g
 
 | Level | CLI Flag / `--urgency` | Behavior | Who May Use |
 |---|---|---|---|
-| **`later`** | `--later` / `--urgency later` / `agent queue` | Held strictly until the current turn ends (`Stop` / idle), skipping mid-turn `PostToolBatch` and `PostInvocation` (`ClaimFilter::NonLater`). | Any agent or person |
+| **`later`** | `--later` / `--urgency later` | Held strictly until the current turn ends (`Stop` / idle), skipping mid-turn `PostToolBatch` and `PostInvocation` (`ClaimFilter::NonLater`). | Any agent or person |
 | **`soon`** *(default)* | *(default)* / `--soon` / `--urgency soon` | Coalesced hook delivery at the next tool-batch / step boundary (`PostToolBatch` + `Stop` on Claude; `PostInvocation` on `agy`). | Any agent or person |
 | **`now`** | `--now` / `--urgency now` | Inserts into SQLite first (recording a receipt ID and applying `--replace`/`--supersede`), claims and coalesces all pending rows when the input line is empty (fixing out-of-order delivery), refuses dialogs, and types into the harness mid-turn queue (`send-immediately` on `agy`). | Any agent or person |
 | **`interrupt`** | `--interrupt` / `--urgency interrupt` | Enforces `check_can_interrupt` (person or host-aware `spawned_by` ancestor), arms `PreToolUse`-deny to block the next tool call before side effects, marks `[URGENT INTERRUPT]`, and bypasses the 10s human grace (`0s` grace, fast poll) in `deliver_held`. Never touches dialogs. | Person, or ancestor in `spawned_by` chain |
@@ -54,6 +54,6 @@ Inter-agent messages previously arrived late and piecemeal due to four coupled g
    - Every `send` records a SQLite `Message` row (`id > 0`), returning `message_id`, `superseded_ids`, `already_delivered_id`, `already_delivered_via`, and `interrupted`.
    - If `--supersede <id>` or `--replace` misses because the prior message was already delivered, `send` immediately prints a `Note:` naming the delivered message `#id` and channel (`via PostToolBatch`, `via Stop`, etc.).
 2. **Pull inspection (`agent status <name> --receipt <int> [--json]`):**
-   - Pre-allowed for agents via `status` in `AGENT_SAFE_COMMANDS`; reports `pending`, `superseded`, `delivered` (with timestamp, `delivery_via`, and `delivery_batch`), or `failed` (if the target agent ended with the message still pending).
+   - Reports `pending`, `superseded`, `delivered` (with timestamp, `delivery_via`, and `delivery_batch`), or `failed` (if the target agent ended with the message still pending).
 3. **Bus `StatusEvent` extension:**
    - `delivered` status events include optional `delivered_ids` and `superseded_ids` (`#[serde(default, skip_serializing_if = "Vec::is_empty")]`), propagating receipts across hosts with zero `agent-busd` daemon changes.

@@ -16,8 +16,7 @@ use anyhow::{Context as _, bail};
 
 use super::bus::{BUS_START_TIMEOUT, bus_answers, bus_session, bus_set_up, query_bus};
 use super::bus_identity::{
-    BusSettings, load_bus_settings, load_bus_settings_readonly, running_bus_settings,
-    running_bus_settings_readonly, save_bus_settings,
+    BusSettings, load_bus_settings, running_bus_settings, save_bus_settings,
 };
 use super::command::{ArgRule, Def, Doc};
 use super::dream_schedule::{systemctl, unit_value};
@@ -481,23 +480,23 @@ fn resume_wanted(args: &ServiceArgs) -> anyhow::Result<Option<Option<Resume>>> {
 }
 
 /// The settings the unit will run with: the running bus's, else the saved
-/// ones, else the defaults. The second value says which.
-fn unit_settings(ctx: &Ctx, dry_run: bool) -> anyhow::Result<(BusSettings, &'static str)> {
-    let running = if dry_run {
-        running_bus_settings_readonly(ctx)
-    } else {
-        running_bus_settings(ctx)
-    };
-    if let Ok(Some(s)) = running {
-        return Ok((s, "as the bus runs now"));
+/// ones, else the defaults. The second value says which; the third is whether
+/// `remote_ops` came from the running bus, saved settings, or defaults.
+enum UnitSettingsOrigin {
+    RunningBus,
+    SavedFile,
+    Defaults,
+}
+
+fn unit_settings(
+    ctx: &Ctx,
+    _dry_run: bool,
+) -> anyhow::Result<(BusSettings, &'static str, UnitSettingsOrigin)> {
+    if let Ok(Some(s)) = running_bus_settings(ctx) {
+        return Ok((s, "as the bus runs now", UnitSettingsOrigin::RunningBus));
     }
-    let saved = if dry_run {
-        load_bus_settings_readonly(ctx)?
-    } else {
-        load_bus_settings(ctx)?
-    };
-    if let Some(s) = saved {
-        return Ok((s, "the saved settings"));
+    if let Some(s) = load_bus_settings(ctx)? {
+        return Ok((s, "the saved settings", UnitSettingsOrigin::SavedFile));
     }
     Ok((
         BusSettings {
@@ -510,6 +509,7 @@ fn unit_settings(ctx: &Ctx, dry_run: bool) -> anyhow::Result<(BusSettings, &'sta
             non_agent_namespaces: None,
         },
         "the defaults; on the hub: agent bus restart --listen 0.0.0.0:7422",
+        UnitSettingsOrigin::Defaults,
     ))
 }
 
@@ -577,13 +577,22 @@ fn install(ctx: &Ctx, args: &ServiceArgs, dir: &Path) -> anyhow::Result<()> {
         for n in names {
             if store.get_agent(n)?.is_none() {
                 bail!(
-                    "no agent named {n:?} on this host to resume at boot (agent list shows them)"
+                    "no agent named {n:?} on this host to resume at boot (agent fleet shows them)"
                 );
             }
         }
     }
 
-    let (settings, from) = unit_settings(ctx, args.dry_run)?;
+    let (settings, from, origin) = unit_settings(ctx, args.dry_run)?;
+    let settings_path = super::bus_identity::bus_settings_path(ctx);
+    let ops_source = match origin {
+        UnitSettingsOrigin::RunningBus => super::bus_identity::BusOpsSource::RunningBus,
+        UnitSettingsOrigin::SavedFile => {
+            super::bus_identity::BusOpsSource::SavedFile(&settings_path)
+        }
+        UnitSettingsOrigin::Defaults => super::bus_identity::BusOpsSource::Flag,
+    };
+    super::bus_identity::check_bus_settings_from(&settings, ops_source)?;
     let answering = query_bus(ctx, Duration::from_secs(2)).is_ok();
     let by_unit = running_unit(ctx).is_some();
     let bus_text = bus_unit_text(&binary, &path_env, &workdir);
@@ -738,7 +747,7 @@ fn status(ctx: &Ctx, dir: &Path) -> anyhow::Result<()> {
             ctx.cfg().agent_binary
         ));
     } else {
-        match load_bus_settings_readonly(ctx)? {
+        match load_bus_settings(ctx)? {
             Some(s) => out.push_str(&format!("  saved settings: {s}\n")),
             None => out.push_str("  no saved settings: it runs with the defaults\n"),
         }

@@ -47,6 +47,7 @@ pick the change up when restarted (or through /hooks)."#,
   agent hooks status
   agent hooks remove"#,
     args: ArgRule::Exact(1),
+    hidden: true,
     ..Doc::DEFAULT
 };
 
@@ -188,14 +189,15 @@ whose session runs that CLI, if any.
 Every session's report is recorded (agent sessions shows how each ended).
 An agent's session also gets the agent's report, as agent status reads it,
 and only there does hook print anything: held messages for Claude's Stop,
-and the approval of a safe agent command for PreToolUse. A session no agent
-owns, such as one a person started, never sees output from it.
+and confined dream decisions for PreToolUse. A session no agent owns, such as
+one a person started, never sees output from it.
 
 It always exits 0, so a reporting problem can't disturb a session; what went
 wrong goes to stderr and to logs/hook-errors.log in the data dir, which
 "agent hooks status" shows."#,
     example: "  agent hook < payload.json",
     args: ArgRule::None,
+    hidden: true,
     ..Doc::DEFAULT
 };
 

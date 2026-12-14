@@ -350,25 +350,12 @@ pub fn own_host_version_keys(host: &str) -> Vec<SubscribeKey> {
 pub struct StoreSeqSnapshot {
     /// Total monotonic write sequence (`store_meta.seq`).
     pub total: i64,
-    /// Per-slice monotonic write sequences (`slice -> seq`). Empty on pre-v2
-    /// stores lacking `store_slice_seq` (triggers fallback [`CHANGED_STORE`]).
+    /// Per-slice monotonic write sequences (`slice -> seq`).
     pub slices: BTreeMap<String, i64>,
 }
 
-impl StoreSeqSnapshot {
-    /// Convenience constructor for a legacy scalar-only snapshot (empty
-    /// `slices`, triggering [`CHANGED_STORE`] fallback).
-    pub fn total_only(total: i64) -> Self {
-        Self {
-            total,
-            slices: BTreeMap::new(),
-        }
-    }
-}
-
 /// Callback reading the local SQLite store's monotonic write sequence snapshot
-/// (`store_meta.seq` + `store_slice_seq`). Returns `Ok(None)` when a
-/// pre-migration store lacks `store_meta`.
+/// (`store_meta.seq` + `store_slice_seq`).
 pub type ReadStoreSeq = Arc<dyn Fn() -> anyhow::Result<Option<StoreSeqSnapshot>> + Send + Sync>;
 
 /// Non-blocking callback invoked on the funnel thread when an own-host Zenoh
@@ -754,11 +741,6 @@ impl SeenStoreSeq {
                 self.total = Some(self.total.map_or(pre.total, |prev| prev.max(pre.total)));
             }
             AbsorbedSlices::One(slice) => {
-                if pre.slices.is_empty() {
-                    // Legacy pre-v2 store lacking `store_slice_seq`: fall back to scalar total.
-                    self.total = Some(self.total.map_or(pre.total, |prev| prev.max(pre.total)));
-                    return;
-                }
                 if let Some(&v) = pre.slices.get(slice) {
                     let prev = self.slices.get(slice).copied().unwrap_or(0);
                     if v > prev {
@@ -776,31 +758,23 @@ impl SeenStoreSeq {
 
     /// Compares `cur` against previously observed state, updates observed state,
     /// and returns the ordered `CHANGED_*` slice names to emit (or
-    /// `[CHANGED_STORE]` on legacy/fallback changes).
+    /// `[CHANGED_STORE]` when `store_meta.seq` moves without a matching slice change).
     fn diff_and_advance(&mut self, cur: StoreSeqSnapshot) -> Vec<String> {
         let mut out = Vec::new();
-        if !cur.slices.is_empty() {
-            for (slice, &cur_v) in &cur.slices {
-                let prev_v = self.slices.get(slice).copied().unwrap_or(0);
-                if cur_v != prev_v {
-                    out.push(slice.clone());
-                }
+        for (slice, &cur_v) in &cur.slices {
+            let prev_v = self.slices.get(slice).copied().unwrap_or(0);
+            if cur_v != prev_v {
+                out.push(slice.clone());
             }
-            if out.is_empty() && self.total != Some(cur.total) {
-                // `store_meta.seq` moved without a matching per-slice counter
-                // change (e.g. a future trigger_ver or replaced DB with equal
-                // slice counters): fail safe with `CHANGED_STORE`.
-                out.push(CHANGED_STORE.to_string());
-            }
-            self.slices = cur.slices;
-            self.total = Some(cur.total);
-        } else {
-            if self.total != Some(cur.total) || !self.slices.is_empty() {
-                out.push(CHANGED_STORE.to_string());
-            }
-            self.slices.clear();
-            self.total = Some(cur.total);
         }
+        if out.is_empty() && self.total != Some(cur.total) {
+            // `store_meta.seq` moved without a matching per-slice counter
+            // change (e.g. a future trigger_ver or replaced DB with equal
+            // slice counters): fail safe with `CHANGED_STORE`.
+            out.push(CHANGED_STORE.to_string());
+        }
+        self.slices = cur.slices;
+        self.total = Some(cur.total);
         out
     }
 }
@@ -1160,6 +1134,13 @@ mod tests {
         );
     }
 
+    fn friction_snap(seq: i64) -> StoreSeqSnapshot {
+        StoreSeqSnapshot {
+            total: seq,
+            slices: BTreeMap::from([(CHANGED_FRICTION.to_string(), seq)]),
+        }
+    }
+
     #[test]
     fn backstop_bumps_invalidates_and_emits_when_seq_advances() {
         let (_msg_tx, sub) = Subscription::from_test_channel(8);
@@ -1167,9 +1148,7 @@ mod tests {
         let seq = Arc::new(AtomicI64::new(0));
         let seq_reader = Arc::clone(&seq);
         let (backstop, wake) = StoreBackstop::new(Arc::new(move || {
-            Ok(Some(StoreSeqSnapshot::total_only(
-                seq_reader.load(Ordering::SeqCst),
-            )))
+            Ok(Some(friction_snap(seq_reader.load(Ordering::SeqCst))))
         }));
 
         let bumps: Arc<Mutex<Vec<(VersionBump, u64)>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1206,10 +1185,10 @@ mod tests {
         match ev.event {
             agent_wire::KindedEvent::Changed(c) => {
                 assert_eq!(c.host, "workstation");
-                assert_eq!(c.what, CHANGED_STORE);
+                assert_eq!(c.what, CHANGED_FRICTION);
                 assert!(c.id.is_empty());
             }
-            other => panic!("expected Changed(store), got {other:?}"),
+            other => panic!("expected Changed(friction), got {other:?}"),
         }
         let recorded = bumps.lock().unwrap();
         assert_eq!(recorded.len(), 1);
@@ -1233,9 +1212,7 @@ mod tests {
         let seq = Arc::new(AtomicI64::new(7));
         let seq_reader = Arc::clone(&seq);
         let (backstop, wake) = StoreBackstop::new(Arc::new(move || {
-            Ok(Some(StoreSeqSnapshot::total_only(
-                seq_reader.load(Ordering::SeqCst),
-            )))
+            Ok(Some(friction_snap(seq_reader.load(Ordering::SeqCst))))
         }));
 
         let fanout = FunnelFanout::new_inner();
@@ -1276,9 +1253,7 @@ mod tests {
         let seq = Arc::new(AtomicI64::new(0));
         let seq_reader = Arc::clone(&seq);
         let (backstop, wake) = StoreBackstop::new(Arc::new(move || {
-            Ok(Some(StoreSeqSnapshot::total_only(
-                seq_reader.load(Ordering::SeqCst),
-            )))
+            Ok(Some(friction_snap(seq_reader.load(Ordering::SeqCst))))
         }));
 
         // Pre-populate BOTH the Zenoh message and a queued wake AFTER initial seq=0
@@ -1352,9 +1327,7 @@ mod tests {
         let seq = Arc::new(AtomicI64::new(0));
         let seq_reader = Arc::clone(&seq);
         let (backstop, wake) = StoreBackstop::new(Arc::new(move || {
-            Ok(Some(StoreSeqSnapshot::total_only(
-                seq_reader.load(Ordering::SeqCst),
-            )))
+            Ok(Some(friction_snap(seq_reader.load(Ordering::SeqCst))))
         }));
 
         // Simulate a concurrent killed CLI committing (seq: 1 -> 2) DURING `on_bump`
@@ -1400,7 +1373,7 @@ mod tests {
         ));
         assert!(matches!(
             e2.event,
-            agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_STORE
+            agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_FRICTION
         ));
         funnel.stop();
     }
@@ -1412,9 +1385,7 @@ mod tests {
         let seq = Arc::new(AtomicI64::new(0));
         let seq_reader = Arc::clone(&seq);
         let (backstop, wake) = StoreBackstop::new(Arc::new(move || {
-            Ok(Some(StoreSeqSnapshot::total_only(
-                seq_reader.load(Ordering::SeqCst),
-            )))
+            Ok(Some(friction_snap(seq_reader.load(Ordering::SeqCst))))
         }));
 
         let fanout = FunnelFanout::new_inner();
@@ -1461,7 +1432,7 @@ mod tests {
         assert_eq!(ev.host_ver, 8);
         assert!(matches!(
             ev.event,
-            agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_STORE
+            agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_FRICTION
         ));
         funnel.stop();
     }
@@ -1478,9 +1449,7 @@ mod tests {
             if fail_reader.swap(false, Ordering::SeqCst) {
                 anyhow::bail!("simulated sqlite busy")
             }
-            Ok(Some(StoreSeqSnapshot::total_only(
-                seq_reader.load(Ordering::SeqCst),
-            )))
+            Ok(Some(friction_snap(seq_reader.load(Ordering::SeqCst))))
         }));
 
         let fanout = FunnelFanout::new_inner();
@@ -1516,7 +1485,7 @@ mod tests {
         let e2 = ev_rx.recv_timeout(TIMEOUT).unwrap();
         assert!(matches!(
             e2.event,
-            agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_STORE
+            agent_wire::KindedEvent::Changed(ref c) if c.what == CHANGED_FRICTION
         ));
 
         // 3. Dropping StoreWake closes wake_rx cleanly; Zenoh events keep working.
@@ -1550,9 +1519,7 @@ mod tests {
             let res = if let Some(msg) = err_r.lock().unwrap().clone() {
                 Err(anyhow::anyhow!("{msg}"))
             } else {
-                Ok(Some(StoreSeqSnapshot::total_only(
-                    seq_r.load(Ordering::SeqCst),
-                )))
+                Ok(Some(friction_snap(seq_r.load(Ordering::SeqCst))))
             };
             let (lock, cvar) = &*calls_r;
             *lock.lock().unwrap() += 1;

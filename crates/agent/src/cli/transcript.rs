@@ -128,6 +128,7 @@ redacted, tool inputs and outputs capped, no structured tool results, no
   agent transcript 3f3a9c --from 18342 --until 40960
   agent transcript ~/.claude/projects/-home-user-shop/3f3a9c1e-7a2b-4c4d-9e0f-1a2b3c4d5e6f.jsonl --requests"#,
     args: ArgRule::Exact(1),
+    hidden: true,
     ..Doc::DEFAULT
 };
 
@@ -448,7 +449,7 @@ fn transcript_path(ctx: &Ctx, arg: &str) -> anyhow::Result<String> {
     let (r, remote) = super::remote::parse_target(ctx, arg)?;
     if remote {
         anyhow::bail!(
-            "transcripts are read per host, and {r}'s is on {}: agent capture {r} shows its screen",
+            "transcripts are read per host, and {r}'s is on {}: agent logs {r} --screen shows its screen",
             strconv::quote(&r.host)
         );
     }
@@ -482,7 +483,7 @@ fn session_by_id(sessions: &[Session], id: &str) -> anyhow::Result<Session> {
     }
     match matches.len() {
         0 => anyhow::bail!(
-            "no agent or session matches {}: agent list lists the agents, and agent sessions --json the sessions and their ids",
+            "no agent or session matches {}: agent fleet lists the agents, and agent sessions --json the sessions and their ids",
             strconv::quote(id)
         ),
         1 => {}
@@ -3642,7 +3643,7 @@ pub(crate) fn resolve_rpc_target(
         let can_wait = allow_unwritten_live
             && !store_owner.is_empty()
             && session.status != discovery::STATUS_ENDED
-            && !matches!(session.harness.as_str(), "aider" | "shell");
+            && session.harness != "shell";
         if can_wait {
             return Ok(ResolvedRpcTarget {
                 path: String::new(),
@@ -6677,7 +6678,7 @@ pub(crate) fn run_remote_transcript_follow_on_sock(
         dial_stream_sock_with_pipeline, is_link_wait_code,
     };
 
-    let (stop_rd, stop_wr) = super::watch::nonblocking_pipe()?;
+    let (stop_rd, stop_wr) = super::signals::nonblocking_pipe()?;
     let stop_flag = Arc::new(AtomicBool::new(bctx.is_done()));
     let stop_wr_fd = Arc::new(stop_wr);
     let flag_cl = Arc::clone(&stop_flag);

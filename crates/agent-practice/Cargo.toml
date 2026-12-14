@@ -7,7 +7,6 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-agent-base.workspace = true
 agent-source.workspace = true
 anyhow.workspace = true
 chrono.workspace = true

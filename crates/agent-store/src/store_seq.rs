@@ -71,8 +71,8 @@ pub const TRACKED_SEQ_SLICES: &[&str] = &[
 /// **Important:** Any new table added to the SQLite schema is **untracked by
 /// default** until added here intentionally (with a bump to
 /// [`TRIGGER_SCHEMA_VERSION`]). Read-path caches (`session_usage`), per-CLI
-/// audit rows (`command_log`, written on read-only commands like `list` and
-/// `manage view`), and internal bookkeeping (`store_meta`, `store_slice_seq`)
+/// audit rows (`command_log`, written on read-only commands like `fleet` and
+/// `status`), and internal bookkeeping (`store_meta`, `store_slice_seq`)
 /// are deliberately excluded so read commands never bump `host_ver`.
 ///
 /// `OP_FLEET`-only tables (`host_state`, `jobs`) live in dedicated
@@ -136,8 +136,7 @@ pub const TRACKED_SEQ_TABLES: &[&str] = &[
 pub struct StoreSeqSnapshot {
     /// Total monotonic write sequence (`store_meta.seq`).
     pub total: i64,
-    /// Per-slice monotonic write sequences (`slice -> seq`). Empty when reading
-    /// a pre-v2 store that has `store_meta` without `store_slice_seq`.
+    /// Per-slice monotonic write sequences (`slice -> seq`).
     pub slices: BTreeMap<String, i64>,
 }
 
@@ -385,44 +384,32 @@ fn query_seq_snapshot_on_conn(conn: &Connection) -> Result<Option<StoreSeqSnapsh
     const SQL: &str = "SELECT '' AS slice, seq FROM store_meta WHERE id = 1 \
                        UNION ALL \
                        SELECT slice, seq FROM store_slice_seq";
-    match conn.prepare_cached(SQL) {
-        Ok(mut stmt) => {
-            let mut rows = stmt.query([]).context("reading store_seq snapshot")?;
-            let mut total: Option<i64> = None;
-            let mut slices = BTreeMap::new();
-            while let Some(row) = rows.next().context("scanning store_seq snapshot")? {
-                let slice = text(row, 0)?;
-                let seq = int(row, 1)?;
-                if slice.is_empty() {
-                    total = Some(seq);
-                } else {
-                    slices.insert(slice, seq);
-                }
-            }
-            Ok(total.map(|total| StoreSeqSnapshot { total, slices }))
+    let mut stmt = conn
+        .prepare_cached(SQL)
+        .context("preparing store_seq snapshot query")?;
+    let mut rows = stmt.query([]).context("reading store_seq snapshot")?;
+    let mut total: Option<i64> = None;
+    let mut slices = BTreeMap::new();
+    while let Some(row) = rows.next().context("scanning store_seq snapshot")? {
+        let slice = text(row, 0)?;
+        let seq = int(row, 1)?;
+        if slice.is_empty() {
+            total = Some(seq);
+        } else {
+            slices.insert(slice, seq);
         }
-        Err(rusqlite::Error::SqliteFailure(_, Some(ref msg))) if msg.contains("no such table") => {
-            // Fallback for pre-v2 stores that have `store_meta` without `store_slice_seq`.
-            Ok(query_seq_on_conn(conn)?.map(|total| StoreSeqSnapshot {
-                total,
-                slices: BTreeMap::new(),
-            }))
-        }
-        Err(e) => Err(e).context("preparing store_seq snapshot query"),
     }
+    Ok(total.map(|total| StoreSeqSnapshot { total, slices }))
 }
 
 impl Store {
-    /// Returns the monotonic write sequence from `store_meta.seq`, or `None`
-    /// when reading a pre-migration read-only store that predates `store_meta`.
+    /// Returns the monotonic write sequence from `store_meta.seq`.
     pub fn write_seq(&self) -> Result<Option<i64>> {
         let conn = self.conn();
         query_seq_on_conn(&conn)
     }
 
-    /// Returns an atomic snapshot of `store_meta.seq` and `store_slice_seq`,
-    /// or `None` when reading a pre-migration read-only store lacking
-    /// `store_meta`.
+    /// Returns an atomic snapshot of `store_meta.seq` and `store_slice_seq`.
     pub fn write_seq_snapshot(&self) -> Result<Option<StoreSeqSnapshot>> {
         let conn = self.conn();
         query_seq_snapshot_on_conn(&conn)

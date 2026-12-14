@@ -53,9 +53,7 @@ store's own host take short ids (`t12`).
 promoted check and, on a pass, stamps the task's check badge at the head
 revision (`agent task check <id> --job <n>` re-sends from a local job record).
 `agent task land-check` moves tasks to done when their commits land (a `Task:`
-trailer, or a passing check whose head is on the published line).
-
-Reusable spawn prompt templates moved to `agent brief`."#,
+trailer, or a passing check whose head is on the published line)."#,
     example: r#"  agent task create "Wall edges phase 4" --source glyph3d-rs --targets laptop
   agent task list --state open --source glyph3d-rs
   agent task claim t1
@@ -83,11 +81,6 @@ pub fn def() -> Def {
             list_def(),
             show_def(),
             note_def(),
-            hint_def(&HINT_UNBLOCK),
-            hint_def(&HINT_ATTACH),
-            hint_def(&HINT_CLOSE),
-            hint_def(&HINT_RESOLVE),
-            hint_def(&HINT_READY),
             super::task_watch::watch_def(),
             super::task_outbox::outbox_def(),
             super::task_outbox::requeue_def(),
@@ -603,51 +596,13 @@ fn if_version(ctx: &Ctx, n: i64) -> Option<i64> {
     (ctx.changed("if-version") || n > 0).then_some(n)
 }
 
-/// Parses `--state`, accepting `in_progress` as `active` (with a hint on
-/// stderr) and refusing the pre-v3 states with the badges hint (design S0 §8).
-pub(crate) fn parse_cli_state(ctx: &Ctx, raw: &str) -> anyhow::Result<Option<TaskState>> {
+/// Parses `--state` into a `TaskState`.
+pub(crate) fn parse_cli_state(raw: &str) -> anyhow::Result<Option<TaskState>> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Ok(None);
     }
-    match raw {
-        "in_progress" => {
-            let _ = writeln!(
-                ctx.err(),
-                "hint: --state in_progress is now active (states are open, active, blocked, done, cancelled)"
-            );
-            Ok(Some(TaskState::Active))
-        }
-        "review" | "green" | "landed" | "installed" => anyhow::bail!("{PRE_V3_STATE_HINT}"),
-        other => Ok(Some(TaskState::from_str(other)?)),
-    }
-}
-
-/// The refusal `--state` names on an old state: the canonical text lives
-/// with the service's transition table.
-const PRE_V3_STATE_HINT: &str = agent_bus::TASK_PRE_V3_STATE_HINT;
-
-/// Goodwill guard, CLI only, until `friction resolve` is pre-allowed for
-/// agents (design S0 decision 4): every CLI close of a report other than
-/// `agent friction resolve` refuses, so closing a report never slips through
-/// the pre-allowed `task done`. The service does not check this.
-fn refuse_report_close(ctx: &Ctx, store: &str, id: &str) -> anyhow::Result<()> {
-    let reply = call_task_op(
-        ctx,
-        store,
-        Some(id),
-        TaskAction::Show { id: id.to_string() },
-        None,
-    )?;
-    let TaskReply::Detail(detail) = reply else {
-        anyhow::bail!("unexpected task show reply: {reply:?}");
-    };
-    if detail.item.kind == TaskKind::Report {
-        anyhow::bail!(
-            "{id} is a report: close it with agent friction resolve {id} --resolution \"...\""
-        );
-    }
-    Ok(())
+    Ok(Some(TaskState::from_str(raw)?))
 }
 
 /// Whether `req` only appends a note (no fields, state, links, refs or
@@ -683,11 +638,8 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
         );
     }
     let person_refresh = refresh_capability(ctx, args.refresh)?;
-    let state = parse_cli_state(ctx, &args.state)?;
+    let state = parse_cli_state(&args.state)?;
     let outcome = parse_cli_outcome(&args.outcome)?;
-    if matches!(state, Some(TaskState::Done | TaskState::Cancelled)) {
-        refuse_report_close(ctx, &args.store, id)?;
-    }
 
     if has_landed_via {
         if landed_via.is_empty() {
@@ -3212,7 +3164,6 @@ pub struct DoneArgs {
     #[arg(
         long = "resolution",
         visible_alias = "note",
-        alias = "force-reason",
         value_name = "string",
         default_value = "",
         help = "What changed, and the rev or file (required)"
@@ -3253,7 +3204,6 @@ pub fn done_def() -> Def {
 
 pub fn run_done(ctx: &Ctx, args: &DoneArgs) -> anyhow::Result<()> {
     let id = args.args[0].trim();
-    refuse_report_close(ctx, &args.store, id)?;
     let req = TaskDoneRequest {
         id: id.to_string(),
         resolution: args.resolution.clone(),
@@ -3346,7 +3296,7 @@ pub fn list_def() -> Def {
 }
 
 pub fn run_list(ctx: &Ctx, args: &ListArgs) -> anyhow::Result<()> {
-    let state = parse_cli_state(ctx, &args.state)?;
+    let state = parse_cli_state(&args.state)?;
     let req = TaskListRequest {
         state,
         owner: args.owner.clone(),
@@ -3427,89 +3377,6 @@ pub fn run_note(ctx: &Ctx, args: &NoteArgs) -> anyhow::Result<()> {
         clean_line(&item.id),
         item.version
     ))
-}
-
-// Commonly guessed verbs: hidden commands that name the real one (design S0
-// §8). Each exits 1 with the replacement line.
-
-pub const HINT_UNBLOCK: Doc = Doc {
-    use_line: "unblock <id>",
-    short: "Hint: agent task update <id> --unblock",
-    args: ArgRule::Any,
-    hidden: true,
-    ..Doc::DEFAULT
-};
-
-pub const HINT_ATTACH: Doc = Doc {
-    use_line: "attach <id>",
-    short: "Hint: agent task update <id> --revision <rev>",
-    args: ArgRule::Any,
-    hidden: true,
-    ..Doc::DEFAULT
-};
-
-pub const HINT_CLOSE: Doc = Doc {
-    use_line: "close <id>",
-    short: "Hint: agent task done <id> --resolution \"...\"",
-    args: ArgRule::Any,
-    hidden: true,
-    ..Doc::DEFAULT
-};
-
-pub const HINT_RESOLVE: Doc = Doc {
-    use_line: "resolve <id>",
-    short: "Hint: agent task done <id> --resolution \"...\"",
-    args: ArgRule::Any,
-    hidden: true,
-    ..Doc::DEFAULT
-};
-
-pub const HINT_READY: Doc = Doc {
-    use_line: "ready",
-    short: "Hint: agent task list --state open",
-    args: ArgRule::Any,
-    hidden: true,
-    ..Doc::DEFAULT
-};
-
-/// Takes any words and flags, so the hint shows whatever was typed.
-#[derive(clap::Args, Debug, Clone)]
-pub struct HintArgs {
-    #[arg(hide = true, allow_hyphen_values = true, trailing_var_arg = true, num_args = 0..)]
-    pub args: Vec<String>,
-}
-
-fn hint_def(doc: &'static Doc) -> Def {
-    fn run(verb: &str, m: &clap::ArgMatches) -> anyhow::Result<()> {
-        let args = <HintArgs as clap::FromArgMatches>::from_arg_matches(m)?;
-        Err(guessed_verb_hint(verb, &args.args))
-    }
-    let augment = <HintArgs as clap::Args>::augment_args;
-    match doc.name() {
-        "unblock" => Def::leaf(doc, augment, |_, m| run("unblock", m)),
-        "attach" => Def::leaf(doc, augment, |_, m| run("attach", m)),
-        "close" => Def::leaf(doc, augment, |_, m| run("close", m)),
-        "resolve" => Def::leaf(doc, augment, |_, m| run("resolve", m)),
-        _ => Def::leaf(doc, augment, |_, m| run("ready", m)),
-    }
-}
-
-/// The replacement line for a guessed `agent task <verb>` (design S0 §8).
-pub(crate) fn guessed_verb_hint(verb: &str, args: &[String]) -> anyhow::Error {
-    let id = args
-        .iter()
-        .find(|a| !a.starts_with('-'))
-        .map(|a| clean_line(a))
-        .unwrap_or_else(|| "ID".to_string());
-    match verb {
-        "unblock" => anyhow::anyhow!("use agent task update {id} --unblock"),
-        "attach" => anyhow::anyhow!("use agent task update {id} --revision R"),
-        "close" | "resolve" => {
-            anyhow::anyhow!("use agent task done {id} --resolution \"...\"")
-        }
-        "ready" => anyhow::anyhow!("use agent task list --state open"),
-        other => anyhow::anyhow!("unknown command {other:?} for \"agent task\""),
-    }
 }
 
 // `agent task show`
@@ -3837,8 +3704,8 @@ pub fn config_def() -> Def {
 
 pub const CONFIG_SHOW: Doc = Doc {
     use_line: "show",
-    short: "Show registered checks, source checkouts, and decision floors on the task store",
-    long: "Show prints the task store's effective registered promoted checks (and any pinned sha256), store-host source checkouts, and per-kind decision floors.",
+    short: "Show registered checks and source checkouts on the task store",
+    long: "Show prints the task store's effective registered promoted checks (and any pinned sha256) and store-host source checkouts.",
     example: r#"  agent task config show
   agent task config show --json"#,
     args: ArgRule::None,
@@ -4487,12 +4354,7 @@ pub(crate) fn format_task_detail(d: &TaskDetail) -> String {
         } else {
             format!(" from {}", clean_line(&it.origin_host))
         };
-        let legacy = if it.legacy_ref.is_empty() {
-            String::new()
-        } else {
-            format!(" (was {})", clean_line(&it.legacy_ref))
-        };
-        let _ = writeln!(out, "  report{from}{legacy}");
+        let _ = writeln!(out, "  report{from}");
     }
     // Badges (design S0 §8): the check against the current head, the
     // landing, and the installs still waiting.

@@ -15,8 +15,6 @@ revision (`agent task check <id> --job <n>` re-sends from a local job record).
 `agent task land-check` moves tasks to done when their commits land (a `Task:`
 trailer, or a passing check whose head is on the published line).
 
-Reusable spawn prompt templates moved to `agent brief`.
-
 Usage:
   agent task [flags]
   agent task [command]
@@ -55,8 +53,8 @@ Flags:
   -h, --help   help for task
 
 Global Flags:
-      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
-      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
   -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
       --termd-ns string         g3d-termd namespace (default: agents; never default or wall)
 

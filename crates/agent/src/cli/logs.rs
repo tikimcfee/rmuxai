@@ -23,7 +23,7 @@ use super::root::Ctx;
 
 pub const DOC: Doc = Doc {
     use_line: "logs <name|session-id|path>",
-    short: "Print what an agent or session did (prompts, replies, tool calls), even after cleanup",
+    short: "Print what an agent or session did (transcript, terminal log, or live --screen)",
     long: r#"Logs prints an agent's last events, oldest first, one per line:
 
   12:04:31 prompt run the tests
@@ -96,14 +96,18 @@ data dir next to the agent binary, not in the working directory; here:
 For an agent on another host, agent logs name@host prints what agent logs
 prints there, with the same flags, through the agent bus (its logs op,
 which a host serves to peers by default). --since is resolved here, so
-"2h" means two hours before this host's now. A host whose agent predates
-reading --talk, --grep, --start and --since over the bus prints its last
---lines events unfiltered, and stderr says so. A bus message holds at most
+"2h" means two hours before this host's now. A bus message holds at most
 512 KB: a longer answer keeps the newest events (whole events, whole JSON
 lines) and says on stderr how much was left out; --lines asks for fewer.
-Terminal controls are stripped from the text, as capture's are. For the
-live screen, use agent capture."#,
+Terminal controls are stripped from the text.
+
+--screen prints the agent's live terminal screen and recent scrollback
+(--lines, default 50) instead of its transcript: useful for dialogs, covered
+input lines, or what a person sees now. With --screen, --raw keeps colors and
+styling as SGR codes, and --json prints rows of style runs and the cursor."#,
     example: r#"  agent logs researcher
+  agent logs researcher --screen --lines 100
+  agent logs researcher@hub --screen --raw
   agent logs 3f3a9c --talk --lines 200
   agent logs 3f3a9c --grep "cargo test" --lines 20
   agent logs 3f3a9c --talk --start 201 --lines 200
@@ -133,6 +137,10 @@ pub struct Args {
         help = "Number of events (or terminal lines) to print",
     )]
     pub lines: i64,
+    #[arg(long = "raw", help = "With --screen: keep colors and styling, as SGR escape codes")]
+    pub raw: bool,
+    #[arg(long = "screen", help = "Print the agent's live terminal screen and recent scrollback instead of its transcript")]
+    pub screen: bool,
     #[arg(long = "terminal", help = "Print the terminal log instead of the transcript")]
     pub terminal: bool,
     #[arg(long = "talk", help = "Only prompts, replies and one-line tool calls, without tool output")]
@@ -175,6 +183,35 @@ pub fn def() -> Def {
 
 pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let arg = &args.args[0];
+    if args.screen {
+        if in_dream(ctx) || in_act(ctx) {
+            anyhow::bail!(
+                "--screen reads the live terminal screen unscrubbed, so it is refused inside a confined dream or act run (read scrubbed logs only)"
+            );
+        }
+        for (set, flag) in [
+            (args.terminal, "--terminal"),
+            (args.full, "--full"),
+            (args.talk, "--talk"),
+            (args.scrub, "--scrub"),
+            (!args.grep.is_empty(), "--grep"),
+            (args.start != 0, "--start"),
+            (!args.since.is_empty(), "--since"),
+        ] {
+            if set {
+                anyhow::bail!(
+                    "--screen reads the live terminal screen, so it doesn't go with {flag}"
+                );
+            }
+        }
+        if args.raw && args.json {
+            anyhow::bail!("--raw and --json don't go together with --screen");
+        }
+        return run_screen(ctx, arg, args.lines, args.raw, args.json);
+    }
+    if args.raw {
+        anyhow::bail!("--raw goes with --screen: agent logs <name> --screen --raw");
+    }
     // A transcript's path is a path, '@' in it or not; name@host otherwise.
     let (name, remote) = if is_path(arg) {
         (arg.clone(), None)
@@ -327,7 +364,7 @@ pub fn build_logs(ctx: &Ctx, name: &str, o: &LogsOptions) -> anyhow::Result<(Vec
             // The start of several sessions' ids: say no agent has it either.
             Err(e) if agent_service::validate_agent_name(name).is_ok() && !is_path(name) => {
                 return Err(anyhow::anyhow!(
-                    "no agent named {} here (agent list lists them), and as a session: {e:#}",
+                    "no agent named {} here (agent fleet lists them), and as a session: {e:#}",
                     strconv::quote(name)
                 ));
             }
@@ -421,6 +458,22 @@ pub(crate) fn in_dream(ctx: &Ctx) -> bool {
         Err(_) => return true,
     }
     !matches!(store.open_dream_worker(&caller), Ok(None))
+}
+
+/// Whether the caller is a worker of an open `dream act` run. Fails closed
+/// on store errors so confined act workers cannot read unscrubbed screens.
+fn in_act(ctx: &Ctx) -> bool {
+    let caller = ctx.caller_agent();
+    if caller.is_empty() {
+        return false;
+    }
+    let Ok(store) = ctx.store() else { return true };
+    match store.get_state(&caller, super::dream_act::STATE_KEY_ACT) {
+        Ok(Some(_)) => return true,
+        Ok(None) => {}
+        Err(_) => return true,
+    }
+    !matches!(store.open_act_run_of(&caller), Ok(None))
 }
 
 /// Whether an argument names a transcript by its path rather than an agent
@@ -1063,7 +1116,7 @@ fn session_chunk(s: &LogsSession) -> LogsChunk {
 fn session_logs(ctx: &Ctx, arg: &str, o: &LogsOptions) -> anyhow::Result<(Vec<LogsChunk>, String)> {
     if o.terminal {
         anyhow::bail!(
-            "--terminal prints an agent's terminal log, and {} isn't an agent here: give the agent's name (agent list)",
+            "--terminal prints an agent's terminal log, and {} isn't an agent here: give the agent's name (agent fleet)",
             strconv::quote(arg)
         );
     }
@@ -1894,10 +1947,151 @@ pub fn serve_logs(ctx: &Ctx, _c: &Context, req: LogsRequest) -> anyhow::Result<L
         hint,
         truncated: fit.left_out as i64,
         scrubbed: true,
-        parts: true,
         first,
         last,
     })
+}
+
+/// Prints an agent's live terminal screen and recent scrollback (`agent logs --screen`).
+fn run_screen(
+    ctx: &Ctx,
+    target: &str,
+    lines: i64,
+    raw: bool,
+    json: bool,
+) -> anyhow::Result<()> {
+    let (r, remote) = super::remote::parse_target(ctx, target)?;
+
+    if json {
+        let grid = if remote {
+            let raw_grid = super::remote::call_remote(ctx, &r.host, |c| {
+                c.capture_grid(&Context::background(), &r, lines)
+            })?;
+            let mut g: g3d_wire::CaptureGridReply = serde_json::from_str(raw_grid.get()).map_err(
+                |e| anyhow::anyhow!("malformed grid capture from {}: {e}", strconv::quote(&r.host)),
+            )?;
+            agent_termd::clean_grid(&mut g);
+            g
+        } else {
+            ctx.service()?.capture_grid(&r.name, lines as i32)?
+        };
+        let mut out = serde_json::to_string(&grid)?;
+        out.push('\n');
+        return ctx.write_out(&out);
+    }
+
+    let output = if remote {
+        if raw {
+            let raw_grid = super::remote::call_remote(ctx, &r.host, |c| {
+                c.capture_grid(&Context::background(), &r, lines)
+            })?;
+            let g: g3d_wire::CaptureGridReply = serde_json::from_str(raw_grid.get()).map_err(
+                |e| anyhow::anyhow!("malformed grid capture from {}: {e}", strconv::quote(&r.host)),
+            )?;
+            agent_termd::grid_styled(&g)
+        } else {
+            super::remote::call_remote(ctx, &r.host, |c| {
+                c.capture(&Context::background(), &r, lines)
+            })?
+        }
+    } else {
+        ctx.service()?.capture(&r.name, lines as i32, raw)?
+    };
+
+    ctx.write_out(&output)
+}
+
+#[cfg(test)]
+mod screen_test {
+    use std::time::{Duration, Instant};
+
+    use crate::cli::testenv::TestEnv;
+
+    #[test]
+    fn logs_screen_prints_plain_raw_and_json() {
+        crate::require_termd!();
+        let mut env = TestEnv::setup_cli();
+        let t = env.termd_ops();
+        t.send_keys(
+            "rpc-cli-worker",
+            r"printf 'plain-%d \033[2mdim-text\033[0m\n' $((40+2)); printf 'gap-a\033[12Ggap-b\n'",
+        )
+        .unwrap();
+        t.send_special_key("rpc-cli-worker", "Enter").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !t
+            .capture("rpc-cli-worker", 0)
+            .unwrap_or_default()
+            .contains("gap-a      gap-b")
+        {
+            assert!(Instant::now() < deadline, "the output never showed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let (out, res) = env.run(&["logs", "worker", "--screen", "--lines", "10"]);
+        res.unwrap();
+        assert!(
+            out.lines().any(|l| l.trim_end() == "plain-42 dim-text"),
+            "logs --screen: {out:?}"
+        );
+        assert!(!out.contains('\x1b'), "plain screen kept escapes: {out:?}");
+
+        let (raw, res) = env.run(&["logs", "worker", "--screen", "--raw", "--lines", "10"]);
+        res.unwrap();
+        let line = raw
+            .lines()
+            .find(|l| l.starts_with("plain-42"))
+            .unwrap_or_else(|| panic!("logs --screen --raw: {raw:?}"));
+        let dim = line.find("dim-text").unwrap();
+        let before = &line[..dim];
+        assert!(
+            before.contains("\x1b[") && before.contains('2'),
+            "logs --screen --raw lost the dim SGR before dim-text: {line:?}"
+        );
+        assert!(
+            raw.lines().any(|l| l == "gap-a      gap-b"),
+            "logs --screen --raw drew the gap other than as spaces: {raw:?}"
+        );
+
+        let (json, res) = env.run(&["logs", "worker", "--screen", "--json", "--lines", "10"]);
+        res.unwrap();
+        let g: g3d_wire::CaptureGridReply = serde_json::from_str(json.trim())
+            .unwrap_or_else(|e| panic!("logs --screen --json: {e}: {json:?}"));
+        let dim = g
+            .grid
+            .iter()
+            .flat_map(|r| r.runs.iter())
+            .find(|r| r.text.starts_with("dim-text"))
+            .unwrap_or_else(|| panic!("logs --screen --json has no dim-text run: {json:?}"));
+        assert_eq!(dim.attrs, vec![g3d_wire::GridAttr::Faint], "{json:?}");
+
+        let (_, res) = env.run(&["logs", "ghost", "--screen"]);
+        assert!(res.is_err(), "screen of no agent");
+
+        // Flag validation: --raw needs --screen, and --screen refuses transcript flags.
+        let (_, res) = env.run(&["logs", "worker", "--raw"]);
+        assert!(format!("{:#}", res.unwrap_err()).contains("--raw goes with --screen"));
+        let (_, res) = env.run(&["logs", "worker", "--screen", "--talk"]);
+        assert!(format!("{:#}", res.unwrap_err()).contains("doesn't go with --talk"));
+        let (_, res) = env.run(&["logs", "worker", "--screen", "--raw", "--json"]);
+        assert!(format!("{:#}", res.unwrap_err()).contains("--raw and --json don't go together"));
+    }
+
+    #[test]
+    fn remote_capture_grid_wire_compat_with_recorded_old_reply() {
+        let recorded_old_reply = r##"{"output":"","grid":{"rows":2,"cols":80,"grid":[{"runs":[{"text":"plain    gap"}]},{"runs":[{"text":"red","fg":1,"attrs":["bold"]},{"text":"\u001b[2J\u0007x"}]}],"cursor":{"row":1,"col":4,"visible":true}}}"##;
+        let resp: agent_bus::CaptureResponse = serde_json::from_str(recorded_old_reply).unwrap();
+        let grid_raw = resp.grid.expect("expected grid JSON");
+        let mut g: g3d_wire::CaptureGridReply = serde_json::from_str(grid_raw.get()).unwrap();
+        assert_eq!(
+            agent_termd::grid_styled(&g),
+            "plain    gap\n\x1b[0;1;31mred\x1b[0m[2Jx\n"
+        );
+        agent_termd::clean_grid(&mut g);
+        assert_eq!(g.grid[1].runs[1].text, "[2Jx");
+        assert_eq!(g.grid[1].runs[0].attrs, vec![g3d_wire::GridAttr::Bold]);
+        assert!(g.cursor.is_some());
+    }
 }
 
 #[cfg(test)]

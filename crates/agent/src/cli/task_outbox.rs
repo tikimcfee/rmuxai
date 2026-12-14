@@ -296,16 +296,6 @@ fn describe_outbox_action(raw: &str) -> (String, String) {
             "note".to_string(),
             format!("{}: {}", clean_line(&id), clip(&clean_line(&note), 60)),
         ),
-        Ok(OutboxAction::ImportLegacy(rec)) => (
-            "import_legacy".to_string(),
-            format!(
-                "{}:{}#{} {}",
-                rec.source.as_str(),
-                clean_line(&rec.host),
-                rec.number,
-                clip(&clean_line(&rec.summary), 50)
-            ),
-        ),
         Err(_) => ("unknown".to_string(), clip(&clean_line(raw), 60)),
     }
 }

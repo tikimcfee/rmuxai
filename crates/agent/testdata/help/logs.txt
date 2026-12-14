@@ -70,19 +70,23 @@ data dir next to the agent binary, not in the working directory; here:
 For an agent on another host, agent logs name@host prints what agent logs
 prints there, with the same flags, through the agent bus (its logs op,
 which a host serves to peers by default). --since is resolved here, so
-"2h" means two hours before this host's now. A host whose agent predates
-reading --talk, --grep, --start and --since over the bus prints its last
---lines events unfiltered, and stderr says so. A bus message holds at most
+"2h" means two hours before this host's now. A bus message holds at most
 512 KB: a longer answer keeps the newest events (whole events, whole JSON
 lines) and says on stderr how much was left out; --lines asks for fewer.
-Terminal controls are stripped from the text, as capture's are. For the
-live screen, use agent capture.
+Terminal controls are stripped from the text.
+
+--screen prints the agent's live terminal screen and recent scrollback
+(--lines, default 50) instead of its transcript: useful for dialogs, covered
+input lines, or what a person sees now. With --screen, --raw keeps colors and
+styling as SGR codes, and --json prints rows of style runs and the cursor.
 
 Usage:
   agent logs <name|session-id|path> [flags]
 
 Examples:
   agent logs researcher
+  agent logs researcher --screen --lines 100
+  agent logs researcher@hub --screen --raw
   agent logs 3f3a9c --talk --lines 200
   agent logs 3f3a9c --grep "cargo test" --lines 20
   agent logs 3f3a9c --talk --start 201 --lines 200
@@ -98,6 +102,8 @@ Flags:
   -h, --help           help for logs
       --json           Print the sessions and their events as JSON lines
       --lines int      Number of events (or terminal lines) to print (default 50)
+      --raw            With --screen: keep colors and styling, as SGR escape codes
+      --screen         Print the agent's live terminal screen and recent scrollback instead of its transcript
       --scrub          Redact secrets in place, and cap long pieces under --full with a pointer to the whole (always, for a dream's agent)
       --since string   Only events written at or after this time (a duration back from now, a local date and time, or RFC 3339)
       --start int      Print from the Nth event (1 is the first) instead of the last --lines
@@ -105,7 +111,7 @@ Flags:
       --terminal       Print the terminal log instead of the transcript
 
 Global Flags:
-      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
-      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
   -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
       --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

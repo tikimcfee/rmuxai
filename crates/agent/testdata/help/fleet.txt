@@ -1,7 +1,7 @@
 Fleet shows one view across this host and every peer its bus trusts,
 asked at once (3s each). For each host: which agent has focus (agent
-focus), its agents as a tree (as agent list nests them) with flags on the
-ones that need a look, its running jobs (agent run), handoff docs older
+focus), its agents as a tree (nesting helpers under their parent) with flags
+on the ones that need a look, its running jobs (agent run), handoff docs older
 than their repo's last commit, and its open friction. Sections with
 nothing in them are left out.
 
@@ -25,6 +25,9 @@ over 3 days with how often each was compacted.
 --json prints the view as one JSON document: {"at", "hosts": [...]}, each
 host as docs/FLEET.md describes (with its "report" under --report).
 
+--flat prints one compact JSON object per agent (JSON lines), flattening
+nested children and stamping "host" on each line for line-oriented readers.
+
 Usage:
   agent fleet [flags]
 
@@ -33,15 +36,17 @@ Examples:
   agent fleet --host hub
   agent fleet --report
   agent fleet --json
+  agent fleet --flat
 
 Flags:
+      --flat          Print one flat JSON line per agent across hosts (flattening nested children)
   -h, --help          help for fleet
       --host string   Show only this host (default: this host and every trusted peer)
       --json          Print the view as one JSON document
       --report        Print each host's baseline numbers instead of its tree
 
 Global Flags:
-      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
-      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
   -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
       --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

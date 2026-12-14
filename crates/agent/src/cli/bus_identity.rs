@@ -168,11 +168,11 @@ start saves them, so a later agent bus start (after a reboot, say) runs
 the same way. A list saved by an earlier agent stays as saved: give the
 whole list to serve what the default now serves (every op).
 
-  every op:   --remote-ops list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript"#,
+  every op:   --remote-ops {all_bus_ops}"#,
     example: r#"  agent bus restart
   agent bus restart --task-store on
   agent bus restart --non-agent-namespaces off
-  agent bus restart --remote-ops list,status,capture,send,respond,friction,logs,fleet,template,manage,roster,state,stream   # narrowed: no keys, spawn, resume or cleanup"#,
+  agent bus restart --remote-ops status,capture,send,respond,logs,fleet,manage,roster,state,stream   # narrowed: no keys, spawn, resume or cleanup"#,
     args: ArgRule::None,
     ..Doc::DEFAULT
 };
@@ -358,23 +358,6 @@ pub(crate) fn clean_parsed_remote_ops(ops: &mut Vec<String>) {
     ops.retain(|op| !op.is_empty());
 }
 
-/// Removes any ops in [`agent_bus::RETIRED_OPS`] from `s.remote_ops`, returning
-/// the deduplicated retired op names removed (in first-seen order).
-fn strip_retired_ops(s: &mut BusSettings) -> Vec<String> {
-    let mut removed = Vec::new();
-    s.remote_ops.retain(|op| {
-        if agent_bus::is_retired_op(op) {
-            if !removed.iter().any(|r| r == op) {
-                removed.push(op.clone());
-            }
-            false
-        } else {
-            true
-        }
-    });
-    removed
-}
-
 fn existing_file_mode(path: &str) -> Option<u32> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path)
@@ -382,21 +365,12 @@ fn existing_file_mode(path: &str) -> Option<u32> {
         .map(|m| m.permissions().mode() & 0o7777)
 }
 
-/// Replaces only the `"remote_ops"` field inside the parsed JSON object from
-/// `raw`, preserving unknown/extra fields during retired-op migration.
-fn rewrite_migrated_settings_json(raw: &[u8], cleaned_ops: &[String]) -> anyhow::Result<String> {
-    let mut value: serde_json::Value = serde_json::from_slice(raw)?;
-    if let Some(obj) = value.as_object_mut() {
-        obj.insert("remote_ops".to_string(), serde_json::to_value(cleaned_ops)?);
-    }
-    Ok(serde_json::to_string_pretty(&value)? + "\n")
-}
-
 pub fn bus_settings_path(ctx: &Ctx) -> String {
     filepath::join(&[&ctx.cfg().bus_dir(), "settings.json"])
 }
 
-fn load_bus_settings_inner(ctx: &Ctx, persist: bool) -> anyhow::Result<Option<BusSettings>> {
+/// Reads the saved settings: None if none were saved.
+pub fn load_bus_settings(ctx: &Ctx) -> anyhow::Result<Option<BusSettings>> {
     let path = bus_settings_path(ctx);
     let data = match os::read_file(&path) {
         Ok(d) => d,
@@ -405,283 +379,12 @@ fn load_bus_settings_inner(ctx: &Ctx, persist: bool) -> anyhow::Result<Option<Bu
             return Err(anyhow::Error::new(e).context("reading the bus's saved settings"));
         }
     };
-    let mut s: BusSettings = serde_json::from_slice(&data).map_err(|e| {
+    let s: BusSettings = serde_json::from_slice(&data).map_err(|e| {
         anyhow::anyhow!(
             "reading the bus's saved settings in {path}: {e} (fix or delete it; agent bus start then saves new ones)"
         )
     })?;
-    let removed = strip_retired_ops(&mut s);
-    if persist && !removed.is_empty() {
-        let noun = if removed.len() == 1 { "op" } else { "ops" };
-        let existing_mode = existing_file_mode(&path);
-        if existing_mode.is_some_and(|m| (m & 0o200) == 0) {
-            let _ = writeln!(
-                ctx.err(),
-                "note: ignoring retired remote {noun} {} in read-only bus/settings.json (terminal views now use stream)",
-                removed.join(", ")
-            );
-        } else {
-            let mode = existing_mode.unwrap_or(0o644);
-            let res = rewrite_migrated_settings_json(&data, &s.remote_ops).and_then(|rewritten| {
-                agent_base::util::write_file_atomic(&path, rewritten.as_bytes(), mode)
-            });
-            match res {
-                Ok(()) => {
-                    let _ = writeln!(
-                        ctx.err(),
-                        "note: removed retired remote {noun} {} from bus/settings.json (terminal views now use stream)",
-                        removed.join(", ")
-                    );
-                }
-                Err(e) => {
-                    let _ = writeln!(
-                        ctx.err(),
-                        "note: ignoring retired remote {noun} {} from bus/settings.json (terminal views now use stream; could not rewrite {path}: {e:#})",
-                        removed.join(", ")
-                    );
-                }
-            }
-        }
-    }
     Ok(Some(s))
-}
-
-/// Reads the saved settings: None if none were saved. Any retired ops
-/// (`screen`, `input`) are stripped on read, the cleaned file is rewritten
-/// once (preserving its file mode and any unknown JSON fields, or left
-/// untouched when read-only), and one notice naming them is printed to stderr.
-pub fn load_bus_settings(ctx: &Ctx) -> anyhow::Result<Option<BusSettings>> {
-    load_bus_settings_inner(ctx, true)
-}
-
-/// Like [`load_bus_settings`], but strips retired ops in memory without
-/// rewriting `bus/settings.json` or emitting migration notices (for read-only
-/// queries and `--dry-run`).
-pub fn load_bus_settings_readonly(ctx: &Ctx) -> anyhow::Result<Option<BusSettings>> {
-    load_bus_settings_inner(ctx, false)
-}
-
-const RETIRED_MUX_LOCK_FILE: &str = "mux.lock";
-const RETIRED_MUX_SOCKET_FILE: &str = "mux.sock";
-
-fn open_existing_no_follow(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let mut rw = std::fs::OpenOptions::new();
-    rw.read(true).write(true).custom_flags(libc::O_NOFOLLOW);
-    match rw.open(path) {
-        Ok(f) => Ok(f),
-        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path),
-        Err(e) => Err(e),
-    }
-}
-
-enum SockCleanup {
-    Absent,
-    Removed,
-    LeftAlone,
-}
-
-fn remove_stale_retired_mux_sock(ctx: &Ctx, sock_path: &std::path::Path) -> SockCleanup {
-    use std::os::unix::fs::FileTypeExt;
-    use std::os::unix::net::UnixStream;
-
-    match std::fs::symlink_metadata(sock_path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => SockCleanup::Absent,
-        Err(e) => {
-            let _ = writeln!(
-                ctx.err(),
-                "note: leaving retired bus/mux.sock in place (stat failed: {e})"
-            );
-            SockCleanup::LeftAlone
-        }
-        Ok(m) if !m.file_type().is_socket() => {
-            let _ = writeln!(
-                ctx.err(),
-                "note: leaving retired bus/mux.sock in place (not a Unix socket)"
-            );
-            SockCleanup::LeftAlone
-        }
-        Ok(_) => match UnixStream::connect(sock_path) {
-            Ok(_) => {
-                let _ = writeln!(
-                    ctx.err(),
-                    "note: leaving retired bus/mux.sock in place (another process is listening on it)"
-                );
-                SockCleanup::LeftAlone
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-                match std::fs::remove_file(sock_path) {
-                    Ok(()) => SockCleanup::Removed,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => SockCleanup::Absent,
-                    Err(e) => {
-                        let _ = writeln!(
-                            ctx.err(),
-                            "note: leaving retired bus/mux.sock in place (remove failed: {e})"
-                        );
-                        SockCleanup::LeftAlone
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => SockCleanup::Absent,
-            Err(e) => {
-                let _ = writeln!(
-                    ctx.err(),
-                    "note: leaving retired bus/mux.sock in place (probing socket failed: {e})"
-                );
-                SockCleanup::LeftAlone
-            }
-        },
-    }
-}
-
-/// Removes leftover retired `bus/mux.lock` (and stale `bus/mux.sock` if
-/// present) once on `bus start` or `bus run`, only if no process holds a flock
-/// on `mux.lock` (checked via non-blocking `flock`; if held, both files are
-/// left alone and a stderr notice explains why).
-pub(crate) fn cleanup_retired_mux_files(ctx: &Ctx) {
-    use std::os::unix::fs::MetadataExt;
-
-    use super::bus_sock::{LockAttempt, try_flock_nonblocking};
-
-    let bus_dir = std::path::PathBuf::from(ctx.cfg().bus_dir());
-    let lock_path = bus_dir.join(RETIRED_MUX_LOCK_FILE);
-    let sock_path = bus_dir.join(RETIRED_MUX_SOCKET_FILE);
-
-    match std::fs::symlink_metadata(&lock_path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if matches!(
-                remove_stale_retired_mux_sock(ctx, &sock_path),
-                SockCleanup::Removed
-            ) {
-                let _ = writeln!(
-                    ctx.err(),
-                    "note: removed retired bus/mux.sock (terminal views now use stream.sock)"
-                );
-            }
-            return;
-        }
-        Err(e) => {
-            let _ = writeln!(
-                ctx.err(),
-                "note: leaving retired bus/mux.lock in place (stat failed: {e})"
-            );
-            return;
-        }
-        Ok(m) if !m.file_type().is_file() => {
-            let _ = writeln!(
-                ctx.err(),
-                "note: leaving retired bus/mux.lock in place (not a regular file)"
-            );
-            return;
-        }
-        Ok(_) => {}
-    }
-
-    let file = match open_existing_no_follow(&lock_path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-        Err(e) => {
-            let _ = writeln!(
-                ctx.err(),
-                "note: leaving retired bus/mux.lock in place (open failed: {e})"
-            );
-            return;
-        }
-    };
-    let fd_meta = match file.metadata() {
-        Ok(m) if m.file_type().is_file() => m,
-        Ok(_) => {
-            let _ = writeln!(
-                ctx.err(),
-                "note: leaving retired bus/mux.lock in place (not a regular file)"
-            );
-            return;
-        }
-        Err(e) => {
-            let _ = writeln!(
-                ctx.err(),
-                "note: leaving retired bus/mux.lock in place (fstat failed: {e})"
-            );
-            return;
-        }
-    };
-
-    let locked_file = match try_flock_nonblocking(file) {
-        Ok(LockAttempt::Acquired(f)) => f,
-        Ok(LockAttempt::Contended(_)) => {
-            let _ = writeln!(
-                ctx.err(),
-                "note: leaving retired bus/mux.lock in place (lock is held by another process)"
-            );
-            return;
-        }
-        Err(e) => {
-            let _ = writeln!(
-                ctx.err(),
-                "note: leaving retired bus/mux.lock in place ({e:#})"
-            );
-            return;
-        }
-    };
-
-    match std::fs::symlink_metadata(&lock_path) {
-        Ok(cur) if cur.dev() == fd_meta.dev() && cur.ino() == fd_meta.ino() => {}
-        Ok(_) => {
-            let _ = writeln!(
-                ctx.err(),
-                "note: leaving retired bus/mux.lock in place (file was replaced while checking lock)"
-            );
-            return;
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-        Err(e) => {
-            let _ = writeln!(
-                ctx.err(),
-                "note: leaving retired bus/mux.lock in place (stat failed: {e})"
-            );
-            return;
-        }
-    }
-
-    let sock_state = remove_stale_retired_mux_sock(ctx, &sock_path);
-    let lock_removed = match std::fs::remove_file(&lock_path) {
-        Ok(()) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(e) => {
-            let _ = writeln!(
-                ctx.err(),
-                "note: leaving retired bus/mux.lock in place (remove failed: {e})"
-            );
-            false
-        }
-    };
-    drop(locked_file);
-
-    match (lock_removed, sock_state) {
-        (true, SockCleanup::Removed) => {
-            let _ = writeln!(
-                ctx.err(),
-                "note: removed retired bus/mux.lock and bus/mux.sock (terminal views now use stream.sock)"
-            );
-        }
-        (true, _) => {
-            let _ = writeln!(
-                ctx.err(),
-                "note: removed retired bus/mux.lock (terminal views now use stream.sock)"
-            );
-        }
-        (false, SockCleanup::Removed) => {
-            let _ = writeln!(
-                ctx.err(),
-                "note: removed retired bus/mux.sock (terminal views now use stream.sock)"
-            );
-        }
-        (false, _) => {}
-    }
 }
 
 pub fn save_bus_settings(ctx: &Ctx, s: &BusSettings) -> anyhow::Result<()> {
@@ -692,71 +395,85 @@ pub fn save_bus_settings(ctx: &Ctx, s: &BusSettings) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Refuses settings the bus would fail to start with, before a restart stops
-/// the running one.
-pub fn check_bus_settings(s: &BusSettings) -> anyhow::Result<()> {
-    for op in &s.remote_ops {
-        if !agent_bus::ALL_OPS.contains(&op.as_str()) {
-            if let Some(retired) = agent_bus::RETIRED_OPS.iter().find(|r| r.name == op) {
-                if !retired.replaced_by.is_empty() {
-                    anyhow::bail!(
-                        "retired op {} in --remote-ops: replaced by {} (remove {} from --remote-ops)",
-                        quote(op),
-                        quote(retired.replaced_by),
-                        quote(op)
-                    );
-                }
-                anyhow::bail!(
-                    "retired op {} in --remote-ops (remove {} from --remote-ops)",
-                    quote(op),
-                    quote(op)
-                );
-            }
+/// Where a `BusSettings.remote_ops` list came from, so validation errors name
+/// the actual source and a ready-to-paste fix.
+#[derive(Clone, Copy, Debug)]
+pub enum BusOpsSource<'a> {
+    Flag,
+    SavedFile(&'a str),
+    RunningBus,
+}
+
+/// Refuses settings the bus would fail to start with, naming `source` and
+/// printing a cleaned `--remote-ops` list when the invalid ops came from
+/// `bus/settings.json` or a running bus.
+pub fn check_bus_settings_from(s: &BusSettings, source: BusOpsSource<'_>) -> anyhow::Result<()> {
+    let unknown: Vec<&str> = s
+        .remote_ops
+        .iter()
+        .map(String::as_str)
+        .filter(|op| !agent_bus::ALL_OPS.contains(op))
+        .collect();
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    match source {
+        BusOpsSource::Flag => anyhow::bail!(
+            "unknown op {} in --remote-ops: the ops are {}",
+            quote(unknown[0]),
+            agent_bus::ALL_OPS.join(", ")
+        ),
+        BusOpsSource::SavedFile(path) => {
+            let bad = unknown
+                .iter()
+                .map(|op| quote(op))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let cleaned = cleaned_remote_ops_csv(&s.remote_ops);
             anyhow::bail!(
-                "unknown op {} in --remote-ops: the ops are {}",
-                quote(op),
-                agent_bus::ALL_OPS.join(", ")
+                "bus/settings.json ({path}) lists unknown op(s) {bad}, which this build doesn't serve: remove them from {path} or run `agent bus restart --remote-ops {cleaned}`"
+            );
+        }
+        BusOpsSource::RunningBus => {
+            let bad = unknown
+                .iter()
+                .map(|op| quote(op))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let cleaned = cleaned_remote_ops_csv(&s.remote_ops);
+            anyhow::bail!(
+                "the running bus serves unknown op(s) {bad}, which this build doesn't serve: pass a cleaned list with `agent bus restart --remote-ops {cleaned}`"
             );
         }
     }
-    Ok(())
 }
 
-fn running_bus_settings_inner(ctx: &Ctx, notify: bool) -> anyhow::Result<Option<BusSettings>> {
+fn cleaned_remote_ops_csv(ops: &[String]) -> String {
+    let valid: Vec<&str> = ops
+        .iter()
+        .map(String::as_str)
+        .filter(|op| agent_bus::ALL_OPS.contains(op))
+        .collect();
+    if valid.is_empty() {
+        agent_bus::DEFAULT_REMOTE_OPS.join(",")
+    } else {
+        valid.join(",")
+    }
+}
+
+/// Asks this host's bus how it runs: None if no bus is running.
+pub fn running_bus_settings(ctx: &Ctx) -> anyhow::Result<Option<BusSettings>> {
     let info = match query_bus(ctx, Duration::from_secs(2)) {
         Err(e) if agent_bus::is_no_bus(&e) => return Ok(None),
         Err(e) => return Err(e),
         Ok(i) => i,
     };
-    let mut s = BusSettings {
+    Ok(Some(BusSettings {
         listen: info.listen,
         remote_ops: info.remote_ops,
         task_store: info.task_store_setting,
         non_agent_namespaces: info.non_agent_namespaces_setting,
-    };
-    let removed = strip_retired_ops(&mut s);
-    if notify && !removed.is_empty() {
-        let noun = if removed.len() == 1 { "op" } else { "ops" };
-        let _ = writeln!(
-            ctx.err(),
-            "note: removed retired remote {noun} {} from running bus settings (terminal views now use stream)",
-            removed.join(", ")
-        );
-    }
-    Ok(Some(s))
-}
-
-/// Asks this host's bus how it runs: None if no bus is running. Any retired
-/// ops (`screen`, `input`) reported by an older running bus are stripped with
-/// one stderr notice naming them.
-pub fn running_bus_settings(ctx: &Ctx) -> anyhow::Result<Option<BusSettings>> {
-    running_bus_settings_inner(ctx, true)
-}
-
-/// Like [`running_bus_settings`], but strips retired ops quietly (for
-/// `--dry-run` previews).
-pub fn running_bus_settings_readonly(ctx: &Ctx) -> anyhow::Result<Option<BusSettings>> {
-    running_bus_settings_inner(ctx, false)
+    }))
 }
 
 /// Stops the bus in its session and starts it again with s in the same
@@ -887,7 +604,12 @@ pub fn bus_restart(
             &args.non_agent_namespaces,
         )?);
     }
-    check_bus_settings(&s)?;
+    let ops_source = if changed("remote-ops") {
+        BusOpsSource::Flag
+    } else {
+        BusOpsSource::RunningBus
+    };
+    check_bus_settings_from(&s, ops_source)?;
     restart_bus_fn(ctx, &s)?;
     if let Some((pid, exe)) =
         super::bus::stale_busd_binary(std::path::Path::new(&ctx.cfg().bus_dir()))

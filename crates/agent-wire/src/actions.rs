@@ -1,5 +1,5 @@
 //! Wire request and response payloads for bus RPC actions (`respond`, `logs`,
-//! `resume`, `revive`, `cleanup`, `friction`, `stage`).
+//! `resume`, `revive`, `cleanup`, `stage`).
 //!
 //! Shared between `agent-bus` (which re-exports every type and constant here),
 //! `agent-manager-core`, and display clients such as the wall without pulling
@@ -8,28 +8,26 @@
 use serde::{Deserialize, Serialize};
 
 use crate::serde_helpers::{is_false, is_zero_i64, null_default};
-use crate::time::Time;
 
 // Canonical bus RPC op names shared between wire types, `agent-bus`, and
 // `agent-manager-core`.
 pub const OP_RESPOND: &str = "respond";
 pub const OP_LOGS: &str = "logs";
 pub const OP_RESUME: &str = "resume";
-pub const OP_FRICTION: &str = "friction";
 pub const OP_FLEET: &str = "fleet";
-/// The manager's view of a host (`agent manage view`): read-only.
+/// The manager's view of a host (`OP_MANAGE` / `control.sock` `view`): read-only.
 pub const OP_MANAGE: &str = "manage";
 /// Staging a command for a person in a display terminal (`agent stage`).
 pub const OP_STAGE: &str = "stage";
-/// Fleet task and decision store (`docs/TASKS.md`): served only by hosts with
+/// Fleet task and report store (`docs/TASKS.md`): served only by hosts with
 /// the task store role enabled (which also advertise `rmux/<host>/serves/tasks`).
 pub const OP_TASKS: &str = "tasks";
 /// Cleaning up an agent (`agent cleanup NAME@HOST`): the host runs its own
 /// cleanup for that name, with its own refusals. It stops a session.
 pub const OP_CLEANUP: &str = "cleanup";
-/// Reviving an ended agent (`agent revive NAME@HOST`): continues its last
-/// session (or takes over a CLI already running in its pane) and re-briefs it
-/// from its handoff doc.
+/// Reviving an ended agent (`OP_REVIVE`, used by `agent restart` and displays):
+/// continues its last session (or takes over a CLI already running in its pane)
+/// and re-briefs it from its handoff doc.
 pub const OP_REVIVE: &str = "revive";
 /// Bounded, serving-host-scrubbed windowed transcript reads for a store-registered agent.
 pub const OP_TRANSCRIPT: &str = "transcript";
@@ -52,12 +50,21 @@ pub struct RespondRequest {
         skip_serializing_if = "String::is_empty"
     )]
     pub expect_tool: String,
+    /// Freeform reply text (`RESPONSE_TEXT`), or fallback literal text when
+    /// `y`/`yes`/`n`/`no` answers a question prompt instead of a permission menu.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub text: String,
 }
 
 pub const RESPONSE_APPROVE: &str = "approve";
 pub const RESPONSE_APPROVE_ALWAYS: &str = "approve_always";
 pub const RESPONSE_DENY: &str = "deny";
 pub const RESPONSE_DELIVER: &str = "deliver";
+pub const RESPONSE_TEXT: &str = "text";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliverResponse {
@@ -113,8 +120,7 @@ pub struct LogsRequest {
 }
 
 impl LogsRequest {
-    /// Whether it reads a transcript in parts (talk, grep, start, since),
-    /// which a host whose agent predates them doesn't read.
+    /// Whether it reads a transcript in parts (talk, grep, start, since).
     pub fn parts(&self) -> bool {
         self.talk || !self.grep.is_empty() || self.start > 0 || !self.since.is_empty()
     }
@@ -138,15 +144,9 @@ pub struct LogsResponse {
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub truncated: i64,
     /// The serving host redacted what it read (secrets replaced in place, pasted blocks
-    /// labelled as data). A host whose agent predates that sends none, and its output is
-    /// unredacted.
+    /// labelled as data).
     #[serde(default, skip_serializing_if = "is_false")]
     pub scrubbed: bool,
-    /// The serving host read the request's talk, grep, start and since. A
-    /// host whose agent predates them sends none, and printed its last lines
-    /// as if they weren't asked for.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub parts: bool,
     /// Read in parts and cut to fit: the first and last event numbers (`#N`)
     /// the output holds; 0 when it wasn't cut or holds no numbered event.
     #[serde(default, skip_serializing_if = "is_zero_i64")]
@@ -211,7 +211,7 @@ pub struct ResumeResponse {
 // Revive (`OP_REVIVE`)
 // ---------------------------------------------------------------------------
 
-/// Request sent to `OP_REVIVE` (`agent revive NAME@HOST`).
+/// Request sent to `OP_REVIVE`.
 /// Intentionally omits `skip_permissions` and `trust_workspace` so remote
 /// callers cannot elevate permissions beyond the agent's saved `_launch_spec`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -298,191 +298,6 @@ pub struct CleanupResponse {
     pub output: String,
     #[serde(default)]
     pub cleaned: bool,
-}
-
-// ---------------------------------------------------------------------------
-// Friction (`OP_FRICTION`)
-// ---------------------------------------------------------------------------
-
-pub const FRICTION_GET: &str = "get";
-pub const FRICTION_LINK: &str = "link";
-pub const FRICTION_UNLINK: &str = "unlink";
-pub const FRICTION_RESOLVE: &str = "resolve";
-/// Lists the serving host's entries (`agent friction list --host`): `status`
-/// is a comma-separated filter (empty: open and accepted; "all": every
-/// status), with `kind` and `filed_by`. Hosts older than this action answer
-/// "unknown friction action".
-pub const FRICTION_LIST: &str = "list";
-
-/// The words a friction list's `status` may hold, comma-separated.
-pub const FRICTION_LIST_STATUSES: &[&str] = &[
-    "open",
-    "accepted",
-    "resolved",
-    "wontfix",
-    "duplicate",
-    "all",
-];
-
-/// The most entries one friction list answer carries; `more` counts the rest.
-pub const MAX_FRICTION_LIST: usize = 500;
-
-pub const FRICTION_ACTIONS: &[&str] = &[
-    FRICTION_GET,
-    FRICTION_LIST,
-    FRICTION_LINK,
-    FRICTION_UNLINK,
-    FRICTION_RESOLVE,
-];
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FrictionRequest {
-    #[serde(default, deserialize_with = "null_default")]
-    pub action: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub ids: Vec<i64>,
-    #[serde(default, skip_serializing_if = "is_zero_i64")]
-    pub id: i64,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub uid: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub from: Option<FrictionEntry>,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub by: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub note: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub status: String,
-    /// A list's kind filter.
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub kind: String,
-    /// A list's filer filter (an agent name, or "user").
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub filed_by: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FrictionRef {
-    #[serde(default, deserialize_with = "null_default")]
-    pub host: String,
-    #[serde(default)]
-    pub id: i64,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub uid: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FrictionEntry {
-    #[serde(default, deserialize_with = "null_default")]
-    pub host: String,
-    #[serde(default)]
-    pub id: i64,
-    #[serde(default, deserialize_with = "null_default")]
-    pub uid: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub status: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub kind: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub summary: String,
-    #[serde(default)]
-    pub votes: i64,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub resolved_by: String,
-    #[serde(default, skip_serializing_if = "Time::is_zero")]
-    pub resolved_at: Time,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub resolution: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub requested: Option<FrictionRef>,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub links: Vec<FrictionRef>,
-    /// Who filed it (an agent name, or "user"); empty from older hosts.
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub filed_by: String,
-    /// When it was filed; zero from older hosts.
-    #[serde(default, skip_serializing_if = "Time::is_zero")]
-    pub created_at: Time,
-    /// Optional store-relative practice file cited by this friction entry.
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub practice_path: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FrictionResponse {
-    #[serde(default, deserialize_with = "null_default")]
-    pub entries: Vec<FrictionEntry>,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub missing: Vec<i64>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub resolved: bool,
-    /// A list's entries past MAX_FRICTION_LIST, left out.
-    #[serde(default, skip_serializing_if = "is_zero_i64")]
-    pub more: i64,
 }
 
 // ---------------------------------------------------------------------------

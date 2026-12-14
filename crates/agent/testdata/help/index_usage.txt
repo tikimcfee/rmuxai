@@ -21,7 +21,7 @@ Flags:
       --since string    Only calls in the last while (30m, 2h, 3d, 1w) or since a local date or date and time (2026-11-24, "2026-11-24 09:30")
 
 Global Flags:
-      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
-      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
   -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
       --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

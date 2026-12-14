@@ -1,9 +1,5 @@
-//! `agent revive` (no Go file: new in the Rust build; docs/FLEET.md, "Revive").
-//! Resume plus the handover: it continues an ended agent's own conversation
-//! (resume.rs's resume_agent), or, when a person already started its CLI
-//! again in the agent's pane (friction #51), takes that running CLI as the
-//! agent's (agent_service::revive), and then sends the re-brief. It kills
-//! nothing it hasn't identified: a pane running something else is refused.
+//! Internal revive engine shared by `OP_REVIVE` (`remote_ops.rs`),
+//! `bus_restart.rs` (turn-boundary restart), `spawn.rs`, and `restart.rs`.
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -14,8 +10,6 @@ use agent_service::UnsubmittedError;
 use agent_service::revive::{PaneCli, PaneProcess, ReviveCase};
 use agent_store::{Agent, StateEntry, Time};
 
-use super::command::{ArgRule, Def, Doc};
-use super::remote::parse_target;
 use super::resume::{print_resumed, resume_agent};
 use super::root::Ctx;
 use super::send::{mark_sender, print_sent};
@@ -24,182 +18,8 @@ use super::status::status_words;
 use super::task_brief::build_revive_assigned_work;
 use super::task_route::local_verified_host;
 
-// `agent revive`
-
-pub const DOC: Doc = Doc {
-    use_line: "revive <name>",
-    short: "Bring an ended agent back on its own conversation and re-brief it from its handoff doc",
-    long: r#"Revive is resume plus the handover. It brings back an agent whose CLI has
-ended ("agent list" shows "ended (...)") on its own conversation, keeping
-its name, backend, parent, model, effort and state, and then sends it the
-re-brief: where its handoff doc is, and that it should read it and carry
-on.
-
-How it comes back depends on its pane:
-  - Nothing runs there (its session is gone, or its shell sits at its
-    prompt with nothing running under it): revive continues its last
-    session exactly as agent resume does (claude and agy, with resume's
-    refusals), in a new session of rmuxai's own.
-  - A CLI of its backend runs there again, because a person started one in
-    the agent's own pane (say, after it quit to log in again): revive takes
-    that running CLI as the agent's, launching nothing, so status reads it
-    again and agent send reaches it. Only a CLI revive identifies counts:
-    run under the pane's shell by you, the backend's CLI on PATH (resolved,
-    not by name), in an interactive session, not a one-shot command (agy
-    changelog, claude -p); for claude, a session Claude Code's session
-    registry proves. An agy started by hand runs without the hooks agent
-    wires at launch: its status comes from its screen, and messages held
-    for it go in once it is at its prompt, until it is restarted through
-    rmuxai (quit it, then run agent revive <name> once more).
-  - Anything else runs there, or the pane can't be read: revive refuses,
-    naming the process, and kills nothing. Look with agent capture <name>,
-    quit it, and revive again; agent resume <name> replaces it knowingly.
-
-The handoff doc is, in order: --handoff FILE (a relative path is taken
-from where you run revive; stored as the agent's state key handoff, so
-the next revive uses it too), the state key handoff (set by agent spawn
---handoff, or agent state set <name> handoff <file>; a relative path is
-taken from the agent's directory), or docs/lanes/<name>.md in the agent's
-directory when that file exists. It must be a regular file; a state key
-naming one that isn't there is an error, checked before anything happens.
-With none, the re-brief notes the revive and tells it not to announce itself
-unless mid-task or reporting. The re-brief names the doc's path, never its
-content, and appends an "Assigned work" block
-for the agent's non-terminal tasks (including active items held across
-ended (gone)). It waits up to 15s for the agent to be
-at its prompt with an empty input line, then goes in as agent send sends
-(after any messages held for it); otherwise it is held, and goes in once
-it is (an agent at its workspace trust prompt gets it once the prompt is
-approved). --no-brief sends none.
-
-An agent that hasn't ended is left as it is: revive says what it is doing,
-and agent send re-briefs it as it runs. An adopted agent is refused, as
-agent resume refuses it.
-
-agent revive name@host revives an ended agent on another host through the
-agent bus (its bus serves revive to linked hosts by default).
---skip-permissions and --trust-workspace are refused for another host's
-agent: run agent revive on that host for those (persisted _launch_spec flags
-from the original spawn are still preserved on that host)."#,
-    example: r#"  agent revive helper
-  agent revive helper --handoff docs/lanes/helper.md
-  agent revive helper --no-brief
-  agent revive helper@hub"#,
-    args: ArgRule::Exact(1),
-    ..Doc::DEFAULT
-};
-
-/// The flags and arguments of `agent revive`.
-#[derive(clap::Args, Debug, Clone)]
-pub struct Args {
-    #[arg(
-        long = "handoff",
-        value_name = "string",
-        default_value = "",
-        help = "Handoff doc to re-brief it from; stored as its state key handoff",
-    )]
-    pub handoff: String,
-    #[arg(long = "no-brief", help = "Bring it back without sending the re-brief")]
-    pub no_brief: bool,
-    #[arg(
-        long = "skip-permissions",
-        help = "Pass --dangerously-skip-permissions to Claude or Agy, if it is launched (use with caution)",
-    )]
-    pub skip_permissions: bool,
-    #[arg(
-        long = "trust-workspace",
-        help = "Confirm the CLI's workspace trust prompt, if it is launched (use with caution)",
-    )]
-    pub trust_workspace: bool,
-    /// The positional arguments, checked against DOC.args.
-    #[arg(hide = true)]
-    pub args: Vec<String>,
-}
-
-pub fn def() -> Def {
-    leaf!(DOC, Args, run)
-}
-
-pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
-    let (r, remote) = parse_target(ctx, &args.args[0])?;
-    if remote {
-        if args.skip_permissions || args.trust_workspace {
-            anyhow::bail!(
-                "--skip-permissions and --trust-workspace are refused for another host's agent: run agent revive {} on {} for those",
-                r.name,
-                r.host
-            );
-        }
-        let resp = super::remote_ops::run_remote_revive(
-            ctx,
-            &r,
-            &args.handoff,
-            args.no_brief,
-        )?;
-        return print_remote_revived(ctx, &r.to_string(), &resp);
-    }
-    let name = r.name;
-    let handoff_arg = if args.handoff.is_empty() {
-        None
-    } else {
-        Some(handoff_file(&args.handoff)?)
-    };
-    let caller = ctx.caller_agent();
-    let _ = revive_agent_local(
-        ctx,
-        &Context::background(),
-        &name,
-        handoff_arg.as_deref(),
-        args.no_brief,
-        args.skip_permissions,
-        args.trust_workspace,
-        &caller,
-        true,
-    )?;
-    Ok(())
-}
-
-/// Prints a concise summary for a remote `agent revive name@host` reply.
-fn print_remote_revived(
-    ctx: &Ctx,
-    target: &str,
-    resp: &ReviveResponse,
-) -> anyhow::Result<()> {
-    let verb = if resp.action == "took_over" {
-        "took over running CLI for"
-    } else {
-        "resumed"
-    };
-    let mut out = format!(
-        "Revived agent {target} ({verb}; session {}, backend {}",
-        resp.session, resp.backend
-    );
-    if !resp.session_id.is_empty() {
-        out += &format!(", conversation {}", resp.session_id);
-    }
-    if !resp.cwd.is_empty() {
-        out += &format!(", in {}", resp.cwd);
-    }
-    out.push_str(").\n");
-    if resp.held > 0 {
-        out += &format!(
-            "{} held message(s) go to it once it is at its prompt.\n",
-            resp.held
-        );
-    }
-    if resp.brief_sent {
-        if resp.handoff_path.is_empty() {
-            out.push_str("Re-brief sent (no handoff doc).\n");
-        } else {
-            out += &format!("Re-brief sent (handoff doc {}).\n", resp.handoff_path);
-        }
-    }
-    ctx.write_out(&out)
-}
-
-/// Local revive engine shared by `agent revive`, `OP_REVIVE`, `agent snapshot restore`,
-/// and `RestartController`. When `emit_output` is true, prints the same detailed
-/// human lines as `agent revive`.
+/// Local revive engine shared by `OP_REVIVE` and `RestartController`.
+/// When `emit_output` is true, prints detailed human lines.
 #[allow(clippy::too_many_arguments)]
 pub fn revive_agent_local(
     ctx: &Ctx,
@@ -214,9 +34,6 @@ pub fn revive_agent_local(
 ) -> anyhow::Result<ReviveResponse> {
     let svc = ctx.service()?;
     let agent = svc.agent(name)?;
-    if agent.adopted {
-        return Err(svc.adopted_resume_error(&agent));
-    }
     // Resolve explicit handoff_arg relative to agent.cwd when passed remotely or
     // via RestartController (local CLI already resolved relative to caller cwd).
     let resolved_handoff = match handoff_arg.map(str::trim).filter(|s| !s.is_empty()) {
@@ -383,7 +200,7 @@ pub(crate) fn resume_and_rebrief_after_stop(
 fn refusal(agent: &Agent, p: &PaneProcess) -> anyhow::Error {
     let name = &agent.name;
     let todo = format!(
-        "agent capture {name} shows its pane; quit what runs there, then agent revive {name} again (agent resume {name} replaces it knowingly, closing the session and whatever runs in it)"
+        "agent logs {name} --screen shows its pane; quit what runs there, then agent restart {name} again (agent resume {name} replaces it knowingly, closing the session and whatever runs in it)"
     );
     if p.pid == 0 {
         return anyhow::anyhow!(
@@ -432,7 +249,7 @@ fn print_took_over(ctx: &Ctx, agent: &Agent, cli: &PaneCli) -> anyhow::Result<()
         .is_ok_and(|p| p.as_spawn_hooker().is_some());
     if spawn_hooked && !cli.hooked {
         out += &format!(
-            "It runs without the hooks agent wires at launch (it wasn't started through agent): its status comes from its screen, and messages held for it go in once it is at its prompt with an empty input line, until it is restarted through agent (quit it, then agent revive {name}).\n"
+            "It runs without the hooks agent wires at launch (it wasn't started through agent): its status comes from its screen, and messages held for it go in once it is at its prompt with an empty input line, until it is restarted through agent (quit it, then agent resume {name}).\n"
         );
     }
     let held = svc.held_count(name);
@@ -500,7 +317,9 @@ fn not_a_doc_words(e: &NotADoc) -> String {
     match e {
         NotADoc::Stat { err, .. } => format!(" can't be read ({err})"),
         NotADoc::LineBreak => " has a line break in it".to_string(),
-        NotADoc::NoBase => " is relative, and it has no directory on record to take it from".to_string(),
+        NotADoc::NoBase => {
+            " is relative, and it has no directory on record to take it from".to_string()
+        }
         other => other.to_string(),
     }
 }
@@ -508,12 +327,7 @@ fn not_a_doc_words(e: &NotADoc) -> String {
 /// Sends the re-brief (agent_fleet::handoff::rebrief plus the agent's assigned
 /// non-terminal tasks) once the agent can take it (AgentService::send_rebrief),
 /// and says what it sent and what became of it.
-fn send_rebrief(
-    ctx: &Ctx,
-    agent: &Agent,
-    caller: &str,
-    doc: &RebriefDoc,
-) -> anyhow::Result<()> {
+fn send_rebrief(ctx: &Ctx, agent: &Agent, caller: &str, doc: &RebriefDoc) -> anyhow::Result<()> {
     let svc = ctx.service()?;
     let name = &agent.name;
     let line = match doc {
@@ -555,11 +369,11 @@ fn send_rebrief(
     print_sent(ctx, name, &res)?;
     if res.held && res.held_until == agent_service::revive::HELD_UNTIL_TRUST {
         ctx.write_out(&format!(
-            "agent approve {name} trusts the folder, and the re-brief goes in once its CLI has started (agent deny {name} declines, and its CLI exits).\n"
+            "agent respond {name} approve trusts the folder, and the re-brief goes in once its CLI has started (agent respond {name} deny declines, and its CLI exits).\n"
         ))?;
     } else if res.held {
         ctx.write_out(&format!(
-            "It wasn't at its prompt with an empty input line within {}s, so the re-brief waits: agent status {name} -v says what it is doing, agent capture {name} shows it.\n",
+            "It wasn't at its prompt with an empty input line within {}s, so the re-brief waits: agent status {name} -v says what it is doing, agent logs {name} --screen shows it.\n",
             wait.as_secs_f64()
         ))?;
     }

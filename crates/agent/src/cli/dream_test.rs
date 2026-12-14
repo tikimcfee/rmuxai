@@ -601,9 +601,9 @@ fn dream_gather_carries_evidence() {
             started_at: Time::now(),
             agent: "helper".into(),
             cwd: cwd.into(),
-            args: vec!["history".into(), "--limit".into(), "5".into()],
+            args: vec!["sessions".into(), "--bogus".into(), "5".into()],
             exit_code: 1,
-            error: "unknown flag: --limit (see agent history --help for its flags)".into(),
+            error: "unknown flag: --bogus (see agent sessions --help for its flags)".into(),
             ..Default::default()
         };
         env.store().log_command(&mut rec).unwrap();
@@ -618,7 +618,7 @@ fn dream_gather_carries_evidence() {
     let v: serde_json::Value =
         serde_json::from_str(&run(&mut env, &["dream", "gather", "--json"])).unwrap();
     let e = &v["evidence"];
-    assert_eq!(e["commands"][0]["what"], "agent history --limit");
+    assert_eq!(e["commands"][0]["what"], "agent sessions --bogus");
     assert_eq!(e["commands"][0]["sources"], serde_json::json!(["helper"]));
     assert_eq!(e["tools"][0]["what"], "Bash pkill");
     assert_eq!(e["tools"][0]["error"], "exit 144");
@@ -1072,26 +1072,51 @@ fn a_dreams_agent_reads_transcripts_scrubbed() {
         "redacted in place:\n{out}"
     );
 
-    // A recorded command's words, too.
-    env.store()
-        .log_command(&mut agent_store::CommandRecord {
-            started_at: Time::now(),
-            host: "local".into(),
-            agent: "someone".into(),
-            args: vec!["send".into(), "x".into(), "the password is hunter2".into()],
-            ..Default::default()
-        })
-        .unwrap();
-    let out = run(&mut env, &["history", "--agent", "someone"]);
+    // `--screen` reads raw terminal output unscrubbed, so it is refused inside a dream.
+    let (_out, res) = env.run(&["logs", "someone", "--screen"]);
+    let screen_err = format!("{:#}", res.expect_err("dream --screen must be refused"));
     assert!(
-        !out.contains("hunter2") && out.contains("[redacted: secret]"),
-        "history, as a dream's agent:\n{out}"
+        screen_err.contains("refused inside a confined dream or act run"),
+        "expected dream --screen refusal, got: {screen_err}"
     );
 
     // A worker whose dream has closed still reads scrubbed (it fails closed).
     env.store().commit_dream(d.id).unwrap();
     let out = run(&mut env, &["logs", &path, "--full"]);
     assert!(!out.contains("hunter2"), "after its dream closed:\n{out}");
+}
+
+#[test]
+fn a_dream_act_worker_cannot_read_screen() {
+    let mut act_env = TestEnv::setup_cli_private();
+    act_env.forbid_bus();
+    act_env
+        .store()
+        .create_agent(&agent_store::Agent {
+            name: "act-1".into(),
+            session_name: "agent-act-1".into(),
+            backend: "claude".into(),
+            created_at: Time::now(),
+            ..Default::default()
+        })
+        .unwrap();
+    act_env
+        .store()
+        .set_state(&StateEntry {
+            agent_name: "act-1".into(),
+            key: crate::cli::dream_act::STATE_KEY_ACT.into(),
+            value: "1".into(),
+            updated_at: Time::now(),
+        })
+        .unwrap();
+    act_env.set_env("AGENT_NAME", "act-1");
+    act_env.ctx.set_caller_chain(|| Ok(Vec::new()));
+    let (_out, res) = act_env.run(&["logs", "someone", "--screen"]);
+    let act_screen_err = format!("{:#}", res.expect_err("act --screen must be refused"));
+    assert!(
+        act_screen_err.contains("refused inside a confined dream or act run"),
+        "expected act --screen refusal, got: {act_screen_err}"
+    );
 }
 
 /// A root puts each folder under it in scope (but hidden ones, skipped
@@ -1498,34 +1523,20 @@ fn dream_digest_and_ideas_use_item_ids_not_seq_numbers() {
 
     // Seed local-t1 as an imported legacy report whose legacy_ref is `friction:local#2`
     // (colliding with item seq 2!), then file local-t2 and local-t3.
-    env.store()
-        .apply_outbox_import_legacy(&agent_store::LegacyImportInput {
-            store_host: "local".into(),
-            idem_key: "friction:legacy-collision".into(),
-            applied_by_host: "local".into(),
-            legacy_ref: "friction:local#2".into(),
-            duplicate_of_idem_key: None,
-            title: "unrelated legacy #2".into(),
-            body: "Kind: bug\n\nold report".into(),
-            state: "open".into(),
-            outcome: String::new(),
-            resolution: String::new(),
-            source: "rmuxai".into(),
-            owner: String::new(),
-            claim_host: String::new(),
-            claim_agent: String::new(),
-            claimed_at: None,
-            error_signature: String::new(),
-            origin_host: "local".into(),
-            created_by: "lead@local".into(),
-            created_at: Time::now(),
-            updated_at: Time::now(),
-            closed_at: None,
-            import_note_author: "lead@local".into(),
-            import_note_body: "imported".into(),
-            import_note_meta: Default::default(),
-            votes: Vec::new(),
-        })
+    let _r1 = env
+        .store()
+        .create_task_item(
+            "local",
+            &NewTaskItem {
+                title: "unrelated report 1".into(),
+                body: "Kind: bug\n\nold report".into(),
+                source: "rmuxai".into(),
+                created_by: "lead@local".into(),
+                kind: "report".into(),
+                origin_host: "local".into(),
+                ..Default::default()
+            },
+        )
         .unwrap();
     let r2 = env
         .store()

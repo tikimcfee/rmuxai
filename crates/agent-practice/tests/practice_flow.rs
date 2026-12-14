@@ -43,7 +43,7 @@ id: 10-core
 title: Core
 scope: global
 trigger: always
-harnesses: [claude, agy, aider, shell]
+harnesses: [claude, agy, shell]
 priority: 10
 summary: Core standing rules.
 ---
@@ -130,7 +130,7 @@ id: 10-core
 title: Core
 scope: global
 trigger: always
-harnesses: [claude, agy, aider, shell]
+harnesses: [claude, agy, shell]
 priority: 10
 summary: Core standing rules v2.
 ---
@@ -456,13 +456,13 @@ fn repo_check_and_render_bundle() {
     assert!(repo_issues.iter().any(|i| i.message.contains("my-skill")));
 
     let active = load_active(&data).unwrap().unwrap();
-    // Render bundle includes role + repo rules + skills list for aider/markdown.
+    // Render bundle includes role + repo rules + skills list for markdown/shell.
     let bundle = render_bundle(
         &active.store,
         Some(&active.meta),
         &RenderOptions {
             host: "hub".into(),
-            harness: "aider".into(),
+            harness: "markdown".into(),
             role: "reader".into(),
             repo_dir: Some(repo),
         },
@@ -655,4 +655,26 @@ fn applied_matches_meta_and_disk_inspection_detect_drift() {
     fs::remove_file(home.join(".claude/CLAUDE.md")).unwrap();
     let disk_drifted = inspect_detected_harnesses(&active, &home, Some(&home.join(".claude")));
     assert_eq!(disk_drifted.get("claude"), Some(&0));
+}
+
+#[test]
+fn retired_aider_rejected_in_store() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("store");
+    seed_store(&src);
+
+    // `PracticeStore::validate()` rejects `aider` in rule `harnesses`.
+    write(
+        &src,
+        "rules/09-legacy.md",
+        "---\nid: legacy\ntrigger: always\nharnesses: [claude, aider]\n---\n\nOld.\n",
+    );
+    let store = agent_practice::store::PracticeStore::load(&src).unwrap();
+    let issues = store.validate();
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.message.contains("unknown harness \"aider\"")),
+        "expected unknown harness error for aider, got {issues:?}"
+    );
 }

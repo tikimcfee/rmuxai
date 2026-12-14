@@ -26,7 +26,7 @@ pub const DOC: Doc = Doc {
     long: r#"Status reports whether an agent is idle, processing, waiting (blocked on a
 human, e.g. a permission prompt), error (its last turn failed; it takes input
 again), ended (no CLI runs its session any more, with an end reason: quit,
-gone, replaced, ...), or unknown. "agent statuses" says what each means.
+gone, replaced, ...), or unknown.
 
 -v adds what the status means, where it came from, the last event, its
 detail (for a permission prompt, the full tool call: what approve would
@@ -35,10 +35,11 @@ and how many messages are held for the agent while it's busy (see
 "agent send"). --json has the same fields.
 
 An "unsent:" line, with or without -v, means a message typed into a Claude
-agent's input box is still there because Enter didn't submit it: "agent key
-agent-<name> Enter" does. An "unchecked:" line means a message was typed in
-without that check (its input box couldn't be read) and no turn has started
-since: "agent capture <name>" shows whether it sits there.
+agent's input box is still there because Enter didn't submit it:
+"agent keys agent-<name> --key Enter" does. An "unchecked:" line means a
+message was typed in without that check (its input box couldn't be read) and
+no turn has started since: "agent logs <name> --screen" shows whether it sits
+there.
 
 Sources, most authoritative first:
   native  the backend CLI's own session status (Claude Code's session registry)
@@ -61,8 +62,9 @@ ended (gone).
 
 A Claude or agy agent started in a folder its CLI hasn't trusted waits at
 the CLI's workspace trust prompt, which runs no hook: status reads it off
-the screen as waiting, tool "trust", detail "trust: <folder>". agent approve
-trusts the folder; agent deny declines it, and the CLI exits.
+the screen as waiting, tool "trust", detail "trust: <folder>". agent respond
+<name> approve trusts the folder; agent respond <name> deny declines it, and
+the CLI exits.
 
 agy shows its permission and ask_question dialogs with no hook of their own,
 so a dialog on screen after the tool's PreToolUse makes it waiting, with
@@ -243,14 +245,15 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         }
     }
     if let Some((at, session)) = &unsubmitted {
+        let key_target = if remote { name } else { session.as_str() };
         out += &format!(
-            "  unsent: a message typed into its input box at {} wasn't submitted; it sits there: agent key {session} Enter submits it\n",
+            "  unsent: a message typed into its input box at {} wasn't submitted; it sits there: agent keys {key_target} --key Enter submits it\n",
             at.0.format("%H:%M:%S")
         );
     }
     if let Some((why, at)) = &unchecked {
         out += &format!(
-            "  unchecked: a message typed in at {} wasn't checked for submission ({why}), and no turn has started since: agent capture {name} shows whether it sits in its input box\n",
+            "  unchecked: a message typed in at {} wasn't checked for submission ({why}), and no turn has started since: agent logs {name} --screen shows whether it sits in its input box\n",
             at.0.format("%H:%M:%S")
         );
     }
@@ -258,15 +261,15 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let n = &r.name;
     if info.status == AGENT_STATUS_ENDED {
         ctx.hint(format!(
-            "agent logs {n} shows how it ended; agent cleanup {n} removes it; agent statuses says what each status means"
+            "agent logs {n} shows how it ended; agent cleanup {n} removes it; agent help status says what each status means"
         ));
     } else if info.status == AGENT_STATUS_UNKNOWN && info.source == STATUS_SOURCE_SCRAPE {
         ctx.hint(format!(
-            "its backend doesn't report status and its screen matched no known prompt: agent capture {name} shows the screen"
+            "its backend doesn't report status and its screen matched no known prompt: agent logs {name} --screen shows the screen"
         ));
     } else if info.is_trust_prompt() {
         ctx.hint(format!(
-            "agent approve {name} trusts the folder; agent deny {name} declines it, and its CLI exits"
+            "agent respond {name} approve trusts the folder; agent respond {name} deny declines it, and its CLI exits"
         ));
     } else if info.is_sign_in_prompt() {
         ctx.hint(format!(
@@ -274,7 +277,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         ));
     } else if info.is_dialog() {
         ctx.hint(format!(
-            "a dialog of its CLI's own, which takes what is typed: agent deny {name} closes it (Esc); agent approve {name} picks its highlighted option (Enter); agent capture {name} shows it"
+            "a dialog of its CLI's own, which takes what is typed: agent respond {name} deny closes it (Esc); agent respond {name} approve picks its highlighted option (Enter); agent logs {name} --screen shows it"
         ));
     } else if info.status == AGENT_STATUS_WAITING && !args.verbose {
         ctx.hint(format!("agent status {name} -v shows what it's waiting on"));
@@ -348,7 +351,7 @@ fn held_line(ctx: &Ctx, name: &str, remote: bool, info: &StatusInfo) -> anyhow::
         format!("  held:   {n}")
     } else if info.is_trust_prompt() {
         format!(
-            "  held:   {n}, typed in once the folder is trusted (agent approve {name}) and it is at its prompt"
+            "  held:   {n}, typed in once the folder is trusted (agent respond {name} approve) and it is at its prompt"
         )
     } else if info.is_sign_in_prompt() {
         format!(
@@ -356,7 +359,7 @@ fn held_line(ctx: &Ctx, name: &str, remote: bool, info: &StatusInfo) -> anyhow::
         )
     } else if info.is_dialog() {
         format!(
-            "  held:   {n}, typed in once the dialog is gone (agent deny {name} closes it) and it has been at its prompt for 10s"
+            "  held:   {n}, typed in once the dialog is gone (agent respond {name} deny closes it) and it has been at its prompt for 10s"
         )
     } else {
         let svc = ctx.service()?;
@@ -375,7 +378,7 @@ fn held_line(ctx: &Ctx, name: &str, remote: bool, info: &StatusInfo) -> anyhow::
         } else if svc.holds_messages_named(name) {
             format!("  held:   {n}, delivered when {}", svc.delivery_point(name))
         } else {
-            format!("  queued: {n}, delivered by agent watch when it's idle")
+            format!("  queued: {n}, delivered when it's idle")
         }
     };
     if info.status == AGENT_STATUS_ENDED {
@@ -411,7 +414,7 @@ struct StatusJsonOut {
     #[serde(skip_serializing_if = "Option::is_none")]
     updated_at: Option<Time>,
     /// How many messages wait for the agent: held for the end of its turn,
-    /// or queued for agent watch.
+    /// or queued for delivery when idle.
     #[serde(skip_serializing_if = "is_zero")]
     held: usize,
     /// the model spawn --model started it on; absent for the CLI's default

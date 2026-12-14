@@ -16,9 +16,9 @@ use super::super::bus_control::{
 use super::super::exit;
 use super::super::remote_ops::bus_handler_with_restart_and_version;
 use super::super::root::{Ctx, run_words};
+use super::super::signals::INTERRUPT_TESTS;
 use super::super::testenv::{TestBus, TestEnv};
 use super::super::wait::WAIT_TIMEOUT_EXIT_CODE;
-use super::super::watch::INTERRUPT_TESTS;
 use super::{
     TaskChange, TaskWatchEvent, TaskWatchOptions, follow_task_changes, run_task_watch_with_ready,
 };
@@ -363,11 +363,11 @@ fn wait_task_multi_all_vs_any_and_flag_validation() {
         format!("{interval_err:#}").contains("--interval is not used with --task"),
         "{interval_err:#}"
     );
-    // Pre-v3 states are refused with the one schema-v3 hint.
+    // Invalid states are refused cleanly.
     let old_state_err =
         run_words(&mut bad_ctx, &["wait", "--task", &t1, "--for", "review"]).unwrap_err();
     assert!(
-        format!("{old_state_err:#}").contains(agent_bus::TASK_PRE_V3_STATE_HINT),
+        format!("{old_state_err:#}").contains("invalid task state"),
         "{old_state_err:#}"
     );
 
@@ -594,7 +594,7 @@ struct SigwinchGuard {
 impl SigwinchGuard {
     fn install() -> Self {
         use std::os::fd::AsRawFd;
-        let (rd, wr) = super::super::watch::nonblocking_pipe().unwrap();
+        let (rd, wr) = super::super::signals::nonblocking_pipe().unwrap();
         SIGWINCH_NOTIFY_FD.store(wr.as_raw_fd(), std::sync::atomic::Ordering::SeqCst);
         let mut prev: libc::sigaction = unsafe { std::mem::zeroed() };
         let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
@@ -661,7 +661,7 @@ fn task_watch_survives_sigwinch_eintr_on_control_sock_and_cancel_poll() {
     // 1. Direct test of `poll_fd_until_ready` (used by `bus.sock` `cancel_thread`):
     //    delivering SIGWINCH must retry poll(2) on EINTR and only exit once the
     //    wake pipe actually receives a byte.
-    let (wake_rd, wake_wr) = super::super::watch::nonblocking_pipe().unwrap();
+    let (wake_rd, wake_wr) = super::super::signals::nonblocking_pipe().unwrap();
     let (tid_tx, tid_rx) = mpsc::channel();
     let poll_done = Arc::new(AtomicBool::new(false));
     let poll_done_cl = Arc::clone(&poll_done);
@@ -886,7 +886,7 @@ fn task_watch_control_sock_survives_reconnect_before_serves_tasks_and_write_time
     //    (`WAIT_TIMEOUT_EXIT_CODE`), not plain exit 1.
     let (client_sock, _peer_sock) = UnixStream::pair().unwrap();
     let mut client = super::ControlClient::new(client_sock).unwrap();
-    let interrupts = super::super::watch::Interrupts::with_wake().unwrap();
+    let interrupts = super::super::signals::Interrupts::with_wake().unwrap();
     // Fill the non-blocking socket send buffer so the next write hits WouldBlock.
     let filler = vec![b'x'; 65536];
     loop {

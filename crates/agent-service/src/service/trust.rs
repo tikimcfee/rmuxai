@@ -183,7 +183,7 @@ impl AgentService {
         let folder = trust_prompt_folder(&info.status, &info.detail).unwrap_or_default();
         if resp == PermissionResponse::ApproveAlways {
             bail!(
-                "agent {} is at its workspace trust prompt for {folder}, which has no \"always\" answer: agent approve {} trusts the folder for good",
+                "agent {} is at its workspace trust prompt for {folder}, which has no \"always\" answer: agent respond {} approve trusts the folder for good",
                 agent.name,
                 agent.name
             );
@@ -226,7 +226,7 @@ impl AgentService {
         };
         let Some(keys) = keys else {
             bail!(
-                "agent {}'s trust prompt shows neither option highlighted, so the keys to answer it are unknown: agent capture {} shows it; answer it in its session ({})",
+                "agent {}'s trust prompt shows neither option highlighted, so the keys to answer it are unknown: agent logs {} --screen shows it; answer it in its session ({})",
                 agent.name,
                 agent.name,
                 agent.session_name

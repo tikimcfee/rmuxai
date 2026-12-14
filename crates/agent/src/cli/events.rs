@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use super::command::{ArgRule, Def, Doc};
 use super::root::Ctx;
-use super::watch::{INTERRUPT_POLL, Interrupts};
+use super::signals::{INTERRUPT_POLL, Interrupts};
 
 // `agent events`
 
@@ -58,6 +58,7 @@ host, a fleet consumer using --hosts must include the store host."#,
   agent events --all-kinds --all-hosts --json   # what a display redraws from
   agent events --all-kinds --hosts hub,laptop --json"#,
     args: ArgRule::Max(1),
+    hidden: true,
     ..Doc::DEFAULT
 };
 
@@ -535,7 +536,7 @@ mod events_test {
 
     use crate::cli::root::SharedBuf;
     use crate::cli::testenv::{TestBus, TestEnv};
-    use crate::cli::watch::{INTERRUPT_TESTS, interrupt_until};
+    use crate::cli::signals::{INTERRUPT_TESTS, interrupt_until};
 
     // The host is given once, and the flags are checked before the bus is
     // dialed.

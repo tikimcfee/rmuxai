@@ -32,8 +32,6 @@ agent-bus.workspace = true
 agent-backend.workspace = true
 agent-transcript.workspace = true
 agent-discovery.workspace = true
-agent-claudereg.workspace = true
-agent-allowcmd.workspace = true
 agent-manage.workspace = true
 agent-dream.workspace = true
 agent-roster.workspace = true
@@ -61,6 +59,7 @@ mimalloc.workspace = true
 [dev-dependencies]
 # Test-only RPC cap/busy observation seams in agent-bus.
 agent-bus = { workspace = true, features = ["test-seams"] }
+agent-claudereg.workspace = true
 # Test-only backup barrier hook in agent-store.
 agent-store = { workspace = true, features = ["test-seams"] }
 # A private termd socket dir for the session and key tests (agent_termd::testing).

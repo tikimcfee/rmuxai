@@ -163,9 +163,7 @@ impl CanonicalHost {
             jobs: self.jobs,
             handoffs: self.handoffs,
             friction: self.friction_summary,
-            friction_rows: self.friction_rows,
             report: self.report,
-            findings: Vec::new(),
             practice_ver: self.practice_ver,
             practice_applied_ver: self.practice_applied_ver,
             practice_drift: self.practice_drift,
@@ -590,7 +588,6 @@ fn build_live_fleet_agent(
     let attached = live_sessions.map(|s| s.contains(&a.session_name));
     let resumable = Some(agent_base::types::resumable(
         &a.backend,
-        a.adopted,
         &session_id,
         status == AGENT_STATUS_ENDED.as_str(),
     ));
@@ -631,7 +628,6 @@ fn build_live_fleet_agent(
         practice_stale: staleness.practice_stale,
         cli_version: staleness.cli_version,
         cli_stale: staleness.cli_stale,
-        adopted: a.adopted,
         restart_state,
         restart_gen,
         restart_error,
@@ -698,7 +694,6 @@ fn fleet_agent_to_row(a: FleetAgent) -> AgentRow {
         live: a.live,
         attached: a.attached,
         resumable: a.resumable.unwrap_or(false),
-        adopted: a.adopted,
         restart_state: a.restart_state,
         restart_gen: a.restart_gen,
         restart_error: a.restart_error,

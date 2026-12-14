@@ -1,7 +1,7 @@
 //! The agent manager's model: everything a manager UI shows and does, with no UI in it.
 //!
-//! - [`Model`] holds the last [`View`] read from `agent manage --json`, the filters, the
-//!   selections and the last action's result, and derives the lines each page draws.
+//! - [`Model`] holds the last [`View`] read from `control.sock` (`view` / `OP_MANAGE`),
+//!   the filters, the selections and the last action's result, and derives the lines each page draws.
 //! - [`agents`], [`sessions`], [`friction`], [`history`] and [`data`] turn a [`View`] into
 //!   rows of display strings, without assuming how wide the screen is; each list's
 //!   columns sort it through a [`sort::SortOrder`]. [`usage`] does the same for each host's
@@ -40,9 +40,8 @@ pub use messages::MessageLog;
 pub use spawn::{SpawnRequestDraft, build_spawn_request, suggest_agent_name, validate_spawn};
 pub use state::Model;
 
-/// The index of the host `agent manage` ran on: the one `View::host` names, else the first
-/// (an older `agent` sends no `host`, and puts its own answer before its peers').
-/// Actions other than `resume` work there only.
+/// The index of the host that assembled the view: the one `View::host` names,
+/// else the first. Local-only actions run there.
 pub fn local_index(view: &View) -> usize {
     if !view.host.is_empty()
         && let Some(i) = view.hosts.iter().position(|h| h.host == view.host)

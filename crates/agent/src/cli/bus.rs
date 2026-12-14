@@ -24,9 +24,10 @@ use clap::ArgAction;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::bus_identity::{
-    BusSettings, check_bus_settings, clean_parsed_remote_ops, cleanup_retired_mux_files,
-    load_bus_settings, parse_non_agent_namespaces_value, parse_task_store_value, save_bus_settings,
-    warn_practice_store_missing_op, warn_task_store_missing_op,
+    BusOpsSource, BusSettings, bus_settings_path, check_bus_settings_from,
+    clean_parsed_remote_ops, load_bus_settings, parse_non_agent_namespaces_value,
+    parse_task_store_value, save_bus_settings, warn_practice_store_missing_op,
+    warn_task_store_missing_op,
 };
 use super::command::{ArgRule, Def, Doc};
 use super::remote::trusted_hosts;
@@ -84,7 +85,7 @@ terminals here and start processes as this user (agent keys --host,
 agent spawn name@<this host>, agent resume name@<this host>); with
 cleanup, it can stop agents here (agent cleanup name@<this host>). A
 shorter list narrows what peers may call, e.g. without those four:
---remote-ops list,status,capture,send,respond,friction,logs,fleet,template,manage,roster,state.
+--remote-ops status,capture,send,respond,logs,fleet,manage,roster,state.
 
 Changing trust:
 
@@ -137,14 +138,14 @@ pub fn def() -> Def {
 
 pub const BUS_OPS: Doc = Doc {
     use_line: "ops",
-    short: "List the bus ops this build serves by default and any retired ops",
+    short: "List the bus ops this build serves by default",
     long: r#"Ops prints the bus RPC/stream operations compiled into this binary,
 without contacting a running bus:
 
 - plain output lists the default served ops, one per line;
-- --json prints {"ops": [...], "default_remote_ops": [...], "retired": [...]}
+- --json prints {"ops": [...], "default_remote_ops": [...]}
   from the bus contract's single list of ops so scripts can check what this
-  build serves and which older ops were retired without parsing help text."#,
+  build serves without parsing help text."#,
     example: r#"  agent bus ops
   agent bus ops --json"#,
     args: ArgRule::None,
@@ -154,7 +155,7 @@ without contacting a running bus:
 /// The flags and arguments of `agent bus ops`.
 #[derive(clap::Args, Debug, Clone)]
 pub struct BusOpsArgs {
-    #[arg(long = "json", help = "Output served and retired bus ops as JSON")]
+    #[arg(long = "json", help = "Output served bus ops as JSON")]
     pub json: bool,
     /// The positional arguments, checked against BUS_OPS.args.
     #[arg(hide = true)]
@@ -169,7 +170,6 @@ pub fn bus_ops_def() -> Def {
 struct BusOpsJson {
     ops: &'static [&'static str],
     default_remote_ops: &'static [&'static str],
-    retired: &'static [agent_bus::RetiredOp],
 }
 
 pub fn run_bus_ops(ctx: &Ctx, args: &BusOpsArgs) -> anyhow::Result<()> {
@@ -177,7 +177,6 @@ pub fn run_bus_ops(ctx: &Ctx, args: &BusOpsArgs) -> anyhow::Result<()> {
         return ctx.print_json(&BusOpsJson {
             ops: agent_bus::ALL_OPS,
             default_remote_ops: agent_bus::DEFAULT_REMOTE_OPS,
-            retired: agent_bus::RETIRED_OPS,
         });
     }
     let mut out = String::new();
@@ -788,6 +787,7 @@ pub fn run_settings(
     if changed("non-agent-namespaces") || !args.non_agent_namespaces.is_empty() {
         let _ = parse_non_agent_namespaces_value(&args.non_agent_namespaces)?;
     }
+    let mut ops_from_saved = false;
     if args.saved
         && let Some(s) = load_bus_settings(ctx)?
     {
@@ -796,6 +796,7 @@ pub fn run_settings(
         }
         if !changed("remote-ops") {
             args.remote_ops = s.remote_ops;
+            ops_from_saved = true;
         }
         if !changed("task-store") {
             args.task_store = match s.task_store {
@@ -824,12 +825,21 @@ pub fn run_settings(
             &args.non_agent_namespaces,
         )?)
     };
-    check_bus_settings(&BusSettings {
-        listen: args.listen.clone(),
-        remote_ops: args.remote_ops.clone(),
-        task_store,
-        non_agent_namespaces,
-    })?;
+    let settings_path = bus_settings_path(ctx);
+    let ops_source = if ops_from_saved {
+        BusOpsSource::SavedFile(&settings_path)
+    } else {
+        BusOpsSource::Flag
+    };
+    check_bus_settings_from(
+        &BusSettings {
+            listen: args.listen.clone(),
+            remote_ops: args.remote_ops.clone(),
+            task_store,
+            non_agent_namespaces,
+        },
+        ops_source,
+    )?;
     Ok(args)
 }
 
@@ -930,7 +940,6 @@ pub fn serve_bus_with_log(
     if let Some(path) = log_path {
         init_bus_run_logging(path);
     }
-    cleanup_retired_mux_files(ctx);
 
     let Some(nc) = connect_own_bus(ctx, &d, stop)? else {
         d.shutdown();
@@ -1156,16 +1165,6 @@ pub fn serve_bus_with_log(
     // held while it runs iff it has a source and `practice` is allowed.
     let mut serves_practice = if serve_practice {
         Some(nc.declare_alive(&agent_bus::subject_serves(&host, agent_bus::OP_PRACTICE))?)
-    } else {
-        None
-    };
-    // Advertises `Slice::Roster` capability on `OP_MANAGE` so peers only send
-    // `only: ["roster"]` to hosts that know the slice.
-    let mut serves_roster_view = if args.remote_ops.iter().any(|o| o == agent_bus::OP_MANAGE) {
-        Some(nc.declare_alive(&agent_bus::subject_serves(
-            &host,
-            agent_bus::SERVES_ROSTER_VIEW,
-        ))?)
     } else {
         None
     };
@@ -1454,9 +1453,6 @@ pub fn serve_bus_with_log(
             if let Some(t) = serves_practice.as_mut() {
                 let _ = t.undeclare();
             }
-            if let Some(t) = serves_roster_view.as_mut() {
-                let _ = t.undeclare();
-            }
             let _ = client_focus_sub.unsubscribe();
             rpc.stop();
             if let Some(watcher) = store_watcher {
@@ -1549,9 +1545,6 @@ pub fn serve_bus_with_log(
     if let Some(t) = serves_practice.as_mut() {
         let _ = t.undeclare();
     }
-    if let Some(t) = serves_roster_view.as_mut() {
-        let _ = t.undeclare();
-    }
     let _ = status_sub.unsubscribe();
     let _ = client_focus_sub.unsubscribe();
     rpc.stop();
@@ -1616,7 +1609,7 @@ same flags."#,
   agent bus start --listen 0.0.0.0:7422   # on the hub, once; saved after
   agent bus start --task-store on         # serve the fleet task store on this host
   agent bus start --non-agent-namespaces off  # serve only the agents namespace over stream
-  agent bus start --remote-ops list,status,capture,send,respond,friction,logs,fleet,template,manage,roster,state   # narrowed: no keys, spawn, resume or cleanup"#,
+  agent bus start --remote-ops status,capture,send,respond,logs,fleet,manage,roster,state   # narrowed: no keys, spawn, resume or cleanup"#,
     args: ArgRule::None,
     ..Doc::DEFAULT
 };
@@ -1692,7 +1685,6 @@ pub fn bus_start(
         }
         let host = ctx.cfg().host.clone();
         bus_run_command(ctx, &host, &s)?;
-        cleanup_retired_mux_files(ctx);
         super::bus_service::start(ctx, &unit, &host, &s)?;
         ctx.write_out(&format!(
             "Bus started under systemd unit {unit} ({s}{from})\n"
@@ -1701,7 +1693,6 @@ pub fn bus_start(
         warn_practice_store_missing_op(ctx, &s);
         return bus_status(ctx, false);
     }
-    cleanup_retired_mux_files(ctx);
     start_session(ctx, &s)?;
     if let Err(e) = save_bus_settings(ctx, &s) {
         return Err(e.context(format!(
@@ -1747,12 +1738,14 @@ pub fn start_settings(
     };
     clean_parsed_remote_ops(&mut s.remote_ops);
     let mut from = String::new();
+    let mut ops_from_saved = false;
     if let Some(saved) = load_bus_settings(ctx)? {
         if !changed("listen") {
             s.listen = saved.listen;
         }
         if !changed("remote-ops") {
             s.remote_ops = saved.remote_ops;
+            ops_from_saved = true;
         }
         if !changed("task-store") {
             s.task_store = saved.task_store;
@@ -1769,7 +1762,13 @@ pub fn start_settings(
             from = "; saved settings, with the flags given".to_string();
         }
     }
-    check_bus_settings(&s)?;
+    let settings_path = bus_settings_path(ctx);
+    let ops_source = if ops_from_saved {
+        BusOpsSource::SavedFile(&settings_path)
+    } else {
+        BusOpsSource::Flag
+    };
+    check_bus_settings_from(&s, ops_source)?;
     Ok((s, from))
 }
 
@@ -3150,8 +3149,9 @@ pub fn check_own_bus_session(ctx: &Ctx) -> anyhow::Result<()> {
         Err(_) => {
             let session = bus_session();
             anyhow::bail!(
-                "session {session} exists, but this data dir's bus ({}) isn't running: the session likely runs the bus of another agent binary with its own data dir, so it's left alone. If it's a dead bus of this one, agent session kill {session}",
-                ctx.cfg().bus_dir()
+                "session {session} exists, but this data dir's bus ({}) isn't running: the session likely runs the bus of another agent binary with its own data dir, so it's left alone. If it's a dead bus of this one, `g3d --ns {} kill {session}`",
+                ctx.cfg().bus_dir(),
+                ctx.cfg().termd_namespace
             )
         }
     }
@@ -3325,7 +3325,7 @@ pub(super) fn stop_bus_session_with_signaler(
             );
         }
     }
-    let _ = termd.send_special_key(&session, "c-c");
+    let _ = termd.send_special_key(&session, "ctrl+c");
     let left = wait_exits(watched.watches, timing.ctrl_c).unwrap_or_else(|e| {
         let _ = writeln!(
             ctx.err(),
@@ -3629,7 +3629,7 @@ pub(crate) fn left_out_ops(remote_ops: &[String]) -> Option<String> {
     }
     let mut all: Vec<String> = remote_ops
         .iter()
-        .filter(|o| !agent_bus::is_retired_op(o))
+        .filter(|o| agent_bus::ALL_OPS.contains(&o.as_str()))
         .cloned()
         .collect();
     all.extend(missing.iter().map(|s| s.to_string()));

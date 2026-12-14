@@ -3,9 +3,10 @@
 //! answers op `fleet` with (remote_ops.rs).
 use std::time::Duration;
 
-use agent_bus::{FleetHost, FleetView, RpcClient};
+use agent_bus::{FleetAgent, FleetHost, FleetView, RpcClient};
 use agent_fleet::fleet;
 use agent_service::AgentService;
+use serde::Serialize;
 
 use super::command::{ArgRule, Def, Doc};
 use super::remote::{call_remote, canonical_host, is_remote_host, trusted_hosts};
@@ -18,8 +19,8 @@ pub const DOC: Doc = Doc {
     short: "Show the agents of this host and every linked peer, and what needs a look",
     long: r#"Fleet shows one view across this host and every peer its bus trusts,
 asked at once (3s each). For each host: which agent has focus (agent
-focus), its agents as a tree (as agent list nests them) with flags on the
-ones that need a look, its running jobs (agent run), handoff docs older
+focus), its agents as a tree (nesting helpers under their parent) with flags
+on the ones that need a look, its running jobs (agent run), handoff docs older
 than their repo's last commit, and its open friction. Sections with
 nothing in them are left out.
 
@@ -41,11 +42,15 @@ over 7 days, friction open and resolved by kind, and sessions running for
 over 3 days with how often each was compacted.
 
 --json prints the view as one JSON document: {"at", "hosts": [...]}, each
-host as docs/FLEET.md describes (with its "report" under --report)."#,
+host as docs/FLEET.md describes (with its "report" under --report).
+
+--flat prints one compact JSON object per agent (JSON lines), flattening
+nested children and stamping "host" on each line for line-oriented readers."#,
     example: r#"  agent fleet
   agent fleet --host hub
   agent fleet --report
-  agent fleet --json"#,
+  agent fleet --json
+  agent fleet --flat"#,
     args: ArgRule::None,
     ..Doc::DEFAULT
 };
@@ -62,6 +67,11 @@ pub struct Args {
     pub host: String,
     #[arg(long = "json", help = "Print the view as one JSON document")]
     pub json: bool,
+    #[arg(
+        long = "flat",
+        help = "Print one flat JSON line per agent across hosts (flattening nested children)"
+    )]
+    pub flat: bool,
     #[arg(long = "report", help = "Print each host's baseline numbers instead of its tree")]
     pub report: bool,
     /// The positional arguments, checked against DOC.args.
@@ -74,6 +84,12 @@ pub fn def() -> Def {
 }
 
 pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
+    if args.flat && args.report {
+        anyhow::bail!("--flat cannot be combined with --report");
+    }
+    if args.flat && args.json {
+        anyhow::bail!("--flat already emits JSON lines; don't pass --json");
+    }
     let view = if args.host.is_empty() {
         gather_view(ctx, args.report)?
     } else {
@@ -96,6 +112,9 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
             hosts: vec![one],
         }
     };
+    if args.flat {
+        return write_flat_jsonl(ctx, &view);
+    }
     if args.json {
         return ctx.print_json(&view);
     }
@@ -103,6 +122,59 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         return ctx.write_out(&fleet::render_report(&view));
     }
     ctx.write_out(&fleet::render(&view))
+}
+
+#[derive(Serialize)]
+struct FlatFleetAgent<'a> {
+    host: &'a str,
+    name: &'a str,
+    status: &'a str,
+    spawned_by: &'a str,
+    backend: &'a str,
+    session: &'a str,
+    namespace: &'a str,
+    live: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    attached: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resumable: Option<bool>,
+}
+
+fn push_flat_agents<'a>(
+    host: &'a str,
+    agents: &'a [FleetAgent],
+    out: &mut Vec<FlatFleetAgent<'a>>,
+) {
+    for a in agents {
+        out.push(FlatFleetAgent {
+            host,
+            name: &a.name,
+            status: &a.status,
+            spawned_by: &a.spawned_by,
+            backend: &a.backend,
+            session: &a.session,
+            namespace: &a.namespace,
+            live: a.live,
+            attached: a.attached,
+            resumable: a.resumable,
+        });
+        push_flat_agents(host, &a.children, out);
+    }
+}
+
+fn write_flat_jsonl(ctx: &Ctx, view: &FleetView) -> anyhow::Result<()> {
+    let mut rows = Vec::new();
+    for h in &view.hosts {
+        if h.reachable {
+            push_flat_agents(&h.host, &h.agents, &mut rows);
+        }
+    }
+    let mut buf = String::new();
+    for row in &rows {
+        buf.push_str(&serde_json::to_string(row)?);
+        buf.push('\n');
+    }
+    ctx.write_out(&buf)
 }
 
 /// This host and every trusted peer, each peer asked through the bus. With no

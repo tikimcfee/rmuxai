@@ -35,9 +35,9 @@ use super::exit::{self, ExitError};
 use super::flags;
 use super::remote::canonical_host;
 use super::root::Ctx;
+use super::signals::Interrupts;
 use super::task_route::{call_task_list_timeout, call_task_op_timeout, clean_line};
 use super::wait::WAIT_TIMEOUT_EXIT_CODE;
-use super::watch::Interrupts;
 
 /// Bounds initial `bus.sock` subscription flush before taking the initial
 /// snapshot so no event between subscribe and snapshot can be missed.
@@ -215,15 +215,7 @@ pub(crate) fn parse_task_states(raw_list: &[String]) -> anyhow::Result<Vec<TaskS
             if trimmed.is_empty() {
                 continue;
             }
-            let st = match trimmed {
-                // Schema v3: `in_progress` is `active`; the old evidence states
-                // are badges now.
-                "in_progress" => TaskState::Active,
-                "review" | "green" | "landed" | "installed" => {
-                    anyhow::bail!("{}", agent_bus::TASK_PRE_V3_STATE_HINT)
-                }
-                other => TaskState::from_str(other)?,
-            };
+            let st = TaskState::from_str(trimmed)?;
             if !out.contains(&st) {
                 out.push(st);
             }
@@ -1353,7 +1345,7 @@ fn cancel_when_readable(
     cancel_fn: agent_bus::CancelFn,
 ) -> anyhow::Result<(std::os::fd::OwnedFd, std::thread::JoinHandle<()>)> {
     let (done_rd, done_wr) =
-        super::watch::nonblocking_pipe().context("making the feed's cancel pipe")?;
+        super::signals::nonblocking_pipe().context("making the feed's cancel pipe")?;
     let handle = std::thread::spawn(move || {
         let mut fds = [
             libc::pollfd {
@@ -1470,21 +1462,6 @@ mod tests {
         let parsed = parse_task_states(&["done,active".to_string(), "done".to_string()]).unwrap();
         assert_eq!(parsed, vec![TaskState::Done, TaskState::Active]);
         assert!(parse_task_states(&["idle".to_string()]).is_err());
-    }
-
-    #[test]
-    fn parse_task_states_maps_in_progress_and_refuses_pre_v3_states() {
-        let parsed =
-            parse_task_states(&["in_progress,active".to_string(), "open".to_string()]).unwrap();
-        assert_eq!(parsed, vec![TaskState::Active, TaskState::Open]);
-        for old in ["review", "green", "landed", "installed"] {
-            let err = parse_task_states(&[old.to_string()]).unwrap_err();
-            assert_eq!(
-                err.to_string(),
-                agent_bus::TASK_PRE_V3_STATE_HINT,
-                "state {old}"
-            );
-        }
     }
 
     #[test]

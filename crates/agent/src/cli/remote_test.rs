@@ -9,8 +9,7 @@ use agent_bus::AgentRef;
 use agent_service::{AGENT_STATUS_ENDED, AGENT_STATUS_IDLE, AgentStatus, StatusReport};
 use agent_store::{Agent, Time};
 
-use super::list::list_agents;
-use super::remote::{is_remote_host, parse_target};
+use super::remote::{call_remote, is_remote_host, parse_target};
 use super::spawn::spawn_target;
 use super::testenv::{TestEnv, temp_dir};
 
@@ -62,14 +61,12 @@ fn test_local_targets_dont_dial_the_bus() {
             "status {target} = {out:?}, {res:?}"
         );
     }
-    for host in ["", "local"] {
-        let (out, res) = env.run(&["list", "--host", host]);
-        assert!(
-            res.is_ok() && out.contains("rpc-cli-worker"),
-            "list --host {host:?} = {out:?}, {res:?}"
-        );
-    }
-    let not_found = r#"agent "ghost" not found on host local (1 agent there: agent list)"#;
+    let (out, res) = env.run(&["fleet", "--host", "local", "--json"]);
+    assert!(
+        res.is_ok() && out.contains("rpc-cli-worker"),
+        "fleet --host local --json = {out:?}, {res:?}"
+    );
+    let not_found = r#"agent "ghost" not found on host local (1 agent there: agent fleet)"#;
     let (_, res) = env.run(&["send", "ghost@local", "hi"]);
     assert_eq!(
         res.map_err(|e| format!("{e:#}")),
@@ -107,9 +104,9 @@ fn test_remote_output_matches_local() {
         "remote status lost detail:\n{remote}"
     );
 
-    let local = run(&["list"]);
-    let remote = run(&["list", "--host", "h1"]);
-    assert_eq!(remote, local, "list differs");
+    let local = run(&["logs", "worker", "--screen"]);
+    let remote = run(&["logs", "worker@h1", "--screen"]);
+    assert_eq!(remote, local, "logs --screen differs");
 
     assert_eq!(
         dials.load(Ordering::Relaxed),
@@ -131,9 +128,9 @@ fn test_remote_errors_match_local() {
             vec!["status", "ghost@h1"],
         ),
         (
-            "capture",
-            vec!["capture", "ghost"],
-            vec!["capture", "ghost@h1"],
+            "logs --screen",
+            vec!["logs", "ghost", "--screen"],
+            vec!["logs", "ghost@h1", "--screen"],
         ),
         (
             "send",
@@ -146,9 +143,9 @@ fn test_remote_errors_match_local() {
             vec!["keys", "ghost@h1", "hi"],
         ),
         (
-            "approve --expect",
-            vec!["approve", "worker", "--expect", "Write"],
-            vec!["approve", "worker@h1", "--expect", "Write"],
+            "respond approve --expect",
+            vec!["respond", "worker", "approve", "--expect", "Write"],
+            vec!["respond", "worker@h1", "approve", "--expect", "Write"],
         ),
     ];
     for (name, local, remote) in pairs {
@@ -161,7 +158,7 @@ fn test_remote_errors_match_local() {
         // host's own name, since h1 is this CLI's service).
         assert_eq!(
             format!("{l:#}"),
-            format!("{rem:#}").replacen("agent list --host local", "agent list", 1),
+            format!("{rem:#}").replacen("agent fleet --host local", "agent fleet", 1),
             "{name}"
         );
     }
@@ -175,11 +172,11 @@ fn test_remote_needs_bus() {
 
     for words in [
         vec!["status", "worker@h2"],
-        vec!["capture", "worker@h2"],
+        vec!["logs", "worker@h2", "--screen"],
         vec!["send", "worker@h2", "hi"],
         vec!["keys", "worker@h2", "hi"],
-        vec!["deny", "worker@h2"],
-        vec!["list", "--host", "h2"],
+        vec!["respond", "worker@h2", "deny"],
+        vec!["fleet", "--host", "h2"],
     ] {
         let (_, res) = env.run(&words);
         let err = res.expect_err("no bus");
@@ -247,11 +244,6 @@ fn test_host_names_match_ignoring_case() {
         res.is_ok() && out.starts_with("worker@dev-box-m2: waiting\n"),
         "status worker@dev-box-m2 = {out:?}, {res:?}"
     );
-    let (out, res) = env.run(&["list", "--host", "dev-box-m2"]);
-    assert!(
-        res.is_ok() && out.contains("rpc-cli-worker"),
-        "list --host dev-box-m2 = {out:?}, {res:?}"
-    );
     // Go also checks parseWaitRefs(["worker@dev-box-m2", "worker@Dev-Box-M2"])
     // is one ref on Dev-Box-M2: wait.rs's parse_wait_refs_folds_host_case.
     let (sr, remote) = spawn_target(&env.ctx, "helper", "dev-box-m2").unwrap();
@@ -282,46 +274,8 @@ fn test_send_force_refused_for_agents() {
     );
 }
 
-// Queueing isn't served over the bus: name@<this host> queues locally, and
-// another host is refused without dialing it.
-#[test]
-fn test_queue_targets() {
-    crate::require_termd!();
-    let mut env = TestEnv::setup_cli_private();
-    env.forbid_bus();
-    env.set_env("AGENT_NAME", "");
-
-    for (i, target) in ["worker", "worker@local"].iter().enumerate() {
-        let (out, res) = env.run(&["queue", target, "hi"]);
-        let want = if i == 1 {
-            "Queued for worker from user, behind 1 other message (it is waiting).\n"
-        } else {
-            "Queued for worker from user (it is waiting).\n"
-        };
-        assert!(
-            res.is_ok() && out == want,
-            "queue {target} = {out:?}, {res:?}; want {want:?}"
-        );
-    }
-    let (_, res) = env.run(&["queue", "worker@h1", "hi"]);
-    let err = format!("{:#}", res.expect_err("refused"));
-    assert!(
-        err.contains("agent send worker@h1"),
-        "queue worker@h1: err = {err}"
-    );
-    let (_, res) = env.run(&["queue", "worker@", "hi"]);
-    assert!(res.is_err(), "queue worker@: want an error");
-
-    let pending = env.store().get_pending_messages("worker", 10).unwrap();
-    assert_eq!(
-        pending.len(),
-        2,
-        "pending messages: want one per local target"
-    );
-}
-
-// The bus's list carries what export shows for the serving host's agents,
-// with resumable worked out there by resume's rules.
+// The bus's fleet op carries the serving host's agents, with resumable
+// worked out there by resume's rules.
 #[test]
 fn test_remote_list_fields() {
     crate::require_termd!();
@@ -350,7 +304,15 @@ fn test_remote_list_fields() {
         )
         .unwrap();
 
-    let agents = list_agents(&env.ctx, "h1").unwrap();
+    let fh = call_remote(&env.ctx, "h1", |c| {
+        c.fleet(
+            &agent_bus::Context::background(),
+            "h1",
+            agent_bus::FleetRequest { report: false },
+        )
+    })
+    .unwrap();
+    let agents = fh.agents;
     let w = agents.iter().find(|a| a.name == "worker").expect("worker");
     assert!(
         w.attached == Some(true)
@@ -376,32 +338,25 @@ fn test_remote_list_fields() {
 fn test_resume_rules_agree() {
     crate::require_termd!();
     let env = TestEnv::setup_cli();
-    for backend in ["claude", "agy", "aider"] {
-        for adopted in [false, true] {
-            for session in ["", "5f0c"] {
-                for status in [AGENT_STATUS_ENDED, AGENT_STATUS_IDLE] {
-                    let a = Agent {
-                        name: "x".into(),
-                        session_name: "rpc-cli-x".into(),
-                        backend: backend.into(),
-                        adopted,
-                        ..Default::default()
-                    };
-                    let refused = env
-                        .service()
-                        .resume_refusal(&a, &AgentStatus::from(status.as_str()), session)
-                        .is_err();
-                    let ok = agent_base::types::resumable(
-                        backend,
-                        adopted,
-                        session,
-                        status == AGENT_STATUS_ENDED,
-                    );
-                    assert_ne!(
-                        ok, refused,
-                        "{backend} adopted={adopted} session={session:?} {status}: resumable {ok}, refused {refused}"
-                    );
-                }
+    for backend in ["claude", "agy", "shell"] {
+        for session in ["", "5f0c"] {
+            for status in [AGENT_STATUS_ENDED, AGENT_STATUS_IDLE] {
+                let a = Agent {
+                    name: "x".into(),
+                    session_name: "rpc-cli-x".into(),
+                    backend: backend.into(),
+                    ..Default::default()
+                };
+                let refused = env
+                    .service()
+                    .resume_refusal(&a, &AgentStatus::from(status.as_str()), session)
+                    .is_err();
+                let ok =
+                    agent_base::types::resumable(backend, session, status == AGENT_STATUS_ENDED);
+                assert_ne!(
+                    ok, refused,
+                    "{backend} session={session:?} {status}: resumable {ok}, refused {refused}"
+                );
             }
         }
     }

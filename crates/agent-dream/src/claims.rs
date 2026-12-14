@@ -1183,7 +1183,7 @@ pub fn format_with_seed(leads: &Leads, seed: u64) -> String {
             };
             let _ = writeln!(
                 b,
-                "- `{}:{}`{extra} names `{}` (not live; live in project: {live}) — `agent list`",
+                "- `{}:{}`{extra} names `{}` (not live; live in project: {live}) — `agent fleet`",
                 a.path, a.line, a.agent
             );
         }

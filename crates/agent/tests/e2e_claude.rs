@@ -189,14 +189,16 @@ fn e2e_claude_hooks_drive_status_and_prompts() {
     assert_eq!(h.state("c", "_status"), "waiting");
     assert_eq!(h.state("c", "_tool"), "Bash");
     // Not that prompt: refused.
-    let o = h.run(&["approve", "c", "--expect", "Write"]);
+    let o = h.run(&["respond", "c", "approve", "--expect", "Write"]);
     assert_eq!(o.code, 1, "{o:?}");
     assert_eq!(
         o.stderr,
         "Error: agent c is waiting on \"Bash\", not \"Write\": check the new prompt with agent status c -v before answering it\n"
     );
     draw_permission_dialog(&h, "c", "Bash command");
-    let o = h.run(&["approve", "c", "--expect", "Bash"]).ok("approve");
+    let o = h
+        .run(&["respond", "c", "approve", "--expect", "Bash"])
+        .ok("respond approve");
     assert_eq!(
         o.stdout,
         "Approved c's Bash prompt (permission: Bash: ls).\n"
@@ -207,7 +209,8 @@ fn e2e_claude_hooks_drive_status_and_prompts() {
         "{}",
         o.stdout
     );
-    h.run(&["key", "agent-c", "C-c"]).ok("key C-c");
+    h.run(&["keys", "agent-c", "\x03", "--no-enter"])
+        .ok("ctrl-c");
 
     // Another, denied: Claude's turn ends, and deny says how to go on.
     let mut p = base("PermissionRequest");
@@ -216,7 +219,7 @@ fn e2e_claude_hooks_drive_status_and_prompts() {
     hook(&h, "c", p);
     assert_eq!(h.state("c", "_tool"), "Write");
     draw_permission_dialog(&h, "c", "Create file");
-    let o = h.run(&["deny", "c"]).ok("deny");
+    let o = h.run(&["respond", "c", "deny"]).ok("respond deny");
     assert_eq!(
         o.stdout,
         "Denied c's Write prompt (permission: Write: /var/tmp/x.txt).\n"
@@ -231,7 +234,8 @@ fn e2e_claude_hooks_drive_status_and_prompts() {
         "{}",
         o.stdout
     );
-    h.run(&["key", "agent-c", "C-c"]).ok("key C-c");
+    h.run(&["keys", "agent-c", "\x03", "--no-enter"])
+        .ok("ctrl-c");
 
     // A new turn; a message sent meanwhile is held, and the Stop hook hands
     // it over.
@@ -371,9 +375,9 @@ fn e2e_claude_session_end_and_resume() {
         "{}",
         o.stdout
     );
-    let o = h.run(&["list"]).ok("list");
+    let o = h.run(&["fleet", "--host", "hub", "--json"]).ok("fleet");
     assert!(
-        o.stdout.starts_with("c: ended (quit) (claude)\n"),
+        o.stdout.contains("\"name\": \"c\"") && o.stdout.contains("\"status\": \"ended\""),
         "{}",
         o.stdout
     );

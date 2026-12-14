@@ -17,7 +17,7 @@ pub enum DataLine {
         note: String,
         reachable: bool,
         folded: bool,
-        /// The host `agent manage` ran on, whose data Back up and Prune act on.
+        /// The host that assembled this view, whose data Back up and Prune act on.
         local: bool,
     },
     /// A group heading inside a host's section, with its total.

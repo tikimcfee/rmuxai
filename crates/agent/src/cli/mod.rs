@@ -5,8 +5,8 @@
 //! - Each command is a [`command::Def`]: its help text and positional-argument rule
 //!   (a [`command::Doc`] const, what cobra.Command held), its flags (a `clap::Args`
 //!   struct), and its run fn. A command in a file of its own (send.rs) names these
-//!   `DOC`, `Args`, `run` and `def`; any other command in a file uses its Go name
-//!   (approve.rs: `DENY`, `DenyArgs`, `run_deny`, `deny_def`).
+//!   `DOC`, `Args`, `run` and `def`; additional commands in a shared file use
+//!   descriptive prefixes (`respond_def`, etc.).
 //! - A run fn is `fn(&Ctx, &Args) -> anyhow::Result<()>`. Positional arguments are in
 //!   `args.args`, already checked against the Doc's rule (Go: `args []string`).
 //!   [`root::Ctx`] has the global flags, `changed()` (Go: `cmd.Flags().Changed`),
@@ -22,7 +22,7 @@
 //!   with pflag's syntax ([`flags`]). Errors keep cobra's and pflag's words.
 //! - Help is rendered in cobra's layout from the Defs and the clap flags ([`help`]).
 //!
-//! Adding a command: write its file (copy a leaf such as list.rs: a `DOC`, an `Args`
+//! Adding a command: write its file (copy a leaf such as fleet.rs: a `DOC`, an `Args`
 //! struct, `def()` and `run`), then add its module name to its group in the
 //! [`commands!`] list below. That one word declares the module and puts the command
 //! in `agent help`. A subcommand instead goes in its group's `def()`.
@@ -38,6 +38,7 @@ pub mod remote;
 pub mod remote_ops;
 pub mod root;
 
+pub mod approve;
 // Remote `agent attach name@host` / `resume --attach` over bus `stream.sock` + `g3d --fd`.
 mod attach_stream;
 // bus run's watch on the agents namespace: an agent's terminal closing records it gone.
@@ -61,8 +62,6 @@ mod bus_announce;
 // `agent bus probe`, wired under `agent bus` by its group's def().
 mod bus_probe;
 mod bus_service;
-// Temporary shim: holds 3 pub(crate) helpers imported by cli/task.rs & task_cli_test.rs
-// until lane A removes task.rs's decision code, then this file is deleted.
 // `agent dream claims`, wired under `agent dream` by its group's def().
 mod dream_claims;
 // The evidence in a dream's digest: the host's side of agent_dream::evidence.
@@ -85,10 +84,15 @@ mod dream_state;
 // under `agent dream` by its group's def().
 mod dream_steps;
 mod focus_client;
+mod handoff;
+pub mod history;
 // `agent index search` across hosts, and the bus's `index` op.
 mod index_remote;
+pub mod manage;
 mod orient;
 mod resume_all;
+pub mod revive;
+mod signals;
 mod spawn_pick;
 mod ssh;
 mod store_watch;
@@ -98,8 +102,6 @@ mod task_route;
 mod task_source;
 mod task_watch;
 
-#[cfg(test)]
-mod adopt_test;
 #[cfg(test)]
 mod bus_events_test;
 #[cfg(test)]
@@ -120,8 +122,6 @@ mod dream_claims_test;
 mod dream_state_test;
 #[cfg(test)]
 mod history_test;
-#[cfg(test)]
-mod list_test;
 #[cfg(test)]
 mod orient_test;
 #[cfg(test)]
@@ -197,20 +197,24 @@ macro_rules! commands {
 }
 
 commands! {
-    // revive and restart are new in the Rust build, like run below.
-    agents "Agents:" { spawn adopt resume revive restart handoff compact snapshot attach list cleanup sessions }
-    fleet "Fleet:" { fleet focus stage template manage dream roster index practice }
-    messages "Messages:" { send queue deliver watch }
-    status "Status and waiting:" {
-        status statuses wait approve [approve::deny_def] capture logs transcript events
-        report
-        hooks [hooks::hook_def]
+    // Visible front door: agent-facing verbs grouped cleanly into 4 sections.
+    // Essential app/hook/bus plumbing commands remain registered with `hidden: true`.
+    agents "Agents:" {
+        spawn resume restart compact attach cleanup
+        sessions
     }
-    state "State and tasks:" { state brief task }
-    jobs "Jobs:" { run }
-    bus "Machines (bus):" { bus }
-    tool "About this tool:" { config friction history skill version }
-    sessions "Low-level sessions (session names, not agent names):" { session keys key }
+    observe "Talk and observe:" {
+        fleet status send wait [approve::respond_def] logs
+        deliver events transcript report
+    }
+    tools "Tools and state:" {
+        state stage index friction task dream run
+        focus roster
+    }
+    host "Host and setup:" {
+        practice bus config version
+        hooks [hooks::hook_def] keys
+    }
 }
 
 // cobra's own hidden `completion` command (no Go file).

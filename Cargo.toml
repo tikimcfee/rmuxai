@@ -16,7 +16,6 @@ publish = false
 [workspace.dependencies]
 agent-base = { path = "crates/agent-base" }
 agent-buildinfo = { path = "crates/agent-buildinfo" }
-agent-allowcmd = { path = "crates/agent-allowcmd" }
 agent-store = { path = "crates/agent-store" }
 agent-termd = { path = "crates/agent-termd" }
 agent-claudereg = { path = "crates/agent-claudereg" }

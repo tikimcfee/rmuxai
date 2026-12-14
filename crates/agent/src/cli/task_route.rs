@@ -5,14 +5,14 @@ use std::time::Duration;
 
 use agent_base::util::sanitize_terminal;
 use agent_bus::{
-    AnswerProof, Conn, Context, OP_TASKS, RpcClient, TASK_SCHEMA_VERSION, TaskAction, TaskArtifact,
-    TaskArtifactsRequest, TaskItem, TaskListRequest, TaskReply, TaskRequest, TaskStoreInfo,
-    is_no_bus, is_unanswered, validate_host,
+    AnswerProof, Conn, Context, OP_TASKS, RpcClient, TaskAction, TaskArtifact,
+    TaskArtifactsRequest, TaskItem, TaskListRequest, TaskReply, TaskRequest, is_no_bus,
+    is_unanswered, validate_host,
 };
 use agent_service::TaskCaller;
 
 use super::bus::query_bus;
-use super::bus_identity::load_bus_settings_readonly;
+use super::bus_identity::load_bus_settings;
 use super::remote::canonical_host;
 use super::root::{Ctx, getenv};
 
@@ -89,7 +89,7 @@ pub(crate) fn local_holds_task_store(ctx: &Ctx) -> bool {
     if let Ok(info) = query_bus(ctx, LOCAL_BUS_QUERY_TIMEOUT) {
         return info.task_store;
     }
-    match load_bus_settings_readonly(ctx) {
+    match load_bus_settings(ctx) {
         Ok(Some(saved)) => {
             saved.effective_task_store() && saved.remote_ops.iter().any(|o| o == OP_TASKS)
         }
@@ -183,7 +183,7 @@ fn unrecorded_ai_session_label() -> Option<String> {
     )
 }
 
-/// Resolves the claimed actor name for general task/decision operations:
+/// Resolves the claimed actor name for general task operations:
 /// recorded agent, else unrecorded AI session label (`claude-session`, etc.),
 /// else `""` (a person).
 pub(crate) fn caller_actor(ctx: &Ctx) -> String {
@@ -441,92 +441,6 @@ pub(crate) fn call_task_op(
     call_task_op_as(ctx, store_flag, target_id, &caller_agent, action, proof)
 }
 
-/// Optional additive capability required in [`TaskStoreInfo::features`] for
-/// `action` (so additive tables never require a one-way major schema bump).
-fn action_required_feature(_action: &TaskAction) -> Option<&'static str> {
-    None
-}
-
-fn check_store_info_for_action(
-    info: &TaskStoreInfo,
-    target_host: Option<&str>,
-    action: &TaskAction,
-) -> anyhow::Result<()> {
-    let host = if info.store_host.is_empty() {
-        target_host.unwrap_or("unknown")
-    } else {
-        info.store_host.as_str()
-    };
-    // Every action needs a store at this client's schema (design S0 §3.1):
-    // an older store would misread or refuse v3 shapes.
-    if !matches!(action, TaskAction::Info) && info.schema_version < TASK_SCHEMA_VERSION {
-        anyhow::bail!("{}", agent_bus::pre_v3_store_refusal(host));
-    }
-    if let Some(feat) = action_required_feature(action)
-        && !info.features.iter().any(|f| f == feat)
-    {
-        anyhow::bail!(
-            "the store host {host} runs an older agent that does not support practice proposals (missing store feature {feat:?}): upgrade it first"
-        );
-    }
-    Ok(())
-}
-
-/// Checks that the target store host is at this client's task schema and
-/// reports any additive [`TaskStoreInfo::features`] required by `action`,
-/// asking `info` once per process (cached on `ctx`).
-pub(crate) fn ensure_store_schema_for_action(
-    ctx: &Ctx,
-    client: &RpcClient,
-    bctx: &Context,
-    target_host: Option<&str>,
-    caller_agent: &str,
-    action: &TaskAction,
-) -> anyhow::Result<()> {
-    if matches!(action, TaskAction::Info) {
-        return Ok(());
-    }
-    let cache_key = target_host.unwrap_or("").to_ascii_lowercase();
-    let cached = {
-        let cache = ctx
-            .task_store_info_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        cache.get(&cache_key).cloned()
-    };
-    let info = match cached {
-        Some(info) => info,
-        None => {
-            let info_req = TaskRequest::new(TaskAction::Info).with_from(caller_agent);
-            let reply = client.call_tasks(bctx, target_host, &info_req)?;
-            let TaskReply::Info(info) = reply else {
-                anyhow::bail!("unexpected task info reply: {reply:?}");
-            };
-            let mut cache = ctx
-                .task_store_info_cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            cache.insert(cache_key, info.clone());
-            if !info.store_host.is_empty() {
-                cache.insert(info.store_host.to_ascii_lowercase(), info.clone());
-            }
-            info
-        }
-    };
-    check_store_info_for_action(&info, target_host, action)
-}
-
-fn ensure_v2_store_for_action(
-    ctx: &Ctx,
-    client: &RpcClient,
-    bctx: &Context,
-    target_host: Option<&str>,
-    caller_agent: &str,
-    action: &TaskAction,
-) -> anyhow::Result<()> {
-    ensure_store_schema_for_action(ctx, client, bctx, target_host, caller_agent, action)
-}
-
 /// Dispatches a single-target `TaskAction` with an explicit `caller_agent`
 /// (used when a follow-up call such as a relayer's reading note must record the
 /// same resolved agent as the relayed answer).
@@ -663,14 +577,6 @@ fn call_task_op_live_routed(
         }
         let client = RpcClient::new(bus.nc.clone(), timeout);
         let target = resolve_canonical_store(ctx, &client, store_arg);
-        ensure_v2_store_for_action(
-            ctx,
-            &client,
-            bus.bus_ctx,
-            Some(&target),
-            caller_agent,
-            &action,
-        )?;
         let mut req = TaskRequest::new(action).with_from(caller_agent);
         if let Some(p) = proof {
             req = req.with_proof(p);
@@ -700,14 +606,6 @@ fn call_task_op_live_routed(
                     client.resolve_task_store_for_id(bus.bus_ctx, id, Some(&stores))
                     && !remote_store.eq_ignore_ascii_case(bus.own_host)
                 {
-                    ensure_v2_store_for_action(
-                        ctx,
-                        &client,
-                        bus.bus_ctx,
-                        Some(&remote_store),
-                        caller_agent,
-                        &action,
-                    )?;
                     let mut req = TaskRequest::new(action).with_from(caller_agent);
                     if let Some(p) = proof {
                         req = req.with_proof(p);
@@ -731,14 +629,6 @@ fn call_task_op_live_routed(
     let stores = discovered_stores_or_err_ctx(bus.nc, bus.bus_ctx)?;
     if let Some(id) = target_id {
         let target = client.resolve_task_store_for_id(bus.bus_ctx, id, Some(&stores))?;
-        ensure_v2_store_for_action(
-            ctx,
-            &client,
-            bus.bus_ctx,
-            Some(&target),
-            caller_agent,
-            &action,
-        )?;
         let mut req = TaskRequest::new(action).with_from(caller_agent);
         if let Some(p) = proof {
             req = req.with_proof(p);
@@ -747,14 +637,6 @@ fn call_task_op_live_routed(
     }
     match stores.as_slice() {
         [only] => {
-            ensure_v2_store_for_action(
-                ctx,
-                &client,
-                bus.bus_ctx,
-                Some(only),
-                caller_agent,
-                &action,
-            )?;
             let mut req = TaskRequest::new(action).with_from(caller_agent);
             if let Some(p) = proof {
                 req = req.with_proof(p);
@@ -837,7 +719,6 @@ fn call_task_op_routed(
         let client = connect_bus_for_tasks_timeout(ctx, timeout)?;
         let bctx = Context::background();
         let target = resolve_canonical_store(ctx, &client, store_arg);
-        ensure_v2_store_for_action(ctx, &client, &bctx, Some(&target), caller_agent, &action)?;
         let mut req = TaskRequest::new(action).with_from(caller_agent);
         if let Some(p) = proof {
             req = req.with_proof(p);
@@ -868,14 +749,6 @@ fn call_task_op_routed(
                 if let Ok(remote_store) = client.resolve_task_store_for_id(&bctx, id, Some(&stores))
                     && !remote_store.eq_ignore_ascii_case(local_host)
                 {
-                    ensure_v2_store_for_action(
-                        ctx,
-                        &client,
-                        &bctx,
-                        Some(&remote_store),
-                        caller_agent,
-                        &action,
-                    )?;
                     let mut req = TaskRequest::new(action).with_from(caller_agent);
                     if let Some(p) = proof {
                         req = req.with_proof(p);
@@ -893,7 +766,6 @@ fn call_task_op_routed(
     let stores = discovered_stores_or_err(&client)?;
     if let Some(id) = target_id {
         let target = client.resolve_task_store_for_id(&bctx, id, Some(&stores))?;
-        ensure_v2_store_for_action(ctx, &client, &bctx, Some(&target), caller_agent, &action)?;
         let mut req = TaskRequest::new(action).with_from(caller_agent);
         if let Some(p) = proof {
             req = req.with_proof(p);
@@ -902,7 +774,6 @@ fn call_task_op_routed(
     }
     match stores.as_slice() {
         [only] => {
-            ensure_v2_store_for_action(ctx, &client, &bctx, Some(only), caller_agent, &action)?;
             let mut req = TaskRequest::new(action).with_from(caller_agent);
             if let Some(p) = proof {
                 req = req.with_proof(p);
@@ -993,14 +864,6 @@ where
     let wire = TaskRequest::new(action).with_from(caller_agent);
     let mut all = Vec::new();
     for host in &stores {
-        ensure_v2_store_for_action(
-            ctx,
-            &client,
-            bus.bus_ctx,
-            Some(host),
-            caller_agent,
-            &wire.action,
-        )?;
         let reply = client.call_tasks(bus.bus_ctx, Some(host), &wire)?;
         let items = extract(reply)
             .map_err(|other| anyhow::anyhow!("unexpected {what} reply from {host}: {other}"))?;
@@ -1115,7 +978,6 @@ pub(crate) fn call_task_list_with_stores_live_as(
     let bctx = Context::background();
     let mut all = Vec::new();
     for host in &stores {
-        ensure_v2_store_for_action(ctx, &client, &bctx, Some(host), &caller_agent, &wire.action)?;
         match client.call_tasks(&bctx, Some(host), &wire)? {
             TaskReply::Items(items) => all.extend(items),
             other => anyhow::bail!("unexpected task list reply from {host}: {other:?}"),
@@ -1159,7 +1021,6 @@ pub(crate) fn call_task_artifacts(
     let bctx = Context::background();
     let mut all = Vec::new();
     for host in &stores {
-        ensure_v2_store_for_action(ctx, &client, &bctx, Some(host), &caller_agent, &wire.action)?;
         match client.call_tasks(&bctx, Some(host), &wire)? {
             TaskReply::Artifacts(arts) => all.extend(arts),
             other => anyhow::bail!("unexpected task artifacts reply from {host}: {other:?}"),
@@ -1194,7 +1055,6 @@ fn discovered_stores_or_err_ctx(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_bus::TaskStoreInfo;
 
     #[test]
     fn a_timeout_is_never_unreachable_and_a_write_says_it_may_have_applied() {
@@ -1275,31 +1135,5 @@ mod tests {
         for not_short in ["t", "t0", "t01", "tx", "12", "hub-t1"] {
             assert!(!is_short_task_id(not_short), "{not_short}");
         }
-    }
-
-    #[test]
-    fn v3_store_schema_gating_refuses_pre_v3_except_info() {
-        assert_eq!(TASK_SCHEMA_VERSION, 3);
-        let v3 = TaskStoreInfo {
-            store_host: "hub".into(),
-            schema_version: 3,
-            features: Vec::new(),
-            ..Default::default()
-        };
-        let task_action = TaskAction::ConfigRmSource {
-            source: "demo".into(),
-        };
-        check_store_info_for_action(&v3, Some("hub"), &task_action)
-            .expect("a task action must succeed on a v3 store");
-
-        // A pre-v3 store refuses every action but Info, with the one refusal text.
-        let v2 = TaskStoreInfo {
-            schema_version: 2,
-            ..v3
-        };
-        let err = check_store_info_for_action(&v2, Some("hub"), &task_action).unwrap_err();
-        assert_eq!(format!("{err:#}"), agent_bus::pre_v3_store_refusal("hub"));
-        check_store_info_for_action(&v2, Some("hub"), &TaskAction::Info)
-            .expect("Info is answered by any store");
     }
 }

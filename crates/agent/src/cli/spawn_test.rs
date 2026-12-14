@@ -3,7 +3,6 @@
 use agent_base::config::Config;
 use agent_bus::AgentRef;
 use agent_service::AGENT_STATUS_WAITING;
-use agent_store::{Task, Time};
 
 use super::root::Ctx;
 use super::spawn::{self, Readiness, spawn_readiness, spawn_target};
@@ -130,23 +129,6 @@ fn test_spawn_rejects_missing_or_directory_task_file() {
         "stray arg err = {err}"
     );
 
-    // Stored brief name passed positionally instead of --brief should point at --brief.
-    env.store()
-        .set_task(&Task {
-            name: "audit-auth".into(),
-            content: "check auth".into(),
-            ..Default::default()
-        })
-        .unwrap();
-    let err = format!(
-        "{:#}",
-        spawn::run(&env.ctx, &spawn_args(&["new-worker", "audit-auth"])).unwrap_err()
-    );
-    assert!(
-        err.contains("--brief audit-auth"),
-        "stored brief positional err = {err}"
-    );
-
     // A directory is not a task file.
     let dir = temp_dir("agent-cli-dir-");
     let d = dir.path().to_string_lossy().into_owned();
@@ -155,36 +137,6 @@ fn test_spawn_rejects_missing_or_directory_task_file() {
         spawn::run(&env.ctx, &spawn_args(&["new-worker", &d])).unwrap_err()
     );
     assert!(err.contains("is a directory"), "directory arg err = {err}");
-
-    // Passing both --brief (or hidden alias --task) and positional [task-file] must fail.
-    for flag in ["--brief", "--task"] {
-        let err = format!(
-            "{:#}",
-            spawn::run(
-                &env.ctx,
-                &spawn_args(&["new-worker", "stray-word", flag, "audit-auth"])
-            )
-            .unwrap_err()
-        );
-        assert!(
-            err.contains("cannot specify both --brief"),
-            "{flag} + positional arg err = {err}"
-        );
-    }
-
-    // Passing conflicting --brief and --task fails loudly.
-    let err = format!(
-        "{:#}",
-        spawn::run(
-            &env.ctx,
-            &spawn_args(&["new-worker", "--brief", "audit-auth", "--task", "other"])
-        )
-        .unwrap_err()
-    );
-    assert!(
-        err.contains("cannot specify both --brief \"audit-auth\" and --task \"other\""),
-        "conflicting --brief/--task err = {err}"
-    );
 }
 
 // Spawn left a Claude agent at its trust prompt saying only "Its status is
@@ -207,21 +159,21 @@ fn test_spawn_readiness_names_the_trust_prompt() {
             "claude",
             "trust: /srv/p",
             none,
-            "It is waiting at Claude's workspace trust prompt for /srv/p: agent approve w trusts it, or respawn with --trust-workspace.",
+            "It is waiting at Claude's workspace trust prompt for /srv/p: agent respond w approve trusts it, or respawn with --trust-workspace.",
         ),
         (
             "with a task",
             "claude",
             "trust: /srv/p",
             task,
-            "It is waiting at Claude's workspace trust prompt for /srv/p: agent approve w trusts it, or respawn with --trust-workspace. Its task waits until the folder is trusted.",
+            "It is waiting at Claude's workspace trust prompt for /srv/p: agent respond w approve trusts it, or respawn with --trust-workspace. Its task waits until the folder is trusted.",
         ),
         (
             "agy on another host",
             "agy",
             "trust: /srv/p",
             remote,
-            "It is waiting at agy's workspace trust prompt for /srv/p: agent approve w trusts it.",
+            "It is waiting at agy's workspace trust prompt for /srv/p: agent respond w approve trusts it.",
         ),
         (
             "a permission prompt",
@@ -236,7 +188,7 @@ fn test_spawn_readiness_names_the_trust_prompt() {
             "claude",
             "dialog: Teach auto mode about your environment?; Enter picks: 1. Yes",
             task,
-            "It is waiting at a dialog of Claude's (Teach auto mode about your environment?): agent deny w closes it, agent approve w picks its highlighted option. Its task is held until the dialog is gone.",
+            "It is waiting at a dialog of Claude's (Teach auto mode about your environment?): agent respond w deny closes it, agent respond w approve picks its highlighted option. Its task is held until the dialog is gone.",
         ),
         // agy's post-reboot sign-in screen (friction #64).
         (
@@ -379,43 +331,19 @@ fn test_remote_spawn() {
         a.task_file
     );
 
-    // --host, a stored task, and no AGENT_NAME: a person's spawn, no parent.
+    // --host with no AGENT_NAME: a person's spawn, no parent.
     env.set_env("AGENT_NAME", "");
-    env.store()
-        .set_task(&Task {
-            name: "build".into(),
-            content: "build it".into(),
-            source_file: "/here/only.md".into(),
-            created_at: Time::now(),
-        })
-        .unwrap();
     spawn::run(
         &env.ctx,
-        &spawn_args(&[
-            "byperson", "--host", "h1", "--brief", "build", "--cwd", &dir,
-        ]),
+        &spawn_args(&["byperson", "--host", "h1", "--cwd", &dir]),
     )
     .unwrap_or_else(|e| panic!("spawn byperson --host h1: {e:#}"));
     let out = env.take_out();
     assert!(
         out.starts_with(&format!(
-            "Spawned agent byperson@h1 (session rpc-cli-byperson, backend catty) on h1 in {dir}.\nSent it brief build.\n"
+            "Spawned agent byperson@h1 (session rpc-cli-byperson, backend catty) on h1 in {dir}.\nIt has no task yet: agent send byperson@h1 \"...\"\n"
         )),
         "spawn --host printed:\n{out}"
-    );
-
-    // Hidden --task alias on spawn still loads the stored brief identically.
-    spawn::run(
-        &env.ctx,
-        &spawn_args(&["byalias", "--host", "h1", "--task", "build", "--cwd", &dir]),
-    )
-    .unwrap_or_else(|e| panic!("spawn byalias --host h1 --task: {e:#}"));
-    let alias_out = env.take_out();
-    assert!(
-        alias_out.starts_with(&format!(
-            "Spawned agent byalias@h1 (session rpc-cli-byalias, backend catty) on h1 in {dir}.\nSent it brief build.\n"
-        )),
-        "spawn --host --task printed:\n{alias_out}"
     );
     let a = env
         .store()
@@ -424,7 +352,7 @@ fn test_remote_spawn() {
         .expect("byperson");
     assert!(
         a.spawned_by.is_empty() && a.task_file.is_empty(),
-        "byperson's record = {a:?}, want no parent and no task file (its source is a path on the caller)"
+        "byperson's record = {a:?}, want no parent and no task file"
     );
 
     // Spawn's errors come back from h1, saying it was h1.
@@ -491,36 +419,14 @@ fn test_remote_spawn_checks_its_task_as_a_local_spawn_does() {
     let mut env = setup_spawn_cli();
     env.forbid_bus();
 
-    let err = spawn::run(
-        &env.ctx,
-        &spawn_args(&[
-            "w@hub",
-            "extra.md",
-            "--brief",
-            "t1",
-            "--cwd",
-            "/var/tmp/work",
-        ]),
-    )
-    .expect_err("both");
+    env.change_cfg(|c| c.backend = "shell".into());
+    let words = vec!["sh@hub", "file.md", "--cwd", "/var/tmp/work"];
+    let err = spawn::run(&env.ctx, &spawn_args(&words)).expect_err("shell");
     assert_eq!(
         format!("{err:#}"),
-        r#"cannot specify both --brief "t1" and positional [task-file] "extra.md""#
+        r#"backend "shell" does not take an initial [task-file]; use agent send or agent keys after spawning"#,
+        "{words:?}"
     );
-
-    env.change_cfg(|c| c.backend = "shell".into());
-    for words in [
-        vec!["sh@hub", "--brief", "t1", "--cwd", "/var/tmp/work"],
-        vec!["sh@hub", "--task", "t1", "--cwd", "/var/tmp/work"],
-        vec!["sh@hub", "file.md", "--cwd", "/var/tmp/work"],
-    ] {
-        let err = spawn::run(&env.ctx, &spawn_args(&words)).expect_err("shell");
-        assert_eq!(
-            format!("{err:#}"),
-            r#"backend "shell" does not take an initial --brief or [task-file]; use agent send or agent keys after spawning"#,
-            "{words:?}"
-        );
-    }
 }
 
 // Review 5, finding 6: h1 checks a [task-file] is a file there, as a local

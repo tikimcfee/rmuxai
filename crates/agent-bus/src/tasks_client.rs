@@ -41,17 +41,15 @@ pub fn task_store_hosts_ctx(nc: &Conn, ctx: &Context) -> anyhow::Result<Vec<Stri
     Ok(hosts)
 }
 
-/// Extracts the `<origin_host>` prefix from a `<host>-t<seq>` or `<host>-d<seq>`
-/// task/decision ID (splitting from the right so hyphenated hostnames parse).
+/// Extracts the `<origin_host>` prefix from a `<host>-t<seq>` item ID
+/// (splitting from the right so hyphenated hostnames parse).
 fn id_host_prefix(id: &str) -> Option<&str> {
-    for sep in ["-t", "-d"] {
-        if let Some((host, seq)) = id.rsplit_once(sep)
-            && is_valid_name(host)
-            && !seq.is_empty()
-            && seq.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Some(host);
-        }
+    if let Some((host, seq)) = id.rsplit_once("-t")
+        && is_valid_name(host)
+        && !seq.is_empty()
+        && seq.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(host);
     }
     None
 }
@@ -138,7 +136,7 @@ impl RpcClient {
         }
     }
 
-    /// Queries whether `host` holds task or decision `id` (`OP_TASKS { action: "where" }`),
+    /// Queries whether `host` holds task `id` (`OP_TASKS { action: "where" }`),
     /// bounded by [`FLEET_TIMEOUT`].
     pub fn task_store_where(
         &self,
@@ -223,7 +221,7 @@ impl RpcClient {
                         many.join(", ")
                     ),
                     ambiguous => anyhow::bail!(
-                        "task/decision {} found on multiple stores ({}): pass --store <host> to pick one",
+                        "task {} found on multiple stores ({}): pass --store <host> to pick one",
                         quote(id),
                         ambiguous.join(", ")
                     ),

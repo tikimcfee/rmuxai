@@ -1,34 +1,32 @@
 Spawn creates a new agent in a g3d-termd session, running the backend's CLI
-(built in: claude, aider, agy, shell).
+(built in: claude, agy, shell).
 
-Initial work, if given, is sent as the agent's first message:
-  - --brief <name> : the brief's content, from the brief repository (DB)
-  - [task-file]    : a request to read that file (claude/agy: "Please read and
-                     execute the task in <file>", aider: "/read <file>")
-Without either, send the first message yourself with "agent send".
+Initial work, if given as [task-file], is sent as the agent's first message
+(claude/agy: "Please read and execute the task in <file>").
+Without it, send the first message yourself with "agent send".
 
 When an agent runs spawn (AGENT_NAME set), the new agent is recorded as its
-helper: "agent list" shows it under PARENT, and only that agent (or its own
+helper: "agent fleet" shows it under its parent, and only that agent (or its own
 parent, and so on up) or a person can clean it up. It starts in the
 directory spawn runs from, so it gets that project's permission settings
 (for Claude, its .claude/ settings on top of the user's); --skip-permissions
 bypasses them.
 
-A Claude agent reports its status, takes held messages, and has its safe
-agent commands approved through the hook Claude Code runs for every session,
-so spawn refuses one until "agent hooks install" has registered this
-binary's hook.
+A Claude agent reports its status and takes held messages through the hook
+Claude Code runs for every session, so spawn refuses one until "agent hooks
+install" has registered this binary's hook.
 
 Spawn returns once the CLI has had its startup time, and says the status it
 found the agent in: "idle" means it is ready for a message.
 
 In a folder the CLI hasn't trusted yet, Claude and agy first ask whether to
 trust it. Spawn then says so ("It is waiting at Claude's workspace trust
-prompt for <folder>: agent approve <name> trusts it, or respawn with
+prompt for <folder>: agent respond <name> approve trusts it, or respawn with
 --trust-workspace."), and the agent's status is waiting until someone
-answers: agent approve trusts the folder, agent deny declines it (the CLI
-exits). A Claude agent's first message waits for it, held rather than typed
-into the prompt, and goes in once the CLI is at its prompt.
+answers: agent respond <name> approve trusts the folder, agent respond <name>
+deny declines it (the CLI exits). A Claude agent's first message waits for it,
+held rather than typed into the prompt, and goes in once the CLI is at its
+prompt.
 --trust-workspace trusts the folder at launch instead (for agy, via
 session-only --settings trustedWorkspaces without editing settings.json; for
 Claude, by answering its prompt; trusting a folder also enables its own hooks
@@ -75,8 +73,8 @@ Subagents' sessions are never picked. Spawn says which session it picked
 --backend claude or agy, and doesn't go with --resume.
 
 --model runs the CLI on that model (its --model flag): claude ("opus",
-"claude-fable-5-1"), agy ("gemini-3.8-flash-high"; agy models lists them)
-and aider take one; other backends refuse it. The agent remembers it:
+"claude-fable-5-1") and agy ("gemini-3.8-flash-high"; agy models lists them)
+take one; other backends refuse it. The agent remembers it:
 agent resume relaunches it on the same model, and agent status -v shows it.
 A model switched inside the session (Claude's /model, which agent send
 types in as a command) lasts for that run only.
@@ -90,7 +88,7 @@ and a model that already ends in an effort is refused with --effort.
 agy runs its default model when --model names one it doesn't know, so an
 agy spawn with --model or --effort says what agy's footer shows it
 running ("agy reports running: auto · Gemini 4 Carbon · high."). Like the model, the agent remembers it: agent resume
-and agent revive relaunch at it, and agent status -v and agent fleet show
+and agent restart relaunch at it, and agent status -v and agent fleet show
 it.
 
 --pick KIND lets the roster choose instead of --backend, --model and
@@ -100,9 +98,7 @@ chose and why in a line ("Picked claude/claude-haiku-5-5@low for edit:
 tasks include edit; notes on edit: 2 good from 2 sessions; fast"), and
 spawns that. NAME@HOST (or --host) picks from that host's roster only. A
 pick on another host spawns there as NAME@HOST does, so that host's bus
-must serve spawn; if it doesn't, spawn says so. --saved NAME[@VERSION]
-spawns a pick kept with agent roster pick --save NAME, on its own host, if
-its entry is still available there. Both refuse --backend,
+must serve spawn; if it doesn't, spawn says so. It refuses --backend,
 --backend-config, --model and --effort, and when nothing in the roster can
 be picked, the refusal lists each entry's availability (as agent roster
 list shows it) and how to add one.
@@ -116,7 +112,7 @@ detach; Ctrl-\ twice detaches and the agent keeps running).
 from (a relative task file is then taken from spawn's directory).
 
 A custom backend (--backend-config <file>) is only known through that file:
-pass it again to status, wait, and watch for that agent.
+pass it again to status and wait for that agent.
 
 On another host: name@host (or --host) starts the agent on that host
 through the agent bus, as status, send and wait reach it there. That host's
@@ -126,8 +122,7 @@ refuses it.
 Paths are that host's: --cwd must be an absolute path, "~", or "~/..." there
 (expanded against that host's home directory; "~user" is refused), and without
 it the agent starts in the home directory of the user its bus runs as; a task
-file is a path there, relative to --cwd. --brief is read from this host's briefs
-and sent as the first message. --resume, --attach, --skip-permissions,
+file is a path there, relative to --cwd. --resume, --attach, --skip-permissions,
 --trust-workspace, --handoff and --backend-config only work on the agent's
 own host: run spawn there for those (so --cwd must be a directory the CLI
 already trusts there, or a person there confirms its trust prompt). An agent
@@ -138,7 +133,7 @@ clean the agent up on its host.
 
 --handoff names the agent's handoff doc, the file that says where its work
 stands: spawn stores its absolute path as the agent's state key handoff,
-and agent revive re-briefs the agent from it (without one, revive looks
+and agent restart re-briefs the agent from it (without one, restart looks
 for docs/lanes/<name>.md in the agent's directory).
 
 --task-id links the new agent to a fleet work item (agent task): once spawn
@@ -148,9 +143,7 @@ working directory is a secondary checkout (a failed spawn registers nothing).
 The agent's briefing also includes an "Assigned work" block listing that task
 plus any open, active, or blocked tasks owned by name@host, with
 their head revision and line (or a one-line note if no task store
-is reachable). --task-id works on remote spawns too. It is distinct from
---brief (and the hidden legacy --task alias), which loads a stored prompt
-snippet from agent brief. A local spawn with --task-id then lists up to three
+is reachable). --task-id works on remote spawns too. A local spawn with --task-id then lists up to three
 work items like the task from this host's index under "Seen before:" (-q
 leaves it out).
 
@@ -159,41 +152,35 @@ Usage:
 
 Examples:
   agent spawn researcher --backend claude
-  agent spawn researcher --backend claude --brief research-auth
   agent spawn builder --backend claude --task-id hub-t1
   agent spawn builder --backend claude tasks/build.md
-  agent spawn helper --backend aider
   agent spawn auto-worker --backend claude --skip-permissions
   agent spawn reviewer --backend agy --trust-workspace
   agent spawn quick --backend claude --model claude-fable-5-1
   agent spawn deep --backend claude --model claude-opus-5-5 --effort xhigh
   agent spawn fixer --pick edit tasks/fix.md
-  agent spawn reviewer --saved quick-review@2
   agent spawn lead --backend claude --resume 3f34adff --attach
   agent spawn lead --backend claude --continue
   agent spawn builder@hub --backend claude --cwd /srv/repo tasks/build.md
-  agent spawn builder --host hub --backend claude --brief build
 
 Flags:
       --attach             Open the agent's session in this terminal once it starts (durable size ownership)
-      --brief string       Reference a brief from the repository by name
   -c, --continue           Continue the session the CLI's own --continue would pick here (claude, agy): its most recent one in this directory, or --cwd's
       --cwd string         Directory the agent starts in (on another host: an absolute path, "~", or "~/..." there)
       --effort string      Reasoning effort the CLI runs at, passed as its --effort (claude, agy): low, medium, high, xhigh or max; resume keeps it (config: spawn.effort; remote spawns use the target host's config when omitted)
-      --handoff string     The agent's handoff doc, stored as its state key handoff (agent revive re-briefs it from there)
+      --handoff string     The agent's handoff doc, stored as its state key handoff (agent restart re-briefs it from there)
   -h, --help               help for spawn
       --host string        Start the agent on this host, through the agent bus (same as name@host)
-      --model string       Model the CLI runs on, passed as its --model (claude, agy, aider); resume keeps it (config: spawn.models.<backend>; remote spawns use the target host's config when omitted)
+      --model string       Model the CLI runs on, passed as its --model (claude, agy); resume keeps it (config: spawn.models.<backend>; remote spawns use the target host's config when omitted)
       --pick string        Let the roster choose backend, model, effort and host for this task kind (edit, bugfix, feature, long-horizon, review, research, design, test, kernel, chat), as agent roster pick does
       --resume string      Continue this ended Claude or agy session as the agent (an id, the start of one, or a transcript's path)
       --role string        Practice role overlay (roles/<name>.md) injected into the agent's briefing
-      --saved string       Spawn a saved pick (agent roster pick --save): NAME[@VERSION], its newest by default
       --skip-permissions   Pass --dangerously-skip-permissions to Claude or Agy (use with caution)
-      --task-id string     Link the agent to this fleet task ID (registers artifacts and includes assigned work in its briefing; distinct from --brief / legacy --task)
+      --task-id string     Link the agent to this fleet task ID (registers artifacts and includes assigned work in its briefing)
       --trust-workspace    Confirm the CLI's workspace trust prompt on launch (use with caution)
 
 Global Flags:
-      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
-      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
   -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
       --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

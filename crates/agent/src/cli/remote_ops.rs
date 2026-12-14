@@ -58,7 +58,6 @@ fn bus_handler_with_opts(
     let transcript_svc = Arc::clone(&svc);
     let cleanup_share = share.clone();
     let revive_share = share.clone();
-    let template_share = share.clone();
     let manage_share = share.clone();
     let manage_ver = host_ver.clone();
     let roster_share = share.clone();
@@ -74,7 +73,6 @@ fn bus_handler_with_opts(
         super::fleet::host_build(),
         host_ver,
     );
-    let template_svc = Arc::clone(&svc);
     let manage_data_dir = svc.data_dir();
     let restart_fn: Option<agent_service::RestartFn> = restart_ctrl.map(|ctrl| {
         let f: agent_service::RestartFn = Box::new(move |c, req| ctrl.handle(c, req));
@@ -95,9 +93,6 @@ fn bus_handler_with_opts(
             revive: Some(Box::new(move |c, req| serve_revive(&revive_share, c, req))),
             restart: restart_fn,
             fleet: Some(fleet),
-            template: Some(Box::new(move |c, req| {
-                super::template::serve_template(&template_share, &template_svc, c, req)
-            })),
             manage: Some(Box::new(move |_c, req| {
                 // Capture `(bus_instance, host_ver)` BEFORE reading SQLite so the
                 // stamped version is never newer than the snapshot contents.
@@ -307,7 +302,7 @@ pub fn run_remote_logs(
         Err(e) => {
             if is_no_responders(&e) {
                 ctx.hint(format!(
-                    "{} serves logs only if its bus allows them (agent bus status there shows what it allows; agent capture {} shows its screen)",
+                    "{} serves logs only if its bus allows them (agent bus status there shows what it allows; agent logs --screen {} shows its screen)",
                     r.host, r
                 ));
             }
@@ -316,12 +311,9 @@ pub fn run_remote_logs(
     };
     if must_scrub && !resp.scrubbed {
         anyhow::bail!(
-            "{}'s agent sent its logs unredacted (it predates redacting logs read over the bus): --scrub (and a dream's agent) can't use them until that host's agent is updated",
+            "{}'s agent sent unredacted logs while --scrub was required",
             r.host
         );
-    }
-    if let Some(notice) = asked.older_host(r, &resp)? {
-        ctx.notice(notice);
     }
     if resp.truncated > 0 {
         ctx.notice(cut_notice(r, &asked, &resp));
@@ -335,10 +327,6 @@ pub fn run_remote_logs(
 /// Which of logs' parts flags a request over the bus asked for.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LogsAsked {
-    /// --talk.
-    pub talk: bool,
-    /// --grep, --since or --start: they pick which events count.
-    pub filters: bool,
     /// --start: a page, cut from its end to fit.
     pub start: bool,
 }
@@ -346,39 +334,15 @@ pub struct LogsAsked {
 impl LogsAsked {
     pub fn of(req: &LogsRequest) -> Self {
         LogsAsked {
-            talk: req.talk,
-            filters: !req.grep.is_empty() || !req.since.is_empty() || req.start > 0,
             start: req.start > 0,
         }
-    }
-
-    /// What to say of a reply from a host that didn't read the parts flags
-    /// (its agent predates them): its output is the last --lines events,
-    /// unfiltered. Asked to filter (--grep, --since, --start), that is an
-    /// error, so a script never takes them for matches, as --scrub refuses
-    /// an unscrubbed reply; asked only --talk, a notice.
-    pub fn older_host(&self, r: &AgentRef, resp: &LogsResponse) -> anyhow::Result<Option<String>> {
-        if resp.parts || !(self.talk || self.filters) {
-            return Ok(None);
-        }
-        if self.filters {
-            anyhow::bail!(
-                "{}'s agent predates reading --grep, --since and --start over the bus: it sent {}'s last --lines events unfiltered, which aren't what was asked for (update that host's agent, or run agent logs there)",
-                r.host,
-                r
-            );
-        }
-        Ok(Some(format!(
-            "{}'s agent predates reading --talk over the bus: it printed {}'s last --lines events whole (update that host's agent, or run agent logs there).",
-            r.host, r
-        )))
     }
 }
 
 /// What a cut reply's notice says: which end was left out, and which
 /// events (`#N`) the output holds when the host says.
 pub fn cut_notice(r: &AgentRef, asked: &LogsAsked, resp: &LogsResponse) -> String {
-    let end = if asked.start && resp.parts {
+    let end = if asked.start {
         "the newest"
     } else {
         "the oldest"
@@ -417,7 +381,7 @@ fn serve_resume(
     super::resume::resume_agent(&share.quiet_ctx(), c, &req.agent, false, false)
 }
 
-/// Answers another host's `agent revive name@host` (`OP_REVIVE`).
+/// Answers another host's `OP_REVIVE` request.
 fn serve_revive(
     share: &CtxShare,
     c: &Context,
@@ -435,45 +399,6 @@ fn serve_revive(
         req.revived_by.trim(),
         false,
     )
-}
-
-/// Revives `r.name` on `r.host` through the agent bus (`OP_REVIVE`).
-pub fn run_remote_revive(
-    ctx: &Ctx,
-    r: &AgentRef,
-    handoff: &str,
-    no_brief: bool,
-) -> anyhow::Result<ReviveResponse> {
-    let mut req = ReviveRequest {
-        agent: r.name.clone(),
-        handoff: handoff.trim().to_string(),
-        no_brief,
-        revived_by: String::new(),
-    };
-    let me = ctx.caller_agent();
-    if !me.is_empty() {
-        req.revived_by = AgentRef {
-            name: me,
-            host: ctx.cfg().host.clone(),
-        }
-        .to_string();
-    }
-    let res = call_remote(ctx, &r.host, |c| c.revive(&Context::background(), r, req));
-    match res {
-        Ok(resp) => Ok(resp),
-        Err(e) if e.chain().any(|c| c.downcast_ref::<RemoteError>().is_some()) => {
-            Err(e.context(format!("{} couldn't revive {}", r.host, r.name)))
-        }
-        Err(e) => {
-            if is_no_responders(&e) {
-                ctx.hint(format!(
-                    "{} serves revive to other hosts unless its bus's --remote-ops leaves revive out (agent bus status there shows what it allows)",
-                    r.host
-                ));
-            }
-            Err(e)
-        }
-    }
 }
 
 /// Answers another host's agent cleanup name@host: this host's own cleanup
@@ -516,7 +441,7 @@ pub fn run_remote_cleanup(ctx: &Ctx, r: &AgentRef) -> anyhow::Result<bool> {
         Err(e) => {
             if is_no_responders(&e) {
                 ctx.hint(format!(
-                    "{} serves cleanup to other hosts unless its bus's --remote-ops leaves cleanup out, or its agent predates it (agent bus status there shows what it allows)",
+                    "{} serves cleanup to other hosts unless its bus's --remote-ops leaves cleanup out (agent bus status there shows what it allows)",
                     r.host
                 ));
             }
@@ -581,7 +506,7 @@ pub fn run_remote_resume(
         let ns = if !resp.namespace.is_empty() {
             resp.namespace
         } else {
-            resolve_remote_namespace(ctx, r)
+            agent_termd::DEFAULT_NAMESPACE.to_string()
         };
         return super::attach_stream::attach_remote_session(
             ctx,
@@ -595,19 +520,26 @@ pub fn run_remote_resume(
     Ok(())
 }
 
-/// Resolves an agent's termd namespace via `list_host` when an older peer's
-/// `ResumeResponse` omitted `namespace`, defaulting to `"agents"`.
-fn resolve_remote_namespace(ctx: &Ctx, r: &AgentRef) -> String {
-    call_remote(ctx, &r.host, |c| {
-        c.list_host(&Context::background(), &r.host)
-    })
-    .ok()
-    .and_then(|list| {
-        list.agents
-            .into_iter()
-            .find(|a| a.name == r.name)
-            .map(|a| a.namespace)
-    })
-    .filter(|ns| !ns.is_empty())
-    .unwrap_or_else(|| agent_termd::DEFAULT_NAMESPACE.to_string())
+/// Recursively finds an agent by name in a `FleetHost` tree.
+pub(crate) fn find_fleet_agent<'a>(
+    agents: &'a [agent_bus::FleetAgent],
+    name: &str,
+) -> Option<&'a agent_bus::FleetAgent> {
+    for a in agents {
+        if a.name == name {
+            return Some(a);
+        }
+        if let Some(found) = find_fleet_agent(&a.children, name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// Recursively counts agents in a `FleetHost` tree.
+pub(crate) fn count_fleet_agents(agents: &[agent_bus::FleetAgent]) -> usize {
+    agents
+        .iter()
+        .map(|a| 1 + count_fleet_agents(&a.children))
+        .sum()
 }

@@ -215,44 +215,6 @@ fn test_send_to_missing_agent() {
     );
 }
 
-// TestQueue_MessageQueuing tests queuing a message for delivery.
-#[test]
-fn test_queue_message_queuing() {
-    require_termd!();
-    let env = setup_test_env();
-    spawn(&env, "test-queue-receiver", "claude");
-
-    env.service
-        .queue(
-            "sender-agent",
-            "test-queue-receiver",
-            "queued message content",
-        )
-        .unwrap();
-
-    let messages = env
-        .store
-        .get_pending_messages("test-queue-receiver", 10)
-        .unwrap();
-    assert_eq!(messages.len(), 1);
-    assert_eq!(messages[0].content, "queued message content");
-}
-
-// TestQueue_InvalidReceiver tests queuing to a non-existent receiver.
-#[test]
-fn test_queue_invalid_receiver() {
-    require_termd!();
-    let env = setup_test_env();
-    let err = env
-        .service
-        .queue("sender", "nonexistent-receiver", "message")
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("not found"),
-        "expected 'not found' error, got: {err:#}"
-    );
-}
-
 // TestCapture_Output tests capturing output from an agent's session.
 #[test]
 fn test_capture_output() {
@@ -429,8 +391,15 @@ fn test_cleanup_cleans_messages() {
     require_termd!();
     let env = setup_test_env();
     spawn(&env, "test-cleanup-messages", "claude");
-    env.service
-        .queue("sender", "test-cleanup-messages", "test message")
+    env.store
+        .create_message(&mut agent_store::Message {
+            sender_id: "sender".into(),
+            receiver_id: "test-cleanup-messages".into(),
+            content: "test message".into(),
+            status: agent_store::MESSAGE_STATUS_PENDING,
+            created_at: agent_store::Time::now(),
+            ..Default::default()
+        })
         .unwrap();
     assert_eq!(
         env.store

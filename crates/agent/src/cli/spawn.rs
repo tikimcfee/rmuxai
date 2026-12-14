@@ -20,7 +20,6 @@ use super::logs::abs_path;
 use super::remote::{call_remote, canonical_host, is_remote_host, parse_target};
 use super::root::Ctx;
 use super::spawn_pick;
-use super::brief::get_brief;
 use super::task_brief::{
     build_spawn_assigned_work, register_spawn_artifacts, validate_task_id_arg,
 };
@@ -33,36 +32,34 @@ pub const DOC: Doc = Doc {
     use_line: "spawn <name>[@host] [task-file]",
     short: "Start a new agent in its own g3d-termd session",
     long: r#"Spawn creates a new agent in a g3d-termd session, running the backend's CLI
-(built in: claude, aider, agy, shell).
+(built in: claude, agy, shell).
 
-Initial work, if given, is sent as the agent's first message:
-  - --brief <name> : the brief's content, from the brief repository (DB)
-  - [task-file]    : a request to read that file (claude/agy: "Please read and
-                     execute the task in <file>", aider: "/read <file>")
-Without either, send the first message yourself with "agent send".
+Initial work, if given as [task-file], is sent as the agent's first message
+(claude/agy: "Please read and execute the task in <file>").
+Without it, send the first message yourself with "agent send".
 
 When an agent runs spawn (AGENT_NAME set), the new agent is recorded as its
-helper: "agent list" shows it under PARENT, and only that agent (or its own
+helper: "agent fleet" shows it under its parent, and only that agent (or its own
 parent, and so on up) or a person can clean it up. It starts in the
 directory spawn runs from, so it gets that project's permission settings
 (for Claude, its .claude/ settings on top of the user's); --skip-permissions
 bypasses them.
 
-A Claude agent reports its status, takes held messages, and has its safe
-agent commands approved through the hook Claude Code runs for every session,
-so spawn refuses one until "agent hooks install" has registered this
-binary's hook.
+A Claude agent reports its status and takes held messages through the hook
+Claude Code runs for every session, so spawn refuses one until "agent hooks
+install" has registered this binary's hook.
 
 Spawn returns once the CLI has had its startup time, and says the status it
 found the agent in: "idle" means it is ready for a message.
 
 In a folder the CLI hasn't trusted yet, Claude and agy first ask whether to
 trust it. Spawn then says so ("It is waiting at Claude's workspace trust
-prompt for <folder>: agent approve <name> trusts it, or respawn with
+prompt for <folder>: agent respond <name> approve trusts it, or respawn with
 --trust-workspace."), and the agent's status is waiting until someone
-answers: agent approve trusts the folder, agent deny declines it (the CLI
-exits). A Claude agent's first message waits for it, held rather than typed
-into the prompt, and goes in once the CLI is at its prompt.
+answers: agent respond <name> approve trusts the folder, agent respond <name>
+deny declines it (the CLI exits). A Claude agent's first message waits for it,
+held rather than typed into the prompt, and goes in once the CLI is at its
+prompt.
 --trust-workspace trusts the folder at launch instead (for agy, via
 session-only --settings trustedWorkspaces without editing settings.json; for
 Claude, by answering its prompt; trusting a folder also enables its own hooks
@@ -109,8 +106,8 @@ Subagents' sessions are never picked. Spawn says which session it picked
 --backend claude or agy, and doesn't go with --resume.
 
 --model runs the CLI on that model (its --model flag): claude ("opus",
-"claude-fable-5-1"), agy ("gemini-3.8-flash-high"; agy models lists them)
-and aider take one; other backends refuse it. The agent remembers it:
+"claude-fable-5-1") and agy ("gemini-3.8-flash-high"; agy models lists them)
+take one; other backends refuse it. The agent remembers it:
 agent resume relaunches it on the same model, and agent status -v shows it.
 A model switched inside the session (Claude's /model, which agent send
 types in as a command) lasts for that run only.
@@ -124,7 +121,7 @@ and a model that already ends in an effort is refused with --effort.
 agy runs its default model when --model names one it doesn't know, so an
 agy spawn with --model or --effort says what agy's footer shows it
 running ("agy reports running: auto · Gemini 4 Carbon · high."). Like the model, the agent remembers it: agent resume
-and agent revive relaunch at it, and agent status -v and agent fleet show
+and agent restart relaunch at it, and agent status -v and agent fleet show
 it.
 
 --pick KIND lets the roster choose instead of --backend, --model and
@@ -134,9 +131,7 @@ chose and why in a line ("Picked claude/claude-haiku-5-5@low for edit:
 tasks include edit; notes on edit: 2 good from 2 sessions; fast"), and
 spawns that. NAME@HOST (or --host) picks from that host's roster only. A
 pick on another host spawns there as NAME@HOST does, so that host's bus
-must serve spawn; if it doesn't, spawn says so. --saved NAME[@VERSION]
-spawns a pick kept with agent roster pick --save NAME, on its own host, if
-its entry is still available there. Both refuse --backend,
+must serve spawn; if it doesn't, spawn says so. It refuses --backend,
 --backend-config, --model and --effort, and when nothing in the roster can
 be picked, the refusal lists each entry's availability (as agent roster
 list shows it) and how to add one.
@@ -150,7 +145,7 @@ detach; Ctrl-\ twice detaches and the agent keeps running).
 from (a relative task file is then taken from spawn's directory).
 
 A custom backend (--backend-config <file>) is only known through that file:
-pass it again to status, wait, and watch for that agent.
+pass it again to status and wait for that agent.
 
 On another host: name@host (or --host) starts the agent on that host
 through the agent bus, as status, send and wait reach it there. That host's
@@ -160,8 +155,7 @@ refuses it.
 Paths are that host's: --cwd must be an absolute path, "~", or "~/..." there
 (expanded against that host's home directory; "~user" is refused), and without
 it the agent starts in the home directory of the user its bus runs as; a task
-file is a path there, relative to --cwd. --brief is read from this host's briefs
-and sent as the first message. --resume, --attach, --skip-permissions,
+file is a path there, relative to --cwd. --resume, --attach, --skip-permissions,
 --trust-workspace, --handoff and --backend-config only work on the agent's
 own host: run spawn there for those (so --cwd must be a directory the CLI
 already trusts there, or a person there confirms its trust prompt). An agent
@@ -172,7 +166,7 @@ clean the agent up on its host.
 
 --handoff names the agent's handoff doc, the file that says where its work
 stands: spawn stores its absolute path as the agent's state key handoff,
-and agent revive re-briefs the agent from it (without one, revive looks
+and agent restart re-briefs the agent from it (without one, restart looks
 for docs/lanes/<name>.md in the agent's directory).
 
 --task-id links the new agent to a fleet work item (agent task): once spawn
@@ -182,26 +176,20 @@ working directory is a secondary checkout (a failed spawn registers nothing).
 The agent's briefing also includes an "Assigned work" block listing that task
 plus any open, active, or blocked tasks owned by name@host, with
 their head revision and line (or a one-line note if no task store
-is reachable). --task-id works on remote spawns too. It is distinct from
---brief (and the hidden legacy --task alias), which loads a stored prompt
-snippet from agent brief. A local spawn with --task-id then lists up to three
+is reachable). --task-id works on remote spawns too. A local spawn with --task-id then lists up to three
 work items like the task from this host's index under "Seen before:" (-q
 leaves it out)."#,
     example: r#"  agent spawn researcher --backend claude
-  agent spawn researcher --backend claude --brief research-auth
   agent spawn builder --backend claude --task-id hub-t1
   agent spawn builder --backend claude tasks/build.md
-  agent spawn helper --backend aider
   agent spawn auto-worker --backend claude --skip-permissions
   agent spawn reviewer --backend agy --trust-workspace
   agent spawn quick --backend claude --model claude-fable-5-1
   agent spawn deep --backend claude --model claude-opus-5-5 --effort xhigh
   agent spawn fixer --pick edit tasks/fix.md
-  agent spawn reviewer --saved quick-review@2
   agent spawn lead --backend claude --resume 3f34adff --attach
   agent spawn lead --backend claude --continue
-  agent spawn builder@hub --backend claude --cwd /srv/repo tasks/build.md
-  agent spawn builder --host hub --backend claude --brief build"#,
+  agent spawn builder@hub --backend claude --cwd /srv/repo tasks/build.md"#,
     args: ArgRule::Range(1, 2),
     ..Doc::DEFAULT
 };
@@ -214,13 +202,6 @@ pub struct Args {
         help = "Open the agent's session in this terminal once it starts (durable size ownership)"
     )]
     pub attach: bool,
-    #[arg(
-        long = "brief",
-        value_name = "string",
-        default_value = "",
-        help = "Reference a brief from the repository by name",
-    )]
-    pub brief: String,
     #[arg(
         long = "continue",
         short = 'c',
@@ -246,7 +227,7 @@ pub struct Args {
         long = "handoff",
         value_name = "string",
         default_value = "",
-        help = "The agent's handoff doc, stored as its state key handoff (agent revive re-briefs it from there)",
+        help = "The agent's handoff doc, stored as its state key handoff (agent restart re-briefs it from there)",
     )]
     pub handoff: String,
     #[arg(
@@ -260,7 +241,7 @@ pub struct Args {
         long = "model",
         value_name = "string",
         default_value = "",
-        help = "Model the CLI runs on, passed as its --model (claude, agy, aider); resume keeps it (config: spawn.models.<backend>; remote spawns use the target host's config when omitted)",
+        help = "Model the CLI runs on, passed as its --model (claude, agy); resume keeps it (config: spawn.models.<backend>; remote spawns use the target host's config when omitted)",
     )]
     pub model: String,
     // The help names TASK_KINDS (a test checks).
@@ -286,31 +267,15 @@ pub struct Args {
     )]
     pub role: String,
     #[arg(
-        long = "saved",
-        value_name = "string",
-        default_value = "",
-        help = "Spawn a saved pick (agent roster pick --save): NAME[@VERSION], its newest by default",
-    )]
-    pub saved: String,
-    #[arg(
         long = "skip-permissions",
         help = "Pass --dangerously-skip-permissions to Claude or Agy (use with caution)",
     )]
     pub skip_permissions: bool,
-    // TODO(task-cli): remove hidden --task alias after one release (replaced by --brief).
-    #[arg(
-        long = "task",
-        value_name = "string",
-        default_value = "",
-        hide = true,
-        help = "Deprecated alias for --brief",
-    )]
-    pub task: String,
     #[arg(
         long = "task-id",
         value_name = "string",
         default_value = "",
-        help = "Link the agent to this fleet task ID (registers artifacts and includes assigned work in its briefing; distinct from --brief / legacy --task)",
+        help = "Link the agent to this fleet task ID (registers artifacts and includes assigned work in its briefing)",
     )]
     pub task_id: String,
     #[arg(
@@ -332,35 +297,25 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         return spawn_as(ctx, args, &ctx.cfg().backend, None);
     };
     ctx.write_out(&c.said)?;
-    let pick_source = if !args.pick.trim().is_empty() {
-        "--pick"
-    } else {
-        "--saved"
-    };
     let (r, _) = spawn_target(ctx, &args.args[0], &args.host)?;
     let mut picked = Args {
         model: c.model.clone(),
         effort: c.effort.clone(),
         host: if c.remote { c.host.clone() } else { String::new() },
         pick: String::new(),
-        saved: String::new(),
         ..args.clone()
     };
     picked.args[0] = r.name.clone();
-    let res = spawn_as(ctx, &picked, &c.backend, Some(pick_source));
+    let res = spawn_as(ctx, &picked, &c.backend, Some("--pick"));
     if c.remote {
         // Another host starts it only if its bus serves spawn to this one.
         let local = ctx.cfg().host.clone();
         return res.map_err(|e| {
             e.context(format!(
-                "the pick runs on {host}, so {host} was asked to spawn {name} and didn't: a host starts agents for others unless its bus's --remote-ops leaves spawn out (agent bus status there shows its list); agent spawn {name}@{local} {flag} picks from this host only",
+                "the pick runs on {host}, so {host} was asked to spawn {name} and didn't: a host starts agents for others unless its bus's --remote-ops leaves spawn out (agent bus status there shows its list); agent spawn {name}@{local} --pick {kind} picks from this host only",
                 host = c.host,
                 name = r.name,
-                flag = if args.pick.trim().is_empty() {
-                    "--pick KIND".to_string()
-                } else {
-                    format!("--pick {}", args.pick.trim())
-                },
+                kind = args.pick.trim(),
             ))
         });
     }
@@ -368,9 +323,8 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
 }
 
 /// Spawns as args say, on backend (the --backend flag's, or the one --pick
-/// or --saved chose). `pick_source` is `Some("--pick")` / `Some("--saved")`
-/// when the roster chose the backend, model and effort (so local config
-/// `spawn.*` defaults do not layer on top).
+/// chose). `pick_source` is `Some("--pick")` when the roster chose the backend,
+/// model and effort (so local config `spawn.*` defaults do not layer on top).
 fn spawn_as(
     ctx: &Ctx,
     args: &Args,
@@ -383,7 +337,7 @@ fn spawn_as(
     }
     let name = r.name;
     let mut task_file = String::new();
-    let mut task_content = String::new();
+    let task_content = String::new();
     let backend = backend.to_string();
     // Checked before anything starts; stored once the agent's record is.
     let handoff_doc = if args.handoff.is_empty() {
@@ -392,19 +346,10 @@ fn spawn_as(
         handoff_file(&args.handoff)?
     };
 
-    let brief_name = resolve_brief_flag(args)?;
     let task_id = validate_task_id_arg(&args.task_id)?;
-    check_task_args(&backend, brief_name, args.args.get(1))?;
-    if !brief_name.is_empty() {
-        // Fetch brief from DB
-        let brief = get_brief(ctx, brief_name)?;
-        task_content = brief.content;
-        // Use source file if available for reference
-        if !brief.source_file.is_empty() {
-            task_file = brief.source_file;
-        }
-    } else if args.args.len() > 1 {
-        check_task_file(ctx, &name, &args.args[1])?;
+    check_task_args(&backend, args.args.get(1))?;
+    if args.args.len() > 1 {
+        check_task_file(&name, &args.args[1])?;
         task_file = args.args[1].clone();
     }
 
@@ -570,7 +515,7 @@ fn spawn_as(
     } else {
         format!("in {cwd}")
     };
-    let mut out = spawn_summary(&agent, &where_, brief_name, &task_file, &resume);
+    let mut out = spawn_summary(&agent, &where_, &task_file, &resume);
     out += &runs_on_with_sources(
         &effective_model,
         model_source,
@@ -612,7 +557,7 @@ fn spawn_as(
     }
     if !handoff_doc.is_empty() {
         out += &format!(
-            "Its handoff doc is {handoff_doc} (state key handoff; agent revive re-briefs it from there).\n"
+            "Its handoff doc is {handoff_doc} (state key handoff; agent restart re-briefs it from there).\n"
         );
     }
     let mut sign_in_needed: Option<String> = None;
@@ -626,7 +571,7 @@ fn spawn_as(
             &info.status,
             &info.detail,
             Readiness {
-                task: !brief_name.is_empty() || !task_file.is_empty(),
+                task: !task_file.is_empty(),
                 remote: false,
             },
         );
@@ -796,38 +741,12 @@ pub(crate) fn exec_control_spawn(
     })
 }
 
-/// Resolves `--brief` and its hidden one-release alias `--task`.
-fn resolve_brief_flag(args: &Args) -> anyhow::Result<&str> {
-    if !args.brief.is_empty() && !args.task.is_empty() && args.brief != args.task {
+/// Refuses a positional [task-file] for the shell backend, whose agent would
+/// take a task message as commands.
+fn check_task_args(backend: &str, task_file: Option<&String>) -> anyhow::Result<()> {
+    if backend == "shell" && task_file.is_some() {
         anyhow::bail!(
-            "cannot specify both --brief {} and --task {}",
-            quote(&args.brief),
-            quote(&args.task)
-        );
-    }
-    if !args.brief.is_empty() {
-        Ok(&args.brief)
-    } else {
-        Ok(&args.task)
-    }
-}
-
-/// Refuses --brief (or its hidden --task alias) with a positional [task-file],
-/// and either for the shell backend, whose agent would take a brief as commands.
-fn check_task_args(backend: &str, brief: &str, task_file: Option<&String>) -> anyhow::Result<()> {
-    // Only one of --brief or positional [task-file] may be passed.
-    if let Some(file) = task_file
-        && !brief.is_empty()
-    {
-        anyhow::bail!(
-            "cannot specify both --brief {} and positional [task-file] {}",
-            quote(brief),
-            quote(file)
-        );
-    }
-    if backend == "shell" && (!brief.is_empty() || task_file.is_some()) {
-        anyhow::bail!(
-            "backend \"shell\" does not take an initial --brief or [task-file]; use agent send or agent keys after spawning"
+            "backend \"shell\" does not take an initial [task-file]; use agent send or agent keys after spawning"
         );
     }
     Ok(())
@@ -854,18 +773,9 @@ fn check_chdir(dir: &str) -> std::io::Result<()> {
 /// Ensures a positional [task-file] argument is an existing file, rather than
 /// a stray word or stored task name that would otherwise be sent to the agent
 /// as "Please read and execute the task in <arg>" (Go: checkTaskFile).
-fn check_task_file(ctx: &Ctx, agent_name: &str, path: &str) -> anyhow::Result<()> {
+fn check_task_file(agent_name: &str, path: &str) -> anyhow::Result<()> {
     match std::fs::metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Ok(store) = ctx.store()
-                && let Ok(Some(_)) = store.get_task(path)
-            {
-                anyhow::bail!(
-                    "task file {} not found ({} is a stored brief: pass --brief {path} instead)",
-                    quote(path),
-                    quote(path)
-                );
-            }
             anyhow::bail!(
                 "task file {} not found (omit [task-file] to spawn {agent_name} with no initial task)",
                 quote(path)
@@ -926,13 +836,8 @@ fn run_remote_spawn(
     rest: &[String],
     pick_source: Option<&str>,
 ) -> anyhow::Result<()> {
-    // The local spawn's checks on the task, which hold whatever host the
-    // agent starts on. (The Go skips them for another host: a [task-file]
-    // beside --task went unsent, and a shell agent got --task typed in as
-    // commands.) That the file is there is checked there.
-    let brief_name = resolve_brief_flag(args)?;
     let task_id = validate_task_id_arg(&args.task_id)?;
-    check_task_args(backend, brief_name, rest.first())?;
+    check_task_args(backend, rest.first())?;
     for (set, flag) in [
         (!args.resume.is_empty(), "--resume"),
         (args.continue_, "--continue"),
@@ -969,7 +874,7 @@ fn run_remote_spawn(
         effort: (!args.effort.is_empty()).then(|| args.effort.clone()),
         cwd: (!args.cwd.is_empty()).then(|| args.cwd.clone()),
         task_id: (!task_id.is_empty()).then(|| task_id.clone()),
-        message: (!brief_name.is_empty()).then(|| brief_name.to_string()),
+        message: None,
     };
     agent_wire::validate_spawn(&wire_check).map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut req = SpawnRequest {
@@ -988,10 +893,7 @@ fn run_remote_spawn(
         }
         .to_string();
     }
-    if !brief_name.is_empty() {
-        let brief = get_brief(ctx, brief_name)?;
-        req.task_content = brief.content; // its source file, if any, is a path here
-    } else if let Some(f) = rest.first() {
+    if let Some(f) = rest.first() {
         req.task_file = f.clone();
     }
 
@@ -1021,7 +923,6 @@ fn run_remote_spawn(
     let mut out = spawn_summary(
         &agent,
         &format!("on {} in {}", r.host, resp.cwd),
-        brief_name,
         &resp.task_file,
         "",
     );
@@ -1062,63 +963,42 @@ fn run_remote_spawn(
         caller_effort_src.to_string()
     };
     out += &runs_on_with_sources(&resp.model, &model_src, &resp.effort, &effort_src);
-    // A host that predates --model or --effort ignores it.
-    if resp.model.is_empty() && !args.model.is_empty() {
-        out += &format!(
-            "{} didn't take --model (its agent predates it): {r} runs on its CLI's default model.\n",
-            r.host
-        );
-    }
-    if resp.effort.is_empty() && !args.effort.is_empty() {
-        out += &format!(
-            "{} didn't take --effort (its agent predates it): {r} runs at its CLI's default effort.\n",
-            r.host
-        );
-    }
-    if !task_id.is_empty() {
-        if resp.task_item.is_empty() {
-            out += &format!(
-                "{} didn't take --task-id (its agent predates it): no task artifacts were registered or briefed there.\n",
-                r.host
-            );
-        } else {
-            match resp.task_status {
-                SpawnTaskStatus::Registered => {
-                    if resp.task_artifacts.is_empty() {
-                        out += &format!("Linked to task {}.\n", resp.task_item);
-                    } else {
-                        let kinds: Vec<&str> =
-                            resp.task_artifacts.iter().map(|k| k.as_str()).collect();
-                        out += &format!(
-                            "Linked to task {} (registered artifacts: {}).\n",
-                            resp.task_item,
-                            kinds.join(", ")
-                        );
-                    }
-                    if !resp.task_warning.is_empty() {
-                        out += &format!("Note: {}.\n", resp.task_warning);
-                    }
-                }
-                SpawnTaskStatus::StoreUnreachable => {
+    if !task_id.is_empty() && !resp.task_item.is_empty() {
+        match resp.task_status {
+            SpawnTaskStatus::Registered => {
+                if resp.task_artifacts.is_empty() {
+                    out += &format!("Linked to task {}.\n", resp.task_item);
+                } else {
+                    let kinds: Vec<&str> = resp.task_artifacts.iter().map(|k| k.as_str()).collect();
                     out += &format!(
-                        "No task store was reachable from {}, so artifacts were not registered on {}.\n",
-                        r.host, resp.task_item
+                        "Linked to task {} (registered artifacts: {}).\n",
+                        resp.task_item,
+                        kinds.join(", ")
                     );
                 }
-                SpawnTaskStatus::Error => {
-                    let detail = if resp.task_error.is_empty() {
-                        "unknown error".to_string()
-                    } else {
-                        resp.task_error.clone()
-                    };
-                    ctx.hint(format!(
-                        "{r} spawned, but registering artifacts on task {} failed: {detail}",
-                        resp.task_item
-                    ));
+                if !resp.task_warning.is_empty() {
+                    out += &format!("Note: {}.\n", resp.task_warning);
                 }
-                SpawnTaskStatus::None => {
-                    out += &format!("Linked to task {}.\n", resp.task_item);
-                }
+            }
+            SpawnTaskStatus::StoreUnreachable => {
+                out += &format!(
+                    "No task store was reachable from {}, so artifacts were not registered on {}.\n",
+                    r.host, resp.task_item
+                );
+            }
+            SpawnTaskStatus::Error => {
+                let detail = if resp.task_error.is_empty() {
+                    "unknown error".to_string()
+                } else {
+                    resp.task_error.clone()
+                };
+                ctx.hint(format!(
+                    "{r} spawned, but registering artifacts on task {} failed: {detail}",
+                    resp.task_item
+                ));
+            }
+            SpawnTaskStatus::None => {
+                out += &format!("Linked to task {}.\n", resp.task_item);
             }
         }
     }
@@ -1126,7 +1006,7 @@ fn run_remote_spawn(
         let screen = call_remote(ctx, &r.host, |c| c.capture(&Context::background(), r, 0));
         out += &agy_reports(&r.to_string(), screen.ok().as_deref());
     }
-    out += &remote_spawn_readiness(r, &resp, !brief_name.is_empty() || !resp.task_file.is_empty());
+    out += &remote_spawn_readiness(r, &resp, !resp.task_file.is_empty());
     out.push('\n');
     ctx.write_out(&out)?;
     let status = AgentStatus::from(resp.status.as_str());
@@ -1149,7 +1029,7 @@ pub fn runs_on(model: &str, effort: &str) -> String {
 }
 
 /// Says the model and effort the agent runs on together with where each came
-/// from (`"--model"`, `"--effort"`, `"--pick"`, `"--saved"`, `"config"`,
+/// from (`"--model"`, `"--effort"`, `"--pick"`, `"config"`,
 /// `"<host> config"`), or `""` if neither was set.
 pub fn runs_on_with_sources(
     model: &str,
@@ -1184,7 +1064,7 @@ pub fn agy_reports(name: &str, screen: Option<&str>) -> String {
     match screen.and_then(agent_backend::namedagents::agy_footer_model) {
         Some(m) => format!("agy reports running: {m}.\n"),
         None => format!(
-            "agy hasn't shown the model it runs yet: its footer will (agent capture {name}).\n"
+            "agy hasn't shown the model it runs yet: its footer will (agent logs {name} --screen).\n"
         ),
     }
 }
@@ -1194,7 +1074,7 @@ pub fn agy_reports(name: &str, screen: Option<&str>) -> String {
 fn remote_spawn_readiness(r: &AgentRef, resp: &SpawnResponse, task: bool) -> String {
     let status = AgentStatus::from(resp.status.as_str());
     if status == AGENT_STATUS_ENDED {
-        return format!("Its session has already ended: agent capture {r} shows its screen.");
+        return format!("Its session has already ended: agent logs {r} --screen shows its screen.");
     }
     spawn_readiness(
         &r.to_string(),
@@ -1360,7 +1240,7 @@ pub fn spawn_readiness(
 ) -> String {
     if let Some(folder) = trust_prompt_folder(status, detail) {
         let mut line = format!(
-            "It is waiting at {}'s workspace trust prompt for {folder}: agent approve {name} trusts it",
+            "It is waiting at {}'s workspace trust prompt for {folder}: agent respond {name} approve trusts it",
             trust_backend_name(backend_name)
         );
         if !r.remote {
@@ -1389,7 +1269,7 @@ pub fn spawn_readiness(
     }
     if let Some(title) = dialog_title(status, detail) {
         let mut line = format!(
-            "It is waiting at a dialog of {}'s ({}): agent deny {name} closes it, agent approve {name} picks its highlighted option.",
+            "It is waiting at a dialog of {}'s ({}): agent respond {name} deny closes it, agent respond {name} approve picks its highlighted option.",
             trust_backend_name(backend_name),
             one_line(&title)
         );
@@ -1419,7 +1299,7 @@ pub fn spawn_readiness(
 /// Says what spawn did: the new agent, where it started (where, e.g. "on hub
 /// in /srv", if not the obvious place), its parent if an agent spawned it,
 /// and what it was sent first (Go: spawnSummary).
-pub fn spawn_summary(agent: &Agent, where_: &str, task: &str, task_file: &str, resume: &str) -> String {
+pub fn spawn_summary(agent: &Agent, where_: &str, task_file: &str, resume: &str) -> String {
     let mut b = format!(
         "Spawned agent {} (session {}, backend {})",
         agent.name, agent.session_name, agent.backend
@@ -1434,9 +1314,7 @@ pub fn spawn_summary(agent: &Agent, where_: &str, task: &str, task_file: &str, r
     if !resume.is_empty() {
         b += &format!("It continues session {resume}.\n");
     }
-    if !task.is_empty() {
-        b += &format!("Sent it brief {task}.\n");
-    } else if !task_file.is_empty() {
+    if !task_file.is_empty() {
         b += &format!("Asked it to read {task_file}.\n");
     } else if resume.is_empty() {
         b += &format!("It has no task yet: agent send {} \"...\"\n", agent.name);

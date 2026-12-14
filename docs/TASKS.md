@@ -41,7 +41,7 @@ with `task_meta.schema_version = '3'` (fresh stores start at `'3'`).
 
 | Table | Purpose |
 |---|---|
-| `task_items` | Work items (`id`, `title`, `body`, `kind` (`task`\|`report`), `state`, `prev_state`, `blocked_reason`, `owner`, `assigned_by`, `parent_id`, `source`, `source_url`, `target_hosts`, `check_rev`, `landed_rev`, `resolution`, `outcome`, `error_signature`, `origin_host`, `legacy_ref` (unique when non-empty), `created_by`, `created_at`, `updated_at`, `claimed_at`, `closed_at`, `version`) |
+| `task_items` | Work items (`id`, `title`, `body`, `kind` (`task`\|`report`), `state`, `prev_state`, `blocked_reason`, `owner`, `assigned_by`, `parent_id`, `source`, `source_url`, `target_hosts`, `check_rev`, `landed_rev`, `resolution`, `outcome`, `error_signature`, `origin_host`, `created_by`, `created_at`, `updated_at`, `claimed_at`, `closed_at`, `version`) |
 | `task_links` | Directed typed edges `(task_id, report_id, kind)` where `kind` is `resolves` or `duplicate` |
 | `task_refs` | Attached revision refs (`source`, `source_url`, `line`, `revision`, `published`, `is_head`) |
 | `task_deps` | Task dependency edges (`item_id`, `depends_on`) with cycle rejection |
@@ -53,54 +53,18 @@ with `task_meta.schema_version = '3'` (fresh stores start at `'3'`).
 | `task_meta` | Store metadata: `schema_version = '3'`, `next_task_seq`, registered check scripts, registered source checkouts, `land_scan:<source>` (last published tip scanned by `land-check`), `land_url:<source>` (pinned remote URL for wrong-checkout guard) |
 
 Every item read and write (including `task list --parent t12`) accepts a
-canonical item ID (`hub-t12`), a short ID
-(`t12`, expanded to `<store host>-t12` by the CLI across `task` and `friction`
-verbs when exactly one task store serves tasks; refused with `t12 is ambiguous
-with more than one task store: use the full id` when more than one store serves
-tasks), or a `legacy_ref` (`friction:<host>#<n>`, `finding:<host>#<n>`). CLI
-output prints canonical full IDs (valid input everywhere), while store
-refusal/hint messages and dream digests print the short form (`t301`) on the
-store's own host. Offline-queued votes and notes carrying a short ID `t<N>` are
-expanded by the hub against its own store host when applied.
+canonical item ID (`hub-t12`) or a short ID (`t12`, expanded to `<store host>-t12`
+by the CLI across `task` and `friction` verbs when exactly one task store
+serves tasks; refused with `t12 is ambiguous with more than one task store: use
+the full id` when more than one store serves tasks). CLI output prints
+canonical full IDs (valid input everywhere), while store refusal/hint messages
+and dream digests print the short form (`t301`) on the store's own host.
+Offline-queued votes and notes carrying a short ID `t<N>` are expanded by the
+hub against its own store host when applied.
 
-### v2 -> v3 Migration (in `Store::open`)
-
-When an existing v2 store is opened by a v3 binary:
-
-1. **Pre-migration backup:** `Store::open` runs `VACUUM INTO` via a private
-   temporary file and hard-links it to `<db>.pre-v3` once (skipped if
-   `<db>.pre-v3` already exists). On a retry after a failed migration, the
-   backup is refreshed only when the v2 store changed since the prior backup
-   (`task_meta.v3_backup_fingerprint`), and the temp file is verified to still
-   be at `schema_version = 2` before publishing. This file is the rollback
-   snapshot.
-2. **Atomic conversion transaction:** every item maps into v3 states and badges,
-   receives an `import` note (`v2 state <s> → <s'>`), linked decisions are
-   preserved as `decision` notes (question, verbatim answer, proof kind,
-   relayed message ref, and decision notes in `meta`), legacy local `friction`
-   and `findings` rows are enqueued into this host's `task_outbox`, legacy
-   tables and columns are dropped, and `schema_version` becomes `'3'`.
-3. **Failure isolation:** if the backup or migration fails, `Store::open` still
-   succeeds so agents, messages, and the bus keep working. The failure is
-   stored in `task_meta.v3_migration_error`; task commands refuse with:
-   `task store is at schema v2 and its v3 migration did not finish: <reason> (it runs again the next time agent opens the store)`
-   and the next open retries automatically.
-
-| v2 state | v3 state | Badges & notes |
-|---|---|---|
-| `open` | `open` | |
-| `in_progress`, `review` | `active` | |
-| `green` | `active` | `check_rev = green_revision` |
-| `landed`, `installed` | `done` | `landed_rev = landed_revision` (else `green_revision`), `outcome = commit`, installs and `target_hosts` preserved |
-| `done` | `done` | `landed_rev` preserved if it ever landed (`outcome = commit`), else `outcome = note` |
-| `cancelled` | `cancelled` | |
-| `blocked` | `blocked` | `prev_state` mapped by the same table (a `prev_state` that maps to `done` restores to `active`); blocks that waited on a decision append `(was waiting on decision <d>: <question>)` to `blocked_reason` |
-
-Closed pre-v3 items get their `resolution` from the first available source:
-`landed <rev12>: <head ref subject or title>`; the last human note over 20
-characters (a `note` or non-default closing transition `--note`, capped at 500
-chars); or `closed before v3; no resolution recorded` / `cancelled before v3;
-no reason recorded`.
+`Store::open` requires `task_meta.schema_version = '3'` and refuses stores at
+an older schema version. `agent task import` requires schema v3 snapshots and
+refuses snapshots exported below schema 3.
 
 ---
 
@@ -158,9 +122,6 @@ column (`check@<rev>`, `check-stale@<rev>`, `landed@<rev>`, `installs:n/m`).
   - `--outcome` is valid only when closing (`done` or `cancelled`).
   - On `done`, default outcome is `commit` when `landed_rev` is set, else
     `note`. On `cancelled`, outcome stays empty unless `--outcome` is given.
-- **Report close guard:** closing a `kind = report` item with `agent task done`
-  or `agent task update --state done|cancelled` refuses with:
-  `t301 is a report: close it with agent friction resolve t301 --resolution "..."`
 - **`--resolves R` / `--unresolve R` (repeatable on `task create` and `task update`):**
   - `R` must be a report (`<id> is not a report: --resolves links only to a report (kind=report)`).
   - When every task resolving a report is `done` (including when linking an
@@ -193,17 +154,10 @@ t12 is at version 7, not 5 (--if-version 5): it changed since you read it (now a
 ### Verbs, Aliases, and Helpful Hints
 
 - **Aliases:** `task add` = `task create`; `task get` = `task show`; `task note
-  ID "text"` = `task update ID --note "text"`; `--rev` = `--revision`;
-  `--state in_progress` maps to `active` in the CLI with a stderr hint (the
-  service refuses all removed state names strictly).
-- **Removed state hint:** passing `--state review|green|landed|installed`
-  returns:
-  `states are open, active, blocked, done, cancelled; checks, landings and installs are badges now (agent run --task, land-check)`.
-- **Removed command hints (exit 1):**
-  - `task ready` -> `use agent task list --state open`
-  - `task unblock ID` -> `use agent task update ID --unblock`
-  - `task attach` -> `use agent task update ID --revision R`
-  - `task close` / `task resolve` -> `use agent task done ID --resolution "..."`
+  ID "text"` = `task update ID --note "text"`; `--rev` = `--revision`.
+- **Invalid state hint:** passing an unrecognized `--state` returns:
+  `states are open, active, blocked, done, cancelled; checks, landings and installs are badges (agent run --task, land-check)`.
+- **Helpful unknown-command hints (exit 1):**
   - `friction accept` -> `unknown command "accept" for "agent friction": friction accept was removed; use agent task claim ID`
   - `decide ...` -> `agent decide was removed: record the call in your task note or handoff, citing the person's message number`
   - `findings ...` -> `findings are reports now: agent friction list`
@@ -227,10 +181,8 @@ store over `OP_TASKS`:
   `--host` filters by `origin_host`; `--status` accepts `open`, `active`,
   `blocked`, `done`, `cancelled`, `resolved`, `wontfix`, `duplicate`, `all`
   (`accepted` aliases `active`).
-- `agent friction show <id> [--json]`: accepts canonical IDs (`t301`,
-  `hub-t301`) and pre-v3 numeric IDs (`150` -> `friction:<this host>#150`,
-  `13@laptop-2` -> `friction:laptop-2#13`). Missing legacy IDs return:
-  `no friction #<n> from <host>; reports now have ids like t301 (agent friction list)`.
+- `agent friction show <id> [--json]`: accepts canonical full IDs (`hub-t301`)
+  and short IDs (`t301`).
 - `agent friction resolve <id> --resolution "..." [--wontfix | --dup <other-id>] [--if-version N] [--json]`
   (`--note` aliases `--resolution`; `--dup` defaults resolution to `duplicate
   of <other-id>`).
@@ -291,91 +243,30 @@ run` with zero timers, waking on:
   later entries). Any other error (transport failure, `SQLITE_BUSY`, I/O, or
   unexpected error) leaves the entry `waiting` with **no ack** and stops the
   drain so later entries stay in order and retry on the next wake.
-- **On the hub:** local outbox entries (including legacy rows enqueued by the
-  v2 -> v3 migration) drain synchronously at `agent bus run` startup **before**
-  `rmux/<hub>/serves/tasks` is declared. If any entry remains `waiting` after
-  that start drain, it is logged and `serves/tasks` is still declared (never
-  held back); pending entries retry on the next wake (`outbox_appended` kick).
+- **On the hub:** local outbox entries drain synchronously at `agent bus run`
+  startup **before** `rmux/<hub>/serves/tasks` is declared. If any entry remains
+  `waiting` after that start drain, it is logged and `serves/tasks` is still
+  declared (never held back); pending entries retry on the next wake
+  (`outbox_appended` kick).
 
-Inspect local queued and refused entries with `agent task outbox [--json]`
-(read-only, pre-allowed), and re-queue a refused entry with `agent task requeue
-<seq> [--json]` (prompted write command; accepts `N` or `#N`, appends a new
-waiting row with `requeue_of = <seq>`, the same action and `created_by`, and a
-fresh `<host>-<16 hex>` idempotency key, refusing waiting, applied, unknown, or
-already-requeued entries; both tables stay append-only). Requeuing a refused
-legacy original preserves its legacy duplicate resolution so requeued
-duplicates repair their link. Once requeued, the original refused entry is
-omitted from `agent task outbox` and from `agent fleet`'s `outbox: <R> refused,
-<W> waiting` line (`FleetHost.outbox`).
+Inspect local queued and refused entries with `agent task outbox [--json]`,
+and re-queue a refused entry with `agent task requeue <seq> [--json]` (accepts
+`N` or `#N`, appends a new waiting row with `requeue_of = <seq>`, the same
+action and `created_by`, and a fresh `<host>-<16 hex>` idempotency key,
+refusing waiting, applied, unknown, or already-requeued entries; both tables
+stay append-only). Once requeued, the original refused entry is omitted from
+`agent task outbox` and from `agent fleet`'s `outbox: <R> refused, <W> waiting`
+line (`FleetHost.outbox`).
 
 ---
 
-## 5. Install Order, Schema Gates, and Rollback
-
-### Rollout Order (Hub First)
-
-1. **Hub first:** install the v3 `agent` and `agent-busd` binaries on the hub
-   and restart `agent bus run`. The first open creates `<db>.pre-v3` and runs
-   the v2 -> v3 migration; `agent bus run` drains the hub's local outbox before
-   declaring `serves/tasks` with `schema_version = 3`.
-2. **Leaves next (`laptop`, `workstation`, ...):** install v3 `agent` and
-   restart `agent bus run`. The first open migrates any legacy local friction
-   and findings into `task_outbox`, and `OutboxWatcher` delivers them to the
-   hub automatically.
-3. **Phone bundle:** install the updated phone bundle built against v3 `rmuxai`.
-4. **Wall pin bump:** bump the `rmuxai` pin in `glyph3d-rs` and rebuild.
-
-**Deleting `<db>.pre-v3`:** the landing lead deletes `<db>.pre-v3` on each host
-only after every host has upgraded to v3 and the end-of-batch live bus smoke
-has passed.
-
-### Client and View Schema Gates
-
-- `TaskRequest.schema` and `ManageRequest.schema` carry `3`.
-- A v3 hub answers pre-v3 `OP_TASKS` requests only for `info`, `where`,
-  practice proposals, store config, and artifact queries/cleanup marks; every
-  other task op (including malformed/pre-v3 `TaskRequest` payloads with
-  `schema < 3`) gets:
-  `the task store on <hub> is at schema v3 and this client is older (v2): upgrade agent on this host (the wall and the phone bundle need a newer rmuxai pin)`
-- A v3 CLI talking to a store below schema 3 refuses with:
-  `the task store on <hub> runs an older agent (schema v2): upgrade the hub first`
-- A v3 hub refuses a pre-v3 `OP_MANAGE` view request with the same upgrade
-  pointer when the caller requests the `tasks` slice or `decisions` slice.
-- Legacy `OP_FRICTION` and `OP_FRICTION_RESOLVE` RPCs refuse with:
-  `friction moved to the hub task store; upgrade agent here, then run agent friction list`
-
-### Rollback
-
-- **v2 binary on a v3 DB:** `Store::open` succeeds for non-task operations (it
-  recreates legacy empty tables harmlessly); task writes refuse because
-  `schema_version = 3`, and task reads fail on `"active"`.
-- **Real rollback of a broken v3:**
-  1. Stop `agent bus run` and every agent process on the host (agents, hooks,
-     watchers).
-  2. Confirm nothing holds `rmuxai.db` open (`fuser` or `lsof`).
-  3. Delete `rmuxai.db-wal` and `rmuxai.db-shm`.
-  4. Copy `rmuxai.db.pre-v3` over `rmuxai.db`.
-  5. Install the old binary.
-  6. Start `agent bus run`.
-
-  Deleting `-wal` and `-shm` before copying is mandatory: `VACUUM INTO` writes
-  a self-contained database file, and SQLite checks frame checksums and salts
-  against the WAL header only (not against the main file), so a leftover `-wal`
-  would be replayed onto the restored v2 file and corrupt it.
-- **Pre-v3 exports:** `agent task import` refuses snapshots exported below
-  schema 3 (`cannot import a schema v<N> task snapshot into a v3 store: import
-  it with the agent that exported it, then open the store with this one so its
-  migration converts it`).
-
----
-
-## 6. Ownership, Liveness, and Briefings
+## 5. Ownership, Liveness, and Briefings
 
 - **Manual release, computed liveness:** tasks are claimed with `agent task
   claim` (or `task create --claim`) and released with `agent task update ID
   --release`. There is no background claim-releasing daemon; views surface
   `owner_ended` from live agent status so a coordinator or operator decides
-  whether to revive the agent or release the task.
+  whether to resume/restart the agent or release the task.
 - **`agent spawn --task-id <id>`:** verifies `<id>` exists (failing only on a
   positive not-found reply from a live store), registers `agent` and secondary
   `checkout`/`line` artifacts on success, and injects a data-framed
@@ -383,12 +274,13 @@ has passed.
   tasks⟧`, capped at 4096 bytes and 10s fetch budget) into `instructions.md`
   listing the task and every `open`/`active`/`blocked` item owned by
   `name@host`.
-- **`agent revive`:** appends the same framed `## Assigned work` block for
-  every non-terminal task owned by `name@host` (`--no-brief` skips it).
+- **`agent restart`:** on relaunch, appends the same framed `## Assigned work`
+  block for every non-terminal task owned by `name@host` (`--no-brief` skips
+  it).
 
 ---
 
-## 7. Checks, Land-Check, and Install Tracking
+## 6. Checks, Land-Check, and Install Tracking
 
 ### Recorded Checks (`agent run --task` and `agent task check`)
 
@@ -475,7 +367,7 @@ on `<source>`'s default line and closes landed work automatically:
 
 ---
 
-## 8. Artifacts, Watching, Compatibility Views, and Shared Model
+## 7. Artifacts, Watching, Views, and Shared Model
 
 - **Cleanup query (`agent task artifacts`):**
   `agent task artifacts --landed --uncleaned [--host H] [--source S] [--kind K] [--json]`
@@ -489,7 +381,7 @@ on `<source>`'s default line and closes landed work automatically:
   the initial snapshot so transitions are never missed. Without `--follow`,
   exits 0 on first match and 2 on `--timeout`; with `--follow`, streams
   `TaskWatchEvent` lines.
-- **Compat views, index, and practice rubbing:**
+- **Views, index, and practice rubbing:**
   - `OP_MANAGE` and `OP_FLEET` project hub `kind = report` items into
     `HostView.friction` / `FleetHost.friction` (carrying `item_id`; empty on
     explicit leaves).
@@ -543,11 +435,3 @@ agent friction resolve hub-t12 --resolution "added --turn flag (abc1234)"
 agent friction resolve hub-t13 --dup hub-t12
 agent task create "Fix --turn flag" --resolves hub-t12 --claim
 ```
-
-**Pre-allowed for spawned agents (`AGENT_SAFE_COMMANDS`):**
-`task list|show|get|watch|create|add|claim|update|note|outbox|check|land-check|install-check|block|done|artifacts`
-and `friction add|+1|list|show`.
-
-**Prompted for a person:**
-`task requeue`, `task export`, `task import`, `task config`, and `friction
-resolve`.

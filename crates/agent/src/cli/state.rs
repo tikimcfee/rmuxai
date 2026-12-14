@@ -149,7 +149,7 @@ fn remote_state(ctx: &Ctx, r: &AgentRef, key: &str) -> anyhow::Result<StateRespo
         .inspect_err(|e| {
             if is_no_responders(e) || agent_bus::is_unanswered(e) {
                 ctx.hint(format!(
-                    "{host} serves state only if its bus allows it: on {host}, agent bus status shows its --remote-ops, and agent bus restart --remote-ops <that list>,state adds it (an agent there older than this one needs updating first; agent capture {r} shows its screen meanwhile)",
+                    "{host} serves state only if its bus allows it: on {host}, agent bus status shows its --remote-ops, and agent bus restart --remote-ops <that list>,state adds it (agent logs {r} --screen shows its screen meanwhile)",
                     host = r.host
                 ));
             }

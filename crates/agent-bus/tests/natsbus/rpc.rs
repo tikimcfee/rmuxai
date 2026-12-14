@@ -6,10 +6,9 @@ use std::time::{Duration, Instant};
 
 use agent_bus::{
     ALL_OPS, AgentRef, Caller, CaptureRequest, CaptureResponse, Context, DEFAULT_REMOTE_OPS,
-    FRICTION_GET, FRICTION_LINK, FRICTION_LIST, FRICTION_RESOLVE, FRICTION_UNLINK, FrictionEntry,
-    FrictionRequest, KeysRequest, KeysResponse, LogsRequest, MAX_TRANSCRIPT_IN_FLIGHT,
-    MAX_TRANSCRIPT_REPLY, OP_CAPTURE, OP_FRICTION, OP_KEYS, OP_LIST, OP_RESPOND, OP_SEND, OP_SPAWN,
-    OP_STATE, OP_STATUS, OP_TRANSCRIPT, RESPONSE_DENY, RPCResponse, RemoteError, RespondRequest,
+    FleetHost, FleetRequest, KeysRequest, KeysResponse, LogsRequest, MAX_TRANSCRIPT_IN_FLIGHT,
+    MAX_TRANSCRIPT_REPLY, OP_CAPTURE, OP_FLEET, OP_KEYS, OP_RESPOND, OP_SEND, OP_SPAWN, OP_STATE,
+    OP_STATUS, OP_TRANSCRIPT, RESPONSE_DENY, RPCResponse, RemoteError, RespondRequest,
     ResumeRequest, ResumeResponse, RpcClient, RpcServer, SendRequest, SpawnRequest, SpawnResponse,
     StateRequest, StatusRequest, StatusResponse, TranscriptRequest, TranscriptResponse,
     connect_local, is_no_responders, serve_rpc, subject_rpc_from,
@@ -40,14 +39,9 @@ fn test_rpc_all_ops_round_trip() {
     let ctx = Context::background();
     let w = worker();
 
-    let agents = client.list(&ctx, "h1").unwrap();
-    assert_eq!(agents.len(), 1);
-    assert_eq!(agents[0].name, "worker");
-    assert_eq!(agents[0].session, "agent-worker");
-
-    let listed = client.list_host(&ctx, "h1").unwrap();
-    assert_eq!(listed.agent_binary, "/opt/rmux/agent");
-    assert_eq!(listed.agents.len(), 1);
+    let fh = client.fleet(&ctx, "h1", FleetRequest::default()).unwrap();
+    assert_eq!(fh.host, "h1");
+    assert!(fh.reachable);
 
     let st = client.status(&ctx, &w).unwrap();
     assert_eq!(st.status, "waiting");
@@ -59,9 +53,8 @@ fn test_rpc_all_ops_round_trip() {
         }))
     );
 
-    // --raw asks for cells (`grid: true`, never `raw: true`) so the caller draws SGR locally.
-    let cells_resp = client.capture_cells(&ctx, &w, 20).unwrap();
-    let g_raw = cells_resp.grid.expect("expected grid JSON from host");
+    // --raw and --json ask for cells (`grid: true`) so the caller draws SGR locally.
+    let g_raw = client.capture_grid(&ctx, &w, 20).unwrap();
     let g: g3d_wire::CaptureGridReply = serde_json::from_str(g_raw.get()).unwrap();
     assert_eq!(g.grid[0].runs[0].text, "screen of worker");
     assert_eq!(g.grid[0].runs[1].attrs, vec![g3d_wire::GridAttr::Bold]);
@@ -71,36 +64,16 @@ fn test_rpc_all_ops_round_trip() {
         Some(RecordedReq::Capture(CaptureRequest {
             agent: "worker".to_string(),
             lines: 20,
-            raw: false,
             grid: true,
         }))
     );
     let out = client.capture(&ctx, &w, 20).unwrap();
     assert_eq!(out, "screen of worker");
 
-    // --json gets the cells as raw JSON (`Box<RawValue>`).
-    let g2_raw = client.capture_grid(&ctx, &w, 20).unwrap();
-    assert_eq!(g2_raw.get(), g_raw.get());
-
-    // `capture_cells` always sanitizes `output`, even when `grid` is also present.
-    let dirty = AgentRef::new("dirtygrid", "h1");
-    let dirty_resp = client.capture_cells(&ctx, &dirty, 20).unwrap();
-    assert!(dirty_resp.grid.is_some());
-    assert!(
-        !dirty_resp.output.contains('\x1b') && !dirty_resp.output.contains('\x07'),
-        "control chars survived capture_cells with grid: {:?}",
-        dirty_resp.output
-    );
-    assert!(dirty_resp.output.contains("hi"), "{:?}", dirty_resp.output);
-
-    // A host that predates grid capture: --raw gets its sanitized plain text (never asked for
-    // raw), and --json says why it has nothing.
+    // Missing grid capture fails fast.
     let old = AgentRef::new("oldhost", "h1");
-    let old_raw = client.capture_cells(&ctx, &old, 20).unwrap();
-    assert!(old_raw.grid.is_none());
-    assert_eq!(old_raw.output, "a   b bold\n");
     let err = client.capture_grid(&ctx, &old, 20).unwrap_err().to_string();
-    assert!(err.contains("predates grid capture"), "{err}");
+    assert!(err.contains("returned no grid capture"), "{err}");
 
     client.send(&ctx, &w, "hello there").unwrap();
     assert_eq!(
@@ -120,6 +93,7 @@ fn test_rpc_all_ops_round_trip() {
             RespondRequest {
                 agent: "ignored".to_string(),
                 response: RESPONSE_DENY.to_string(),
+                text: String::new(),
                 force: false,
                 expect_tool: "Bash".to_string(),
             },
@@ -130,6 +104,7 @@ fn test_rpc_all_ops_round_trip() {
         Some(RecordedReq::Respond(RespondRequest {
             agent: "worker".to_string(),
             response: "deny".to_string(),
+            text: String::new(),
             force: false,
             expect_tool: "Bash".to_string(),
         }))
@@ -258,7 +233,6 @@ fn test_rpc_all_ops_round_trip() {
     assert_eq!(logs.output, "12:04:31 say    ]0;evilhi\n");
     assert_eq!(logs.hint, "printing [2Jterminal log");
     assert_eq!(logs.truncated, 3);
-    assert!(logs.parts, "the parts flags weren't read");
     assert_eq!(
         fake.last(),
         Some(RecordedReq::Logs(LogsRequest {
@@ -303,49 +277,6 @@ fn test_rpc_all_ops_round_trip() {
             agent: "worker".to_string(),
             resumed_by: "lead@test".to_string(),
         }))
-    );
-
-    // Schema v3: legacy OP_FRICTION is refused at the RPC layer before reaching Handler::friction.
-    let err = client
-        .friction(
-            &ctx,
-            "h1",
-            FrictionRequest {
-                action: FRICTION_RESOLVE.to_string(),
-                id: 34,
-                status: "resolved".to_string(),
-                from: Some(FrictionEntry {
-                    host: "laptop".to_string(),
-                    id: 4,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-    assert!(
-        format!("{err:#}").contains(
-            "friction moved to the hub task store; upgrade agent here, then run agent friction list"
-        ),
-        "got: {err:#}"
-    );
-    let err = client
-        .friction(
-            &ctx,
-            "h1",
-            FrictionRequest {
-                action: agent_bus::FRICTION_LIST.to_string(),
-                status: "all".to_string(),
-                kind: "bug".to_string(),
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-    assert!(
-        format!("{err:#}").contains(
-            "friction moved to the hub task store; upgrade agent here, then run agent friction list"
-        ),
-        "got: {err:#}"
     );
 }
 
@@ -658,16 +589,6 @@ fn test_rpc_malformed_requests() {
             "malformed spawn request",
         ),
         (OP_SPAWN, "", "invalid agent name"),
-        (
-            OP_FRICTION,
-            r#"{"action":"list"}"#,
-            "friction moved to the hub task store; upgrade agent here, then run agent friction list",
-        ),
-        (
-            OP_FRICTION,
-            r#"{"action":"get","ids":[1]}"#,
-            "friction moved to the hub task store; upgrade agent here, then run agent friction list",
-        ),
     ];
 
     for (op, body, want) in cases {
@@ -780,7 +701,11 @@ fn test_rpc_client_needs_host() {
             .status(&Context::background(), &AgentRef::local("worker"))
             .is_err()
     );
-    assert!(client.list(&Context::background(), "a.b").is_err());
+    assert!(
+        client
+            .fleet(&Context::background(), "a.b", FleetRequest::default())
+            .is_err()
+    );
 }
 
 #[test]
@@ -877,7 +802,6 @@ fn test_rpc_manage_reply_reused_until_a_change() {
     assert_eq!(
         runs(&agent_wire::ManageRequest {
             only: vec![agent_wire::Slice::Friction],
-            schema: 0,
             ..Default::default()
         }),
         7,
@@ -895,7 +819,7 @@ fn test_rpc_handlers_see_the_verified_caller() {
         return;
     };
     let ctx = Context::background();
-    client.list(&ctx, "h1").unwrap();
+    client.fleet(&ctx, "h1", FleetRequest::default()).unwrap();
     assert_eq!(fake.last_caller(), Some(Caller::verified("test")));
 
     for (sent, seen) in [
@@ -993,7 +917,9 @@ fn test_rpc_callers_are_named_as_their_bus_identity() {
     let _srv = serve_rpc(&bus.conn, "h1", fake.clone(), ALL_OPS).unwrap();
     let conn = connect_local(bus.host.dir(), "mixed").unwrap();
     let client = RpcClient::new(conn, Duration::ZERO);
-    client.list(&Context::background(), "h1").unwrap();
+    client
+        .fleet(&Context::background(), "h1", FleetRequest::default())
+        .unwrap();
     assert_eq!(fake.last_caller(), Some(Caller::verified("Mixed")));
 }
 
@@ -1023,7 +949,9 @@ fn test_rpc_a_bad_identity_name_falls_back_to_the_configs() {
         std::fs::write(&host_file, content).unwrap();
         let conn = connect_local(bus.host.dir(), "Mixed").unwrap();
         let client = RpcClient::new(conn, Duration::from_secs(3));
-        client.list(&Context::background(), "h1").unwrap();
+        client
+            .fleet(&Context::background(), "h1", FleetRequest::default())
+            .unwrap();
         assert_eq!(
             fake.last_caller(),
             Some(Caller::verified("Mixed")),
@@ -1033,43 +961,10 @@ fn test_rpc_a_bad_identity_name_falls_back_to_the_configs() {
     std::fs::write(&host_file, "Other\n").unwrap();
     let conn = connect_local(bus.host.dir(), "Mixed").unwrap();
     let client = RpcClient::new(conn, Duration::from_secs(3));
-    let err = client.list(&Context::background(), "h1").unwrap_err();
+    let err = client
+        .fleet(&Context::background(), "h1", FleetRequest::default())
+        .unwrap_err();
     assert!(is_no_responders(&err), "host file Other: {err:#}");
-}
-
-// Legacy OP_FRICTION calls from pre-v3 peers are refused with the exact
-// "friction moved to the hub task store" guidance without invoking the handler.
-#[test]
-fn test_rpc_friction_is_refused_with_moved_message() {
-    let Some((_bus, fake, client, _srv)) = serve_fake(ALL_OPS, Duration::ZERO) else {
-        return;
-    };
-    let ctx = Context::background();
-    let want =
-        "friction moved to the hub task store; upgrade agent here, then run agent friction list";
-    for action in [
-        FRICTION_GET,
-        FRICTION_LIST,
-        FRICTION_LINK,
-        FRICTION_UNLINK,
-        FRICTION_RESOLVE,
-    ] {
-        let req = FrictionRequest {
-            action: action.to_string(),
-            id: 34,
-            ids: vec![34],
-            status: "resolved".to_string(),
-            from: Some(FrictionEntry {
-                host: "laptop".to_string(),
-                id: 4,
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let err = client.friction(&ctx, "h1", req).unwrap_err();
-        assert!(format!("{err:#}").contains(want), "{action}: {err:#}");
-    }
-    assert_eq!(fake.last(), None);
 }
 
 // The retired 4-segment legacy key `rmux/<host>/rpc/<op>` is neither allowed
@@ -1112,7 +1007,7 @@ fn test_rpc_local_clients_call_only_as_their_host() {
         let start = Instant::now();
         let err = other
             .request(
-                &subject_rpc_from("h1", OP_LIST, caller),
+                &subject_rpc_from("h1", OP_FLEET, caller),
                 b"{}".to_vec(),
                 Duration::from_secs(5),
             )
@@ -1124,7 +1019,7 @@ fn test_rpc_local_clients_call_only_as_their_host() {
     // As itself, it's served.
     let msg = other
         .request(
-            &subject_rpc_from("h1", OP_LIST, "test"),
+            &subject_rpc_from("h1", OP_FLEET, "test"),
             b"{}".to_vec(),
             Duration::from_secs(5),
         )
@@ -1305,13 +1200,6 @@ fn test_dispatch_local_reuses_cache_budget_caller_and_rejects_stream() {
         slow_in: (std::sync::Mutex<usize>, std::sync::Condvar),
     }
     impl agent_bus::Handler for LocalDispatchHandler {
-        fn list(
-            &self,
-            _: &Context,
-            _: agent_bus::ListRequest,
-        ) -> anyhow::Result<agent_bus::ListResponse> {
-            Ok(agent_bus::ListResponse::default())
-        }
         fn status(
             &self,
             ctx: &Context,
@@ -1334,17 +1222,13 @@ fn test_dispatch_local_reuses_cache_budget_caller_and_rejects_stream() {
         fn capture(&self, _: &Context, _: CaptureRequest) -> anyhow::Result<CaptureResponse> {
             Ok(CaptureResponse::default())
         }
-        fn send(
-            &self,
-            ctx: &Context,
-            req: SendRequest,
-        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+        fn send(&self, ctx: &Context, req: SendRequest) -> anyhow::Result<agent_bus::SendResponse> {
             *self.last_caller.lock().unwrap() = ctx.caller().cloned();
             *self.last_send.lock().unwrap() = Some(req);
-            Ok(Some(agent_bus::SendResponse {
+            Ok(agent_bus::SendResponse {
                 status: "typed".into(),
                 ..Default::default()
-            }))
+            })
         }
         fn respond(&self, _: &Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
             Ok(())
@@ -1366,13 +1250,6 @@ fn test_dispatch_local_reuses_cache_budget_caller_and_rejects_stream() {
         ) -> anyhow::Result<agent_bus::SpawnResponse> {
             anyhow::bail!("unused")
         }
-        fn friction(
-            &self,
-            _: &Context,
-            _: agent_bus::FrictionRequest,
-        ) -> anyhow::Result<agent_bus::FrictionResponse> {
-            anyhow::bail!("unused")
-        }
         fn logs(
             &self,
             _: &Context,
@@ -1386,6 +1263,13 @@ fn test_dispatch_local_reuses_cache_budget_caller_and_rejects_stream() {
             _: agent_bus::ResumeRequest,
         ) -> anyhow::Result<agent_bus::ResumeResponse> {
             anyhow::bail!("unused")
+        }
+        fn fleet(
+            &self,
+            _: &Context,
+            _: agent_bus::FleetRequest,
+        ) -> anyhow::Result<agent_bus::FleetHost> {
+            Ok(agent_bus::FleetHost::default())
         }
         fn manage(
             &self,
@@ -1418,7 +1302,7 @@ fn test_dispatch_local_reuses_cache_budget_caller_and_rejects_stream() {
             "h1",
             h.clone(),
             &[
-                agent_bus::OP_LIST,
+                agent_bus::OP_FLEET,
                 agent_bus::OP_SEND,
                 agent_bus::OP_MANAGE,
                 agent_bus::OP_STATUS,
@@ -1558,25 +1442,14 @@ fn test_dispatch_local_with_slot_does_not_decrement_or_underflow_local_budget() 
         manage_calls: Arc<AtomicUsize>,
     }
     impl agent_bus::Handler for PracticeManageHandler {
-        fn list(
-            &self,
-            _: &Context,
-            _: agent_bus::ListRequest,
-        ) -> anyhow::Result<agent_bus::ListResponse> {
-            Ok(agent_bus::ListResponse::default())
-        }
         fn status(&self, _: &Context, _: StatusRequest) -> anyhow::Result<StatusResponse> {
             Ok(StatusResponse::default())
         }
         fn capture(&self, _: &Context, _: CaptureRequest) -> anyhow::Result<CaptureResponse> {
             Ok(CaptureResponse::default())
         }
-        fn send(
-            &self,
-            _: &Context,
-            _: SendRequest,
-        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
-            Ok(None)
+        fn send(&self, _: &Context, _: SendRequest) -> anyhow::Result<agent_bus::SendResponse> {
+            Ok(agent_bus::SendResponse::default())
         }
         fn respond(&self, _: &Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
             Ok(())
@@ -1598,13 +1471,6 @@ fn test_dispatch_local_with_slot_does_not_decrement_or_underflow_local_budget() 
         ) -> anyhow::Result<agent_bus::SpawnResponse> {
             anyhow::bail!("unused")
         }
-        fn friction(
-            &self,
-            _: &Context,
-            _: agent_bus::FrictionRequest,
-        ) -> anyhow::Result<agent_bus::FrictionResponse> {
-            anyhow::bail!("unused")
-        }
         fn logs(
             &self,
             _: &Context,
@@ -1618,6 +1484,13 @@ fn test_dispatch_local_with_slot_does_not_decrement_or_underflow_local_budget() 
             _: agent_bus::ResumeRequest,
         ) -> anyhow::Result<agent_bus::ResumeResponse> {
             anyhow::bail!("unused")
+        }
+        fn fleet(
+            &self,
+            _: &Context,
+            _: agent_bus::FleetRequest,
+        ) -> anyhow::Result<agent_bus::FleetHost> {
+            Ok(agent_bus::FleetHost::default())
         }
         fn manage(
             &self,
@@ -1646,7 +1519,7 @@ fn test_dispatch_local_with_slot_does_not_decrement_or_underflow_local_budget() 
         Arc::new(PracticeManageHandler {
             manage_calls: Arc::clone(&manage_calls),
         }),
-        &[agent_bus::OP_MANAGE, agent_bus::OP_LIST],
+        &[agent_bus::OP_MANAGE, agent_bus::OP_FLEET],
     )
     .unwrap();
     let ctx = Context::background();
@@ -1681,7 +1554,7 @@ fn test_dispatch_local_with_slot_does_not_decrement_or_underflow_local_budget() 
             &slot_a,
             &ctx,
             agent_bus::OP_MANAGE,
-            br#"{"only":["practice"],"fresh":true}"#,
+            br#"{"only":["agents"],"fresh":true}"#,
         )
         .unwrap();
     assert_eq!(
@@ -1701,7 +1574,7 @@ fn test_dispatch_local_with_slot_does_not_decrement_or_underflow_local_budget() 
             &slot_b,
             &ctx,
             agent_bus::OP_MANAGE,
-            br#"{"only":["practice"],"fresh":true}"#,
+            br#"{"only":["agents"],"fresh":true}"#,
         )
         .unwrap();
     assert_eq!(
@@ -1724,7 +1597,9 @@ fn test_dispatch_local_with_slot_does_not_decrement_or_underflow_local_budget() 
 
     // Subsequent local calls must succeed, leave the full budget free, and let
     // `srv.stop()` drain immediately (`active_workers == 0`).
-    let _ = srv.dispatch_local(&ctx, agent_bus::OP_LIST, b"{}").unwrap();
+    let _ = srv
+        .dispatch_local(&ctx, agent_bus::OP_FLEET, b"{}")
+        .unwrap();
     assert_free_local_slots(
         agent_bus::MAX_LOCAL_IN_FLIGHT,
         "local_in_flight must return to 0 after dispatch_local",
@@ -1739,11 +1614,7 @@ fn test_call_raw_sanitizes_json_and_rejects_stream() {
     };
     struct DirtyHandler;
     impl agent_bus::Handler for DirtyHandler {
-        fn list(
-            &self,
-            _: &Context,
-            _: agent_bus::ListRequest,
-        ) -> anyhow::Result<agent_bus::ListResponse> {
+        fn fleet(&self, _: &Context, _: FleetRequest) -> anyhow::Result<FleetHost> {
             anyhow::bail!("err \x1b]0;pwn\x07msg")
         }
         fn status(
@@ -1761,11 +1632,7 @@ fn test_call_raw_sanitizes_json_and_rejects_stream() {
         fn capture(&self, _: &Context, _: CaptureRequest) -> anyhow::Result<CaptureResponse> {
             anyhow::bail!("unused")
         }
-        fn send(
-            &self,
-            _: &Context,
-            _: SendRequest,
-        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+        fn send(&self, _: &Context, _: SendRequest) -> anyhow::Result<agent_bus::SendResponse> {
             anyhow::bail!("unused")
         }
         fn respond(&self, _: &Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
@@ -1788,13 +1655,6 @@ fn test_call_raw_sanitizes_json_and_rejects_stream() {
         ) -> anyhow::Result<agent_bus::SpawnResponse> {
             anyhow::bail!("unused")
         }
-        fn friction(
-            &self,
-            _: &Context,
-            _: agent_bus::FrictionRequest,
-        ) -> anyhow::Result<agent_bus::FrictionResponse> {
-            anyhow::bail!("unused")
-        }
         fn logs(
             &self,
             _: &Context,
@@ -1815,7 +1675,7 @@ fn test_call_raw_sanitizes_json_and_rejects_stream() {
         &bus.conn,
         "h1",
         Arc::new(DirtyHandler),
-        &[agent_bus::OP_LIST, agent_bus::OP_STATUS],
+        &[agent_bus::OP_FLEET, agent_bus::OP_STATUS],
     )
     .unwrap();
     let client = RpcClient::new(bus.conn.clone(), Duration::from_secs(5));
@@ -1848,7 +1708,7 @@ fn test_call_raw_sanitizes_json_and_rejects_stream() {
     );
 
     let err = client
-        .call_raw(&ctx, "h1", agent_bus::OP_LIST, b"{}")
+        .call_raw(&ctx, "h1", agent_bus::OP_FLEET, b"{}")
         .unwrap_err()
         .to_string();
     assert!(
@@ -2030,13 +1890,6 @@ fn test_rpc_transcript_in_flight_budget_isolated_from_status() {
     }
 
     impl agent_bus::Handler for BlockingTranscript {
-        fn list(
-            &self,
-            _: &Context,
-            _: agent_bus::ListRequest,
-        ) -> anyhow::Result<agent_bus::ListResponse> {
-            unreachable!()
-        }
         fn status(&self, _: &Context, _: StatusRequest) -> anyhow::Result<StatusResponse> {
             Ok(StatusResponse {
                 status: "idle".into(),
@@ -2046,11 +1899,7 @@ fn test_rpc_transcript_in_flight_budget_isolated_from_status() {
         fn capture(&self, _: &Context, _: CaptureRequest) -> anyhow::Result<CaptureResponse> {
             unreachable!()
         }
-        fn send(
-            &self,
-            _: &Context,
-            _: SendRequest,
-        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+        fn send(&self, _: &Context, _: SendRequest) -> anyhow::Result<agent_bus::SendResponse> {
             unreachable!()
         }
         fn respond(&self, _: &Context, _: RespondRequest) -> anyhow::Result<()> {
@@ -2067,13 +1916,6 @@ fn test_rpc_transcript_in_flight_budget_isolated_from_status() {
             unreachable!()
         }
         fn spawn(&self, _: &Context, _: SpawnRequest) -> anyhow::Result<SpawnResponse> {
-            unreachable!()
-        }
-        fn friction(
-            &self,
-            _: &Context,
-            _: FrictionRequest,
-        ) -> anyhow::Result<agent_bus::FrictionResponse> {
             unreachable!()
         }
         fn logs(&self, _: &Context, _: LogsRequest) -> anyhow::Result<agent_bus::LogsResponse> {
@@ -2172,13 +2014,6 @@ fn test_rpc_server_stop_cancels_in_flight_handler_promptly() {
         handler_canceled: std::sync::atomic::AtomicBool,
     }
     impl agent_bus::Handler for BlockingHandler {
-        fn list(
-            &self,
-            _: &Context,
-            _: agent_bus::ListRequest,
-        ) -> anyhow::Result<agent_bus::ListResponse> {
-            unreachable!()
-        }
         fn status(
             &self,
             ctx: &Context,
@@ -2196,11 +2031,7 @@ fn test_rpc_server_stop_cancels_in_flight_handler_promptly() {
         fn capture(&self, _: &Context, _: CaptureRequest) -> anyhow::Result<CaptureResponse> {
             unreachable!()
         }
-        fn send(
-            &self,
-            _: &Context,
-            _: SendRequest,
-        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+        fn send(&self, _: &Context, _: SendRequest) -> anyhow::Result<agent_bus::SendResponse> {
             unreachable!()
         }
         fn respond(&self, _: &Context, _: RespondRequest) -> anyhow::Result<()> {
@@ -2217,13 +2048,6 @@ fn test_rpc_server_stop_cancels_in_flight_handler_promptly() {
             unreachable!()
         }
         fn spawn(&self, _: &Context, _: SpawnRequest) -> anyhow::Result<SpawnResponse> {
-            unreachable!()
-        }
-        fn friction(
-            &self,
-            _: &Context,
-            _: FrictionRequest,
-        ) -> anyhow::Result<agent_bus::FrictionResponse> {
             unreachable!()
         }
         fn logs(&self, _: &Context, _: LogsRequest) -> anyhow::Result<agent_bus::LogsResponse> {

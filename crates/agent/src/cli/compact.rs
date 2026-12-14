@@ -152,7 +152,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
                 },
             )
         })?;
-        resp.is_some_and(|sr| sr.held)
+        resp.held
     } else {
         let res = ctx.service()?.send(
             &Context::background(),

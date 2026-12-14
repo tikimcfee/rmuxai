@@ -5,14 +5,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use agent_base::gostd::strconv::quote;
-use agent_bus::{ClientFocus, Context};
+use agent_bus::{ClientFocus, Context, FleetRequest};
 use agent_fleet::client_focus;
 
 use super::focus::Args;
 use super::logs::go_json;
 use super::remote::{call_remote, canonical_host, is_remote_host, parse_target};
 use super::root::Ctx;
-use super::watch::{INTERRUPT_POLL, Interrupts};
+use super::signals::{INTERRUPT_POLL, Interrupts};
 
 /// How often --follow without a bus reads the store again.
 const STORE_POLL: Duration = Duration::from_secs(1);
@@ -138,7 +138,7 @@ fn target(ctx: &Ctx, args: &Args, this: &str, name: Option<&str>) -> anyhow::Res
         let store = ctx.store()?;
         let Some(a) = store.get_agent(&r.name)? else {
             anyhow::bail!(
-                "no agent {} on this host ({}): agent list shows them",
+                "no agent {} on this host ({}): agent fleet shows them",
                 quote(&r.name),
                 this
             );
@@ -152,25 +152,29 @@ fn target(ctx: &Ctx, args: &Args, this: &str, name: Option<&str>) -> anyhow::Res
     // filled in when it does.
     rec.target_host = r.host.clone();
     match call_remote(ctx, &r.host, |c| {
-        c.list_host(&Context::background(), &r.host)
+        c.fleet(
+            &Context::background(),
+            &r.host,
+            FleetRequest { report: false },
+        )
     }) {
-        Ok(list) => match list.agents.into_iter().find(|a| a.name == r.name) {
+        Ok(fh) => match super::remote_ops::find_fleet_agent(&fh.agents, &r.name) {
             Some(a) => {
                 if !a.namespace.is_empty() {
-                    rec.ns = a.namespace;
+                    rec.ns = a.namespace.clone();
                 }
                 rec.terminal = a.session.clone();
-                rec.session = a.session;
+                rec.session = a.session.clone();
             }
             None => anyhow::bail!(
-                "no agent {} on host {} (agent list --host {} shows them)",
+                "no agent {} on host {} (agent fleet --host {} shows them)",
                 quote(&r.name),
                 r.host,
                 r.host
             ),
         },
         Err(e) => ctx.hint(format!(
-            "{} didn't answer list, so the record has no session for {}: {e:#}",
+            "{} didn't answer fleet, so the record has no session for {}: {e:#}",
             r.host, r.name
         )),
     }

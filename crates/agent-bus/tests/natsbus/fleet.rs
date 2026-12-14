@@ -1,6 +1,6 @@
 //! Tests for Task 2 (`bus-2.md` / `docs/FLEET.md`):
-//! - `fleet`, `template`, and `focus` contract types, snake_case/omitempty JSON,
-//!   RPC server validation, `RpcClient::{fleet, template}` timeouts & sanitization,
+//! - `fleet` and `focus` contract types, snake_case/omitempty JSON,
+//!   RPC server validation, `RpcClient::fleet` timeouts & sanitization,
 //!   and fast/recognisable errors when a host doesn't serve an op (`NoRespondersError`
 //!   and `TimeoutError`).
 //! - Pipe-less (`--no-stdio`, `busd.ready`, `busd.links`, `busd.err`) launch,
@@ -14,17 +14,15 @@ use std::time::{Duration, Instant};
 
 use agent_base::await_;
 use agent_bus::{
-    ALL_OPS, AgentInfo, AgentRef, BUS_URL_FILE, BUSD_LINKS_FILE, BUSD_READY_FILE, CaptureRequest,
+    ALL_OPS, AgentRef, BUS_URL_FILE, BUSD_LINKS_FILE, BUSD_READY_FILE, CaptureRequest,
     CaptureResponse, Context, DEFAULT_REMOTE_OPS, DaemonConfig, DeliverResponse, FLEET_TIMEOUT,
-    FleetAgent, FleetFinding, FleetFriction, FleetHandoff, FleetHost, FleetJob, FleetLongSession,
-    FleetReport, FleetRequest, FleetView, FocusEvent, FrictionRequest, FrictionResponse, Handler,
-    KeysRequest, LOCAL_NETWORK_WARNING, ListResponse, LogsRequest, LogsResponse, OP_FLEET, OP_LIST,
-    OP_STATUS, OP_TEMPLATE, PeerBundle, Publisher, RespondRequest, ResumeRequest, ResumeResponse,
-    RpcClient, SendRequest, SendResponse, SpawnRequest, SpawnResponse, StatusEvent, StatusRequest,
-    StatusResponse, TEMPLATE_LIST, TEMPLATE_RESUME, TEMPLATE_START, Template, TemplateRequest,
-    TemplateResponse, Time, connect_local, is_no_responders, is_timeout, is_unanswered,
-    local_network_warning, publish_focus, serve_rpc, start_daemon_pipeless, stop_pid,
-    subject_all_focus, subject_focus, subject_rpc_from, subscribe_focus,
+    FleetAgent, FleetFriction, FleetHandoff, FleetHost, FleetJob, FleetLongSession, FleetReport,
+    FleetRequest, FleetView, FocusEvent, Handler, KeysRequest, LOCAL_NETWORK_WARNING, LogsRequest,
+    LogsResponse, OP_FLEET, OP_STATUS, PeerBundle, Publisher, RespondRequest, ResumeRequest,
+    ResumeResponse, RpcClient, SendRequest, SendResponse, SpawnRequest, SpawnResponse, StatusEvent,
+    StatusRequest, StatusResponse, Time, connect_local, is_no_responders, is_timeout,
+    is_unanswered, local_network_warning, publish_focus, serve_rpc, start_daemon_pipeless,
+    stop_pid, subject_all_focus, subject_focus, subject_rpc_from, subscribe_focus,
 };
 
 use crate::common::{
@@ -53,21 +51,6 @@ impl FleetFakeHandler {
 }
 
 impl Handler for FleetFakeHandler {
-    fn list(&self, _ctx: &Context, _req: agent_bus::ListRequest) -> anyhow::Result<ListResponse> {
-        Ok(ListResponse {
-            agents: vec![AgentInfo {
-                name: format!("agent-on-{}", self.host),
-                namespace: "agents".to_string(),
-                session: format!("sess-{}", self.host),
-                backend: "claude".to_string(),
-                status: "idle".to_string(),
-                ..Default::default()
-            }],
-            agent_binary: "/usr/local/bin/agent".to_string(),
-            ..Default::default()
-        })
-    }
-
     fn status(&self, _ctx: &Context, req: StatusRequest) -> anyhow::Result<StatusResponse> {
         Ok(StatusResponse {
             status: "idle".to_string(),
@@ -80,8 +63,8 @@ impl Handler for FleetFakeHandler {
     fn capture(&self, _ctx: &Context, _req: CaptureRequest) -> anyhow::Result<CaptureResponse> {
         Ok(CaptureResponse::default())
     }
-    fn send(&self, _ctx: &Context, _req: SendRequest) -> anyhow::Result<Option<SendResponse>> {
-        Ok(Some(SendResponse::default()))
+    fn send(&self, _ctx: &Context, _req: SendRequest) -> anyhow::Result<SendResponse> {
+        Ok(SendResponse::default())
     }
     fn respond(&self, _ctx: &Context, _req: RespondRequest) -> anyhow::Result<()> {
         Ok(())
@@ -94,9 +77,6 @@ impl Handler for FleetFakeHandler {
     }
     fn spawn(&self, _ctx: &Context, _req: SpawnRequest) -> anyhow::Result<SpawnResponse> {
         Ok(SpawnResponse::default())
-    }
-    fn friction(&self, _ctx: &Context, _req: FrictionRequest) -> anyhow::Result<FrictionResponse> {
-        Ok(FrictionResponse::default())
     }
     fn logs(&self, _ctx: &Context, _req: LogsRequest) -> anyhow::Result<LogsResponse> {
         Ok(LogsResponse::default())
@@ -185,63 +165,20 @@ impl Handler for FleetFakeHandler {
             }],
             friction: Some(FleetFriction { open: 2, by_kind }),
             report,
-            findings: vec![FleetFinding {
-                id: 3,
-                project: "/srv/project".to_string(),
-                kind: "stale-doc".to_string(),
-                summary: "\x1b]0;evil\x07HANDOFF names gone agents".to_string(),
-                owner: "lead".to_string(),
-            }],
             ..Default::default()
         })
-    }
-
-    fn template(&self, _ctx: &Context, req: TemplateRequest) -> anyhow::Result<TemplateResponse> {
-        match req.action.as_str() {
-            TEMPLATE_LIST => Ok(TemplateResponse {
-                templates: vec![Template {
-                    name: "builder".to_string(),
-                    backend: "claude".to_string(),
-                    model: "claude-opus-4-6".to_string(),
-                    effort: String::new(),
-                    cwd: "/srv/project".to_string(),
-                    brief: "\x1b]0;evil\x07/srv/project/docs/lanes/builder.md".to_string(),
-                    problem: "\x1b[33mmissing brief\x1b[0m".to_string(),
-                }],
-                agent: None,
-            }),
-            TEMPLATE_START | TEMPLATE_RESUME => Ok(TemplateResponse {
-                templates: Vec::new(),
-                agent: Some(AgentInfo {
-                    name: req.template,
-                    session: "agent-builder".to_string(),
-                    backend: "claude".to_string(),
-                    spawned_by: req.from,
-                    status: "idle".to_string(),
-                    detail: "\x1b[31mstarted\x1b[0m".to_string(),
-                    ..Default::default()
-                }),
-            }),
-            other => anyhow::bail!("unexpected action {other}"),
-        }
     }
 }
 
 #[test]
-fn test_fleet_and_template_contract_json_and_ops() {
+fn test_fleet_contract_json_and_ops() {
     assert!(ALL_OPS.contains(&OP_FLEET));
-    assert!(ALL_OPS.contains(&OP_TEMPLATE));
     assert!(DEFAULT_REMOTE_OPS.contains(&OP_FLEET));
-    assert!(DEFAULT_REMOTE_OPS.contains(&OP_TEMPLATE));
     assert_eq!(subject_focus("hub"), "rmux/hub/focus");
     assert_eq!(subject_all_focus(), "rmux/*/focus");
     assert_eq!(
         subject_rpc_from("hub", OP_FLEET, "laptop"),
         "rmux/hub/rpc/fleet/laptop"
-    );
-    assert_eq!(
-        subject_rpc_from("hub", OP_TEMPLATE, "laptop"),
-        "rmux/hub/rpc/template/laptop"
     );
 
     // Empty optional fields must be omitted when serialized.
@@ -300,9 +237,6 @@ fn test_fleet_and_template_contract_json_and_ops() {
     let decoded_full: FleetHost = serde_json::from_str(&full_json).unwrap();
     assert_eq!(decoded_full, full_host);
 
-    let empty_tmpl_resp = serde_json::to_string(&TemplateResponse::default()).unwrap();
-    assert_eq!(empty_tmpl_resp, "{}");
-
     let clear_focus = FocusEvent {
         host: "hub".to_string(),
         agent: String::new(),
@@ -325,9 +259,6 @@ fn test_fleet_and_template_round_trip_sanitization_and_validation() {
         ALL_OPS,
     )
     .unwrap();
-    // Confirm allowed ops (`OP_LIST`) have already propagated across the link before asserting `fleet` is blocked.
-    request(&pair.hub_conn, "leaf", OP_LIST).unwrap();
-    request(&pair.leaf_conn, "hub", OP_LIST).unwrap();
     // Wait for inter-server leafnode subscription interest (`LS+`) to cross both ways.
     request(&pair.hub_conn, "leaf", OP_FLEET).unwrap();
     request(&pair.leaf_conn, "hub", OP_FLEET).unwrap();
@@ -378,10 +309,6 @@ fn test_fleet_and_template_round_trip_sanitization_and_validation() {
     );
     assert_eq!(got_leaf.jobs[0].script, sterm("\x1b[1mnightly\x1b[0m"));
     assert_eq!(
-        got_leaf.findings[0].summary,
-        sterm("\x1b]0;evil\x07HANDOFF names gone agents")
-    );
-    assert_eq!(
         got_leaf.handoffs[0].path,
         sterm("\x1b[4mdocs/lanes/lead.md\x1b[0m")
     );
@@ -410,87 +337,6 @@ fn test_fleet_and_template_round_trip_sanitization_and_validation() {
         .expect("leaf -> hub fleet");
     assert_eq!(got_hub.host, "hub");
     assert!(got_hub.report.is_none());
-
-    // Template list / start / resume across the link.
-    let list_resp = hub_client
-        .template(
-            &ctx,
-            "leaf",
-            TemplateRequest {
-                action: TEMPLATE_LIST.to_string(),
-                ..Default::default()
-            },
-        )
-        .expect("template list");
-    assert_eq!(list_resp.templates.len(), 1);
-    assert!(!list_resp.templates[0].brief.contains(['\x1b', '\x07']));
-    assert!(!list_resp.templates[0].problem.contains(['\x1b', '\x07']));
-    assert_eq!(
-        list_resp.templates[0].problem,
-        sterm("\x1b[33mmissing brief\x1b[0m")
-    );
-    assert_eq!(
-        list_resp.templates[0].brief,
-        sterm("\x1b]0;evil\x07/srv/project/docs/lanes/builder.md")
-    );
-
-    let start_resp = leaf_client
-        .template(
-            &ctx,
-            "hub",
-            TemplateRequest {
-                action: TEMPLATE_START.to_string(),
-                template: "builder".to_string(),
-                from: "lead@leaf".to_string(),
-            },
-        )
-        .expect("template start");
-    let started = start_resp.agent.expect("started agent");
-    assert_eq!(started.name, "builder");
-    assert_eq!(started.spawned_by, "lead@leaf");
-    assert_eq!(started.detail, sterm("\x1b[31mstarted\x1b[0m"));
-
-    // Person starting a template has empty `from`, which is valid.
-    let resume_resp = hub_client
-        .template(
-            &ctx,
-            "leaf",
-            TemplateRequest {
-                action: TEMPLATE_RESUME.to_string(),
-                template: "builder".to_string(),
-                from: String::new(),
-            },
-        )
-        .expect("template resume");
-    assert_eq!(resume_resp.agent.unwrap().name, "builder");
-
-    // Validation errors on bad template requests.
-    for bad in [
-        TemplateRequest {
-            action: "delete".to_string(),
-            ..Default::default()
-        },
-        TemplateRequest {
-            action: TEMPLATE_START.to_string(),
-            template: String::new(),
-            from: "lead@hub".to_string(),
-        },
-        TemplateRequest {
-            action: TEMPLATE_START.to_string(),
-            template: "../bad".to_string(),
-            from: "lead@hub".to_string(),
-        },
-        TemplateRequest {
-            action: TEMPLATE_START.to_string(),
-            template: "builder".to_string(),
-            from: "bare-name-no-host".to_string(),
-        },
-    ] {
-        assert!(
-            hub_client.template(&ctx, "leaf", bad.clone()).is_err(),
-            "bad template request accepted: {bad:?}"
-        );
-    }
 }
 
 #[test]
@@ -500,7 +346,7 @@ fn test_fleet_unanswered_when_unsubscribed_or_denied_by_remote_ops() {
     let Some(bus) = TestBus::start() else {
         return;
     };
-    let old_ops = [OP_LIST, OP_STATUS];
+    let old_ops = [OP_STATUS];
     let _srv = serve_rpc(
         &bus.conn,
         &bus.host.name,
@@ -527,15 +373,14 @@ fn test_fleet_unanswered_when_unsubscribed_or_denied_by_remote_ops() {
         "want NoRespondersError, got {err:?}"
     );
     assert!(is_unanswered(&err));
-    // Fallback to `list` works right away.
-    let fallback = client
-        .list_host(&Context::background(), &bus.host.name)
+    let st = client
+        .status(&Context::background(), &AgentRef::new("w", &bus.host.name))
         .unwrap();
-    assert_eq!(fallback.agents.len(), 1);
+    assert_eq!(st.status, "idle");
 
-    // 2. Linked pair where `--remote-ops` on BOTH sides lacks `fleet` (`list,status` only),
+    // 2. Linked pair where `--remote-ops` on BOTH sides lacks `fleet` (`status` only),
     //    even though both sides subscribe ALL_OPS locally.
-    let allowed = Some(vec![OP_LIST.to_string(), OP_STATUS.to_string()]);
+    let allowed = Some(vec![OP_STATUS.to_string()]);
     let Some(pair) = linked_pair(allowed.clone(), allowed) else {
         return;
     };
@@ -547,12 +392,19 @@ fn test_fleet_unanswered_when_unsubscribed_or_denied_by_remote_ops() {
         ALL_OPS,
     )
     .unwrap();
-    // Confirm allowed ops (`OP_LIST`) have already propagated across the link before asserting `fleet` is blocked.
-    request(&pair.hub_conn, "leaf", OP_LIST).unwrap();
-    request(&pair.leaf_conn, "hub", OP_LIST).unwrap();
+    let hub_client = RpcClient::new(pair.hub_conn.clone(), Duration::ZERO);
+    let leaf_client = RpcClient::new(pair.leaf_conn.clone(), Duration::from_millis(150));
+    await_::until("status across link", || {
+        let ok = hub_client
+            .status(&Context::background(), &AgentRef::new("w", "leaf"))
+            .is_ok()
+            && leaf_client
+                .status(&Context::background(), &AgentRef::new("w", "hub"))
+                .is_ok();
+        (String::new(), ok)
+    });
 
     // Hub -> Leaf: leaf's DenyImports suppresses interest, so hub gets NoRespondersError immediately.
-    let hub_client = RpcClient::new(pair.hub_conn.clone(), Duration::ZERO);
     let t1 = Instant::now();
     let err_leaf = hub_client
         .fleet(&Context::background(), "leaf", FleetRequest::default())
@@ -564,19 +416,10 @@ fn test_fleet_unanswered_when_unsubscribed_or_denied_by_remote_ops() {
     );
     assert!(is_no_responders(&err_leaf), "got {err_leaf:?}");
     assert!(is_unanswered(&err_leaf));
-    assert_eq!(
-        hub_client
-            .list_host(&Context::background(), "leaf")
-            .unwrap()
-            .agents
-            .len(),
-        1
-    );
 
     // Leaf -> Hub: the hub's access-control list refuses rmux/hub/rpc/fleet/leaf from the
     // leaf, so the query ends with no answer — NoRespondersError (TimeoutError, were
     // the link slow), both matched by `is_unanswered`!
-    let leaf_client = RpcClient::new(pair.leaf_conn.clone(), Duration::from_millis(150));
     let err_hub = leaf_client
         .fleet(&Context::background(), "hub", FleetRequest::default())
         .unwrap_err();
@@ -585,14 +428,6 @@ fn test_fleet_unanswered_when_unsubscribed_or_denied_by_remote_ops() {
         "want NoRespondersError or TimeoutError, got {err_hub:?}"
     );
     assert!(is_unanswered(&err_hub));
-    assert_eq!(
-        leaf_client
-            .list_host(&Context::background(), "hub")
-            .unwrap()
-            .agents
-            .len(),
-        1
-    );
 }
 
 #[test]
@@ -984,25 +819,8 @@ fn test_rpc_null_data_reply_decodes_as_default() {
         StatusResponse::default()
     );
     assert_eq!(
-        client.list_host(&ctx, &host).unwrap(),
-        ListResponse::default()
-    );
-    assert_eq!(
         client.fleet(&ctx, &host, FleetRequest::default()).unwrap(),
         FleetHost::default()
-    );
-    assert_eq!(
-        client
-            .template(
-                &ctx,
-                &host,
-                TemplateRequest {
-                    action: TEMPLATE_LIST.to_string(),
-                    ..Default::default()
-                }
-            )
-            .unwrap(),
-        TemplateResponse::default()
     );
 
     // Omitted `"data"` (`{}`) still fails with `"empty logs reply"`.
@@ -1243,21 +1061,5 @@ fn test_publisher_flush_names_focus_vs_status_events() {
     assert!(
         status_msg.contains("flushing status events:"),
         "expected 'flushing status events:', got: {status_msg}"
-    );
-
-    // 3. Wire `Template` omits empty `problem` and includes non-empty `problem`.
-    let clean_tmpl = Template {
-        name: "builder".into(),
-        backend: "claude".into(),
-        model: String::new(),
-        effort: String::new(),
-        cwd: "/srv/proj".into(),
-        brief: String::new(),
-        problem: String::new(),
-    };
-    let clean_json = serde_json::to_string(&clean_tmpl).unwrap();
-    assert!(
-        !clean_json.contains("problem"),
-        "empty problem must be omitted: {clean_json}"
     );
 }

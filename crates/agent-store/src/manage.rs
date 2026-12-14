@@ -1,6 +1,6 @@
-//! What `agent manage` keeps and does in the store: the sessions a person
-//! stopped tracking, a cache of each transcript's token usage, backups, and
-//! pruning of old records.
+//! What fleet management (`OP_MANAGE` / `control.sock`) keeps and does in the
+//! store: untracked sessions, a cache of each transcript's token usage, backups,
+//! and pruning of old records.
 //!
 //! None of it is a second record of anything: an untracked session is a
 //! choice only a person can make, and the usage cache is rebuilt from the
@@ -17,7 +17,7 @@ use crate::sqlite::{Store, int, parse_time, query_all, text};
 use crate::tree::time_nanos;
 
 pub(crate) const MANAGE_SCHEMA: &str = r#"
-	-- Sessions a person asked agent to stop tracking: agent manage leaves
+	-- Sessions a person asked to stop tracking: OP_MANAGE views leave
 	-- them out unless asked. The transcript itself is untouched.
 	CREATE TABLE IF NOT EXISTS untracked_sessions (
 		harness TEXT NOT NULL,

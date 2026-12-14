@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use agent_allowcmd::Checker;
 use agent_dream::state::{CurrentState, format};
+use agent_service::Checker;
 use agent_store::{Agent, StateEntry, Time};
 
 use super::dream::{HOST_KEY_SCOPE, STATE_KEY_DREAM};

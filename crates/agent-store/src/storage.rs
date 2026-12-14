@@ -16,8 +16,6 @@
 //!   update may be None), `delete_messages_by_agent`, `claim_handover`
 //!   (None if there is no such message awaiting handover), `fail_handover`
 //!   (false if it was already handed over), `get_message_status`.
-//! - Tasks (a standalone repository): `set_task`, `get_task`, `list_tasks`,
-//!   `delete_task`.
 //! - State: `set_state`, `set_states` (atomic), `update_states` (sets entries
 //!   and deletes agent_name's keys in del, atomically), `record_report`
 //!   (update_states plus an agent event, atomically), `get_state`,

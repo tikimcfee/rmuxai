@@ -1,4 +1,4 @@
-agent spawns AI agents (claude, aider, agy) in g3d-termd sessions and
+agent spawns AI agents (claude, agy) in g3d-termd sessions and
 coordinates them: messages, status, permission prompts, and shared state, on
 this host or across hosts linked by the agent bus.
 
@@ -22,78 +22,42 @@ Examples:
 
 Agents:
   spawn       Start a new agent in its own g3d-termd session
-  adopt       Create a bus entry for an existing g3d-termd session
   resume      Start an ended agent again, continuing its last session; --all: every one a reboot ended
-  revive      Bring an ended agent back on its own conversation and re-brief it from its handoff doc
   restart     Restart agents at their turn boundary with handoff preservation and fresh rules/CLI
-  handoff     Ask an agent to write or update its handoff doc
   compact     Compact a running Claude or agy agent's conversation context
-  snapshot    Save, list, and restore local agent roster snapshots
   attach      Open an agent's session in this terminal
-  list        List the agents on this host (or another)
   cleanup     Stop agents and delete their records
-  sessions    List the agent sessions on this host, spawned by agent or not: the newest 25, or filtered
 
-Fleet:
+Talk and observe:
   fleet       Show the agents of this host and every linked peer, and what needs a look
-  focus       Show, set or follow which agent has focus on a host
-  stage       Open a display terminal and stage a command for a person (no Enter)
-  template    Start agents from the templates a host agrees to run, from any host
-  manage      See every agent and session with its tokens and state, and manage the data: untrack, back up, prune
-  dream       Review finished work: consolidate memory and triage friction
-  roster      Which harness and model to spawn: this host's roster, its notes, and pick
-  index       Find things across the dev tree: search, show and map its projects
-  practice    Manage centralized agent rules, skills, and roles
-
-Messages:
-  send        Send a message to an agent: typed in now, or held while it's busy
-  queue       Queue a message, delivered when the agent is idle
-  deliver     Type an agent's held messages in once it's at its prompt (send starts this)
-  watch       Deliver queued messages as agents become idle (runs until Ctrl-C)
-
-Status and waiting:
   status      Show whether an agent is idle, processing, waiting, ...
-  statuses    Say what each status and end reason means
+  send        Send a message to an agent: typed in now, or held while it's busy
   wait        Block until agents reach a status (exit 2 on timeout)
-  approve     Answer yes to an agent's permission prompt
-  deny        Answer no to an agent's permission prompt
-  capture     Print an agent's screen and recent scrollback
-  logs        Print what an agent or session did (prompts, replies, tool calls), even after cleanup
-  transcript  Print one session's events as JSON lines; --follow streams them as they happen
-  events      Stream agent status events from the bus (runs until Ctrl-C)
-  report      Record an agent's status by hand (claude/agy agents report automatically)
-  hooks       Register rmuxai's hook with Claude Code for every session
-  hook        The hook Claude Code runs on each event (installed by agent hooks install)
+  respond     Answer an agent's prompt: approve, always, deny, or a freeform reply
+  logs        Print what an agent or session did (transcript, terminal log, or live --screen)
 
-State and tasks:
+Tools and state:
   state       Read and write agents' key-value state
-  brief       Save reusable briefs, to spawn agents with
-  task        Track fleet work items, verified revision refs, and cleanup artifacts
-
-Jobs:
-  run         Run a script as a job in its own memory-limited scope, and keep its record
-
-Machines (bus):
-  bus         Run and pair this host's agent bus
-
-About this tool:
-  config      Show effective settings from config.json, environment, flags, and defaults
+  stage       Open a display terminal and stage a command for a person (no Enter)
+  index       Find things across the dev tree: search, show and map its projects
   friction    File what got in your way using agent, and read what others filed
-  history     List recent agent commands run on this host
-  skill       Teach Claude Code and agy how to use agent (a skill)
-  version     Print which build of agent this is
+  task        Track fleet work items, verified revision refs, and cleanup artifacts
+  dream       Review finished work: consolidate memory and triage friction
+  run         Run a script as a job in its own memory-limited scope, and keep its record
+  roster      Which harness and model to spawn: this host's roster, its notes, and pick
 
-Low-level sessions (session names, not agent names):
-  session     Create, kill, and list raw g3d-termd sessions
-  keys        Type text into a session (then Enter)
-  key         Press a special key (Enter, Escape, c-c, ...) in a session
+Host and setup:
+  practice    Manage centralized agent rules, skills, and roles
+  bus         Run and pair this host's agent bus
+  config      Show effective settings from config.json, environment, flags, and defaults
+  version     Print which build of agent this is
 
 Additional Commands:
   help        Help about any command
 
 Flags:
-      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
-      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
   -h, --help                    help for agent
   -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
       --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

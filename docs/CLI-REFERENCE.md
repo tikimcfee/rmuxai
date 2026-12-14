@@ -14,133 +14,86 @@ Wrong"). Other hosts and the bus are in `docs/HOSTS.md`, tasks and reports in
 
 ## How it works, in detail
 
-- An existing `g3d-termd` session can also be registered on the bus without
-  restarting what's running in it: `agent adopt <name>` (or `--session <session>`).
-  Cleaning up an adopted agent unregisters it and leaves its session running.
-  rmuxai never launches anything in an adopted session, so `agent resume`
-  refuses one: if its CLI exits, start it there yourself (`claude -c`
-  continues its last conversation) and adopt keeps tracking it.
-  Everything run under an adopted session's pane counts as that agent's,
-  even what a person types at its shell: its messages are tagged
-  `[from <agent>@<host>]`, and what only a person may do (`send --force`,
-  `--refresh`, `--rescan-from`) is refused there. The
+- Everything run under an agent's pane counts as that agent's:
+  its messages are tagged `[from <agent>@<host>]`, and what only a person may do
+  (`send --force`, `--refresh`, `--rescan-from`) is refused there. The
   processes, not the environment or a terminal, say who runs a command (an
   agent can clear `AGENT_NAME`, and agy runs its commands on a terminal of
   their own), and from the processes a person at that shell looks like the
   agent. Do those from another terminal.
 - Status (`idle`, `processing`, `waiting`, `error`, `ended`, `unknown`;
-  `agent statuses` says what each means) comes from the CLI itself for
-  `claude` and `agy`, and from screen scraping for other backends. Claude
-  reports through one hook every Claude Code session runs (`agent hooks
-  install` registers it in Claude Code's user settings, and `agent skill
-  install` installs the `agent` skill for every harness here plus Claude's
-  hook; spawn refuses a Claude agent until the hook is there),
-  which finds its agent from the running
-  processes, and Claude Code's session registry (`~/.claude/sessions/`, each
-  entry proven by pid and start time) says which session an agent's pane
-  runs, including one a person started there by hand, and one Claude Code
-  moved into a background session of its own (the agent goes on in it,
-  event `SessionMoved`). agy's hooks are wired
-  at spawn. `waiting` means blocked on a person, e.g. a permission prompt,
+  `agent help status` and `docs/ARCHITECTURE.md` explain each status and end
+  reason) comes from the CLI itself for `claude` and `agy`, and from screen
+  scraping for other backends. Claude reports through one hook every Claude
+  Code session runs (`agent hooks install` registers it in Claude Code's user
+  settings; `agent practice apply` installs rules and skills including the
+  `agent` skill for detected harnesses; spawn refuses a Claude agent until the
+  hook is there), which finds its agent from the running processes, and Claude
+  Code's session registry (`~/.claude/sessions/`, each entry proven by pid and
+  start time) says which session an agent's pane runs, including one a person
+  started there by hand, and one Claude Code moved into a background session
+  of its own (the agent goes on in it, event `SessionMoved`). agy's hooks are
+  wired at spawn. `waiting` means blocked on a person, e.g. a permission prompt,
   the CLI's workspace trust prompt (Claude or agy in a folder it hasn't
   trusted, which runs no hook: read off its screen, tool `trust`, detail
   `trust: <folder>`), agy's sign-in screen after a reboot when the OS keyring
   is locked (tool `sign-in`, detail `sign-in: agy is not signed in (Select
   login method); a person must sign it in`), or another dialog Claude shows
-  on its own, at startup
-  or when a turn ends, that no hook reports (an offer, a notice, a picker:
-  read off its screen, tool `dialog`, detail `dialog: <title>; Enter
-  picks: <option>`). Keys typed then go to the dialog, so `send` holds
-  messages until it is gone.
-  `error` means the last turn failed (a rate limit, say) and the agent takes
-  input again. `ended` comes with an end reason (`quit`, `gone`, `replaced`,
-  `finished`, `parent`, `closed`), shown as `ended (quit)`. What agy's hooks don't
-  report is read off its screen: a permission or `ask_question` dialog
-  (`waiting`), and a turn that Esc or Ctrl+C ended, which fires no hook
-  (`idle`, detail `interrupted; at its prompt`, source `scrape`).
+  on its own, at startup or when a turn ends, that no hook reports (an offer, a
+  notice, a picker: read off its screen, tool `dialog`, detail `dialog:
+  <title>; Enter picks: <option>`). Keys typed then go to the dialog, so `send`
+  holds messages until it is gone. `error` means the last turn failed (a rate
+  limit, say) and the agent takes input again. `ended` comes with an end reason
+  (`quit`, `gone`, `replaced`, `finished`, `parent`, `closed`), shown as `ended
+  (quit)`. What agy's hooks don't report is read off its screen: a permission or
+  `ask_question` dialog (`waiting`), and a turn that Esc or Ctrl+C ended, which
+  fires no hook (`idle`, detail `interrupted; at its prompt`, source `scrape`).
 
-### What a spawned Claude agent may run without asking
+### PreToolUse hooks and dream confinement
 
-Spawn pre-allows these for the agent's session: `send`, `deliver`, `list`,
-`status`, `statuses`, `wait`, `events`, `capture`, `logs`, `stage`, `sessions`,
-`transcript`, `state get`, `state list`, `brief get`, `brief list`, `history`,
-`friction add`, `friction +1`, `friction list`, `friction show`, `task list`,
-`task show`, `task get`, `task watch`, `task create`, `task add`, `task claim`,
-`task update`, `task note`, `task outbox`, `task check`, `task land-check`,
-`task install-check`, `task block`, `task done`, `task artifacts`, `roster list`,
-`roster show`, `roster pick`, `roster picks`, `roster note`, `practice status`,
-`practice proposals`, and the index's
-reads: `index search`, `index show`, `index tree`, `index related`, `index
-stale`, `index config`, `index usage`, `index misses` (search, show, tree and
-related read another host's index over the bus too, read-only: `ID@HOST` or
-`--host`, or every host that serves one when this host has none).
+Normal spawned agents have no `PreToolUse` command allowlist or blocker:
+`PreToolUse` handles `--interrupt` message delivery for them and otherwise
+leaves tool permissions to the harness.
 
-Everything else prompts the person, on purpose: `spawn`, `resume`, `revive`,
-`template`, and `cleanup` start and stop agents; `run` runs a script; `approve`,
-`deny`, `keys`, and `send --force` would let one agent answer another's
-prompts; `state set`, `task requeue`, `task export`, `task import`, `task
-config`, and `friction resolve` stay prompted too.
-
-Two things allow them. Spawn adds rules for `agent <cmd>` and the
-binary's full path (except `send`, which is judged per call by the hook so
-`-f`/`--file` paths are checked), and rmuxai's own PreToolUse hook approves
-the same commands however the binary is reached: `./bin/agent status`,
-another relative path, a symlink, or `agent -q list`. For `agent send -f`/`--file`, the hook pre-allows only regular files whose
-resolved real path (following symlinks) lies under the agent's working
-directory, `/tmp`, or `/var/tmp` (excluding broad roots like `/` or `$HOME`),
-and emits an explicit `deny` for credential stores (`~/.ssh`, `~/.gnupg`,
-`~/.config/push-scan`, `~/.config/gh`, `~/.aws`, `~/.kube`, `~/.cargo/credentials*`,
-`.env`, etc., even if a symlink or `cwd` lands in an allowed root) and an
-explicit `ask` for any other path, `--stdin`, or `-f -` (forcing a person
-prompt even when broad allow rules exist in user settings). The hook approves
-only one plain run of this binary with a safe
-subcommand (one trailing `;` and a `\` + newline line continuation between
-words, after a space or tab, are accepted). Only `-q`/`--quiet` may come
-before the subcommand, and root flags (`--backend`, `--backend-config`,
-`--termd-ns`) are refused after the subcommand too. A chain (`;`, `&&`, `||`,
-`&`, a pipe), a variable or
-`$(...)`, an `env` or `A=1` prefix, a glob or brace, an unquoted `~` or `#`
-comment, a bare name resolved through a relative or `~` `PATH` entry, control
-characters other than newline and tab inside quotes, or any redirection other
-than `>/dev/null`, `2>/dev/null`, `&>/dev/null`, `>>/dev/null`,
-`2>>/dev/null`, `2>&1`, and `>&2` (`&>>` is refused) gets the normal prompt,
-and so does `$A send ...`: the hook can't see the shell's variables, so run
-the binary by name or path. The hook never denies anything, and a settings
-`deny` rule still wins over it.
+Confined dream and dream-act agents run with `PreToolUse` confinement enabled
+(`DREAM_READ_COMMANDS`, read-only `git -C <repo>` commands, and scoped file
+paths). In a confined role, `PreToolUse` evaluates a single plain invocation of
+the `agent` binary (only `-q`/`--quiet` before the subcommand; no shell chains,
+pipes, variables, globs, or non-`/dev/null` redirections) and fails closed if
+no decision is printed (`docs/DREAMING.md` and `docs/DREAMING-ACT.md`).
 
 ## The core loop, in detail
 
 ### 1. Spawn
 
-Spawn sends the task file or `--brief` as the first message (the old `--task` flag remains a hidden alias for `--brief` on spawn for one release — distinct from `--task-id`, which links the agent to a fleet work item from `agent task`, registers the agent plus any secondary checkout directory and non-default line on success, and injects a compact data-framed `## Assigned work` block into its briefing; a failed spawn registers nothing, only a positive task-not-found fails `--task-id`, and an unreachable store adds a one-line note only when `--task-id` was passed). Without either,
+Spawn sends the optional `[task-file]` as the first message (distinct from `--task-id`, which links the agent to a fleet work item from `agent task`, registers the agent plus any secondary checkout directory and non-default line on success, and injects a compact data-framed `## Assigned work` block into its briefing; a failed spawn registers nothing, only a positive task-not-found fails `--task-id`, and an unreachable store adds a one-line note only when `--task-id` was passed). Without one,
 send the first message yourself. It returns once the CLI has started and
 says what status it found: "idle" means ready for a message. In a folder
 the CLI hasn't trusted, it says the agent is waiting at its workspace trust
-prompt: `agent approve <name>` trusts the folder (a Claude agent's first
-message waits for that, then goes in), or respawn with `--trust-workspace`,
-which answers it at launch (trusting a folder enables its own hooks and
-settings, so only for folders you trust). A Claude agent is launched
-with `--settings '{"env":{"CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY":"1"},"skillOverrides":{"auto-mode-setup":"off"}}'`
+prompt: `agent respond <name> approve --expect trust` trusts the folder (a
+Claude agent's first message waits for that, then goes in), or respawn with
+`--trust-workspace`, which answers it at launch (trusting a folder enables its
+own hooks and settings, so only for folders you trust). A Claude agent is
+launched with `--settings '{"env":{"CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY":"1"},"skillOverrides":{"auto-mode-setup":"off"}}'`
 (its session only, carried across `/restart`): that disables Claude's inline
 feedback surveys and `/auto-mode-setup` there, both of which come up when a
 turn ends and would cover the input line or take the next message's keys. The agent
 starts in the directory you run spawn from (`--cwd DIR` picks another),
 with that project's permission settings; `--skip-permissions` bypasses
 them (use with caution). `--model <model>` runs the CLI on that model
-(claude, agy and aider take one; other backends refuse it), over the bus
+(claude and agy take one; other backends refuse it), over the bus
 too; `agent resume` relaunches on it, and `status -v` shows it.
 `--effort low|medium|high|xhigh|max` (the roster's efforts) does the same
 for the CLI's reasoning effort: claude and agy take one, others refuse it,
-and resume, revive, `status -v`, `fleet` and `template add --effort` carry
+and `resume`, `restart`, `status -v`, and `fleet` carry
 it. `--pick KIND` lets the roster choose instead: it ranks every
 reachable host's entries as `agent roster pick --task KIND` does, prints
 what it chose and why, and spawns that (on another host as `NAME@HOST`,
-which needs that host's `spawn` op; spawn says so if it's refused);
-`--saved NAME[@VERSION]` spawns a saved pick. Both refuse `--backend`,
-`--model` and `--effort`, and with nothing available say what `roster
+which needs that host's `spawn` op; spawn says so if it's refused). It refuses `--backend`,
+`--model` and `--effort`, and with nothing available says what `roster
 list` shows and how to add an entry. `--handoff
 <file>` stores the absolute path of the agent's handoff doc as its `handoff`
-state key, so `agent revive` knows what to re-brief it from and `agent fleet`
+state key, so `agent restart` knows what to re-brief it from and `agent fleet`
 flags it when commits outrun the doc. A spawned or resumed Claude agent gets
 `--name <agent>`, so its Claude session carries the agent's name; an agy
 agent's conversation is renamed (`/rename <agent>`) automatically once its
@@ -153,13 +106,12 @@ directory, or `--cwd`'s; agy: the same, falling back to a parent or child
 directory), says which (id, title, when last active), and goes on as
 `--resume` with it. Either refuses a session still running.
 
-`--termd-ns <ns>` (or `RMUXAI_TERMD_NS`) places the spawned or adopted agent
-in that `g3d-termd` namespace (default `agents`; `default` and `wall` are
-reserved) and records it on the agent row, so follow-up per-agent commands
-(`status`, `list`, `send`, `capture`, `attach`, `resume`, `cleanup`, `fleet`,
-`manage`) resolve the agent's recorded namespace automatically. `cleanup`
-kills only the session in that namespace and leaves the namespace daemon
-running.
+`--termd-ns <ns>` (or `RMUXAI_TERMD_NS`) places the spawned agent in that
+`g3d-termd` namespace (default `agents`; `default` and `wall` are reserved)
+and records it on the agent row, so follow-up per-agent commands (`status`,
+`fleet`, `send`, `logs`, `attach`, `resume`, `restart`, `cleanup`) resolve
+the agent's recorded namespace automatically. `cleanup` kills only the session
+in that namespace and leaves the namespace daemon running.
 
 ### 2. Send
 
@@ -173,9 +125,9 @@ text in it, messages wait (a `send` then says `Held for helper until its
 input line is empty`), and the 10s start once it's empty. Text a CLI draws
 faint there (dim or grey: a placeholder, agy's mode hint) isn't typed
 text. An input line that isn't on screen means something covers it (a
-dialog or notice; `agent capture` shows it), and messages wait for it to
-go. `agent status helper -v` shows `held: N messages` and what they wait
-for, and `agent deliver helper` types them now if the agent is at its
+dialog or notice; `agent logs <name> --screen` shows it), and messages wait
+for it to go. `agent status helper -v` shows `held: N messages` and what they
+wait for, and `agent deliver helper` types them now if the agent is at its
 prompt (`agent deliver helper@hub` asks that host over the bus).
 
 `send -f/--file <path>` reads the message body from a UTF-8 file (up to 512
@@ -183,23 +135,21 @@ KiB, stripping a leading UTF-8 BOM and one trailing newline and rejecting NUL
 or control bytes) instead of passing it on the command line — avoiding shell
 quoting and `"$(cat file)"` command substitutions. `-f -` and `--stdin` read
 piped stdin (agents running on a terminal stdin get an error instead of
-hanging, and should pass `-f <path>`). For spawned agents, `send -f` is
-pre-allowed only when the resolved real path is a regular file under `cwd`,
-`/tmp`, or `/var/tmp` and outside credential stores; other paths prompt.
+hanging, and should pass `-f <path>`).
 
 `send --now` types the message in at once even mid-turn (Claude takes it at
 its next tool boundary, agy queues it for its turn's end), to interrupt;
 that is what `send` always does for other backends. Typing refuses an agent
-at a dialog (the Enter would answer it; use `approve`/`deny`, or `agent key`
-for a question), and `send` refuses an agent whose session has ended. Slash commands
-are always typed, never held.
+at a dialog (the Enter would answer it; use `agent respond`), and `send`
+refuses an agent whose session has ended. Slash commands are always typed,
+never held.
 
 Typing into Claude waits for its input box to show the message before
 pressing Enter, then checks the box emptied, pressing Enter again (3 in
 all) while it still shows the message: a busy Claude otherwise takes an
 Enter that arrives with the text for a newline. If the message still sits
 there, `send` fails saying so (don't send it again), `agent status` prints
-an `unsent:` line, and `agent key agent-<name> Enter` submits it. If the
+an `unsent:` line, and `agent keys agent-<name> --key Enter` submits it. If the
 input box can't be read at all, `send` still types the message but says
 `Typed into <name> without checking it was submitted: <why>`, and `agent
 status` shows an `unchecked:` line until a turn starts.
@@ -247,7 +197,7 @@ puts in the host the call came from, whatever the sender wrote), and the
 name is the sender's claim (historical entries from older hosts can still
 carry `(host not verified)`). A slash command
 (`/compact`, `/model claude-fable-5-1`) is left unmarked whoever sends it,
-so the CLI runs it (`agent history` still records who sent it). A message
+so the CLI runs it (the host's command log still records who sent it). A message
 starting with a path (`/tmp/out.txt is ready`) isn't a command. Claude's
 `/model` also saves the model as the default for every new session in the
 user's settings: to run one helper on another model, `spawn --model`.
@@ -266,12 +216,6 @@ each message `--- #N`. It works mid-turn (`--now`), over the bus, and for
 spawn's first message; `wait --next` and `_result` cover the reply as usual.
 agy takes long typed messages as the request, unchanged.
 
-`agent queue helper "..."` delivers a message when the agent is idle. For a
-Claude or agy agent it does what `send` does. For other backends it needs `agent
-watch` running on this host, and says so when no watcher is running. It's
-local only; use `send` for other hosts, which hold or type a message the
-same way.
-
 ### 4. Read the result
 
 `_result` is written by the Stop hook for both `claude` and `agy` agents
@@ -281,15 +225,14 @@ stays `processing` and stores no result until that work finishes and the CLI
 takes another turn. `logs` reads the CLI's own transcript for `claude` and `agy` agents
 (`--full` for whole text and tool output; `--terminal` for the terminal
 log, which other backends get), and survives cleanup; `logs NAME@HOST` reads
-another host's agent. `capture` is the live screen, on this host or
-another. It prints plain text; `--raw` keeps the colors and styling as SGR
-escape codes (`| cat -v` to read them), which tell, say, dim placeholder
-text from typed text; `--json` prints the screen as data (rows of style
-runs, and the cursor). Both come from g3d-termd's cells (its `grid`
-capture, termd protocol 1.7): `--raw`'s codes are written here from them,
-never the program's own escape sequences, and a termd (or another host)
-that predates grid capture gives plain text. To watch an agent without
-taking over its terminal, use `capture`, `attach --watch`, or `attach --no-take`.
+another host's agent. `logs NAME --screen` prints the live terminal screen, on
+this host or another (refused inside a confined dream). It prints plain text;
+`--raw` keeps the colors and styling as SGR escape codes (`| cat -v` to read
+them), which tell, say, dim placeholder text from typed text; `--json` prints
+the screen as data (rows of style runs, and the cursor). Both come from
+`g3d-termd`'s grid capture (`--raw`'s codes are written from the cells, never
+the program's own escape sequences). To watch an agent without taking over its
+terminal, use `logs --screen`, `attach --watch`, or `attach --no-take`.
 
 ### Attaching to an agent
 
@@ -359,8 +302,7 @@ running), `"control_socket"`, and `"control"`. Remote `termd/<ns>` access
 requires `stream` in `--remote-ops`; non-agent namespaces (`rs-wall`,
 `default`, etc.) are served by default and can be toggled per host with `agent
 bus start|restart --non-agent-namespaces on|off` (`agents` is always served).
-Each stream open and close is recorded in the target host's command log (`agent
-history`).
+Each stream open and close is recorded in the target host's command log.
 
 `<data dir>/bus/control.sock` (mode `0600`, peer-uid checked, guarded by
 `control.lock`, capped at `64` active connections — excess connections receive
@@ -368,7 +310,7 @@ history`).
 multiplexed NDJSON fleet control (`hello`, in-process local and cross-host `rpc`
 as verified local host `Caller::verified(own_host)` — `target: "tasks"` allows
 only `tasks`, and `target: "all"` allows only read ops `manage`, `fleet`,
-`list`, `status`, `roster`, `state`, `logs`, `capture`, `index` — post-bump
+`status`, `roster`, `state`, `logs`, `capture`, `index` — post-bump
 `events_subscribe`, and `focus_set`/`focus_clear` with control-owned auto-clear
 on EOF and stale-record cleanup on start). Local `spawn` over `control.sock`
 (capability `"roster"`, alongside opt-in `Slice::Roster` on `view`/`manage`) is
@@ -379,29 +321,38 @@ when full or for a duplicate `(host, name)` already spawning), expands `"~"` /
 remote spawns over the bus using the target host's `--remote-ops` and `spawn.*`
 defaults.
 
-### 5. Answer permission prompts
+### 5. Answer prompts
 
-The CLI's workspace trust prompt is one too (`status -v`: tool `trust`,
-detail `trust: <folder>`): `approve` picks "Yes, I trust this folder" (for
-good, so no `--always`) and the CLI starts; `deny` picks "No, exit", the CLI
-exits, and the agent is `ended (quit)`. Approve only folders you'd let it
-work in: trusting one also enables its own hooks and settings.
+`agent respond <name>[@host] <reply...> [--expect TOOL] [--always] [--force]`
+answers any waiting prompt:
 
-So is a dialog Claude shows on its own (`status -v`: tool `dialog`, detail
-`dialog: <title>; Enter picks: <option>`): `deny` presses Escape, which
-closes it (an offer takes that for "not now"; no turn is cancelled), and
-`approve` presses Enter, picking the option the detail names. `--expect
-dialog` names it; `agent key agent-<name> <key>` answers it otherwise.
-Messages held meanwhile go in once it is gone and the agent has been at
-its prompt for 10s.
-
-A CLI sign-in screen (`status -v`: tool `sign-in`, e.g. agy's `"Select login
-method:"` after a reboot) cannot be answered with `approve` or `deny` (both
-refuse, even with `--force`, so nothing picks an OAuth flow unattended) and
-`send --now` refuses to type into it. `agent spawn` prints guidance and exits
-1 while leaving the session alive so a person can sign in with `agent attach
-<name>` (or remove it with `agent cleanup <name>`); held messages deliver
-once signed in.
+- **Permission prompt:** `approve` (or `yes`/`y`) approves once, `always` (or
+  `approve --always`) approves and stops asking for that action, `deny` (or
+  `no`/`n`) rejects (cancelling the turn in Claude).
+- **Workspace trust prompt** (`status -v`: tool `trust`, detail `trust:
+  <folder>`): `respond <name> approve --expect trust` picks "Yes, I trust this
+  folder" (for good, so no `--always`) and the CLI starts; `respond <name> deny`
+  picks "No, exit", the CLI exits, and the agent is `ended (quit)`. Approve only
+  folders you'd let it work in: trusting one also enables its own hooks and
+  settings.
+- **CLI dialog** (`status -v`: tool `dialog`, detail `dialog: <title>; Enter
+  picks: <option>`): `respond <name> deny` presses Escape to close it (no turn
+  is cancelled), and `respond <name> approve --expect dialog` presses Enter to
+  pick the option named in the detail; `agent keys <name>@host --key <chord>`
+  (or `g3d --ns agents key` locally) sends another key chord when needed.
+  Messages held meanwhile go in once it is gone and the agent has been at its
+  prompt for 10s.
+- **Interactive questions** (`status -v`: tool `AskUserQuestion` /
+  `ask_question`, detail starts `question:`): any reply (`2`, short text, or
+  literal `yes`/`no`) is typed followed by Enter. Freeform text is refused at
+  binary permission, trust, and CLI dialog prompts unless `--force` is passed,
+  so a typo cannot accidentally confirm a menu.
+- **CLI sign-in screen** (`status -v`: tool `sign-in`, e.g. agy's `"Select login
+  method:"` after a reboot): `respond` refuses (even with `--force`) so nothing
+  picks an OAuth flow unattended, and `send --now` refuses to type into it.
+  `agent spawn` prints guidance and exits 1 while leaving the session alive so a
+  person can sign in with `agent attach <name>` (or remove it with `agent
+  cleanup <name>`); held messages deliver once signed in.
 
 Claude can queue several prompts (parallel tool calls, or a subagent's, which
 can still be asking after the main turn ends). `status -v` describes the one
@@ -413,11 +364,10 @@ turn; denying a subagent's ends only that call.
 ### 6. Clean up
 
 `--ended` names them for you: every agent on this host whose status (as
-`agent status` resolves it) is ended, but the caller. An ended agent's
-helpers that are still running stay, and it says so. An adopted agent's
-session stays running.
-It ends with a total; `--dry-run` lists each agent, how it ended, what
-happens to its session, and how many held messages go with it.
+`agent status` resolves it) is ended, except the caller. An ended agent's
+helpers that are still running stay, and it says so. It ends with a total;
+`--dry-run` lists each agent, how it ended, what happens to its session, and
+how many held messages go with it.
 
 ### After a reboot: resume
 
@@ -433,7 +383,7 @@ this user's own and no termd answering there for the agents' namespace
 (say, left over from a scratch probe), a missing terminal says nothing, so
 every agent's status is `unknown` (source `termd-dir`), with a detail that
 names `G3D_TERMD_DIR` and says whether this user's own directory has a
-termd. `send`, `resume`, `resume --all`, `revive`, `attach` and `cleanup
+termd. `send`, `resume`, `resume --all`, `restart`, `attach` and `cleanup
 --ended` print that hint and do nothing; unset `G3D_TERMD_DIR`. If you
 keep agents in a relocated dir on purpose (`G3D_TERMD_DIR` set in your
 profile), a reboot leaves them `unknown`, not `ended (gone)`: start a termd
@@ -442,18 +392,16 @@ them ended as usual.
 `resume` (or `resume name@host`, for another host's) starts one again on
 its last session, in the directory it ran in, keeping its name, backend, parent (its helpers stay its helpers),
 the model it was spawned on, its own state keys and `_result`, and delivers messages held for it. Claude
-and agy agents only, and not an adopted one (its session is a
-person's: start the CLI there yourself). Any caller may resume any agent.
-To continue
-a session no agent owns, `agent spawn <name> --resume <session>`, or
+and agy agents only. Any caller may resume any agent.
+To continue a session no agent owns, `agent spawn <name> --resume <session>`, or
 `--continue` for the most recent one in the directory.
 
 `--all` resumes every agent here whose status is `ended (gone)` and that
 can be resumed: what a reboot or a stopped `g3d-termd` leaves. An agent
 that ended any other way (`quit`, `finished`, `closed`, `replaced`,
 `parent`) was ended on purpose, so `--all` lists it as skipped and leaves
-it (name it to resume it), and so with a gone one it can't resume (aider,
-adopted, no session), saying why. Parents come back before their helpers,
+it (name it to resume it), and so with a gone one it can't resume (shell or
+no session), saying why. Parents come back before their helpers,
 one depth of the tree at a time, a few at once within it. It prints one
 line per ended agent (`resumed`, `skipped`, `failed`) in a stable order,
 then a total, and exits 1 if any resume failed. Inside an agent it covers
@@ -461,59 +409,17 @@ every gone agent here but the caller. `--skip-permissions` and `--trust-workspac
 apply to each; `--attach` is refused, and so is a name: `--all` is this
 host's, so run it on the other host for that host's agents.
 
-### Continuing work from a handoff: revive
+### Turn-boundary restart and compact
 
 ```bash
-agent revive helper                             # resume (or take over its pane's CLI) + send re-brief
-agent revive helper --handoff docs/lanes/helper.md   # set its handoff doc and re-brief from it
-agent revive helper --no-brief                  # bring it back without sending a re-brief
-```
-
-Use `resume` (`resume --all` after a reboot) when an ended agent only needs
-its CLI started again where it stopped. Use `revive` when an ended `claude`
-or `agy` agent should read its handoff doc and carry on, or when a person
-already started its CLI again by hand in the agent's pane (say, after
-quitting to re-login):
-
-- If nothing runs in its pane, `revive` resumes its last session just as
-  `agent resume` does.
-- If a CLI of its backend is already running in its pane, `revive` takes that
-  running CLI as the agent's without launching a new process, so `status` and
-  `send` reach it again. (A hand-started `agy` lacks the hooks `agent` wires
-  at launch, so its status comes from its screen and messages are typed
-  rather than held until you quit it and run `agent revive <name>` again.)
-
-`revive` then sends a re-brief pointing at `--handoff <file>` (saved as state
-key `handoff`), else the existing `handoff` state key (from `spawn --handoff`
-or `state set`), else `docs/lanes/<name>.md` in the agent's directory when
-that file exists (with none, it notes the revive without a handoff doc). In
-every case the re-brief tells the agent that no reply is needed unless it was
-mid-task or has something to report, and appends the compact `## Assigned work`
-block for the agent's non-terminal tasks (including `active` items held across
-`ended (gone)`) (`--no-brief` skips the re-brief).
-Any caller may revive any agent, itself included (to take over a CLI
-started again by hand in its own pane). When an agent's
-record says ended but its CLI runs in its pane again, `send` says so and
-names the `revive` that takes it over. `agent revive name@host` revives an
-ended agent on another host over the bus (`OP_REVIVE`); `--skip-permissions`
-and `--trust-workspace` are refused remotely (while flags persisted in the
-agent's `_launch_spec` at original spawn are preserved on that host).
-
-### Turn-boundary restart, handoff, compact, and snapshots
-
-```bash
-agent restart helper                             # wait for turn end, /exit, revive on latest rules/CLI
+agent restart helper                             # wait for turn end, /exit, relaunch on latest rules/CLI
 agent restart --self --handoff docs/lanes/me.md  # arm bus watch, finish turn, auto-restart & re-brief
 agent restart --cancel helper                    # abort an in-flight pre-exit restart wait
 agent restart --now helper                       # restart immediately (supersedes a waiting restart)
 agent restart --stale-practice --dry-run         # preview stale agents (self scheduled last)
 agent restart --stale-practice                   # restart all stale agents on this host
 agent restart --stale --fleet --apply-practice   # fleet-wide stale restart with practice apply
-agent handoff helper [--to FILE] [--wait]        # request a handoff brief (event-driven --wait)
 agent compact helper [focus...] [--wait]         # send /compact to an idle claude or agy agent
-agent snapshot save [--name ID] [--note TEXT]    # save local roster + launch specs to snapshots/
-agent snapshot list                              # list saved host snapshots
-agent snapshot restore ID [--apply]              # dry-run by default; --apply revives previously running ended agents
 ```
 
 Each host's `agent bus run` hosts a single event-driven `RestartController`
@@ -524,19 +430,23 @@ event-driven for idle and any running `agent run` jobs (continuing through
 mid-turn permission prompts, holding OS `ExitWatch` descriptors on blocking job
 processes so a killed runner wakes and settles immediately via `CHANGED_JOBS`,
 and waiting unbounded on scheduled/detached waits unless `--timeout` is set,
-while handoff, `/exit`, PID reap and relaunch stay bounded), re-verifies idle
-and zero running jobs before sending `/exit`, drains exiting CLI PIDs via OS
-events (`ExitWatch`), and relaunches unconditionally with preserved
-`_launch_spec` and latest `practice_ver` / CLI version. Visible `agy` footer
-task counts are printed as an informational CLI note only and do not block the
-controller. An in-flight pre-exit wait can be aborted with `--cancel` or
-superseded with `--now` (once `/exit` or relaunch starts, cancellation is
-refused). In bulk selectors (`--stale*`, `--all`), the host controller restarts
-idle/ended agents with no running jobs synchronously and detaches busy targets
-with output stating what each agent is waiting on; any recorded
-failed/interrupted restarts on scoped hosts are surfaced in the output (and
-flagged in `agent fleet`), and the calling agent is always scheduled last with
-`--detach` so it never deadlocks waiting on itself.
+while `--with-handoff`, `/exit`, PID reap and relaunch stay bounded),
+re-verifies idle and zero running jobs before sending `/exit`, drains exiting
+CLI PIDs via OS events (`ExitWatch`), and relaunches unconditionally with
+preserved `_launch_spec`, latest `practice_ver` / CLI version, and a re-brief
+pointing at `--handoff <file>` (saved as state key `handoff`), else the
+existing `handoff` state key, else `docs/lanes/<name>.md` when present (plus
+the compact `## Assigned work` block; `--no-brief` skips the re-brief). Already
+ended agents relaunch directly (or take over a matching CLI restarted by hand
+in the pane). Visible `agy` footer task counts are printed as an informational
+CLI note only and do not block the controller. An in-flight pre-exit wait can
+be aborted with `--cancel` or superseded with `--now` (once `/exit` or relaunch
+starts, cancellation is refused). In bulk selectors (`--stale*`, `--all`), the
+host controller restarts idle/ended agents with no running jobs synchronously
+and detaches busy targets with output stating what each agent is waiting on;
+any recorded failed/interrupted restarts on scoped hosts are surfaced in the
+output (and flagged in `agent fleet`), and the calling agent is always
+scheduled last with `--detach` so it never deadlocks waiting on itself.
 
 ## Coordination patterns, continued
 
@@ -563,23 +473,17 @@ values are cut, longest first, keeping their start, and stderr says which.
 `state set` and `state clear` change this host's state only and refuse
 `name@host`.
 
-Use it for explicit signals and results, not grepping `capture` output for
-"done". Any agent can read or write any agent's keys, so write under your
+Use it for explicit signals and results, not grepping `logs --screen` output
+for "done". Any agent can read or write any agent's keys, so write under your
 own name. State belongs to an agent record: a coordinator not spawned by
-`agent` can't have any, and `cleanup` deletes it. `state set` prompts the
-person when a spawned agent runs it, so for routine results prefer
+`agent` can't have any, and `cleanup` deletes it. For routine results, prefer
 `_result` and messages.
 
-### Handoff and reusable briefs
+### Handoff
 
 Agents can coordinate directly: tell agent A, in its brief, to run
 `agent send agent-b "agent-a finished; results are in out/results.json"`
-when it's done. Store a brief once to spawn several agents with it:
-
-```bash
-agent brief set review -f tasks/review.md  # stores the content, not the path
-agent spawn reviewer --backend claude --brief review
-```
+when it's done.
 
 ### Heavy jobs: `agent run`
 
@@ -763,83 +667,21 @@ has the rules, and `docs/ARCHITECTURE.md` ("Sessions") where each field
 comes from. This host only. `claude_projects_dir`, `agy_brain_dir` and
 `kimi_sessions_dir` in the JSON app config change where it looks.
 
-### Manage: who runs what, tokens, and the data
+### Fleet displays, manage RPC, and live transcripts
 
-```bash
-agent manage view                     # per host: agents, sessions by state, tokens, friction, data on disk
-agent manage view --json              # the whole view (agent-manage's View): what the wall and scripts consume
-agent manage view --only agents       # only the listed slices (agents, sessions, friction, history, data, usage, practice, roster, tasks)
-agent manage view --only agents --departed --hosts hub,laptop   # include departed agents; ask only those hosts
-agent manage view --only friction --fresh   # bypass peers' event-invalidated reply cache (used by event-triggered refreshes)
-agent manage view --local --usage-budget 2s   # this host only; count tokens for at most 2s
-agent manage untrack --state ended,dormant --older-than 30d --dry-run
-agent manage untrack claude:3f3a9c    # one session (HARNESS:ID, or the start of an id), with its subagents
-agent manage track --all              # track every untracked session again
-agent manage backup --keep 5          # copy the database to backups/rmuxai-<date>-<time>.db
-agent manage prune --older-than 30d --logs --dry-run
-```
-
-`manage view` joins what `fleet`, `sessions`, `friction list` and `history`
-show into one document per host, and adds two things: each session's
-state and its token usage. The state is decided from the status `agent
-sessions` resolves and whether the transcript is on disk: `running` (a CLI
-holds it), `dormant` (`ended (gone)`: not on right now, nobody ended it,
-resumable), `ended` (on purpose: quit, finished, closed, replaced, parent),
-`missing` (an agent's record names it, the transcript isn't there), `unknown`;
-plus a `stale` flag for one that isn't running and wasn't written for
-`--stale-days` (14). Tokens are counted from the transcripts' own records of
-each model call (input, output, cache read, cache write, and `context_tokens`,
-the latest call's prompt size; no harness records the model's window), per
-session, with a second sum that includes its subagents. Counting reads whole
-transcripts, so the store caches each count by path and reads only what a
-transcript gained; `--usage-budget` bounds one view's counting
-(`usage_pending` says how many sessions are left), and a peer is always asked
-with 2s and for its newest 300 sessions. On peers, `manage` computes `agents`,
-`sessions`, `data`, and `history` fresh per request (so wall-clock `stuck`
-flags, screen-scraped prompts, hookless backends, transcript scans, and
-untriggered tables are never served stale), and caches only `friction` and
-`usage` replies purely until invalidated by events/RPCs or on-disk file changes
-(`usage-snapshot.json` and practice metadata), with no wall-clock TTL (`--fresh`
-bypasses the cache and refreshes the canonical entry). A host's LLM plan limits
-(`llm_usage`: Claude's session and week limits used and when they reset, GLM,
-Kimi Code, agy, OpenRouter) are llm-exp's own figures, read from the snapshot
-its usage widget's CLI caches (`~/.cache/llm-exp/usage-snapshot.json`); `agent`
-asks no provider, and a host without that file has none. The widget runs
-`agent -q bus announce usage` after each write, which publishes a
-`changed` event of kind `usage` for this host (with no bus running it
-publishes nothing and exits 0), and displays read that host's usage again.
-For wake or network-change recovery, `agent-busd` listens for OS wake and
-network events automatically and exposes the same probe locally as
-`agent bus probe [--reason wake|network|manual] [--json]` (local unix socket
-only; closes links whose local address disappeared or whose route lookup to the
-peer failed, wakes peers waiting in connect-retry backoff, and forces a control
-transmit on surviving peer links).
-
-Nothing in it is a second record: the store keeps only which sessions a
-person untracked and the token cache. `--departed` also appends departed
-(cleaned up) agents to the `agents` slice (`live: false`, `ended_at` set,
-`resumable: false`, via `agent_service::departed_agents`; older
-peers ignore it): at most one row per departed name (its newest ended run,
-excluding names that are live again), capped at the newest 200 by `ended_at`
-with `departed_omitted` counting any left out. Departed rows are keyed by
-`name@host`; legacy rows from pre-runs stores have an empty
-`ended_at` and still `live: false`. `--hosts h1,h2` asks only those hosts
-(this host only if named; fleet tasks stay included as before). `untrack` makes `manage view` leave a
-session out (`--untracked` shows them); the transcript stays, the harness can
-still resume it, and `agent sessions` still lists it. It never takes a running
-session unless named with `--force`. `agent cleanup` is what removes an ended
-agent's record. `prune` deletes old records of finished things (history,
-agent events, departed agents' runs, ended sessions' reports, delivered
-messages, finished jobs; with `--logs`, departed agents' logs), backing the
-database up first, and never recorded agents, state, held messages, friction
-or transcripts. These commands prompt the person when an agent runs them.
-
-The wall (`glyph3d-rs`) draws `agent manage view --json` (and `--only <slices>`
-on incremental bus updates, fetching fleet-level `tasks` through
-the `tasks` op routing and selectively refreshing individual items via
-`agent task show --json -- <id>` on `Changed` events) through the shared
-UI-free model crate (`crates/agent-manager-core`), and runs `agent` commands for
-actions. Scripts can read the same JSON.
+Displays such as the wall (`glyph3d-rs`) read fleet snapshots over
+`control.sock` (`view`, `OP_MANAGE` slices: `agents`, `sessions`, `friction`,
+`history`, `data`, `usage`, `practice`, `roster`, `tasks`) through the shared
+UI-free model crate (`crates/agent-manager-core`). On peers, `manage` computes
+`agents`, `sessions`, `data`, and `history` fresh per request and caches
+`friction` and `usage` replies until invalidated by events/RPCs or on-disk file
+changes (`~/.cache/llm-exp/usage-snapshot.json` and practice metadata). The
+usage widget runs `agent -q bus announce usage` after each write to publish a
+`changed:usage` event; `agent-busd` also listens for OS wake/network events
+and exposes `agent bus probe [--reason wake|network|manual] [--json]`.
+Session untrack/track, database backups, and log/record pruning are exposed as
+local `control.sock` RPCs (`manage_untrack`, `manage_track`, `manage_backup`,
+`manage_prune`).
 
 ```bash
 agent transcript helper                   # one session's events as JSON lines: a session line, then events
@@ -866,27 +708,25 @@ sent (local only). `agent logs` is the same events for a person.
 
 | Symptom | What to do |
 |---------|------------|
-| `waiting` | `status -v` shows the prompt; approve, deny, or ask the person. Tool `trust` is the CLI's workspace trust prompt: approve trusts the folder. Tool `sign-in` is the CLI's login screen (e.g. agy after a reboot): `approve`/`deny` refuse; a person signs in via `agent attach <name>` (or removes it with `agent cleanup <name>`). Tool `dialog` is a dialog Claude showed on its own (an offer, a notice): `deny` closes it, and held messages go in. |
-| `send` says a dialog took the message, or `Typed into X without checking ...: its input box never showed the message` | A dialog came up as it typed (or the screen isn't one agent reads): `status -v` and `capture` show it; `deny` closes a dialog, then send again. |
-| `unknown` (non-hook backends) | `capture` to look; coordinate on state or messages instead. |
+| `waiting` | `status -v` shows the prompt; answer with `agent respond <name> approve\|always\|deny\|<reply>` or ask the person. Tool `trust` is the CLI's workspace trust prompt: `respond <name> approve --expect trust` trusts the folder. Tool `sign-in` is the CLI's login screen (e.g. agy after a reboot): `respond` refuses; a person signs in via `agent attach <name>` (or removes it with `agent cleanup <name>`). Tool `dialog` is a dialog Claude showed on its own (an offer, a notice): `respond <name> deny` closes it, and held messages go in. |
+| `send` says a dialog took the message, or `Typed into X without checking ...: its input box never showed the message` | A dialog came up as it typed (or the screen isn't one agent reads): `status -v` and `logs <name> --screen` show it; `respond <name> deny` closes a dialog, then send again. |
+| `unknown` (non-hook backends) | `logs <name> --screen` to look; coordinate on state or messages instead. |
 | Every agent `unknown`, source `termd-dir`, and `send` says `no termd answers ... in G3D_TERMD_DIR=...` | `G3D_TERMD_DIR` is set (a scratch probe's, say) to a dir with no termd: `unset G3D_TERMD_DIR`. The agents weren't ended. |
-| `error` | The last turn failed (e.g. rate limit); it takes input again. `capture` or `logs` shows why. |
-| `ended (...)` | The reason says how (`agent statuses`); `agent resume <name>` continues its session (claude, agy), or `agent revive <name>` continues it (or takes over a CLI restarted in its pane) and sends its handoff re-brief; `agent logs <name>` shows its last output; `agent cleanup <name>` removes the record. |
+| `error` | The last turn failed (e.g. rate limit); it takes input again. `logs <name> --screen` or `logs <name>` shows why. |
+| `ended (...)` | The reason says how (`docs/ARCHITECTURE.md` lists them); `agent resume <name>` continues its session (claude, agy), or `agent restart <name>` continues it (or takes over a CLI restarted in its pane) and sends its handoff re-brief; `agent logs <name>` shows its last output; `agent cleanup <name>` removes the record. |
 | Every agent `ended (gone)` after a reboot | `agent resume --all --dry-run`, then `agent resume --all`: it resumes each one the reboot ended, parents first, and leaves the ones ended on purpose. `agent bus service install --resume ...` does it at boot. |
 | The bus is down after a reboot | `agent bus start` (it uses the saved settings). To have it start by itself: `agent bus service install`. |
-| `wait` timed out | `status -v` and `capture`: still working, stuck, or missed the turn? |
-| Stuck at an unexpected screen | `agent key agent-<name> Enter`, or `agent key agent-<name> c-c` to interrupt. |
-| Queued messages never arrive (not Claude or agy) | Start `agent watch` (one per host is enough). |
-| A held message hasn't arrived | `status -v` shows `held:` and what it waits for: the turn's (or agy's step's) end, 10s at the prompt after an Esc/deny, or an empty input line (clear what's typed there, or close what covers it: `agent capture`); `agent deliver <name>` (or `<name>@host`) types it now if the agent is at its prompt. |
-| `send` says the message is still in the input box; `status` shows `unsent:` | Enter didn't submit it: `agent key agent-<name> Enter` does. Don't send it again. |
-| Leftover session blocks a spawn | `agent session list`, then `agent session kill agent-<name>`. |
-| Spawn says the agent already exists | Pick another name, or clean up the old one; if it has ended, `agent resume <name>` or `agent revive <name>` continues it. |
-| `agent fleet` shows a linked host as `unreachable` | Its bus doesn't list `fleet` in `--remote-ops` (settings saved before `fleet` existed win over the defaults): on that host, `agent bus restart --remote-ops <its list>,fleet,template,manage,roster`. |
-| `agent state get name@host` says "no bus answering ... does it allow \"state\"" | That host's bus doesn't serve `state`: its `agent` (and `agent-busd`) predate it, or its saved `--remote-ops` list does (`agent bus status` there shows it). On that host, after updating both binaries: `agent bus restart --remote-ops <its list>,state`. |
-| `agent cleanup name@host` prints `failed "name@host"` with a hint that its `--remote-ops` leaves cleanup out | The same for `cleanup`: on that host, after updating both binaries, `agent bus restart --remote-ops <its list>,cleanup`. |
+| `wait` timed out | `status -v` and `logs <name> --screen`: still working, stuck, or missed the turn? |
+| Stuck at an unexpected screen | `agent keys agent-<name> --key Enter`, or `agent keys agent-<name> --key ctrl+c` to interrupt (locally: `g3d --ns agents key`). |
+| A held message hasn't arrived | `status -v` shows `held:` and what it waits for: the turn's (or agy's step's) end, 10s at the prompt after an Esc/deny, or an empty input line (clear what's typed there, or close what covers it: `agent logs <name> --screen`); `agent deliver <name>` (or `<name>@host`) types it now if the agent is at its prompt. |
+| `send` says the message is still in the input box; `status` shows `unsent:` | Enter didn't submit it: `agent keys agent-<name> --key Enter` does. Don't send it again. |
+| Leftover session blocks a spawn | `g3d --ns agents ls`, then `g3d --ns agents kill agent-<name>`. |
+| Spawn says the agent already exists | Pick another name, or clean up the old one; if it has ended, `agent resume <name>` or `agent restart <name>` continues it. |
+| `agent fleet` shows a linked host as `unreachable` | Its bus doesn't list `fleet` in `--remote-ops` (a saved list wins over the defaults): on that host, `agent bus restart --remote-ops <its list>,fleet,manage,roster`. |
+| `agent state get name@host` says "no bus answering ... does it allow \"state\"" | That host's bus doesn't serve `state`: its saved `--remote-ops` list leaves it out (`agent bus status` there shows it). On that host: `agent bus restart --remote-ops <its list>,state`. |
+| `agent cleanup name@host` prints `failed "name@host"` with a hint that its `--remote-ops` leaves cleanup out | The same for `cleanup`: on that host, `agent bus restart --remote-ops <its list>,cleanup`. |
 | `agent run` says `runs without memory limits` or `couldn't ask systemd to spare g3d-termd's units` | On macOS or Linux without a user `systemd` manager, jobs run plainly with provenance only (`agent run --show <id>`); where `systemd-oomd` watches the root-owned user slice rather than user units, the job's own `MemoryMax` + `MemorySwapMax=0` scope is what protects the terminal (`--no-protect` skips the `g3d-termd` check). |
-| After `agent revive`, an agy agent says it runs without hooks | A person started `agy` by hand in its pane, without the `--add-dir` hooks `agent` wires at launch (status comes from its screen and messages are typed): quit `agy` there and run `agent revive <name>` again so `agent` launches it. |
-| What did I (or a helper) just run? | `agent history --agent <name> --failed`. |
+| After `agent restart`, an agy agent says it runs without hooks | A person started `agy` by hand in its pane, without the `--add-dir` hooks `agent` wires at launch (status comes from its screen and messages are typed): quit `agy` there and run `agent restart <name>` again so `agent` launches it. |
 
 Commands that change things print what they did, so read their output
 before assuming. Then, if the tool was the obstacle, `agent friction add`.
@@ -905,9 +745,9 @@ Known gaps; `agent friction list` has the rest.
 - A coordinator not spawned by `agent` has no record: it can't `state set`
   or be sent messages. It reads its helpers' `_result` and state.
 - A custom backend (`--backend-config <file>`) isn't remembered after spawn:
-  pass the file again to `status`, `wait`, and `watch` for that agent.
+  pass the file again to `status` and `wait` for that agent.
 - Reusing a parent's name gives the new agent the old one's helpers.
-- `capture` reads agents only, not raw `agent session new` sessions.
+- `logs --screen` reads managed agents only, not arbitrary `g3d` terminals.
 - A message over 10,000 characters that a hook hands Claude (a long typed
   one, or held ones) reaches the model as a file Claude saved, with a 2 KB
   preview and its path: the model reads the rest itself.
@@ -952,7 +792,7 @@ Known gaps; `agent friction list` has the rest.
   transcript line within 200ms of Stop, `_result` for that turn stays empty
   (`agent logs` still reads it once flushed).
 - An agy CLI started by hand in an agent's pane and taken over by `agent
-  revive` runs without spawn hooks until restarted through `agent`: status
+  restart` runs without spawn hooks until restarted through `agent`: status
   comes from its screen and messages are typed rather than held.
 - On Linux systems where `systemd-oomd` monitors the root-owned user slice, it
   ignores `ManagedOOMPreference=avoid` on user `g3d-termd` units (`agent run`
@@ -960,17 +800,9 @@ Known gaps; `agent friction list` has the rest.
   protects the terminal). On macOS, `agent run` records provenance without
   memory limits.
 - Messages held for an agent that exits stay pending while it is ended, and go
-  out if `agent resume` or `agent revive` brings it back; `cleanup` deletes
+  out if `agent resume` or `agent restart` brings it back; `cleanup` deletes
   them.
-- `queue` needs `agent watch` running on this host, except for Claude and
-  agy agents.
-- Pre-allowed commands still prompt when run through a variable
-  (`$A send`), chained, piped, or given root flags (`--backend-config`,
-  `--termd-ns`, `--backend`); see "What a spawned Claude agent may run
-  without asking".
 - Bus replies are unsigned (see trust, in `docs/HOSTS.md`).
-- A host on an older `agent` omits newer `list` fields (`model`, `detail`,
-  `session_id`, `cwd`, `attached`, `resumable`): absent means unknown.
 
 ## Custom Backends
 
@@ -988,7 +820,7 @@ with the two patterns.
 ## Practice Store (`agent practice`)
 
 Manage centralized standing rules, shared skills, and roles across every
-harness (`claude`, `agy`, `aider`, `shell`, and custom `--backend-config`
+harness (`claude`, `agy`, `shell`, and custom `--backend-config`
 harnesses):
 
 ```bash
@@ -996,7 +828,7 @@ agent practice set-source ~/practice-store           # record the authoritative 
 agent practice check [--repo ~/src/myrepo]           # validate schema, tree hygiene, and <20 KB budgets
 agent practice publish                               # publish an immutable monotonic snapshot (vN) and emit changed:practice
 agent practice sync [--from HOST]                    # pull the latest verified snapshot from the hub over OP_PRACTICE
-agent practice apply [--dry-run] [--force]           # unpack snapshot into detected harnesses (Claude, agy, aider)
+agent practice apply [--dry-run] [--force]           # unpack snapshot into detected harnesses (Claude, agy)
 agent practice status [--host HOST] [--json]         # active revision, applied harnesses, drift, stale agents
 agent practice render --harness claude [--role NAME] # deterministic rendered prompt bundle
 agent friction add "<summary>" --practice <file>     # optional practice file tag on a friction report
@@ -1029,8 +861,8 @@ agent friction add "<summary>" --practice <file>     # optional practice file ta
 - `spawn --role <name>` injects `roles/<name>.md` from the active snapshot
   (preserving `_role` across resume) and rejects unknown role names.
 - Every spawned agent records `_practice_ver`, `_practice_sha`, and
-  `_cli_version`; `agent list`, `agent fleet`, and `agent practice status`
-  flag agents running an older practice snapshot or harness CLI version.
+  `_cli_version`; `agent fleet` and `agent practice status` flag agents
+  running an older practice snapshot or harness CLI version.
 - **Practice host config (`<data dir>/practice/config.json`):** stores
   `source` (set by `agent practice set-source <dir>`).
 
@@ -1041,7 +873,7 @@ Every `agent` invocation automatically loads optional host settings from `<data 
 **Precedence:** `CLI flag > environment variable > <data dir>/config.json > built-in default` (exception: an explicit `"host"` in `config.json` overrides `AGENT_HOST`; `AGENT_HOST` applies when `host` is unset in `config.json`).
 CLI flags always override `config.json` for a single run:
 - Boolean flags negate with `=false` (e.g. `--quiet=false`).
-- String flags clear a configured default with an empty string (e.g. `--effort ""`, `--model ""`, `--for-bot ""`, `--usage-budget ""`, `--memory-max ""`, `--hosts ""` when `manage.hosts` is set).
+- String flags clear a configured default with an empty string (e.g. `--effort ""`, `--model ""`, `--for-bot ""`, `--memory-max ""`).
 
 | Key | Type | Default | Override flag / notes |
 |-----|------|---------|-----------------------|
@@ -1050,7 +882,7 @@ CLI flags always override `config.json` for a single run:
 | `host` | string | hostname | `AGENT_HOST` when unset in config (restart-required) |
 | `termd_namespace` | string | `"agents"` | `--termd-ns`, `RMUXAI_TERMD_NS` (restart-required) |
 | `display_namespace` | string | `""` | `RMUXAI_DISPLAY_NS` |
-| `default_scrollback` | int | `500` | `agent capture --lines` |
+| `default_scrollback` | int | `500` | `agent logs --screen --lines` |
 | `startup_delay` | int (ns) | `2000000000` (2s) | post-launch wait before sending initial task (`0` disables) |
 | `submit_wait` | int (ns) | `3000000000` (3s) | input-box submission check timeout (`0` disables) |
 | `claude_projects_dir` | string / null | `null` (`(auto)`) | overrides Claude projects dir (`""` disables discovery) |
@@ -1060,23 +892,18 @@ CLI flags always override `config.json` for a single run:
 | `run.memory_max` | string | `""` (`85%`) | `agent run --memory-max` (`"infinity"` flag-only) |
 | `run.memory_swap_max` | string | `""` (`0`) | `agent run --memory-swap-max` (`"infinity"` flag-only) |
 | `run.slots.<name>` | int `1..=64` | none | `agent run --slot <name>` |
-| `manage.stale_days` | int `>= 0` | `14` | `agent manage view --stale-days` (`0`: never) |
-| `manage.history` | int `>= 0` | `200` | `agent manage view --history` (`0`: none) |
-| `manage.hosts` | string[] | `[]` | `agent manage view --hosts` (`--local`/`--host` win; `--hosts ""` clears) |
-| `manage.usage_budget` | duration | `""` | `agent manage view --usage-budget` (Go duration, e.g. `500ms`, `2s`) |
-| `manage.backup_keep` | int `>= 0` | `0` | `agent manage backup --keep` (`0`: keep all) |
 | `spawn.effort` | string | `""` | `agent spawn --effort` (`low`, `medium`, `high`, `xhigh`, `max`) |
-| `spawn.models.<backend>` | string | `""` | `agent spawn --model` per backend (`claude`, `agy`, `aider`, ...) |
+| `spawn.models.<backend>` | string | `""` | `agent spawn --model` per backend (`claude`, `agy`, ...) |
 | `focus.for_bot` | string | `""` | `agent focus --client <c> <target> --for-bot` (target sets only) |
 | `tasks.checks.<source>` | string / object | none | `agent task config checks` (script name or `{ name, sha256 }`; restart-required) |
 
 **Job memory limits & flag-only options:** `--no-protect` and `--no-limit-ok` are strictly per-call CLI flags (not config keys), and `"infinity"` is accepted only via `--memory-*` flags, never `config.json`. Where systemd user scopes are unavailable (for example on macOS or containers without a systemd user manager), any configured `run.memory_*` limit fails the run naming the config key(s) unless overridden with `--memory-* ""` or `--no-limit-ok`.
 
-**Spawns (`agent spawn`):** On `--resume` / `--continue`, `spawn.models` and `spawn.effort` from `config.json` are skipped so the resumed session keeps its own model and effort unless explicitly overridden. For remote spawns (`agent spawn name@host`), each host's `config.json` is local: the caller's `spawn.models` and `spawn.effort` never apply remotely, and when `--model` or `--effort` is omitted on the wire the target host applies its own `spawn.models` / `spawn.effort`. Remote spawns cannot decline the target host's configured defaults (and a remote `--pick` whose entry leaves effort empty inherits the target host's `spawn.effort`). `agent spawn` prints which model and effort were used and where each came from (`--model`, `--effort`, `--pick`, `--saved`, `config`, or `<host> config`).
+**Spawns (`agent spawn`):** On `--resume` / `--continue`, `spawn.models` and `spawn.effort` from `config.json` are skipped so the resumed session keeps its own model and effort unless explicitly overridden. For remote spawns (`agent spawn name@host`), each host's `config.json` is local: the caller's `spawn.models` and `spawn.effort` never apply remotely, and when `--model` or `--effort` is omitted on the wire the target host applies its own `spawn.models` / `spawn.effort`. Remote spawns cannot decline the target host's configured defaults (and a remote `--pick` whose entry leaves effort empty inherits the target host's `spawn.effort`). `agent spawn` prints which model and effort were used and where each came from (`--model`, `--effort`, `--pick`, `config`, or `<host> config`).
 
 **Validation & warnings:** Unknown keys in `<data dir>/config.json` are ignored and emit a warning on stderr naming the file and key (even when `quiet: true`), and are also listed in `agent config [--json]` (`warnings` is always present in JSON). Unknown-key warnings are suppressed (and cleared from `agent config`) for `--backend-config <file>`, which may be a custom backend definition. Invalid values (wrong type, out of range, bad syntax) fail fast with an error naming both the key and file.
 
-**Live reload in `agent bus run`:** Unless started with `--backend-config` (which disables watching and shows `config watcher: disabled (--backend-config)`), the bus watches `<data dir>/config.json` using OS file notifications (`inotify` `IN_CLOSE_WRITE`/rename/delete on Linux, `kqueue` on macOS; zero polling). Edits apply live to `spawn.*`, `manage.*`, `run.*`, `focus.*`, `quiet` (preserving a startup `-q`/`--quiet=false` override), `display_namespace` (validated on reload), `default_scrollback`, `startup_delay`, `submit_wait`, and transcript directories, invalidating the manage view cache when manage-affecting keys change and publishing `changed:roster` through the host version funnel whenever `spawn.*` changes. Save edits atomically via write-to-temp + rename: a delete-then-create save briefly reloads built-in defaults between unlink and recreate. Invalid edits preserve the previous valid config and surface in `agent bus status` (`config watcher: error: ...`). Startup-fixed keys (`host`, `database_path`, `log_dir`, `state_dir`, `termd_namespace`, `termd_binary`, `g3d_binary`, `agent_binary`, `backend`, `session_prefix`, `tasks`) stay unchanged until the bus restarts and log a restart-required notice on stderr when changed in the file.
+**Live reload in `agent bus run`:** Unless started with `--backend-config` (which disables watching and shows `config watcher: disabled (--backend-config)`), the bus watches `<data dir>/config.json` using OS file notifications (`inotify` `IN_CLOSE_WRITE`/rename/delete on Linux, `kqueue` on macOS; zero polling). Edits apply live to `spawn.*`, `run.*`, `focus.*`, `quiet` (preserving a startup `-q`/`--quiet=false` override), `display_namespace` (validated on reload), `default_scrollback`, `startup_delay`, `submit_wait`, and transcript directories, invalidating the manage view cache when view-affecting keys change and publishing `changed:roster` through the host version funnel whenever `spawn.*` changes. Save edits atomically via write-to-temp + rename: a delete-then-create save briefly reloads built-in defaults between unlink and recreate. Invalid edits preserve the previous valid config and surface in `agent bus status` (`config watcher: error: ...`). Startup-fixed keys (`host`, `database_path`, `log_dir`, `state_dir`, `termd_namespace`, `termd_binary`, `g3d_binary`, `agent_binary`, `backend`, `session_prefix`, `tasks`) stay unchanged until the bus restarts and log a restart-required notice on stderr when changed in the file.
 
 ## Data
 
@@ -1085,21 +912,18 @@ Everything lives in `.rmuxai/` next to the binary (`agent-busd` sits next to
 
 ```
 .rmuxai/
-├── rmuxai.db        # agents, runs, agent events, messages, tasks, state, command log, friction, jobs, scripts, host_state
+├── rmuxai.db        # agents, runs, agent events, messages, task_items/outbox/installs, state, command log, jobs, scripts, host_state
 ├── config.json      # optional: host settings (inspect with `agent config [--json]`)
-├── templates.json    # optional: agent templates peers may start or resume on this host
 ├── scripts/          # scripts saved by agent run --promote
 ├── jobs/             # <id>/script (pre-run snapshot / immutable copy) and <id>/output.log
 ├── run-slots/        # <name>-<i>.lock flock files for agent run --slot
-├── practice/         # config.json, current -> snapshots/vN-<sha>/, applied.json, rendered/, backups/, cli-versions.json
-├── snapshots/        # <id>.json roster snapshots saved by agent snapshot save
-├── handoffs/         # default auto-handoff briefs written by agent handoff / restart --with-handoff
+├── practice/         # config.json, current -> snapshots/vN-<sha>/, applied.json, backups/, cli-versions.json
+├── handoffs/         # default auto-handoff briefs written by agent restart --with-handoff
 ├── logs/             # <name>.log (terminal) and <name>.transcripts; survive cleanup
 ├── agents/<name>/    # launch.sh, instructions.md (the briefing), deliver.log
 │                     #   and deliver.lock (the held-message deliverer)
-├── bus/              # this host's keys and certificate, peers/, bus.log, bus.sock,
-│                     #   stream.sock & stream.lock, control.sock & control.lock (served by agent bus run), ssh.json, settings.json
-└── watch.lock        # held by each running watcher
+└── bus/              # this host's keys and certificate, peers/, bus.log, bus.sock,
+                      #   stream.sock & stream.lock, control.sock & control.lock (served by agent bus run), ssh.json, settings.json
 ```
 
 State keys starting with `_` are written by status reports (`_status`,

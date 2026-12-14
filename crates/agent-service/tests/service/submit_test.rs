@@ -147,7 +147,7 @@ fn test_submit_long_message_over_the_bus_arrives_whole() {
             )
             .unwrap_or_else(|e| panic!("{name}: SendMessage: {e:#}"));
         assert!(
-            resp.as_ref().is_some_and(|r| r.typed == 1),
+            resp.typed == 1,
             "{name}: SendMessage = {resp:?}; want it typed"
         );
         // Its hook reaches it, so the message goes as a short line, its
@@ -202,7 +202,7 @@ fn test_submit_says_when_the_message_sits_in_the_box() {
     );
     let s = err.to_string();
     assert!(
-        s.contains("agent key test-worker Enter") && s.contains("don't send it again"),
+        s.contains("agent keys test-worker --key Enter") && s.contains("don't send it again"),
         "error doesn't say what to do: {s}"
     );
     assert_eq!(term.state().0, 3, "Enters; want 3");

@@ -5,22 +5,19 @@ through all of it: **decide from state, never from log lines.** State means the 
 (SQLite), the CLIs' own session registries and transcripts' metadata, systemd, git, and
 replies from other hosts' buses.
 
-Everything here is additive on the bus. A host whose bus doesn't serve one of the new
-ops (left out of its `--remote-ops`) doesn't answer it, and the caller says so: there
-is no falling back to `list`.
+Everything here is additive on the bus. A host whose bus doesn't serve an op
+(left out of its `--remote-ops`) doesn't answer it, and the caller says so.
 
 ## Bus additions
 
 | What | Subject | Payload |
 |---|---|---|
 | op `fleet` | `rmux/<host>/rpc/fleet` | `FleetRequest{report?: bool}` → `FleetHost` (below) |
-| op `template` | `rmux/<host>/rpc/template` | `TemplateRequest{action: "list"\|"start"\|"resume", template, from}` → `TemplateResponse{templates?, agent?}` |
 | focus events | `rmux/<host>/focus` | `FocusEvent{host, agent, session, at, by}` (agent `""`: nothing has focus) |
 
-`fleet` and `template` join `AllOps` and `DefaultRemoteOps`. `fleet` only reads, like
-`list`. `template` is safe to serve by default because a host with no templates file
-starts nothing. The hub's peer permissions gain publish `rmux/*/focus` (every host's
-but the peer's own denied, as for status events) and subscribe `rmux/*/focus`.
+`fleet` is in `ALL_OPS` and `DEFAULT_REMOTE_OPS` (read-only). The hub's peer
+permissions grant publish `rmux/*/focus` (every host's but the peer's own
+denied, as for status events) and subscribe `rmux/*/focus`.
 
 ## `agent fleet`
 
@@ -30,6 +27,7 @@ running here, this host only, noted on stderr).
 ```
 agent fleet                # the tree, per host
 agent fleet --json         # the same as one JSON document (FleetView), for displays and scripts
+agent fleet --flat         # compact JSONL, one flat row per agent (flattening nested helpers)
 agent fleet --host hub     # one host
 agent fleet --report       # the baseline numbers
 ```
@@ -39,12 +37,12 @@ agent fleet --report       # the baseline numbers
 | Field | From |
 |---|---|
 | `host`, `bus_instance`, `host_ver`, `build`, `build_revision`, `local_changes`, `reachable`, `error` | the reply; `(bus_instance, host_ver)` is the serving bus's monotonic state version captured as a lower bound before reading SQLite (omitted when read locally without a bus; bus events are not stamped); `reachable: false` with `error` when the host didn't answer `fleet` |
-| `agents[]` | the store's agents, as a tree by `spawned_by`: `name`, `session`, `namespace`, `spawned_by`, `backend`, `model` (its spawn/resume `--model` if set, else the model its current session's transcript last used), `effort`, `status`, `end_reason`, `detail`, `event`, `tool`, `tool_input` (redacted, ≤4 KiB while `waiting`), `since` (when the status began), `status_at`, `created_at`, `ended_at`, `held`, `oldest_held`, `session_id`, `session_name`, `transcript`, `harness`, `transcript_size`, `transcript_mtime`, `cwd`, `flags[]`, `children[]`, `live` (omitted when `true`), `attached`, `resumable`, `practice_ver`, `practice_stale`, `cli_version`, `cli_stale`, `adopted`, `restart_state`, `restart_gen`, `restart_error` |
+| `agents[]` | the store's agents, as a tree by `spawned_by`: `name`, `session`, `namespace`, `spawned_by`, `backend`, `model` (its spawn/resume `--model` if set, else the model its current session's transcript last used), `effort`, `status`, `end_reason`, `detail`, `event`, `tool`, `tool_input` (redacted, ≤4 KiB while `waiting`), `since` (when the status began), `status_at`, `created_at`, `ended_at`, `held`, `oldest_held`, `session_id`, `session_name`, `transcript`, `harness`, `transcript_size`, `transcript_mtime`, `cwd`, `flags[]`, `children[]`, `live` (omitted when `true`), `attached`, `resumable`, `practice_ver`, `practice_stale`, `cli_version`, `cli_stale`, `restart_state`, `restart_gen`, `restart_error` |
 | `departed_omitted` | count of departed agents left out when departed rows were requested and capped |
 | `focus`, `client_focus[]` | the host's focus and display clients' focus records (below) |
 | `jobs[]` | running `agent run` jobs: `id`, `script`, `by`, `started_at`, `unit`, `memory_max` |
 | `handoffs[]` | handoff docs older than their repo's last commit (or unreadable, with `error`): `agent`, `path`, `doc_at`, `commit_at`, `error` |
-| `friction`, `friction_rows[]` | summary `open`, `by_kind`, plus optional detailed `FrictionRow`s (`item_id` carries the hub report ID; projected from hub `kind = report` items on the task-store host, empty on leaves) |
+| `friction` | summary `open`, `by_kind` (projected from hub `kind = report` items on the task-store host, empty on leaves) |
 | `outbox` | local task outbox counts (`{waiting, refused}`) when non-zero; omitted when empty |
 | `practice_ver`, `practice_applied_ver`, `practice_drift` | active cached/published practice revision, last applied revision, and whether they differ |
 | `messages[]` | the host's newest 50 `MessageLine`s |
@@ -71,55 +69,12 @@ by kind, and long sessions (running over 3 days, with their compaction counts).
 ## Name at launch
 
 The agent's name is the CLI's session name: `claude --name <agent>` at `spawn` and
-`resume` (`adopt` launches nothing, so it leaves a Claude session's name as is), and for
-`agy` (which has no launch flag for a title) `/rename <agent>` typed automatically at
-the conversation's first clean idle `Stop` (when no messages are held, no dialog is up,
-and the input line is empty; recorded in `_named` so each conversation is named once,
-including adopted and resumed `agy` sessions). `fleet` reads the name back from the
-session's own metadata and flags a mismatch; it never renames a running session.
-
-## Templates: starting agents across hosts
-
-`<data dir>/templates.json` lists what this host agrees to start:
-
-```json
-{"templates": [
-  {"name": "builder", "backend": "claude", "model": "claude-opus-5-5",
-   "cwd": "/srv/project", "brief": "docs/lanes/builder.md"}
-]}
-```
-
-```
-agent template list [--host hub] [--json]
-agent template start builder [--host hub]    # spawn agent "builder" from its template
-agent template resume builder [--host hub]   # resume it if it has ended
-agent template add builder --backend claude --cwd DIR [--brief FILE] [--model M] [--effort E]   # local only
-agent template remove builder                                                      # local only
-```
-
-`template add` takes `--backend` (`claude`, `agy`, `aider`, or `shell`) from the global
-`--backend` flag and requires `--cwd` (an existing directory, stored absolute);
-`--brief` (relative to `--cwd` or this directory, must exist), `--model` and
-`--effort` (claude and agy only) are optional, and a duplicate template name is refused until removed.
-
-A `start` or `resume` request carries a template's name and who asks, nothing else: no
-command, `cwd`, brief, or model. The host reads its own file and runs its own spawn. The
-agent is named after the template; when an agent starts it, `spawned_by` is that agent
-(`name@host` across the bus, `name` on the same host) so replies go back, and when a
-person starts it, the agent has no parent (`spawned_by: ""`). A `from` that names this
-host (in any case, or under a name it had before `agent bus rename`) is refused across
-the bus, since `name@host` would resolve it to one of this host's own agents. `start`
-refuses when the template's agent already exists (running, or ended and not cleaned up).
-`start` records on the agent it spawns the state key `template`, the template's name
-(written by `start` only, never from a request; an agent's own key, like `handoff`, so
-resumes keep it). `template resume` brings back an ended agent only when this host's
-own records show it was started from that template (its `template` key is the
-template's name): any linked
-host may ask for that one, rather than only the agent that started it, but an agent of
-the same name started any other way (`agent spawn`, in another directory) is refused,
-so the op never resumes an arbitrary agent by name, even where the bus doesn't serve
-`resume`. Editing the file is local only (`remove` leaves any running agent of that
-name untouched); no bus op writes it.
+`resume`, and for `agy` (which has no launch flag for a title) `/rename <agent>`
+typed automatically at the conversation's first clean idle `Stop` (when no
+messages are held, no dialog is up, and the input line is empty; recorded in
+`_named` so each conversation is named once, including resumed `agy` sessions).
+`fleet` reads the name back from the session's own metadata and flags a mismatch;
+it never renames a running session.
 
 ## Focus and follow
 
@@ -279,38 +234,34 @@ the file once and refuses it unless its sha256 is the recorded one; promoting a
 different script under a recorded name needs `--force` whatever the file holds now
 (edited or removed); promoting the recorded script again writes its file back.
 
-## `agent skill install`
+## Shared `agent` skill and briefing
+
+One short text (`agent_service::skill_text`, `crates/agent-service/src/service/instructions.rs`,
+wrapped as `SKILL.md` by `agent_fleet::skill::skill_markdown`) teaches a harness
+how to use `agent`: a map to `agent help`, not a manual. `agent practice apply`
+installs `SKILL.md` for Claude Code (`<config dir>/skills/agent/SKILL.md`) and
+`agy` (`~/.gemini/config/skills/agent/SKILL.md`); `agent hooks install` registers
+Claude Code's global hook. A spawned agent's briefing (`instructions.md`) is
+built from the same text plus who it is and who started it.
+
+## Revive / relaunch (`agent restart` and `OP_REVIVE`)
 
 ```
-agent skill install                      # every harness found on this machine (CLI on PATH, or its config dir)
-agent skill install --harness claude|agy # install for that one, found or not
-agent skill show                         # print the skill text
+agent restart helper                             # wait for turn end, /exit, relaunch + re-brief
+agent restart helper --handoff docs/lanes/helper.md
 ```
 
-One short text (`agent_service::skill_text`, `crates/agent-service/src/service/instructions.rs`)
-teaches a harness how to use `agent`: a map to `agent help`, not a manual. Claude Code
-gets `<config dir>/skills/agent/SKILL.md` (`$CLAUDE_CONFIG_DIR`, else `~/.claude`) and
-the hook (`agent hooks install`, backing up `settings.json` to `<data dir>/backups/`);
-`agy` gets `~/.gemini/config/skills/agent/SKILL.md`. Files that already match are left
-untouched. A spawned agent's briefing (`instructions.md`) is built from the same text
-plus who it is and who started it.
-
-## Revive
-
-```
-agent revive helper                     # bring an ended agent back on its own conversation, re-briefed
-agent revive helper --handoff docs/lanes/helper.md
-```
-
-`revive` is `resume` plus the handover: it continues the agent's own conversation
-(claude or agy), or, when a person already restarted the CLI in the agent's pane, takes
-that running session as the agent's without launching anything. Then it sends the
-re-brief: where its handoff doc is and that it should read it and carry on, and
-that it need not message or announce itself unless it was mid-task or has
-something to report. The handoff doc is the agent's state key `handoff` (set by
-`spawn --handoff FILE` or `agent state set`), else `docs/lanes/<name>.md` under
-its cwd when that exists; with none, the re-brief says that it was revived and
-not to announce itself unless mid-task or reporting.
+Internally, `AgentService::revive` (invoked by `agent restart` and `OP_REVIVE`
+for ended agents) is `resume` plus handover: it continues the agent's own
+conversation (claude or agy), or, when a person already restarted the CLI in
+the agent's pane, takes that running session as the agent's without launching
+anything. Then it sends the re-brief: where its handoff doc is and that it
+should read it and carry on, and that it need not message or announce itself
+unless it was mid-task or has something to report. The handoff doc is the
+agent's state key `handoff` (set by `spawn --handoff FILE`, `restart --handoff`,
+or `agent state set`), else `docs/lanes/<name>.md` under its cwd when that
+exists; with none, the re-brief says that it was revived and not to announce
+itself unless mid-task or reporting.
 
 Revive never kills what it hasn't identified. It decides from the pane:
 
@@ -331,18 +282,19 @@ Revive never kills what it hasn't identified. It decides from the pane:
 - **Resume** when its session is gone, or the pane's shell sits at its prompt with no
   child processes.
 - **Refuse** anything else (a process it can't identify, or a pane it can't read),
-  naming the pid and command and saying what to do: look with `agent capture`, quit
-  it and revive again, or `agent resume` to replace it knowingly.
+  naming the pid and command and saying what to do: look with `agent logs <name> --screen`,
+  quit it and restart again, or `agent resume` to replace it knowingly.
 
 The re-brief waits (up to 15s) for the agent to be at an idle prompt with an empty
 input line, then goes in as `send` sends it, after any messages held for it;
 otherwise it is held and goes in once the agent is (an agent resumed into a folder its
-CLI hasn't trusted gets it once `agent approve` answers the trust prompt). It names the
-doc's path, never its content. `--handoff FILE` takes a relative path from where revive
-runs, a relative state key from the agent's directory; both are resolved with the
-filesystem (symlinks, then `..`) and must be regular files. A state key that names
-something else is an error before anything happens, naming the key and the path; it
-never falls through to `docs/lanes/<name>.md`.
+CLI hasn't trusted gets it once `agent respond <name> approve --expect trust`
+answers the trust prompt). It names the doc's path, never its content. `--handoff
+FILE` takes a relative path from where the command runs, a relative state key
+from the agent's directory; both are resolved with the filesystem (symlinks,
+then `..`) and must be regular files. A state key that names something else is an
+error before anything happens, naming the key and the path; it never falls
+through to `docs/lanes/<name>.md`.
 
 ## Friction kinds and `_result` for agy
 

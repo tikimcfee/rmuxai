@@ -22,7 +22,7 @@ pub(crate) fn git_read_allowed(
     verbs: &[&str],
     dir_ok: impl Fn(&str) -> bool,
 ) -> bool {
-    let Ok(w) = agent_allowcmd::literal_words(command) else {
+    let Ok(w) = super::allowcmd::literal_words(command) else {
         return false;
     };
     w.len() >= 4

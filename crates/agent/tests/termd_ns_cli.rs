@@ -511,33 +511,6 @@ fn e2e_non_default_termd_ns_status_list_send_attach_cleanup() {
         st.stdout
     );
 
-    // list and list --json (without --termd-ns).
-    let list_txt = host.run(&["list"]).ok("list");
-    let custom_line = list_txt
-        .stdout
-        .lines()
-        .find(|l| l.contains("custom"))
-        .unwrap_or_else(|| panic!("custom missing from agent list:\n{}", list_txt.stdout));
-    assert!(
-        !custom_line.contains("ended") && !custom_line.contains("gone"),
-        "list line for custom falsely reported ended/gone: {custom_line}"
-    );
-
-    let list_json_out = host.run(&["list", "--json"]).ok("list --json");
-    let list_json: serde_json::Value =
-        serde_json::from_str(&list_json_out.stdout).expect("list --json valid");
-    let custom_row = list_json
-        .as_array()
-        .expect("list json array")
-        .iter()
-        .find(|a| a["name"].as_str() == Some("custom"))
-        .unwrap_or_else(|| panic!("custom missing from list --json: {list_json}"));
-    assert_eq!(custom_row["status"].as_str(), Some("unknown"));
-    assert!(
-        custom_row.get("end_reason").is_none(),
-        "custom should have no end_reason: {custom_row}"
-    );
-
     // fleet --json (without --termd-ns): reports recorded namespace + attached.
     let fleet_out = host.run(&["fleet", "--json"]).ok("fleet --json");
     let fleet_json: serde_json::Value =
@@ -549,17 +522,7 @@ fn e2e_non_default_termd_ns_status_list_send_attach_cleanup() {
     assert_eq!(fleet_base["namespace"].as_str(), Some(host.ns.as_str()));
     assert_eq!(fleet_base["attached"].as_bool(), Some(true));
 
-    // manage view --json (without --termd-ns): AgentRow carries stored ns + attached.
-    let manage_out = host
-        .run(&["manage", "view", "--only", "agents", "--json"])
-        .ok("manage view --json");
-    let manage_json: serde_json::Value =
-        serde_json::from_str(&manage_out.stdout).expect("manage view json");
-    let manage_custom = find_fleet_agent(&manage_json, &host.name, "custom");
-    assert_eq!(manage_custom["namespace"].as_str(), Some(alt_ns.as_str()));
-    assert_eq!(manage_custom["attached"].as_bool(), Some(true));
-
-    // send + capture (without --termd-ns): synchronize strictly on OUTPUT frame.
+    // send + logs --screen (without --termd-ns): synchronize strictly on OUTPUT frame.
     let mut raw_obs = connect_termd(&alt_sock, "raw-obs");
     subscribe(&mut raw_obs, "agent-custom", Mode::Raw, Role::Watch);
     let _: g3d_wire::Empty = raw_obs.request(Op::Ping).expect("ping raw-obs");
@@ -572,10 +535,12 @@ fn e2e_non_default_termd_ns_status_list_send_attach_cleanup() {
     wait_raw_output(&mut raw_obs, "NS_SEND_136_OK");
     drop(raw_obs);
 
-    let cap = host.run(&["capture", "custom"]).ok("capture custom");
+    let cap = host
+        .run(&["logs", "custom", "--screen"])
+        .ok("logs custom --screen");
     assert!(
         cap.stdout.contains("NS_SEND_136_OK"),
-        "capture custom missed sent output:\n{}",
+        "logs custom --screen missed sent output:\n{}",
         cap.stdout
     );
 
@@ -756,36 +721,6 @@ fn e2e_non_default_termd_ns_local_resume_and_attach() {
         "clean detach from local resume --attach must exit 0; pty:\n{}",
         exit.output
     );
-
-    // End it a third time and verify `agent revive c --no-brief` (without
-    // `--termd-ns`) also relaunches in `alt_ns` and preserves its namespace.
-    host.run(&["report", "ended", "--as", "c", "--end-reason", "quit"])
-        .ok("report ended third time");
-    kill_terminal_and_wait_closed(&alt_sock, "agent-c");
-    host.run(&["revive", "c", "--no-brief"]).ok("revive c");
-    let mut rev_alt = connect_termd(&alt_sock, "check-alt-revive");
-    let mut rev_def = connect_termd(&def_sock, "check-def-revive");
-    assert!(
-        list_terminals(&mut rev_alt)
-            .iter()
-            .any(|t| t.id == "agent-c"),
-        "revived agent-c missing from {alt_ns}"
-    );
-    assert!(
-        !list_terminals(&mut rev_def)
-            .iter()
-            .any(|t| t.id == "agent-c"),
-        "revived agent-c leaked into default ns {}",
-        host.ns
-    );
-    let fleet_after_rev = host
-        .run(&["fleet", "--json"])
-        .ok("fleet --json after revive");
-    let fleet_rev_json: serde_json::Value =
-        serde_json::from_str(&fleet_after_rev.stdout).expect("fleet json after revive");
-    let fc_rev = find_fleet_agent(&fleet_rev_json, &host.name, "c");
-    assert_eq!(fc_rev["namespace"].as_str(), Some(alt_ns.as_str()));
-    assert_eq!(fc_rev["attached"].as_bool(), Some(true));
 }
 
 // 3. Remote operations over the bus and `stream.sock` for agents in a
@@ -824,19 +759,6 @@ fn e2e_non_default_termd_ns_remote_attach_resume_and_cleanup_over_bus() {
         st.stdout
     );
 
-    let list_out = laptop
-        .run(&["list", "--host", "hub", "--json"])
-        .ok("remote list --host hub --json");
-    let list_json: serde_json::Value =
-        serde_json::from_str(&list_out.stdout).expect("remote list json");
-    let w_row = list_json
-        .as_array()
-        .expect("remote list array")
-        .iter()
-        .find(|a| a["name"].as_str() == Some("w"))
-        .unwrap_or_else(|| panic!("w missing from remote list: {list_json}"));
-    assert_eq!(w_row["status"].as_str(), Some("unknown"));
-
     let fleet_out = laptop
         .run(&["fleet", "--host", "hub", "--json"])
         .ok("remote fleet --host hub --json");
@@ -846,18 +768,7 @@ fn e2e_non_default_termd_ns_remote_attach_resume_and_cleanup_over_bus() {
     assert_eq!(fw["namespace"].as_str(), Some(alt_ns.as_str()));
     assert_eq!(fw["attached"].as_bool(), Some(true));
 
-    let manage_out = laptop
-        .run(&[
-            "manage", "view", "--host", "hub", "--only", "agents", "--json",
-        ])
-        .ok("remote manage view --host hub --json");
-    let manage_json: serde_json::Value =
-        serde_json::from_str(&manage_out.stdout).expect("remote manage view json");
-    let mw = find_fleet_agent(&manage_json, "hub", "w");
-    assert_eq!(mw["namespace"].as_str(), Some(alt_ns.as_str()));
-    assert_eq!(mw["attached"].as_bool(), Some(true));
-
-    // Remote send + capture from laptop: synchronize strictly on raw OUTPUT frame.
+    // Remote send + logs --screen from laptop: synchronize strictly on raw OUTPUT frame.
     let mut raw_obs = connect_termd(&alt_sock, "remote-raw-obs");
     subscribe(&mut raw_obs, "agent-w", Mode::Raw, Role::Watch);
     let _: g3d_wire::Empty = raw_obs.request(Op::Ping).expect("ping raw-obs");
@@ -871,10 +782,12 @@ fn e2e_non_default_termd_ns_remote_attach_resume_and_cleanup_over_bus() {
     wait_raw_output(&mut raw_obs, "REMOTE_NS_SEND_136");
     drop(raw_obs);
 
-    let remote_cap = laptop.run(&["capture", "w@hub"]).ok("remote capture w@hub");
+    let remote_cap = laptop
+        .run(&["logs", "w@hub", "--screen"])
+        .ok("remote logs w@hub --screen");
     assert!(
         remote_cap.stdout.contains("REMOTE_NS_SEND_136"),
-        "remote capture w@hub missed sent output:\n{}",
+        "remote logs w@hub --screen missed sent output:\n{}",
         remote_cap.stdout
     );
 
@@ -1082,35 +995,26 @@ fn e2e_legacy_empty_namespace_row_resolves_to_agents_under_caller_override() {
         dry.stdout
     );
 
-    // 4. manage view under `--termd-ns alt` (B1 + M1): reports both `legacy`
-    //    (namespace="agents", attached=true) and `helper` (namespace="alt",
-    //    attached=true).
-    let mv = host
-        .run(&[
-            "--termd-ns",
-            "alt",
-            "manage",
-            "view",
-            "--local",
-            "--only",
-            "agents",
-            "--json",
-        ])
-        .ok("manage view --json under --termd-ns alt");
-    let snap: serde_json::Value = serde_json::from_str(&mv.stdout).expect("manage view json");
+    // 4. fleet --host <host> --json under `--termd-ns alt` (B1 + M1): reports both
+    //    `legacy` (namespace="agents", attached=true) and `helper`
+    //    (namespace="alt", attached=true).
+    let fv = host
+        .run(&["--termd-ns", "alt", "fleet", "--host", &host.name, "--json"])
+        .ok("fleet --host --json under --termd-ns alt");
+    let snap: serde_json::Value = serde_json::from_str(&fv.stdout).expect("fleet json");
     let mv_agents = snap["hosts"][0]["agents"]
         .as_array()
-        .expect("manage view agents array");
+        .expect("fleet agents array");
     let mv_legacy = mv_agents
         .iter()
         .find(|a| a["name"].as_str() == Some("legacy"))
-        .unwrap_or_else(|| panic!("legacy missing from manage view: {snap}"));
+        .unwrap_or_else(|| panic!("legacy missing from fleet view: {snap}"));
     assert_eq!(mv_legacy["namespace"].as_str(), Some("agents"));
     assert_eq!(mv_legacy["attached"].as_bool(), Some(true));
     let mv_helper = mv_agents
         .iter()
         .find(|a| a["name"].as_str() == Some("helper"))
-        .unwrap_or_else(|| panic!("helper missing from manage view: {snap}"));
+        .unwrap_or_else(|| panic!("helper missing from fleet view: {snap}"));
     assert_eq!(mv_helper["namespace"].as_str(), Some("alt"));
     assert_eq!(mv_helper["attached"].as_bool(), Some(true));
 

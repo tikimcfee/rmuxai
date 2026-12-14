@@ -73,13 +73,6 @@ fn test_env_dir_without_daemon_is_not_gone() {
         "status -v: {out:?} {res:?}"
     );
 
-    let (out, res) = env.run(&["list"]);
-    assert!(
-        res.is_ok() && out.contains("lead: unknown"),
-        "list: {out:?} {res:?}"
-    );
-    assert!(env.take_err().contains(&hint), "list's hint");
-
     let (_, res) = env.run(&["send", "lead", "hello"]);
     let err = format!("{:#}", res.expect_err("send went through"));
     assert!(err.contains(&hint), "send: {err}");
@@ -94,10 +87,6 @@ fn test_env_dir_without_daemon_is_not_gone() {
     let (_, res) = env.run(&["resume", "lead"]);
     let err = format!("{:#}", res.expect_err("resume went on"));
     assert!(err.contains(&hint), "resume: {err}");
-
-    let (_, res) = env.run(&["revive", "lead"]);
-    let err = format!("{:#}", res.expect_err("revive went on"));
-    assert!(err.contains(&hint), "revive: {err}");
 
     let (out, res) = env.run(&["cleanup", "--ended", "--dry-run"]);
     let err = format!("{:#}", res.expect_err("cleanup --ended went on"));

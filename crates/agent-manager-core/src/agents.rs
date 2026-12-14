@@ -276,9 +276,6 @@ pub fn cells(view: &View, host: usize, agent: usize, depth: usize) -> AgentCells
         if depth > 0 { "└ " } else { "" }
     );
     name.push_str(&a.name);
-    if a.adopted {
-        name.push_str(" (adopted)");
-    }
     AgentCells {
         name,
         status: status_text(a),

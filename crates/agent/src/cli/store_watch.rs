@@ -30,7 +30,7 @@ use anyhow::Context as _;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::bus_sock::drain_fd;
-use super::watch::nonblocking_pipe;
+use super::signals::nonblocking_pipe;
 
 /// Reads an atomic per-slice sequence snapshot from [`agent_store::StoreSeqReader`]
 /// and converts it into [`agent_bus::StoreSeqSnapshot`] without coupling
@@ -2340,8 +2340,8 @@ mod tests {
 
         // Inject a synthetic inotify fd (pipe) into the real `platform::run_loop`
         // so we can deliver an exact `IN_Q_OVERFLOW` event with zero kernel flooding.
-        let (fake_rd, fake_wr) = super::super::watch::nonblocking_pipe().unwrap();
-        let (ctrl_rd, ctrl_wr) = super::super::watch::nonblocking_pipe().unwrap();
+        let (fake_rd, fake_wr) = super::super::signals::nonblocking_pipe().unwrap();
+        let (ctrl_rd, ctrl_wr) = super::super::signals::nonblocking_pipe().unwrap();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let retry_flag = Arc::new(AtomicBool::new(false));
         let barrier_pending = Arc::new(AtomicBool::new(false));
@@ -2490,11 +2490,10 @@ mod tests {
 
         // 1. Create config.json via atomic rename -> live reloads, preserves startup
         //    `-q` override even though file sets quiet:false, invalidates manage cache.
-        atomic_write(r#"{"quiet":false,"spawn":{"effort":"high"},"manage":{"stale_days":7}}"#);
+        atomic_write(r#"{"quiet":false,"spawn":{"effort":"high"}}"#);
         rx.recv_timeout(WAIT)
             .expect("watcher must fire on config.json create");
         assert_eq!(svc.live_config().spawn.effort, "high");
-        assert_eq!(svc.live_config().manage.stale_days, 7);
         assert!(
             svc.live_config().quiet,
             "startup -q flag override must survive live reload"
@@ -2503,7 +2502,7 @@ mod tests {
         assert_eq!(status.label(), "running");
 
         // 2. Atomic rename replacement with unknown key -> updates live config & logs warning.
-        atomic_write(r#"{"spawn":{"effort":"xhigh"},"manage":{"stale_days":7},"bogus_key":1}"#);
+        atomic_write(r#"{"spawn":{"effort":"xhigh"},"bogus_key":1}"#);
         rx.recv_timeout(WAIT)
             .expect("watcher must fire on atomic rename");
         assert_eq!(svc.live_config().spawn.effort, "xhigh");
@@ -2523,9 +2522,7 @@ mod tests {
         );
 
         // 2b. Non-manage/non-spawn edit (default_scrollback) must not invalidate manage cache or fire on_spawn_changed.
-        atomic_write(
-            r#"{"spawn":{"effort":"xhigh"},"manage":{"stale_days":7},"default_scrollback":500}"#,
-        );
+        atomic_write(r#"{"spawn":{"effort":"xhigh"},"default_scrollback":500}"#);
         rx.recv_timeout(WAIT)
             .expect("watcher must fire on default_scrollback edit");
         assert_eq!(
@@ -2613,7 +2610,6 @@ mod tests {
         std::fs::remove_file(&cfg_path).unwrap();
         rx.recv_timeout(WAIT).expect("watcher must fire on delete");
         assert_eq!(svc.live_config().spawn.effort, "");
-        assert_eq!(svc.live_config().manage.stale_days, 14);
         assert_eq!(status.label(), "running");
 
         watcher.stop();

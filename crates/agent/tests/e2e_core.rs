@@ -5,7 +5,7 @@
 #[path = "e2e/harness.rs"]
 mod harness;
 
-use harness::{Host, wait_for};
+use harness::Host;
 
 /// Spawns a shell agent named name and waits for its shell to answer.
 fn spawn_shell(h: &Host, name: &str) {
@@ -20,36 +20,7 @@ fn spawn_shell(h: &Host, name: &str) {
     h.wait_line(name, "ready-42");
 }
 
-// The termd the binary drives is the test's private one: the session it
-// makes is in the private socket dir, in the test's namespace.
-#[test]
-fn e2e_session_new_list_kill_in_the_private_termd() {
-    require_termd!();
-    let h = Host::new("hub");
-    let o = h.run(&["session", "new", "dev-shell"]).ok("session new");
-    assert_eq!(o.stdout, "Created session dev-shell.\n");
-    let sock = h.termd_dir().join(format!("termd-{}.sock", h.ns));
-    assert!(sock.exists(), "no socket at {}", sock.display());
-    let o = h.run(&["session", "list"]).ok("session list");
-    let rows: Vec<Vec<&str>> = o
-        .stdout
-        .lines()
-        .map(|l| l.split_whitespace().collect())
-        .collect();
-    assert_eq!(rows[0], ["NAME", "AGENT", "ATTACHED"], "{}", o.stdout);
-    assert!(rows.contains(&vec!["dev-shell", "-", "no"]), "{}", o.stdout);
-
-    let o = h.run(&["session", "kill", "dev-shell"]).ok("session kill");
-    assert_eq!(o.stdout, "Killed session dev-shell.\n");
-    let o = h.run(&["session", "kill", "dev-shell"]);
-    assert_eq!(o.code, 1);
-    assert_eq!(
-        o.stderr,
-        "Error: no session \"dev-shell\" (agent session list shows them)\n"
-    );
-}
-
-// spawn, list, send, keys, key, capture (and --raw), status (-v, --json),
+// spawn, fleet, send, keys, logs --screen (and --raw), status (-v, --json),
 // report, wait, logs, cleanup.
 #[test]
 fn e2e_shell_agent_core_loop() {
@@ -57,10 +28,12 @@ fn e2e_shell_agent_core_loop() {
     let h = Host::new("hub");
     spawn_shell(&h, "w");
 
-    let o = h.run(&["list"]).ok("list");
-    assert!(
-        o.stdout
-            .starts_with("w: unknown (shell)\n  session: agent-w\n  created: "),
+    let o = h.run(&["fleet", "--host", "hub", "--json"]).ok("fleet");
+    let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
+    let w = &v["hosts"][0]["agents"][0];
+    assert_eq!(
+        (&w["name"], &w["backend"], &w["session"]),
+        (&"w".into(), &"shell".into(), &"agent-w".into()),
         "{}",
         o.stdout
     );
@@ -79,17 +52,19 @@ fn e2e_shell_agent_core_loop() {
         .ok("keys");
     assert_eq!(o.stdout, "Typed into session agent-w and pressed Enter.\n");
     h.wait_line("w", "keys-42");
-    // A line typed without Enter, then Ctrl-C drops it: it never runs.
-    h.run(&["keys", "agent-w", "--no-enter", "echo never-$((40+2))"]);
-    let o = h.run(&["key", "agent-w", "C-c"]).ok("key");
-    assert_eq!(o.stdout, "Pressed C-c in session agent-w.\n");
+
+    // keys --key sends a single g3d key chord (ctrl+c aborts a blocking command).
+    h.type_line("w", "sleep 300; echo after-ctrlc-$((40+2))");
+    let o = h
+        .run(&["keys", "agent-w", "--key", "ctrl+c"])
+        .ok("keys --key ctrl+c");
+    assert_eq!(o.stdout, "Pressed ctrl+c in session agent-w.\n");
     h.type_line("w", "echo after-$((40+2))");
-    let screen = h.wait_line("w", "after-42");
-    assert!(!screen.lines().any(|l| l.trim() == "never-42"), "{screen}");
+    h.wait_line("w", "after-42");
 
     let o = h
-        .run(&["capture", "w", "--lines", "50", "--raw"])
-        .ok("capture --raw");
+        .run(&["logs", "w", "--screen", "--lines", "50", "--raw"])
+        .ok("logs --screen --raw");
     assert!(o.stdout.contains("after-42"), "{}", o.stdout);
 
     let o = h.run(&["status", "w", "-v"]).ok("status -v");
@@ -99,7 +74,7 @@ fn e2e_shell_agent_core_loop() {
     );
     assert_eq!(
         o.stderr,
-        "hint: its backend doesn't report status and its screen matched no known prompt: agent capture w shows the screen\n"
+        "hint: its backend doesn't report status and its screen matched no known prompt: agent logs w --screen shows the screen\n"
     );
 
     let o = h
@@ -167,8 +142,8 @@ fn e2e_shell_agent_core_loop() {
         o.stdout,
         "cleaned up \"w\": killed session agent-w; removed its record, state, queued messages, and files; its log stays (agent logs w)\n"
     );
-    let o = h.run(&["session", "list"]).ok("session list");
-    assert!(!o.stdout.contains("agent-w"), "{}", o.stdout);
+    let o = h.run(&["fleet", "--host", "hub", "--json"]).ok("fleet");
+    assert!(!o.stdout.contains("\"agent-w\""), "{}", o.stdout);
     // The log outlives the agent.
     let o = h
         .run(&["logs", "w", "--lines", "50"])
@@ -177,80 +152,6 @@ fn e2e_shell_agent_core_loop() {
 }
 
 // queue holds a message until a watcher delivers it; watch starts, says
-// what it watches, delivers, and stops cleanly on SIGTERM; deliver then has
-// nothing held.
-#[test]
-fn e2e_queue_watch_and_deliver() {
-    require_termd!();
-    let h = Host::new("hub");
-    spawn_shell(&h, "w");
-    h.run(&["report", "idle", "--as", "w"]).ok("report");
-
-    let o = h
-        .run(&["queue", "w", "; echo queued-$((40+2))"])
-        .ok("queue");
-    assert_eq!(o.stdout, "Queued for w from user (it is idle).\n");
-    assert_eq!(
-        o.stderr,
-        "hint: no watcher is running, so it won't be delivered until one starts: agent watch (or agent send w now)\n"
-    );
-    let o = h.run(&["status", "w", "-v"]).ok("status -v");
-    assert!(
-        o.stdout
-            .contains("  queued: 1 message, delivered by agent watch when it's idle\n"),
-        "{}",
-        o.stdout
-    );
-
-    let mut watch = h.start("watch", &["watch", "--interval", "200ms"]);
-    wait_for("the watcher's banner", || {
-        let s = watch.stdout();
-        let ok = !s.is_empty();
-        (s, ok)
-    });
-    assert_eq!(
-        watch.stdout(),
-        "Watching 1 agent on host hub every 200ms; 1 message queued. Ctrl-C stops.\n"
-    );
-    h.wait_line("w", "queued-42");
-    wait_for("the watcher to log the delivery", || {
-        let s = watch.stderr();
-        let ok = s.contains("message delivered successfully agent=w");
-        (s, ok)
-    });
-    // With a watcher running, queue doesn't say none is.
-    let o = h
-        .run(&["queue", "w", "; echo again-$((40+2))"])
-        .ok("queue with a watcher");
-    assert_eq!(o.stdout, "Queued for w from user (it is idle).\n");
-    assert_eq!(o.stderr, "", "a watcher is running: no hint");
-    h.wait_line("w", "again-42");
-
-    let code = watch.stop(libc::SIGTERM);
-    assert_eq!(code, 0, "watch on SIGTERM; stderr:\n{}", watch.stderr());
-    assert!(
-        watch.stdout().ends_with("\nWatcher stopped\n"),
-        "{}",
-        watch.stdout()
-    );
-    assert!(
-        watch
-            .stderr()
-            .contains("INFO watcher stopping: stop signal received"),
-        "{}",
-        watch.stderr()
-    );
-
-    // deliver types what is held for an agent at its prompt now.
-    h.run(&["queue", "w", "; echo delivered-$((40+2))"])
-        .ok("queue");
-    let o = h.run(&["deliver", "w"]).ok("deliver");
-    assert_eq!(o.stdout, "Typed 1 message held for w.\n");
-    h.wait_line("w", "delivered-42");
-    let o = h.run(&["deliver", "w"]).ok("deliver again");
-    assert_eq!(o.stdout, "Nothing is held for w.\n");
-}
-
 // state set/get/list/clear, statuses, version.
 #[test]
 fn e2e_state_statuses_version() {
@@ -319,58 +220,23 @@ fn e2e_state_statuses_version() {
     let o = h.run(&["state", "get", "w", "progress"]);
     assert_eq!((o.code, o.stdout.as_str()), (1, ""), "{o:?}");
 
-    let o = h.run(&["statuses"]).ok("statuses");
-    assert!(o.stdout.starts_with("Statuses:\n  idle "), "{}", o.stdout);
     let o = h.run(&["version"]).ok("version");
     assert!(o.stdout.starts_with("agent "), "{}", o.stdout);
 }
 
-// adopt a person's session, then cleanup leaves it running.
+// cleanup --ended (--dry-run first) and fleet --host hub --json.
 #[test]
-fn e2e_adopt_and_cleanup_leaves_the_session() {
-    require_termd!();
-    let h = Host::new("hub");
-    h.run(&["session", "new", "dev-shell"]).ok("session new");
-    let o = h
-        .run(&["adopt", "mine", "--session", "dev-shell"])
-        .ok("adopt");
-    assert_eq!(
-        o.stdout,
-        format!(
-            "Adopted agent mine (session dev-shell)\n  Backend: shell\n  Cwd:     {}\n\nNext: agent status mine -v  |  agent send mine \"...\"  |  agent cleanup mine (leaves dev-shell running)\n",
-            h.work().display()
-        )
-    );
-    let o = h.run(&["list"]).ok("list");
-    assert!(
-        o.stdout
-            .starts_with("mine: unknown (shell, adopted)\n  session: dev-shell\n"),
-        "{}",
-        o.stdout
-    );
-    let o = h.run(&["cleanup", "mine"]).ok("cleanup");
-    assert_eq!(
-        o.stdout,
-        "cleaned up \"mine\": left session dev-shell running; removed its record, state, queued messages, and files; its log stays (agent logs mine)\n"
-    );
-    let o = h.run(&["session", "list"]).ok("session list");
-    assert!(o.stdout.contains("dev-shell "), "{}", o.stdout);
-    h.run(&["session", "kill", "dev-shell"]).ok("session kill");
-}
-
-// cleanup --ended (--dry-run first) and manage view --local --only agents --json.
-#[test]
-fn e2e_cleanup_ended_and_manage_view() {
+fn e2e_cleanup_ended_and_fleet_view() {
     require_termd!();
     let h = Host::new("hub");
     spawn_shell(&h, "w");
     spawn_shell(&h, "done");
 
     let o = h
-        .run(&["manage", "view", "--local", "--only", "agents", "--json"])
-        .ok("manage view --json");
+        .run(&["fleet", "--host", "hub", "--json"])
+        .ok("fleet --json");
     let v: serde_json::Value = serde_json::from_str(&o.stdout).unwrap();
-    assert_eq!(v["host"], "hub", "{}", o.stdout);
+    assert_eq!(v["hosts"][0]["host"], "hub", "{}", o.stdout);
     let agents = v["hosts"][0]["agents"].as_array().unwrap();
     let names: Vec<&str> = agents.iter().map(|a| a["name"].as_str().unwrap()).collect();
     assert_eq!(names.len(), 2, "{}", o.stdout);
@@ -381,12 +247,11 @@ fn e2e_cleanup_ended_and_manage_view() {
     );
     let w = agents.iter().find(|a| a["name"] == "w").unwrap();
     assert_eq!(
-        (&w["backend"], &w["session"], &w["namespace"], &w["live"]),
+        (&w["backend"], &w["session"], &w["namespace"]),
         (
             &"shell".into(),
             &"agent-w".into(),
             &serde_json::Value::from(h.ns.as_str()),
-            &true.into()
         )
     );
 
@@ -418,15 +283,15 @@ fn e2e_cleanup_ended_and_manage_view() {
         o.stdout,
         "cleaned up \"done\": killed session agent-done; removed its record, state, queued messages, and files; its log stays (agent logs done)\nCleaned up 1 ended agent.\n"
     );
-    let o = h.run(&["list"]).ok("list");
+    let o = h.run(&["fleet", "--host", "hub"]).ok("fleet");
     assert!(
-        o.stdout.starts_with("w: ") && !o.stdout.contains("done"),
+        o.stdout.contains("w: ") && !o.stdout.contains("done"),
         "{}",
         o.stdout
     );
 }
 
-// friction add (exit 3 on a similar report), +1, list, show; brief; history
+// friction add (exit 3 on a similar report), +1, list, show; history
 // records it all.
 #[test]
 fn e2e_friction_task_history() {
@@ -488,29 +353,37 @@ fn e2e_friction_task_history() {
     );
     assert!(o.stdout.contains(": hit it again\n"), "{}", o.stdout);
 
-    let o = h
-        .run(&["brief", "set", "review", "Review auth"])
-        .ok("brief set");
-    assert_eq!(o.stdout, "Saved brief review (1 line, inline).\n");
-    assert_eq!(h.run(&["brief", "get", "review"]).stdout, "Review auth\n");
-
-    let o = h.run(&["history", "--failed"]).ok("history --failed");
+    let store = agent_store::Store::open(h.data_dir().join("rmuxai.db")).unwrap();
+    let failed = store
+        .list_commands(&agent_store::CommandFilter {
+            failed: true,
+            ..Default::default()
+        })
+        .unwrap();
     assert!(
-        o.stdout.contains("  3 friction add 'logs cannot show just one turn' --kind missing  # not filed: it looks like hub-t1"),
-        "{}",
-        o.stdout
+        failed.iter().any(|r| r.exit_code == 3
+            && r.args
+                == [
+                    "friction",
+                    "add",
+                    "logs cannot show just one turn",
+                    "--kind",
+                    "missing"
+                ]
+            && r.error.contains("not filed: it looks like hub-t1")),
+        "{failed:?}"
     );
-    let o = h.run(&["history", "--json"]).ok("history --json");
-    let recs: Vec<serde_json::Value> = serde_json::from_str(&o.stdout).unwrap();
-    let args: Vec<String> = recs
+    let recs = store
+        .list_commands(&agent_store::CommandFilter::default())
+        .unwrap();
+    let args: Vec<&str> = recs
         .iter()
-        .map(|r| r["args"][0].as_str().unwrap().to_string())
+        .filter_map(|r| r.args.first().map(String::as_str))
         .collect();
     assert!(
-        args.iter().filter(|a| *a == "friction").count() >= 5,
+        args.iter().filter(|&&a| a == "friction").count() >= 5,
         "{args:?}"
     );
-    assert!(args.contains(&"brief".to_string()), "{args:?}");
 }
 
 // attach hands the terminal to g3d, so it refuses what it can't open: an
@@ -520,7 +393,12 @@ fn e2e_attach_refusals() {
     require_termd!();
     let h = Host::new("hub");
     spawn_shell(&h, "w");
-    h.run(&["session", "kill", "agent-w"]).ok("session kill");
+    h.type_line("w", "exit");
+    harness::wait_for("agent-w session to exit", || {
+        let o = h.run(&["status", "w"]);
+        let gone = o.stdout.contains("ended");
+        (o.stdout, gone)
+    });
     let o = h.run(&["attach", "w"]);
     assert_eq!(o.code, 1, "{o:?}");
     assert!(
@@ -538,73 +416,6 @@ fn e2e_attach_refusals() {
             .contains("reaching agents on other hosts needs a running agent bus"),
         "{}",
         o.stderr
-    );
-}
-
-// skill install writes the skill where the stand-in home's harnesses read
-// it (claude is on PATH; agy is neither on PATH nor configured), and Claude
-// Code's hook with it; show prints the text.
-#[test]
-fn e2e_skill_install_under_the_temp_home() {
-    require_termd!();
-    let h = Host::new("hub");
-    let o = h.run(&["skill", "install"]).ok("skill install");
-    let skill = h.claude_dir().join("skills/agent/SKILL.md");
-    let settings = h.claude_dir().join("settings.json");
-    assert_eq!(
-        o.stdout,
-        format!(
-            "Installed the agent skill for claude: {}\n  its hook in {}: 14 event(s) added, 0 pointed at this binary\n",
-            skill.display(),
-            settings.display()
-        )
-    );
-    assert_eq!(
-        o.stderr,
-        "hint: sessions already running pick it up when restarted\n"
-    );
-    let text = std::fs::read_to_string(&skill).unwrap();
-    assert!(text.starts_with("---\nname: agent\n"), "{text}");
-    assert!(
-        text.contains(&h.bin.display().to_string()),
-        "the skill names this binary: {text}"
-    );
-    let s = std::fs::read_to_string(&settings).unwrap();
-    assert!(
-        s.contains(&format!("{} hook", h.bin.display()))
-            || s.contains(&h.bin.display().to_string()),
-        "{s}"
-    );
-    let o = h.run(&["hooks", "status"]).ok("hooks status");
-    assert!(!o.stdout.contains("missing"), "{}", o.stdout);
-    assert!(
-        !h.root.path().join("home/.gemini").exists(),
-        "agy isn't here: nothing written for it"
-    );
-
-    let o = h.run(&["skill", "install"]).ok("skill install again");
-    assert!(
-        o.stdout
-            .starts_with("Already installed the agent skill for claude: "),
-        "{}",
-        o.stdout
-    );
-    let o = h
-        .run(&["skill", "install", "--harness", "agy"])
-        .ok("skill install --harness agy");
-    let agy = h
-        .root
-        .path()
-        .join("home/.gemini/config/skills/agent/SKILL.md");
-    assert_eq!(
-        o.stdout,
-        format!("Installed the agent skill for agy: {}\n", agy.display())
-    );
-    let o = h.run(&["skill", "show"]).ok("skill show");
-    assert!(
-        o.stdout.contains("agent help") && !o.stdout.starts_with("---"),
-        "{}",
-        o.stdout
     );
 }
 

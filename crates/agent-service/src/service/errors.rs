@@ -48,7 +48,7 @@ impl std::fmt::Display for AgentNotFoundError {
         if self.count == 0 {
             return write!(f, "{msg} (it has no agents; agent spawn starts one)");
         }
-        let mut list = "agent list".to_string();
+        let mut list = "agent fleet".to_string();
         if self.remote && !self.host.is_empty() {
             list += &format!(" --host {}", self.host);
         }
@@ -84,7 +84,7 @@ impl AgentService {
 }
 
 /// remoteErr marks an AgentNotFoundError as answering a request from another
-/// host, whose agent list takes --host. Like the Go's type assertion, only an
+/// host, whose agent fleet takes --host. Like the Go's type assertion, only an
 /// error that is itself one (not one wrapped with context) is marked.
 pub(crate) fn remote_err(err: anyhow::Error) -> anyhow::Error {
     if let Some(nf) = err.downcast_ref::<AgentNotFoundError>()
@@ -115,13 +115,13 @@ mod tests {
         e.count = 1;
         assert_eq!(
             e.to_string(),
-            r#"agent "x" not found on host hub (1 agent there: agent list)"#
+            r#"agent "x" not found on host hub (1 agent there: agent fleet)"#
         );
         e.count = 3;
         e.remote = true;
         assert_eq!(
             e.to_string(),
-            r#"agent "x" not found on host hub (3 agents there: agent list --host hub)"#
+            r#"agent "x" not found on host hub (3 agents there: agent fleet --host hub)"#
         );
         e.similar = vec!["xa".into()];
         assert_eq!(

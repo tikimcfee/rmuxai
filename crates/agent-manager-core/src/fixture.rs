@@ -622,7 +622,6 @@ pub fn view(now: DateTime<Utc>) -> View {
             ..agent("old-helper", "lead-docs", "claude", "ended")
         },
         AgentRow {
-            adopted: true,
             since: ts(now - Duration::hours(2)),
             ..agent("notes-pane", "", "claude", "idle")
         },
@@ -869,7 +868,6 @@ pub fn view(now: DateTime<Utc>) -> View {
         hosts: vec![hub_host, air, phone],
         tasks_host: "hub".to_string(),
         tasks_error: String::new(),
-        decisions_error: String::new(),
         tasks,
     }
 }
@@ -882,12 +880,7 @@ fn fixture_host_slices_with_roster() -> Vec<Slice> {
 
 fn hub_roster() -> RosterView {
     RosterView {
-        harnesses: vec![
-            "claude".to_string(),
-            "agy".to_string(),
-            "aider".to_string(),
-            "shell".to_string(),
-        ],
+        harnesses: vec!["claude".to_string(), "agy".to_string(), "shell".to_string()],
         entries: vec![
             RosterViewEntry {
                 key: "claude/opus".to_string(),

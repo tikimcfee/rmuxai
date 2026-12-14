@@ -311,12 +311,18 @@ fn run_records_jobs_and_exits_with_their_code() {
     );
 
     // The runs are in the command log, with the job's exit code.
-    let o = b.run(&["history", "--failed"]);
+    let store = agent_store::Store::open(b.data_dir().join("rmuxai.db")).unwrap();
+    let failed = store
+        .list_commands(&agent_store::CommandFilter {
+            failed: true,
+            ..Default::default()
+        })
+        .unwrap();
     assert!(
-        o.stdout
-            .contains("  3 run --no-protect fail.sh  # job 2 (fail.sh) exited 3"),
-        "{}",
-        o.stdout
+        failed.iter().any(|r| r.exit_code == 3
+            && r.args == ["run", "--no-protect", "fail.sh"]
+            && r.error.contains("job 2 (fail.sh) exited 3")),
+        "{failed:?}"
     );
 }
 
@@ -1110,48 +1116,35 @@ fn run_promotes_scripts_to_run_by_name() {
 }
 
 #[test]
-fn brief_and_history() {
+fn history_records_ok_and_failed_commands() {
     let b = Bin::new();
-    let o = b.run(&["brief", "set", "review", "Review auth"]);
-    assert_eq!(
-        (o.code, o.stdout.as_str()),
-        (0, "Saved brief review (1 line, inline).\n")
-    );
-    assert_eq!(b.run(&["brief", "get", "review"]).stdout, "Review auth\n");
-    assert!(b.run(&["brief", "list"]).stdout.contains("review "));
-    assert_eq!(
-        b.run(&["brief", "clear", "review"]).stdout,
-        "Removed brief review.\n"
-    );
-    let o = b.run(&["brief", "get", "review"]);
+    let o = b.run(&["config"]);
+    assert_eq!(o.code, 0);
+    let o = b.run(&["state", "get", "nope", "k"]);
     assert_eq!(o.code, 1);
-    assert_eq!(
-        o.stderr,
-        "Error: no brief \"review\": there are no briefs yet (agent brief set <name> -f <file> adds one)\n"
-    );
     let o = b.run_as(&b.work(), &[("AGENT_NAME", "lead")], &["help", "wait"]);
     assert_eq!(o.code, 0);
 
-    let o = b.run(&["history"]);
-    let lines: Vec<&str> = o.stdout.lines().collect();
-    assert_eq!(lines.len(), 6, "{}", o.stdout);
-    assert!(
-        lines[0].ends_with(" -      0 brief set review 'Review auth'"),
-        "{}",
-        o.stdout
+    let store = agent_store::Store::open(b.data_dir().join("rmuxai.db")).unwrap();
+    let mut recs = store
+        .list_commands(&agent_store::CommandFilter::default())
+        .unwrap();
+    recs.reverse();
+    assert_eq!(recs.len(), 3, "{recs:?}");
+    assert_eq!(
+        (
+            recs[0].agent.as_str(),
+            recs[0].exit_code,
+            recs[0].args.as_slice()
+        ),
+        ("", 0, &["config".to_string()][..])
     );
-    assert!(
-        lines[4]
-            .contains(" -      1 brief get review  # no brief \"review\": there are no briefs yet"),
-        "{}",
-        o.stdout
-    );
-    assert!(lines[5].ends_with(" lead   0 help wait"), "{}", o.stdout);
-    let o = b.run(&["history", "--agent", "lead", "--json"]);
-    let recs: Vec<serde_json::Value> = serde_json::from_str(&o.stdout).unwrap();
-    assert_eq!(recs.len(), 1);
-    assert_eq!(recs[0]["args"], serde_json::json!(["help", "wait"]));
-    assert_eq!(recs[0]["host"], "hub");
+    assert_eq!((recs[1].agent.as_str(), recs[1].exit_code), ("", 1));
+    assert_eq!(recs[1].args, ["state", "get", "nope", "k"]);
+    assert!(!recs[1].error.is_empty(), "{:?}", recs[1]);
+    assert_eq!((recs[2].agent.as_str(), recs[2].exit_code), ("lead", 0));
+    assert_eq!(recs[2].args, ["help", "wait"]);
+    assert_eq!(recs[2].host, "hub");
 }
 
 /// Waits (up to 10s) for path to exist.
@@ -1573,11 +1566,11 @@ fn help_and_version_open_nothing() {
     }
     assert!(!b.data_dir().exists(), "a data dir appeared");
 
-    let o = b.run(&["statuses"]);
-    assert_eq!(o.code, 0, "agent statuses: {}", o.stderr);
+    let o = b.run(&["config"]);
+    assert_eq!(o.code, 0, "agent config: {}", o.stderr);
     assert!(
         b.data_dir().join("rmuxai.db").exists(),
-        "statuses opened no store"
+        "config opened no store"
     );
     let o = b.run(&[
         "hooks",
@@ -1586,14 +1579,22 @@ fn help_and_version_open_nothing() {
         "/nonexistent/settings.json",
     ]);
     assert_eq!(o.code, 0, "agent hooks status: {}", o.stderr);
-    let o = b.run(&["history"]);
-    let rows: Vec<&str> = o.stdout.lines().collect();
+    let store = agent_store::Store::open(b.data_dir().join("rmuxai.db")).unwrap();
+    let mut rows = store
+        .list_commands(&agent_store::CommandFilter::default())
+        .unwrap();
+    rows.reverse();
     assert!(
         rows.len() == 2
-            && rows[0].ends_with(" statuses")
-            && rows[1].ends_with(" hooks status --settings /nonexistent/settings.json"),
-        "history: {}",
-        o.stdout
+            && rows[0].args == ["config"]
+            && rows[1].args
+                == [
+                    "hooks",
+                    "status",
+                    "--settings",
+                    "/nonexistent/settings.json"
+                ],
+        "command_log: {rows:?}"
     );
 }
 

@@ -351,11 +351,9 @@ fn trigger_ver_upgrades_only_and_never_downgrades() {
                 BEGIN UPDATE store_meta SET seq = seq + 1 WHERE id = 1; END;",
         )
         .unwrap();
-        // Pre-v2 read-only reader must fall back cleanly to total seq with empty slices.
+        // Missing `store_slice_seq` fails fast instead of falling back to scalar seq.
         let ro = StoreSeqReader::open(&db_path).unwrap();
-        let snap = ro.read_snapshot().unwrap().unwrap();
-        assert_eq!(snap.total, 42);
-        assert!(snap.slices.is_empty());
+        assert!(ro.read_snapshot().is_err());
     }
     let upgraded = Store::open(&db_path).unwrap();
     assert_eq!(

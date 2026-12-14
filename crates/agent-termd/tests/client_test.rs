@@ -159,7 +159,7 @@ fn cancel_line(c: &Client, session: &str, typed: &str) -> String {
         s.rfind(PROMPT)
             .is_some_and(|i| s[i + PROMPT.len()..].contains(typed))
     });
-    c.send_special_key(session, "C-c").unwrap();
+    c.send_special_key(session, "ctrl+c").unwrap();
     await_screen(
         c,
         session,

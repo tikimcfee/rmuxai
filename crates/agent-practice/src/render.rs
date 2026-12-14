@@ -96,8 +96,8 @@ pub fn render_role(store: &PracticeStore, role_name: &str) -> Option<String> {
     Some(format!("## Role: {}\n\n{}\n", role.name, role.body.trim()))
 }
 
-/// Renders a complete prompt bundle for cloud sessions, `aider` conventions,
-/// custom `--backend-config` harnesses, or `agent practice render`.
+/// Renders a complete prompt bundle for cloud sessions, custom
+/// `--backend-config` harnesses, or `agent practice render`.
 pub fn render_bundle(
     store: &PracticeStore,
     meta: Option<&SnapshotMeta>,
@@ -124,7 +124,7 @@ pub fn render_bundle(
         out.push_str(&role_md);
     }
 
-    if matches!(opts.harness.as_str(), "aider" | "shell" | "markdown") {
+    if matches!(opts.harness.as_str(), "shell" | "markdown") {
         let matching_skills: Vec<_> = store
             .skills
             .iter()

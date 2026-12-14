@@ -133,7 +133,7 @@ changes its project's memory; fixing things is a later layer.
   who or what runs (which agents hold which work, which build or version
   is installed or pinned, which units or services run, which host does
   what) is a lead, not a fact: check it against the system as it is now
-  (`agent list` and `agent fleet`, the repo's pin files and `git log`, the
+  (`agent fleet`, the repo's pin files and `git log`, the
   digest's current state) before you write it. Never copy such a claim
   from a doc into memory on the doc's word alone. A doc that says what is
   no longer so is a finding to file (`agent dream finding --kind

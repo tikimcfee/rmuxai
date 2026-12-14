@@ -21,7 +21,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use agent_base::gostd::strconv::quote;
-use agent_bus::{AgentRef, Context, LinkFeedEvent, StreamDialError, StreamErrorCode};
+use agent_bus::{AgentRef, Context, FleetRequest, LinkFeedEvent, StreamDialError, StreamErrorCode};
 use agent_service::AGENT_STATUS_ENDED;
 use agent_termd::{
     AttachMode, AttachPlan, AttachProbe, DEFAULT_NAMESPACE, EXIT_RECONNECT,
@@ -38,7 +38,7 @@ use super::exit::ExitError;
 use super::output::plural;
 use super::remote::{call_remote, is_no_responders, known_hosts, trusted_hosts};
 use super::root::Ctx;
-use super::watch::nonblocking_pipe;
+use super::signals::nonblocking_pipe;
 
 /// Exit code (`EX_TEMPFAIL`, matching `g3d --fd` post-Live exit): returned when
 /// remote attach exhausts [`MAX_IMMEDIATE_REDIALS`] without a link transition.
@@ -183,21 +183,25 @@ pub(crate) fn format_unlinked_host_error(
     }
 }
 
-/// Resolves `(namespace, session)` for `r` via the bus `list` RPC, then opens
+/// Resolves `(namespace, session)` for `r` via the bus `fleet` RPC, then opens
 /// the remote session over `<bus_dir>/stream.sock` with `g3d --fd N`.
 pub(crate) fn attach_remote(ctx: &Ctx, r: &AgentRef, mode: AttachMode) -> anyhow::Result<()> {
     let resp = call_remote(ctx, &r.host, |c| {
-        c.list_host(&Context::background(), &r.host)
+        c.fleet(
+            &Context::background(),
+            &r.host,
+            FleetRequest { report: false },
+        )
     })
     .map_err(|e| format_unlinked_host_error(ctx, &r.host, e))
     .with_context(|| format!("looking up {r} on {}", r.host))?;
 
-    let Some(a) = resp.agents.iter().find(|a| a.name == r.name) else {
+    let Some(a) = super::remote_ops::find_fleet_agent(&resp.agents, &r.name) else {
         anyhow::bail!(
-            "agent {} not found on host {} ({} there: agent list --host {})",
+            "agent {} not found on host {} ({} there: agent fleet --host {})",
             quote(&r.name),
             r.host,
-            plural(resp.agents.len(), "agent"),
+            plural(super::remote_ops::count_fleet_agents(&resp.agents), "agent"),
             r.host
         );
     };

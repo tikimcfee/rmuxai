@@ -24,7 +24,7 @@ Usage:
 Examples:
   agent friction add "send's help doesn't say the message is typed into the terminal" --kind help
   agent friction add "no way to wait for several agents at once" --kind missing --detail "..."
-  agent friction add "status says unknown for aider agents" --kind bug --detail-file notes.md --new
+  agent friction add "status says unknown for shell agents" --kind bug --detail-file notes.md --new
 
 Flags:
       --detail string        More detail
@@ -37,7 +37,7 @@ Flags:
       --practice string      Optional practice store file path cited by this report (e.g. rules/10-how-to-work.md)
 
 Global Flags:
-      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
-      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
   -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
       --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

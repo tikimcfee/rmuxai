@@ -12,7 +12,7 @@ use super::command::{ArgRule, Def, Doc};
 use super::logs::go_json;
 use super::remote::{call_remote, canonical_host, is_remote_host, parse_target};
 use super::root::Ctx;
-use super::watch::{INTERRUPT_POLL, Interrupts};
+use super::signals::{INTERRUPT_POLL, Interrupts};
 
 // `agent focus`
 
@@ -65,6 +65,7 @@ clears the client records that point at it."#,
   agent focus --client wall helper@hub --for-bot phone
   agent focus --follow --client wall --host laptop --json"#,
     args: ArgRule::Max(1),
+    hidden: true,
     ..Doc::DEFAULT
 };
 
@@ -213,25 +214,17 @@ fn publish(ctx: &Ctx, ev: &FocusEvent) {
     }
 }
 
-/// Another host's focus, from its fleet op. A host that doesn't answer it
-/// but answers list runs an agent without focus, or a bus that doesn't allow
-/// fleet; one that answers neither is down or unknown, which the error says.
+/// Another host's focus, from its fleet op.
 fn remote_focus(ctx: &Ctx, host: &str) -> anyhow::Result<FocusEvent> {
-    let answers_list = std::cell::Cell::new(false);
     let res = call_remote(ctx, host, |c| {
-        let bg = Context::background();
-        c.fleet(&bg, host, FleetRequest { report: false }).inspect_err(|e| {
-            if agent_bus::is_unanswered(e) {
-                answers_list.set(c.list_host(&bg, host).is_ok());
-            }
-        })
+        c.fleet(&Context::background(), host, FleetRequest { report: false })
     });
     match res {
         Ok(fh) => Ok(fh.focus.unwrap_or_default()),
         Err(e) => {
-            if answers_list.get() {
+            if super::remote::is_no_responders(&e) || agent_bus::is_unanswered(&e) {
                 ctx.hint(format!(
-                    "{host} serves focus only if its bus allows fleet (agent bus status there shows what it allows; agent list --host {host} lists its agents)"
+                    "{host} didn't answer fleet: it may be down, unlinked, or its --remote-ops leaves fleet out"
                 ));
             }
             Err(e)
@@ -391,15 +384,6 @@ fn follow(ctx: &Ctx, host: &str, remote: bool, json: bool) -> anyhow::Result<()>
         done.store(true, Ordering::Relaxed);
         res
     });
-    // As remote_focus: a host that answers list but not fleet.
-    let answers_list = match &res {
-        Err(e) if remote && !interrupts.fired() && agent_bus::is_unanswered(e) => {
-            agent_bus::RpcClient::new(nc.clone(), Duration::ZERO)
-                .list_host(&Context::background(), host)
-                .is_ok()
-        }
-        _ => false,
-    };
     nc.close();
     if let Some(e) = write_err {
         return Err(e);
@@ -407,9 +391,9 @@ fn follow(ctx: &Ctx, host: &str, remote: bool, json: bool) -> anyhow::Result<()>
     match res {
         Err(_) if interrupts.fired() => Ok(()),
         Err(e) => {
-            if answers_list {
+            if remote && (super::remote::is_no_responders(&e) || agent_bus::is_unanswered(&e)) {
                 ctx.hint(format!(
-                    "{host} serves focus only if its bus allows fleet (agent bus status there shows what it allows)"
+                    "{host} didn't answer fleet: it may be down, unlinked, or its --remote-ops leaves fleet out"
                 ));
             }
             Err(e)

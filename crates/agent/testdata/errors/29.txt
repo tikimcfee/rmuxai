@@ -1,6 +1,6 @@
 1
 --- stdout
 --- stderr
-Error: accepts 2 arg(s), received 1
-Usage: agent key <session> <key> [flags]
-Example: agent key my-session Enter
+Error: requires at least 2 arg(s), only received 1
+Usage: agent respond <name>[@host] <reply...> [flags]
+Example: agent status helper -v && agent respond helper approve --expect Bash

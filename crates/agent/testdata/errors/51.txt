@@ -2,5 +2,5 @@
 --- stdout
 --- stderr
 Error: accepts 1 arg(s), received 0
-Usage: agent session kill <session> [flags]
-Example: agent session kill scratch
+Usage: agent task claim <id> [flags]
+Example: agent task claim hub-t1

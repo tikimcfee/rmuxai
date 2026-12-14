@@ -90,8 +90,8 @@ fn test_store_changes_are_published() {
         .unwrap();
     bus.conn.flush().unwrap();
 
-    run_recorded(&mut env, &["history"]);
-    run_recorded(&mut env, &["statuses"]);
+    run_recorded(&mut env, &["version"]);
+    run_recorded(&mut env, &["config"]);
     run_recorded(&mut env, &["roster", "list"]);
     assert_eq!(
         changed(&mut sub, Duration::from_millis(300)),
@@ -310,7 +310,7 @@ fn test_unowned_session_events_follow_the_manage_op() {
             .map(|m| agent_bus::decode_session_event(&m).unwrap().session_id)
     };
 
-    std::fs::write(&settings, r#"{"remote_ops":["list","status","send"]}"#).unwrap();
+    std::fs::write(&settings, r#"{"remote_ops":["fleet","status","send"]}"#).unwrap();
     start("person-1", "");
     assert_eq!(
         dials.load(std::sync::atomic::Ordering::SeqCst),
@@ -322,7 +322,7 @@ fn test_unowned_session_events_follow_the_manage_op() {
     assert_eq!(next(&mut sub).as_deref(), Some("agent-1"));
     assert_eq!(next(&mut sub), None, "a person's session went out");
 
-    std::fs::write(&settings, r#"{"remote_ops":["list","manage"]}"#).unwrap();
+    std::fs::write(&settings, r#"{"remote_ops":["fleet","manage"]}"#).unwrap();
     start("person-2", "");
     assert_eq!(next(&mut sub).as_deref(), Some("person-2"));
     std::fs::remove_file(&settings).unwrap();
@@ -341,7 +341,7 @@ fn test_unowned_session_events_follow_the_manage_op() {
 #[test]
 fn test_events_all_kinds_prints_each_kind() {
     crate::require_termd!();
-    let _serial = super::watch::INTERRUPT_TESTS
+    let _serial = super::signals::INTERRUPT_TESTS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     let env = TestEnv::with_termd();
@@ -491,7 +491,7 @@ fn test_events_all_kinds_prints_each_kind() {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
-        super::watch::interrupt_until(|| h.is_finished());
+        super::signals::interrupt_until(|| h.is_finished());
         h.join().unwrap().expect("events' result");
         let hint = "This host's agent bus run isn't up: waiting for it (host local; agent bus start starts it).\n";
         assert_eq!(

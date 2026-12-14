@@ -473,12 +473,6 @@ pub fn is_pasted_id(id: &str) -> bool {
 
 /// Another host's ask to read one entity or its neighborhood, by id (or an
 /// old id): never a path, which would be read on the answering host.
-///
-/// On the wire it has no `query`. An older host's index reads every
-/// request as a search's [`Ask`], whose `query` has no default, so it
-/// refuses this one ("missing field `query`") instead of running an empty
-/// search; [`is_too_old`] reads that refusal. A newer host tells the two
-/// apart by `ask` ([`is_view_ask`]).
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct ViewAsk {
     /// One of [`VIEW_ASKS`].
@@ -509,12 +503,6 @@ pub fn is_view_ask(req: &serde_json::Value) -> bool {
     req.get("ask")
         .and_then(|a| a.as_str())
         .is_some_and(|a| !a.is_empty() && a != "search")
-}
-
-/// Whether an error from another host's `index` op is an older host's
-/// index refusing a [`ViewAsk`] it read as a search.
-pub fn is_too_old(err: &anyhow::Error) -> bool {
-    format!("{err:#}").contains("missing field `query`")
 }
 
 impl ViewAsk {
@@ -1444,9 +1432,6 @@ mod tests {
         assert_eq!(a.cut, 1);
     }
 
-    /// A view ask has no `query` on the wire: an older index, which reads
-    /// every ask as a search, refuses it (and the refusal reads as too
-    /// old) instead of searching for nothing. A newer one tells them apart.
     #[test]
     fn view_ask_on_the_wire() {
         let v = serde_json::to_value(ViewAsk {
@@ -1457,11 +1442,6 @@ mod tests {
         .unwrap();
         assert!(v.get("query").is_none(), "{v}");
         assert!(is_view_ask(&v));
-        let old = serde_json::from_value::<Ask>(v)
-            .map_err(anyhow::Error::from)
-            .map_err(|e| e.context("reading the index request"))
-            .unwrap_err();
-        assert!(is_too_old(&old), "{old:#}");
         let search = serde_json::to_value(Ask {
             query: "q".into(),
             ..Default::default()
@@ -1471,7 +1451,6 @@ mod tests {
         assert!(!is_view_ask(
             &serde_json::json!({"query": "q", "ask": "search"})
         ));
-        assert!(!is_too_old(&anyhow::anyhow!("no entity a:x.rs")));
     }
 
     #[test]

@@ -185,7 +185,7 @@ abandoned, its worktree kept for a look.
 in `dontAsk`. Its launch rules allow `Read`, `Edit` and `Write` under the
 worktree, `Read` of `item.md` and of the cited sessions' transcripts, and
 nothing else. It is denied `WebFetch`, `WebSearch`, `Agent`, `Task` and
-`NotebookEdit`. It gets no `AGENT_SAFE_COMMANDS`: it sends nothing and
+`NotebookEdit`. It gets none of `DREAM_READ_COMMANDS`: it sends nothing and
 files nothing. The PreToolUse hook allows, for that agent while its run is
 `open`:
 
@@ -298,15 +298,15 @@ Hooks run the installed `agent` on every event, and the store lives
 next to the binary, so the canary sits in the same directory:
 
 1. **Build** the release in the run's target dir through `agent run`.
-2. **Back up** with `agent manage backup`. A small change has no schema
-   change (the gate makes that large), so the old binary still reads
-   everything the new one writes.
+2. **Back up** via `manage_backup` (SQLite backup to `.rmuxai/backups/`). A
+   small change has no schema change (the gate makes that large), so the old
+   binary still reads everything the new one writes.
 3. **Stage**: copy the build to `<bindir>/agent.next` and
    `<bindir>/agent-busd.next`.
-4. **Smoke test** `agent.next`, each step timed: `--version`; `list` and
+4. **Smoke test** `agent.next`, each step timed: `--version`; `fleet` and
    `status` of every agent, matching `agent`'s; a synthetic hook event of
    each kind, answered within 1 s with the current binary's output;
-   `spawn act-canary-<run> --backend shell`, `send`, `capture`, `cleanup`;
+   `spawn act-canary-<run> --backend shell`, `send`, `logs --screen`, `cleanup`;
    `dream gather --dry-run`. Any failure leaves `agent` untouched.
 5. **Switch**: rename `agent` to `agent.prev`, `agent.next` to `agent`
    (atomic, so a hook runs one or the other). A changed `agent-busd` is

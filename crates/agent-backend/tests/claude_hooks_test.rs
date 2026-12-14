@@ -491,7 +491,7 @@ fn test_claude_permission_key_refuses_question_dialogs() {
         assert_eq!(
             err.to_string(),
             format!(
-                "{tool} is a question for the user, not a permission prompt; answer it with agent keys (see it with agent capture), or --force"
+                "{tool} is a question for the user, not a permission prompt; answer it with agent respond <name> <reply> (see it with agent logs <name> --screen), or --force"
             )
         );
     }

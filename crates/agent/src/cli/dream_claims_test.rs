@@ -6,9 +6,9 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
 
-use agent_allowcmd::Checker;
 use agent_dream::claims::{Leads, RemoteCues, format};
 use agent_dream::gather::{Item, KIND_DOC, KIND_HANDOFF, KIND_MEMORY};
+use agent_service::Checker;
 use agent_store::{Agent, StateEntry, Time};
 
 use super::dream_claims::{

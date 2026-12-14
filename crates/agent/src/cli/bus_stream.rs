@@ -36,7 +36,7 @@ use super::bus_sock::{
     try_flock_nonblocking, wait_for_contended_lock, wake_fd, write_reply_line,
 };
 use super::root::BusConnector;
-use super::watch::nonblocking_pipe;
+use super::signals::nonblocking_pipe;
 
 /// Socket filename inside `<data dir>/bus/` served by `agent bus run`
 /// (always alongside `bus.sock`).

@@ -34,7 +34,7 @@ fn test_handle_claude_hook_takes_what_go_takes() {
     };
     let at = Time::now();
 
-    // Nulls on the optional strings: recorded, and the safe command approved.
+    // Nulls on the optional strings: recorded cleanly, with no PreToolUse interference.
     let p = serde_json::json!({
         "hook_event_name": "PreToolUse", "session_id": sid, "cwd": rootp,
         "transcript_path": null, "agent_id": null, "agent_transcript_path": null, "reason": null,
@@ -43,12 +43,9 @@ fn test_handle_claude_hook_takes_what_go_takes() {
     .to_string();
     let (out, res) = env.service.handle_claude_hook(&owned, p.as_bytes(), at);
     res.unwrap_or_else(|e| panic!("{p}: {e:#}"));
-    let out = out.unwrap_or_default();
-    let v: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
     assert!(
-        v["hookSpecificOutput"]["permissionDecision"] == "allow",
-        "PreToolUse with nulls: hook output {}, want an allow",
-        String::from_utf8_lossy(&out)
+        out.is_none(),
+        "PreToolUse with nulls: unexpected hook output {out:?}"
     );
     let reports = env.service.session_reports().unwrap();
     assert!(

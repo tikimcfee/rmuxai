@@ -46,7 +46,7 @@ pub(crate) fn effort_refusal(backend_name: &str) -> anyhow::Error {
 /// modelRefusal is the error for spawn --model on a backend that takes none.
 pub(crate) fn model_refusal(backend_name: &str) -> anyhow::Error {
     anyhow::anyhow!(
-        "backend {backend_name} takes no --model: claude, agy and aider do (for another, put the model in its launch command)"
+        "backend {backend_name} takes no --model: claude and agy do (for another, put the model in its launch command)"
     )
 }
 

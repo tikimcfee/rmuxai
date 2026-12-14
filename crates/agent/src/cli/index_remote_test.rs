@@ -509,13 +509,6 @@ fn test_mark_here_and_header_lines() {
 struct IndexStub(Box<dyn Fn(serde_json::Value) -> anyhow::Result<serde_json::Value> + Send + Sync>);
 
 impl agent_bus::Handler for IndexStub {
-    fn list(
-        &self,
-        _: &Context,
-        _: agent_bus::ListRequest,
-    ) -> anyhow::Result<agent_bus::ListResponse> {
-        anyhow::bail!("unused")
-    }
     fn status(
         &self,
         _: &Context,
@@ -534,7 +527,7 @@ impl agent_bus::Handler for IndexStub {
         &self,
         _: &Context,
         _: agent_bus::SendRequest,
-    ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+    ) -> anyhow::Result<agent_bus::SendResponse> {
         anyhow::bail!("unused")
     }
     fn respond(&self, _: &Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
@@ -555,13 +548,6 @@ impl agent_bus::Handler for IndexStub {
         _: &Context,
         _: agent_bus::SpawnRequest,
     ) -> anyhow::Result<agent_bus::SpawnResponse> {
-        anyhow::bail!("unused")
-    }
-    fn friction(
-        &self,
-        _: &Context,
-        _: agent_bus::FrictionRequest,
-    ) -> anyhow::Result<agent_bus::FrictionResponse> {
         anyhow::bail!("unused")
     }
     fn logs(
@@ -818,37 +804,6 @@ fn test_views_from_a_peer_index() {
         err.contains("h1's index says: no entity alpha:nope.rs"),
         "{err}"
     );
-}
-
-/// An older peer reads every ask as a search: one that refuses a view ask
-/// for want of a query (as every older agent does), or one that answers it
-/// as a search, is named too old, never shown as an answer.
-#[test]
-fn test_views_from_an_older_peer() {
-    let mut env = TestEnv::new();
-    crate::require_bus!(serve_index_as_h1(&mut env, |req| {
-        let ask: Ask = serde_json::from_value(req).context("reading the index request")?;
-        Ok(serde_json::json!({
-            "indexed": true,
-            "result": agent_index::remote::empty_result(&ask.query),
-        }))
-    }));
-    let err = fails(
-        &mut env,
-        &["index", "show", "alpha:src/a.rs", "--host", "h1"],
-    );
-    assert!(err.contains("h1's agent is too old"), "{err}");
-    // Search still works with it.
-    let (out, res) = env.run(&["index", "search", "word wall", "--host", "h1"]);
-    res.unwrap();
-    assert!(out.starts_with("Answered by h1's index"), "{out}");
-
-    let mut env = TestEnv::new();
-    crate::require_bus!(serve_index_as_h1(&mut env, |_| {
-        Ok(serde_json::json!({ "indexed": true }))
-    }));
-    let err = fails(&mut env, &["index", "tree", "alpha", "--host", "h1"]);
-    assert!(err.contains("h1's agent is too old"), "{err}");
 }
 
 /// `ID@HOST`: the last `@`, an id before it, a host name after; a root id

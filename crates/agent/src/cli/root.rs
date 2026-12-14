@@ -25,7 +25,7 @@ use super::{flags, help, history, orient, version};
 pub const ROOT: Doc = Doc {
     use_line: "agent",
     short: "Coordinate AI agents running in g3d-termd sessions",
-    long: r#"agent spawns AI agents (claude, aider, agy) in g3d-termd sessions and
+    long: r#"agent spawns AI agents (claude, agy) in g3d-termd sessions and
 coordinates them: messages, status, permission prompts, and shared state, on
 this host or across hosts linked by the agent bus.
 
@@ -51,14 +51,14 @@ pub struct Globals {
         long = "backend",
         value_name = "string",
         default_value = "",
-        help = "Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)"
+        help = "Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)"
     )]
     pub backend: String,
     #[arg(
         long = "backend-config",
         value_name = "string",
         default_value = "",
-        help = "JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it"
+        help = "JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it"
     )]
     pub backend_config: String,
     #[arg(
@@ -508,10 +508,6 @@ pub struct Ctx {
     /// Test override for `agent run`'s `systemd_run` binary (None uses
     /// `"systemd-run"`; `Some("")` runs plainly without touching host systemd).
     pub(crate) run_systemd: Option<String>,
-    /// Cached `TaskAction::Info` replies keyed by target store host (lowercase,
-    /// `""` for default bus store) so remote store schema checks run at most
-    /// once per CLI invocation.
-    pub(crate) task_store_info_cache: Mutex<HashMap<String, agent_bus::TaskStoreInfo>>,
     /// The command line's words after "agent", as execute_ctx ran it, for the
     /// command-log row exec_into writes (Go: os.Args[1:]); None outside a run.
     pub(crate) argv: Option<Vec<String>>,
@@ -714,7 +710,6 @@ impl Ctx {
             attach_terminal: None,
             run_cwd: None,
             run_systemd: None,
-            task_store_info_cache: Mutex::new(HashMap::new()),
             argv: None,
             stdin: Mutex::new(None),
         }
@@ -906,9 +901,9 @@ impl Ctx {
         cfg.validate_termd()?;
         self.setup_backends(&mut cfg);
 
-        // Only spawn needs a backend, and not with --pick or --saved, which
-        // let the roster choose it.
-        if cmd.name() == "spawn" && !self.changed("pick") && !self.changed("saved") {
+        // Only spawn needs a backend, and not with --pick, which lets the
+        // roster choose it.
+        if cmd.name() == "spawn" && !self.changed("pick") {
             cfg.validate()
                 .map_err(|e| self.with_backend_config_err(e))?;
         }

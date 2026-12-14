@@ -1210,8 +1210,7 @@ fn say_protect_problem(store: &Store, r: &ProtectReport) {
 /// or no user manager to ask) whether its process, by pid and start time,
 /// is alive. While the job is still starting (`pid == 0`), it checks whether
 /// the `agent run` runner process (`runner_pid`, `runner_start`) is still
-/// alive. Only rows written by older binaries without `runner_pid` fall back
-/// to the legacy 30s grace window.
+/// alive.
 pub fn is_running(job: &Job) -> bool {
     if !job.running() {
         return false;
@@ -1228,9 +1227,7 @@ pub fn is_running(job: &Job) -> bool {
     if job.runner_pid > 0 {
         return pid_alive(job.runner_pid, &job.runner_start);
     }
-    // Legacy fallback only for rows written by older binaries that did not
-    // record runner_pid/runner_start.
-    (Time::now() - job.started_at).num_seconds() < 30
+    false
 }
 
 /// GONE_NOTE is what settle notes on a job found no longer running.

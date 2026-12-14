@@ -316,13 +316,12 @@ pub struct PaneSession {
     pub detail: String,
 }
 
-/// Whether agent resume would continue an agent: one rmuxai started (not
-/// adopted), on a claude or agy backend, with a session to continue, whose
-/// session has ended. service.Resume refuses the rest with the reason;
-/// export and the bus's list carry this answer, so a display offers resume
-/// only where it would work.
-pub fn resumable(backend: &str, adopted: bool, session_id: &str, ended: bool) -> bool {
-    !adopted && resumable_backend(backend) && !session_id.is_empty() && ended
+/// Whether agent resume would continue an agent: on a claude or agy backend,
+/// with a session to continue, whose session has ended. service.Resume refuses
+/// the rest with the reason; export and the bus's fleet view carry this answer,
+/// so a display offers resume only where it would work.
+pub fn resumable(backend: &str, session_id: &str, ended: bool) -> bool {
+    resumable_backend(backend) && !session_id.is_empty() && ended
 }
 
 /// Whether agent resume continues backend's sessions: claude and agy name
@@ -377,11 +376,10 @@ mod tests {
 
     #[test]
     fn resumable_cases() {
-        assert!(resumable("claude", false, "s1", true));
-        assert!(resumable("agy", false, "s1", true));
-        assert!(!resumable("aider", false, "s1", true));
-        assert!(!resumable("claude", true, "s1", true));
-        assert!(!resumable("claude", false, "", true));
-        assert!(!resumable("claude", false, "s1", false));
+        assert!(resumable("claude", "s1", true));
+        assert!(resumable("agy", "s1", true));
+        assert!(!resumable("shell", "s1", true));
+        assert!(!resumable("claude", "", true));
+        assert!(!resumable("claude", "s1", false));
     }
 }

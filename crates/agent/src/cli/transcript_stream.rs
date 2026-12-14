@@ -51,6 +51,7 @@ use super::bus_sock::{
     send_nosigpipe, wake_fd,
 };
 use super::root::{Ctx, CtxShare};
+use super::signals::nonblocking_pipe;
 use super::transcript::{
     BoundedLineScanner, DEFAULT_STREAM_TAIL_BYTES, OpenTranscriptError, PendingProvisional,
     ProvisionalCursor, RPC_WRAPPER_RESERVE, ResolvedRpcTarget, Results, ScannedLine,
@@ -63,7 +64,6 @@ use super::transcript::{
     seed_provisional_cursor_at, shape_parsed_event, should_skip_event, store_agent_status,
     take_checkpoint_for_follow, time_to_unix_nanos, verify_missing_parent_containment,
 };
-use super::watch::nonblocking_pipe;
 
 #[cfg(test)]
 pub(crate) type Phase1ParkHook = Arc<dyn Fn(&Path) + Send + Sync>;
@@ -612,7 +612,7 @@ mod linux_inotify {
     use std::sync::{Arc, Mutex};
 
     use super::super::bus_sock::{drain_fd, wake_fd};
-    use super::super::watch::nonblocking_pipe;
+    use super::super::signals::nonblocking_pipe;
     use super::resolve_watch_dir;
 
     const FLAG_RELEVANT: u8 = 1;

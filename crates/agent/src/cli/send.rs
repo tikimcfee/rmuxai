@@ -57,8 +57,8 @@ messages ahead of it when the input line is empty; Claude takes it at its
 next tool boundary, agy at its next step), as send always does for other
 backends. Typing is refused while the agent is at a dialog (a
 permission, question, or workspace trust prompt), where the Enter would
-answer the dialog instead; answer permission prompts with approve/deny, and
-questions with agent key. Send is also refused once the agent's session has
+answer the dialog instead; answer permission prompts and questions with
+agent respond. Send is also refused once the agent's session has
 ended, since the message would run in the shell left behind. --force types the message in
 without these checks, for a local agent, and only works for a person at a
 terminal. An agent on another host is addressed as name@host (needs a
@@ -69,7 +69,7 @@ so the recipient knows where to reply. One sent without AGENT_NAME starts
 with "[from a person on host]", or "[from a Claude session on host]" from an
 AI CLI a person started (AI_AGENT or CLAUDECODE=1 set): neither has an agent
 record to reply to. A slash command ("/compact", "/model claude-fable-5-1")
-is left unmarked whoever sends it, so the CLI runs it (agent history
+is left unmarked whoever sends it, so the CLI runs it (the command log
 still records who sent it), and is never held: a hook can't run it, so it
 is typed in now. A path ("/tmp/out.txt is ready") isn't a slash command.
 Claude's /model also saves the model as the default for every new session
@@ -86,7 +86,7 @@ Typing into Claude waits for its input box to show the message before
 pressing Enter (a busy Claude reads an Enter that arrives with the text as
 a newline), then checks that the box emptied, pressing Enter again while it
 still shows the message, 3 times in all. If it is still there, send fails
-saying so: don't send it again; "agent key agent-<name> Enter" submits it,
+saying so: don't send it again; "agent keys agent-<name> --key Enter" submits it,
 and "agent status <name>" shows it as unsent until then. If the input box
 can't be read (not on screen), send types the message and presses Enter
 without checking, and says so; status shows it as unchecked until a turn
@@ -111,10 +111,7 @@ as a file, as above).
 
 Use -f/--file <path> to read the message body from a file (or -f - / --stdin
 to read piped stdin) instead of passing it on the command line: this avoids
-shell quoting and "$(cat file)" command substitutions (512 KiB limit). For a
-spawned agent, -f/--file is pre-allowed only when the resolved real path is a
-regular file under its working directory, /tmp, or /var/tmp and not inside a
-credential store; other paths and piped --stdin prompt the person. Agents
+shell quoting and "$(cat file)" command substitutions (512 KiB limit). Agents
 running on a terminal stdin should use -f <path> rather than --stdin."#,
     example: r#"  agent send researcher "analyze the codebase structure"
   agent send researcher -f /tmp/review-notes.md
@@ -326,7 +323,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
             })
             .unwrap_or_default();
         anyhow::bail!(
-            "--force needs a person at a terminal; agents answer dialogs through a person (agent approve/deny){why}"
+            "--force needs a person at a terminal; agents answer dialogs through a person (agent respond){why}"
         );
     }
     if remote && args.force {
@@ -364,10 +361,6 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         let resp = call_remote(ctx, &r.host, |c| {
             c.send_message(&Context::background(), &r, req)
         })?;
-        let Some(resp) = resp else {
-            // a host that predates holding: it typed the message
-            return ctx.write_out(&format!("Sent to {name}.\n"));
-        };
         let res = SendResult {
             status: AgentStatus::from(resp.status),
             detail: resp.detail,
@@ -556,7 +549,7 @@ pub(crate) fn print_sent(ctx: &Ctx, name: &str, res: &SendResult) -> anyhow::Res
             return print_already_delivered(ctx, res);
         }
         let until = if res.held_until.is_empty() {
-            "its turn ends" // a host that predates HeldUntil
+            "its turn ends"
         } else {
             &res.held_until
         };
@@ -564,7 +557,7 @@ pub(crate) fn print_sent(ctx: &Ctx, name: &str, res: &SendResult) -> anyhow::Res
         print_already_delivered(ctx, res)?;
         if dialog_title(&res.status, &res.detail).is_some() {
             ctx.hint(format!(
-                "agent deny {name} closes the dialog (Esc); agent approve {name} picks its highlighted option (Enter)"
+                "agent respond {name} deny closes the dialog (Esc); agent respond {name} approve picks its highlighted option (Enter)"
             ));
         } else if sign_in_prompt_detail(&res.status, &res.detail).is_some() {
             ctx.hint(format!(
@@ -622,7 +615,7 @@ fn print_unchecked(ctx: &Ctx, name: &str, why: &str) -> anyhow::Result<()> {
         return Ok(());
     }
     ctx.write_out(&format!(
-        "Typed into {name} without checking it was submitted: {why}. agent capture {name} shows whether it sits in its input box.\n"
+        "Typed into {name} without checking it was submitted: {why}. agent logs {name} --screen shows whether it sits in its input box.\n"
     ))
 }
 
@@ -652,7 +645,7 @@ pub(crate) fn from_agent(ctx: &Ctx, message: &str) -> String {
 /// agent sent it (Ctx::caller_unverified), which no relay takes as a
 /// person's words. A slash command ("/compact", "/model claude-fable-5-1")
 /// stays unmarked, whoever sends it, since a prefix would turn it into a
-/// plain message; the command log (agent history) still records who sent it.
+/// plain message; the command log still records who sent it.
 pub(crate) fn mark_sender(ctx: &Ctx, sender: &str, message: &str) -> String {
     let host = &ctx.cfg().host;
     if is_slash_command(message) {

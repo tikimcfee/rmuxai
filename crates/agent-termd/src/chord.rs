@@ -184,112 +184,15 @@ impl KeyEvent {
     }
 }
 
-/// Rewrites tmux modifier prefixes (`"C-c"`, `"M-Left"`, `"C-M-x"`) into `"+"`
-/// chord notation (`"ctrl+c"`, `"alt+Left"`, `"ctrl+alt+x"`). Strings like
-/// `"-N2"` are left untouched so they do not masquerade as modifiers.
-fn normalize_tmux_chord(input: &str) -> String {
-    let mut mods: Vec<&str> = Vec::new();
-    let mut rest = input;
-    while rest.len() >= 3 && rest.as_bytes()[1] == b'-' {
-        match rest.as_bytes()[0] {
-            b'C' | b'c' => {
-                mods.push("ctrl");
-                rest = &rest[2..];
-            }
-            b'M' | b'm' => {
-                mods.push("alt");
-                rest = &rest[2..];
-            }
-            b'S' | b's' => {
-                mods.push("shift");
-                rest = &rest[2..];
-            }
-            _ => break,
-        }
-    }
-    if mods.is_empty() || rest.is_empty() {
-        return input.to_owned();
-    }
-    mods.push(rest);
-    mods.join("+")
-}
-
-fn canonical_g3d_mod(m: &str) -> Option<&'static str> {
-    match m.to_ascii_lowercase().as_str() {
-        "shift" | "s" => Some("shift"),
-        "ctrl" | "control" | "c" => Some("ctrl"),
-        // tmux M-x is Escape/Alt.
-        "alt" | "opt" | "option" | "m" => Some("alt"),
-        "meta" | "super" | "cmd" | "command" => Some("super"),
-        _ => None,
-    }
-}
-
-/// Maps a tmux key name (`"Enter"`, `"C-c"`, `"BSpace"`, `"Up"`, `"1"`) or
-/// `g3d` chord (`"shift+enter"`, `"ctrl+c"`, `"alt+left"`) to a W3C
-/// [`KeyEvent`] for `g3d-termd`'s `"key"` op, delegating key/layout resolution
-/// to `g3d::chord::parse`. Returns `None` when `raw` is not a recognized key or
-/// chord (e.g. `"-N2"`), allowing callers to fall back to literal bytes as
-/// `tmux send-keys` does.
+/// Parses a `g3d` key chord (`"Enter"`, `"Escape"`, `"ctrl+c"`, `"shift+enter"`,
+/// `"alt+left"`, `"1"`) via `g3d::chord::parse` for `g3d-termd`'s `"key"` op.
+/// Returns `None` when `raw` is not a recognized chord, allowing callers to
+/// fall back to literal bytes.
 pub fn parse_special_key(raw: &str) -> Option<KeyEvent> {
     if raw.is_empty() {
         return None;
     }
-    let chord = normalize_tmux_chord(raw);
-
-    let (mods_part, key_part) = if chord == "+" {
-        ("", "+")
-    } else if let Some(m) = chord.strip_suffix("++") {
-        (m, "+")
-    } else if let Some((m, k)) = chord.rsplit_once('+') {
-        (m, k)
-    } else {
-        ("", chord.as_str())
-    };
-    if key_part.is_empty() {
-        return None;
-    }
-
-    let mut g3d_mods: Vec<&str> = Vec::new();
-    if !mods_part.is_empty() {
-        for part in mods_part.split('+') {
-            if part.is_empty() {
-                return None;
-            }
-            g3d_mods.push(canonical_g3d_mod(part)?);
-        }
-    }
-
-    // Translate tmux-only named-key aliases that g3d::chord::parse doesn't list.
-    let mapped_key: &str = if key_part.chars().count() > 1 {
-        let norm: String = key_part
-            .to_ascii_lowercase()
-            .chars()
-            .filter(|&c| c != '_' && c != '-')
-            .collect();
-        match norm.as_str() {
-            "btab" => {
-                g3d_mods.push("shift");
-                "tab"
-            }
-            "bspace" => "backspace",
-            "ppage" => "pageup",
-            "npage" => "pagedown",
-            "dc" => "delete",
-            "ic" => "insert",
-            _ => key_part,
-        }
-    } else {
-        key_part
-    };
-
-    let rebuilt = if g3d_mods.is_empty() {
-        mapped_key.to_owned()
-    } else {
-        format!("{}+{mapped_key}", g3d_mods.join("+"))
-    };
-
-    let parsed = g3d::chord::parse(&rebuilt).ok()?;
+    let parsed = g3d::chord::parse(raw).ok()?;
     Some(KeyEvent {
         code: parsed.code,
         key: parsed.key,

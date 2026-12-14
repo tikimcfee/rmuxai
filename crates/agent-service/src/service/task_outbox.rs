@@ -1,27 +1,23 @@
 //! Hub-side service handlers for schema v3 report voting (`TaskAction::Vote`)
-//! and outbox delivery / legacy import (`TaskAction::OutboxApply`), design S0
-//! §4-§5.
+//! and outbox delivery (`TaskAction::OutboxApply`), design S0 §4-§5.
 //!
 //! Each outbox entry is applied in its own `BEGIN IMMEDIATE` transaction and
 //! recorded in `task_applied(idem_key)`. Replays return
-//! `OutboxOutcome::AlreadyApplied` with the original item id. Duplicate links
-//! among imported legacy records are resolved after the batch finishes.
+//! `OutboxOutcome::AlreadyApplied` with the original item id.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use anyhow::{Result, bail};
-use serde_json::Value;
 
 use agent_bus::{
-    CHANGED_TASKS, LegacyRecord, LegacySource, OutboxAction, OutboxApplyRequest, OutboxEntry,
-    OutboxEntryResult, OutboxOutcome, TASK_DEFAULT_PRIORITY, TaskAction, TaskKind, TaskReply,
-    TaskRequest, TaskVoteRequest, Time as BusTime, encode_report_body_headers, validate_agent,
-    validate_host,
+    CHANGED_TASKS, OutboxAction, OutboxApplyRequest, OutboxEntry, OutboxEntryResult, OutboxOutcome,
+    TASK_DEFAULT_PRIORITY, TaskAction, TaskKind, TaskReply, TaskRequest, TaskVoteRequest,
+    Time as BusTime, validate_agent, validate_host,
 };
 use agent_store::{
-    LegacyImportInput, LegacyVoteInsert, OutboxApplyStoreOutcome, OutboxCreateReportInput,
-    OutboxNoteInput, OutboxVoteInput, TaskOutboxNotFoundError, TaskUpdateConflictError,
-    Time as StoreTime, is_outbox_validation_error, outbox_validation_err,
+    OutboxApplyStoreOutcome, OutboxCreateReportInput, OutboxNoteInput, OutboxVoteInput,
+    TaskOutboxNotFoundError, TaskUpdateConflictError, Time as StoreTime,
+    is_outbox_validation_error, outbox_validation_err,
 };
 
 use super::agent_service::AgentService;
@@ -29,10 +25,6 @@ use super::tasks::{TaskCaller, TaskNotFoundError, is_disallowed_identity_char};
 
 /// Largest `error_signature` accepted on a new vote or queued report (16 KiB).
 const MAX_ERROR_SIGNATURE_LEN: usize = 16 * 1024;
-
-/// Larger ceiling for historical legacy records so an existing attached
-/// command is never silently dropped on migration.
-const MAX_LEGACY_ERROR_SIGNATURE_LEN: usize = 64 * 1024;
 
 const MAX_IDENTITY_LEN: usize = 128;
 
@@ -99,68 +91,6 @@ fn vouch_vote_actor(caller: &TaskCaller) -> Result<String> {
     Ok(actor)
 }
 
-fn normalize_legacy_actor(raw: &str, host: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return format!("person@{host}");
-    }
-    if let Some((actor, _)) = trimmed.rsplit_once('@') {
-        let actor = actor.trim();
-        if actor.is_empty() {
-            format!("person@{host}")
-        } else {
-            format!("{actor}@{host}")
-        }
-    } else {
-        format!("{trimmed}@{host}")
-    }
-}
-
-fn normalize_optional_owner(raw: &str, host: &str) -> (String, String, String) {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return (String::new(), String::new(), String::new());
-    }
-    let (agent, owner_host) = match trimmed.rsplit_once('@') {
-        Some((a, h)) if !a.trim().is_empty() && !h.trim().is_empty() => (a.trim(), h.trim()),
-        Some((a, _)) if !a.trim().is_empty() => (a.trim(), host),
-        _ => (trimmed, host),
-    };
-    (
-        format!("{agent}@{owner_host}"),
-        owner_host.to_string(),
-        agent.to_string(),
-    )
-}
-
-fn collapse_single_line(s: &str) -> String {
-    s.trim()
-        .chars()
-        .map(|c| match c {
-            '\n' | '\r' | '\t' | '\u{2028}' | '\u{2029}' => ' ',
-            other => other,
-        })
-        .collect()
-}
-
-fn fallback_resolution(raw: &str, fallback: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        fallback.to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn parse_meta_time(meta: &BTreeMap<String, String>, key: &str) -> Option<StoreTime> {
-    let raw = meta.get(key)?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let t = agent_store::gotime::Time::parse_rfc3339(raw).ok()?;
-    if t.is_zero() { None } else { Some(t) }
-}
-
 impl AgentService {
     fn outbox_store_host(&self) -> Result<String> {
         let host =
@@ -220,10 +150,8 @@ impl AgentService {
     }
 
     /// Handles `TaskAction::OutboxApply`: applies each queued entry in its own
-    /// transaction, checking host vouching (`Create`/`Vote`/`Note`) or verified
-    /// delivering host (`ImportLegacy`), recording each applied key in
-    /// `task_applied(idem_key, applied_by_host)`, and linking imported
-    /// duplicates atomically.
+    /// transaction, checking host vouching (`Create`/`Vote`/`Note`) and
+    /// recording each applied key in `task_applied(idem_key, applied_by_host)`.
     ///
     /// Only typed validation/domain errors become `OutboxOutcome::Refused`; any
     /// other error (SQLite busy/I/O, unexpected store failure) fails the RPC so
@@ -240,122 +168,33 @@ impl AgentService {
         let store_host = self.outbox_store_host()?;
         let canon_verified = self.outbox_canonical_host(&store_host, verified_host);
 
-        let total = req.entries.len();
-        let mut results: Vec<Option<OutboxEntryResult>> = vec![None; total];
+        let mut results: Vec<OutboxEntryResult> = Vec::with_capacity(req.entries.len());
         let mut changed_ids: BTreeSet<String> = BTreeSet::new();
-
-        // Track ImportLegacy keys (both the entry's `idem_key` and its natural
-        // `<source>:<uid>` key, so requeued originals under a fresh key still
-        // match duplicates in the same batch — O1 + O6 + S3 + C7) pending in
-        // this batch so an out-of-order `[dup, orig]` waits for its target to
-        // commit first, then links atomically in its own transaction.
-        let mut pending_import_keys: BTreeSet<String> = BTreeSet::new();
-        for e in &req.entries {
-            if let OutboxAction::ImportLegacy(rec) = &e.action {
-                let k = e.idem_key.trim();
-                if !k.is_empty() {
-                    pending_import_keys.insert(k.to_string());
-                }
-                let uid = rec.uid.trim();
-                if !uid.is_empty() {
-                    pending_import_keys.insert(format!("{}:{}", rec.source.as_str(), uid));
-                }
-            }
-        }
 
         // Run the batch inside a closure so every item committed before a
         // mid-batch untyped error STILL gets its `CHANGED_TASKS` event
         // published before returning `Err` (C15).
-        let mut pending: Vec<(usize, OutboxEntry)> = req.entries.into_iter().enumerate().collect();
         let batch_res: Result<()> = (|| {
-            loop {
-                let mut deferred: Vec<(usize, OutboxEntry)> = Vec::new();
-                let mut progressed = false;
-
-                for (idx, entry) in pending {
-                    let idem_key = entry.idem_key.trim().to_string();
-                    let natural_key = match &entry.action {
-                        OutboxAction::ImportLegacy(rec) => {
-                            let uid = rec.uid.trim();
-                            (!uid.is_empty()).then(|| format!("{}:{}", rec.source.as_str(), uid))
-                        }
-                        _ => None,
-                    };
-                    if let OutboxAction::ImportLegacy(rec) = &entry.action {
-                        let dup_uid = rec.duplicate_of.trim();
-                        if !dup_uid.is_empty() {
-                            let target_key = format!("{}:{}", rec.source.as_str(), dup_uid);
-                            if target_key != idem_key
-                                && Some(target_key.as_str()) != natural_key.as_deref()
-                                && pending_import_keys.contains(&target_key)
-                                && self.storage.get_task_applied(&target_key)?.is_none()
-                            {
-                                deferred.push((idx, entry));
-                                continue;
-                            }
-                        }
+            for entry in req.entries {
+                let idem_key = entry.idem_key.trim().to_string();
+                match self.apply_one_outbox_entry(
+                    &store_host,
+                    verified_host,
+                    &canon_verified,
+                    entry,
+                    &mut changed_ids,
+                ) {
+                    Ok(r) => results.push(r),
+                    Err(err) if is_outbox_refusal_err(&err) => {
+                        results.push(OutboxEntryResult {
+                            idem_key,
+                            outcome: OutboxOutcome::Refused,
+                            item_id: String::new(),
+                            detail: format!("{err:#}"),
+                        });
                     }
-
-                    let res = self.apply_one_outbox_entry(
-                        &store_host,
-                        verified_host,
-                        &canon_verified,
-                        entry,
-                        &mut changed_ids,
-                    );
-                    pending_import_keys.remove(&idem_key);
-                    if let Some(nk) = &natural_key {
-                        pending_import_keys.remove(nk);
-                    }
-                    match res {
-                        Ok(r) => {
-                            results[idx] = Some(r);
-                            progressed = true;
-                        }
-                        Err(err) if is_outbox_refusal_err(&err) => {
-                            results[idx] = Some(OutboxEntryResult {
-                                idem_key,
-                                outcome: OutboxOutcome::Refused,
-                                item_id: String::new(),
-                                detail: format!("{err:#}"),
-                            });
-                            progressed = true;
-                        }
-                        Err(err) => return Err(err),
-                    }
+                    Err(err) => return Err(err),
                 }
-
-                if deferred.is_empty() {
-                    break;
-                }
-                if !progressed {
-                    // Remaining deferred entries form a cycle or point to an entry
-                    // that did not apply; run each once so the store produces a
-                    // clean typed refusal (or propagates any transient store error).
-                    for (idx, entry) in deferred {
-                        let idem_key = entry.idem_key.trim().to_string();
-                        match self.apply_one_outbox_entry(
-                            &store_host,
-                            verified_host,
-                            &canon_verified,
-                            entry,
-                            &mut changed_ids,
-                        ) {
-                            Ok(r) => results[idx] = Some(r),
-                            Err(err) if is_outbox_refusal_err(&err) => {
-                                results[idx] = Some(OutboxEntryResult {
-                                    idem_key,
-                                    outcome: OutboxOutcome::Refused,
-                                    item_id: String::new(),
-                                    detail: format!("{err:#}"),
-                                });
-                            }
-                            Err(err) => return Err(err),
-                        }
-                    }
-                    break;
-                }
-                pending = deferred;
             }
             Ok(())
         })();
@@ -365,12 +204,7 @@ impl AgentService {
         }
         batch_res?;
 
-        Ok(TaskReply::OutboxApplied(
-            results
-                .into_iter()
-                .map(|r| r.expect("every outbox entry produces a result"))
-                .collect(),
-        ))
+        Ok(TaskReply::OutboxApplied(results))
     }
 
     fn vouch_entry_created_by(
@@ -589,319 +423,7 @@ impl AgentService {
                 })?;
                 Ok(finish_outbox_outcome(idem_key, out, changed_ids))
             }
-            OutboxAction::ImportLegacy(rec) => {
-                // O3: ImportLegacy is authorized by the verified delivering
-                // host (`canon_verified`); the row's own historical host stays
-                // in `legacy_ref` and `origin_host`.
-                validate_identity_text("created_by", &entry.created_by)?;
-                let import_author = {
-                    let trimmed = entry.created_by.trim();
-                    if trimmed.is_empty() {
-                        format!("import@{canon_verified}")
-                    } else {
-                        trimmed.to_string()
-                    }
-                };
-                let input = self.map_legacy_record(
-                    store_host,
-                    canon_verified,
-                    &idem_key,
-                    &import_author,
-                    *rec,
-                )?;
-                let (out, linked_target) = self.storage.apply_outbox_import_legacy(&input)?;
-                if let Some(target_id) = linked_target {
-                    changed_ids.insert(target_id);
-                }
-                Ok(finish_outbox_outcome(idem_key, out, changed_ids))
-            }
         }
-    }
-
-    fn map_legacy_record(
-        &self,
-        store_host: &str,
-        canon_verified: &str,
-        idem_key: &str,
-        import_note_author: &str,
-        rec: LegacyRecord,
-    ) -> Result<LegacyImportInput> {
-        let uid = rec.uid.trim();
-        if uid.is_empty() {
-            return Err(outbox_validation_err("legacy record uid cannot be empty"));
-        }
-        if rec.number < 1 {
-            return Err(outbox_validation_err(format!(
-                "legacy record number must be >= 1 (got {})",
-                rec.number
-            )));
-        }
-        if rec.command.len() > MAX_LEGACY_ERROR_SIGNATURE_LEN {
-            return Err(outbox_validation_err(format!(
-                "legacy error signature exceeds {MAX_LEGACY_ERROR_SIGNATURE_LEN} bytes"
-            )));
-        }
-        // O3: Preserve the row's own host in `legacy_ref` and `origin_host`
-        // (mapping known aliases to canonical host while allowing historical
-        // unaliased host names delivered by the verified host).
-        let origin_host = match rec.host.trim() {
-            "" => canon_verified.to_string(),
-            h => {
-                validate_identity_text("legacy host", h)?;
-                if h.chars().any(|c| c.is_whitespace() || c == '#') {
-                    return Err(outbox_validation_err(format!(
-                        "invalid legacy host {h:?}: must not contain whitespace or '#'"
-                    )));
-                }
-                self.outbox_canonical_host(store_host, h)
-            }
-        };
-
-        let created_at = store_time(&rec.created_at);
-        let updated_at = store_time(&rec.updated_at);
-        let resolved_at = store_time(&rec.resolved_at);
-        let closed_ts = if !resolved_at.is_zero() {
-            Some(resolved_at)
-        } else if !updated_at.is_zero() {
-            Some(updated_at)
-        } else if !created_at.is_zero() {
-            Some(created_at)
-        } else {
-            Some(StoreTime::now())
-        };
-
-        let status_raw = rec.status.trim();
-        let (state, outcome, resolution, owner_raw, closed_at, claimed_at) = match rec.source {
-            LegacySource::Friction => match status_raw {
-                "open" => (
-                    "open".to_string(),
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                    None,
-                    None,
-                ),
-                "accepted" => (
-                    "active".to_string(),
-                    String::new(),
-                    String::new(),
-                    rec.owner.clone(),
-                    None,
-                    parse_meta_time(&rec.meta, "accepted_at"),
-                ),
-                "resolved" => (
-                    "done".to_string(),
-                    "note".to_string(),
-                    fallback_resolution(
-                        &rec.resolution,
-                        "closed before v3; no resolution recorded",
-                    ),
-                    String::new(),
-                    closed_ts,
-                    None,
-                ),
-                "wontfix" => (
-                    "done".to_string(),
-                    "wontfix".to_string(),
-                    fallback_resolution(
-                        &rec.resolution,
-                        "closed before v3; no resolution recorded",
-                    ),
-                    String::new(),
-                    closed_ts,
-                    None,
-                ),
-                "duplicate" => (
-                    "done".to_string(),
-                    "duplicate".to_string(),
-                    fallback_resolution(&rec.resolution, "closed before v3; duplicate"),
-                    String::new(),
-                    closed_ts,
-                    None,
-                ),
-                other => {
-                    return Err(outbox_validation_err(format!(
-                        "unknown legacy friction status {other:?}"
-                    )));
-                }
-            },
-            LegacySource::Finding => {
-                let claimed = parse_meta_time(&rec.meta, "routed_at");
-                match status_raw {
-                    "pending" | "open" => (
-                        "open".to_string(),
-                        String::new(),
-                        String::new(),
-                        rec.owner.clone(),
-                        None,
-                        claimed,
-                    ),
-                    "fixed" => (
-                        "done".to_string(),
-                        "note".to_string(),
-                        fallback_resolution(
-                            &rec.resolution,
-                            "closed before v3; no resolution recorded",
-                        ),
-                        rec.owner.clone(),
-                        closed_ts,
-                        claimed,
-                    ),
-                    "wontfix" => (
-                        "done".to_string(),
-                        "wontfix".to_string(),
-                        fallback_resolution(
-                            &rec.resolution,
-                            "closed before v3; no resolution recorded",
-                        ),
-                        rec.owner.clone(),
-                        closed_ts,
-                        claimed,
-                    ),
-                    "duplicate" => (
-                        "done".to_string(),
-                        "duplicate".to_string(),
-                        fallback_resolution(&rec.resolution, "closed before v3; duplicate"),
-                        rec.owner.clone(),
-                        closed_ts,
-                        claimed,
-                    ),
-                    "dropped" => (
-                        "cancelled".to_string(),
-                        String::new(),
-                        fallback_resolution(&rec.resolution, "dropped by dream"),
-                        rec.owner.clone(),
-                        closed_ts,
-                        claimed,
-                    ),
-                    other => {
-                        return Err(outbox_validation_err(format!(
-                            "unknown legacy finding status {other:?}"
-                        )));
-                    }
-                }
-            }
-        };
-
-        let legacy_ref = format!("{}:{}#{}", rec.source.as_str(), origin_host, rec.number);
-        let source = match rec.source {
-            LegacySource::Friction => "rmuxai".to_string(),
-            LegacySource::Finding => rec
-                .meta
-                .get("project")
-                .map(|p| collapse_single_line(p))
-                .unwrap_or_default(),
-        };
-        let title_clean = collapse_single_line(&rec.summary);
-        let title = if title_clean.is_empty() {
-            format!("imported {legacy_ref}")
-        } else {
-            title_clean
-        };
-        let (owner, claim_host, claim_agent) = normalize_optional_owner(&owner_raw, &origin_host);
-        let created_by = normalize_legacy_actor(&rec.filed_by, &origin_host);
-
-        let mut import_note_meta = BTreeMap::new();
-        import_note_meta.insert(
-            "legacy_source".into(),
-            Value::String(rec.source.as_str().to_string()),
-        );
-        import_note_meta.insert("legacy_uid".into(), Value::String(uid.to_string()));
-        import_note_meta.insert("legacy_ref".into(), Value::String(legacy_ref.clone()));
-        import_note_meta.insert(
-            "legacy_status".into(),
-            Value::String(status_raw.to_string()),
-        );
-        import_note_meta.insert(
-            "delivered_by_host".into(),
-            Value::String(canon_verified.to_string()),
-        );
-        if !rec.resolved_by.trim().is_empty() {
-            import_note_meta.insert(
-                "resolved_by".into(),
-                Value::String(rec.resolved_by.trim().to_string()),
-            );
-        }
-        if !rec.duplicate_of.trim().is_empty() {
-            import_note_meta.insert(
-                "duplicate_of_uid".into(),
-                Value::String(rec.duplicate_of.trim().to_string()),
-            );
-        }
-        for (k, v) in &rec.meta {
-            if !v.is_empty() {
-                import_note_meta.insert(k.clone(), Value::String(v.clone()));
-            }
-        }
-
-        let votes = rec
-            .votes
-            .into_iter()
-            .map(|v| {
-                let mut vmeta = BTreeMap::new();
-                if !v.uid.trim().is_empty() {
-                    vmeta.insert("legacy_vote_uid".into(), Value::String(v.uid.trim().into()));
-                }
-                if !v.command.is_empty() {
-                    vmeta.insert("error_signature".into(), Value::String(v.command));
-                }
-                LegacyVoteInsert {
-                    author: normalize_legacy_actor(&v.voter, &origin_host),
-                    body: v.note,
-                    meta: vmeta,
-                    created_at: store_time(&v.created_at),
-                }
-            })
-            .collect();
-
-        // F2: Write leading `Kind:` / `Practice:` headers into `body` so every
-        // list-shaped reader (`friction list --kind`, export, practice rubbing,
-        // dream digest) sees imported reports the same way as newly filed ones.
-        let legacy_kind = rec
-            .meta
-            .get("kind")
-            .or_else(|| rec.meta.get("friction_kind"))
-            .map(|s| s.trim())
-            .filter(|s| !s.chars().any(char::is_whitespace))
-            .unwrap_or("");
-        let legacy_practice = rec
-            .meta
-            .get("practice_path")
-            .map(|s| collapse_single_line(s))
-            .unwrap_or_default();
-        let body = encode_report_body_headers(legacy_kind, &legacy_practice, &rec.detail);
-        let duplicate_of_idem_key = {
-            let dup = rec.duplicate_of.trim();
-            (!dup.is_empty()).then(|| format!("{}:{}", rec.source.as_str(), dup))
-        };
-
-        Ok(LegacyImportInput {
-            store_host: store_host.to_string(),
-            idem_key: idem_key.to_string(),
-            applied_by_host: canon_verified.to_string(),
-            legacy_ref: legacy_ref.clone(),
-            duplicate_of_idem_key,
-            title,
-            body,
-            state,
-            outcome,
-            resolution,
-            source,
-            owner,
-            claim_host,
-            claim_agent,
-            claimed_at,
-            error_signature: rec.command,
-            origin_host,
-            created_by,
-            created_at,
-            updated_at,
-            closed_at,
-            import_note_author: import_note_author.to_string(),
-            import_note_body: format!("imported from {legacy_ref} (status: {status_raw})"),
-            import_note_meta,
-            votes,
-        })
     }
 }
 

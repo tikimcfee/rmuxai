@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 
 use agent_base::await_;
 use agent_bus::{
-    ALL_OPS, AnswerProof, BusEvent, CHANGED_TASKS, Caller, ChangedEvent, Context, Handler, OP_LIST,
-    OP_TASKS, RpcClient, TaskAction, TaskCreateRequest, TaskDoneRequest, TaskItem, TaskReply,
-    TaskRequest, TaskState, TaskStoreInfo, TaskWhereReply, is_no_responders, publish_changed,
-    serve_rpc, subject_alive, subject_serves, subscribe_all_kinds, task_store_hosts,
+    ALL_OPS, AnswerProof, BusEvent, CHANGED_TASKS, Caller, ChangedEvent, Context, Handler,
+    OP_STATUS, OP_TASKS, RpcClient, TaskAction, TaskCreateRequest, TaskDoneRequest, TaskItem,
+    TaskReply, TaskRequest, TaskState, TaskStoreInfo, TaskWhereReply, is_no_responders,
+    publish_changed, serve_rpc, subject_alive, subject_serves, subscribe_all_kinds,
+    task_store_hosts,
 };
 
 use crate::common::{BusHost, linked_pair, require_busd, settle_link, wait_interest, wait_linked};
@@ -39,13 +40,6 @@ impl TasksFakeHandler {
 }
 
 impl Handler for TasksFakeHandler {
-    fn list(
-        &self,
-        _: &Context,
-        _: agent_bus::ListRequest,
-    ) -> anyhow::Result<agent_bus::ListResponse> {
-        Ok(Default::default())
-    }
     fn status(
         &self,
         _: &Context,
@@ -64,8 +58,8 @@ impl Handler for TasksFakeHandler {
         &self,
         _: &Context,
         _: agent_bus::SendRequest,
-    ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
-        Ok(None)
+    ) -> anyhow::Result<agent_bus::SendResponse> {
+        Ok(Default::default())
     }
     fn respond(&self, _: &Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
         Ok(())
@@ -85,13 +79,6 @@ impl Handler for TasksFakeHandler {
         _: &Context,
         _: agent_bus::SpawnRequest,
     ) -> anyhow::Result<agent_bus::SpawnResponse> {
-        Ok(Default::default())
-    }
-    fn friction(
-        &self,
-        _: &Context,
-        _: agent_bus::FrictionRequest,
-    ) -> anyhow::Result<agent_bus::FrictionResponse> {
         Ok(Default::default())
     }
     fn logs(
@@ -118,9 +105,7 @@ impl Handler for TasksFakeHandler {
         match req.action {
             TaskAction::Info => Ok(TaskReply::Info(TaskStoreInfo {
                 store_host: self.store_host.clone(),
-                schema_version: 1,
                 prefixes: self.prefixes.clone(),
-                ..Default::default()
             })),
             TaskAction::Where { id } => {
                 let found = self.known_ids.iter().any(|k| k == &id);
@@ -439,8 +424,8 @@ fn test_multi_store_ambiguity_and_prefix_where_routing() {
     // hub holds prefix "hub" + moved prefix "old-hub"; store2 holds "store2" + moved "shared".
     let h1 = TasksFakeHandler::new("hub", &["hub", "old-hub", "shared"], &["shared-t1"]);
     let h2 = TasksFakeHandler::new("store2", &["store2", "shared"], &["shared-t2", "mystery"]);
-    let _rpc1 = serve_rpc(&hub_conn, "hub", h1, &[OP_LIST, OP_TASKS]).unwrap();
-    let _rpc2 = serve_rpc(&store2_conn, "store2", h2, &[OP_LIST, OP_TASKS]).unwrap();
+    let _rpc1 = serve_rpc(&hub_conn, "hub", h1, &[OP_STATUS, OP_TASKS]).unwrap();
+    let _rpc2 = serve_rpc(&store2_conn, "store2", h2, &[OP_STATUS, OP_TASKS]).unwrap();
 
     let mut sub = leaf_conn
         .follow_alive(&subject_serves("*", OP_TASKS))
@@ -495,7 +480,7 @@ fn test_multi_store_ambiguity_and_prefix_where_routing() {
         "{msg}"
     );
 
-    // Prefix lookup via `info`: old-hub-t5 -> hub, store2-d3 -> store2.
+    // Prefix lookup via `info`: old-hub-t5 -> hub, store2-t3 -> store2.
     assert_eq!(
         client
             .resolve_task_store_for_id(&ctx, "old-hub-t5", None)
@@ -504,7 +489,7 @@ fn test_multi_store_ambiguity_and_prefix_where_routing() {
     );
     assert_eq!(
         client
-            .resolve_task_store_for_id(&ctx, "store2-d3", None)
+            .resolve_task_store_for_id(&ctx, "store2-t3", None)
             .unwrap(),
         "store2"
     );

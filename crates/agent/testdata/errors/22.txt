@@ -1,5 +1,5 @@
 1
 --- stdout
 --- stderr
-Error: invalid argument "abc" for "-n, --lines" flag: strconv.ParseInt: parsing "abc": invalid syntax
-Usage: agent history [flags]
+Error: invalid argument "abc" for "-n, --limit" flag: strconv.ParseInt: parsing "abc": invalid syntax
+Usage: agent sessions [flags]

@@ -7,7 +7,7 @@ use agent_bus::{
     OutboxAction, TaskDetail, TaskItem, TaskKind, TaskNoteKind, TaskOutcome, TaskState,
 };
 use agent_store::task_items::{NewTaskItem, TaskItemFilter};
-use agent_store::{CommandRecord, LegacyImportInput, Time};
+use agent_store::{CommandRecord, Time};
 use agent_termd::testing::EnvGuard;
 use chrono::TimeDelta;
 
@@ -138,59 +138,30 @@ fn summary_similarity_with_help() {
 
 #[test]
 fn parse_friction_id_cases() {
-    let _env = agent_name("");
-    let h = Host::new("workstation");
-    let bus_dir_str = h.env.ctx.cfg().bus_dir();
-    let bus_dir = bus_dir_str.as_str();
-
-    // Bare number and #number always map to friction:<this host>#<n>, never tN.
-    let p = parse_friction_id_with_host(bus_dir, "workstation", "150").unwrap();
-    assert_eq!(p.wire_id, "friction:workstation#150");
-    assert_eq!(p.legacy_friction, Some(("workstation".into(), 150)));
-
-    let p = parse_friction_id_with_host(bus_dir, "workstation", "#42").unwrap();
-    assert_eq!(p.wire_id, "friction:workstation#42");
-    assert_eq!(p.legacy_friction, Some(("workstation".into(), 42)));
-
-    // Remote legacy N@HOST and #N@HOST.
-    let p = parse_friction_id_with_host(bus_dir, "workstation", "13@laptop-2").unwrap();
-    assert_eq!(p.wire_id, "friction:laptop-2#13");
-    assert_eq!(p.legacy_friction, Some(("laptop-2".into(), 13)));
-
-    let p = parse_friction_id_with_host(bus_dir, "workstation", "#2@laptop-2").unwrap();
-    assert_eq!(p.wire_id, "friction:laptop-2#2");
-    assert_eq!(p.legacy_friction, Some(("laptop-2".into(), 2)));
-
-    // This host in any case canonicalizes to local_host.
-    let p = parse_friction_id_with_host(bus_dir, "workstation", "1@WORKSTATION").unwrap();
-    assert_eq!(p.wire_id, "friction:workstation#1");
-    assert_eq!(p.legacy_friction, Some(("workstation".into(), 1)));
-
     // Short and canonical task report ids pass straight through.
-    let p = parse_friction_id_with_host(bus_dir, "workstation", "t301").unwrap();
-    assert_eq!(p.wire_id, "t301");
-    assert_eq!(p.legacy_friction, None);
-
-    let p = parse_friction_id_with_host(bus_dir, "workstation", "workstation-t301").unwrap();
-    assert_eq!(p.wire_id, "workstation-t301");
-    assert_eq!(p.legacy_friction, None);
-
-    // Explicit legacy ref.
-    let p = parse_friction_id_with_host(bus_dir, "workstation", "friction:laptop-2#9").unwrap();
-    assert_eq!(p.wire_id, "friction:laptop-2#9");
-    assert_eq!(p.legacy_friction, Some(("laptop-2".into(), 9)));
-
-    // Invalid host in N@HOST (moved from friction_links_test).
-    let err = format!(
-        "{:#}",
-        parse_friction_id_with_host(bus_dir, "workstation", "1@h.1").unwrap_err()
+    assert_eq!(parse_friction_id("t301").unwrap(), "t301");
+    assert_eq!(
+        parse_friction_id("workstation-t301").unwrap(),
+        "workstation-t301"
     );
-    assert!(err.contains("invalid host name"), "{err}");
 
-    // Bad ids rejected cleanly.
-    for bad in ["", "twelve", "0", "#0", "-1", "t0", "t01", "0@laptop-2"] {
+    // Legacy numbers and bad ids are rejected cleanly.
+    for bad in [
+        "",
+        "twelve",
+        "0",
+        "#0",
+        "-1",
+        "150",
+        "#42",
+        "13@laptop-2",
+        "friction:laptop-2#9",
+        "t0",
+        "t01",
+        "0@laptop-2",
+    ] {
         assert!(
-            parse_friction_id_with_host(bus_dir, "workstation", bad).is_err(),
+            parse_friction_id(bad).is_err(),
             "expected {bad:?} to be rejected"
         );
     }
@@ -430,10 +401,10 @@ fn friction_attaches_last_failed_command_into_error_signature() {
     let out = h.must(&["friction", "+1", "local-t1", "me too"]);
     assert_eq!(out, "Voted on report local-t1 (now +2).\n");
 
-    log_failure(&h, "", &["list", "--host", "nowhere"]);
+    log_failure(&h, "", &["fleet", "--host", "nowhere"]);
     let out = h.must(&["friction", "+1", "local-t1"]);
     assert!(
-        out.contains("agent list --host nowhere (exit 1)"),
+        out.contains("agent fleet --host nowhere (exit 1)"),
         "person's +1 printed {out:?}"
     );
 
@@ -446,7 +417,7 @@ fn friction_attaches_last_failed_command_into_error_signature() {
     assert!(shown.contains("+3 (v1)"), "{shown}");
     assert!(shown.contains("Votes:\n"), "{shown}");
     assert!(shown.contains("me too"), "{shown}");
-    assert!(shown.contains("agent list --host nowhere"), "{shown}");
+    assert!(shown.contains("agent fleet --host nowhere"), "{shown}");
 
     let detail: TaskDetail =
         serde_json::from_str(&h.must(&["friction", "show", "local-t1", "--json"])).unwrap();
@@ -468,81 +439,47 @@ fn friction_vote_redirects_duplicate_and_checks_if_version() {
     h.must(&["friction", "add", "original problem", "--kind", "bug"]);
     h.must(&["friction", "add", "duplicate problem", "--new"]);
 
-    // Link local-t2 -> duplicate of local-t1 and close local-t2 via outbox import/SQL
-    // (direct link + state so this test doesn't depend on lane A's tasks_done).
+    // Seed local-t3 as a closed duplicate of local-t4.
+    let dup = h
+        .env
+        .store()
+        .create_task_item(
+            "local",
+            &NewTaskItem {
+                title: "imported dup".into(),
+                source: "rmuxai".into(),
+                created_by: "lead@local".into(),
+                kind: "report".into(),
+                origin_host: "local".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let orig = h
+        .env
+        .store()
+        .create_task_item(
+            "local",
+            &NewTaskItem {
+                title: "imported orig".into(),
+                source: "rmuxai".into(),
+                created_by: "lead@local".into(),
+                kind: "report".into(),
+                origin_host: "local".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     h.env
         .store()
-        .apply_outbox_import_legacy(&LegacyImportInput {
-            store_host: "local".into(),
-            idem_key: "friction:dup-seed".into(),
-            applied_by_host: "local".into(),
-            legacy_ref: "friction:local#99".into(),
-            duplicate_of_idem_key: None,
-            title: "imported dup".into(),
-            body: String::new(),
-            state: "done".into(),
-            outcome: "duplicate".into(),
-            resolution: "same as local-t1".into(),
-            source: "rmuxai".into(),
-            owner: String::new(),
-            claim_host: String::new(),
-            claim_agent: String::new(),
-            claimed_at: None,
-            error_signature: String::new(),
-            origin_host: "local".into(),
-            created_by: "lead@local".into(),
-            created_at: Time::now(),
-            updated_at: Time::now(),
-            closed_at: Some(Time::now()),
-            import_note_author: "lead@local".into(),
-            import_note_body: "imported".into(),
-            import_note_meta: Default::default(),
-            votes: vec![],
+        .mutate_task_item(&dup.id, None, |c| {
+            c.item.state = "done".into();
+            c.item.outcome = "duplicate".into();
+            c.item.resolution = "same as local-t1".into();
+            c.add_link(&orig.id, "duplicate")?;
+            Ok(())
         })
         .unwrap();
-    // Link local-t3 as duplicate of local-t4 using the store helper.
-    h.env
-        .store()
-        .apply_outbox_import_legacy(&LegacyImportInput {
-            store_host: "local".into(),
-            idem_key: "friction:orig-seed".into(),
-            applied_by_host: "local".into(),
-            legacy_ref: "friction:local#98".into(),
-            duplicate_of_idem_key: None,
-            title: "imported orig".into(),
-            body: String::new(),
-            state: "open".into(),
-            outcome: String::new(),
-            resolution: String::new(),
-            source: "rmuxai".into(),
-            owner: String::new(),
-            claim_host: String::new(),
-            claim_agent: String::new(),
-            claimed_at: None,
-            error_signature: String::new(),
-            origin_host: "local".into(),
-            created_by: "lead@local".into(),
-            created_at: Time::now(),
-            updated_at: Time::now(),
-            closed_at: None,
-            import_note_author: "lead@local".into(),
-            import_note_body: "imported".into(),
-            import_note_meta: Default::default(),
-            votes: vec![],
-        })
-        .unwrap();
-    assert!(
-        h.env
-            .store()
-            .link_legacy_duplicate_by_idem_key(
-                "local-t3",
-                "friction:orig-seed",
-                "local",
-                &Time::now(),
-            )
-            .unwrap()
-            .is_some()
-    );
 
     // Voting on duplicate local-t3 redirects to local-t4.
     let out = h.must(&["friction", "+1", "local-t3", "same here"]);
@@ -649,23 +586,14 @@ fn friction_list_host_filters_not_found_and_export() {
     assert!(err.contains(r#"unknown kind "bgu""#), "{err}");
     let err = h.err(&["friction", "list", "--all", "--status", "open"]);
     assert!(err.contains("--all means --status all"), "{err}");
-    for args in [
-        &["friction", "list", "--host", "h.1"][..],
-        &["friction", "show", "1@h.1"][..],
-    ] {
-        let err = h.err(args);
-        assert!(err.contains("invalid host name"), "{args:?}: {err}");
-    }
+    let err = h.err(&["friction", "list", "--host", "h.1"]);
+    assert!(err.contains("invalid host name"), "{err}");
 
-    // Exact §4 not-found message for bare legacy numbers and N@HOST.
-    assert_eq!(
-        h.err(&["friction", "show", "150"]),
-        "no friction #150 from local; reports now have ids like t301 (agent friction list)"
-    );
-    assert_eq!(
-        h.err(&["friction", "show", "13@laptop-2"]),
-        "no friction #13 from laptop-2; reports now have ids like t301 (agent friction list)"
-    );
+    // Bare legacy numbers and N@HOST are rejected as invalid friction ids.
+    for legacy in ["150", "13@laptop-2", "1@h.1"] {
+        let err = h.err(&["friction", "show", legacy]);
+        assert!(err.contains("isn't a friction id"), "{legacy}: {err}");
+    }
 
     // Export renders Markdown without Accepted heading or cross-host links.
     let export = h.must(&["friction", "export"]);
@@ -711,11 +639,11 @@ fn friction_resolve_request_building_and_execution() {
             wontfix: true,
             if_version: None,
             json: false,
-            args: vec!["13@laptop-2".into()],
+            args: vec!["laptop-2-t13".into()],
         },
     )
     .unwrap();
-    assert_eq!(req.id, "friction:laptop-2#13");
+    assert_eq!(req.id, "laptop-2-t13");
     assert_eq!(req.outcome, Some(TaskOutcome::Wontfix));
 
     let (_, req) = build_resolve_request(
@@ -938,77 +866,56 @@ fn friction_short_ids_legacy_not_found_dup_vote_and_json_similar() {
     assert_eq!(links.len(), 1);
     assert_eq!(links[0].report_id, "local-t1");
 
-    // F3: missing legacy number on hub `friction resolve 150` translates to exact §4 text.
+    // Legacy numeric friction ids are rejected.
     let err = h.err(&["friction", "resolve", "150", "--resolution", "fixed"]);
-    assert_eq!(
-        err,
-        "no friction #150 from local; reports now have ids like t301 (agent friction list)"
-    );
+    assert!(err.contains("isn't a friction id"), "{err}");
 
     // F5: voting on an imported duplicate by legacy number (`99`) prints the redirect suffix.
-    h.env
+    let f5_orig = h
+        .env
         .store()
-        .apply_outbox_import_legacy(&LegacyImportInput {
-            store_host: "local".into(),
-            idem_key: "friction:f5-orig".into(),
-            applied_by_host: "local".into(),
-            legacy_ref: "friction:local#98".into(),
-            duplicate_of_idem_key: None,
-            title: "f5 original".into(),
-            body: "Kind: bug".into(),
-            state: "open".into(),
-            outcome: String::new(),
-            resolution: String::new(),
-            source: "rmuxai".into(),
-            owner: String::new(),
-            claim_host: String::new(),
-            claim_agent: String::new(),
-            claimed_at: None,
-            error_signature: String::new(),
-            origin_host: "local".into(),
-            created_by: "lead@local".into(),
-            created_at: Time::now(),
-            updated_at: Time::now(),
-            closed_at: None,
-            import_note_author: "lead@local".into(),
-            import_note_body: "imported".into(),
-            import_note_meta: Default::default(),
-            votes: vec![],
-        })
+        .create_task_item(
+            "local",
+            &NewTaskItem {
+                title: "f5 original".into(),
+                body: "Kind: bug".into(),
+                source: "rmuxai".into(),
+                created_by: "lead@local".into(),
+                kind: "report".into(),
+                origin_host: "local".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let f5_dup = h
+        .env
+        .store()
+        .create_task_item(
+            "local",
+            &NewTaskItem {
+                title: "f5 duplicate".into(),
+                body: "Kind: bug".into(),
+                source: "rmuxai".into(),
+                created_by: "lead@local".into(),
+                kind: "report".into(),
+                origin_host: "local".into(),
+                ..Default::default()
+            },
+        )
         .unwrap();
     h.env
         .store()
-        .apply_outbox_import_legacy(&LegacyImportInput {
-            store_host: "local".into(),
-            idem_key: "friction:f5-dup".into(),
-            applied_by_host: "local".into(),
-            legacy_ref: "friction:local#99".into(),
-            duplicate_of_idem_key: Some("friction:f5-orig".into()),
-            title: "f5 duplicate".into(),
-            body: "Kind: bug".into(),
-            state: "done".into(),
-            outcome: "duplicate".into(),
-            resolution: "dup of #98".into(),
-            source: "rmuxai".into(),
-            owner: String::new(),
-            claim_host: String::new(),
-            claim_agent: String::new(),
-            claimed_at: None,
-            error_signature: String::new(),
-            origin_host: "local".into(),
-            created_by: "lead@local".into(),
-            created_at: Time::now(),
-            updated_at: Time::now(),
-            closed_at: Some(Time::now()),
-            import_note_author: "lead@local".into(),
-            import_note_body: "imported".into(),
-            import_note_meta: Default::default(),
-            votes: vec![],
+        .mutate_task_item(&f5_dup.id, None, |c| {
+            c.item.state = "done".into();
+            c.item.outcome = "duplicate".into();
+            c.item.resolution = "dup of local-t3".into();
+            c.add_link(&f5_orig.id, "duplicate")?;
+            Ok(())
         })
         .unwrap();
-    let leg_vote = h.must(&["friction", "+1", "99", "via legacy number"]);
+    let dup_vote = h.must(&["friction", "+1", &f5_dup.id, "via duplicate id"]);
     assert_eq!(
-        leg_vote,
+        dup_vote,
         "Voted on report local-t3 (now +1; local-t4 is a duplicate of it).\n"
     );
 

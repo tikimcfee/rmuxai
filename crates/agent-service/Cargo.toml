@@ -9,7 +9,6 @@ publish.workspace = true
 [dependencies]
 agent-base.workspace = true
 g3d-wire.workspace = true
-agent-allowcmd.workspace = true
 agent-store.workspace = true
 agent-termd.workspace = true
 agent-claudereg.workspace = true
@@ -32,6 +31,7 @@ regex.workspace = true
 sha2.workspace = true
 uuid.workspace = true
 libc.workspace = true
+rustix.workspace = true
 
 [dev-dependencies]
 agent-termd = { workspace = true, features = ["testing"] }

@@ -1204,7 +1204,7 @@ fn run_cleanup_agent(ctx: &Ctx, a: &TextArgs) -> anyhow::Result<()> {
     let store = ctx.store()?;
     let agent = store
         .get_agent(name)?
-        .ok_or_else(|| anyhow::anyhow!("no agent {name} here (agent list)"))?;
+        .ok_or_else(|| anyhow::anyhow!("no agent {name} here (agent fleet)"))?;
     if let Some(st) = agent_alive(ctx, name)? {
         anyhow::bail!("{name} is {st}, not ended: left alone");
     }

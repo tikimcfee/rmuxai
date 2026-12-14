@@ -1,8 +1,7 @@
 //! Go `internal/backend/namedagents`: the built-in backends (claude, agy,
-//! aider, shell), file for file.
+//! shell), file for file.
 
 mod agy;
-mod aider;
 mod claude;
 mod claude_dialog;
 mod claude_hooks;
@@ -15,7 +14,6 @@ pub use agy::{
     AgyBackend, AgyConfig, agy_arg, agy_footer_model, agy_footer_running_tasks, new_agy_backend,
     new_agy_backend_with_config,
 };
-pub use aider::{AiderBackend, new_aider_backend};
 pub use claude::{
     CLAUDE_RESTART_BLOCKING_FLAGS, CLAUDE_SPAWN_SETTINGS, ClaudeBackend, ClaudeConfig,
     new_claude_backend, new_claude_backend_with_config,

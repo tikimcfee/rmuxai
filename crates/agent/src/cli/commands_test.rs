@@ -34,12 +34,8 @@ fn command_args() {
         ),
         ("send", &["agent"], false),
         ("send", &["agent", "please", "analyze"], true),
-        ("queue", &["agent"], false),
-        ("queue", &["agent", "fix", "the", "bug"], true),
-        ("capture", &[], false),
-        ("capture", &["agent"], true),
-        ("list", &[], true),
-        ("list", &["unexpected"], false),
+        ("fleet", &[], true),
+        ("fleet", &["unexpected"], false),
         ("sessions", &[], true),
         ("sessions", &["unexpected"], false),
         ("status", &["agent"], true),
@@ -47,21 +43,8 @@ fn command_args() {
         ("cleanup", &[], false),
         ("cleanup", &["agent"], true),
         ("cleanup", &["a", "b"], true),
-        ("watch", &["unexpected"], false),
-        ("session new", &["my-session"], true),
-        ("session kill", &[], false),
-        ("session list", &[], true),
         ("keys", &["my-session"], false),
         ("keys", &["my-session", "echo", "hello"], true),
-        ("key", &["my-session"], false),
-        ("key", &["my-session", "Enter"], true),
-        ("key", &["my-session", "Enter", "extra"], false),
-        ("brief set", &["name"], true), // with -f
-        ("brief set", &["name", "content"], true),
-        ("brief set", &["name", "content", "extra"], false),
-        ("brief get", &["name"], true),
-        ("brief list", &["unexpected"], false),
-        ("brief clear", &[], false),
         ("state set", &["agent", "key"], false),
         ("state set", &["agent", "key", "value"], true),
         ("state get", &["agent", "key"], true),
@@ -71,8 +54,9 @@ fn command_args() {
         ("logs", &["agent"], true),
         ("report", &[], true), // with --hook
         ("report", &["idle", "detail", "extra"], false),
-        ("approve", &["agent"], true),
-        ("deny", &[], false),
+        ("respond", &["agent"], false),
+        ("respond", &["agent", "approve"], true),
+        ("respond", &["agent", "use", "postgres"], true),
         ("wait", &["agent"], true),
         ("events", &[], true),
         ("events", &["a", "b"], false),
@@ -136,10 +120,9 @@ fn def_value(path: &str, flag: &str) -> Option<String> {
 #[test]
 fn flag_defaults() {
     let tests = [
-        ("capture", "lines", "50"),
-        ("capture", "raw", "false"),
         ("logs", "lines", "50"),
-        ("watch", "interval", "2s"),
+        ("logs", "raw", "false"),
+        ("logs", "screen", "false"),
         ("keys", "no-enter", "false"),
         ("wait", "timeout", "0s"),
         ("wait", "interval", "0s"),
@@ -147,7 +130,7 @@ fn flag_defaults() {
             "bus start",
             "remote-ops",
             // agent_bus::DEFAULT_REMOTE_OPS: every op.
-            "[list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript]",
+            "[status,capture,send,respond,keys,spawn,logs,resume,fleet,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript]",
         ),
     ];
     for (path, flag, want) in tests {
@@ -161,7 +144,7 @@ fn flag_defaults() {
 
 #[test]
 fn flags_parse_as_pflag_does() {
-    use crate::cli::{capture, sessions, status};
+    use crate::cli::{logs, sessions, status};
     use clap::FromArgMatches;
     let parse = |path: &str, line: &str| {
         let words: Vec<String> = line.split_whitespace().map(str::to_string).collect();
@@ -176,8 +159,8 @@ fn flags_parse_as_pflag_does() {
     // given twice wins.
     let a = status::Args::from_arg_matches(&parse("status", "-qv x").unwrap()).unwrap();
     assert!(a.verbose);
-    let m = parse("capture", "x --lines 5 --lines=7").unwrap();
-    assert_eq!(capture::Args::from_arg_matches(&m).unwrap().lines, 7);
+    let m = parse("logs", "x --screen --lines 5 --lines=7").unwrap();
+    assert_eq!(logs::Args::from_arg_matches(&m).unwrap().lines, 7);
     let m = parse("sessions", "--project -x -n 0x10").unwrap();
     let a = sessions::Args::from_arg_matches(&m).unwrap();
     assert_eq!((a.project.as_str(), a.limit), ("-x", 16));
@@ -455,25 +438,22 @@ fn spawn_summary() {
         ..Default::default()
     };
     let tests = [
-        ("", "", "", "", "Spawned agent lead-review (session agent-lead-review, backend claude).
+        ("", "", "", "Spawned agent lead-review (session agent-lead-review, backend claude).
 It has no task yet: agent send lead-review \"...\"
 "),
-        ("lead", "review-auth", "tasks/review.md", "", "Spawned agent lead-review (session agent-lead-review, backend claude), a helper of lead.
-Sent it brief review-auth.
-"),
-        ("lead", "", "tasks/review.md", "", "Spawned agent lead-review (session agent-lead-review, backend claude), a helper of lead.
+        ("lead", "tasks/review.md", "", "Spawned agent lead-review (session agent-lead-review, backend claude), a helper of lead.
 Asked it to read tasks/review.md.
 "),
-        ("", "", "", "3f34adff", "Spawned agent lead-review (session agent-lead-review, backend claude).
+        ("", "", "3f34adff", "Spawned agent lead-review (session agent-lead-review, backend claude).
 It continues session 3f34adff.
 "),
     ];
-    for (parent, task, task_file, resume, want) in tests {
+    for (parent, task_file, resume, want) in tests {
         agent.spawned_by = parent.into();
         assert_eq!(
-            super::spawn::spawn_summary(&agent, "", task, task_file, resume),
+            super::spawn::spawn_summary(&agent, "", task_file, resume),
             want,
-            "spawn_summary({parent:?}, {task:?}, {task_file:?}, {resume:?})"
+            "spawn_summary({parent:?}, {task_file:?}, {resume:?})"
         );
     }
 }
@@ -606,8 +586,6 @@ fn flag_aliases_reach_the_main_flag() {
         ("spawn", &["--dir", "/w", "a"], "cwd", "/w"),
         ("sessions", &["--lines", "7"], "limit", "7"),
         ("sessions", &["-n", "7"], "limit", "7"),
-        ("history", &["--limit", "7"], "lines", "7"),
-        ("history", &["-n", "7"], "lines", "7"),
         ("logs", &["--limit", "7", "a"], "lines", "7"),
         ("logs", &["-n", "7", "a"], "lines", "7"),
         ("logs", &["--lines", "7", "a"], "lines", "7"),

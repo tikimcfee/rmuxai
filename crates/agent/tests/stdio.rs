@@ -69,12 +69,15 @@ impl Bin {
         )
     }
 
-    fn history(&self) -> String {
-        let out = self
-            .command(&["history"])
-            .output()
-            .expect("running agent history");
-        String::from_utf8_lossy(&out.stdout).into_owned()
+    fn logged_commands(&self) -> Vec<agent_store::CommandRecord> {
+        let db = self.dir.path().join("bin/.rmuxai/rmuxai.db");
+        if !db.exists() {
+            return Vec::new();
+        }
+        agent_store::Store::open(&db)
+            .unwrap()
+            .list_commands(&agent_store::CommandFilter::default())
+            .unwrap()
     }
 }
 
@@ -82,7 +85,7 @@ impl Bin {
 fn a_closed_stdout_ends_the_run_quietly_by_sigpipe() {
     let b = Bin::new();
     // Commands that reach no g3d-termd (this binary would find the live one).
-    for words in [&["statuses"][..], &["help", "status"], &["version"]] {
+    for words in [&["config"][..], &["help", "status"], &["version"]] {
         let (status, stderr) = b.run_into_closed_pipe(words);
         assert_eq!(
             (status.signal(), stderr.as_str()),
@@ -90,10 +93,12 @@ fn a_closed_stdout_ends_the_run_quietly_by_sigpipe() {
             "agent {words:?}: {status:?}"
         );
     }
-    let history = b.history();
+    let logged = b.logged_commands();
     assert!(
-        !history.contains("statuses"),
-        "a run that died writing was recorded:\n{history}"
+        !logged
+            .iter()
+            .any(|r| r.args.first().map(String::as_str) == Some("config")),
+        "a run that died writing was recorded:\n{logged:?}"
     );
 }
 

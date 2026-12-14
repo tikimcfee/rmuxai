@@ -91,15 +91,11 @@ fn test_interfaces() {
     }
     assert_eq!(got_claude, claude);
     assert_eq!(got_agy, agy);
-    assert_eq!(
-        capabilities(&namedagents::new_aider_backend()),
-        vec!["InstructionsProvider", "ModelChooser"]
-    );
     assert!(capabilities(&namedagents::new_shell_backend()).is_empty());
 
     // Every built-in backend is also a Backend.
     let r = new_registry();
-    for name in ["claude", "agy", "aider", "shell"] {
+    for name in ["claude", "agy", "shell"] {
         assert_eq!(r.get(name).unwrap().name(), name);
         assert_eq!(
             r.create_provider(name, ProviderConfig::default())

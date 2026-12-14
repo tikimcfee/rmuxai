@@ -33,10 +33,10 @@ pub struct StatusEvent {
     pub detail: String,
     #[serde(default)]
     pub tool: String,
-    /// Active harness session id when known (omitted by older hosts).
+    /// Active harness session id when known.
     #[serde(default)]
     pub session_id: String,
-    /// Transcript file path when known (omitted by older hosts).
+    /// Transcript file path when known.
     #[serde(default)]
     pub transcript: String,
     /// RFC 3339.
@@ -95,8 +95,7 @@ pub enum BusLine {
         host: String,
         up: bool,
     },
-    /// A part of a host's store changed (`what`: `friction`, `history`, `roster`, `tasks`,
-    /// or `""` from an older host).
+    /// A part of a host's store changed (`what`: `friction`, `history`, `roster`, `tasks`, ...).
     Changed {
         host: String,
         what: String,

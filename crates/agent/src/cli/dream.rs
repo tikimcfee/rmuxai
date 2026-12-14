@@ -426,7 +426,6 @@ fn row_to_task_item(r: TaskItemRow) -> TaskItem {
         outcome,
         error_signature: r.error_signature,
         origin_host: r.origin_host,
-        legacy_ref: r.legacy_ref,
         ..Default::default()
     }
 }
@@ -459,7 +458,7 @@ pub(crate) fn list_reports_for_dream(ctx: &Ctx, all: bool) -> anyhow::Result<Vec
     }
 }
 
-/// Looks up one report by report ID (`hub-t1`, `t1`) or legacy ref (`1`, `13@host`).
+/// Looks up one report by report ID (`hub-t1`, `t1`).
 pub(crate) fn lookup_report_for_dream(ctx: &Ctx, raw: &str) -> anyhow::Result<Option<TaskItem>> {
     let trimmed = raw.trim();
     let local_expanded = if super::friction::is_short_task_id(trimmed)
@@ -475,23 +474,13 @@ pub(crate) fn lookup_report_for_dream(ctx: &Ctx, raw: &str) -> anyhow::Result<Op
 
     // Fast local path: if this host's store already holds the report (hub or
     // offline test), return it without dialing the bus.
-    if let Ok(store) = ctx.store() {
-        if let Some(r) = store.get_task_item(local_lookup)?
-            && r.kind == "report"
-        {
-            return Ok(Some(row_to_task_item(r)));
-        }
-        if let Some(id) = store.find_item_id_by_legacy_ref(trimmed)?
-            && let Some(r) = store.get_task_item(&id)?
-            && r.kind == "report"
-        {
-            return Ok(Some(row_to_task_item(r)));
-        }
+    if let Ok(store) = ctx.store()
+        && let Some(r) = store.get_task_item(local_lookup)?
+        && r.kind == "report"
+    {
+        return Ok(Some(row_to_task_item(r)));
     }
-    let parsed = match parse_friction_id(ctx, trimmed) {
-        Ok(p) => p.wire_id,
-        Err(_) => trimmed.to_string(),
-    };
+    let parsed = parse_friction_id(trimmed).unwrap_or_else(|_| trimmed.to_string());
     let wire_id = if super::friction::is_short_task_id(&parsed) {
         local_expanded.as_deref().unwrap_or(&parsed).to_string()
     } else {
@@ -513,12 +502,6 @@ pub(crate) fn lookup_report_for_dream(ctx: &Ctx, raw: &str) -> anyhow::Result<Op
         Err(err) if is_store_unreachable(&err) => {
             let store = ctx.store()?;
             if let Some(r) = store.get_task_item(&wire_id)?
-                && r.kind == "report"
-            {
-                return Ok(Some(row_to_task_item(r)));
-            }
-            if let Some(id) = store.find_item_id_by_legacy_ref(&wire_id)?
-                && let Some(r) = store.get_task_item(&id)?
                 && r.kind == "report"
             {
                 return Ok(Some(row_to_task_item(r)));
@@ -3200,7 +3183,7 @@ that shows it (commit:<hash>, claude:<session>, friction:<uid>, a path),
 at least one. --project is the directory it is about (a project dream's
 own by default; machine for the machine as a whole). A dreamer, sweeper
 or synthesizer files; a critic doesn't."#,
-    example: r#"  agent dream finding "docs/HANDOFF.md names agents that no longer run" --kind stale-doc --cite commit:ec04227 --detail "agent list shows app-builder; HANDOFF names app-m2-agy""#,
+    example: r#"  agent dream finding "docs/HANDOFF.md names agents that no longer run" --kind stale-doc --cite commit:ec04227 --detail "agent fleet shows app-builder; HANDOFF names app-m2-agy""#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
 };

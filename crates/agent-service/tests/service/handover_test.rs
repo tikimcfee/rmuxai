@@ -250,41 +250,6 @@ fn test_handover_now_links_the_message() {
     );
 }
 
-// The watcher delivers a queued long message the same way.
-#[test]
-fn test_handover_watcher_links_the_message() {
-    let term = ClaudeTerminal::new(|_| {});
-    let ce = setup_hooked_claude(&term, false);
-    let mut queued = message(
-        &format!("[from lead@hub] queued:\n{}", "a line\n".repeat(5)),
-        "worker",
-        MESSAGE_STATUS_PENDING,
-    );
-    ce.store.create_message(&mut queued).unwrap();
-    let w = agent_service::watcher::new_watcher(
-        Arc::clone(&ce.svc),
-        Arc::clone(&ce.store),
-        std::time::Duration::from_secs(3600),
-        [agent_service::watcher::with_logger(
-            agent_service::watcher::Logger::discard(),
-        )],
-    );
-    let agent = ce.store.get_agent("worker").unwrap().unwrap();
-    w.process_agent(&bg(), &agent);
-    let (_, submitted, _) = term.state();
-    assert_eq!(submitted.len(), 1, "submitted {submitted:?}");
-    assert_eq!(
-        linked(&ce, &submitted[0]),
-        (queued.id, queued.id),
-        "want the line and the copy naming #{}",
-        queued.id
-    );
-    assert_eq!(
-        ce.store.get_message_status(queued.id).unwrap(),
-        MESSAGE_STATUS_DELIVERED
-    );
-}
-
 // A line typed before tokens named the message they carry still hands its
 // copy over.
 #[test]

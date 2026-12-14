@@ -65,7 +65,7 @@ pub use host_rename::HostRenamed;
 pub use jobs::{Job, PromotedScript};
 pub use manage::{Pruned, Untracked, UsageRow};
 pub use models::*;
-pub use roster::{RosterEntry, RosterNote, RosterPick};
+pub use roster::{RosterEntry, RosterNote};
 pub use session_reports::{PUBLISHED_SESSION_EVENTS, SessionReport};
 pub use sqlite::{ClaimUpdate, InterruptHandle, MessageEvents, Store, new_sqlite_storage};
 pub use storage::SQLiteStorage;
@@ -80,11 +80,10 @@ pub use task_items::{
     parse_task_id,
 };
 pub use task_outbox::{
-    LegacyImportInput, LegacyVoteInsert, OUTBOX_ACK_APPLIED, OUTBOX_ACK_REFUSED,
-    OutboxApplyStoreOutcome, OutboxCreateReportInput, OutboxNoteInput, OutboxValidationError,
-    OutboxVoteInput, TaskAppliedRow, TaskLinkRow, TaskOutboxAckRow, TaskOutboxCounts,
-    TaskOutboxEntryView, TaskOutboxNotFoundError, TaskOutboxRow, is_outbox_validation_error,
-    outbox_validation_err,
+    OUTBOX_ACK_APPLIED, OUTBOX_ACK_REFUSED, OutboxApplyStoreOutcome, OutboxCreateReportInput,
+    OutboxNoteInput, OutboxValidationError, OutboxVoteInput, TaskAppliedRow, TaskLinkRow,
+    TaskOutboxAckRow, TaskOutboxCounts, TaskOutboxEntryView, TaskOutboxNotFoundError,
+    TaskOutboxRow, is_outbox_validation_error, outbox_validation_err,
 };
 pub use tree::{
     AGENT_MESSAGE, AGENT_REMOVED, AGENT_SPAWNED, AGENT_STATUS, AgentEvent, Run, Tree,

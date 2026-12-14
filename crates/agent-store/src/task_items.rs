@@ -1,7 +1,4 @@
 //! Fleet task layer persistence (`docs/TASKS.md`, section 2).
-//!
-//! Named `task_items` to stay clearly separate from the legacy `tasks` table
-//! (reusable spawn prompt snippets in `sqlite.rs`), which stays untouched.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -14,20 +11,8 @@ use crate::sqlite::{Store, int, null_text, parse_time, query_all, query_one, tex
 use crate::tree::time_nanos;
 
 /// Current major schema version recorded in `task_meta.schema_version`.
-/// Schema v3 (S0): four states plus badges, reports, links (design S0 §2).
-/// Additive tables do not bump the major version.
+/// Schema v3: four states plus badges, reports, links.
 pub const TASK_STORE_SCHEMA_VERSION: u32 = 3;
-
-/// The major version [`migrate_task_items_v1_to_v2`] brings a v1 store to.
-const TASK_STORE_SCHEMA_V2: u32 = 2;
-
-/// Name of the copy of a v2 store that the v2 -> v3 migration makes first
-/// (`<db>.pre-v3`): the real rollback for a broken v3 (design S0 §2.4).
-pub const PRE_V3_BACKUP_SUFFIX: &str = ".pre-v3";
-
-/// `task_meta` key holding why the v2 -> v3 migration did not run; every task
-/// command on a store still at v2 refuses with it.
-const V3_MIGRATION_ERROR_KEY: &str = "v3_migration_error";
 
 /// `task_meta` key prefix for land-check's last scanned published tip per
 /// source (`land_scan:<source>`, design S0 §9).
@@ -165,31 +150,7 @@ impl std::fmt::Display for TaskUpdateConflictError {
 
 impl std::error::Error for TaskUpdateConflictError {}
 
-/// Columns added to task tables after initial table creation (handled
-/// additively by `Store::migrate` and defaulted on read-only pre-column stores).
-///
-/// Schema v3 dropped `self_claimed`, `claim_run_id`, `blocked_by_decision`,
-/// `green_revision` and `landed_revision`, and the `decisions` table; none may
-/// come back here: every open would re-add them to a migrated store, and an
-/// opener racing the migration would fail on the dropped table.
-pub(crate) const TASK_ITEMS_ADDED_COLUMNS: &[(&str, &str, &str)] = &[
-    // Schema v3 (S0, design §2.1): filled by the v2 -> v3 migration.
-    ("task_items", "kind", "TEXT NOT NULL DEFAULT 'task'"),
-    ("task_items", "resolution", "TEXT NOT NULL DEFAULT ''"),
-    ("task_items", "outcome", "TEXT NOT NULL DEFAULT ''"),
-    ("task_items", "error_signature", "TEXT NOT NULL DEFAULT ''"),
-    ("task_items", "origin_host", "TEXT NOT NULL DEFAULT ''"),
-    ("task_items", "legacy_ref", "TEXT NOT NULL DEFAULT ''"),
-    ("task_items", "check_rev", "TEXT NOT NULL DEFAULT ''"),
-    ("task_items", "landed_rev", "TEXT NOT NULL DEFAULT ''"),
-];
-
-/// Additive SQLite schema (v2 neutral column names) for the fleet task layer.
-///
-/// The `(source, state)` index is ensured inside [`migrate_task_items_v1_to_v2`]
-/// under the historical name `idx_task_items_repo` so both existing v1 stores
-/// migrating to v2 AND older v1 binaries rolling back onto a v2 store open
-/// cleanly without failing `Store::open`.
+/// SQLite schema for the fleet task layer.
 pub(crate) const TASK_ITEMS_SCHEMA: &str = r#"
 	CREATE TABLE IF NOT EXISTS task_meta (
 		key   TEXT PRIMARY KEY,
@@ -216,11 +177,19 @@ pub(crate) const TASK_ITEMS_SCHEMA: &str = r#"
 		created_at          TEXT NOT NULL,
 		updated_at          TEXT NOT NULL,
 		closed_at           TEXT NOT NULL DEFAULT '',
-		version             INTEGER NOT NULL DEFAULT 1
+		version             INTEGER NOT NULL DEFAULT 1,
+		kind                TEXT NOT NULL DEFAULT 'task',
+		resolution          TEXT NOT NULL DEFAULT '',
+		outcome             TEXT NOT NULL DEFAULT '',
+		error_signature     TEXT NOT NULL DEFAULT '',
+		origin_host         TEXT NOT NULL DEFAULT '',
+		check_rev           TEXT NOT NULL DEFAULT '',
+		landed_rev          TEXT NOT NULL DEFAULT ''
 	);
 	CREATE INDEX IF NOT EXISTS idx_task_items_state   ON task_items(state);
 	CREATE INDEX IF NOT EXISTS idx_task_items_claim   ON task_items(claim_host, claim_agent);
 	CREATE INDEX IF NOT EXISTS idx_task_items_parent  ON task_items(parent_id);
+	CREATE INDEX IF NOT EXISTS idx_task_items_repo    ON task_items(source, state);
 
 	CREATE TABLE IF NOT EXISTS task_deps (
 		item_id    TEXT NOT NULL REFERENCES task_items(id) ON DELETE CASCADE,
@@ -290,411 +259,15 @@ pub(crate) const TASK_ITEMS_SCHEMA: &str = r#"
 	CREATE INDEX IF NOT EXISTS idx_task_links_report ON task_links(report_id, kind);
 
 	CREATE TABLE IF NOT EXISTS task_applied (
-		idem_key   TEXT PRIMARY KEY,
-		item_id    TEXT NOT NULL DEFAULT '',
-		reply      TEXT NOT NULL DEFAULT '{}',
-		applied_at TEXT NOT NULL
+		idem_key        TEXT PRIMARY KEY,
+		item_id         TEXT NOT NULL DEFAULT '',
+		reply           TEXT NOT NULL DEFAULT '{}',
+		applied_at      TEXT NOT NULL,
+		applied_by_host TEXT NOT NULL DEFAULT ''
 	);
 
 	INSERT OR IGNORE INTO task_meta (key, value) VALUES ('schema_version', '3');
 "#;
-
-fn table_columns(conn: &Connection, table: &str) -> Result<BTreeSet<String>> {
-    query_all(
-        conn,
-        &format!("SELECT name FROM pragma_table_info('{table}')"),
-        [],
-        |r| text(r, 0),
-    )
-    .with_context(|| format!("reading columns for {table}"))
-    .map(|cols| cols.into_iter().collect())
-}
-
-/// Atomically migrates a v1 task store (git-named columns) to schema v2
-/// (neutral columns: `source`, `line`, `revision`, `published`, `source_url`,
-/// `build_revision`, `task_artifacts.kind` `'branch' -> 'line'` and
-/// `'worktree' -> 'checkout'`), preserving the index name `idx_task_items_repo`
-/// on `(source, state)` and bumping `task_meta.schema_version` to `'2'`.
-///
-/// Why the index keeps its historical name `idx_task_items_repo`:
-/// Rolling back to the previous v1 binary runs
-/// `CREATE INDEX IF NOT EXISTS idx_task_items_repo ON task_items(repo, state)`
-/// inside `Store::open`. SQLite checks the index name first, so keeping
-/// `idx_task_items_repo` (rewritten to `(source, state)` by `RENAME COLUMN`, or
-/// created on `(source, state)` for fresh v2 stores) lets the old binary open
-/// `rmuxai.db` cleanly for every non-task command (agents, messages, state).
-///
-/// Acquires `BEGIN IMMEDIATE` before reading `schema_version` or table columns
-/// so concurrent openers racing on a v1 database serialize cleanly. Leaves
-/// stores with `schema_version > 2` or an unparsable `schema_version` untouched
-/// so non-task commands on `rmuxai.db` still open while task commands refuse
-/// loudly.
-pub(crate) fn migrate_task_items_v1_to_v2(conn: &Connection) -> Result<()> {
-    conn.execute_batch("BEGIN IMMEDIATE;")
-        .context("starting task store v1 -> v2 migration")?;
-    let res: Result<()> = (|| {
-        let cur_ver = match get_meta_key(conn, "schema_version")? {
-            Some(raw) => match parse_major_version(&raw) {
-                Ok(major) if major > TASK_STORE_SCHEMA_V2 => return Ok(()),
-                Ok(major) => major,
-                Err(_) => return Ok(()),
-            },
-            None => 0,
-        };
-
-        let item_cols = table_columns(conn, "task_items")?;
-        let ref_cols = table_columns(conn, "task_refs")?;
-        let install_cols = table_columns(conn, "task_installs")?;
-
-        let needs_item_rename = item_cols.contains("repo") && !item_cols.contains("source");
-        let needs_ref_rename = ref_cols.contains("repo")
-            || ref_cols.contains("branch")
-            || ref_cols.contains("commit_sha")
-            || ref_cols.contains("pushed_origin")
-            || ref_cols.contains("origin_url");
-        let needs_install_rename =
-            install_cols.contains("build_commit") && !install_cols.contains("build_revision");
-
-        if needs_item_rename {
-            // SQLite rewrites `idx_task_items_repo` in place to `(source, state)`
-            // while preserving its name for rollback compatibility with v1 binaries.
-            conn.execute_batch("ALTER TABLE task_items RENAME COLUMN repo TO source;")
-                .context("renaming task_items.repo -> source")?;
-        }
-        if needs_item_rename || item_cols.contains("source") {
-            // Keep index name `idx_task_items_repo` (on `(source, state)`) so a
-            // rolled-back v1 binary's `CREATE INDEX IF NOT EXISTS idx_task_items_repo`
-            // succeeds during Store::open; drop `idx_task_items_source` if an earlier
-            // branch revision created it.
-            conn.execute_batch(
-                "DROP INDEX IF EXISTS idx_task_items_source;
-                 CREATE INDEX IF NOT EXISTS idx_task_items_repo ON task_items(source, state);",
-            )
-            .context("ensuring rollback-compatible idx_task_items_repo on (source, state)")?;
-        }
-
-        if !needs_item_rename
-            && !needs_ref_rename
-            && !needs_install_rename
-            && cur_ver >= TASK_STORE_SCHEMA_V2
-        {
-            return Ok(());
-        }
-
-        if ref_cols.contains("repo") && !ref_cols.contains("source") {
-            conn.execute_batch("ALTER TABLE task_refs RENAME COLUMN repo TO source;")
-                .context("renaming task_refs.repo -> source")?;
-        }
-        if ref_cols.contains("branch") && !ref_cols.contains("line") {
-            conn.execute_batch("ALTER TABLE task_refs RENAME COLUMN branch TO line;")
-                .context("renaming task_refs.branch -> line")?;
-        }
-        if ref_cols.contains("commit_sha") && !ref_cols.contains("revision") {
-            conn.execute_batch("ALTER TABLE task_refs RENAME COLUMN commit_sha TO revision;")
-                .context("renaming task_refs.commit_sha -> revision")?;
-        }
-        if ref_cols.contains("pushed_origin") && !ref_cols.contains("published") {
-            conn.execute_batch("ALTER TABLE task_refs RENAME COLUMN pushed_origin TO published;")
-                .context("renaming task_refs.pushed_origin -> published")?;
-        }
-        if ref_cols.contains("origin_url") && !ref_cols.contains("source_url") {
-            conn.execute_batch("ALTER TABLE task_refs RENAME COLUMN origin_url TO source_url;")
-                .context("renaming task_refs.origin_url -> source_url")?;
-        }
-        if needs_install_rename {
-            conn.execute_batch(
-                "ALTER TABLE task_installs RENAME COLUMN build_commit TO build_revision;",
-            )
-            .context("renaming task_installs.build_commit -> build_revision")?;
-        }
-        // Normalize legacy `branch` -> `line` and `worktree` -> `checkout` artifact kinds.
-        conn.execute_batch(
-            "UPDATE OR IGNORE task_artifacts SET kind = 'line' WHERE kind = 'branch';
-             DELETE FROM task_artifacts WHERE kind = 'branch';
-             UPDATE OR IGNORE task_artifacts SET kind = 'checkout' WHERE kind = 'worktree';
-             DELETE FROM task_artifacts WHERE kind = 'worktree';",
-        )
-        .context("normalizing task_artifacts kinds branch -> line and worktree -> checkout")?;
-
-        set_meta_key(conn, "schema_version", &TASK_STORE_SCHEMA_V2.to_string())?;
-        Ok(())
-    })();
-    match res {
-        Ok(()) => {
-            conn.execute_batch("COMMIT;")
-                .context("committing task store v1 -> v2 migration")?;
-            Ok(())
-        }
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK;");
-            Err(e)
-        }
-    }
-}
-
-/// Migrates a v2 task store to schema v3 (design S0 §2): `VACUUM INTO
-/// '<db>.pre-v3'` first (once), then inside one `BEGIN IMMEDIATE`: map every
-/// item to the four states plus badges, fill resolutions for closed rows, turn
-/// decisions into notes, append the legacy friction and findings rows to this
-/// host's outbox (`task_outbox::enqueue_legacy_rows_tx`), drop the legacy
-/// tables and columns, and set `schema_version = '3'`. Leaves stores above v3
-/// or with an unparsable version untouched.
-///
-/// A failed backup or migration never fails `Store::open` (agents, messages and
-/// the bus keep working): the store stays at v2 with the reason recorded in
-/// `task_meta.v3_migration_error`, every task command refuses with it, and the
-/// next open retries. Concurrent openers serialize on `BEGIN IMMEDIATE` and
-/// re-read the version under the lock, so exactly one migrates.
-pub(crate) fn migrate_task_items_v2_to_v3(conn: &Connection) -> Result<()> {
-    ensure_v3_indexes(conn)?;
-    let Some(raw) = get_meta_key(conn, "schema_version")? else {
-        return Ok(());
-    };
-    match parse_major_version(&raw) {
-        Ok(TASK_STORE_SCHEMA_V2) => {}
-        _ => return Ok(()),
-    }
-    if let Err(e) = backup_pre_v3(conn).and_then(|()| migrate_v2_to_v3_tx(conn)) {
-        set_meta_key(conn, V3_MIGRATION_ERROR_KEY, &format!("{e:#}"))
-            .context("recording why the task store v2 -> v3 migration failed")?;
-    }
-    Ok(())
-}
-
-/// Indexes every v3 store has: the rollback-compatible `idx_task_items_repo`
-/// on `(source, state)` (which [`migrate_task_items_v1_to_v2`] no longer
-/// reaches on a store already at v3) and the uniqueness of non-empty
-/// `legacy_ref`s (design S0 §2.1).
-fn ensure_v3_indexes(conn: &Connection) -> Result<()> {
-    let cols = table_columns(conn, "task_items")?;
-    if cols.contains("source") {
-        // `idx_task_items_source` came from an early v2 branch: the name a
-        // rolled-back binary expects is `idx_task_items_repo`.
-        conn.execute_batch(
-            "DROP INDEX IF EXISTS idx_task_items_source;
-             CREATE INDEX IF NOT EXISTS idx_task_items_repo ON task_items(source, state);",
-        )
-        .context("ensuring idx_task_items_repo on (source, state)")?;
-    }
-    if cols.contains("legacy_ref") {
-        conn.execute_batch(
-            "CREATE UNIQUE INDEX IF NOT EXISTS idx_task_items_legacy_ref
-                 ON task_items(legacy_ref) WHERE legacy_ref <> '';",
-        )
-        .context("ensuring the unique legacy_ref index")?;
-    }
-    Ok(())
-}
-
-/// `VACUUM INTO '<db>.pre-v3'`, made once: skipped when the file exists, and
-/// published with a hard link from a private temporary file so a racing opener
-/// or an interrupted copy never leaves a partial backup under the real name.
-///
-/// After a failed attempt the store stayed v2 and may have taken writes: a
-/// retry replaces the backup, but only when the v2 data changed since it was
-/// made ([`V3_BACKUP_FINGERPRINT_KEY`]), so a migration that keeps failing does
-/// not copy the whole store on every open. A copy that turns out to be past
-/// v2 (another opener migrated meanwhile) is never published.
-fn backup_pre_v3(conn: &Connection) -> Result<()> {
-    let Some(path) = conn.path().filter(|p| !p.is_empty()) else {
-        return Ok(());
-    };
-    let backup = format!("{path}{PRE_V3_BACKUP_SUFFIX}");
-    let exists = std::path::Path::new(&backup).exists();
-    let retry = get_meta_key(conn, V3_MIGRATION_ERROR_KEY)?.is_some();
-    let fingerprint = v2_data_fingerprint(conn)?;
-    if exists
-        && (!retry
-            || get_meta_key(conn, V3_BACKUP_FINGERPRINT_KEY)?.as_deref() == Some(&fingerprint))
-    {
-        return Ok(());
-    }
-    let tmp = format!(
-        "{backup}.tmp-{}-{}",
-        std::process::id(),
-        time_nanos(&Time::now()).replace([':', '.'], "")
-    );
-    if let Err(e) = conn.execute("VACUUM INTO ?1", [&tmp]) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(anyhow!(e).context(format!("backing up the v2 task store to {backup}")));
-    }
-    let copied_version = Connection::open(&tmp)
-        .ok()
-        .and_then(|c| get_meta_key(&c, "schema_version").ok().flatten())
-        .and_then(|raw| parse_major_version(&raw).ok());
-    if copied_version != Some(TASK_STORE_SCHEMA_V2) {
-        let _ = std::fs::remove_file(&tmp);
-        return Ok(());
-    }
-    let published = if exists {
-        std::fs::rename(&tmp, &backup)
-    } else {
-        std::fs::hard_link(&tmp, &backup)
-    };
-    let _ = std::fs::remove_file(&tmp);
-    match published {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
-        Err(e) => {
-            return Err(anyhow!(e).context(format!("publishing the v2 task store backup {backup}")));
-        }
-    }
-    set_meta_key(conn, V3_BACKUP_FINGERPRINT_KEY, &fingerprint)
-}
-
-/// `task_meta` key: [`v2_data_fingerprint`] when `<db>.pre-v3` was made.
-const V3_BACKUP_FINGERPRINT_KEY: &str = "v3_backup_fingerprint";
-
-/// A fingerprint of the v2 data a backup holds: per table its row count and
-/// a stable hash (FNV-1a) of every row's values, so any v2 write since the
-/// backup (an insert, or an in-place update such as a friction resolve or a
-/// decision answer) changes it. It reads the tables only while a v2 store's
-/// migration is pending or failing.
-fn v2_data_fingerprint(conn: &Connection) -> Result<String> {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    fn feed(h: &mut u64, bytes: &[u8]) {
-        for b in bytes {
-            *h ^= u64::from(*b);
-            *h = h.wrapping_mul(FNV_PRIME);
-        }
-    }
-    let mut parts = Vec::new();
-    for table in [
-        "task_items",
-        "task_notes",
-        "task_refs",
-        "task_installs",
-        "task_artifacts",
-        "task_deps",
-        "decisions",
-        "decision_notes",
-        "friction",
-        "friction_votes",
-        "friction_links",
-        "findings",
-    ] {
-        if !has_table_conn(conn, table)? {
-            continue;
-        }
-        let mut stmt = conn
-            .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
-            .with_context(|| format!("fingerprinting {table}"))?;
-        let cols = stmt.column_count();
-        let mut rows = stmt
-            .query([])
-            .with_context(|| format!("fingerprinting {table}"))?;
-        let (mut n, mut h) = (0u64, FNV_OFFSET);
-        while let Some(row) = rows
-            .next()
-            .with_context(|| format!("fingerprinting {table}"))?
-        {
-            n += 1;
-            for i in 0..cols {
-                use rusqlite::types::ValueRef;
-                match row.get_ref(i)? {
-                    ValueRef::Null => feed(&mut h, b"\x00n"),
-                    ValueRef::Integer(v) => {
-                        feed(&mut h, b"\x00i");
-                        feed(&mut h, &v.to_le_bytes());
-                    }
-                    ValueRef::Real(v) => {
-                        feed(&mut h, b"\x00r");
-                        feed(&mut h, &v.to_le_bytes());
-                    }
-                    ValueRef::Text(v) => {
-                        feed(&mut h, b"\x00t");
-                        feed(&mut h, v);
-                    }
-                    ValueRef::Blob(v) => {
-                        feed(&mut h, b"\x00b");
-                        feed(&mut h, v);
-                    }
-                }
-            }
-        }
-        parts.push(format!("{table}={n}:{h:016x}"));
-    }
-    Ok(parts.join(","))
-}
-
-/// One v2 `task_items` row, as the v2 -> v3 migration reads it.
-struct V2ItemRow {
-    id: String,
-    title: String,
-    state: String,
-    prev_state: String,
-    blocked_reason: String,
-    blocked_by_decision: bool,
-    source: String,
-    green_revision: String,
-    landed_revision: String,
-    updated_at: String,
-    closed_at: String,
-}
-
-/// One `task_notes` row, as the v2 -> v3 migration reads it.
-struct V2NoteRow {
-    kind: String,
-    body: String,
-    meta: BTreeMap<String, serde_json::Value>,
-    created_at: String,
-}
-
-/// What a v2 item becomes in v3 (design S0 §2.2).
-#[derive(Debug, Default, PartialEq, Eq)]
-struct V3Mapping {
-    state: &'static str,
-    prev_state: &'static str,
-    check_rev: String,
-    landed_rev: String,
-}
-
-/// Maps a v2 state (and, for a block, its `prev_state`) to v3 (design S0
-/// §2.2). `landed` is the revision an install must contain
-/// (`landed_revision`, else `green_revision`); `ever_landed` is whether a
-/// `done` task once moved to `landed`.
-fn map_v2_state(
-    state: &str,
-    prev_state: &str,
-    green: &str,
-    landed: &str,
-    ever_landed: bool,
-) -> Result<V3Mapping> {
-    let m = |state, check_rev: &str, landed_rev: &str| V3Mapping {
-        state,
-        prev_state: "",
-        check_rev: check_rev.to_string(),
-        landed_rev: landed_rev.to_string(),
-    };
-    Ok(match state {
-        "open" => m("open", "", ""),
-        "in_progress" | "review" => m("active", "", ""),
-        "green" => m("active", green, ""),
-        "landed" | "installed" => m("done", "", landed),
-        "done" => m("done", "", if ever_landed { landed } else { "" }),
-        "cancelled" => m("cancelled", "", ""),
-        "blocked" => {
-            // A blocked item keeps what its prev_state maps to; a prev that
-            // maps to a closed state comes back as active instead.
-            let (prev, check, lrev) = match prev_state {
-                "" | "open" => ("open", "", ""),
-                "in_progress" | "review" => ("active", "", ""),
-                "green" => ("active", green, ""),
-                "landed" | "installed" => ("active", "", landed),
-                "done" => ("active", "", if ever_landed { landed } else { "" }),
-                other => bail!("blocked item has unknown v2 prev_state {other:?}"),
-            };
-            V3Mapping {
-                state: "blocked",
-                prev_state: prev,
-                check_rev: check.to_string(),
-                landed_rev: lrev.to_string(),
-            }
-        }
-        other => bail!("unknown v2 state {other:?}"),
-    })
-}
 
 /// Shortens a revision for display (12 characters, as elsewhere in the store).
 fn short12(rev: &str) -> String {
@@ -709,473 +282,6 @@ fn cap_chars(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
     out.push('…');
     out
-}
-
-/// The default body a v2 transition note got when no `--note` was given
-/// (`"<old> -> <new>"`): not a person's words.
-fn is_default_transition_body(body: &str) -> bool {
-    match body.trim().split_once(" -> ") {
-        Some((a, b)) => {
-            !a.is_empty()
-                && !b.is_empty()
-                && a.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
-                && b.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
-        }
-        None => false,
-    }
-}
-
-/// The resolution text for an item that closed before v3, and where it came
-/// from (design S0 §2.2): the landing, else the last human note (a `note`, or
-/// the `--note` given when it closed) longer than 20 characters, capped at 500,
-/// else a fixed text.
-fn v2_closed_resolution(
-    v3_state: &str,
-    landed_rev: &str,
-    landed_subject: &str,
-    notes: &[V2NoteRow],
-) -> (String, &'static str) {
-    if !landed_rev.is_empty() {
-        return (
-            cap_chars(
-                &format!("landed {}: {}", short12(landed_rev), landed_subject.trim()),
-                500,
-            ),
-            "landing",
-        );
-    }
-    let human = notes.iter().rev().find(|n| {
-        let body = n.body.trim();
-        if body.chars().count() <= 20 {
-            return false;
-        }
-        match n.kind.as_str() {
-            "note" => true,
-            "transition" => {
-                let new_state = n.meta.get("new_state").and_then(|v| v.as_str());
-                matches!(new_state, Some("done" | "cancelled")) && !is_default_transition_body(body)
-            }
-            _ => false,
-        }
-    });
-    if let Some(n) = human {
-        return (cap_chars(n.body.trim(), 500), "note");
-    }
-    if v3_state == "cancelled" {
-        (
-            "cancelled before v3; no reason recorded".to_string(),
-            "default",
-        )
-    } else {
-        (
-            "closed before v3; no resolution recorded".to_string(),
-            "default",
-        )
-    }
-}
-
-/// The v2 -> v3 migration proper, inside one `BEGIN IMMEDIATE`.
-fn migrate_v2_to_v3_tx(conn: &Connection) -> Result<()> {
-    conn.execute_batch("BEGIN IMMEDIATE;")
-        .context("starting task store v2 -> v3 migration")?;
-    let res: Result<()> = (|| {
-        let still_v2 = get_meta_key(conn, "schema_version")?
-            .and_then(|raw| parse_major_version(&raw).ok())
-            == Some(TASK_STORE_SCHEMA_V2);
-        if !still_v2 {
-            return Ok(());
-        }
-        let now = Time::now();
-        let author = "schema-v3-migration";
-        migrate_v2_items_tx(conn, now, author)?;
-        migrate_v2_decisions_tx(conn, author)?;
-        crate::task_outbox::enqueue_legacy_rows_tx(conn)
-            .context("queueing legacy friction and findings rows in this host's outbox")?;
-        conn.execute_batch(
-            "DROP TABLE IF EXISTS decision_notes;
-             DROP TABLE IF EXISTS decisions;
-             DROP TABLE IF EXISTS friction_votes;
-             DROP TABLE IF EXISTS friction_links;
-             DROP TABLE IF EXISTS friction;
-             DROP TABLE IF EXISTS findings;",
-        )
-        .context("dropping the legacy decision, friction and findings tables")?;
-        let cols = table_columns(conn, "task_items")?;
-        for col in [
-            "self_claimed",
-            "claim_run_id",
-            "blocked_by_decision",
-            "green_revision",
-            "landed_revision",
-        ] {
-            if cols.contains(col) {
-                conn.execute_batch(&format!("ALTER TABLE task_items DROP COLUMN {col};"))
-                    .with_context(|| format!("dropping task_items.{col}"))?;
-            }
-        }
-        conn.execute(
-            "DELETE FROM task_meta WHERE key IN (?, 'next_decision_seq', 'v3_backup_fingerprint')",
-            [V3_MIGRATION_ERROR_KEY],
-        )
-        .context("clearing task_meta.v3_migration_error and next_decision_seq")?;
-        set_meta_key(
-            conn,
-            "schema_version",
-            &TASK_STORE_SCHEMA_VERSION.to_string(),
-        )?;
-        Ok(())
-    })();
-    match res {
-        Ok(()) => {
-            conn.execute_batch("COMMIT;")
-                .context("committing task store v2 -> v3 migration")?;
-            Ok(())
-        }
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK;");
-            Err(e.context("migrating the task store from schema v2 to v3"))
-        }
-    }
-}
-
-/// Maps every v2 item to v3 (state, badges, resolution, outcome) and records
-/// one `import` note on each (design S0 §2.2).
-fn migrate_v2_items_tx(conn: &Connection, now: Time, author: &str) -> Result<()> {
-    let cols = table_columns(conn, "task_items")?;
-    let col = |name: &str, default: &str| -> String {
-        if cols.contains(name) {
-            name.to_string()
-        } else {
-            format!("{default} AS {name}")
-        }
-    };
-    let items = query_all(
-        conn,
-        &format!(
-            "SELECT id, title, state, prev_state, blocked_reason, {}, source, {}, {}, updated_at, closed_at
-             FROM task_items ORDER BY id",
-            col("blocked_by_decision", "0"),
-            col("green_revision", "''"),
-            col("landed_revision", "''"),
-        ),
-        [],
-        |r| {
-            Ok(V2ItemRow {
-                id: text(r, 0)?,
-                title: text(r, 1)?,
-                state: text(r, 2)?,
-                prev_state: text(r, 3)?,
-                blocked_reason: text(r, 4)?,
-                blocked_by_decision: int(r, 5)? != 0,
-                source: text(r, 6)?,
-                green_revision: text(r, 7)?,
-                landed_revision: text(r, 8)?,
-                updated_at: text(r, 9)?,
-                closed_at: text(r, 10)?,
-            })
-        },
-    )
-    .context("reading v2 task items")?;
-    let has_decisions = has_table_conn(conn, "decisions")?;
-    for it in items {
-        let notes = query_all(
-            conn,
-            "SELECT kind, body, meta, created_at FROM task_notes WHERE item_id = ? ORDER BY id",
-            [&it.id],
-            |r| {
-                let meta_raw = text(r, 2)?;
-                Ok(V2NoteRow {
-                    kind: text(r, 0)?,
-                    body: text(r, 1)?,
-                    meta: serde_json::from_str(&meta_raw).unwrap_or_default(),
-                    created_at: text(r, 3)?,
-                })
-            },
-        )
-        .with_context(|| format!("reading notes of v2 task {}", it.id))?;
-        let landing_note = notes.iter().rev().find(|n| {
-            n.kind == "transition"
-                && n.meta.get("new_state").and_then(|v| v.as_str()) == Some("landed")
-        });
-        let ever_landed = landing_note.is_some();
-        let mut landed = if !it.landed_revision.trim().is_empty() {
-            it.landed_revision.trim().to_string()
-        } else {
-            it.green_revision.trim().to_string()
-        };
-        if landed.is_empty()
-            && let Some(n) = landing_note
-        {
-            landed = ["landed_revision", "green_revision"]
-                .iter()
-                .find_map(|k| n.meta.get(*k).and_then(|v| v.as_str()))
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-        }
-        let m = map_v2_state(
-            &it.state,
-            &it.prev_state,
-            it.green_revision.trim(),
-            &landed,
-            ever_landed,
-        )
-        .with_context(|| format!("mapping v2 task {}", it.id))?;
-
-        let mut blocked_reason = it.blocked_reason.clone();
-        if it.state == "blocked" && it.blocked_by_decision && has_decisions {
-            let dec: Option<(String, String)> = conn
-                .query_row(
-                    "SELECT id, question FROM decisions WHERE item_id = ? AND blocking = 1
-                     ORDER BY (status = 'open') DESC, id DESC LIMIT 1",
-                    [&it.id],
-                    |r| Ok((text(r, 0)?, text(r, 1)?)),
-                )
-                .optional()
-                .with_context(|| format!("reading the decision blocking v2 task {}", it.id))?;
-            if let Some((d, q)) = dec {
-                let tail = format!("(was waiting on decision {d}: {})", q.trim());
-                blocked_reason = if blocked_reason.trim().is_empty() {
-                    tail
-                } else {
-                    format!("{} {tail}", blocked_reason.trim())
-                };
-            }
-        }
-
-        let closed = matches!(m.state, "done" | "cancelled");
-        let (resolution, resolution_from, outcome) = if closed {
-            let subject = if m.landed_rev.is_empty() {
-                String::new()
-            } else {
-                let s: Option<String> = conn
-                    .query_row(
-                        "SELECT subject FROM task_refs WHERE item_id = ? AND is_head = 1
-                         ORDER BY (lower(source) = lower(?)) DESC, id DESC LIMIT 1",
-                        params![it.id, it.source],
-                        |r| text(r, 0),
-                    )
-                    .optional()
-                    .with_context(|| format!("reading the head ref of v2 task {}", it.id))?;
-                s.filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| it.title.clone())
-            };
-            let (res, from) = v2_closed_resolution(m.state, &m.landed_rev, &subject, &notes);
-            let outcome = match (m.state, m.landed_rev.is_empty()) {
-                ("done", false) => "commit",
-                ("done", true) => "note",
-                _ => "",
-            };
-            (res, from, outcome)
-        } else {
-            (String::new(), "", "")
-        };
-        let closed_at = if closed && it.closed_at.is_empty() {
-            landing_note
-                .map(|n| n.created_at.clone())
-                .unwrap_or_else(|| it.updated_at.clone())
-        } else if closed {
-            it.closed_at.clone()
-        } else {
-            String::new()
-        };
-
-        conn.execute(
-            "UPDATE task_items
-             SET state = ?, prev_state = ?, blocked_reason = ?, check_rev = ?, landed_rev = ?,
-                 outcome = ?, resolution = ?, closed_at = ?, version = version + 1
-             WHERE id = ?",
-            params![
-                m.state,
-                m.prev_state,
-                if m.state == "blocked" {
-                    blocked_reason.as_str()
-                } else {
-                    ""
-                },
-                m.check_rev,
-                m.landed_rev,
-                outcome,
-                resolution,
-                closed_at,
-                it.id,
-            ],
-        )
-        .with_context(|| format!("migrating v2 task {}", it.id))?;
-
-        let mut meta = BTreeMap::new();
-        meta.insert("v2_state".into(), serde_json::json!(it.state));
-        meta.insert("v3_state".into(), serde_json::json!(m.state));
-        if !it.prev_state.is_empty() {
-            meta.insert("v2_prev_state".into(), serde_json::json!(it.prev_state));
-        }
-        if !m.prev_state.is_empty() {
-            meta.insert("v3_prev_state".into(), serde_json::json!(m.prev_state));
-        }
-        if !m.check_rev.is_empty() {
-            meta.insert("check_rev".into(), serde_json::json!(m.check_rev));
-        }
-        if !m.landed_rev.is_empty() {
-            meta.insert("landed_rev".into(), serde_json::json!(m.landed_rev));
-        }
-        // A v2 revision the mapping did not carry (a done row with no
-        // `-> landed` transition) is kept here, never dropped.
-        for (key, v2) in [
-            ("v2_landed_revision", it.landed_revision.trim()),
-            ("v2_green_revision", it.green_revision.trim()),
-        ] {
-            if !v2.is_empty() && v2 != m.landed_rev && v2 != m.check_rev {
-                meta.insert(key.into(), serde_json::json!(v2));
-            }
-        }
-        if !resolution_from.is_empty() {
-            meta.insert("resolution_from".into(), serde_json::json!(resolution_from));
-        }
-        add_note_tx(
-            conn,
-            &it.id,
-            &NewTaskNote {
-                kind: "import".into(),
-                author: author.to_string(),
-                body: format!("v2 state {} → {}", it.state, m.state),
-                meta,
-            },
-            now,
-        )?;
-    }
-    Ok(())
-}
-
-/// Turns each decision linked to an item into one `decision` note on it
-/// (design S0 §2.3). Unlinked decisions live on only in `<db>.pre-v3` and the
-/// landing lead's `task export`.
-fn migrate_v2_decisions_tx(conn: &Connection, author: &str) -> Result<()> {
-    if !has_table_conn(conn, "decisions")? {
-        return Ok(());
-    }
-    struct Dec {
-        id: String,
-        item_id: String,
-        kind: String,
-        status: String,
-        question: String,
-        answer_verbatim: String,
-        chosen_option: String,
-        answered_by: String,
-        answered_at: String,
-        asked_by: String,
-        asked_at: String,
-        proof_kind: String,
-        relayed_from_host: String,
-        relayed_msg_ref: String,
-    }
-    let decs = query_all(
-        conn,
-        "SELECT d.id, d.item_id, d.kind, d.status, d.question, d.answer_verbatim, d.chosen_option,
-                d.answered_by, d.answered_at, d.asked_by, d.asked_at, d.proof_kind,
-                d.relayed_from_host, d.relayed_msg_ref
-         FROM decisions d JOIN task_items t ON t.id = d.item_id
-         ORDER BY d.id",
-        [],
-        |r| {
-            Ok(Dec {
-                id: text(r, 0)?,
-                item_id: text(r, 1)?,
-                kind: text(r, 2)?,
-                status: text(r, 3)?,
-                question: text(r, 4)?,
-                answer_verbatim: text(r, 5)?,
-                chosen_option: text(r, 6)?,
-                answered_by: text(r, 7)?,
-                answered_at: text(r, 8)?,
-                asked_by: text(r, 9)?,
-                asked_at: text(r, 10)?,
-                proof_kind: text(r, 11)?,
-                relayed_from_host: text(r, 12)?,
-                relayed_msg_ref: text(r, 13)?,
-            })
-        },
-    )
-    .context("reading v2 decisions linked to items")?;
-    let has_dec_notes = has_table_conn(conn, "decision_notes")?;
-    for d in decs {
-        let dnotes: Vec<String> = if has_dec_notes {
-            query_all(
-                conn,
-                "SELECT author, body FROM decision_notes WHERE decision_id = ? ORDER BY id",
-                [&d.id],
-                |r| Ok(format!("{}: {}", text(r, 0)?, text(r, 1)?)),
-            )
-            .with_context(|| format!("reading notes of decision {}", d.id))?
-        } else {
-            Vec::new()
-        };
-        let mut body = format!("decision {} ({}): {}", d.id, d.status, d.question.trim());
-        if !d.answer_verbatim.trim().is_empty() {
-            body.push_str(&format!(" — answer: {}", d.answer_verbatim.trim()));
-            let mut proof = Vec::new();
-            if !d.proof_kind.is_empty() {
-                proof.push(d.proof_kind.clone());
-            }
-            if !d.relayed_msg_ref.is_empty() {
-                proof.push(format!("relayed {}", d.relayed_msg_ref));
-            }
-            if !proof.is_empty() {
-                body.push_str(&format!(" ({})", proof.join(", ")));
-            }
-        }
-        let mut meta = BTreeMap::new();
-        for (k, v) in [
-            ("decision_id", &d.id),
-            ("decision_kind", &d.kind),
-            ("status", &d.status),
-            ("question", &d.question),
-            ("answer_verbatim", &d.answer_verbatim),
-            ("chosen_option", &d.chosen_option),
-            ("answered_by", &d.answered_by),
-            ("answered_at", &d.answered_at),
-            ("asked_by", &d.asked_by),
-            ("proof_kind", &d.proof_kind),
-            ("relayed_from_host", &d.relayed_from_host),
-            ("relayed_msg_ref", &d.relayed_msg_ref),
-        ] {
-            if !v.is_empty() {
-                meta.insert(k.to_string(), serde_json::json!(v));
-            }
-        }
-        if !dnotes.is_empty() {
-            meta.insert("notes".into(), serde_json::json!(dnotes));
-        }
-        let at = if d.answered_at.is_empty() {
-            &d.asked_at
-        } else {
-            &d.answered_at
-        };
-        add_note_tx(
-            conn,
-            &d.item_id,
-            &NewTaskNote {
-                kind: "decision".into(),
-                author: author.to_string(),
-                body,
-                meta,
-            },
-            opt_time(at),
-        )?;
-    }
-    Ok(())
-}
-
-/// Whether `table` exists, on a plain connection.
-fn has_table_conn(conn: &Connection, table: &str) -> Result<bool> {
-    let n: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
-            [table],
-            |r| int(r, 0),
-        )
-        .with_context(|| format!("checking for table {table}"))?;
-    Ok(n > 0)
 }
 
 /// Matches `agent_bus::validate_host` (`^[A-Za-z0-9][A-Za-z0-9_-]*$`).
@@ -1255,7 +361,6 @@ pub struct TaskItemRow {
     pub outcome: String,
     pub error_signature: String,
     pub origin_host: String,
-    pub legacy_ref: String,
     pub check_rev: String,
     pub landed_rev: String,
     /// Links naming this item, either end (`task_links`, schema v3).
@@ -1575,85 +680,11 @@ impl TaskMutateContext<'_> {
     }
 }
 
-const TASK_ITEM_COLUMNS: &str = "id, title, body, state, prev_state, blocked_reason, parent_id, source, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, kind, resolution, outcome, error_signature, origin_host, legacy_ref, check_rev, landed_rev";
-
-fn task_item_source_col(s: &Store, conn: &Connection) -> Result<&'static str> {
-    if s.schema.is_none() {
-        return Ok("source");
-    }
-    let cols = table_columns(conn, "task_items")?;
-    if cols.contains("source") {
-        Ok("source")
-    } else {
-        Ok("repo")
-    }
-}
-
-fn task_item_columns(s: &Store, conn: &Connection) -> Result<String> {
-    if s.schema.is_none() {
-        return Ok(TASK_ITEM_COLUMNS.to_string());
-    }
-    let cols = table_columns(conn, "task_items")?;
-    let source = if cols.contains("source") {
-        "source"
-    } else {
-        "repo AS source"
-    };
-    // Schema v3 columns read as their defaults on a store that predates them.
-    let v3: Vec<String> = [
-        ("kind", "'task'"),
-        ("resolution", "''"),
-        ("outcome", "''"),
-        ("error_signature", "''"),
-        ("origin_host", "''"),
-        ("legacy_ref", "''"),
-        ("check_rev", "''"),
-        ("landed_rev", "''"),
-    ]
-    .iter()
-    .map(|(c, d)| {
-        if cols.contains(*c) {
-            (*c).to_string()
-        } else {
-            format!("{d} AS {c}")
-        }
-    })
-    .collect();
-    let v3 = v3.join(", ");
-    Ok(format!(
-        "id, title, body, state, prev_state, blocked_reason, parent_id, {source}, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, {v3}"
-    ))
-}
+const TASK_ITEM_COLUMNS: &str = "id, title, body, state, prev_state, blocked_reason, parent_id, source, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, kind, resolution, outcome, error_signature, origin_host, check_rev, landed_rev";
 
 const TASK_REF_COLUMNS: &str = "id, item_id, source, line, revision, subject, verified_on, verified_at, published, source_url, is_head";
 
-fn task_ref_columns(s: &Store, conn: &Connection) -> Result<&'static str> {
-    if s.schema.is_none() {
-        return Ok(TASK_REF_COLUMNS);
-    }
-    let cols = table_columns(conn, "task_refs")?;
-    if cols.contains("revision") {
-        Ok(TASK_REF_COLUMNS)
-    } else {
-        Ok(
-            "id, item_id, repo AS source, branch AS line, commit_sha AS revision, subject, verified_on, verified_at, pushed_origin AS published, origin_url AS source_url, is_head",
-        )
-    }
-}
-
 const TASK_INSTALL_COLUMNS: &str = "item_id, host, build_revision, installed_at, source";
-
-fn task_install_columns(s: &Store, conn: &Connection) -> Result<&'static str> {
-    if s.schema.is_none() {
-        return Ok(TASK_INSTALL_COLUMNS);
-    }
-    let cols = table_columns(conn, "task_installs")?;
-    if cols.contains("build_revision") {
-        Ok(TASK_INSTALL_COLUMNS)
-    } else {
-        Ok("item_id, host, build_commit AS build_revision, installed_at, source")
-    }
-}
 
 const TASK_NOTE_COLUMNS: &str = "id, item_id, kind, author, body, meta, created_at";
 
@@ -1709,9 +740,8 @@ fn scan_task_item(row: &Row<'_>) -> rusqlite::Result<TaskItemRow> {
         outcome: text(row, 22)?,
         error_signature: text(row, 23)?,
         origin_host: text(row, 24)?,
-        legacy_ref: text(row, 25)?,
-        check_rev: text(row, 26)?,
-        landed_rev: text(row, 27)?,
+        check_rev: text(row, 25)?,
+        landed_rev: text(row, 26)?,
         links: Vec::new(),
     })
 }
@@ -1783,6 +813,64 @@ fn parse_major_version(raw: &str) -> Result<u32> {
         .with_context(|| format!("invalid task_meta.schema_version {raw:?}"))
 }
 
+/// Refuses pre-v3 task stores before `TASK_ITEMS_SCHEMA` runs, so opening one
+/// produces an actionable upgrade error instead of a raw SQLite error on
+/// missing v3 columns.
+pub(crate) fn check_pre_v3_task_store(conn: &Connection) -> Result<()> {
+    let has_meta: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_meta'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .context("checking for task_meta table")?
+        .is_some();
+    if has_meta
+        && let Some(raw) = conn
+            .query_row(
+                "SELECT value FROM task_meta WHERE key = 'schema_version'",
+                [],
+                |r| text(r, 0),
+            )
+            .optional()
+            .context("reading task_meta.schema_version")?
+    {
+        if let Ok(store_major) = parse_major_version(&raw)
+            && store_major < TASK_STORE_SCHEMA_VERSION
+        {
+            bail!(
+                "task store is schema v{store_major}; open it once with rmuxai build f532c23 to migrate to v{TASK_STORE_SCHEMA_VERSION}"
+            );
+        }
+        return Ok(());
+    }
+    let has_items: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_items'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()
+        .context("checking for task_items table")?
+        .is_some();
+    if has_items {
+        let has_landed_rev: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('task_items') WHERE name = 'landed_rev'",
+                [],
+                |r| r.get(0),
+            )
+            .context("checking task_items.landed_rev column")?;
+        if has_landed_rev == 0 {
+            bail!(
+                "task store is pre-v{TASK_STORE_SCHEMA_VERSION}; open it once with rmuxai build f532c23 to migrate to v{TASK_STORE_SCHEMA_VERSION}"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn check_schema_version_tx(tx: &Connection) -> Result<()> {
     let raw: Option<String> = tx
         .query_row(
@@ -1807,11 +895,8 @@ fn check_schema_version_tx(tx: &Connection) -> Result<()> {
         );
     }
     if store_major < TASK_STORE_SCHEMA_VERSION {
-        let why = get_meta_key(tx, V3_MIGRATION_ERROR_KEY)?
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "it has not run".to_string());
         bail!(
-            "task store is at schema v{store_major} and its v{TASK_STORE_SCHEMA_VERSION} migration did not finish: {why} (it runs again the next time agent opens the store)"
+            "task store is schema v{store_major} ({raw}); open it once with a pre-Cut-4d build (f532c23) to migrate to v{TASK_STORE_SCHEMA_VERSION}"
         );
     }
     Ok(())
@@ -1908,24 +993,11 @@ pub(crate) fn alloc_id_tx(
     Ok(format!("{host}{sep}{next}"))
 }
 
-/// Whether `id` names an item by the pre-v3 record it was imported from
-/// (`friction:<host>#<n>` or `finding:<host>#<n>`, design S0 §4) rather than
-/// by its item id.
-pub fn is_legacy_ref(id: &str) -> bool {
-    id.starts_with("friction:") || id.starts_with("finding:")
-}
-
-/// Reads one item by id, or by its unique `legacy_ref` when `id` is one, with
-/// its links.
+/// Reads one item by id with its links.
 fn get_item_tx(tx: &Connection, id: &str) -> Result<Option<TaskItemRow>> {
-    let by = if is_legacy_ref(id) {
-        "legacy_ref"
-    } else {
-        "id"
-    };
     let row = query_one(
         tx,
-        &format!("SELECT {TASK_ITEM_COLUMNS} FROM task_items WHERE {by} = ?"),
+        &format!("SELECT {TASK_ITEM_COLUMNS} FROM task_items WHERE id = ?"),
         [id],
         scan_task_item,
     )
@@ -1939,22 +1011,6 @@ fn get_item_tx(tx: &Connection, id: &str) -> Result<Option<TaskItemRow>> {
 
 pub(crate) fn require_item_tx(tx: &Connection, id: &str) -> Result<TaskItemRow> {
     get_item_tx(tx, id)?.ok_or_else(|| anyhow!("task {id:?} not found"))
-}
-
-/// The item id `id` names (itself, or the item a legacy ref was imported as).
-fn resolve_item_id_tx(tx: &Connection, id: &str) -> Result<String> {
-    if !is_legacy_ref(id) {
-        return Ok(id.to_string());
-    }
-    let found: Option<String> = tx
-        .query_row(
-            "SELECT id FROM task_items WHERE legacy_ref = ?",
-            [id],
-            |r| text(r, 0),
-        )
-        .optional()
-        .with_context(|| format!("resolving {id}"))?;
-    found.ok_or_else(|| anyhow!("task {id:?} not found"))
 }
 
 fn scan_task_link(row: &Row<'_>) -> rusqlite::Result<TaskLinkRow> {
@@ -2020,7 +1076,6 @@ pub fn remove_link_tx(
     report_id: &str,
     kind: &str,
 ) -> Result<String> {
-    let report_id = resolve_item_id_tx(tx, report_id)?;
     let n = tx
         .execute(
             "DELETE FROM task_links WHERE task_id = ? AND report_id = ? AND kind = ?",
@@ -2030,7 +1085,7 @@ pub fn remove_link_tx(
     if n == 0 {
         bail!("{task_id} has no {kind} link to {report_id}");
     }
-    Ok(report_id)
+    Ok(report_id.to_string())
 }
 
 /// How many of `parent`'s children are neither done nor cancelled (the S1
@@ -2325,19 +1380,6 @@ fn attach_links(store: &Store, conn: &Connection, items: &mut [TaskItemRow]) -> 
     Ok(())
 }
 
-/// The column that `id` names an item by: its unique `legacy_ref` for
-/// `friction:`/`finding:` ids on a store that has the column, else `id`.
-fn item_key_column(store: &Store, conn: &Connection, id: &str) -> Result<&'static str> {
-    if !is_legacy_ref(id) {
-        return Ok("id");
-    }
-    if store.schema.is_none() || table_columns(conn, "task_items")?.contains("legacy_ref") {
-        Ok("legacy_ref")
-    } else {
-        Ok("id")
-    }
-}
-
 /// Ensures adding `item_id -> depends_on` introduces no cycle in `task_deps`.
 pub fn check_dep_acyclic_tx(tx: &Connection, item_id: &str, depends_on: &str) -> Result<()> {
     if item_id == depends_on {
@@ -2617,9 +1659,7 @@ impl Store {
         Ok(())
     }
 
-    /// Refuses unless the task store is at this binary's schema: a store whose
-    /// v3 migration failed refuses reads with the recorded reason too, rather
-    /// than serving rows in v2 states (design S0 §2).
+    /// Refuses unless the task store is at this binary's schema (`TASK_STORE_SCHEMA_VERSION`).
     pub fn check_task_schema_current(&self) -> Result<()> {
         let conn = self.conn();
         if !has_table(self, &conn, "task_meta")? {
@@ -3240,7 +2280,7 @@ impl Store {
                          owner = ?, claim_host = ?, claim_agent = ?, assigned_by = ?,
                          claimed_at = ?, priority = ?, updated_at = ?, closed_at = ?,
                          kind = ?, resolution = ?, outcome = ?, error_signature = ?,
-                         origin_host = ?, legacy_ref = ?, check_rev = ?, landed_rev = ?,
+                         origin_host = ?, check_rev = ?, landed_rev = ?,
                          version = version + 1
                      WHERE id = ? AND version = ?",
                     params![
@@ -3269,7 +2309,6 @@ impl Store {
                         item.outcome,
                         item.error_signature,
                         item.origin_host,
-                        item.legacy_ref,
                         item.check_rev,
                         item.landed_rev,
                         id,
@@ -3610,7 +2649,7 @@ impl Store {
 
     /// Records an `agent run --task` job check inside one transaction.
     ///
-    /// Moves `review -> green` (recording `green_revision`) iff ALL of these hold:
+    /// Stamps `check_rev` iff ALL of these hold:
     /// - `item.source` is non-empty
     /// - `!input.not_run`
     /// - `input.exit_code == Some(0)`
@@ -3619,11 +2658,11 @@ impl Store {
     /// - the job ran a promoted script by name (`!input.promoted_script.is_empty()`)
     ///   equal to the registered check configured for `item.source` (and matching its
     ///   pinned `sha256` when configured)
-    /// - `item.state == "review"`
+    /// - `item.state` is not `done` or `cancelled`
     ///
     /// Otherwise appends a `check` note with the evidence (including script name
-    /// and sha256) and leaves the item's state untouched. Returns
-    /// `(item, moved_to_green, reason)`.
+    /// and sha256) and leaves `check_rev` untouched. Returns
+    /// `(item, passed, reason)`.
     pub fn record_task_check<'a>(
         &self,
         input: &TaskCheckInput,
@@ -3765,7 +2804,7 @@ impl Store {
                 failures.push(format!("task is {} (reopen it to check it again)", item.state));
             }
 
-            let moved_to_green = failures.is_empty();
+            let passed = failures.is_empty();
             let reason = failures.join("; ");
             let job_ref = format!("{}:{}", input.job_host, input.job_id);
             let now = Time::now();
@@ -3801,7 +2840,7 @@ impl Store {
                 meta.insert("exit_code".into(), serde_json::json!(code));
             }
             meta.insert("not_run".into(), serde_json::json!(input.not_run));
-            meta.insert("passed".into(), serde_json::json!(moved_to_green));
+            meta.insert("passed".into(), serde_json::json!(passed));
 
             let short_sha256: String = input.sha256.chars().take(12).collect();
             let script_desc = if !input.promoted_script.is_empty() {
@@ -3810,7 +2849,7 @@ impl Store {
                 format!("{} sha256={short_sha256}", input.script)
             };
 
-            let body = if moved_to_green {
+            let body = if passed {
                 let checked_revision = matching_ref
                     .map(|r| r.revision.as_str())
                     .unwrap_or(input.revision.as_str());
@@ -3846,7 +2885,7 @@ impl Store {
             )?;
 
             let updated = require_item_tx(tx, &item.id)?;
-            Ok((updated, moved_to_green, reason))
+            Ok((updated, passed, reason))
         })
     }
 
@@ -4014,11 +3053,9 @@ impl Store {
         if !has_table(self, &conn, "task_items")? {
             return Ok(None);
         }
-        let cols = task_item_columns(self, &conn)?;
-        let by = item_key_column(self, &conn, id)?;
         let Some(mut item) = query_one(
             &conn,
-            &format!("SELECT {cols} FROM task_items WHERE {by} = ?"),
+            &format!("SELECT {TASK_ITEM_COLUMNS} FROM task_items WHERE id = ?"),
             [id],
             scan_task_item,
         )
@@ -4037,8 +3074,7 @@ impl Store {
         if !has_table(self, &conn, "task_items")? {
             return Ok(Vec::new());
         }
-        let cols = task_item_columns(self, &conn)?;
-        let mut q = format!("SELECT {cols} FROM task_items WHERE 1 = 1");
+        let mut q = format!("SELECT {TASK_ITEM_COLUMNS} FROM task_items WHERE 1 = 1");
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
         if let Some(st) = &filter.state {
             q += " AND state = ?";
@@ -4046,13 +3082,12 @@ impl Store {
         } else if !filter.all {
             q += " AND state NOT IN ('done', 'cancelled')";
         }
-        let source_col = task_item_source_col(self, &conn)?;
         if !filter.owner.is_empty() {
             q += " AND owner = ?";
             args.push(filter.owner.clone().into());
         }
         if !filter.source.is_empty() {
-            q += &format!(" AND {source_col} = ?");
+            q += " AND source = ?";
             args.push(filter.source.clone().into());
         }
         if !filter.parent_id.is_empty() {
@@ -4082,11 +3117,9 @@ impl Store {
         if !has_table(self, &conn, "task_items")? {
             return Ok(None);
         }
-        let cols = task_item_columns(self, &conn)?;
-        let by = item_key_column(self, &conn, id)?;
         let Some(mut item) = query_one(
             &conn,
-            &format!("SELECT {cols} FROM task_items WHERE {by} = ?"),
+            &format!("SELECT {TASK_ITEM_COLUMNS} FROM task_items WHERE id = ?"),
             [id],
             scan_task_item,
         )
@@ -4097,11 +3130,9 @@ impl Store {
         attach_links(self, &conn, std::slice::from_mut(&mut item))?;
         let id = item.id.clone();
         let id = id.as_str();
-        let ref_cols = task_ref_columns(self, &conn)?;
-        let install_cols = task_install_columns(self, &conn)?;
         let refs = query_all(
             &conn,
-            &format!("SELECT {ref_cols} FROM task_refs WHERE item_id = ? ORDER BY id ASC"),
+            &format!("SELECT {TASK_REF_COLUMNS} FROM task_refs WHERE item_id = ? ORDER BY id ASC"),
             [id],
             scan_task_ref,
         )
@@ -4116,7 +3147,7 @@ impl Store {
         let mut children = query_all(
             &conn,
             &format!(
-                "SELECT {cols} FROM task_items WHERE parent_id = ? ORDER BY priority ASC, created_at ASC, id ASC"
+                "SELECT {TASK_ITEM_COLUMNS} FROM task_items WHERE parent_id = ? ORDER BY priority ASC, created_at ASC, id ASC"
             ),
             [id],
             scan_task_item,
@@ -4135,7 +3166,7 @@ impl Store {
         let installs = query_all(
             &conn,
             &format!(
-                "SELECT {install_cols} FROM task_installs WHERE item_id = ? ORDER BY host ASC"
+                "SELECT {TASK_INSTALL_COLUMNS} FROM task_installs WHERE item_id = ? ORDER BY host ASC"
             ),
             [id],
             scan_task_install,
@@ -4244,9 +3275,8 @@ impl Store {
             q += " AND LOWER(a.host) = LOWER(?)";
             args.push(filter.host.clone().into());
         }
-        let source_col = task_item_source_col(self, &conn)?;
         if !filter.source.is_empty() {
-            q += &format!(" AND LOWER(t.{source_col}) = LOWER(?)");
+            q += " AND LOWER(t.source) = LOWER(?)";
             args.push(filter.source.clone().into());
         }
         if let Some(kind) = &filter.kind {
@@ -4411,12 +3441,9 @@ impl Store {
             });
         }
         let meta = read_meta_conn(&conn, default_store_host)?;
-        let cols = task_item_columns(self, &conn)?;
-        let ref_cols = task_ref_columns(self, &conn)?;
-        let install_cols = task_install_columns(self, &conn)?;
         let mut items = query_all(
             &conn,
-            &format!("SELECT {cols} FROM task_items ORDER BY created_at ASC, id ASC"),
+            &format!("SELECT {TASK_ITEM_COLUMNS} FROM task_items ORDER BY created_at ASC, id ASC"),
             [],
             scan_task_item,
         )
@@ -4431,14 +3458,16 @@ impl Store {
         .context("exporting task_deps")?;
         let refs = query_all(
             &conn,
-            &format!("SELECT {ref_cols} FROM task_refs ORDER BY id ASC"),
+            &format!("SELECT {TASK_REF_COLUMNS} FROM task_refs ORDER BY id ASC"),
             [],
             scan_task_ref,
         )
         .context("exporting task_refs")?;
         let installs = query_all(
             &conn,
-            &format!("SELECT {install_cols} FROM task_installs ORDER BY item_id ASC, host ASC"),
+            &format!(
+                "SELECT {TASK_INSTALL_COLUMNS} FROM task_installs ORDER BY item_id ASC, host ASC"
+            ),
             [],
             scan_task_install,
         )
@@ -4484,7 +3513,7 @@ impl Store {
         }
         if snapshot.meta.schema_version < TASK_STORE_SCHEMA_VERSION {
             bail!(
-                "cannot import a schema v{} task snapshot into a v{TASK_STORE_SCHEMA_VERSION} store: import it with the agent that exported it, then open the store with this one so its migration converts it",
+                "cannot import a schema v{} task snapshot into a v{TASK_STORE_SCHEMA_VERSION} store: re-export it from a v{TASK_STORE_SCHEMA_VERSION} store",
                 snapshot.meta.schema_version
             );
         }
@@ -4535,9 +3564,9 @@ impl Store {
                         id, title, body, state, prev_state, blocked_reason,
                         parent_id, source, target_hosts, owner, claim_host, claim_agent, assigned_by,
                         claimed_at, priority, created_by, created_at, updated_at, closed_at, version,
-                        kind, resolution, outcome, error_signature, origin_host, legacy_ref,
+                        kind, resolution, outcome, error_signature, origin_host,
                         check_rev, landed_rev
-                    ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     params![
                         item.id,
                         item.title,
@@ -4567,7 +3596,6 @@ impl Store {
                         item.outcome,
                         item.error_signature,
                         item.origin_host,
-                        item.legacy_ref,
                         item.check_rev,
                         item.landed_rev,
                     ],

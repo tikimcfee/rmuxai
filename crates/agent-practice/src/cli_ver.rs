@@ -4,7 +4,7 @@
 //! 1. Versioned layouts (`.../versions/2.1.337`) resolve via `readlink`/`stat`
 //!    with zero subprocess execution.
 //! 2. Shell scripts (`#!/bin/sh`, etc., such as test stand-ins) are never
-//!    executed during version probing, so read paths (`agent list`, `fleet`)
+//!    executed during version probing, so read paths (`agent fleet`, `status`)
 //!    can never hang on interactive/stub wrappers.
 //! 3. Native binary `--version` probes run with `Stdio::null()` stdin and a
 //!    hard 1-second deadline (killing the child on timeout), and only
@@ -41,14 +41,13 @@ struct VersionCache {
     entries: BTreeMap<String, CachedCliVersion>,
 }
 
-/// Returns the installed CLI version string for `backend` (`"claude"`, `"agy"`,
-/// `"aider"`), or `None` if not installed, not a native binary/versioned layout,
+/// Returns the installed CLI version string for `backend` (`"claude"`, `"agy"`),
+/// or `None` if not installed, not a native binary/versioned layout,
 /// or not applicable (`"shell"`).
 pub fn installed_version(backend: &str, data_dir: impl AsRef<Path>) -> Option<String> {
     let bin_name = match backend {
         "claude" => "claude",
         "agy" => "agy",
-        "aider" => "aider",
         _ => return None,
     };
     let bin = find_on_path(bin_name)?;
@@ -140,7 +139,7 @@ fn is_shell_script(path: &Path) -> bool {
     }
     let line = String::from_utf8_lossy(&buf[..n]);
     let first = line.lines().next().unwrap_or("");
-    // Allow python/node scripts (e.g. aider, npm claude); skip POSIX shell wrappers/stand-ins.
+    // Allow python/node scripts (e.g. npm claude); skip POSIX shell wrappers/stand-ins.
     !first.contains("python") && !first.contains("node")
 }
 
@@ -274,7 +273,6 @@ mod tests {
             parse_version_token("agy version v1.5.26"),
             Some("1.5.26".into())
         );
-        assert_eq!(parse_version_token("aider 0.85.1"), Some("0.85.1".into()));
     }
 
     #[test]

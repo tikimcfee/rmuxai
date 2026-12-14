@@ -25,13 +25,13 @@ pub const DOC: Doc = Doc {
     use_line: "practice",
     short: "Manage centralized agent rules, skills, and roles",
     long: r#"Practice manages the central store of standing agent rules, shared skills,
-and roles across every harness (claude, agy, aider, shell).
+and roles across every harness (claude, agy, shell).
 
   status      show configured source, active revision, applied harness views, and stale agents
   check       validate the store (frontmatter, 20 KB budgets) and optional repo
   publish     validate the source store and publish an immutable monotonic snapshot (vN)
   sync        pull the latest published practice snapshot from the hub over the bus
-  apply       unpack the active snapshot into installed harnesses (Claude, agy, aider)
+  apply       unpack the active snapshot into installed harnesses (Claude, agy)
   render      print the deterministic rendered prompt bundle for a host, harness, role, and repo
   set-source  configure this host's authoritative practice store directory"#,
     example: r#"  agent practice status
@@ -543,7 +543,7 @@ pub const APPLY_DOC: Doc = Doc {
     use_line: "apply",
     short: "Unpack the active practice snapshot into installed harnesses",
     long: r#"Apply unpacks the active practice snapshot into every detected harness on
-this host (Claude Code, agy plugin, aider conventions).
+this host (Claude Code, agy plugin).
 
 Refuses to overwrite existing unmanaged files unless --force is passed
 (which backs up originals under <data dir>/practice/backups/ first).
@@ -711,7 +711,7 @@ pub struct RenderArgs {
         long = "harness",
         value_name = "string",
         default_value = "markdown",
-        help = "Target harness: claude, agy, aider, shell, or markdown"
+        help = "Target harness: claude, agy, shell, or markdown"
     )]
     pub harness: String,
     #[arg(

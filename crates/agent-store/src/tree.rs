@@ -178,7 +178,6 @@ const TREE_STATE_KEYS: &[&str] = &[
 pub(crate) struct Schema {
     spawned_by: bool,
     cwd: bool,
-    adopted: bool,
     namespace: bool,
     runs: bool,
     events: bool,
@@ -190,7 +189,6 @@ pub(crate) struct Schema {
 const CURRENT_SCHEMA: Schema = Schema {
     spawned_by: true,
     cwd: true,
-    adopted: true,
     namespace: true,
     runs: true,
     events: true,
@@ -365,10 +363,9 @@ impl Store {
         }
 
         let cols = format!(
-            "name, session_name, backend, task_file, log_file, created_at, {}, {}, {}, {}",
+            "name, session_name, backend, task_file, log_file, created_at, {}, {}, {}",
             if sc.spawned_by { "spawned_by" } else { "NULL" },
             if sc.cwd { "cwd" } else { "NULL" },
-            if sc.adopted { "adopted" } else { "0" },
             if sc.namespace { "namespace" } else { "''" },
         );
         t.agents = query_all(
@@ -492,7 +489,6 @@ fn read_schema(conn: &Connection) -> Result<Schema> {
     Ok(Schema {
         spawned_by: has(column, &["agents", "spawned_by"])?,
         cwd: has(column, &["agents", "cwd"])?,
-        adopted: has(column, &["agents", "adopted"])?,
         namespace: has(column, &["agents", "namespace"])?,
         runs: has(table, &["runs"])?,
         events: has(table, &["agent_events"])?,
@@ -501,16 +497,12 @@ fn read_schema(conn: &Connection) -> Result<Schema> {
     })
 }
 
-fn bool_to_int(b: bool) -> i64 {
-    if b { 1 } else { 0 }
-}
-
 /// create_agent_tx records a new agent, opens its run, and appends its
 /// spawned event.
 pub(crate) fn create_agent_tx(s: &Store, tx: &Connection, agent: &Agent) -> Result<()> {
     let created = agent.created_at.format_rfc3339();
     tx.execute(
-        &format!("INSERT INTO agents ({AGENT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"),
+        &format!("INSERT INTO agents ({AGENT_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"),
         params![
             agent.name,
             agent.session_name,
@@ -520,7 +512,6 @@ pub(crate) fn create_agent_tx(s: &Store, tx: &Connection, agent: &Agent) -> Resu
             created,
             agent.spawned_by,
             agent.cwd,
-            bool_to_int(agent.adopted),
             agent.namespace
         ],
     )
@@ -537,7 +528,7 @@ pub(crate) fn replace_agent_tx(s: &Store, tx: &Connection, agent: &Agent) -> Res
         return Err(anyhow!("no agent {} to replace", agent.name));
     }
     tx.execute(
-        "UPDATE agents SET session_name = ?, backend = ?, task_file = ?, log_file = ?, created_at = ?, spawned_by = ?, cwd = ?, adopted = ?, namespace = ? WHERE name = ?",
+        "UPDATE agents SET session_name = ?, backend = ?, task_file = ?, log_file = ?, created_at = ?, spawned_by = ?, cwd = ?, namespace = ? WHERE name = ?",
         params![
             agent.session_name,
             agent.backend,
@@ -546,7 +537,6 @@ pub(crate) fn replace_agent_tx(s: &Store, tx: &Connection, agent: &Agent) -> Res
             agent.created_at.format_rfc3339(),
             agent.spawned_by,
             agent.cwd,
-            bool_to_int(agent.adopted),
             agent.namespace,
             agent.name
         ],

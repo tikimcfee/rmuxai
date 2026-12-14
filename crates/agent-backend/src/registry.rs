@@ -74,7 +74,6 @@ pub fn new_registry() -> Registry {
     };
 
     r.register(Arc::new(namedagents::new_claude_backend()));
-    r.register(Arc::new(namedagents::new_aider_backend()));
     r.register(Arc::new(namedagents::new_agy_backend()));
     r.register(Arc::new(namedagents::new_shell_backend()));
 
@@ -86,9 +85,6 @@ pub fn new_registry() -> Registry {
                 permission_mode: cfg.permission_mode,
             },
         ))
-    });
-    r.register_factory("aider", |_cfg: ProviderConfig| {
-        Box::new(namedagents::new_aider_backend())
     });
     r.register_factory("agy", |cfg: ProviderConfig| {
         Box::new(namedagents::new_agy_backend_with_config(
@@ -204,7 +200,7 @@ mod tests {
         let err = r.get("nope").err().expect("an error");
         assert_eq!(
             format!("{err:#}"),
-            "backend \"nope\" not found (known: agy, aider, claude, shell; or define one with --backend-config <file>)"
+            "backend \"nope\" not found (known: agy, claude, shell; or define one with --backend-config <file>)"
         );
         assert!(err.downcast_ref::<ErrNotFound>().is_some());
         assert_eq!(r.get("claude").unwrap().name(), "claude");

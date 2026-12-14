@@ -23,7 +23,6 @@ dependencies = [
 name = "agent"
 version = "0.2.0"
 dependencies = [
- "agent-allowcmd",
  "agent-backend",
  "agent-base",
  "agent-buildinfo",
@@ -59,16 +58,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
-]
-
-[[package]]
-name = "agent-allowcmd"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "rustix",
- "serde_json",
- "tempfile",
 ]
 
 [[package]]
@@ -285,7 +274,6 @@ dependencies = [
 name = "agent-practice"
 version = "0.2.0"
 dependencies = [
- "agent-base",
  "agent-source",
  "anyhow",
  "chrono",
@@ -316,7 +304,6 @@ dependencies = [
 name = "agent-service"
 version = "0.2.0"
 dependencies = [
- "agent-allowcmd",
  "agent-backend",
  "agent-base",
  "agent-bus",
@@ -337,6 +324,7 @@ dependencies = [
  "libc",
  "regex",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

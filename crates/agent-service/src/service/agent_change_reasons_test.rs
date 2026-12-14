@@ -177,9 +177,7 @@ fn agent_change_reasons_from_service_operations() {
     let expected_ns = svc.agent_namespace().to_string();
     assert!(!expected_ns.is_empty());
     let stored = store.get_agent("clean-me").unwrap().unwrap();
-    let info = svc.agent_info(&stored);
-    assert_eq!(info.namespace, expected_ns);
-    assert_eq!(info.session, stored.session_name);
+    assert_eq!(svc.agent_namespace_for(&stored), expected_ns);
 
     svc.cleanup("clean-me").expect("cleanup");
     let evs = rec.take();

@@ -1,15 +1,14 @@
-//! `agent spawn --pick KIND` and `--saved NAME[@VERSION]`: the roster
-//! chooses the backend, model, effort and host (docs/ROSTER.md, "spawn
-//! --pick").
+//! `agent spawn --pick KIND`: the roster chooses the backend, model, effort
+//! and host (docs/ROSTER.md, "spawn --pick").
 use std::fmt::Write as _;
 
 use agent_roster::{HostRoster, PickOptions};
 
 use super::root::Ctx;
-use super::roster::{availability, check_saved_ref, gather_rosters};
+use super::roster::{availability, gather_rosters};
 use super::spawn::{Args, spawn_target};
 
-/// What --pick or --saved chose for spawn.
+/// What --pick chose for spawn.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Chosen {
     pub backend: String,
@@ -23,17 +22,8 @@ pub struct Chosen {
     pub said: String,
 }
 
-/// Refuses what doesn't go with --pick or --saved: each other, and the
-/// flags that would choose what they choose.
+/// Refuses the flags that would choose what --pick chooses.
 pub fn check_flags(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
-    let pick = !args.pick.trim().is_empty();
-    let saved = !args.saved.trim().is_empty();
-    if pick && saved {
-        anyhow::bail!(
-            "--pick and --saved don't go together: --pick asks the roster now, --saved replays a pick kept earlier"
-        );
-    }
-    let flag = if pick { "--pick" } else { "--saved" };
     for (set, other) in [
         (!ctx.globals.backend.is_empty(), "--backend"),
         (!ctx.globals.backend_config.is_empty(), "--backend-config"),
@@ -42,20 +32,18 @@ pub fn check_flags(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     ] {
         if set {
             anyhow::bail!(
-                "{flag} chooses the backend, model and effort, so it doesn't go with {other}: drop {other}, or drop {flag} and name them yourself"
+                "--pick chooses the backend, model and effort, so it doesn't go with {other}: drop {other}, or drop --pick and name them yourself"
             );
         }
     }
     Ok(())
 }
 
-/// Resolves --pick or --saved, or None when neither is given. The agent's
-/// name argument (NAME@HOST) or --host, if given, limits a pick to that
-/// host's roster, and must agree with a saved pick's host.
+/// Resolves --pick, or None when not given. The agent's name argument
+/// (NAME@HOST) or --host, if given, limits a pick to that host's roster.
 pub fn choose(ctx: &Ctx, args: &Args) -> anyhow::Result<Option<Chosen>> {
     let pick = args.pick.trim();
-    let saved = args.saved.trim();
-    if pick.is_empty() && saved.is_empty() {
+    if pick.is_empty() {
         return Ok(None);
     }
     check_flags(ctx, args)?;
@@ -69,12 +57,7 @@ pub fn choose(ctx: &Ctx, args: &Args) -> anyhow::Result<Option<Chosen>> {
         String::new()
     };
     let local_host = ctx.cfg().host.clone();
-    let chosen = if !pick.is_empty() {
-        choose_pick(ctx, pick, &named, &local_host)?
-    } else {
-        choose_saved(ctx, saved, &named, &local_host)?
-    };
-    Ok(Some(chosen))
+    Ok(Some(choose_pick(ctx, pick, &named, &local_host)?))
 }
 
 fn is_local(host: &str, local_host: &str) -> bool {
@@ -145,50 +128,4 @@ fn nothing_to_pick(task: &str, why: &str, read: &[HostRoster], unread: &[HostRos
         "\nAdd one with agent roster set HARNESS/MODEL[@EFFORT] --tasks {task} (or enable one with agent roster enable HARNESS/MODEL), or spawn with --backend instead of --pick."
     );
     b
-}
-
-/// --saved NAME[@VERSION]: that saved pick's harness, model, effort and
-/// host, if its entry is still available there.
-fn choose_saved(ctx: &Ctx, saved: &str, named: &str, local_host: &str) -> anyhow::Result<Chosen> {
-    let c = check_saved_ref(ctx, saved)?;
-    let p = &c.pick;
-    let key = agent_roster::Key::new(&p.harness, &p.model, &p.effort).to_string();
-    let remote = !is_local(&p.host, local_host);
-    if !named.is_empty() && !named.eq_ignore_ascii_case(&p.host) {
-        anyhow::bail!(
-            "saved pick {}@{} runs {key} on {}, but the agent is named for {named}: drop the host, or use --pick {} to pick for {named}",
-            p.name,
-            p.version,
-            p.host,
-            p.task
-        );
-    }
-    if c.available == Some(false) {
-        anyhow::bail!(
-            "saved pick {}@{} runs {key} on {}, which is {} now: agent roster pick --task {} picks again (or --pick {} here)",
-            p.name,
-            p.version,
-            p.host,
-            c.status,
-            p.task,
-            p.task
-        );
-    }
-    let mut said = format!("Spawning saved pick {}@{}: {key}", p.name, p.version);
-    if remote {
-        let _ = write!(said, " on {}", p.host);
-    }
-    let _ = write!(said, ", picked for {}", p.task);
-    if !p.why.is_empty() {
-        let _ = write!(said, " ({})", p.why);
-    }
-    let _ = writeln!(said, "; its entry is {}.", c.status);
-    Ok(Chosen {
-        backend: p.harness.clone(),
-        model: p.model.clone(),
-        effort: p.effort.clone(),
-        host: p.host.clone(),
-        remote,
-        said,
-    })
 }

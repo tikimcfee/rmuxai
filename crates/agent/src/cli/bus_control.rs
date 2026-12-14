@@ -42,12 +42,12 @@ use agent_base::util::sanitize_terminal;
 use agent_bus::{
     CONNECTED_DROPPED, CONNECTED_START, CancelFn, ClientFocus, Conn, Context, DEFAULT_RPC_TIMEOUT,
     FLEET_TIMEOUT, FunnelEvent, FunnelFanout, FunnelGuard, HostVersionState, LocalSlotGuard,
-    OP_CAPTURE, OP_FLEET, OP_INDEX, OP_LIST, OP_LOGS, OP_MANAGE, OP_ROSTER, OP_STATE, OP_STATUS,
-    OP_STREAM, OP_TASKS, RpcClient, RpcServer, SubscribeKey, canonical_host, decode_kinded_event,
-    host_of_key, kinded_event_host, load_peers, publish_client_focus, subject_alive,
-    subject_all_status, subject_changed, subject_client_focus, subject_focus, subject_lifecycle,
-    subject_message, subject_session, task_store_hosts_ctx, validate_bot, validate_client,
-    validate_host, validate_terminal,
+    OP_CAPTURE, OP_FLEET, OP_INDEX, OP_LOGS, OP_MANAGE, OP_ROSTER, OP_STATE, OP_STATUS, OP_STREAM,
+    OP_TASKS, RpcClient, RpcServer, SubscribeKey, canonical_host, decode_kinded_event, host_of_key,
+    kinded_event_host, load_peers, publish_client_focus, subject_alive, subject_all_status,
+    subject_changed, subject_client_focus, subject_focus, subject_lifecycle, subject_message,
+    subject_session, task_store_hosts_ctx, validate_bot, validate_client, validate_host,
+    validate_terminal,
 };
 use agent_service::AgentService;
 use agent_store::Store;
@@ -56,9 +56,9 @@ use agent_wire::{
     CONTROL_EV_CLOSING, ControlClosingEvent, ControlEvent, ControlHelloData, ControlHostResult,
     ControlOp, ControlRequest, ControlResponse, DEFAULT_VIEW_SESSIONS,
     DEFAULT_VIEW_USAGE_BUDGET_MS, KindedEvent, ManageBackupRequest, ManagePruneRequest,
-    ManageTrackRequest, ManageUntrackRequest, ManageViewRequest, OP_FRICTION_RESOLVE,
-    OP_MANAGE_BACKUP, OP_MANAGE_PRUNE, OP_MANAGE_TRACK, OP_MANAGE_UNTRACK, OP_OUTBOX_APPENDED,
-    OP_SPAWN, OP_VIEW, SpawnRequest, SpawnResponse,
+    ManageTrackRequest, ManageUntrackRequest, ManageViewRequest, OP_MANAGE_BACKUP, OP_MANAGE_PRUNE,
+    OP_MANAGE_TRACK, OP_MANAGE_UNTRACK, OP_OUTBOX_APPENDED, OP_SPAWN, OP_VIEW, SpawnRequest,
+    SpawnResponse,
 };
 
 #[cfg(target_os = "macos")]
@@ -70,7 +70,7 @@ use super::bus_sock::{
     try_flock_nonblocking, wait_for_contended_lock, wake_fd,
 };
 use super::root::CtxShare;
-use super::watch::nonblocking_pipe;
+use super::signals::nonblocking_pipe;
 
 /// Socket filename inside `<data dir>/bus/` served by `agent bus run`.
 pub(crate) const BUS_CONTROL_SOCKET_FILE: &str = "control.sock";
@@ -119,7 +119,7 @@ const MAX_ALL_FANOUT_PARALLELISM: usize = 8;
 
 /// Read-only bus RPC ops allowed with `target: "all"` fan-out.
 pub(crate) const CONTROL_ALL_TARGET_OPS: &[&str] = &[
-    OP_MANAGE, OP_FLEET, OP_LIST, OP_STATUS, OP_ROSTER, OP_STATE, OP_LOGS, OP_CAPTURE, OP_INDEX,
+    OP_MANAGE, OP_FLEET, OP_STATUS, OP_ROSTER, OP_STATE, OP_LOGS, OP_CAPTURE, OP_INDEX,
 ];
 
 /// Local-only `control.sock` RPC ops that execute strictly in-process on this
@@ -131,7 +131,6 @@ pub(crate) const LOCAL_ONLY_OPS: &[&str] = &[
     OP_MANAGE_PRUNE,
     OP_MANAGE_TRACK,
     OP_MANAGE_UNTRACK,
-    OP_FRICTION_RESOLVE,
     OP_OUTBOX_APPENDED,
 ];
 
@@ -3483,16 +3482,6 @@ fn dispatch_local_only_response(
             data: None,
         };
     }
-    if rpc == OP_FRICTION_RESOLVE {
-        return ControlResponse {
-            id,
-            ok: false,
-            bus_instance,
-            host_ver,
-            error: super::friction::FRICTION_MOVED_REFUSAL.to_string(),
-            data: None,
-        };
-    }
     let Some(share) = shared.ctx_share.as_ref() else {
         return ControlResponse {
             id,
@@ -3612,11 +3601,7 @@ fn open_dedicated_store(
 
 fn decode_control_view_request(payload_bytes: &[u8]) -> Result<ManageViewRequest, String> {
     if payload_bytes.is_empty() {
-        // Match `{}` wire decoding: an omitted payload is a pre-v3 caller
-        // (`schema = 0`), not a v3 default, so the view gate refuses cleanly.
-        let mut req = ManageViewRequest::default();
-        req.manage.schema = 0;
-        Ok(req)
+        Ok(ManageViewRequest::default())
     } else {
         serde_json::from_slice(payload_bytes)
             .map_err(|e| format!("malformed {OP_VIEW} request: {e}"))
@@ -3639,18 +3624,12 @@ fn run_local_only_op(
             let mut req = decode_control_view_request(payload_bytes)?;
             // Bound omitted `sessions` and `usage_budget_ms` on the control.sock
             // `view` op so replies stay well under `MAX_CONTROL_RESP_LINE` and
-            // cannot stall bus shutdown (CLI `agent manage view` keeps its own
-            // unbounded local defaults).
+            // cannot stall bus shutdown.
             if req.manage.sessions <= 0 {
                 req.manage.sessions = DEFAULT_VIEW_SESSIONS;
             }
             if req.manage.usage_budget_ms <= 0 {
-                let configured = qctx.cfg().manage.usage_budget_ms().unwrap_or(0);
-                req.manage.usage_budget_ms = if configured > 0 {
-                    configured.min(DEFAULT_VIEW_USAGE_BUDGET_MS)
-                } else {
-                    DEFAULT_VIEW_USAGE_BUDGET_MS
-                };
+                req.manage.usage_budget_ms = DEFAULT_VIEW_USAGE_BUDGET_MS;
             }
             let live_bus = super::manage::LiveViewBus {
                 nc: &shared.nc,
@@ -3983,10 +3962,9 @@ mod tests {
     use agent_bus::{
         AGENT_CHANGE_SPAWNED, ALL_OPS, AgentChangeEvent, CHANGED_FRICTION, Caller, CaptureRequest,
         CaptureResponse, ChangedEvent, CleanupRequest, CleanupResponse, Daemon, DaemonConfig,
-        DeliverResponse, FleetHost, FleetRequest, FocusEvent, FrictionRequest, FrictionResponse,
-        Handler, HostVersionFunnel, KeysRequest, LINE_MESSAGE, ListRequest, ListResponse,
-        LogsRequest, LogsResponse, MESSAGE_TYPED, MessageLine, OP_FLEET, OP_LIST, OP_MANAGE,
-        OP_STATUS, OP_TASKS, RespondRequest, ResumeRequest, ResumeResponse, SendRequest,
+        DeliverResponse, FleetHost, FleetRequest, FocusEvent, Handler, HostVersionFunnel,
+        KeysRequest, LINE_MESSAGE, LogsRequest, LogsResponse, MESSAGE_TYPED, MessageLine, OP_FLEET,
+        OP_MANAGE, OP_STATUS, OP_TASKS, RespondRequest, ResumeRequest, ResumeResponse, SendRequest,
         SendResponse, SessionEvent, SpawnRequest, SpawnResponse, StatusEvent, StatusRequest,
         StatusResponse, TaskAction, TaskReply, TaskRequest, TaskStoreInfo, TaskWhereReply,
         VIA_LOCAL, connect_local, init_identity, installed_busd, publish_agent_change,
@@ -4034,30 +4012,14 @@ mod tests {
         held_task_id: String,
         manage_calls: AtomicUsize,
         last_manage_req: Mutex<Option<agent_wire::ManageRequest>>,
-        friction_resolves: AtomicUsize,
         last_caller: Mutex<Option<Caller>>,
         last_deadline: Mutex<Option<std::time::Instant>>,
     }
 
     impl Handler for TestRpcHandler {
-        fn list(&self, ctx: &Context, _req: ListRequest) -> anyhow::Result<ListResponse> {
-            *self.last_caller.lock().unwrap() = ctx.caller().cloned();
-            *self.last_deadline.lock().unwrap() = ctx.deadline();
-            Ok(ListResponse {
-                agents: vec![agent_bus::AgentInfo {
-                    name: if self.dirty_reply {
-                        format!("worker\x1b]0;pwn\x07-{}", self.host)
-                    } else {
-                        format!("worker-{}", self.host)
-                    },
-                    ..Default::default()
-                }],
-                ..Default::default()
-            })
-        }
-
         fn status(&self, ctx: &Context, _req: StatusRequest) -> anyhow::Result<StatusResponse> {
             *self.last_caller.lock().unwrap() = ctx.caller().cloned();
+            *self.last_deadline.lock().unwrap() = ctx.deadline();
             Ok(StatusResponse {
                 status: if self.dirty_reply {
                     "idle\x1b[31m".into()
@@ -4077,13 +4039,13 @@ mod tests {
             Ok(CaptureResponse::default())
         }
 
-        fn send(&self, ctx: &Context, req: SendRequest) -> anyhow::Result<Option<SendResponse>> {
+        fn send(&self, ctx: &Context, req: SendRequest) -> anyhow::Result<SendResponse> {
             *self.last_caller.lock().unwrap() = ctx.caller().cloned();
-            Ok(Some(SendResponse {
+            Ok(SendResponse {
                 status: "typed".into(),
                 detail: req.message,
                 ..Default::default()
-            }))
+            })
         }
 
         fn respond(&self, _: &Context, _: RespondRequest) -> anyhow::Result<()> {
@@ -4099,31 +4061,6 @@ mod tests {
         }
 
         fn spawn(&self, _: &Context, _: SpawnRequest) -> anyhow::Result<SpawnResponse> {
-            anyhow::bail!("unused")
-        }
-
-        fn friction(
-            &self,
-            ctx: &Context,
-            req: FrictionRequest,
-        ) -> anyhow::Result<FrictionResponse> {
-            *self.last_caller.lock().unwrap() = ctx.caller().cloned();
-            if req.action == agent_bus::FRICTION_RESOLVE {
-                self.friction_resolves.fetch_add(1, Ordering::SeqCst);
-                return Ok(FrictionResponse {
-                    resolved: true,
-                    entries: vec![agent_bus::FrictionEntry {
-                        id: req.id,
-                        uid: req.uid,
-                        host: self.host.clone(),
-                        status: req.status,
-                        resolution: req.note,
-                        resolved_by: req.by,
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                });
-            }
             anyhow::bail!("unused")
         }
 
@@ -4185,8 +4122,6 @@ mod tests {
                 TaskAction::Info => Ok(TaskReply::Info(TaskStoreInfo {
                     store_host: self.host.clone(),
                     prefixes: vec![self.task_prefix.clone()],
-                    schema_version: agent_bus::TASK_SCHEMA_VERSION,
-                    ..Default::default()
                 })),
                 TaskAction::List(_) => Ok(TaskReply::Items(vec![agent_bus::TaskItem {
                     id: self.held_task_id.clone(),
@@ -4213,7 +4148,6 @@ mod tests {
                 _ => Ok(TaskReply::Info(TaskStoreInfo {
                     store_host: self.host.clone(),
                     prefixes: vec![self.task_prefix.clone()],
-                    ..Default::default()
                 })),
             }
         }
@@ -4270,7 +4204,6 @@ mod tests {
                 held_task_id: format!("{host}-t1"),
                 manage_calls: AtomicUsize::new(0),
                 last_manage_req: Mutex::new(None),
-                friction_resolves: AtomicUsize::new(0),
                 last_caller: Mutex::new(None),
                 last_deadline: Mutex::new(None),
             };
@@ -4426,7 +4359,7 @@ mod tests {
         // Event-driven wait for laptop's RPC queryable & alive token to reach hub.
         hub.nc
             .wait_queryable(
-                &agent_bus::subject_rpc_from("laptop", OP_LIST, "hub"),
+                &agent_bus::subject_rpc_from("laptop", OP_FLEET, "hub"),
                 TEST_TIMEOUT,
             )
             .expect("laptop queryable on hub");
@@ -4514,7 +4447,6 @@ mod tests {
                 "events_unsubscribe",
                 "transcript_tail",
                 "transcript_session",
-                "practice",
                 "roster",
             ]
         );
@@ -4741,35 +4673,35 @@ mod tests {
         //    preserving per-host errors, leaving envelope unstamped, and giving the
         //    local leg an op-matched deadline.
         *hub.handler.last_deadline.lock().unwrap() = None;
-        let before_all_list = std::time::Instant::now();
+        let before_all_status = std::time::Instant::now();
         send_req(
             &mut w,
             &ControlRequest {
                 id: 7,
                 op: ControlOp::Rpc {
                     target: "all".into(),
-                    rpc: OP_LIST.into(),
-                    payload: None,
+                    rpc: OP_STATUS.into(),
+                    payload: Some(serde_json::json!({"agent": "w"})),
                 },
             },
         );
-        let resp = read_response(&mut r, "target all list");
+        let resp = read_response(&mut r, "target all status");
         assert!(resp.ok, "{resp:?}");
         assert!(
             resp.bus_instance.is_empty() && resp.host_ver == 0,
             "target:all envelope must be unstamped: {resp:?}"
         );
-        let list_deadline = hub
+        let status_deadline = hub
             .handler
             .last_deadline
             .lock()
             .unwrap()
             .expect("local leg of target:all must receive a deadline");
         assert!(
-            list_deadline >= before_all_list
-                && list_deadline
+            status_deadline >= before_all_status
+                && status_deadline
                     <= std::time::Instant::now() + DEFAULT_RPC_TIMEOUT + Duration::from_secs(1),
-            "unexpected local list deadline: {list_deadline:?}"
+            "unexpected local status deadline: {status_deadline:?}"
         );
         let map: BTreeMap<String, ControlHostResult> =
             serde_json::from_str(resp.data.unwrap().get()).unwrap();
@@ -4782,7 +4714,7 @@ mod tests {
                 .unwrap()
                 .get()
                 .contains('\x1b'),
-            "remote list in target:all must be sanitized"
+            "remote status in target:all must be sanitized"
         );
         assert!(
             !map["offline"].ok && !map["offline"].error.is_empty(),
@@ -4827,7 +4759,7 @@ mod tests {
                 id: 72,
                 op: ControlOp::Rpc {
                     target: "tasks".into(),
-                    rpc: OP_LIST.into(),
+                    rpc: OP_FLEET.into(),
                     payload: None,
                 },
             },
@@ -5812,7 +5744,7 @@ mod tests {
                     id: 2,
                     op: ControlOp::Rpc {
                         target: String::new(),
-                        rpc: OP_LIST.into(),
+                        rpc: OP_FLEET.into(),
                         payload: None,
                     },
                 })
@@ -6319,7 +6251,7 @@ mod tests {
                         id,
                         op: ControlOp::Rpc {
                             target: String::new(),
-                            rpc: OP_LIST.into(),
+                            rpc: OP_FLEET.into(),
                             payload: None,
                         },
                     }
@@ -6462,7 +6394,7 @@ mod tests {
                 id: 1,
                 op: ControlOp::Rpc {
                     target: "all".into(),
-                    rpc: OP_LIST.into(),
+                    rpc: OP_FLEET.into(),
                     payload: None,
                 },
             },
@@ -6826,7 +6758,6 @@ mod tests {
         assert!(!offline_hv.reachable && !offline_hv.error.is_empty());
         assert_eq!(view.tasks_host, "hub");
         assert!(view.tasks_error.is_empty(), "{}", view.tasks_error);
-        assert!(view.decisions_error.is_empty(), "{}", view.decisions_error);
         assert!(view.tasks.iter().any(|t| t.id == task_id));
 
         // 2. Per-host re-read (`hosts: ["laptop"]`, `only: [Agents]`) covers Effect::ReadHosts.
@@ -7028,8 +6959,7 @@ mod tests {
                     target: String::new(),
                     rpc: OP_VIEW.into(),
                     payload: Some(serde_json::json!({
-                        "only": ["tasks", "decisions"],
-                        "schema": agent_wire::TASK_CLIENT_SCHEMA,
+                        "only": ["tasks"],
                     })),
                 },
             },
@@ -7039,7 +6969,6 @@ mod tests {
         let view: agent_wire::ManageView = serde_json::from_str(resp.data.unwrap().get()).unwrap();
         assert!(view.tasks_host.is_empty());
         assert!(!view.tasks_error.is_empty(), "expected tasks_error");
-        assert_eq!(view.decisions_error, "decisions were removed in schema v3");
 
         // Now advertise serves/tasks on hub, and wait deterministically on leaf's
         // liveliness subscription before calling view.
@@ -7074,7 +7003,6 @@ mod tests {
                     rpc: OP_VIEW.into(),
                     payload: Some(serde_json::json!({
                         "only": ["agents", "tasks"],
-                        "schema": agent_wire::TASK_CLIENT_SCHEMA,
                     })),
                 },
             },
@@ -7085,7 +7013,6 @@ mod tests {
         assert_eq!(view.host, "laptop");
         assert_eq!(view.tasks_host, "hub");
         assert!(view.tasks_error.is_empty(), "{}", view.tasks_error);
-        assert!(view.decisions_error.is_empty(), "{}", view.decisions_error);
         assert!(view.tasks.iter().any(|t| t.id == "hub-t1"));
 
         // Subsequent remote RPC over the same control server MUST still succeed,
@@ -7096,7 +7023,7 @@ mod tests {
                 id: 3,
                 op: ControlOp::Rpc {
                     target: "hub".into(),
-                    rpc: OP_LIST.into(),
+                    rpc: OP_FLEET.into(),
                     payload: None,
                 },
             },
@@ -7238,14 +7165,14 @@ mod tests {
             assert!(slot_err.contains("busy"), "{slot_err}");
             let dispatch_err = node
                 .rpc
-                .dispatch_local(&Context::background(), OP_LIST, b"{}")
+                .dispatch_local(&Context::background(), OP_FLEET, b"{}")
                 .unwrap_err();
             assert!(dispatch_err.contains("busy"), "{dispatch_err}");
             drop(guards);
             // After releasing guards, local dispatch succeeds again.
             assert!(
                 node.rpc
-                    .dispatch_local(&Context::background(), OP_LIST, b"{}")
+                    .dispatch_local(&Context::background(), OP_FLEET, b"{}")
                     .is_ok()
             );
         }
@@ -7918,41 +7845,6 @@ mod tests {
     }
 
     #[test]
-    fn control_sock_friction_resolve_is_refused_with_moved_message() {
-        let busd = require_busd();
-        let node = ControlTestNode::start_single("hub", busd);
-
-        let sock_path = control_socket_path(&node.bus_dir);
-        let lock_path = control_lock_path(&node.bus_dir);
-        let mut cfg = node.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES);
-        cfg.ctx_share = Some(node_ctx_share(&node));
-        let mut srv = ControlServer::start_with_lock(&sock_path, Some(&lock_path), cfg).unwrap();
-
-        let (mut w, mut r) = connect_client(&sock_path);
-        send_req(
-            &mut w,
-            &ControlRequest {
-                id: 1,
-                op: ControlOp::Rpc {
-                    target: String::new(),
-                    rpc: OP_FRICTION_RESOLVE.into(),
-                    payload: Some(serde_json::json!({
-                        "id": 1,
-                        "note": "fixed",
-                    })),
-                },
-            },
-        );
-        let resp = read_response(&mut r, "friction_resolve refusal");
-        assert!(!resp.ok, "{resp:?}");
-        assert_eq!(resp.error, super::super::friction::FRICTION_MOVED_REFUSAL);
-
-        drop(w);
-        drop(r);
-        srv.stop();
-    }
-
-    #[test]
     fn control_sock_manage_backup_uses_dedicated_store_while_serving_concurrent_reads() {
         let busd = require_busd();
         let node = ControlTestNode::start_single("hub", busd);
@@ -7999,20 +7891,20 @@ mod tests {
             .expect("backup must reach Store::backup_to barrier");
 
         // While backup is parked holding its connection mutex, client B must
-        // still be served both `list` and `view` on the bus's main Store.
+        // still be served both `fleet` and `view` on the bus's main Store.
         send_req(
             &mut cw,
             &ControlRequest {
                 id: 2,
                 op: ControlOp::Rpc {
                     target: String::new(),
-                    rpc: OP_LIST.into(),
+                    rpc: OP_FLEET.into(),
                     payload: Some(serde_json::json!({})),
                 },
             },
         );
-        let list_resp = read_response(&mut cr, "concurrent list during backup");
-        assert!(list_resp.ok, "{list_resp:?}");
+        let fleet_resp = read_response(&mut cr, "concurrent fleet during backup");
+        assert!(fleet_resp.ok, "{fleet_resp:?}");
 
         send_req(
             &mut cw,
@@ -8148,9 +8040,9 @@ mod tests {
         assert!(unsub2.ok, "{unsub2:?}");
 
         // Publish a changed event and wait deterministically on HostVersionState
-        // until the funnel has processed it, then run a synchronous OP_LIST RPC
+        // until the funnel has processed it, then run a synchronous OP_FLEET RPC
         // barrier on the same connection: the very next frame on the socket MUST
-        // be the OP_LIST reply, with zero bus event frames delivered.
+        // be the OP_FLEET reply, with zero bus event frames delivered.
         let target_ver = node.host_ver.host_ver() + 1;
         publish_changed(
             &node.nc,
@@ -8172,7 +8064,7 @@ mod tests {
                 id: 5,
                 op: ControlOp::Rpc {
                     target: String::new(),
-                    rpc: OP_LIST.into(),
+                    rpc: OP_FLEET.into(),
                     payload: Some(serde_json::json!({})),
                 },
             },
@@ -8181,10 +8073,10 @@ mod tests {
         assert_eq!(
             next_frame.get("id").and_then(|v| v.as_u64()),
             Some(5),
-            "expected OP_LIST reply with zero events delivered after unsubscribe, got: {next_frame}"
+            "expected OP_FLEET reply with zero events delivered after unsubscribe, got: {next_frame}"
         );
-        let list_resp: ControlResponse = serde_json::from_value(next_frame).unwrap();
-        assert!(list_resp.ok, "{list_resp:?}");
+        let fleet_resp: ControlResponse = serde_json::from_value(next_frame).unwrap();
+        assert!(fleet_resp.ok, "{fleet_resp:?}");
 
         // 4. Re-subscribe on the SAME connection -> receives connected(start)
         //    and subsequent live events again.
@@ -8447,15 +8339,5 @@ mod tests {
         rpc.stop();
         drop(shared);
         drop(remote_hub);
-    }
-
-    #[test]
-    fn empty_control_view_payload_decodes_as_pre_v3_schema_zero() {
-        let empty = decode_control_view_request(b"").unwrap();
-        assert_eq!(empty.manage.schema, 0);
-        let obj = decode_control_view_request(b"{}").unwrap();
-        assert_eq!(obj.manage.schema, 0);
-        let v3 = decode_control_view_request(br#"{"schema":3}"#).unwrap();
-        assert_eq!(v3.manage.schema, 3);
     }
 }

@@ -1,7 +1,7 @@
 //! Integration tests for Practice Store wiring inside `agent-service`:
 //! - `PreToolUse` shell guardrails for interactive Claude, spawned Claude,
 //!   and spawned `agy` sessions.
-//! - Multi-harness launch: `aider` (`--read`), `GenericBackend` (`instructions_flag`),
+//! - Multi-harness launch: `agy` (`--instructions`), `GenericBackend` (`instructions_flag`),
 //!   and `instructions.md` deduplication vs inline fallback + `--role` injection.
 //! - Single-authority `practice_ver` / `cli_version` recording & staleness detection.
 
@@ -10,16 +10,12 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use agent_allowcmd::Checker;
 use agent_backend::{GenericConfig, Registry, new_generic_backend};
 use agent_base::config::Config;
 use agent_practice::materialize::{ApplyOptions, apply};
 use agent_practice::snapshot::{load_active, publish};
-use agent_service::{
-    AGENT_SAFE_COMMANDS, AgentService, Context, STATE_KEY_PRACTICE_VER, STATE_KEY_ROLE,
-    SpawnOptions,
-};
-use agent_store::{Agent, Store, Time};
+use agent_service::{AgentService, Context, STATE_KEY_PRACTICE_VER, STATE_KEY_ROLE, SpawnOptions};
+use agent_store::{Store, Time};
 use agent_termd::{Ops, Session};
 use tempfile::TempDir;
 
@@ -120,7 +116,7 @@ store_id = "svc-test"
         root,
         "rules/10-core.md",
         &format!(
-            "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy, aider, shell]\npriority: 10\n---\n\n# Core\n{rule_line}\n"
+            "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy, shell]\npriority: 10\n---\n\n# Core\n{rule_line}\n"
         ),
     );
     write_file(
@@ -183,7 +179,7 @@ fn spawn_records_practice_ver_dedups_when_applied_and_detects_staleness() {
             &Context::background(),
             SpawnOptions {
                 name: "badrole".into(),
-                backend: "aider".into(),
+                backend: "agy".into(),
                 role: "nonexistent".into(),
                 ..Default::default()
             },
@@ -194,13 +190,13 @@ fn spawn_records_practice_ver_dedups_when_applied_and_detects_staleness() {
         "unexpected error: {err:#}"
     );
 
-    // Spawn aider (unapplied) -> rules inlined into instructions.md and passed via `--read`.
-    let aider = svc
+    // Spawn agy (unapplied) -> rules inlined into instructions.md.
+    let agy_unapplied = svc
         .spawn(
             &Context::background(),
             SpawnOptions {
                 name: "aid".into(),
-                backend: "aider".into(),
+                backend: "agy".into(),
                 role: "reviewer".into(),
                 ..Default::default()
             },
@@ -208,7 +204,7 @@ fn spawn_records_practice_ver_dedups_when_applied_and_detects_staleness() {
         .unwrap();
     assert_eq!(
         store
-            .get_state(&aider.name, STATE_KEY_PRACTICE_VER)
+            .get_state(&agy_unapplied.name, STATE_KEY_PRACTICE_VER)
             .unwrap()
             .unwrap()
             .value,
@@ -216,18 +212,13 @@ fn spawn_records_practice_ver_dedups_when_applied_and_detects_staleness() {
     );
     assert_eq!(
         store
-            .get_state(&aider.name, STATE_KEY_ROLE)
+            .get_state(&agy_unapplied.name, STATE_KEY_ROLE)
             .unwrap()
             .unwrap()
             .value,
         "reviewer"
     );
 
-    let launch_sh = fs::read_to_string(data.join("agents/aid/launch.sh")).unwrap();
-    assert!(
-        launch_sh.contains("--read "),
-        "aider launch should use --read: {launch_sh}"
-    );
     let inst = fs::read_to_string(data.join("agents/aid/instructions.md")).unwrap();
     assert!(inst.contains("Rule alpha v1."));
     assert!(inst.contains("## Role: reviewer"));
@@ -340,22 +331,10 @@ fn spawn_records_practice_ver_dedups_when_applied_and_detects_staleness() {
     let gy2_st = svc.agent_staleness(&drifted_agy, false);
     assert_eq!(gy2_st.practice_ver, 1);
     assert!(gy2_st.practice_stale);
-
-    // Adopted pre-practice agents are not nagged as stale forever.
-    let adopted = Agent {
-        name: "legacy".into(),
-        session_name: "agent-legacy".into(),
-        backend: "claude".into(),
-        adopted: true,
-        created_at: Time::now(),
-        ..Default::default()
-    };
-    store.create_agent(&adopted).unwrap();
-    assert!(!svc.agent_staleness(&adopted, false).practice_stale);
 }
 
 #[test]
-fn inline_practice_and_aider_repo_rules_stay_within_briefing_budget() {
+fn inline_practice_stays_within_briefing_budget() {
     let tmp = TempDir::new().unwrap();
     let data = tmp.path().join("data");
     let home = tmp.path().join("home");
@@ -392,70 +371,35 @@ fn inline_practice_and_aider_repo_rules_stay_within_briefing_budget() {
     let (mut svc, _store) = make_service(&data, Arc::clone(&ops), Registry::new());
     svc.set_home_override(home);
 
-    for (name, backend) in [("big-agy", "agy"), ("big-aider", "aider")] {
-        svc.spawn(
-            &Context::background(),
-            SpawnOptions {
-                name: name.into(),
-                backend: backend.into(),
-                cwd: repo.to_string_lossy().into_owned(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let inst = fs::read_to_string(data.join(format!("agents/{name}/instructions.md"))).unwrap();
-        assert!(
-            inst.len() <= 22_000,
-            "{backend} briefing exceeded MAX_BRIEFING_BYTES (22000): {} B",
-            inst.len()
-        );
-        assert!(
-            inst.contains("# Coordinating agents with `agent`"),
-            "{backend} briefing lost agent skill text"
-        );
-        assert!(
-            inst.contains("Machine note entry 00"),
-            "{backend} briefing starved machine note"
-        );
-        assert!(
-            inst.contains("practice rules truncated to fit briefing budget"),
-            "{backend} briefing should point to full practice rules when truncated"
-        );
-    }
-}
-
-#[test]
-fn safe_commands_allow_practice_status_only() {
-    let mut checker = Checker::new("/usr/local/bin/agent", AGENT_SAFE_COMMANDS);
-    // Use real existing path for canonicalization check by creating a temp executable.
-    let tmp = TempDir::new().unwrap();
-    let fake_bin = tmp.path().join("agent");
-    fs::write(&fake_bin, "#!/bin/sh\n").unwrap();
-    checker.program = fake_bin.to_string_lossy().into_owned();
-    let bin = fake_bin.to_string_lossy().into_owned();
-
+    let (name, backend) = ("big-agy", "agy");
+    svc.spawn(
+        &Context::background(),
+        SpawnOptions {
+            name: name.into(),
+            backend: backend.into(),
+            cwd: repo.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let inst = fs::read_to_string(data.join(format!("agents/{name}/instructions.md"))).unwrap();
     assert!(
-        checker
-            .check(&format!("{bin} practice status"), "/")
-            .is_ok()
+        inst.len() <= 22_000,
+        "{backend} briefing exceeded MAX_BRIEFING_BYTES (22000): {} B",
+        inst.len()
     );
     assert!(
-        checker
-            .check(&format!("{bin} practice status --json"), "/")
-            .is_ok()
+        inst.contains("# Coordinating agents with `agent`"),
+        "{backend} briefing lost agent skill text"
     );
-    for prompted in [
-        format!("{bin} practice check"),
-        format!("{bin} practice render --harness claude"),
-        format!("{bin} practice publish"),
-        format!("{bin} practice apply"),
-        format!("{bin} practice set-source /tmp/p"),
-    ] {
-        assert!(
-            checker.check(&prompted, "/").is_err(),
-            "should prompt: {prompted}"
-        );
-    }
+    assert!(
+        inst.contains("Machine note entry 00"),
+        "{backend} briefing starved machine note"
+    );
+    assert!(
+        inst.contains("practice rules truncated to fit briefing budget"),
+        "{backend} briefing should point to full practice rules when truncated"
+    );
 }
 
 #[test]
@@ -465,9 +409,9 @@ fn no_active_practice_changes_nothing_on_spawn_hooks_or_staleness() {
     let ops = Arc::new(FakeOps::default());
     let (svc, store) = make_service(&data, Arc::clone(&ops), Registry::new());
 
-    // Spawning agy and aider without any published practice store must write
+    // Spawning agy and shell without any published practice store must write
     // no practice directory, no practice/cli state keys, no RMUXAI_PRACTICE_*
-    // env vars, no `--read` on aider, and keep the built-in How-to-work block.
+    // env vars, and keep the built-in How-to-work block.
     let agy_agent = svc
         .spawn(
             &Context::background(),
@@ -478,12 +422,12 @@ fn no_active_practice_changes_nothing_on_spawn_hooks_or_staleness() {
             },
         )
         .unwrap();
-    let aider_agent = svc
+    let shell_agent = svc
         .spawn(
             &Context::background(),
             SpawnOptions {
-                name: "plain-aider".into(),
-                backend: "aider".into(),
+                name: "plain-shell".into(),
+                backend: "shell".into(),
                 ..Default::default()
             },
         )
@@ -493,7 +437,7 @@ fn no_active_practice_changes_nothing_on_spawn_hooks_or_staleness() {
         !data.join("practice").exists(),
         "no practice dir should be created before set-source/publish"
     );
-    for name in ["plain-agy", "plain-aider"] {
+    for name in ["plain-agy", "plain-shell"] {
         assert!(
             store
                 .get_state(name, STATE_KEY_PRACTICE_VER)
@@ -517,20 +461,14 @@ fn no_active_practice_changes_nothing_on_spawn_hooks_or_staleness() {
     assert!(agy_inst.contains("## How to work here"));
     assert!(!agy_inst.contains("Practice snapshot:"));
 
-    let aider_launch = fs::read_to_string(data.join("agents/plain-aider/launch.sh")).unwrap();
-    assert!(
-        !aider_launch.contains("--read"),
-        "aider should remain unchanged without active practice: {aider_launch}"
-    );
-
     // No staleness flags and no cli-versions cache created on read paths.
     let st = svc.agent_staleness(&agy_agent, false);
     assert_eq!(st.practice_ver, 0);
     assert!(!st.practice_stale);
     assert!(st.cli_version.is_empty());
     assert!(!st.cli_stale);
-    let st_aider = svc.agent_staleness(&aider_agent, false);
-    assert!(!st_aider.practice_stale && !st_aider.cli_stale);
+    let st_shell = svc.agent_staleness(&shell_agent, false);
+    assert!(!st_shell.practice_stale && !st_shell.cli_stale);
     assert!(!data.join("practice").exists());
 
     // PreToolUse hooks do nothing without an active practice snapshot.

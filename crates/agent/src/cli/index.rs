@@ -1068,8 +1068,7 @@ pub(crate) fn work_source<'a>(
     Ok(Some(WorkSource::Hub))
 }
 
-/// A stored item as the work corpus reads it, with its human notes and its
-/// import note's fields (`legacy_uid`, `cwd`).
+/// A stored item as the work corpus reads it, with its human notes and `cwd`.
 fn work_item_from_row(
     r: agent_store::task_items::TaskItemRow,
     notes: &[agent_store::task_items::TaskNoteRow],
@@ -1097,7 +1096,6 @@ fn work_item_from_row(
         error: super::friction::parse_attached_command(&r.error_signature)
             .map(|c| c.error)
             .unwrap_or_else(|| r.error_signature.clone()),
-        legacy_uid: meta_str("legacy_uid"),
         cwd: meta_str("cwd"),
         notes: notes
             .iter()
@@ -1125,7 +1123,6 @@ fn work_item_from_row(
         body,
         resolution: r.resolution,
         landed_rev: r.landed_rev,
-        legacy_ref: r.legacy_ref,
         created_by: r.created_by,
         created_at: r.created_at.to_string(),
         version: r.version,
@@ -1166,7 +1163,6 @@ fn work_item_from_wire(item: agent_bus::TaskItem) -> agent_index::pg::side::Work
         body,
         resolution: item.resolution,
         landed_rev: item.landed_rev,
-        legacy_ref: item.legacy_ref,
         created_by: item.created_by,
         version: item.version,
         ..Default::default()

@@ -310,7 +310,7 @@ fn format_caps_each_group_and_names_read_commands() {
     assert!(out.starts_with("\n## leads\n\n"), "{out}");
     for want in [
         "### departed agents",
-        "(+2 more) names `old-0` (not live; live in project: `live-lead`) — `agent list`",
+        "(+2 more) names `old-0` (not live; live in project: `live-lead`) — `agent fleet`",
         "(2 more departed-agent leads — `agent dream claims`)",
         "### build and bundle ids",
         "says `pkg-0-1`; `manifest.txt:10` pins `pkg-0-5` — `git -C /home/user/app grep -n pkg-0- HEAD -- ':!*.md'`",

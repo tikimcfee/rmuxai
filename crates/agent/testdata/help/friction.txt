@@ -15,9 +15,7 @@ command from the past 15 minutes; --no-command skips it. When the hub task
 store is unreachable, add and +1 (without --if-version) queue locally and
 drain when the hub is back ("agent task outbox").
 
-IDs are task report ids (like t301 or workstation-t301). Pre-v3 legacy
-numbers also resolve: 150 means friction:<this host>#150 and 13@laptop-2
-means friction:laptop-2#13.
+IDs are task report ids (like t301 or workstation-t301).
 
 Usage:
   agent friction [flags]
@@ -28,7 +26,6 @@ Examples:
   agent friction add "wait --timeout doesn't say what status it last saw" --kind error
   agent friction +1 t301 "hit it again with --next"
   agent friction show t301
-  agent friction show 13@laptop-2
   agent friction resolve t301 --resolution "wait names the last status (abc1234)"
 
 Available Commands:
@@ -43,8 +40,8 @@ Flags:
   -h, --help   help for friction
 
 Global Flags:
-      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
-      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
   -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
       --termd-ns string         g3d-termd namespace (default: agents; never default or wall)
 

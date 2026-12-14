@@ -28,24 +28,17 @@ state keys and its last
 _result, and delivers the messages held
 for it when it ended. It starts in the directory the session ran in.
 
-Only an ended claude or agy agent can be resumed ("agent list" shows
+Only an ended claude or agy agent can be resumed ("agent fleet" shows
 "ended (...)"). A failed resume leaves it ended, to resume again or clean
 up.
 
-An adopted agent (agent adopt) is refused: its session is your own, so
-resume neither types a launch into your shell nor creates a session to
-replace it. Start the CLI there yourself (claude -c continues its last
-conversation) and adopt keeps tracking it. If that session is gone,
-agent cleanup <name>, then agent spawn <name> --continue (or --resume
-<session>) starts it in a session of rmuxai's own.
-
 --all resumes every agent on this host that a reboot or a stopped g3d-termd
 ended: status ended (gone), as agent status resolves it, and
-resumable (claude or agy, not adopted, with a session). Agents that ended
+resumable (claude or agy, with a session). Agents that ended
 any other way (quit, finished, closed, replaced, parent) were ended on
 purpose, so --all leaves them, listing each as skipped with how it ended;
-agent resume <name> still resumes one. Gone agents it can't resume (aider,
-adopted, no session) are listed as skipped with why. Parents come back
+agent resume <name> still resumes one. Gone agents it can't resume (shell,
+no session) are listed as skipped with why. Parents come back
 before their helpers: one depth of the agent tree at a time, up to 4 at
 once within it, each launch half a second after the one before. It prints
 one line per ended agent (resumed, skipped, failed), parents first and
@@ -62,7 +55,7 @@ cleaned-up agent's), use agent spawn <name> --resume <session>.
 
 agent resume name@host resumes an agent on another host through the agent
 bus: that host runs its own resume, so the refusals are its own (not
-claude or agy, no session, not ended, adopted). Its bus serves resume to
+claude or agy, no session, not ended). Its bus serves resume to
 linked hosts by default; a host whose --remote-ops leaves resume out
 refuses it. --skip-permissions and
 --trust-workspace are refused for another host's agent, as for agent spawn
@@ -248,10 +241,6 @@ pub fn resume_agent(
 ) -> anyhow::Result<ResumeResponse> {
     let svc = ctx.service()?;
     let agent = svc.agent(name)?;
-    if agent.adopted {
-        // Its termd session is the person's: nothing is typed or created.
-        return Err(svc.adopted_resume_error(&agent));
-    }
 
     let s = resume_session(ctx, &agent)?;
 

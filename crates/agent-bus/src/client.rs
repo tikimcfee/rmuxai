@@ -18,9 +18,7 @@ use std::time::{Duration, Instant};
 
 use agent_base::gostd::strconv::quote;
 use agent_base::gostd::time::format_duration;
-use agent_wire::text::{
-    needs_terminal_sanitize, sanitize_single_line, sanitize_terminal, sanitize_terminal_in_place,
-};
+use agent_wire::text::{needs_terminal_sanitize, sanitize_terminal, sanitize_terminal_in_place};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use zenoh::Wait;
@@ -30,17 +28,15 @@ use zenoh::query::{ConsolidationMode, Querier, Query, Queryable};
 use zenoh::sample::{Sample, SampleKind};
 
 use crate::contract::{
-    AgentInfo, AgentRef, CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse,
-    DeliverResponse, ErrNoBus, FleetHost, FleetRequest, FrictionRequest, FrictionResponse,
-    KeysRequest, KeysResponse, LOCAL_PROBE, ListRequest, ListResponse, LogsRequest, LogsResponse,
-    OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_FRICTION, OP_INDEX, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE,
+    AgentRef, CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, DeliverResponse,
+    ErrNoBus, FleetHost, FleetRequest, KeysRequest, KeysResponse, LOCAL_PROBE, LogsRequest,
+    LogsResponse, OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_INDEX, OP_KEYS, OP_LOGS, OP_MANAGE,
     OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE,
-    OP_STATUS, OP_STREAM, OP_TEMPLATE, OP_TRANSCRIPT, ProbeRequest, ProbeResponse,
-    RESPONSE_DELIVER, RPCResponse, RespondRequest, RestartRequest, RestartResponse, ResumeRequest,
-    ResumeResponse, ReviveRequest, ReviveResponse, STAGE_STAGE, SUBJECT_ROOT, SendRequest,
-    SendResponse, SpawnRequest, SpawnResponse, StageRequest, StageResponse, StateRequest,
-    StateResponse, StatusRequest, StatusResponse, TEMPLATE_RESUME, TEMPLATE_START, TemplateRequest,
-    TemplateResponse, TranscriptRequest, TranscriptResponse, TranscriptSession,
+    OP_STATUS, OP_STREAM, OP_TRANSCRIPT, ProbeRequest, ProbeResponse, RESPONSE_DELIVER,
+    RPCResponse, RespondRequest, RestartRequest, RestartResponse, ResumeRequest, ResumeResponse,
+    ReviveRequest, ReviveResponse, STAGE_STAGE, SUBJECT_ROOT, SendRequest, SendResponse,
+    SpawnRequest, SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse,
+    StatusRequest, StatusResponse, TranscriptRequest, TranscriptResponse, TranscriptSession,
     TranscriptStreamFrame, subject_local, subject_rpc_from, validate_host,
 };
 use crate::daemon::BUS_URL_FILE;
@@ -1393,40 +1389,6 @@ impl RpcClient {
         }
     }
 
-    /// Returns the agents on `host`.
-    pub fn list(&self, ctx: &Context, host: &str) -> anyhow::Result<Vec<AgentInfo>> {
-        Ok(self.list_host(ctx, host)?.agents)
-    }
-
-    /// Returns `host`'s `list` reply: its agents and `agent_binary`.
-    pub fn list_host(&self, ctx: &Context, host: &str) -> anyhow::Result<ListResponse> {
-        self.list_request(ctx, host, ListRequest::default())
-    }
-
-    /// Returns `host`'s `list` reply with its newest message lines too
-    /// (`messages`, absent from a host that predates them).
-    pub fn list_with_messages(&self, ctx: &Context, host: &str) -> anyhow::Result<ListResponse> {
-        self.list_request(ctx, host, ListRequest { messages: true })
-    }
-
-    fn list_request(
-        &self,
-        ctx: &Context,
-        host: &str,
-        req: ListRequest,
-    ) -> anyhow::Result<ListResponse> {
-        let mut resp: ListResponse = self.call(ctx, host, OP_LIST, &req)?;
-        resp.agent_binary = clean(&resp.agent_binary);
-        resp.attach_flags.truncate(32);
-        for f in &mut resp.attach_flags {
-            *f = clean_single_line(f);
-        }
-        for a in &mut resp.agents {
-            clean_agent_info(a);
-        }
-        Ok(resp)
-    }
-
     /// Returns the status of a remote agent.
     pub fn status(&self, ctx: &Context, ref_: &AgentRef) -> anyhow::Result<StatusResponse> {
         let req = StatusRequest {
@@ -1451,50 +1413,28 @@ impl RpcClient {
         let req = CaptureRequest {
             agent: ref_.name.clone(),
             lines,
-            raw: false,
             grid: false,
         };
         let resp: CaptureResponse = self.call_agent(ctx, ref_, OP_CAPTURE, &req)?;
         Ok(clean(&resp.output))
     }
 
-    /// Asks a remote host for cells (`grid: true`, never `raw: true`) so the caller can render
-    /// SGR locally from `resp.grid` without ever printing escape sequences from the remote host.
-    /// `resp.output` is always sanitized of control characters (used as the plain-text fallback
-    /// when the remote host predates grid capture and omits `resp.grid`).
-    pub fn capture_cells(
-        &self,
-        ctx: &Context,
-        ref_: &AgentRef,
-        lines: i64,
-    ) -> anyhow::Result<CaptureResponse> {
-        let req = CaptureRequest {
-            agent: ref_.name.clone(),
-            lines,
-            raw: false,
-            grid: true,
-        };
-        let mut resp: CaptureResponse = self.call_agent(ctx, ref_, OP_CAPTURE, &req)?;
-        resp.output = clean(&resp.output);
-        Ok(resp)
-    }
-
     /// Returns a remote agent's screen as raw grid-capture JSON (`CaptureGridReply`), leaving
-    /// parsing and control-character cleaning (`agent_termd::clean_grid`) to the caller. An error
-    /// names the host when it can't send cells: its `agent` or its g3d-termd predates grid
-    /// capture.
+    /// parsing and control-character cleaning (`agent_termd::clean_grid`) to the caller.
     pub fn capture_grid(
         &self,
         ctx: &Context,
         ref_: &AgentRef,
         lines: i64,
     ) -> anyhow::Result<Box<serde_json::value::RawValue>> {
-        let resp = self.capture_cells(ctx, ref_, lines)?;
+        let req = CaptureRequest {
+            agent: ref_.name.clone(),
+            lines,
+            grid: true,
+        };
+        let resp: CaptureResponse = self.call_agent(ctx, ref_, OP_CAPTURE, &req)?;
         let Some(g) = resp.grid else {
-            anyhow::bail!(
-                "{} sent text, not cells: its agent or g3d-termd predates grid capture (termd protocol 1.7); plain capture still works",
-                clean(&ref_.host)
-            );
+            anyhow::bail!("{} returned no grid capture", clean(&ref_.host));
         };
         Ok(g)
     }
@@ -1514,30 +1454,25 @@ impl RpcClient {
         Ok(())
     }
 
-    /// Sends a message to a remote agent, returning `None` if the serving host
-    /// predates `SendResponse`.
+    /// Sends a message to a remote agent.
     pub fn send_message(
         &self,
         ctx: &Context,
         ref_: &AgentRef,
         mut req: SendRequest,
-    ) -> anyhow::Result<Option<SendResponse>> {
+    ) -> anyhow::Result<SendResponse> {
         req.agent = ref_.name.clone();
         if ref_.host.is_empty() {
             anyhow::bail!("{OP_SEND}: no host given for agent {}", quote(&ref_.name));
         }
-        let Some(mut resp): Option<SendResponse> =
-            self.call_optional(ctx, &ref_.host, OP_SEND, &req)?
-        else {
-            return Ok(None);
-        };
+        let mut resp: SendResponse = self.call(ctx, &ref_.host, OP_SEND, &req)?;
         resp.status = clean(&resp.status);
         resp.detail = clean(&resp.detail);
         resp.held_until = clean(&resp.held_until);
         resp.input_blocked = clean(&resp.input_blocked);
         resp.unchecked = clean(&resp.unchecked);
         resp.already_delivered_via = clean(&resp.already_delivered_via);
-        Ok(Some(resp))
+        Ok(resp)
     }
 
     /// Answers a remote agent's permission prompt.
@@ -1559,6 +1494,7 @@ impl RpcClient {
             response: RESPONSE_DELIVER.to_string(),
             force: false,
             expect_tool: String::new(),
+            text: String::new(),
         };
         let mut resp: DeliverResponse = long.call_agent(ctx, ref_, OP_RESPOND, &req)?;
         resp.status = clean(&resp.status);
@@ -1793,38 +1729,9 @@ impl RpcClient {
         Ok(resp)
     }
 
-    /// Sends a friction request to `host` and returns its answer, sanitized.
-    pub fn friction(
-        &self,
-        ctx: &Context,
-        host: &str,
-        req: FrictionRequest,
-    ) -> anyhow::Result<FrictionResponse> {
-        let mut resp: FrictionResponse = self.call(ctx, host, OP_FRICTION, &req)?;
-        for e in &mut resp.entries {
-            e.host = clean(&e.host);
-            e.uid = clean(&e.uid);
-            e.status = clean(&e.status);
-            e.kind = clean(&e.kind);
-            e.summary = clean(&e.summary);
-            e.resolved_by = clean(&e.resolved_by);
-            e.resolution = clean(&e.resolution);
-            e.filed_by = clean(&e.filed_by);
-            if let Some(ref mut req_ref) = e.requested {
-                req_ref.host = clean(&req_ref.host);
-                req_ref.uid = clean(&req_ref.uid);
-            }
-            for link in &mut e.links {
-                link.host = clean(&link.host);
-                link.uid = clean(&link.uid);
-            }
-        }
-        Ok(resp)
-    }
-
-    /// Asks `host` for the manager's view of it (`agent manage view`), with
-    /// every string in the answer sanitized. When `host` doesn't allow
-    /// `manage` (an older `agent`, or its `--remote-ops`), the error says so.
+    /// Asks `host` for its `OP_MANAGE` view (`HostView`), with every string
+    /// in the answer sanitized. When `host` doesn't allow `manage` in its
+    /// `--remote-ops`, the error says so.
     pub fn manage(
         &self,
         ctx: &Context,
@@ -1902,35 +1809,6 @@ impl RpcClient {
         Ok(resp)
     }
 
-    /// Sends a `template` request (`list`, `start`, or `resume`) to `host` and
-    /// returns its sanitized response.
-    pub fn template(
-        &self,
-        ctx: &Context,
-        host: &str,
-        req: TemplateRequest,
-    ) -> anyhow::Result<TemplateResponse> {
-        let client = if req.action == TEMPLATE_START || req.action == TEMPLATE_RESUME {
-            self.with_min_timeout(SPAWN_TIMEOUT)
-        } else {
-            self.clone()
-        };
-        let mut resp: TemplateResponse = client.call(ctx, host, OP_TEMPLATE, &req)?;
-        for t in &mut resp.templates {
-            t.name = clean(&t.name);
-            t.backend = clean(&t.backend);
-            t.model = clean(&t.model);
-            t.effort = clean(&t.effort);
-            t.cwd = clean(&t.cwd);
-            t.brief = clean(&t.brief);
-            t.problem = clean(&t.problem);
-        }
-        if let Some(ref mut a) = resp.agent {
-            clean_agent_info(a);
-        }
-        Ok(resp)
-    }
-
     /// Sends a `stage` request (`stage`, `list`, or `close`) to `host`,
     /// sanitizing every string in the reply.
     pub fn stage(
@@ -1999,25 +1877,6 @@ impl RpcClient {
         decode_rpc_data_strict(host, op, resp.data.as_deref())
     }
 
-    fn call_optional<Req: Serialize, Out: DeserializeOwned>(
-        &self,
-        ctx: &Context,
-        host: &str,
-        op: &str,
-        req: &Req,
-    ) -> anyhow::Result<Option<Out>> {
-        let resp = self.send_rpc(ctx, host, op, req)?;
-        let Some(raw) = resp.data else {
-            return Ok(None);
-        };
-        let s = raw.get();
-        if s.is_empty() || s == "null" {
-            return Ok(None);
-        }
-        let out = decode_json_reply(host, op, s)?;
-        Ok(Some(out))
-    }
-
     fn call_unit<Req: Serialize>(
         &self,
         ctx: &Context,
@@ -2080,15 +1939,6 @@ impl RpcClient {
                 }
             }
             OP_SPAWN | OP_RESUME | OP_CLEANUP | OP_REVIVE => self.with_min_timeout(SPAWN_TIMEOUT),
-            OP_TEMPLATE => {
-                if serde_json::from_slice::<TemplateRequest>(data)
-                    .is_ok_and(|r| r.action == TEMPLATE_START || r.action == TEMPLATE_RESUME)
-                {
-                    self.with_min_timeout(SPAWN_TIMEOUT)
-                } else {
-                    self.clone()
-                }
-            }
             OP_RESTART => {
                 let min_timeout = serde_json::from_slice::<RestartRequest>(data)
                     .map(|r| restart_rpc_timeout(&r))
@@ -2204,12 +2054,6 @@ fn decode_rpc_envelope(host: &str, op: &str, data: &[u8]) -> anyhow::Result<RPCR
 
 fn clean(s: &str) -> String {
     sanitize_terminal(s)
-}
-
-const MAX_SINGLE_LINE_BYTES: usize = 128;
-
-fn clean_single_line(s: &str) -> String {
-    sanitize_single_line(s, MAX_SINGLE_LINE_BYTES)
 }
 
 /// Sanitizes every string in a JSON document in place, keys included. Clean
@@ -2683,7 +2527,6 @@ fn clean_agent_row(a: &mut agent_wire::AgentRow) {
         live,
         attached,
         resumable,
-        adopted,
         restart_state,
         restart_gen,
         restart_error,
@@ -2717,7 +2560,6 @@ fn clean_agent_row(a: &mut agent_wire::AgentRow) {
     assert_clean_scalar(live);
     assert_clean_scalar(attached);
     assert_clean_scalar(resumable);
-    assert_clean_scalar(adopted);
     sanitize_terminal_in_place(restart_state);
     assert_clean_scalar(restart_gen);
     sanitize_terminal_in_place(restart_error);
@@ -2891,7 +2733,6 @@ fn clean_fleet_agent(a: &mut agent_wire::FleetAgent) {
         practice_stale,
         cli_version,
         cli_stale,
-        adopted,
         restart_state,
         restart_gen,
         restart_error,
@@ -2933,7 +2774,6 @@ fn clean_fleet_agent(a: &mut agent_wire::FleetAgent) {
     assert_clean_scalar(practice_stale);
     sanitize_terminal_in_place(cli_version);
     assert_clean_scalar(cli_stale);
-    assert_clean_scalar(adopted);
     sanitize_terminal_in_place(restart_state);
     assert_clean_scalar(restart_gen);
     sanitize_terminal_in_place(restart_error);
@@ -3017,21 +2857,6 @@ fn clean_fleet_friction(f: &mut agent_wire::FleetFriction) {
     clean_btree_keys(by_kind, |v| assert_clean_scalar(v));
 }
 
-fn clean_fleet_finding(f: &mut agent_wire::FleetFinding) {
-    let agent_wire::FleetFinding {
-        id,
-        project,
-        kind,
-        summary,
-        owner,
-    } = f;
-    assert_clean_scalar(id);
-    sanitize_terminal_in_place(project);
-    sanitize_terminal_in_place(kind);
-    sanitize_terminal_in_place(summary);
-    sanitize_terminal_in_place(owner);
-}
-
 fn clean_fleet_long_session(ls: &mut agent_wire::FleetLongSession) {
     let agent_wire::FleetLongSession {
         agent,
@@ -3089,9 +2914,7 @@ pub(crate) fn clean_fleet_host(h: &mut FleetHost) {
         jobs,
         handoffs,
         friction,
-        friction_rows,
         report,
-        findings,
         practice_ver,
         practice_applied_ver,
         practice_drift,
@@ -3132,14 +2955,8 @@ pub(crate) fn clean_fleet_host(h: &mut FleetHost) {
     if let Some(fr) = friction {
         clean_fleet_friction(fr);
     }
-    for fr in friction_rows {
-        clean_friction_row(fr);
-    }
     if let Some(r) = report {
         clean_fleet_report(r);
-    }
-    for fi in findings {
-        clean_fleet_finding(fi);
     }
     assert_clean_scalar(practice_ver);
     assert_clean_scalar(practice_applied_ver);
@@ -3165,21 +2982,6 @@ pub(crate) fn clean_fleet_host(h: &mut FleetHost) {
         assert_clean_scalar(waiting);
         assert_clean_scalar(refused);
     }
-}
-
-fn clean_agent_info(a: &mut AgentInfo) {
-    a.name = clean(&a.name);
-    a.namespace = clean(&a.namespace);
-    a.session = clean(&a.session);
-    a.backend = clean(&a.backend);
-    a.model = clean(&a.model);
-    a.spawned_by = clean(&a.spawned_by);
-    a.status = clean(&a.status);
-    a.end_reason = clean(&a.end_reason);
-    a.detail = clean(&a.detail);
-    a.session_id = clean(&a.session_id);
-    a.cwd = clean(&a.cwd);
-    a.cli_version = clean(&a.cli_version);
 }
 
 fn clean_transcript_session(s: &mut TranscriptSession) {
@@ -3254,33 +3056,6 @@ fn liveliness_reply_error(key: &str, raw_msg: &str, partial_keys: Vec<String>) -
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn agent_info_namespace_serde_and_sanitization() {
-        let empty = AgentInfo {
-            name: "w".into(),
-            ..Default::default()
-        };
-        let j: serde_json::Value = serde_json::to_value(&empty).unwrap();
-        assert!(
-            j.get("namespace").is_none(),
-            "empty namespace must be omitted: {j}"
-        );
-
-        let from_old: AgentInfo =
-            serde_json::from_str(r#"{"name":"w","namespace":null,"session":"s"}"#).unwrap();
-        assert_eq!(from_old.namespace, "");
-
-        let mut dirty = AgentInfo {
-            name: "w".into(),
-            namespace: "agents\x1b[31m\x07".into(),
-            session: "agent-w\r\x07".into(),
-            ..Default::default()
-        };
-        clean_agent_info(&mut dirty);
-        assert_eq!(dirty.namespace, "agents[31m");
-        assert_eq!(dirty.session, "agent-w");
-    }
 
     #[test]
     fn unanswered_for_own_host_adds_bus_status_and_identity_hint() {
@@ -3531,12 +3306,6 @@ mod tests {
         );
         assert_eq!(doc["empty"]["tool_input"], "");
         assert!(doc["null_case"]["tool_input"].is_null());
-
-        // Single-line sanitization delegates to agent-wire::text.
-        assert_eq!(
-            clean_single_line("flag\n\t\x1b\u{034F}\u{202E}ok"),
-            "flagok"
-        );
     }
 
     #[test]
@@ -3816,7 +3585,6 @@ mod tests {
                 live: true,
                 attached: Some(true),
                 resumable: true,
-                adopted: false,
                 restart_state: dirty("restarted"),
                 restart_gen: 1,
                 restart_error: dirty("err"),
@@ -3954,7 +3722,6 @@ mod tests {
                 practice_stale: false,
                 cli_version: dirty("2.0"),
                 cli_stale: false,
-                adopted: false,
                 restart_state: dirty("ok"),
                 restart_gen: 1,
                 restart_error: dirty("err"),
@@ -4023,7 +3790,6 @@ mod tests {
                 open: 3,
                 by_kind: dirty_map("bug"),
             }),
-            friction_rows: dirty_friction,
             report: Some(agent_wire::FleetReport {
                 agents_by_status: dirty_map("idle"),
                 agents_by_backend: dirty_map("claude"),
@@ -4039,13 +3805,6 @@ mod tests {
                     compactions: 4,
                 }],
             }),
-            findings: vec![agent_wire::FleetFinding {
-                id: 5,
-                project: dirty("proj"),
-                kind: dirty("warn"),
-                summary: dirty("sum"),
-                owner: dirty("root"),
-            }],
             practice_ver: 8,
             practice_applied_ver: 8,
             practice_drift: false,
@@ -4478,7 +4237,6 @@ mod tests {
                     live: true,
                     attached: Some(true),
                     resumable: true,
-                    adopted: false,
                     restart_state: String::new(),
                     restart_gen: 0,
                     restart_error: String::new(),
@@ -4579,7 +4337,6 @@ mod tests {
                 practice_stale: false,
                 cli_version: "2.1.0".to_string(),
                 cli_stale: false,
-                adopted: false,
                 restart_state: String::new(),
                 restart_gen: 0,
                 restart_error: String::new(),
@@ -4645,9 +4402,7 @@ mod tests {
                 open: friction_rows.len() as i64,
                 by_kind,
             }),
-            friction_rows,
             report: None,
-            findings: Vec::new(),
             practice_ver: 8,
             practice_applied_ver: 8,
             practice_drift: false,

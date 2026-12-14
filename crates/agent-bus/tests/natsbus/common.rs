@@ -4,15 +4,14 @@ use std::time::{Duration, Instant};
 
 use agent_base::await_;
 use agent_bus::{
-    AgentInfo, CallbackSubscription, Caller, CaptureRequest, CaptureResponse, Conn, Context,
-    Daemon, DaemonConfig, DeliverResponse, FRICTION_RESOLVE, FrictionEntry, FrictionRef,
-    FrictionRequest, FrictionResponse, Handler, Identity, KEYS_NO_TERMINAL, KeysRequest,
-    KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse, Msg, Observation,
-    PeerBundle, RespondRequest, ResumeRequest, ResumeResponse, SendRequest, SendResponse,
-    SpawnRequest, SpawnResponse, StateEntryInfo, StateRequest, StateResponse, StatusEvent,
-    StatusRequest, StatusResponse, Time, TranscriptRequest, TranscriptResponse, TranscriptSession,
-    WaitOptions, connect_local, init_identity, publish_status, start_daemon, subject_rpc_from,
-    subject_status, trust_peer,
+    CallbackSubscription, Caller, CaptureRequest, CaptureResponse, Conn, Context, Daemon,
+    DaemonConfig, DeliverResponse, FleetHost, FleetRequest, Handler, Identity, KEYS_NO_TERMINAL,
+    KeysRequest, KeysResponse, LogsRequest, LogsResponse, Msg, Observation, PeerBundle,
+    RespondRequest, ResumeRequest, ResumeResponse, SendRequest, SendResponse, SpawnRequest,
+    SpawnResponse, StateEntryInfo, StateRequest, StateResponse, StatusEvent, StatusRequest,
+    StatusResponse, Time, TranscriptRequest, TranscriptResponse, TranscriptSession, WaitOptions,
+    connect_local, init_identity, publish_status, start_daemon, subject_rpc_from, subject_status,
+    trust_peer,
 };
 use tempfile::TempDir;
 
@@ -509,7 +508,7 @@ pub fn request(nc: &Conn, host: &str, op: &str) -> anyhow::Result<String> {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RecordedReq {
-    List(ListRequest),
+    Fleet(FleetRequest),
     Status(StatusRequest),
     Capture(CaptureRequest),
     Send(SendRequest),
@@ -517,7 +516,6 @@ pub enum RecordedReq {
     Deliver(RespondRequest),
     Keys(KeysRequest),
     Spawn(SpawnRequest),
-    Friction(String),
     Logs(LogsRequest),
     Resume(ResumeRequest),
     /// A manage request, by its `sessions`.
@@ -595,17 +593,12 @@ impl FakeRpc {
 }
 
 impl Handler for FakeRpc {
-    fn list(&self, ctx: &Context, req: ListRequest) -> anyhow::Result<ListResponse> {
+    fn fleet(&self, ctx: &Context, req: FleetRequest) -> anyhow::Result<FleetHost> {
         self.record_caller(ctx);
-        self.record(RecordedReq::List(req));
-        Ok(ListResponse {
-            agents: vec![AgentInfo {
-                name: "worker".to_string(),
-                session: "agent-worker".to_string(),
-                backend: "claude".to_string(),
-                ..Default::default()
-            }],
-            agent_binary: "/opt/rmux/agent".to_string(),
+        self.record(RecordedReq::Fleet(req));
+        Ok(FleetHost {
+            host: "h1".to_string(),
+            reachable: true,
             ..Default::default()
         })
     }
@@ -624,18 +617,12 @@ impl Handler for FakeRpc {
     fn capture(&self, ctx: &Context, req: CaptureRequest) -> anyhow::Result<CaptureResponse> {
         self.record(RecordedReq::Capture(req.clone()));
         self.check(ctx, &req.agent)?;
-        // "oldhost" answers as a host that predates grid capture, ignoring `grid`: with `raw`,
-        // termd's vt text (the program's escape sequences in it), else plain text. Others send
+        // "oldhost" omits `grid` to exercise the fail-fast missing-grid error. Others send
         // cells when asked, with a styled run and a run whose text carries controls a hostile
         // host might slip in.
         if req.agent == "oldhost" {
-            let output = if req.raw {
-                "a\x1b[3Cb\x1b]0;title\x07 \x1b[1mbold\x1b[0m\n"
-            } else {
-                "a   b bold\n"
-            };
             return Ok(CaptureResponse {
-                output: output.to_string(),
+                output: "a   b bold\n".to_string(),
                 grid: None,
             });
         }
@@ -665,15 +652,15 @@ impl Handler for FakeRpc {
         })
     }
 
-    fn send(&self, ctx: &Context, req: SendRequest) -> anyhow::Result<Option<SendResponse>> {
+    fn send(&self, ctx: &Context, req: SendRequest) -> anyhow::Result<SendResponse> {
         self.record_caller(ctx);
         self.record(RecordedReq::Send(req.clone()));
         self.check(ctx, &req.agent)?;
-        Ok(Some(SendResponse {
+        Ok(SendResponse {
             status: "idle".to_string(),
             typed: 1,
             ..Default::default()
-        }))
+        })
     }
 
     fn respond(&self, ctx: &Context, req: RespondRequest) -> anyhow::Result<()> {
@@ -726,29 +713,6 @@ impl Handler for FakeRpc {
         })
     }
 
-    fn friction(&self, _ctx: &Context, req: FrictionRequest) -> anyhow::Result<FrictionResponse> {
-        self.record(RecordedReq::Friction(req.action.clone()));
-        Ok(FrictionResponse {
-            entries: vec![FrictionEntry {
-                host: "h1".to_string(),
-                id: 34,
-                uid: "h1-34".to_string(),
-                status: "open".to_string(),
-                summary: "trust \x1b]0;evil\x07prompt".to_string(),
-                links: vec![FrictionRef {
-                    host: "laptop".to_string(),
-                    id: 4,
-                    uid: "laptop-4".to_string(),
-                }],
-                filed_by: "le\x1b]0;evil\x07ad".to_string(),
-                ..Default::default()
-            }],
-            missing: vec![35],
-            resolved: req.action == FRICTION_RESOLVE,
-            more: 0,
-        })
-    }
-
     fn logs(&self, ctx: &Context, req: LogsRequest) -> anyhow::Result<LogsResponse> {
         self.record(RecordedReq::Logs(req.clone()));
         self.check(ctx, &req.agent)?;
@@ -757,7 +721,6 @@ impl Handler for FakeRpc {
             hint: "printing \x1b[2Jterminal log".to_string(),
             truncated: 3,
             scrubbed: true,
-            parts: req.parts(),
             ..Default::default()
         })
     }

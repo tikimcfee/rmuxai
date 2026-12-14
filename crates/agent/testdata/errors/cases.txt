@@ -1,32 +1,32 @@
 bogus
-lsit
+flet
 help bogus
-help lsit
+help flet
 help state sett
 help send extra
 help friction vote
 help --bogus
-list --jsn
-list --zzzzzz
-list -x
-list x
+fleet --jsn
+fleet --zzzzzz
+fleet -x
+fleet x
 status x -qx
 status x -v=maybe
-capture x --lines
-capture x --lines abc
-capture x --lines=abc
-capture x --raw=nope
+logs x --lines
+logs x --lines abc
+logs x --lines=abc
+logs x --raw=nope
 wait x --timeout 5
 wait x --timeout 1x
-history -n
-history -n abc
-history -n 99999999999999999999
+sessions -n
+sessions -n abc
+sessions -n 99999999999999999999
 send helper
 send --version x y
 state get
 spawn
 spawn a b c
-key s
+respond s
 events a b
 resume
 resume --dry-run x
@@ -39,7 +39,7 @@ cleanup --ended x
 hooks
 friction link 1
 version x
-statuses x
+roster x
 -h send
 send -h
 -q --backend claude state set -h
@@ -47,7 +47,7 @@ friction vote --help
 completion
 completion foo
 state --json
-brief get
-session kill
+roster show
+task claim
 bus trust
 keys s

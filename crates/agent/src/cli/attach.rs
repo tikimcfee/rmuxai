@@ -154,7 +154,6 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         }
         let resumable = agent_base::types::resumable(
             &agent.backend,
-            agent.adopted,
             &svc.last_session_id(&agent.name),
             true,
         );

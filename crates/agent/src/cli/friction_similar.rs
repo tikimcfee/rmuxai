@@ -48,7 +48,7 @@ pub fn summary_words(s: &str) -> HashSet<String> {
 }
 
 /// Scores how alike two summaries' words are, from 0 to 1. Summaries that
-/// name different agent commands (e.g. send and queue) are about different
+/// name different agent commands (e.g. send and wait) are about different
 /// things, however alike the rest.
 pub fn summary_similarity(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     if a.is_empty() || b.is_empty() {
@@ -111,7 +111,7 @@ mod tests {
                 "agent wait --next returns at once if already idle",
                 true,
             ),
-            ("status says unknown for aider agents", "status is unknown for aider", true),
+            ("status says unknown for shell agents", "status is unknown for shell", true),
             (
                 "wait --timeout doesn't say what status it last saw",
                 "wait timeout doesn't say the last status it saw",
@@ -119,14 +119,14 @@ mod tests {
             ),
             // Different commands, same complaint.
             (
-                "send's help doesn't say messages are queued",
-                "queue's help doesn't say messages are queued",
+                "send's help doesn't say messages are delivered",
+                "wait's help doesn't say messages are delivered",
                 false,
             ),
             ("help for wait is confusing", "help for send is confusing", false),
             (
-                "send help doesn't say messages are queued",
-                "queue help doesn't say a watcher is needed",
+                "send help doesn't say messages are delivered",
+                "wait help doesn't say a timeout is needed",
                 false,
             ),
             (

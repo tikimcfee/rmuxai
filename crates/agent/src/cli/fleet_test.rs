@@ -127,7 +127,7 @@ impl TwoHosts {
         let leaf_ops = TestEnv::ops_without(&[agent_bus::OP_SPAWN]);
         let servers = vec![
             agent_bus::serve_rpc(&leaf_bus.conn, "leaf", handler.clone(), &leaf_ops).unwrap(),
-            agent_bus::serve_rpc(&bus.conn, "old", handler, &[agent_bus::OP_LIST]).unwrap(),
+            agent_bus::serve_rpc(&bus.conn, "old", handler, &[agent_bus::OP_STATUS]).unwrap(),
         ];
         let (dir, bus_host) = (leaf_bus.dir.path().to_path_buf(), leaf_bus.host.clone());
         leaf.ctx
@@ -136,8 +136,8 @@ impl TwoHosts {
         let peer = temp_dir("agent-cli-peer-");
         let id = agent_bus::init_identity(peer.path(), "hub").unwrap();
         agent_bus::trust_peer(leaf.cfg.bus_dir(), id.public_bundle("")).unwrap();
-        wait_reachable(bus, "leaf", agent_bus::OP_LIST);
-        wait_reachable(&leaf_bus, "hub", agent_bus::OP_LIST);
+        wait_reachable(bus, "leaf", agent_bus::OP_FLEET);
+        wait_reachable(&leaf_bus, "hub", agent_bus::OP_FLEET);
         Some(TwoHosts {
             _servers: servers,
             leaf,
@@ -313,4 +313,52 @@ fn test_fleet_without_bus() {
     assert!(err.contains("needs a running agent bus"), "{err}");
     let (_, res) = env.run(&["fleet", "--host", "a b"]);
     assert!(res.is_err());
+}
+
+#[test]
+fn test_fleet_flat_flattens_nested_children_and_find_fleet_agent_recurses() {
+    crate::require_termd!();
+    let mut env = TestEnv::setup_cli();
+    env.no_bus();
+    let lead = live("lead", "rpc-cli-", "");
+    let helper_a = live("helper-a", "rpc-cli-", "lead@local");
+    let helper_b = live("helper-b", "rpc-cli-", "helper-a@local");
+    for a in [&lead, &helper_a, &helper_b] {
+        env.create_live_agent(a);
+    }
+
+    let (out, res) = env.run(&["fleet", "--flat"]);
+    res.unwrap();
+    let rows: Vec<serde_json::Value> = out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap_or_else(|e| panic!("bad JSONL {l:?}: {e}")))
+        .collect();
+    let by_name: std::collections::HashMap<&str, &serde_json::Value> = rows
+        .iter()
+        .map(|r| (r["name"].as_str().unwrap(), r))
+        .collect();
+    assert_eq!(by_name["lead"]["host"], "local");
+    assert_eq!(by_name["lead"]["spawned_by"], "");
+    assert_eq!(by_name["helper-a"]["spawned_by"], "lead@local");
+    assert_eq!(by_name["helper-b"]["spawned_by"], "helper-a@local");
+    assert_eq!(by_name["helper-b"]["session"], "rpc-cli-helper-b");
+
+    // --flat and --report are mutually exclusive.
+    let (_, err_res) = env.run(&["fleet", "--flat", "--report"]);
+    assert!(format!("{:#}", err_res.unwrap_err()).contains("--flat cannot be combined"));
+
+    // Verify nested lookup helpers in remote_ops also walk arbitrarily deep trees.
+    let (json_out, res) = env.run(&["fleet", "--json"]);
+    res.unwrap();
+    let view: agent_bus::FleetView = serde_json::from_str(&json_out).unwrap();
+    let agents = &view.hosts[0].agents;
+    assert!(
+        crate::cli::remote_ops::find_fleet_agent(agents, "helper-b").is_some(),
+        "nested grandchild must be found"
+    );
+    assert_eq!(
+        crate::cli::remote_ops::count_fleet_agents(agents),
+        4,
+        "worker + lead + helper-a + helper-b"
+    );
 }

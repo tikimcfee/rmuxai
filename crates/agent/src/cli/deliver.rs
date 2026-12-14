@@ -11,7 +11,7 @@ use super::command::{ArgRule, Def, Doc};
 use super::output::plural;
 use super::remote::{call_remote, parse_target};
 use super::root::Ctx;
-use super::watch::try_lock;
+use super::signals::try_lock;
 
 // `agent deliver`
 
@@ -44,6 +44,7 @@ agent's host."#,
   agent deliver helper@hub
   agent deliver --wait helper"#,
     args: ArgRule::Exact(1),
+    hidden: true,
     ..Doc::DEFAULT
 };
 
@@ -75,18 +76,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
                 r.name
             );
         }
-        let resp = call_remote(ctx, &r.host, |c| c.deliver(&Context::background(), &r))
-            .map_err(|e| {
-                if format!("{e:#}").contains("invalid permission response") {
-                    anyhow::anyhow!(
-                        "{}'s agent binary predates deliver over the bus ({e:#}): run agent deliver {} on that host",
-                        r.host,
-                        r.name
-                    )
-                } else {
-                    e
-                }
-            })?;
+        let resp = call_remote(ctx, &r.host, |c| c.deliver(&Context::background(), &r))?;
         return print_delivered(
             ctx,
             &r.to_string(),

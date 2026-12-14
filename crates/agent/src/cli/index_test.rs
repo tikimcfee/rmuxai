@@ -199,34 +199,40 @@ fn index_work_corpus_reads_reports_closed_tasks_and_human_notes() {
         at: agent_store::Time::now(),
     })
     .unwrap();
+    let imported = store
+        .create_task_item(
+            "hub",
+            &agent_store::task_items::NewTaskItem {
+                title: "legacy wait timeout".into(),
+                body: "detail text".into(),
+                source: "rmuxai".into(),
+                created_by: "lead@hub".into(),
+                kind: "report".into(),
+                origin_host: "hub".into(),
+                error_signature: cmd_json,
+                ..Default::default()
+            },
+        )
+        .unwrap();
     store
-        .apply_outbox_import_legacy(&agent_store::LegacyImportInput {
-            store_host: "hub".into(),
-            idem_key: "friction:hub-ab12cd34ef56".into(),
-            applied_by_host: "hub".into(),
-            legacy_ref: "friction:hub#12".into(),
-            duplicate_of_idem_key: None,
-            title: "legacy wait timeout".into(),
-            body: "detail text".into(),
-            state: "done".into(),
-            outcome: "note".into(),
-            resolution: "fixed in abc1234".into(),
-            source: "rmuxai".into(),
-            owner: String::new(),
-            claim_host: String::new(),
-            claim_agent: String::new(),
-            claimed_at: None,
-            error_signature: cmd_json,
-            origin_host: "hub".into(),
-            created_by: "lead@hub".into(),
-            created_at: agent_store::Time::now(),
-            updated_at: agent_store::Time::now(),
-            closed_at: Some(agent_store::Time::now()),
-            import_note_author: "lead@hub".into(),
-            import_note_body: "imported".into(),
-            import_note_meta: meta,
-            votes: Vec::new(),
+        .mutate_task_item(&imported.id, None, |c| {
+            c.item.state = "done".into();
+            c.item.outcome = "note".into();
+            c.item.resolution = "fixed in abc1234".into();
+            Ok(())
         })
+        .unwrap();
+    store
+        .add_task_note(
+            &imported.id,
+            None,
+            &agent_store::task_items::NewTaskNote {
+                kind: "import".into(),
+                author: "lead@hub".into(),
+                body: "imported".into(),
+                meta,
+            },
+        )
         .unwrap();
 
     // 2. New v3 report uses friction:<item_id>.
@@ -316,11 +322,6 @@ fn index_work_corpus_reads_reports_closed_tasks_and_human_notes() {
     assert!(legacy.title.starts_with("[DONE:note] hub-t1 (rmuxai): "), "{}", legacy.title);
     assert!(legacy.body.contains("timeout waiting for idle"), "{}", legacy.body);
     assert!(legacy.seed.ends_with("Fix: fixed in abc1234"), "{}", legacy.seed);
-    assert!(
-        legacy.body.contains("friction:hub#12") && legacy.body.contains("hub-ab12cd34ef56"),
-        "the legacy record is searchable: {}",
-        legacy.body
-    );
 
     let fresh = notes.iter().find(|n| n.id == "work:hub-t2").expect("the v3 report");
     // Closed by the store when the task that resolves it was done.
@@ -454,34 +455,39 @@ fn leaf_index_sync_keeps_work_corpus_on_hub_error_and_matches_hub_doc_ids() {
     meta.insert("kind".into(), serde_json::json!("error"));
     meta.insert("cwd".into(), serde_json::json!("/home/user/alpha"));
     meta.insert("accept_note".into(), serde_json::json!("investigating"));
+    let imported = hub_store
+        .create_task_item(
+            "hub",
+            &agent_store::task_items::NewTaskItem {
+                title: "legacy wait timeout".into(),
+                body: "Kind: error\n\ndetail text".into(),
+                source: "rmuxai".into(),
+                created_by: "lead@hub".into(),
+                kind: "report".into(),
+                origin_host: "hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     hub_store
-        .apply_outbox_import_legacy(&agent_store::LegacyImportInput {
-            store_host: "hub".into(),
-            idem_key: "friction:hub-ab12cd34ef56".into(),
-            applied_by_host: "hub".into(),
-            legacy_ref: "friction:hub#12".into(),
-            duplicate_of_idem_key: None,
-            title: "legacy wait timeout".into(),
-            body: "Kind: error\n\ndetail text".into(),
-            state: "done".into(),
-            outcome: "note".into(),
-            resolution: "fixed in abc1234".into(),
-            source: "rmuxai".into(),
-            owner: String::new(),
-            claim_host: String::new(),
-            claim_agent: String::new(),
-            claimed_at: None,
-            error_signature: String::new(),
-            origin_host: "hub".into(),
-            created_by: "lead@hub".into(),
-            created_at: agent_store::Time::date_utc(2026, 12, 1, 10, 0, 0, 0),
-            updated_at: agent_store::Time::date_utc(2026, 12, 1, 10, 0, 0, 0),
-            closed_at: Some(agent_store::Time::date_utc(2026, 12, 1, 12, 0, 0, 0)),
-            import_note_author: "lead@hub".into(),
-            import_note_body: "imported".into(),
-            import_note_meta: meta,
-            votes: Vec::new(),
+        .mutate_task_item(&imported.id, None, |c| {
+            c.item.state = "done".into();
+            c.item.outcome = "note".into();
+            c.item.resolution = "fixed in abc1234".into();
+            Ok(())
         })
+        .unwrap();
+    hub_store
+        .add_task_note(
+            &imported.id,
+            None,
+            &agent_store::task_items::NewTaskNote {
+                kind: "import".into(),
+                author: "lead@hub".into(),
+                body: "imported".into(),
+                meta,
+            },
+        )
         .unwrap();
     hub_store
         .create_task_item(

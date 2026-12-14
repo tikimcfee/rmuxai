@@ -161,7 +161,7 @@ pub fn value(host: &str, s: &SessionRow, c: Column) -> Value {
 )]
 pub struct SessionKey {
     pub host: String,
-    /// `harness:session_id`, what `agent manage untrack` takes.
+    /// `harness:session_id`, what `manage_untrack` takes.
     pub key: String,
 }
 

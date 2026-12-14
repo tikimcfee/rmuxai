@@ -43,10 +43,6 @@ pub fn practice_status_report(
     if let (Some(active), Some((home, claude_dir))) = (active.as_ref(), disk_env) {
         let disk = inspect_detected_harnesses(active, home, claude_dir);
         if !disk.is_empty() {
-            let mut merged = disk.clone();
-            if let Some(aider_ver) = harnesses.get("aider").copied() {
-                merged.insert("aider".to_string(), aider_ver);
-            }
             let all_match = disk.values().all(|&v| v == active_ver);
             drift = !all_match;
             applied_ver = if all_match {
@@ -54,7 +50,7 @@ pub fn practice_status_report(
             } else {
                 disk.values().copied().max().unwrap_or(0)
             };
-            harnesses = merged;
+            harnesses = disk;
         }
     }
 

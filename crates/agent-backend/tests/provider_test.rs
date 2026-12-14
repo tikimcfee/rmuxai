@@ -22,15 +22,6 @@ fn test_claude_exit_command() {
 }
 
 #[test]
-fn test_aider_exit_command() {
-    let provider = namedagents::new_aider_backend();
-    assert!(
-        !provider.exit_command().is_empty(),
-        "exit_command() returned empty string"
-    );
-}
-
-#[test]
 fn test_status_string() {
     for (status, expected) in [
         (Status::Unknown, "unknown"),
@@ -154,11 +145,6 @@ fn test_with_model() {
             shell_quote(namedagents::CLAUDE_SPAWN_SETTINGS)
         )
     );
-    let aider = namedagents::new_aider_backend();
-    assert_eq!(
-        aider.with_model(&aider.launch_command(), "sonnet"),
-        "aider --model 'sonnet'"
-    );
     // agy's launch line ends with the report of its exit: the model goes to
     // agy, ahead of it.
     let dir = common::temp_dir();
@@ -217,12 +203,6 @@ fn test_with_effort() {
     // claude takes a model and --effort as they are; agy's model ids carry
     // the effort.
     assert_eq!(ec.model_at_effort("opus", "high"), None);
-    // aider takes a model but no effort.
-    assert!(
-        namedagents::new_aider_backend()
-            .as_effort_chooser()
-            .is_none()
-    );
     // agy's goes ahead of the report of its exit, as its model does.
     let dir = common::temp_dir();
     let agy = namedagents::new_agy_backend_with_config(AgyConfig {

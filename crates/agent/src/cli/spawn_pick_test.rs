@@ -45,9 +45,9 @@ fn agy_reports_its_footer_model() {
     );
     assert_eq!(
         super::spawn::agy_reports("a", Some(" Select login method:\n")),
-        "agy hasn't shown the model it runs yet: its footer will (agent capture a).\n"
+        "agy hasn't shown the model it runs yet: its footer will (agent logs a --screen).\n"
     );
-    assert!(super::spawn::agy_reports("a@hub", None).contains("agent capture a@hub"));
+    assert!(super::spawn::agy_reports("a@hub", None).contains("agent logs a@hub --screen"));
 }
 
 #[test]
@@ -65,7 +65,7 @@ fn pick_flag_help_names_the_kinds() {
     );
 }
 
-// What --pick and --saved don't go with is refused before the roster is
+// What --pick doesn't go with is refused before the roster is
 // read; so is a kind that isn't one.
 #[test]
 fn spawn_pick_refusals() {
@@ -80,20 +80,8 @@ fn spawn_pick_refusals() {
             "doesn't go with --effort",
         ),
         (
-            vec!["spawn", "x", "--saved", "qe", "--backend", "claude"],
-            "--saved chooses the backend, model and effort, so it doesn't go with --backend",
-        ),
-        (
-            vec!["spawn", "x", "--pick", "edit", "--saved", "qe"],
-            "--pick and --saved don't go together",
-        ),
-        (
             vec!["spawn", "x", "--pick", "nope"],
             "--pick nope: \"nope\" isn't a task kind",
-        ),
-        (
-            vec!["spawn", "x", "--saved", "bad name"],
-            "can't name a saved pick",
         ),
     ] {
         let e = fails(&mut env, &words);
@@ -107,11 +95,10 @@ fn spawn_pick_refusals() {
     );
 }
 
-// --pick spawns the roster's top entry for the kind and says why; --saved
-// spawns a kept pick while its entry is available; with nothing available,
-// the refusal lists what roster list shows.
+// --pick spawns the roster's top entry for the kind and says why; with nothing
+// available, the refusal lists what roster list shows.
 #[test]
-fn spawn_pick_and_saved() {
+fn spawn_pick_works_and_refuses_when_empty() {
     crate::require_termd!();
     let mut env = setup();
     must(
@@ -149,28 +136,7 @@ fn spawn_pick_and_saved() {
         "{out}"
     );
 
-    must(
-        &mut env,
-        &["roster", "pick", "--task", "edit", "--save", "qe"],
-    );
-    let out = must(&mut env, &["spawn", "p3", "--saved", "qe"]);
-    assert!(
-        out.starts_with("Spawning saved pick qe@1: cat/, picked for edit (tasks include edit; no notes on edit; fast); its entry is available.\nSpawned agent p3 "),
-        "{out}"
-    );
-    // A saved pick is spawned on its own host only.
-    let e = fails(&mut env, &["spawn", "p4@hub", "--saved", "qe"]);
-    assert!(
-        e.contains("saved pick qe@1 runs cat/ on local, but the agent is named for hub"),
-        "{e}"
-    );
-
     must(&mut env, &["roster", "disable", "cat/"]);
-    let e = fails(&mut env, &["spawn", "p4", "--saved", "qe"]);
-    assert!(
-        e.contains("saved pick qe@1 runs cat/ on local, which is off: disabled now: agent roster pick --task edit picks again"),
-        "{e}"
-    );
     let e = fails(&mut env, &["spawn", "p4", "--pick", "edit"]);
     assert!(
         e.contains("--pick edit: nothing to spawn: no roster entry is available")

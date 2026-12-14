@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
-# The manager's view of a host, as `agent manage --json` prints it and displays draw
+# The manager's view of a host (`OP_MANAGE` / `control.sock` `view`) that displays draw
 # via `agent-manager-core`. Wire types live in `agent-wire` and are re-exported here
 # beside pure UI classification/formatting helpers and local usage-snapshot reading.
 [dependencies]

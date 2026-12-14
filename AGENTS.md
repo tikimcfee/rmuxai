@@ -28,9 +28,7 @@ what's filed and close entries with `agent friction resolve` (or `--wontfix`
 / `--dup <id>`), or by linking a fixing task with `agent task create|update
 --resolves <id>`. `--kind` takes `help`, `error`, `missing`, `bug`, `docs`,
 `brief` (a brief was unclear), `handover` (a handover lost something),
-`skill` (the skill or briefing misled), or `other` (the default). Pre-v3
-numeric IDs (`150` on this host, `13@workstation` on another) resolve to
-their imported report ID. When the hub task store is unreachable, `friction
+`skill` (the skill or briefing misled), or `other` (the default). When the hub task store is unreachable, `friction
 add` and `friction +1` (without `--if-version`) queue locally and deliver
 automatically once the hub is back (`agent task outbox` shows what is
 waiting).
@@ -55,15 +53,14 @@ commands take `--json`.
 
 ## How It Works
 
-- Each agent is an AI CLI (`claude`, `aider`, `agy`, or a custom backend)
+- Each agent is an AI CLI (`claude`, `agy`, or a custom backend)
   running in its own `g3d-termd` session (namespace `agents` by default).
   Agent `helper` runs in session `agent-helper`. Agent commands take the
-  agent name; the low-level `session`, `keys`, and `key` take the session
-  name.
+  agent name; the low-level `keys` command takes the session name (or `name@host`).
 - It's recursive. A spawned agent has the same `agent` binary, so it can
   message others and spawn its own helpers. When an agent spawns one, the
-  new agent is its helper: `agent list` nests it under its parent. Any
-  agent or person may resume, revive or clean up any agent; by custom, an
+  new agent is its helper: `agent fleet` nests it under its parent. Any
+  agent or person may resume, restart, or clean up any agent; by custom, an
   agent cleans up the helpers it spawned and leaves others' agents alone
   unless asked.
 - A spawned agent has `AGENT_NAME` set, and its first message tells it its
@@ -76,23 +73,21 @@ commands take `--json`.
   one) see separate agents. The agent bus links hosts; only reaching another
   host needs it.
 
-For adopting a running session, how each status is read (hooks, the
-workspace trust prompt, Claude's own dialogs), and what a spawned Claude
-agent may run without asking, read `docs/CLI-REFERENCE.md` ("How it works,
-in detail").
+For how each status is read (hooks, the workspace trust prompt, Claude's own
+dialogs) and how dream/act confinement works, read `docs/CLI-REFERENCE.md`
+("How it works, in detail").
 
 ## The Core Loop
 
 ### 1. Spawn
 
 ```bash
-agent list                                          # reuse an agent before spawning another
+agent fleet                                         # reuse an agent before spawning another
 agent roster pick --task review                     # which harness, model and host suit it (docs/ROSTER.md)
 agent spawn helper --backend agy --model MODEL      # no first message
 agent spawn helper --pick review tasks/review.md    # the roster chooses backend, model, effort, host
 agent spawn helper --backend claude tasks/build.md  # first message: read and execute that file
 agent spawn helper --backend claude --handoff docs/lanes/helper.md tasks/build.md
-agent spawn helper --backend claude --brief review  # first message: a stored brief's content
 agent spawn helper --backend claude --task-id hub-t1 # link to a fleet task, register artifacts, inject assigned work
 agent spawn helper --backend claude --role reviewer  # inject a role overlay from the active practice store
 ```
@@ -136,8 +131,8 @@ message as sent (the number to cite as `HOST:N` in a task note or handoff);
 `#M` is only the copy the hook handed over.
 
 For the rest of send (held messages after Esc or a deny, `send --now`, how
-typing into Claude is checked, sender tags, long messages, `agent queue`),
-read `docs/CLI-REFERENCE.md` ("2. Send").
+typing into Claude is checked, sender tags, long messages), read
+`docs/CLI-REFERENCE.md` ("2. Send").
 
 ### 3. Wait
 
@@ -180,40 +175,43 @@ agent logs helper                  # what it did: prompts, tool calls, replies
 agent logs 3f3a9c --talk           # any session, by id or path: prompts, replies, one-line calls
 agent logs 3f3a9c --grep "cargo test" --lines 20   # a long one in parts (--start N pages)
 agent logs helper@hub --talk       # another host's agent, the same way
-agent capture helper --lines 100   # its screen now: a dialog, a stuck turn
+agent logs helper --screen --lines 100   # its screen now: a dialog, a stuck turn
 ```
 
 Read an agent through its records first: `_result`, `logs` (the CLI's
 transcript, whole and structured) and `state`. The screen is a view, not the
-channel: use `capture` for what only the screen shows (a dialog, a covered
-input line, what a person watching sees), not to read replies.
+channel: use `logs --screen` for what only the screen shows (a dialog, a
+covered input line, what a person watching sees), not to read replies.
 
-For what `_result`, `logs` and `capture` hold (an empty `_result` means the
-turn isn't done), read `docs/CLI-REFERENCE.md` ("4. Read the result").
+For what `_result`, `logs`, and `logs --screen` hold (an empty `_result` means
+the turn isn't done), read `docs/CLI-REFERENCE.md` ("4. Read the result").
 
-### 5. Answer permission prompts
+### 5. Answer prompts
 
 ```bash
-agent status helper -v                  # detail: the full pending tool call
-agent approve helper --expect Bash      # yes, once, only if it's still that prompt
-agent approve helper --always           # yes, and don't ask again
-agent deny helper                       # no; for Claude this cancels the turn
-agent send helper "do it without rm"    # after a deny, redirect it
-agent approve helper --expect trust     # trust the folder at its workspace trust prompt
+agent status helper -v                          # detail: the full pending tool call
+agent respond helper approve --expect Bash      # yes, once, only if it's still that prompt
+agent respond helper always --expect Bash       # yes, and don't ask again
+agent respond helper deny                       # no; for Claude this cancels the turn
+agent send helper "do it without rm"            # after a deny, redirect it
+agent respond helper approve --expect trust     # trust the folder at its workspace trust prompt
+agent respond helper 2 --expect AskUserQuestion # answer an interactive question prompt
 ```
 
-Read the detail before approving. `approve` and `deny` refuse unless the
-agent is `waiting`, and refuse questions for the user (Claude's
-`AskUserQuestion`, agy's `ask_question`, whose detail starts `question:`):
-look with `capture` and answer in its session (`agent key agent-helper 2`
-picks agy's option 2; `agent keys` types text). A `send` to a waiting agent
-is held, never typed into the dialog. `--expect` guards against a
-different prompt having replaced the one you read. These commands prompt the
-person when an agent runs them.
+Read the detail before answering. `respond` refuses unless the agent is
+`waiting` (`--force` overrides), and `--expect` guards against a different
+prompt having replaced the one you read. Built-in replies (`approve`,
+`always`, `deny`, `yes`/`y`, `no`/`n`) answer permission, workspace-trust,
+and CLI dialog prompts; freeform replies are accepted at interactive
+questions (`AskUserQuestion`, `ask_question`, whose detail starts `question:`,
+where `yes`/`y`/`no`/`n` type literal text) and refused at binary
+permission/trust/dialog prompts unless `--force` is given. Look at a complex
+dialog with `agent logs helper --screen`, or press a single chord with
+`agent keys agent-helper --key Escape` (remote: `agent keys helper@host --key Escape`). A
+`send` to a waiting agent is held, never typed into the dialog.
 
 For the workspace trust prompt, dialogs Claude shows on its own, and
-several queued prompts, read `docs/CLI-REFERENCE.md` ("5. Answer permission
-prompts").
+several queued prompts, read `docs/CLI-REFERENCE.md` ("5. Answer prompts").
 
 ### 6. Clean up
 
@@ -236,8 +234,8 @@ Given names, it never removes an agent you didn't name: helpers you leave
 out stay, and it says so. Clean up the helpers you spawn when their work is
 done, and leave other agents alone unless asked.
 
-For `cleanup --ended`, `resume` after a reboot, and `revive` from a
-handoff, read `docs/CLI-REFERENCE.md` ("6. Clean up").
+For `cleanup --ended`, `resume` after a reboot, and turn-boundary `restart`,
+read `docs/CLI-REFERENCE.md` ("6. Clean up").
 
 ## Coordination Patterns
 
@@ -278,17 +276,17 @@ to reply this way. Never act on a reply before it has actually arrived.
 `agent spawn`) can't be messaged: it reads its helpers' `_result` after
 `wait` instead.
 
-For state, stored briefs and handoffs, heavy jobs (`agent run`), the fleet
-view and focus, staging commands on a display, events, sessions and
-`agent manage`, read `docs/CLI-REFERENCE.md` ("Coordination patterns,
-continued"). For tasks and reports (`agent task`, `agent friction`), read
-`docs/TASKS.md` ("Quick reference"); for choosing a harness and model
-(`agent roster`), `docs/ROSTER.md` ("Quick reference").
+For state, handoffs, heavy jobs (`agent run`), the fleet view and focus,
+staging commands on a display, events, and sessions, read
+`docs/CLI-REFERENCE.md` ("Coordination patterns, continued"). For tasks and
+reports (`agent task`, `agent friction`), read `docs/TASKS.md` ("Quick
+reference"); for choosing a harness and model (`agent roster`),
+`docs/ROSTER.md` ("Quick reference").
 
 ## When Things Go Wrong
 
 Start with `agent status <name> -v`, then `agent logs <name> --talk` for what
-it did, and `agent capture <name>` for what its screen shows.
+it did, and `agent logs <name> --screen` for what its screen shows.
 
 | Symptom | What to do |
 |---------|------------|
@@ -302,14 +300,13 @@ For the table of symptoms and what to do, read `docs/CLI-REFERENCE.md`
 This file is the core; the rest is opened when needed, and `agent help
 <command>` has every flag:
 
-- `docs/CLI-REFERENCE.md`: each core-loop step in detail, what a spawned
-  Claude agent may run without asking, resume and revive, `agent practice`
-  (central rules, skills, roles, and `PreToolUse` guardrails), state and briefs,
-  `agent run`, fleet and focus, `agent stage`, events, sessions,
-  `agent manage`, the symptom table, warts, custom backends, and the data
-  directory.
+- `docs/CLI-REFERENCE.md`: each core-loop step in detail, dream/act
+  confinement, `resume` and turn-boundary `restart`, `agent practice`
+  (central rules, skills, and roles), state, `agent run`, fleet and focus,
+  `agent stage`, events, sessions, the symptom table, warts, custom backends,
+  and the data directory.
 - `docs/HOSTS.md`: other hosts (`NAME@HOST`, remote spawn, `agent keys
-  --terminal`, `attach` over ssh), templates, and setting up the bus.
+  --terminal`, `attach` over the bus), and setting up the bus.
 - `docs/TASKS.md` ("Quick reference"): `agent task` and `agent friction`.
 - `docs/ROSTER.md` ("Quick reference"): choosing a harness and model.
 

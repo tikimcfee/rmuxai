@@ -1,6 +1,6 @@
 //! Unit and integration tests for `agent task` CLI verbs (task schema v3),
 //! git-checked refs, check badges, land-check, installs, local vs bus routing,
-//! output sanitization, and pre-allowed command lists (`docs/TASKS.md` 1c).
+//! output sanitization, and dream read-only command rules (`docs/TASKS.md`).
 
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -10,13 +10,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
-use agent_allowcmd::Checker;
 use agent_base::config::TaskCheckConfig;
 use agent_bus::{
     DaemonConfig, OP_TASKS, TaskAction, TaskDetail, TaskInstall, TaskInstallSource, TaskItem,
     TaskNote, TaskNoteKind, TaskRecordCheckRequest, TaskRef, TaskReply, TaskRequest, TaskState,
     start_daemon, subject_serves,
 };
+use agent_service::Checker;
 use agent_service::{TaskCaller, new_rpc_handler};
 use agent_store::Agent;
 use agent_termd::{Ops, Session};
@@ -430,8 +430,7 @@ fn source_checked_refs_short_rev_bogus_wrong_line_published_and_landed() {
         "published update output:\n{out}"
     );
 
-    // The pre-v3 states are refused with the badges hint, for an agent and a
-    // person at a terminal alike.
+    // Unknown states are refused for an agent and a person at a terminal alike.
     for tty in [false, true] {
         if tty {
             vars.remove("AGENT_NAME");
@@ -443,7 +442,10 @@ fn source_checked_refs_short_rev_bogus_wrong_line_published_and_landed() {
             None,
         )
         .unwrap_err();
-        assert_eq!(format!("{err:#}"), agent_bus::TASK_PRE_V3_STATE_HINT);
+        assert!(
+            format!("{err:#}").contains("invalid task state"),
+            "unexpected error: {err:#}"
+        );
     }
     vars.set("AGENT_NAME", "worker");
 
@@ -685,7 +687,7 @@ fn local_direct_and_remote_bus_paths_match_and_no_store_fails_loudly() {
 }
 
 #[test]
-fn task_pre_allowed_and_dream_read_rules() {
+fn task_dream_read_rules() {
     use std::os::unix::fs::PermissionsExt as _;
 
     let tmp = temp_dir("task-allow-");
@@ -707,47 +709,6 @@ fn task_pre_allowed_and_dream_read_rules() {
         c
     };
 
-    let safe = make_checker(agent_service::AGENT_SAFE_COMMANDS);
-    for cmd in [
-        "agent task list --source rmuxai",
-        "agent task show hub-t1",
-        "agent task create \"Fix bug\"",
-        "agent task claim hub-t1",
-        "agent task update hub-t1 --state blocked --note waiting",
-        "agent task note hub-t1 \"rebased\"",
-        "agent task check hub-t1 --job 17",
-        "agent task land-check --source rmuxai",
-        "agent task install-check",
-        "agent task install-check hub-t1 --host laptop",
-        "agent task block hub-t1 --reason waiting",
-        "agent task done hub-t1 --resolution \"fixed in task.rs\"",
-        "agent task artifacts --landed",
-    ] {
-        assert!(
-            safe.check(cmd, "/tmp").is_ok(),
-            "expected AGENT_SAFE_COMMANDS to allow: {cmd}"
-        );
-    }
-    for cmd in [
-        "agent task ready",
-        "agent decide list",
-        "agent decide answer hub-d1 \"yes\" --relayed-from hub:42",
-        "agent task export --json",
-        "agent task import snap.jsonl",
-        "agent task config show",
-        "agent task config checks set rmuxai rmuxai-check",
-        "agent task config checks set rmuxai rmuxai-check --pin",
-        "agent task config checks rm rmuxai",
-        "agent task config sources set rmuxai /srv/rmuxai",
-        "agent task config sources rm rmuxai",
-        "agent task record-install hub-t1 --host laptop --revision 1234567",
-    ] {
-        assert!(
-            safe.check(cmd, "/tmp").is_err(),
-            "expected AGENT_SAFE_COMMANDS to prompt: {cmd}"
-        );
-    }
-
     let dream = make_checker(agent_service::DREAM_READ_COMMANDS);
     for cmd in ["agent task list", "agent task show hub-t1"] {
         assert!(
@@ -757,9 +718,8 @@ fn task_pre_allowed_and_dream_read_rules() {
     }
     for cmd in [
         "agent task create \"x\"",
-        "agent task ready",
         "agent task note hub-t1 \"x\"",
-        "agent decide list",
+        "agent task done hub-t1 --resolution x",
     ] {
         assert!(
             dream.check(cmd, "/tmp").is_err(),
@@ -797,15 +757,6 @@ fn task_open_list_artifacts_done_and_mark_cleaned() {
     .unwrap();
     let id = created["id"].as_str().unwrap();
 
-    // `task ready` is gone: it names the open list, which shows the task.
-    let ready_err = run_cli(
-        &env,
-        &["task", "ready", "--source", "rmuxai"],
-        Some(false),
-        None,
-    )
-    .unwrap_err();
-    assert_eq!(format!("{ready_err:#}"), "use agent task list --state open");
     let open_out = run_cli(
         &env,
         &["task", "list", "--state", "open", "--source", "rmuxai"],
@@ -872,113 +823,6 @@ fn task_open_list_artifacts_done_and_mark_cleaned() {
     )
     .unwrap();
     assert_eq!(none_left, "No artifacts match.\n");
-}
-
-#[test]
-fn queue_from_user_refused_for_agents() {
-    let env = store_env("hub");
-    env.store()
-        .create_agent(&Agent {
-            name: "lead".into(),
-            backend: "shell".into(),
-            session_name: "agent-lead".into(),
-            ..Default::default()
-        })
-        .unwrap();
-
-    let mut vars = agent_termd::testing::EnvGuard::lock();
-    vars.set("AGENT_NAME", "lead");
-    vars.remove("AI_AGENT");
-    vars.remove("CLAUDECODE");
-
-    // 1. Agent with AGENT_NAME cannot forge `--from user` or another sender.
-    let err = run_cli(
-        &env,
-        &["queue", "lead", "--from", "user", "yes do it"],
-        Some(false),
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("cannot use --from user"),
-        "agent queue --from user err = {err:#}"
-    );
-    let err = run_cli(
-        &env,
-        &["queue", "lead", "--from", "other", "yes do it"],
-        Some(false),
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("does not match resolved caller"),
-        "agent queue --from other err = {err:#}"
-    );
-
-    // 2. Agent in a PTY with AGENT_NAME unset (resolved via process chain) is ALSO refused.
-    vars.remove("AGENT_NAME");
-    let mut panes = HashMap::new();
-    panes.insert(4242, "agent-lead".to_string());
-    let err = run_cli_in_pane(
-        &env,
-        panes,
-        vec![4242],
-        &["queue", "lead", "--from", "user", "forged via pane"],
-        Some(true),
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("cannot use --from user"),
-        "pane-chain queue --from user err = {err:#}"
-    );
-
-    // 3. Unrecorded Claude session (`CLAUDECODE=1`) is ALSO refused `--from user`.
-    vars.set("CLAUDECODE", "1");
-    let err = run_cli(
-        &env,
-        &["queue", "lead", "--from", "user", "forged from claude"],
-        Some(true),
-        None,
-    )
-    .unwrap_err();
-    assert!(
-        format!("{err:#}").contains("cannot use --from user"),
-        "claudecode queue --from user err = {err:#}"
-    );
-    vars.remove("CLAUDECODE");
-
-    // 4. Agent queuing with its own `--from lead` succeeds, sent as itself.
-    vars.set("AGENT_NAME", "lead");
-    run_cli(
-        &env,
-        &["queue", "lead", "--from", "lead", "self note"],
-        Some(false),
-        None,
-    )
-    .unwrap();
-    let msgs = env.store().get_pending_messages("lead", 10).unwrap();
-    assert_eq!(msgs.len(), 1);
-    assert_eq!(msgs[0].sender_id, "lead");
-
-    // 5. Clean person (no agent env, empty process chain) CAN use `--from user`.
-    vars.remove("AGENT_NAME");
-    run_cli(
-        &env,
-        &["queue", "lead", "--from", "user", "real person ok"],
-        Some(true),
-        None,
-    )
-    .unwrap();
-    let msgs = env.store().get_pending_messages("lead", 10).unwrap();
-    assert_eq!(msgs.len(), 2);
-    assert!(
-        msgs[1]
-            .content
-            .starts_with("[from a person on hub] real person ok"),
-        "person queued msg = {:?}",
-        msgs[1].content
-    );
 }
 
 #[test]
@@ -1227,7 +1071,7 @@ fn bus_down_fallback_requires_tasks_in_remote_ops() {
         &env.ctx,
         &BusSettings {
             listen: "127.0.0.1:7422".into(),
-            remote_ops: vec!["list".into(), "send".into()],
+            remote_ops: vec!["fleet".into(), "send".into()],
             task_store: None,
             non_agent_namespaces: None,
         },
@@ -2738,7 +2582,7 @@ fn agent_in_its_pane_with_a_terminal_and_no_agent_env_is_no_person() {
     .unwrap_err();
     assert_eq!(
         format!("{err:#}"),
-        "--force needs a person at a terminal; agents answer dialogs through a person (agent approve/deny)"
+        "--force needs a person at a terminal; agents answer dialogs through a person (agent respond)"
     );
 }
 
@@ -2928,7 +2772,7 @@ fn task_update_refuses_old_states_and_no_job_for_everyone_and_bare_job() {
     let id = created["id"].as_str().unwrap();
     run_cli(&env, &["task", "claim", id], Some(false), None).unwrap();
 
-    // 1. The pre-v3 states and `--no-job` are gone for every caller: an agent
+    // 1. Removed states and `--no-job` are rejected for every caller: an agent
     // via AGENT_NAME, an agent in its pane with AGENT_NAME unset (process
     // chain), a caller with no terminal, and a person at a terminal.
     let green = [
@@ -2936,7 +2780,10 @@ fn task_update_refuses_old_states_and_no_job_for_everyone_and_bare_job() {
     ];
     let no_job = ["task", "update", id, "--no-job", "--note", "by hand"];
     let err = run_cli(&env, &green, Some(false), None).unwrap_err();
-    assert_eq!(format!("{err:#}"), agent_bus::TASK_PRE_V3_STATE_HINT);
+    assert!(
+        format!("{err:#}").contains("invalid task state"),
+        "unexpected error: {err:#}"
+    );
     let err = run_cli(&env, &no_job, Some(false), None).unwrap_err();
     assert!(
         format!("{err:#}").contains("--no-job"),
@@ -2946,10 +2793,16 @@ fn task_update_refuses_old_states_and_no_job_for_everyone_and_bare_job() {
     vars.remove("AGENT_NAME");
     let panes = HashMap::from([(7070, "agent-worker".to_string())]);
     let err = run_cli_in_pane(&env, panes, vec![7070], &green, Some(true), None).unwrap_err();
-    assert_eq!(format!("{err:#}"), agent_bus::TASK_PRE_V3_STATE_HINT);
+    assert!(
+        format!("{err:#}").contains("invalid task state"),
+        "unexpected error: {err:#}"
+    );
     for tty in [false, true] {
         let err = run_cli(&env, &green, Some(tty), None).unwrap_err();
-        assert_eq!(format!("{err:#}"), agent_bus::TASK_PRE_V3_STATE_HINT);
+        assert!(
+            format!("{err:#}").contains("invalid task state"),
+            "unexpected error: {err:#}"
+        );
         let err = run_cli(&env, &no_job, Some(tty), None).unwrap_err();
         assert!(
             format!("{err:#}").contains("--no-job"),
@@ -2960,30 +2813,8 @@ fn task_update_refuses_old_states_and_no_job_for_everyone_and_bare_job() {
     assert_eq!(detail.item.state, TaskState::Active);
     assert!(detail.item.check_rev.is_empty());
 
-    // 2. `--state in_progress` still reads as active, saying so on stderr.
+    // 2. `task update --job` without `--landed-via` is refused, pointing to `agent task check`.
     vars.set("AGENT_NAME", "worker");
-    let cwd = temp_dir("agent-in-progress-");
-    let (res, err) = run_cli_with_cwd(
-        &env,
-        cwd.path(),
-        &[
-            "task",
-            "update",
-            id,
-            "--state",
-            "in_progress",
-            "--note",
-            "still on it",
-        ],
-    );
-    let out = res.unwrap();
-    assert!(out.contains("(active,"), "in_progress out:\n{out}");
-    assert!(
-        err.contains("hint: --state in_progress is now active"),
-        "in_progress stderr:\n{err}"
-    );
-
-    // 3. `task update --job` without `--landed-via` is refused, pointing to `agent task check`.
     let err = run_cli(
         &env,
         &["task", "update", id, "--job", "1"],
@@ -3816,56 +3647,6 @@ fn task_note_and_a_note_only_update_queue_in_the_outbox_while_the_hub_is_unreach
 }
 
 #[test]
-fn task_done_and_cancel_refuse_a_report_until_friction_resolve() {
-    let env = store_env("hub");
-    let mut vars = agent_termd::testing::EnvGuard::lock();
-    vars.set("AGENT_NAME", "worker");
-    vars.remove("AI_AGENT");
-    vars.remove("CLAUDECODE");
-    let report = env
-        .store()
-        .create_task_item(
-            "hub",
-            &agent_store::task_items::NewTaskItem {
-                title: "it trips".into(),
-                created_by: "lead@hub".into(),
-                kind: "report".into(),
-                origin_host: "hub".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let id = report.id.as_str();
-    let want =
-        format!("{id} is a report: close it with agent friction resolve {id} --resolution \"...\"");
-    for args in [
-        &["task", "done", id, "--resolution", "fixed"][..],
-        &[
-            "task",
-            "update",
-            id,
-            "--state",
-            "done",
-            "--resolution",
-            "fixed",
-        ][..],
-        &[
-            "task",
-            "update",
-            id,
-            "--state",
-            "cancelled",
-            "--resolution",
-            "dup",
-        ][..],
-    ] {
-        let err = run_cli(&env, args, Some(false), None).unwrap_err();
-        assert_eq!(format!("{err:#}"), want, "{args:?}");
-    }
-    assert_eq!(show_detail(&env, id).item.state, TaskState::Open);
-}
-
-#[test]
 fn no_ref_task_cli_lifecycle_moves_cleanly_without_source() {
     let env = store_env("hub");
     let mut vars = agent_termd::testing::EnvGuard::lock();
@@ -3972,324 +3753,6 @@ fn no_ref_task_cli_lifecycle_moves_cleanly_without_source() {
         cancelled.contains("(cancelled,"),
         "cancel out:\n{cancelled}"
     );
-}
-
-#[test]
-fn client_refuses_every_action_against_a_pre_v3_store_host() {
-    use std::sync::atomic::AtomicUsize;
-
-    let Some(busd) = busd_binary() else {
-        eprintln!("skipping pre-v3 store guard bus test: no agent-busd binary");
-        return;
-    };
-
-    struct SchemaStubHandler {
-        schema_version: u32,
-        info_calls: Arc<AtomicUsize>,
-        other_calls: Arc<AtomicUsize>,
-    }
-
-    impl agent_bus::Handler for SchemaStubHandler {
-        fn list(
-            &self,
-            _: &agent_bus::Context,
-            _: agent_bus::ListRequest,
-        ) -> anyhow::Result<agent_bus::ListResponse> {
-            unreachable!()
-        }
-        fn status(
-            &self,
-            _: &agent_bus::Context,
-            _: agent_bus::StatusRequest,
-        ) -> anyhow::Result<agent_bus::StatusResponse> {
-            unreachable!()
-        }
-        fn capture(
-            &self,
-            _: &agent_bus::Context,
-            _: agent_bus::CaptureRequest,
-        ) -> anyhow::Result<agent_bus::CaptureResponse> {
-            unreachable!()
-        }
-        fn send(
-            &self,
-            _: &agent_bus::Context,
-            _: agent_bus::SendRequest,
-        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
-            unreachable!()
-        }
-        fn respond(
-            &self,
-            _: &agent_bus::Context,
-            _: agent_bus::RespondRequest,
-        ) -> anyhow::Result<()> {
-            unreachable!()
-        }
-        fn deliver(
-            &self,
-            _: &agent_bus::Context,
-            _: agent_bus::RespondRequest,
-        ) -> anyhow::Result<agent_bus::DeliverResponse> {
-            unreachable!()
-        }
-        fn keys(&self, _: &agent_bus::Context, _: agent_bus::KeysRequest) -> anyhow::Result<()> {
-            unreachable!()
-        }
-        fn spawn(
-            &self,
-            _: &agent_bus::Context,
-            _: agent_bus::SpawnRequest,
-        ) -> anyhow::Result<agent_bus::SpawnResponse> {
-            unreachable!()
-        }
-        fn friction(
-            &self,
-            _: &agent_bus::Context,
-            _: agent_bus::FrictionRequest,
-        ) -> anyhow::Result<agent_bus::FrictionResponse> {
-            unreachable!()
-        }
-        fn logs(
-            &self,
-            _: &agent_bus::Context,
-            _: agent_bus::LogsRequest,
-        ) -> anyhow::Result<agent_bus::LogsResponse> {
-            unreachable!()
-        }
-        fn resume(
-            &self,
-            _: &agent_bus::Context,
-            _: agent_bus::ResumeRequest,
-        ) -> anyhow::Result<agent_bus::ResumeResponse> {
-            unreachable!()
-        }
-        fn tasks(
-            &self,
-            _ctx: &agent_bus::Context,
-            req: agent_bus::TaskRequest,
-        ) -> anyhow::Result<agent_bus::TaskReply> {
-            match req.action {
-                agent_bus::TaskAction::Info => {
-                    self.info_calls.fetch_add(1, Ordering::SeqCst);
-                    Ok(agent_bus::TaskReply::Info(agent_bus::TaskStoreInfo {
-                        store_host: "hub".into(),
-                        prefixes: vec!["hub".into()],
-                        schema_version: self.schema_version,
-                        features: Default::default(),
-                    }))
-                }
-                agent_bus::TaskAction::List(_) => {
-                    self.other_calls.fetch_add(1, Ordering::SeqCst);
-                    Ok(agent_bus::TaskReply::Items(vec![]))
-                }
-                _ => {
-                    self.other_calls.fetch_add(1, Ordering::SeqCst);
-                    anyhow::bail!("unexpected non-info call on schema-stub store")
-                }
-            }
-        }
-    }
-
-    let hub_dir = super::testenv::socket_temp_dir("th1-", "data/bus/bus.sock");
-    let mut hub_cfg = super::testenv::test_config(&hub_dir.path().join("data"));
-    hub_cfg.host = "hub".into();
-    hub_cfg.ensure_dirs().unwrap();
-
-    let leaf_dir = super::testenv::socket_temp_dir("tl2-", "data/bus/bus.sock");
-    let mut leaf_cfg = super::testenv::test_config(&leaf_dir.path().join("data"));
-    leaf_cfg.host = "laptop".into();
-    leaf_cfg.ensure_dirs().unwrap();
-
-    let mut vars = agent_termd::testing::EnvGuard::lock();
-    vars.set("AGENT_NAME", "worker");
-    vars.remove("AI_AGENT");
-    vars.remove("CLAUDECODE");
-
-    let hub_id = agent_bus::init_identity(hub_cfg.bus_dir(), "hub").unwrap();
-    let leaf_id = agent_bus::init_identity(leaf_cfg.bus_dir(), "laptop").unwrap();
-    agent_bus::trust_peer(hub_cfg.bus_dir(), leaf_id.public_bundle("")).unwrap();
-
-    let hub_d = start_daemon(DaemonConfig {
-        dir: hub_cfg.bus_dir().into(),
-        host: "hub".into(),
-        leaf_listen: "127.0.0.1:-1".into(),
-        remote_ops: Some(
-            agent_bus::DEFAULT_REMOTE_OPS
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-        ),
-        busd_path: Some(busd.clone()),
-    })
-    .expect("hub daemon");
-    let hub_url = format!("tls://{}", hub_d.leaf_addr());
-    agent_bus::trust_peer(leaf_cfg.bus_dir(), hub_id.public_bundle(&hub_url)).unwrap();
-    let leaf_d = start_daemon(DaemonConfig {
-        dir: leaf_cfg.bus_dir().into(),
-        host: "laptop".into(),
-        leaf_listen: String::new(),
-        remote_ops: Some(
-            agent_bus::DEFAULT_REMOTE_OPS
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-        ),
-        busd_path: Some(busd),
-    })
-    .expect("leaf daemon");
-
-    agent_base::await_::until("laptop linked to v1 hub", || {
-        let n = hub_d.linked_peers();
-        (format!("{n} peers"), n == 1)
-    });
-
-    let hub_conn = agent_bus::connect_local(hub_cfg.bus_dir(), "hub").unwrap();
-    let leaf_conn = agent_bus::connect_local(leaf_cfg.bus_dir(), "laptop").unwrap();
-
-    let info_calls = Arc::new(AtomicUsize::new(0));
-    let other_calls = Arc::new(AtomicUsize::new(0));
-    let handler = Arc::new(SchemaStubHandler {
-        schema_version: 1,
-        info_calls: Arc::clone(&info_calls),
-        other_calls: Arc::clone(&other_calls),
-    });
-    let rpc = agent_bus::serve_rpc(&hub_conn, "hub", handler, &[OP_TASKS]).unwrap();
-    let mut live_sub = leaf_conn
-        .follow_alive(&subject_serves("*", OP_TASKS))
-        .unwrap();
-    let _serves = hub_conn
-        .declare_alive(&subject_serves("hub", OP_TASKS))
-        .unwrap();
-    hub_conn.flush().unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let rem = deadline.saturating_duration_since(Instant::now());
-        assert!(!rem.is_zero(), "serves/tasks did not cross link");
-        let msg = live_sub.next_msg(rem).unwrap();
-        if !msg.is_delete() && msg.subject == subject_serves("hub", OP_TASKS) {
-            break;
-        }
-    }
-
-    let (_tmp, _bare, work) = init_scratch_repo();
-    let head_sha = run_git(&work, &["rev-parse", "HEAD"]);
-    let work_str = work.to_str().unwrap();
-
-    let run_leaf = |args: &[&str]| -> anyhow::Result<String> {
-        let (out, err) = (SharedBuf::default(), SharedBuf::default());
-        let mut ctx = Ctx::new(out.writer(), err.writer());
-        ctx.base_cfg = Some(leaf_cfg.clone());
-        ctx.set_termd(Arc::new(NoTerm));
-        ctx.set_caller_chain(|| Ok(Vec::new()));
-        ctx.attach_terminal = Some(false);
-        let dir = leaf_cfg.bus_dir().to_string();
-        ctx.set_bus_connect(move || agent_bus::connect_local(&dir, "laptop"));
-        execute_ctx(&mut ctx, &words(args))?;
-        Ok(out.contents())
-    };
-
-    // 1. Every CLI task command, plain reads included, is refused BEFORE
-    // reaching a store below schema v3 (schema 1, then schema 2).
-    let expected = agent_bus::pre_v3_store_refusal("hub");
-    let argvs = [
-        vec!["task", "create", "Work", "--source", "rmuxai"],
-        vec![
-            "task",
-            "update",
-            "hub-t1",
-            "--source",
-            "rmuxai",
-            "--revision",
-            &head_sha,
-            "--cwd",
-            work_str,
-        ],
-        vec!["task", "list", "--source", "rmuxai"],
-        vec!["task", "list"],
-        vec!["task", "show", "hub-t1"],
-        vec!["task", "artifacts", "--source", "rmuxai"],
-        vec!["task", "artifacts", "--kind", "checkout"],
-    ];
-    for argv in &argvs {
-        let err = run_leaf(argv).unwrap_err();
-        assert!(
-            format!("{err:#}").contains(&expected),
-            "schema 1: argv={argv:?} err={err:#}"
-        );
-    }
-    assert!(info_calls.load(Ordering::SeqCst) > 0);
-    assert_eq!(
-        other_calls.load(Ordering::SeqCst),
-        0,
-        "no request may reach a schema-1 store host"
-    );
-
-    drop(rpc);
-    let info_v2 = Arc::new(AtomicUsize::new(0));
-    let other_v2 = Arc::new(AtomicUsize::new(0));
-    let handler_v2 = Arc::new(SchemaStubHandler {
-        schema_version: 2,
-        info_calls: Arc::clone(&info_v2),
-        other_calls: Arc::clone(&other_v2),
-    });
-    let rpc_v2 = agent_bus::serve_rpc(&hub_conn, "hub", handler_v2, &[OP_TASKS]).unwrap();
-    hub_conn.flush().unwrap();
-    for argv in &argvs {
-        let err = run_leaf(argv).unwrap_err();
-        assert!(
-            format!("{err:#}").contains(&expected),
-            "schema 2: argv={argv:?} err={err:#}"
-        );
-    }
-    assert!(info_v2.load(Ordering::SeqCst) > 0);
-    assert_eq!(
-        other_v2.load(Ordering::SeqCst),
-        0,
-        "no request may reach a schema-2 store host"
-    );
-
-    // 2. Against a schema-3 store, reusing the same `Ctx` across operations
-    // caches the `Info` probe (1 `Info` call for 2 operations).
-    drop(rpc_v2);
-    let info_v3 = Arc::new(AtomicUsize::new(0));
-    let other_v3 = Arc::new(AtomicUsize::new(0));
-    let handler_v3 = Arc::new(SchemaStubHandler {
-        schema_version: agent_bus::TASK_SCHEMA_VERSION,
-        info_calls: Arc::clone(&info_v3),
-        other_calls: Arc::clone(&other_v3),
-    });
-    let _rpc_v3 = agent_bus::serve_rpc(&hub_conn, "hub", handler_v3, &[OP_TASKS]).unwrap();
-    hub_conn.flush().unwrap();
-
-    let (out, err) = (SharedBuf::default(), SharedBuf::default());
-    let shared_ctx = Ctx::new(out.writer(), err.writer());
-    shared_ctx.set_cfg(leaf_cfg.clone());
-    shared_ctx.set_termd(Arc::new(NoTerm));
-    shared_ctx.set_caller_chain(|| Ok(Vec::new()));
-    let dir = leaf_cfg.bus_dir().to_string();
-    shared_ctx.set_bus_connect(move || agent_bus::connect_local(&dir, "laptop"));
-    super::task_route::call_task_list(
-        &shared_ctx,
-        "",
-        agent_bus::TaskListRequest {
-            source: "rmuxai".into(),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    super::task_route::call_task_list(&shared_ctx, "", agent_bus::TaskListRequest::default())
-        .unwrap();
-    assert_eq!(
-        info_v3.load(Ordering::SeqCst),
-        1,
-        "Info probe must be cached and reused within a single invocation"
-    );
-    assert_eq!(other_v3.load(Ordering::SeqCst), 2);
-
-    drop(_serves);
-    drop(_rpc_v3);
-    drop(leaf_d);
-    drop(hub_d);
 }
 
 /// A checkout that can't be read is an error, never "no source URL" (which
@@ -8092,4 +7555,38 @@ fn task_list_parent_takes_a_short_id() {
         ["hub-t2"],
         "{out}"
     );
+}
+
+#[test]
+fn task_outbox_cli_ignores_historical_applied_import_legacy_rows() {
+    let env = store_env("hub");
+    let store = env.ctx.store().unwrap();
+    let t = agent_store::Time::date_utc(2026, 12, 10, 12, 0, 0, 0);
+    let seq = store
+        .append_task_outbox(
+            "hub-legacy0000000001",
+            r#"{"op":"import_legacy","legacy_ref":"friction:hub#1","title":"historical","kind":"report"}"#,
+            "migration@hub",
+            &t,
+        )
+        .unwrap();
+    store
+        .ack_task_outbox(
+            seq,
+            agent_store::OUTBOX_ACK_APPLIED,
+            "hub-t1",
+            "imported",
+            &t,
+        )
+        .unwrap();
+
+    let out = run_cli(&env, &["task", "outbox"], Some(false), None).unwrap();
+    assert!(
+        out.contains("outbox is empty") || out.contains("No outbox"),
+        "{out}"
+    );
+
+    let json_out = run_cli(&env, &["task", "outbox", "--json"], Some(false), None).unwrap();
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&json_out).unwrap();
+    assert!(rows.is_empty(), "{json_out}");
 }

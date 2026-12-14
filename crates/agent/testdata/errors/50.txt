@@ -2,5 +2,5 @@
 --- stdout
 --- stderr
 Error: accepts 1 arg(s), received 0
-Usage: agent brief get <name> [flags]
-Example: agent brief get research-auth
+Usage: agent roster show HARNESS/MODEL[@EFFORT] [flags]
+Example: agent roster show claude/claude-opus-5-5

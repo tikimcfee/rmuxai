@@ -6,24 +6,22 @@ use agent_store::{Agent, Time};
 
 use crate::cli::testenv::TestEnv;
 
-// An adopted agent has no directory of its own: deliver --wait makes it for
-// its lock, where the Go (and this, before) failed with "opening deliverer
-// lock: open .../deliver.lock: no such file or directory". A name no agent
+// An agent without an agent directory of its own: deliver --wait makes it for
+// its lock, where opening deliver.lock would otherwise fail. A name no agent
 // has still fails, and leaves nothing behind.
 #[test]
-fn deliver_wait_for_an_adopted_agent() {
+fn deliver_wait_creates_missing_agent_dir() {
     crate::require_termd!();
     let mut env = TestEnv::with_termd();
     env.create_live_agent(&Agent {
         name: "ad1".into(),
         session_name: "rpc-cli-ad1".into(),
         backend: "claude".into(),
-        adopted: true,
         created_at: Time::now(),
         ..Default::default()
     });
     let dir = std::path::PathBuf::from(env.cfg.agent_dir("ad1"));
-    assert!(!dir.exists(), "adopt made {}", dir.display());
+    assert!(!dir.exists(), "unexpected dir {}", dir.display());
 
     let (out, res) = env.run(&["deliver", "--wait", "ad1"]);
     res.unwrap_or_else(|e| panic!("deliver --wait ad1: {e:#}"));

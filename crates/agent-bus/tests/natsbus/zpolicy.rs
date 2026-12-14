@@ -88,7 +88,7 @@ fn test_routers_link_and_calls_cross_both_ways() {
     // Nobody serves it: no answer, at once, not after the timeout.
     let (got, took) = call(
         &leaf_c,
-        "rmux/ghost/rpc/list/laptop",
+        "rmux/ghost/rpc/fleet/laptop",
         Duration::from_secs(5),
     );
     assert!(got.is_empty());
@@ -612,10 +612,10 @@ fn test_three_hosts_relay_calls_and_events_through_the_hub() {
     let net = Net::new(&["laptop", "phone"]);
     let laptop = net.leaves[0].client();
     let phone = net.leaves[1].client();
-    let _p = serve(&phone, "rmux/phone/rpc/list/*", "phone-list");
+    let _p = serve(&phone, "rmux/phone/rpc/fleet/*", "phone-fleet");
     assert_eq!(
-        call_until(&laptop, "rmux/phone/rpc/list/laptop", "phone-list", LINK),
-        vec!["phone-list"]
+        call_until(&laptop, "rmux/phone/rpc/fleet/laptop", "phone-fleet", LINK),
+        vec!["phone-fleet"]
     );
     let events = laptop
         .declare_subscriber("rmux/phone/agent/*/status")

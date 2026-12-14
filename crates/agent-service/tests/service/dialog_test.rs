@@ -204,7 +204,7 @@ fn test_dialog_send_refused_where_not_held() {
     let s = err.to_string();
     assert!(
         s.contains("shows a dialog (Teach auto mode about your environment?)")
-            && s.contains("agent deny worker")
+            && s.contains("agent respond worker deny")
             && s.contains(r#""1. Yes""#),
         "err {s}; want the dialog named, and how to close it"
     );

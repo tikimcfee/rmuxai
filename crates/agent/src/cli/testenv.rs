@@ -402,20 +402,9 @@ pub fn wait_reachable(from: &TestBus, host: &str, op: &str) {
     let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
     loop {
         // Any answer, an error reply included, means the op is reached.
-        let err = match op {
-            agent_bus::OP_FRICTION => client
-                .friction(
-                    &ctx,
-                    host,
-                    agent_bus::FrictionRequest {
-                        action: agent_bus::FRICTION_GET.into(),
-                        ids: vec![1],
-                        ..Default::default()
-                    },
-                )
-                .err(),
-            _ => client.list_host(&ctx, host).err(),
-        };
+        let err = client
+            .fleet(&ctx, host, agent_bus::FleetRequest { report: false })
+            .err();
         match err {
             Some(e) if agent_bus::is_unanswered(&e) => {}
             _ => return,
@@ -789,6 +778,20 @@ impl TestEnv {
         self.cfg = cfg.clone();
         self.ctx.base_cfg = Some(cfg.clone());
         self.ctx.replace_cfg(cfg);
+    }
+}
+
+/// Makes this test's commands run, as far as caller_agent can tell, in a
+/// process under pid (a pane's process, say) (Go: standUnder). Passing `None`
+/// restores the real process tree.
+pub fn stand_under(env: &TestEnv, pid: Option<i32>) {
+    match pid {
+        Some(pid) => env
+            .ctx
+            .set_caller_chain(move || Ok(vec![std::process::id() as i32, pid])),
+        None => env
+            .ctx
+            .set_caller_chain(|| agent_base::util::proc_ancestors(std::process::id() as i32)),
     }
 }
 

@@ -157,11 +157,24 @@ fn build_report(ctx: &Ctx) -> ConfigReport {
     } else {
         config::data_dir_config_path(&ctx.data_dir())
     };
-    let warnings: Vec<String> = meta
+    let mut warnings: Vec<String> = meta
         .unknown_keys
         .iter()
         .map(|k| format!("unknown config key {k:?} (ignored)"))
         .collect();
+    match super::bus_identity::load_bus_settings(ctx) {
+        Ok(Some(bus_settings)) => {
+            let bus_path = super::bus_identity::bus_settings_path(ctx);
+            if let Err(e) = super::bus_identity::check_bus_settings_from(
+                &bus_settings,
+                super::bus_identity::BusOpsSource::SavedFile(&bus_path),
+            ) {
+                warnings.push(format!("{e:#}"));
+            }
+        }
+        Ok(None) => {}
+        Err(e) => warnings.push(format!("{e:#}")),
+    }
 
     let mut settings = Vec::new();
     let mut push = |key: &str,
@@ -257,38 +270,6 @@ fn build_report(ctx: &Ctx) -> ConfigReport {
         let key = format!("run.slots.{slot}");
         push(&key, json!(count), serde_json::Value::Null, false);
     }
-
-    // manage.*
-    push(
-        "manage.stale_days",
-        json!(cfg.manage.stale_days),
-        json!(defaults.manage.stale_days),
-        false,
-    );
-    push(
-        "manage.history",
-        json!(cfg.manage.history),
-        json!(defaults.manage.history),
-        false,
-    );
-    push(
-        "manage.hosts",
-        json!(cfg.manage.hosts),
-        json!(defaults.manage.hosts),
-        false,
-    );
-    push(
-        "manage.usage_budget",
-        json!(cfg.manage.usage_budget),
-        json!(defaults.manage.usage_budget),
-        false,
-    );
-    push(
-        "manage.backup_keep",
-        json!(cfg.manage.backup_keep),
-        json!(defaults.manage.backup_keep),
-        false,
-    );
 
     // spawn.*
     push(

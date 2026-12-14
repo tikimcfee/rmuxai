@@ -189,7 +189,7 @@ fn test_spawn_continue_flag_errors() {
         err.contains("--continue and --resume don't go together"),
         "--continue --resume: err = {err}"
     );
-    for b in ["catty", "shell", "aider"] {
+    for b in ["catty", "shell"] {
         env.change_cfg(|c| c.backend = b.into());
         let args: spawn::Args = parse_args("spawn", &["t1", "--continue"]);
         let err = format!("{:#}", spawn::run(&env.ctx, &args).expect_err("refused"));

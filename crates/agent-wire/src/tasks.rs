@@ -16,46 +16,14 @@ use crate::time::Time;
 use crate::validate::{WireError, quote_wire};
 
 /// Current task-store schema major version (`task_meta.schema_version`).
-/// Schema v3 (S0): four states plus badges, reports and links. Additive
-/// capabilities are advertised via [`TaskStoreInfo::features`] instead of a
-/// major bump.
+/// Schema v3 (S0): four states plus badges, reports and links.
 pub const TASK_SCHEMA_VERSION: u32 = 3;
 
 /// Default priority for newly created task items (`0=urgent, 1=high, 2=normal, 3=low`).
 pub const TASK_DEFAULT_PRIORITY: i32 = 2;
 
-/// Task-store schema a client speaks, carried in [`TaskRequest::schema`].
-/// A v3 store answers a request with a lower (or absent) schema only for the
-/// actions whose shape did not change in v3, and refuses the rest with one
-/// clear message (design S0 §3.1).
-pub const TASK_CLIENT_SCHEMA: u32 = 3;
-
-/// The refusal for a pre-v3 state (`in_progress` aside, which the CLI maps to
-/// `active`): those states are badges now (design S0 §8).
-pub const TASK_PRE_V3_STATE_HINT: &str = "states are open, active, blocked, done, cancelled; checks, landings and installs are badges now (agent run --task, land-check)";
-
-/// The one refusal a v3 store gives a client that predates schema v3, for the
-/// actions whose shape changed (design S0 §3.1); the manage view's
-/// `tasks_error` carries the same text.
-pub fn pre_v3_client_refusal(hub: &str) -> String {
-    format!(
-        "the task store on {hub} is at schema v3 and this client is older (v2): upgrade agent on this host (the wall and the phone bundle need a newer rmuxai pin)"
-    )
-}
-
-/// The refusal a v3 client gives a store that predates schema v3 (design S0
-/// §3.1).
-pub fn pre_v3_store_refusal(hub: &str) -> String {
-    format!("the task store on {hub} runs an older agent (schema v2): upgrade the hub first")
-}
-
-/// Exact refusal returned by legacy `OP_FRICTION` and `OP_FRICTION_RESOLVE`
-/// handlers once friction moved to the hub task store (schema v3, design §3.3).
-pub const FRICTION_MOVED_REFUSAL: &str =
-    "friction moved to the hub task store; upgrade agent here, then run agent friction list";
-
-/// Maps a schema-v3 report item's `(state, outcome)` back to the legacy compat
-/// friction status string (`open`, `resolved`, `wontfix`, `duplicate`).
+/// Maps a report item's `(state, outcome)` to its friction status string
+/// (`open`, `resolved`, `wontfix`, `duplicate`).
 pub fn report_compat_status(state: &str, outcome: &str) -> &'static str {
     match state {
         "done" => match outcome {
@@ -209,7 +177,7 @@ pub enum TaskNoteKind {
     Decision,
     /// A `friction +1` on a report (schema v3).
     Vote,
-    /// What a migration or a legacy import did to the item (schema v3).
+    /// Historical import note attached to a work item.
     Import,
 }
 
@@ -359,11 +327,8 @@ pub struct TaskLink {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskArtifactKind {
-    // TODO(task-source): remove "worktree" and "branch" aliases one release after task-source.
     #[default]
-    #[serde(alias = "worktree")]
     Checkout,
-    #[serde(alias = "branch")]
     Line,
     Agent,
     Job,
@@ -576,10 +541,8 @@ pub struct TaskItem {
         skip_serializing_if = "String::is_empty"
     )]
     pub parent_id: String,
-    // TODO(task-source): remove "repo" alias one release after task-source.
     #[serde(
         default,
-        alias = "repo",
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
@@ -663,14 +626,6 @@ pub struct TaskItem {
         skip_serializing_if = "String::is_empty"
     )]
     pub origin_host: String,
-    /// The pre-v3 record this item was imported from: `friction:<host>#<n>`
-    /// or `finding:<host>#<n>` (schema v3).
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub legacy_ref: String,
     /// Badge: the head revision a registered check last passed at (schema v3).
     #[serde(
         default,
@@ -735,7 +690,6 @@ impl Default for TaskItem {
             outcome: None,
             error_signature: String::new(),
             origin_host: String::new(),
-            legacy_ref: String::new(),
             check_rev: String::new(),
             landed_rev: String::new(),
             head_rev: String::new(),
@@ -763,17 +717,15 @@ pub struct TaskRef {
     pub id: i64,
     #[serde(default, deserialize_with = "null_default")]
     pub item_id: String,
-    // TODO(task-source): remove v1 aliases one release after task-source.
-    #[serde(default, alias = "repo", deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "null_default")]
     pub source: String,
     #[serde(
         default,
-        alias = "branch",
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub line: String,
-    #[serde(default, alias = "commit_sha", deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "null_default")]
     pub revision: String,
     #[serde(
         default,
@@ -785,11 +737,10 @@ pub struct TaskRef {
     pub verified_on: String,
     #[serde(default)]
     pub verified_at: Time,
-    #[serde(default, alias = "pushed_origin")]
+    #[serde(default)]
     pub published: bool,
     #[serde(
         default,
-        alias = "origin_url",
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
@@ -805,8 +756,7 @@ pub struct TaskInstall {
     pub item_id: String,
     #[serde(default, deserialize_with = "null_default")]
     pub host: String,
-    // TODO(task-source): remove "build_commit" alias one release after task-source.
-    #[serde(default, alias = "build_commit", deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "null_default")]
     pub build_revision: String,
     #[serde(default)]
     pub installed_at: Time,
@@ -865,17 +815,15 @@ pub struct TaskArtifact {
 /// Verified revision ref input sent by a caller host in [`TaskUpdateRequest`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRefInput {
-    // TODO(task-source): remove v1 aliases one release after task-source.
-    #[serde(default, alias = "repo", deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "null_default")]
     pub source: String,
     #[serde(
         default,
-        alias = "branch",
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub line: String,
-    #[serde(default, alias = "commit_sha", deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "null_default")]
     pub revision: String,
     #[serde(
         default,
@@ -883,11 +831,10 @@ pub struct TaskRefInput {
         skip_serializing_if = "String::is_empty"
     )]
     pub subject: String,
-    #[serde(default, alias = "pushed_origin", skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub published: bool,
     #[serde(
         default,
-        alias = "origin_url",
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
@@ -924,7 +871,7 @@ pub const LAND_MATCH_CONTAINED: &str = "contained";
 pub const LAND_MATCH_PATCH_ID: &str = "patch_id";
 /// Cumulative diff `merge-base..head` matched a squash commit on the published line by `git patch-id --stable`.
 pub const LAND_MATCH_SQUASH_PATCH_ID: &str = "squash_patch_id";
-/// Explicit operator/lead record via `agent task update --state landed --landed-via <rev> --note ...`.
+/// Explicit operator/lead record via `agent task update --state done --landed-via <rev> --note ...`.
 pub const LAND_MATCH_EXPLICIT: &str = "explicit";
 /// Batch child landed via its parent batch task's verified landing (e.g. a
 /// squash-merged integration branch whose parent matched `landed_revision`).
@@ -939,17 +886,14 @@ pub const LAND_MATCH_RECORD: &str = "record";
 /// Published-line containment metadata attached on `green -> landed`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskLandCheck {
-    // TODO(task-source): remove v1 aliases one release after task-source.
     #[serde(
         default,
-        alias = "default_ref",
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub published_line: String,
     #[serde(
         default,
-        alias = "default_tip_sha",
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
@@ -1068,10 +1012,8 @@ pub struct TaskCreateRequest {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub depends_on: Vec<String>,
-    // TODO(task-source): remove "repo" alias one release after task-source.
     #[serde(
         default,
-        alias = "repo",
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
@@ -1148,8 +1090,7 @@ pub struct TaskUpdateRequest {
     /// Explicitly unblock a `blocked` item, restoring `prev_state`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub unblock: bool,
-    // TODO(task-source): remove "repo" alias one release after task-source.
-    #[serde(default, alias = "repo", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
@@ -1161,8 +1102,7 @@ pub struct TaskUpdateRequest {
     pub owner: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub release: bool,
-    // TODO(task-source): remove "git_ref" alias one release after task-source.
-    #[serde(default, alias = "git_ref", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_ref: Option<TaskRefInput>,
     #[serde(
         default,
@@ -1283,13 +1223,6 @@ pub struct TaskDoneRequest {
         skip_serializing_if = "String::is_empty"
     )]
     pub note: String,
-    /// Explicit override reason if open blocking decisions or unlanded refs exist.
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub force_reason: String,
     /// Required to close (schema v3).
     #[serde(
         default,
@@ -1322,10 +1255,8 @@ pub struct TaskListRequest {
         skip_serializing_if = "String::is_empty"
     )]
     pub owner: String,
-    // TODO(task-source): remove "repo" alias one release after task-source.
     #[serde(
         default,
-        alias = "repo",
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
@@ -1369,10 +1300,8 @@ pub struct TaskArtifactsRequest {
         skip_serializing_if = "String::is_empty"
     )]
     pub host: String,
-    // TODO(task-source): remove "repo" alias one release after task-source.
     #[serde(
         default,
-        alias = "repo",
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
@@ -1495,8 +1424,7 @@ pub struct TaskRecordInstallRequest {
     pub item_id: String,
     #[serde(default, deserialize_with = "null_default")]
     pub host: String,
-    // TODO(task-source): remove "build_commit" alias one release after task-source.
-    #[serde(default, alias = "build_commit", deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "null_default")]
     pub build_revision: String,
     #[serde(default)]
     pub source: TaskInstallSource,
@@ -1761,15 +1689,12 @@ pub enum OutboxAction {
         #[serde(default, deserialize_with = "null_default")]
         note: String,
     },
-    /// A pre-v3 friction or findings row carried by the v3 migration.
-    ImportLegacy(Box<LegacyRecord>),
 }
 
 /// One outbox entry as sent in [`OutboxApplyRequest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutboxEntry {
-    /// Globally unique: `<host>-<16 hex>` for new writes, `friction:<uid>` or
-    /// `finding:<uid>` for legacy rows. The store applies a key once.
+    /// Globally unique (`<host>-<16 hex>`). The store applies a key once.
     #[serde(default, deserialize_with = "null_default")]
     pub idem_key: String,
     /// Vouched `agent@host` that queued it; its host must be the verified
@@ -1823,116 +1748,6 @@ pub struct OutboxEntryResult {
         skip_serializing_if = "String::is_empty"
     )]
     pub detail: String,
-}
-
-wire_str_enum!(
-    /// Which pre-v3 table a [`LegacyRecord`] came from.
-    LegacySource, "legacy source", {
-        Friction => "friction",
-        Finding => "finding",
-    }
-);
-
-/// A pre-v3 `friction` or `findings` row, carried to the hub store by the
-/// outbox (schema v3, design S0 §4). Field names follow the legacy columns;
-/// `meta` holds what has no item column (cwd, build, parent, practice_path,
-/// project, citations, dream_id, accept_note, the friction kind).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LegacyRecord {
-    pub source: LegacySource,
-    /// The legacy row's globally unique uid (`<host>-<hex>`).
-    #[serde(default, deserialize_with = "null_default")]
-    pub uid: String,
-    /// Host whose table held it.
-    #[serde(default, deserialize_with = "null_default")]
-    pub host: String,
-    /// Its id in that table (`friction #<n>`, `finding #<n>`).
-    #[serde(default)]
-    pub number: i64,
-    #[serde(default, deserialize_with = "null_default")]
-    pub filed_by: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub summary: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub detail: String,
-    /// The attached failed command (AttachedCommand JSON), verbatim.
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub command: String,
-    /// Legacy status: friction open|accepted|resolved|wontfix|duplicate;
-    /// finding pending|open|fixed|wontfix|duplicate|dropped.
-    #[serde(default, deserialize_with = "null_default")]
-    pub status: String,
-    /// `accepted_by` (friction) or the routed `owner` (finding).
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub owner: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub resolved_by: String,
-    #[serde(default, skip_serializing_if = "Time::is_zero")]
-    pub resolved_at: Time,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub resolution: String,
-    /// The uid of the row it duplicates, if any.
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub duplicate_of: String,
-    #[serde(default)]
-    pub created_at: Time,
-    #[serde(default)]
-    pub updated_at: Time,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub meta: BTreeMap<String, String>,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub votes: Vec<LegacyVote>,
-}
-
-/// One `friction_votes` row of a [`LegacyRecord`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LegacyVote {
-    #[serde(default, deserialize_with = "null_default")]
-    pub uid: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub voter: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub note: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub command: String,
-    #[serde(default)]
-    pub created_at: Time,
 }
 
 /// One action dispatched through `AgentService::tasks` and `OP_TASKS`.
@@ -2027,10 +1842,6 @@ pub struct TaskRequest {
     pub from: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proof: Option<AnswerProof>,
-    /// Task-store schema the client speaks ([`TASK_CLIENT_SCHEMA`]); absent
-    /// (0) from clients that predate schema v3.
-    #[serde(default)]
-    pub schema: u32,
     #[serde(flatten)]
     pub action: TaskAction,
 }
@@ -2040,7 +1851,6 @@ impl TaskRequest {
         Self {
             from: String::new(),
             proof: None,
-            schema: TASK_CLIENT_SCHEMA,
             action,
         }
     }
@@ -2072,22 +1882,12 @@ impl From<TaskAction> for TaskRequest {
 pub struct TaskStoreInfo {
     #[serde(default, deserialize_with = "null_default")]
     pub store_host: String,
-    #[serde(default)]
-    pub schema_version: u32,
     #[serde(
         default,
         deserialize_with = "null_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub prefixes: Vec<String>,
-    /// Additive store capabilities supported by this binary. Older binaries
-    /// omit this field.
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub features: Vec<String>,
 }
 
 /// Reply payload for [`TaskAction::Where`].

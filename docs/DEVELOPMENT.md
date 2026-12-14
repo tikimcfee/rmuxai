@@ -181,13 +181,13 @@ cargo test -p <crate>
   `rmux-bus` session via `respawn_pane` so a running bus switches to the new
   `agent` binary without losing its GUI security session).
   Running agents keep the `launch.sh` written when they were spawned; if
-  spawn-time launch flags changed, respawn, `agent resume`, or `agent revive`
-  them to pick up the new launch command, and run `agent skill install` if the
-  skill text or hook registration changed.
+  spawn-time launch flags changed, respawn, `agent resume`, or `agent restart`
+  them to pick up the new launch command, and run `agent practice apply` or
+  `agent hooks install` if the skill text or hook registration changed.
 - External displays consume `control.sock` (`view` / `events_subscribe` /
-  `agent manage view --json`), `agent transcript <session> --follow`,
-  `agent fleet --json`, and `<store>/logs/<name>.log`. Keep their wire shapes
-  (`docs/ARCHITECTURE.md`, `docs/FLEET.md`, `docs/EVENTS.md`) and
+  `OP_MANAGE`), `agent transcript <session> --follow`,
+  `agent fleet --json` / `--flat`, and `<store>/logs/<name>.log`. Keep their
+  wire shapes (`docs/ARCHITECTURE.md`, `docs/FLEET.md`, `docs/EVENTS.md`) and
   `Config::log_path` stable, or coordinate breaking changes across consumers.
 
 ## One-step recipes
@@ -268,7 +268,6 @@ When splitting `rmuxai` work across multiple coding agents in parallel:
        ],
        "deny": [
          "Bash(./bin/agent bus:*)", "Bash(bin/agent bus:*)", "Bash(agent bus:*)",
-         "Bash(./bin/agent session kill:*)", "Bash(agent session kill:*)",
          "Bash(g3d kill:*)", "Bash(g3d stop:*)",
          "Bash(git push:*)", "Bash(git merge:*)", "Bash(git rebase:*)", "Bash(git reset --hard:*)"
        ]

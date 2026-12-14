@@ -166,18 +166,18 @@ fn test_sessions_backend_without_transcript() {
         .create_agent(&Agent {
             name: "aid".into(),
             session_name: "rpc-cli-aid".into(),
-            backend: "aider".into(),
+            backend: "shell".into(),
             created_at: Time::now(),
             ..Default::default()
         })
         .unwrap();
-    let got = run_sessions_json(&mut env, &["--harness", "aider"]);
+    let got = run_sessions_json(&mut env, &["--harness", "shell"]);
     assert!(
         got.len() == 1
-            && got[0].harness == "aider"
+            && got[0].harness == "shell"
             && got[0].path.is_empty()
             && got[0].workgroup.as_ref().is_some_and(|w| w.name == "aid"),
-        "--harness aider = {got:?}, want aid with no transcript"
+        "--harness shell = {got:?}, want aid with no transcript"
     );
 }
 
@@ -516,14 +516,21 @@ fn test_sessions_transcript_and_manage_attribute_other_binary_store() {
         );
     }
 
-    // 3. `OP_MANAGE` sessions slice (`agent manage view --local --only sessions --json`)
-    //    attributes both helpers.
-    let (res, out, _) = run_words(
-        &mut env,
-        &["manage", "view", "--local", "--only", "sessions", "--json"],
-    );
-    res.unwrap_or_else(|e| panic!("manage view --local --only sessions: {e:#}"));
-    let view: agent_manage::View = serde_json::from_str(&out).unwrap();
+    // 3. `OP_MANAGE` sessions slice attributes both helpers.
+    let view = super::super::manage::assemble_view(
+        &env.ctx,
+        &agent_manage::ManageViewRequest {
+            manage: agent_manage::Request {
+                only: vec![agent_manage::Slice::Sessions],
+                ..Default::default()
+            },
+            hosts: Vec::new(),
+            local: true,
+        },
+        None,
+        None,
+    )
+    .expect("assemble_view --local --only sessions");
     assert_eq!(view.hosts.len(), 1);
     let sessions = &view.hosts[0].sessions;
     assert_eq!(

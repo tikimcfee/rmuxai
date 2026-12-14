@@ -2,7 +2,7 @@
 //! the tokens the manager counted in that host's transcripts. A plain list of lines a UI
 //! draws top to bottom (one section per host, foldable), with no layout in it.
 //!
-//! The limits are llm-exp's figures as the host's `agent manage view` read them from the
+//! The limits are llm-exp's figures as `OP_MANAGE` read them from the
 //! snapshot llm-exp caches (`HostView::llm_usage`): the share of each limit used and when
 //! it resets. Nothing here recomputes them. The token counts are a different measure, from
 //! the transcripts, and get a section of their own.

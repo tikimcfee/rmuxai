@@ -10,13 +10,12 @@ pub mod key;
 pub mod limits;
 pub mod note;
 pub mod pick;
-pub mod saved;
 pub mod view;
 
 #[cfg(test)]
 mod roster_test;
 
-pub use agent_store::{RosterEntry, RosterNote, RosterPick};
+pub use agent_store::{RosterEntry, RosterNote};
 pub use entry::{EntryChanges, remove_entry, set_enabled, set_entry};
 pub use key::{
     COSTS, EFFORTS, Key, PREFERS, SPEEDS, TASK_KINDS, VERDICTS, check_cost, check_effort,
@@ -25,10 +24,6 @@ pub use key::{
 pub use limits::{LimitView, NEAR_LIMIT_PCT, NEAR_LIMIT_PENALTY, STALE_AFTER, entry_limit, when};
 pub use note::{NoteInput, add_note, add_note_in, resolve_source, session_dirs};
 pub use pick::{Pick, PickOptions, pick};
-pub use saved::{
-    SaveOutcome, SaveResult, SavedCheck, check_pick_name, check_saved, parse_saved_ref, save_pick,
-    saved,
-};
 pub use view::{
     Checks, EntryShow, EntryView, HostRoster, NoteCounts, NoteView, RosterRequest, Tally,
     host_view, host_view_with, on_path, show, show_with,

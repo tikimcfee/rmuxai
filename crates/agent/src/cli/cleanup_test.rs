@@ -84,7 +84,7 @@ fn test_cleanup_agents_clean_up_any_agent_but_themselves() {
             ("other-h", "other"),
         ],
     );
-    add_record(&env, agent("busy", "", "aider"), true);
+    add_record(&env, agent("busy", "", "shell"), true);
     env.set_env("AGENT_NAME", "lead");
 
     // (names, whether it succeeds, lines it prints, names it removes)
@@ -186,7 +186,7 @@ cleaned up "worker": killed session rpc-cli-worker; removed its record, state, q
 }
 
 /// Adds an agent record, with a running termd session (a shell) if live. An
-/// agent with no session resolves to ended (gone); a live aider agent, read
+/// agent with no session resolves to ended (gone); a live shell agent, read
 /// off its screen, is running (Go: addRecord).
 pub fn add_record(env: &TestEnv, mut a: Agent, live: bool) {
     if a.session_name.is_empty() {
@@ -238,9 +238,10 @@ pub fn held_for(env: &TestEnv, name: &str) -> usize {
     env.store().get_pending_messages(name, 100).unwrap().len()
 }
 
-// A person's cleanup --ended: ended agents go (helpers first; an adopted
-// one's session stays running), running ones and an ended agent's running
-// helper stay, and --dry-run before it lists the same and changes nothing.
+// A person's cleanup --ended: ended agents go (helpers first; a leftover
+// session on an ended agent is killed), running ones and an ended agent's
+// running helper stay, and --dry-run before it lists the same and changes
+// nothing.
 #[test]
 fn test_cleanup_ended_person() {
     crate::require_termd!();
@@ -249,22 +250,21 @@ fn test_cleanup_ended_person() {
     add_record(&env, agent("gone", "", ""), false);
     add_record(&env, agent("gone-h", "gone", ""), false);
     add_record(&env, agent("lead", "", ""), false);
-    add_record(&env, agent("lead-run", "lead", "aider"), true);
-    add_record(&env, agent("runner", "", "aider"), true);
-    let user_sess = format!("rpc-cli-user-ended-{}", std::process::id());
+    add_record(&env, agent("lead-run", "lead", "shell"), true);
+    add_record(&env, agent("runner", "", "shell"), true);
+    let quit_sess = format!("rpc-cli-quit-ended-{}", std::process::id());
     add_record(
         &env,
         Agent {
-            name: "adopted".into(),
-            session_name: user_sess.clone(),
-            adopted: true,
+            name: "quitter".into(),
+            session_name: quit_sess.clone(),
             ..Default::default()
         },
         true,
     );
     env.service()
         .report(
-            "adopted",
+            "quitter",
             StatusReport {
                 status: AGENT_STATUS_ENDED,
                 end_reason: EndReason::from("quit"),
@@ -277,26 +277,24 @@ fn test_cleanup_ended_person() {
     // The worker setup_cli adds is waiting, not ended: it stays.
 
     // Helpers first, then by name.
-    let adopted_fate = format!(
-        "  adopted: its session {user_sess} stays running, and only the record goes; no held messages"
-    );
+    let quitter_fate = format!("  kills its session {quit_sess}; no held messages");
     let want = [
         r#"would clean up "gone-h": ended (gone): its session rpc-cli-gone-h is gone (a reboot, or g3d-termd was stopped); agent resume gone-h continues its session"#,
         "  its session rpc-cli-gone-h is already gone; no held messages",
-        r#"would clean up "adopted": ended ("#,
-        &adopted_fate,
         r#"would clean up "gone": ended (gone): its session rpc-cli-gone is gone"#,
         "  its session rpc-cli-gone is already gone; deletes 2 messages held for it",
         r#"would clean up "lead": ended (gone)"#,
         "  its session rpc-cli-lead is already gone; no held messages",
         "  note: its helpers lead-run haven't ended, so they stay (agent cleanup lead-run)",
+        r#"would clean up "quitter": ended ("#,
+        &quitter_fate,
         "Would clean up 4 ended agents; nothing changed (dry run).",
     ];
     let res = cleanup::run(&env.ctx, &ended_args(true));
     let out = env.take_out();
     res.unwrap_or_else(|e| panic!("dry run: {e:#}\n{out}"));
     check_lines("cleanup --ended --dry-run", &out, &want);
-    let all = ["gone", "gone-h", "lead", "lead-run", "runner", "adopted"];
+    let all = ["gone", "gone-h", "lead", "lead-run", "runner", "quitter"];
     assert_eq!(
         listed(&env, &all).len(),
         all.len(),
@@ -307,23 +305,26 @@ fn test_cleanup_ended_person() {
     let res = cleanup::run(&env.ctx, &ended_args(false));
     let out = env.take_out();
     res.unwrap_or_else(|e| panic!("cleanup --ended: {e:#}\n{out}"));
-    let adopted_line =
-        format!(r#"cleaned up "adopted": left session {user_sess} running; removed"#);
+    let quitter_line = format!(r#"cleaned up "quitter": killed session {quit_sess}; removed"#);
     check_lines(
         "cleanup --ended",
         &out,
         &[
             r#"cleaned up "gone-h": removed its record, state, queued messages, and files; its log stays (agent logs gone-h)"#,
-            &adopted_line,
             r#"cleaned up "gone": removed"#,
             r#"cleaned up "lead": removed"#,
             "  note: its helpers lead-run haven't ended, so they stay (agent cleanup lead-run)",
+            &quitter_line,
             "Cleaned up 4 ended agents.",
         ],
     );
     assert_eq!(listed(&env, &all), vec!["lead-run", "runner"]);
     assert_eq!(held_for(&env, "gone"), 0, "held messages left for gone");
-    for s in [user_sess.as_str(), "rpc-cli-lead-run", "rpc-cli-runner"] {
+    assert!(
+        !env.termd_ops().session_exists(&quit_sess).unwrap_or(true),
+        "session {quit_sess} was not killed"
+    );
+    for s in ["rpc-cli-lead-run", "rpc-cli-runner"] {
         assert!(
             env.termd_ops().session_exists(s).unwrap_or(false),
             "session {s} was killed"
@@ -352,8 +353,8 @@ fn test_cleanup_ended_inside_agent() {
     add_record(&env, agent("boss-a", "boss", ""), false);
     add_record(&env, agent("boss-a-x", "boss-a", ""), false);
     add_record(&env, agent("boss-b", "boss", ""), false);
-    add_record(&env, agent("boss-b-r", "boss-b", "aider"), true);
-    add_record(&env, agent("boss-c", "boss", "aider"), true);
+    add_record(&env, agent("boss-b-r", "boss-b", "shell"), true);
+    add_record(&env, agent("boss-c", "boss", "shell"), true);
     add_record(&env, agent("stranger", "", ""), false);
     add_record(&env, agent("stranger-h", "stranger", ""), false);
 

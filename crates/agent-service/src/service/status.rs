@@ -209,8 +209,8 @@ pub struct StatusInfo {
     pub sent_at: Time,
     pub turn_at: Time,
 
-    /// Held is how many messages wait for the agent: held for the end of its
-    /// turn (see send), or queued for agent watch.
+    /// Held is how many messages wait for the agent to reach a delivery
+    /// boundary (see send).
     pub held: usize,
 
     /// Model is the model spawn --model started the agent on; "" for the
@@ -247,7 +247,7 @@ pub fn parse_agent_status(s: &str) -> Result<AgentStatus> {
         }
     }
     bail!(
-        "invalid status {} (want idle, processing, waiting, error, ended, or unknown; agent statuses says what each means)",
+        "invalid status {} (want idle, processing, waiting, error, ended, or unknown; see `agent help status`)",
         strconv::quote(s)
     )
 }
@@ -276,7 +276,7 @@ pub fn parse_end_reason(status: &AgentStatus, reason: &str) -> Result<EndReason>
     if meaning_of(END_REASONS, reason).is_empty() {
         let names: Vec<&str> = END_REASONS.iter().map(|m| m.name).collect();
         bail!(
-            "invalid end reason {} (want {}; agent statuses says what each means)",
+            "invalid end reason {} (want {}; see `agent help status`)",
             strconv::quote(reason),
             names.join(", ")
         );
@@ -586,15 +586,12 @@ impl AgentService {
         payload: &[u8],
         deliver: bool,
     ) -> (Option<Vec<u8>>, Result<()>) {
-        let mut agent = match self.get_agent(name) {
+        let agent = match self.get_agent(name) {
             Ok(a) => a,
             Err(e) => return (None, Err(e)),
         };
         if let Err(e) = self.check_spawn(name, spawn_id, "hook") {
             return (None, Err(e));
-        }
-        if agent.adopted && agent.backend == "shell" && spawn_id.is_empty() {
-            self.upgrade_adopted_backend(&mut agent, "claude");
         }
         let provider = match self.provider(&agent) {
             Ok(p) => p,
@@ -618,11 +615,8 @@ impl AgentService {
             return (None, Ok(()));
         }
         // Decided first, so a failure to record the report can't cost it.
-        let (send_deny, send_ask) = self.send_file_guard_decisions(provider.as_ref(), &hr);
         let approval = self
             .confined_decision(name, provider.as_ref(), &hr)
-            .or(send_deny)
-            .or(send_ask)
             .or_else(|| self.hook_approval(name, provider.as_ref(), &hr));
         let is_agy = provider
             .as_transcript_provider()
@@ -834,7 +828,7 @@ impl AgentService {
         name: &str,
         native_err: &mut Option<String>,
     ) -> Result<(StatusInfo, Option<StatusInfo>)> {
-        let mut agent = self.get_agent(name)?;
+        let agent = self.get_agent(name)?;
 
         let mut reported = self.reported_status(name)?;
 
@@ -883,7 +877,7 @@ impl AgentService {
             return Ok((info, reported));
         }
 
-        // A CLI agent revive took over fires no hook as it exits (see
+        // A CLI agent resume took over fires no hook as it exits (see
         // revive.rs): its process is what says it has gone.
         if let Some(info) = self.revived_cli_gone(&agent) {
             return Ok((info, reported));
@@ -899,12 +893,11 @@ impl AgentService {
 
         let mut native = self.native_status(&agent);
         *native_err = native.err.as_ref().map(|e| format!("{e:#}"));
-        if (native.queried && !native.listed) || (agent.adopted && agent.backend == "shell") {
-            // The session on record isn't running (or an adopted shell pane now
-            // runs a CLI). Ask what the pane runs now: a person may have quit
-            // the CLI and started another in the same pane, which no hook of the
-            // old one can tell us.
-            match self.adopt_pane_session(&mut agent) {
+        if native.queried && !native.listed {
+            // The session on record isn't running. Ask what the pane runs now:
+            // a person may have quit the CLI and started another in the same
+            // pane, which no hook of the old one can tell us.
+            match self.adopt_pane_session(&agent) {
                 Ok(Some(info)) => {
                     let after = self.reported_status(&agent.name)?;
                     return Ok((info, after));
@@ -1084,7 +1077,7 @@ impl AgentService {
             status: AGENT_STATUS_UNKNOWN,
             source: STATUS_SOURCE_SCRAPE.into(),
             detail: format!(
-                "its input box isn't on screen: something covers it, which agent capture {} shows",
+                "its input box isn't on screen: something covers it, which agent logs {} --screen shows",
                 agent.name
             ),
             ..Default::default()
@@ -1190,26 +1183,12 @@ impl AgentService {
     /// placed in the pane by the process tree (backend.PaneSessionProvider). It
     /// returns None when the pane runs no CLI of the agent's backend, or the same
     /// session; Err says why the pane couldn't be read.
-    fn adopt_pane_session(&self, agent: &mut Agent) -> Result<Option<StatusInfo>> {
+    fn adopt_pane_session(&self, agent: &Agent) -> Result<Option<StatusInfo>> {
         let Ok(provider) = self.provider(agent) else {
             return Ok(None);
         };
-        let claude: Option<Box<dyn Provider>> = if provider.as_pane_session_provider().is_none()
-            && agent.adopted
-            && agent.backend == "shell"
-        {
-            self.backends
-                .create_provider("claude", ProviderConfig::default())
-                .ok()
-        } else {
-            None
-        };
-        let pp = match provider.as_pane_session_provider() {
-            Some(pp) => pp,
-            None => match claude.as_ref().and_then(|c| c.as_pane_session_provider()) {
-                Some(pp) => pp,
-                None => return Ok(None),
-            },
+        let Some(pp) = provider.as_pane_session_provider() else {
+            return Ok(None);
         };
         let pane_pid = self.pane_pid(agent)?;
         if pane_pid == 0 {
@@ -1218,9 +1197,6 @@ impl AgentService {
         let Some(ps) = pp.pane_session(pane_pid)? else {
             return Ok(None);
         };
-        if agent.adopted && agent.backend == "shell" {
-            self.upgrade_adopted_backend(agent, "claude");
-        }
         let recorded = self.state_value(&agent.name, STATE_KEY_SESSION_ID);
         if ps.id == recorded {
             return Ok(None);
@@ -1307,13 +1283,6 @@ impl AgentService {
         }
         let _ = self.record_transcript(&agent.name, &agent.backend, &path);
         true
-    }
-
-    /// upgradeAdoptedBackend switches an adopted shell agent's backend in place
-    /// without closing its open run.
-    pub(crate) fn upgrade_adopted_backend(&self, agent: &mut Agent, backend_name: &str) {
-        agent.backend = backend_name.to_string();
-        let _ = self.storage.update_agent_backend(&agent.name, backend_name);
     }
 
     /// panePID returns the pid of the process the agent's session pane runs, or
@@ -1542,6 +1511,135 @@ impl AgentService {
                     report.status = AGENT_STATUS_PROCESSING;
                 }
             }
+        }
+        self.report(name, report)?;
+        Ok(info)
+    }
+
+    /// Reports whether `info` describes a question prompt (e.g. `AskUserQuestion`,
+    /// `ExitPlanMode`, `ask_question`, or screen-detected `question: ...`).
+    pub fn is_question_prompt(&self, agent: &Agent, info: &StatusInfo) -> bool {
+        if info.detail.starts_with("question: ") {
+            return true;
+        }
+        if let Ok(provider) = self.provider(agent)
+            && let Some(pr) = provider.as_permission_responder()
+            && !info.tool.is_empty()
+            && pr
+                .permission_key(PermissionResponse::Approve, &info.tool)
+                .is_err()
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Answers a waiting prompt with a keyword (`approve`/`deny` or shorthand
+    /// `y`/`yes`/`n`/`no`). When `fallback_text` is non-empty (from shorthand
+    /// `y`/`yes`/`n`/`no`) and the agent is waiting on a question prompt, types
+    /// `fallback_text` + Enter via [`Self::respond_text`] instead of treating it
+    /// as a permission approval/denial. Returns `(info, true)` when handled as
+    /// freeform text, or `(info, false)` when handled as a permission response.
+    pub fn respond_keyword_or_text(
+        &self,
+        name: &str,
+        resp: PermissionResponse,
+        fallback_text: &str,
+        opts: PermissionOptions,
+    ) -> Result<(StatusInfo, bool)> {
+        if !fallback_text.is_empty() {
+            let agent = self.get_agent(name)?;
+            let info = self.status_info(name)?;
+            if info.status == AGENT_STATUS_WAITING
+                && !info.is_trust_prompt()
+                && !info.is_dialog()
+                && !info.is_sign_in_prompt()
+                && self.is_question_prompt(&agent, &info)
+            {
+                let info = self.respond_text(name, fallback_text, opts)?;
+                return Ok((info, true));
+            }
+        }
+        let info = self.respond_permission(name, resp, opts)?;
+        Ok((info, false))
+    }
+
+    /// RespondText answers a non-binary interactive prompt (such as a question
+    /// dialog or numbered option) by typing `text` followed by Enter into the
+    /// agent's session after confirming it is waiting on the expected prompt.
+    /// Refuses binary permission, trust, and CLI dialog prompts unless `--force`
+    /// so a typo (e.g. `aprove` or `deny please`) cannot accidentally accept
+    /// the highlighted option.
+    pub fn respond_text(
+        &self,
+        name: &str,
+        text: &str,
+        opts: PermissionOptions,
+    ) -> Result<StatusInfo> {
+        let agent = self.get_agent(name)?;
+        let info = self.status_info(name)?;
+        if !opts.force && info.status != AGENT_STATUS_WAITING {
+            bail!(
+                "agent {name} is {}, not waiting on a prompt, so there is nothing to answer (agent status {name} -v shows what it's doing; --force sends the reply anyway)",
+                info.status
+            );
+        }
+        if !opts.expect_tool.is_empty() && info.tool != opts.expect_tool {
+            bail!(
+                "agent {name} is waiting on {}, not {}: check the new prompt with agent status {name} -v before answering it",
+                strconv::quote(&info.tool),
+                strconv::quote(&opts.expect_tool)
+            );
+        }
+        if info.is_sign_in_prompt() {
+            let cli = trust_backend_name(&agent.backend);
+            let why = sign_in_prompt_detail(&info.status, &info.detail).unwrap_or_default();
+            bail!(
+                "agent {name} is waiting at {cli}'s sign-in screen: {why} (agent attach {name}, or run `{}` on this host)",
+                agent.backend
+            );
+        }
+        if !opts.force {
+            if info.is_trust_prompt() {
+                bail!(
+                    "agent {name} is waiting on a workspace trust prompt, not a question: use `agent respond {name} approve` or `deny` (--force types raw text anyway)"
+                );
+            }
+            if info.is_dialog() {
+                bail!(
+                    "agent {name} is waiting on a CLI dialog, not a question: use `agent respond {name} approve` or `deny` (--force types raw text anyway)"
+                );
+            }
+            if !self.is_question_prompt(&agent, &info)
+                && self
+                    .provider(&agent)
+                    .ok()
+                    .and_then(|p| p.as_permission_responder().map(|_| ()))
+                    .is_some()
+            {
+                let what = if info.tool.is_empty() {
+                    String::new()
+                } else {
+                    format!(" for {}", strconv::quote(&info.tool))
+                };
+                bail!(
+                    "agent {name} is waiting on a permission prompt{what}, not a question: use `agent respond {name} approve`, `always`, or `deny` (--force types raw text anyway)"
+                );
+            }
+        }
+        let ops = self.ops_for_as(&agent, "rmuxai-auto/respond")?;
+        if !text.is_empty() {
+            ops.send_keys(&agent.session_name, text)?;
+        }
+        ops.send_special_key(&agent.session_name, "Enter")?;
+        let mut report = StatusReport {
+            status: AGENT_STATUS_PROCESSING,
+            event: "responded".into(),
+            tool: info.tool.clone(),
+            ..Default::default()
+        };
+        if let Some(p) = &info.prompt {
+            report.drop_prompts = vec![p.key.clone()];
         }
         self.report(name, report)?;
         Ok(info)

@@ -583,13 +583,7 @@ fn store_pragmas() {
     drop(conn);
     // data_version moves when another connection commits.
     let before = ro.data_version().unwrap();
-    s.set_task(&Task {
-        name: "t".into(),
-        content: "c".into(),
-        created_at: Time::now(),
-        ..Default::default()
-    })
-    .unwrap();
+    s.set_host_state("k", "v").unwrap();
     assert_ne!(ro.data_version().unwrap(), before);
 }
 

@@ -1,5 +1,5 @@
-//! What `agent revive` needs from the service (no Go file: docs/FLEET.md,
-//! "Revive"). Revive is resume plus a re-brief; resume itself is resume.rs.
+//! Service-side revive logic (`AgentService::revive`, used by `agent restart`
+//! and `OP_REVIVE`; see `docs/FLEET.md`). Revive is resume plus a re-brief; resume itself is resume.rs.
 //! This file adds the case resume can't handle: an ended agent whose pane
 //! runs a CLI of its backend again, because a person started one there by
 //! hand (friction #51: an agy that quit to re-authenticate, restarted in the
@@ -135,9 +135,6 @@ impl AgentService {
     /// A CLI of the agent's backend running in its pane, which revive would take over: what
     /// an agent whose record says ended shows when someone started its CLI again by hand.
     pub(crate) fn cli_in_pane(&self, agent: &Agent) -> Option<PaneCli> {
-        if agent.adopted {
-            return None;
-        }
         match self.inspect_pane(agent) {
             Ok(Pane::Cli(cli)) => Some(cli),
             _ => None,
@@ -153,17 +150,13 @@ impl AgentService {
         let recorded_ended = self
             .reported_status(name)?
             .is_some_and(|r| r.status == AGENT_STATUS_ENDED);
-        let pane = if agent.adopted {
-            Pane::Gone // revive refuses an adopted agent before it gets here
-        } else {
-            self.inspect_pane(&agent).unwrap_or_else(|e| {
-                Pane::Other(PaneProcess {
-                    pid: 0,
-                    command: String::new(),
-                    why: format!("{e:#}"),
-                })
+        let pane = self.inspect_pane(&agent).unwrap_or_else(|e| {
+            Pane::Other(PaneProcess {
+                pid: 0,
+                command: String::new(),
+                why: format!("{e:#}"),
             })
-        };
+        });
         if recorded_ended && let Pane::Cli(cli) = pane {
             return Ok(ReviveCase::TakeOver(cli));
         }
@@ -416,7 +409,6 @@ impl AgentService {
 
         let revived = Agent {
             created_at: now,
-            adopted: false,
             ..agent.clone()
         };
         // Last, so a pid reused since inspect_pane read it isn't recorded.
@@ -447,7 +439,7 @@ impl AgentService {
             && tree.depth(cli.pid, cli.pane_pid).is_some();
         if !same {
             bail!(
-                "the {} revive found in {}'s pane (pid {}) is gone or isn't the same process any more: nothing was changed; agent revive {} looks again",
+                "the {} revive found in {}'s pane (pid {}) is gone or isn't the same process any more: nothing was changed; `agent resume {}` brings it back",
                 agent.backend,
                 agent.name,
                 cli.pid,
@@ -473,7 +465,7 @@ impl AgentService {
             end_reason: END_QUIT,
             source: STATUS_SOURCE_NATIVE.into(),
             detail: format!(
-                "the {} revive took over (pid {pid}) has exited; agent revive {} brings it back",
+                "the {} revive took over (pid {pid}) has exited; `agent resume {}` brings it back",
                 agent.backend, agent.name
             ),
             ..Default::default()

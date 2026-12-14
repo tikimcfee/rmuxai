@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use g3d::Client;
 use g3d_wire::frame::ty;
-use g3d_wire::{Event, Flow, ListReply, Mode, Op, Role, Subscribe, SubscribeReply, TermInfo};
+use g3d_wire::{Event, Flow, Kill, ListReply, Mode, Op, Role, Subscribe, SubscribeReply, TermInfo};
 use harness::{Host, claude_transcript};
 
 const EVENT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -623,7 +623,13 @@ fn setup_resumable_claude_agent(hub: &Host, name: &str) -> bool {
         .ok("state set _transcript");
     hub.run(&["report", "ended", "--as", name, "--end-reason", "quit"])
         .ok("report ended");
-    hub.run(&["session", "kill", &session]).ok("session kill");
+    let mut killer = connect_termd(&socket_path(hub), "killer");
+    let _: serde_json::Value = killer
+        .request(Op::Kill(Kill {
+            id: session.clone(),
+            signal: None,
+        }))
+        .expect("kill terminal");
     wait_event(&mut watcher, |ev| matches!(ev, Event::Closed { .. }));
     true
 }
@@ -989,7 +995,7 @@ fn e2e_remote_attach_dial_refusals_and_unlinked_host() {
     );
 
     // 2. not_ready: restart hub on its same bound port without `stream` in
-    //    --remote-ops (keeps `list`), then wait event-driven on hub's
+    //    --remote-ops (keeps `fleet`), then wait event-driven on hub's
     //    watch_links for laptop to re-link (laptop still advertises stream).
     let hub_addr = hub_bound_addr(&hub);
     hub.run(&[
@@ -998,7 +1004,7 @@ fn e2e_remote_attach_dial_refusals_and_unlinked_host() {
         "--listen",
         &hub_addr,
         "--remote-ops",
-        "list,status",
+        "fleet,status",
     ])
     .ok("hub bus restart without stream");
     laptop.run(&["bus", "probe"]).ok("laptop bus probe");
@@ -1006,7 +1012,7 @@ fn e2e_remote_attach_dial_refusals_and_unlinked_host() {
         v["ev"] == "link" && v["host"] == "laptop" && v["up"] == true
     });
     // Confirm RPC + liveliness have propagated on laptop before testing dial.
-    laptop.run(&["list", "--host", "hub"]).ok("list hub");
+    laptop.run(&["status", "w@hub"]).ok("status w@hub");
     let not_ready = laptop.run(&["attach", "w@hub"]);
     assert_eq!(not_ready.code, 1, "not_ready must exit 1: {not_ready:?}");
     assert!(

@@ -17,16 +17,16 @@ use agent_bus::{
     AnswerProof, BatchChildProof, BatchGreenedChild, BatchSkippedChild, CHANGED_TASKS, Caller,
     HOST_NOT_VERIFIED, LAND_MATCH_BATCH, LAND_MATCH_CONTAINED, LAND_MATCH_EXPLICIT,
     LAND_MATCH_PATCH_ID, LAND_MATCH_RECORD, LAND_MATCH_SQUASH_PATCH_ID, LAND_MATCH_TRAILER,
-    MAX_CHECK_SCRIPT_BYTES, TASK_CLIENT_SCHEMA, TASK_DEFAULT_PRIORITY, TASK_SCHEMA_VERSION,
-    TaskAction, TaskArtifact, TaskArtifactKind, TaskArtifactsRequest, TaskBlockReply,
-    TaskBlockRequest, TaskCheckReply, TaskCheckScriptReply, TaskClaimRequest, TaskConfigReply,
-    TaskConfigSetCheckRequest, TaskConfigSetSourceRequest, TaskCreateRequest, TaskDep, TaskDetail,
-    TaskDoneRequest, TaskExportMeta, TaskExportRecord, TaskExportReply, TaskImportReply,
-    TaskImportRequest, TaskInstall, TaskInstallSource, TaskItem, TaskKind, TaskLandCheck,
-    TaskLandScanRequest, TaskLink, TaskLinkKind, TaskListRequest, TaskMarkArtifactsCleanedRequest,
-    TaskNote, TaskNoteKind, TaskOutcome, TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRef,
+    MAX_CHECK_SCRIPT_BYTES, TASK_DEFAULT_PRIORITY, TASK_SCHEMA_VERSION, TaskAction, TaskArtifact,
+    TaskArtifactKind, TaskArtifactsRequest, TaskBlockReply, TaskBlockRequest, TaskCheckReply,
+    TaskCheckScriptReply, TaskClaimRequest, TaskConfigReply, TaskConfigSetCheckRequest,
+    TaskConfigSetSourceRequest, TaskCreateRequest, TaskDep, TaskDetail, TaskDoneRequest,
+    TaskExportMeta, TaskExportRecord, TaskExportReply, TaskImportReply, TaskImportRequest,
+    TaskInstall, TaskInstallSource, TaskItem, TaskKind, TaskLandCheck, TaskLandScanRequest,
+    TaskLink, TaskLinkKind, TaskListRequest, TaskMarkArtifactsCleanedRequest, TaskNote,
+    TaskNoteKind, TaskOutcome, TaskRecordCheckRequest, TaskRecordInstallRequest, TaskRef,
     TaskRegisteredCheck, TaskReply, TaskRequest, TaskState, TaskStoreInfo, TaskUpdateRequest,
-    TaskWhereReply, Time as BusTime, pre_v3_client_refusal, validate_agent, validate_host,
+    TaskWhereReply, Time as BusTime, validate_agent, validate_host,
 };
 use agent_source::Source as _;
 use agent_store::Time as StoreTime;
@@ -251,7 +251,6 @@ fn to_wire_item(r: TaskItemRow) -> Result<TaskItem> {
         },
         error_signature: r.error_signature,
         origin_host: r.origin_host,
-        legacy_ref: r.legacy_ref,
         check_rev: r.check_rev,
         landed_rev: r.landed_rev,
         links: r
@@ -304,7 +303,6 @@ fn from_wire_item(w: TaskItem) -> TaskItemRow {
             .unwrap_or_default(),
         error_signature: w.error_signature,
         origin_host: w.origin_host,
-        legacy_ref: w.legacy_ref,
         check_rev: w.check_rev,
         landed_rev: w.landed_rev,
         links: w
@@ -475,22 +473,14 @@ fn to_wire_detail(
 }
 
 impl AgentService {
-    /// Single entry point for all fleet task and decision reads and mutations.
+    /// Single entry point for all fleet task and report reads and mutations.
     ///
     /// Both local CLI commands and remote `OP_TASKS` RPC calls go through this
-    /// dispatcher so caller vouching, state transitions, decision floors,
-    /// proof checks, and `publish_changed` stay unified in one path.
+    /// dispatcher so caller vouching, state transitions, and `publish_changed`
+    /// stay unified in one path.
     pub fn tasks(&self, caller: &TaskCaller, req: TaskRequest) -> Result<TaskReply> {
         self.storage.check_task_schema_parsable()?;
-        // A store whose v3 migration failed refuses everything with the
-        // recorded reason, reads included (design S0 §2).
         self.storage.check_task_schema_current()?;
-        // The client-schema gate (design S0 §3.1): a client that predates
-        // schema v3 is answered only where the shape did not change.
-        if req.schema < TASK_CLIENT_SCHEMA && !answered_for_pre_v3_client(&req.action) {
-            let hub = self.store_host().unwrap_or_default();
-            bail!("{}", pre_v3_client_refusal(&hub));
-        }
         match req.action {
             TaskAction::Info => self.tasks_info(),
             TaskAction::Where { id } => self.tasks_where(&id),
@@ -573,7 +563,7 @@ impl AgentService {
                 "{op} is only allowed from the store host {store_host:?} (caller host is {host:?})"
             ),
             None => bail!(
-                "{op} requires a local caller on store host {store_host:?}; unverified legacy callers are refused"
+                "{op} requires a local caller on store host {store_host:?}; unverified callers are refused"
             ),
         }
     }
@@ -855,9 +845,7 @@ impl AgentService {
         let meta = self.storage.task_meta(&store_host)?;
         Ok(TaskReply::Info(TaskStoreInfo {
             store_host: meta.store_host,
-            schema_version: meta.schema_version,
             prefixes: meta.prefixes,
-            features: vec![],
         }))
     }
 
@@ -1776,12 +1764,7 @@ impl AgentService {
 
     fn tasks_done(&self, caller: &TaskCaller, req: TaskDoneRequest) -> Result<TaskReply> {
         let author = vouch_actor(caller)?;
-        // `force_reason` predates resolutions; it reads as one.
-        let resolution = if req.resolution.trim().is_empty() {
-            req.force_reason.trim().to_string()
-        } else {
-            req.resolution.trim().to_string()
-        };
+        let resolution = req.resolution.trim().to_string();
         validate_resolution_len(&req.id, &resolution)?;
         let duplicate_of = req.duplicate_of.trim().to_string();
         if !duplicate_of.is_empty()
@@ -2079,7 +2062,7 @@ impl AgentService {
             );
         }
         let author = vouch_actor(caller)?;
-        let (item, moved_to_green, reason) = self.storage.record_task_check(
+        let (item, passed, reason) = self.storage.record_task_check(
             &TaskCheckInput {
                 item_id: item_id.to_string(),
                 job_id: req.job_id,
@@ -2108,7 +2091,7 @@ impl AgentService {
 
         let mut batch_greened = Vec::new();
         let mut batch_skipped = Vec::new();
-        if moved_to_green {
+        if passed {
             let job_ref = format!("{job_host}:{}", req.job_id);
             let children = self.storage.list_task_items(&TaskItemFilter {
                 parent_id: item.id.clone(),
@@ -2270,7 +2253,7 @@ impl AgentService {
 
         Ok(TaskReply::CheckRecorded(TaskCheckReply {
             item: to_wire_item(item)?,
-            passed: moved_to_green,
+            passed,
             reason,
             batch_checked: batch_greened,
             batch_skipped,
@@ -2477,7 +2460,7 @@ impl AgentService {
                 && ver < u64::from(TASK_SCHEMA_VERSION)
             {
                 bail!(
-                    "cannot import a schema v{ver} task snapshot into a v{TASK_SCHEMA_VERSION} store: import it with the agent that exported it, then open the store with this one so its migration converts it"
+                    "cannot import a schema v{ver} task snapshot into a v{TASK_SCHEMA_VERSION} store: re-export it from a v{TASK_SCHEMA_VERSION} store"
                 );
             }
         }
@@ -2562,13 +2545,6 @@ fn validate_import_item(it: &TaskItem) -> Result<()> {
         bail!(
             "imported task {} has a resolution over {MAX_RESOLUTION_CHARS} characters",
             it.id
-        );
-    }
-    if !it.legacy_ref.is_empty() && !agent_store::task_items::is_legacy_ref(&it.legacy_ref) {
-        bail!(
-            "imported task {} has legacy_ref {:?}: expected friction: or finding:",
-            it.id,
-            it.legacy_ref
         );
     }
     Ok(())
@@ -2688,10 +2664,6 @@ fn clear_owner(item: &mut TaskItemRow) {
     item.claimed_at = StoreTime::zero();
 }
 
-/// Whether a client that predates schema v3 (`TaskRequest.schema < 3`) is
-/// answered for `action` (design S0 §3.1): store info and lookups, practice
-/// proposals and store config, whose shapes did not change. Everything that
-/// carries a task item or state is refused.
 /// Marks a write's error as the store's refusal ([`TaskRefused`], carried
 /// across the bus as `refused`) unless it is a failure a retry may get past:
 /// a storage or I/O error, a version conflict, a moved scan tip, or a git
@@ -2709,23 +2681,6 @@ pub(crate) fn refusal(err: anyhow::Error) -> anyhow::Error {
     } else {
         anyhow::Error::new(agent_bus::TaskRefused(format!("{err:#}")))
     }
-}
-
-pub fn answered_for_pre_v3_client(action: &TaskAction) -> bool {
-    matches!(
-        action,
-        TaskAction::Info
-            | TaskAction::Where { .. }
-            | TaskAction::ConfigShow
-            | TaskAction::ConfigCheckScript { .. }
-            | TaskAction::ConfigSetCheck(_)
-            | TaskAction::ConfigRmCheck { .. }
-            | TaskAction::ConfigSetSource(_)
-            | TaskAction::ConfigRmSource { .. }
-            | TaskAction::Artifacts(_)
-            | TaskAction::MarkArtifactCleaned { .. }
-            | TaskAction::MarkArtifactsCleaned(_)
-    )
 }
 
 /// Refuses a resolution longer than the store keeps.

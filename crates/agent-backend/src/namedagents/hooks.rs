@@ -91,7 +91,7 @@ pub(crate) fn permission_key(
 ) -> anyhow::Result<String> {
     if question_tools.contains(&tool) {
         anyhow::bail!(
-            "{tool} is a question for the user, not a permission prompt; answer it with agent keys (see it with agent capture), or --force"
+            "{tool} is a question for the user, not a permission prompt; answer it with agent respond <name> <reply> (see it with agent logs <name> --screen), or --force"
         );
     }
     Ok(match resp {

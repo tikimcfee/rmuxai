@@ -3,9 +3,8 @@
 use std::time::Duration;
 
 use agent_bus::{
-    AgentRef, FrictionEntry, OP_STATUS, Time, parse_agent_ref, subject_all_focus,
-    subject_all_status, subject_focus, subject_local, subject_rpc_any_caller, subject_rpc_from,
-    subject_status, validate_agent_binary,
+    AgentRef, OP_STATUS, parse_agent_ref, subject_all_focus, subject_all_status, subject_focus,
+    subject_local, subject_rpc_any_caller, subject_rpc_from, subject_status, validate_agent_binary,
 };
 
 use crate::common::TestBus;
@@ -72,34 +71,6 @@ fn test_subjects() {
 }
 
 #[test]
-fn test_friction_entry_omitzero_resolved_at() {
-    let open = FrictionEntry {
-        host: "hub".to_string(),
-        id: 1,
-        uid: "u1".to_string(),
-        status: "open".to_string(),
-        votes: 0,
-        resolved_at: Time::zero(),
-        ..Default::default()
-    };
-    let json = serde_json::to_string(&open).unwrap();
-    assert!(
-        !json.contains("resolved_at"),
-        "zero resolved_at should be omitted: {json}"
-    );
-
-    let resolved = FrictionEntry {
-        resolved_at: Time::date_utc(2026, 11, 20, 12, 0, 0, 0),
-        ..open
-    };
-    let json = serde_json::to_string(&resolved).unwrap();
-    assert!(
-        json.contains("\"resolved_at\":\"2026-11-20T12:00:00Z\""),
-        "{json}"
-    );
-}
-
-#[test]
 fn test_natstest_round_trip() {
     let Some(bus) = TestBus::start() else {
         return;
@@ -114,32 +85,6 @@ fn test_natstest_round_trip() {
     bus.conn.flush().unwrap();
     sub.next_msg(Duration::from_secs(2))
         .expect("event not received");
-}
-
-#[test]
-fn test_list_response_attach_flags_serde() {
-    use agent_bus::{ATTACH_FLAGS, ListResponse};
-
-    // Empty attach_flags is omitted on the wire for backwards compatibility.
-    let empty = ListResponse::default();
-    let json = serde_json::to_string(&empty).unwrap();
-    assert!(!json.contains("attach_flags"), "{json}");
-
-    // Older hosts omitting attach_flags (or sending null) deserialize to empty.
-    let from_old: ListResponse = serde_json::from_str(r#"{"agents":[]}"#).unwrap();
-    assert!(from_old.attach_flags.is_empty());
-    let from_null: ListResponse =
-        serde_json::from_str(r#"{"agents":[],"attach_flags":null}"#).unwrap();
-    assert!(from_null.attach_flags.is_empty());
-
-    // Modern hosts round-trip ATTACH_FLAGS cleanly.
-    let modern = ListResponse {
-        attach_flags: ATTACH_FLAGS.iter().map(|s| (*s).to_string()).collect(),
-        ..Default::default()
-    };
-    let wire = serde_json::to_string(&modern).unwrap();
-    let back: ListResponse = serde_json::from_str(&wire).unwrap();
-    assert_eq!(back.attach_flags, modern.attach_flags);
 }
 
 #[test]

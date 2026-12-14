@@ -1692,7 +1692,7 @@ fn test_agent_model_precedence_and_lookup() {
         agent_model("", HARNESS_AGY, "a-sess", "", &dirs),
         "gemini-4-carbon-high"
     );
-    assert_eq!(agent_model("", "aider", "c-sess", &claude_tr, &dirs), "");
+    assert_eq!(agent_model("", "shell", "c-sess", &claude_tr, &dirs), "");
 
     // Sibling compact `transcript.jsonl` fallback when `transcript_full.jsonl` ends with > 1 MiB of tool output.
     let big_logs = filepath::join(&[&brain, "a-big", ".system_generated", "logs"]);

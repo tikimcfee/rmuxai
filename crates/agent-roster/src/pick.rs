@@ -35,7 +35,7 @@ pub struct Pick {
     pub score: i64,
     /// A spawn line to start it, with NAME for the agent's name.
     pub command: String,
-    /// The same command as words, as a saved pick keeps it.
+    /// The same command as argv words.
     pub argv: Vec<String>,
     /// One line of why it ranks where it does.
     pub why: String,

@@ -7,10 +7,6 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::gotime::{self, Time};
 use crate::tree::AgentEvent;
 
-fn is_false(b: &bool) -> bool {
-    !*b
-}
-
 pub(crate) fn is_zero_i64(n: &i64) -> bool {
     *n == 0
 }
@@ -36,9 +32,6 @@ pub struct Agent {
     /// where it was spawned; "" if spawned before this was recorded
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cwd: String,
-    /// pre-existing session; cleanup leaves the session running
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub adopted: bool,
     /// g3d-termd namespace the agent's session runs in; "" for legacy rows (default "agents")
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub namespace: String,
@@ -106,7 +99,7 @@ pub enum ClaimFilter {
     #[default]
     All,
     /// Skip `later` messages so mid-turn hooks (`PostToolBatch`, `PostInvocation`)
-    /// leave `--later` / `agent queue` messages for the end of the turn.
+    /// leave `--later` messages for the end of the turn.
     NonLater,
 }
 
@@ -143,18 +136,7 @@ pub struct Message {
     pub handover_of: i64,
 }
 
-/// Task represents a reusable task definition.
-/// Tasks are standalone entities that can be referenced by multiple agents.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Task {
-    pub name: String,
-    pub content: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub source_file: String,
-    pub created_at: Time,
-}
-
-/// CommandRecord is one run of the agent command, for agent history.
+/// CommandRecord is one run of the agent command, recorded in `command_log`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CommandRecord {
     pub id: i64,

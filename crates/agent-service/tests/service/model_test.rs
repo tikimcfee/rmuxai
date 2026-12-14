@@ -327,7 +327,6 @@ fn test_spawn_effort_refusals() {
     let env = setup_test_env();
     for (backend, effort, want) in [
         ("shell", "high", "backend shell takes no --effort"),
-        ("aider", "high", "backend aider takes no --effort"),
         ("claude", "extreme", "invalid effort"),
         ("claude", "--model", "invalid effort"),
     ] {
@@ -424,7 +423,6 @@ fn test_resolve_spawn_model_and_effort_config_rules() {
     cfg.spawn
         .models
         .insert("agy".into(), "gemini-3.8-flash-medium".into());
-    cfg.spawn.models.insert("aider".into(), "sonnet".into());
     cfg.spawn.models.insert("shell".into(), "ignored".into());
 
     // Claude gets both model and effort from config when omitted.
@@ -464,13 +462,6 @@ fn test_resolve_spawn_model_and_effort_config_rules() {
     assert_eq!(r.model_source, "request");
     assert_eq!(r.effort, "high");
     assert_eq!(r.effort_source, "config");
-
-    // aider takes model from config, skips effort (no EffortChooser).
-    let r = agent_service::resolve_spawn_model_and_effort(&reg, &cfg, "aider", "", "", true, true);
-    assert_eq!(r.model, "sonnet");
-    assert_eq!(r.model_source, "config");
-    assert_eq!(r.effort, "");
-    assert_eq!(r.effort_source, "");
 
     // shell skips both model and effort (neither ModelChooser nor EffortChooser).
     let r = agent_service::resolve_spawn_model_and_effort(&reg, &cfg, "shell", "", "", true, true);

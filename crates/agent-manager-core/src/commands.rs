@@ -150,7 +150,7 @@ fn validate_v3_state(raw: &str) -> Result<TaskState, ActionRpcError> {
 pub enum Action {
     /// `agent resume <agent>` (when `host` is `None`) or `agent resume <agent>@<host>`.
     Resume { host: Option<String>, agent: String },
-    /// `agent revive <agent>` (local host only).
+    /// `rpc revive <agent>` (local host only, RPC-only).
     Revive { agent: String },
     /// `agent cleanup <agent>` (local host only).
     Cleanup { agent: String },
@@ -160,7 +160,7 @@ pub enum Action {
         agent: String,
         lines: usize,
     },
-    /// `agent approve|deny <agent[@host]> [--always] [--expect <tool>]` (or `deliver`).
+    /// `agent respond <agent[@host]> approve|always|deny [--expect <tool>]` (or `deliver`).
     Respond {
         host: Option<String>,
         agent: String,
@@ -169,15 +169,15 @@ pub enum Action {
         response: String,
         expect_tool: Option<String>,
     },
-    /// `agent manage untrack [--force] <keys...>` (local host only).
+    /// `rpc manage_untrack [--force] <keys...>` (local host only, RPC-only).
     Untrack { keys: Vec<String>, force: bool },
-    /// `agent manage track <keys...>` (local host only).
+    /// `rpc manage_track <keys...>` (local host only, RPC-only).
     Track { keys: Vec<String> },
     /// `agent friction resolve --resolution=<resolution> -- <id>` (hub report done over `OP_TASKS`).
     FrictionResolve { id: String, resolution: String },
-    /// `agent manage backup` (local host only).
+    /// `rpc manage_backup` (local host only, RPC-only).
     Backup,
-    /// `agent manage prune --older-than <days>d [--dry-run]` (local host only).
+    /// `rpc manage_prune --older-than <days>d [--dry-run]` (local host only, RPC-only).
     Prune { days: u32, dry_run: bool },
     /// `agent task claim [--as=<owner>] -- <id>`.
     TaskClaim {
@@ -204,15 +204,15 @@ pub enum Action {
     /// Local `control.sock` `spawn` op (`OP_SPAWN`, person-only; targets this
     /// host when `request.host` is `None`, or forwards to `request.host`).
     ///
-    /// Note: inline `request.message` has no equivalent CLI flag on `agent spawn`
-    /// (`--brief` names a stored brief in SQLite, not literal prompt text), so
-    /// [`Action::to_args`] intentionally omits `message`; callers sending an
-    /// initial message must execute this action through [`Action::to_rpc`].
+    /// Note: `agent spawn` has no inline-message CLI flag, so [`Action::to_args`]
+    /// intentionally omits `message`; callers sending an initial message execute
+    /// this action through [`Action::to_rpc`].
     Spawn { request: Box<SpawnRequest> },
 }
 
 impl Action {
-    /// Derives the exact `agent` CLI arguments (without the binary) for this action.
+    /// Derives display arguments for this action (`agent <args...>` for CLI
+    /// actions, or `["rpc", "<op>", ...]` for RPC-only control.sock ops).
     pub fn to_args(&self) -> Vec<String> {
         let target_addr = |host: &Option<String>, agent: &str| match host {
             Some(h) if !h.is_empty() => format!("{agent}@{h}"),
@@ -222,7 +222,9 @@ impl Action {
             Action::Resume { host, agent } => {
                 vec!["resume".to_string(), target_addr(host, agent)]
             }
-            Action::Revive { agent } => vec!["revive".to_string(), agent.clone()],
+            Action::Revive { agent } => {
+                vec!["rpc".to_string(), OP_REVIVE.to_string(), agent.clone()]
+            }
             Action::Cleanup { agent } => vec!["cleanup".to_string(), agent.clone()],
             Action::Logs { host, agent, lines } => vec![
                 "logs".to_string(),
@@ -238,13 +240,15 @@ impl Action {
             } => {
                 let addr = target_addr(host, agent);
                 let mut args = match response.as_str() {
-                    RESPONSE_APPROVE => vec!["approve".to_string(), addr],
-                    RESPONSE_APPROVE_ALWAYS => {
-                        vec!["approve".to_string(), addr, "--always".to_string()]
+                    RESPONSE_APPROVE => {
+                        vec!["respond".to_string(), addr, "approve".to_string()]
                     }
-                    RESPONSE_DENY => vec!["deny".to_string(), addr],
+                    RESPONSE_APPROVE_ALWAYS => {
+                        vec!["respond".to_string(), addr, "always".to_string()]
+                    }
+                    RESPONSE_DENY => vec!["respond".to_string(), addr, "deny".to_string()],
                     RESPONSE_DELIVER => vec!["deliver".to_string(), addr],
-                    other => vec![other.to_string(), addr],
+                    other => vec!["respond".to_string(), addr, other.to_string()],
                 };
                 if response != RESPONSE_DELIVER
                     && let Some(tool) = expect_tool.as_deref().filter(|t| !t.is_empty())
@@ -255,7 +259,7 @@ impl Action {
                 args
             }
             Action::Untrack { keys, force } => {
-                let mut args = vec!["manage".to_string(), "untrack".to_string()];
+                let mut args = vec!["rpc".to_string(), OP_MANAGE_UNTRACK.to_string()];
                 if *force {
                     args.push("--force".to_string());
                 }
@@ -263,7 +267,7 @@ impl Action {
                 args
             }
             Action::Track { keys } => {
-                let mut args = vec!["manage".to_string(), "track".to_string()];
+                let mut args = vec!["rpc".to_string(), OP_MANAGE_TRACK.to_string()];
                 args.extend(keys.iter().cloned());
                 args
             }
@@ -274,11 +278,11 @@ impl Action {
                 "--".to_string(),
                 id.clone(),
             ],
-            Action::Backup => vec!["manage".to_string(), "backup".to_string()],
+            Action::Backup => vec!["rpc".to_string(), OP_MANAGE_BACKUP.to_string()],
             Action::Prune { days, dry_run } => {
                 let mut args = vec![
-                    "manage".to_string(),
-                    "prune".to_string(),
+                    "rpc".to_string(),
+                    OP_MANAGE_PRUNE.to_string(),
                     "--older-than".to_string(),
                     format!("{days}d"),
                 ];
@@ -388,8 +392,7 @@ impl Action {
                     args.push(t.to_string());
                 }
                 // Intentionally omit `request.message`: `agent spawn` has no
-                // inline-message CLI flag (`--brief` looks up a stored brief by
-                // name). Inline messages are delivered only via `OP_SPAWN` RPC.
+                // inline-message CLI flag. Inline messages are delivered via `OP_SPAWN` RPC.
                 args
             }
         }
@@ -488,6 +491,7 @@ impl Action {
                             response: response.clone(),
                             force: false,
                             expect_tool: wire_expect_tool,
+                            text: String::new(),
                         },
                     )?,
                 })
@@ -759,8 +763,16 @@ impl Command {
     pub fn action(&self) -> Option<&Action> {
         self.action.as_ref()
     }
-    /// As a person would type it.
+    /// As a person would type it (or `rpc <op> ...` for RPC-only control.sock ops).
     pub fn line(&self) -> String {
+        if self.args.first().map(String::as_str) == Some("rpc") {
+            let mut s = String::from("rpc");
+            for a in &self.args[1..] {
+                s.push(' ');
+                s.push_str(&crate::history::quote(a));
+            }
+            return s;
+        }
         command_line(&self.args)
     }
 }
@@ -919,8 +931,6 @@ pub fn agent_offers(view: &View, host: usize, agent: usize) -> AgentOffers {
         Offer::Off("departed: cleaned up, nothing to resume".to_string())
     } else if !ended {
         Offer::Off(format!("it is {}: nothing to resume", a.status))
-    } else if a.adopted {
-        Offer::Off("adopted: start its CLI in its session yourself".to_string())
     } else if !is_claude_or_agy(a) {
         Offer::Off(format!(
             "resume continues claude and agy agents, not {}",
@@ -940,8 +950,6 @@ pub fn agent_offers(view: &View, host: usize, agent: usize) -> AgentOffers {
         Offer::Off("departed: cleaned up, nothing to revive".to_string())
     } else if !ended {
         Offer::Off(format!("it is {}: nothing to revive", a.status))
-    } else if a.adopted {
-        Offer::Off("adopted: start its CLI in its session yourself".to_string())
     } else if !is_claude_or_agy(a) {
         Offer::Off(format!(
             "revive continues claude and agy agents, not {}",
@@ -992,14 +1000,7 @@ pub fn cleanup_confirm(view: &View, host: usize, agent: usize) -> Option<Confirm
             a.name, a.status
         ));
     }
-    if a.adopted {
-        body.push_str(&format!(
-            "{} is adopted: cleanup unregisters it and leaves its session running.\n",
-            a.name
-        ));
-    } else {
-        body.push_str(&format!("Kills session agent-{}.\n", a.name));
-    }
+    body.push_str(&format!("Kills session agent-{}.\n", a.name));
     body.push_str(&format!(
         "Deletes {}'s record, state, files{}.\nIts logs stay.\n",
         a.name,
@@ -1059,7 +1060,7 @@ fn describe(view: &View, l: &SessionLine) -> String {
     )
 }
 
-/// The question before `agent manage untrack` of `lines`: only this host's sessions, not
+/// The question before `manage_untrack` of `lines`: only this host's sessions, not
 /// those already untracked; running ones are named as running.
 pub fn untrack_confirm(view: &View, lines: &[SessionLine], title: &str) -> Result<Confirm, String> {
     let mut keys = Vec::new();
@@ -1092,7 +1093,7 @@ pub fn untrack_confirm(view: &View, lines: &[SessionLine], title: &str) -> Resul
     }
     let h = &view.hosts[crate::local_index(view)];
     let host = &h.host;
-    // `agent manage untrack` takes a session's subagents with it.
+    // `manage_untrack` takes a session's subagents with it.
     let named: std::collections::HashSet<&str> = lines
         .iter()
         .filter(|l| is_local(view, l.host))
@@ -1158,7 +1159,7 @@ pub fn not_running(view: &View, lines: &[SessionLine]) -> Vec<SessionLine> {
         .collect()
 }
 
-/// `agent manage track` for the untracked sessions of this host among `lines`.
+/// `manage_track` for the untracked sessions of this host among `lines`.
 pub fn track(view: &View, lines: &[SessionLine]) -> Offer {
     let keys: Vec<String> = lines
         .iter()
@@ -1179,12 +1180,6 @@ pub fn friction_resolve(view: &View, host: usize, index: usize, resolution: &str
         return Offer::Off(format!("#{} is already {}", f.id, f.status));
     }
     let item_id = f.item_id.trim();
-    if item_id.is_empty() {
-        return Offer::Off(format!(
-            "#{} has no hub item id (upgrade host to schema v3)",
-            f.id
-        ));
-    }
     let resolution =
         match validate_resolution(resolution, "write a resolution saying how it was resolved") {
             Ok(r) => r,
@@ -1505,7 +1500,7 @@ mod tests {
         );
         assert_eq!(
             docs.revive.command().unwrap().line(),
-            "agent revive lead-docs"
+            "rpc revive lead-docs"
         );
         assert_eq!(
             docs.cleanup.command().unwrap().line(),
@@ -1525,12 +1520,6 @@ mod tests {
 
         let watcher = agent_offers(&v, 0, idx(&v, 0, "watcher"));
         assert!(watcher.revive.why_off().is_some());
-        let mut v2 = v.clone();
-        let np = idx(&v, 0, "notes-pane");
-        v2.hosts[0].agents[np].status = "ended".into();
-        let adopted = agent_offers(&v2, 0, np);
-        assert!(adopted.resume.why_off().unwrap().contains("adopted"));
-        assert!(adopted.revive.why_off().unwrap().contains("adopted"));
 
         // phone is another host: resume by name@host, the rest off with why.
         let ui = agent_offers(&v, 2, idx(&v, 2, "phone-shell-ui"));
@@ -1565,7 +1554,7 @@ mod tests {
         let b = cleanup_confirm(&v, 0, idx(&v, 0, "builder")).unwrap();
         assert!(b.body.contains("3 held messages") && !b.body.contains("running now"));
         let n = cleanup_confirm(&v, 0, idx(&v, 0, "notes-pane")).unwrap();
-        assert!(n.body.contains("leaves its session running"));
+        assert!(n.body.contains("agent-notes-pane"));
         assert!(cleanup_confirm(&v, 2, 0).is_none(), "another host");
     }
 
@@ -1581,7 +1570,7 @@ mod tests {
         let c = untrack_confirm(&v, &running, "Stop tracking 1?").unwrap();
         assert!(c.body.contains("RUNNING now"), "{}", c.body);
         assert!(c.body.contains("on other hosts are left out"));
-        assert_eq!(&c.command.args[..3], ["manage", "untrack", "--force"]);
+        assert_eq!(&c.command.args[..3], ["rpc", OP_MANAGE_UNTRACK, "--force"]);
         assert!(c.command.args[3..].iter().all(|k| k.contains(':')));
 
         let nr = not_running(&v, &ls);
@@ -1628,13 +1617,13 @@ mod tests {
         let Offer::Ready(c) = track(&v, &ls) else {
             panic!()
         };
-        assert_eq!(c.args[1], "track");
+        assert_eq!(c.args[1], OP_MANAGE_TRACK);
         assert!(track(&v, &ls[..0]).why_off().is_some());
     }
 
     #[test]
-    fn friction_resolve_requires_resolution_and_item_id() {
-        let mut v = v();
+    fn friction_resolve_requires_resolution_and_open_row() {
+        let v = v();
         let i34 = v.hosts[0].friction.iter().position(|f| f.id == 34).unwrap();
         assert!(friction_resolve(&v, 0, i34, " ").why_off().is_some());
         let too_long = "x".repeat(MAX_RESOLUTION_CHARS + 1);
@@ -1667,29 +1656,18 @@ mod tests {
                 .unwrap()
                 .contains("already")
         );
-        // Row without a hub item_id (pre-v3 host) is rejected.
-        v.hosts[0].friction[i34].item_id.clear();
-        assert!(
-            friction_resolve(&v, 0, i34, "fixed")
-                .why_off()
-                .unwrap()
-                .contains("hub item id")
-        );
     }
 
     #[test]
     fn prune_runs_dry_first() {
         assert_eq!(
             prune_dry_run(30).line(),
-            "agent manage prune --older-than 30d --dry-run"
+            "rpc manage_prune --older-than 30d --dry-run"
         );
         let c = prune_confirm(&v(), 30, "would delete 12 rows\n");
         assert!(c.body.contains("would delete 12 rows"));
-        assert_eq!(c.command.line(), "agent manage prune --older-than 30d");
-        assert_eq!(
-            backup(&v()).command().unwrap().line(),
-            "agent manage backup"
-        );
+        assert_eq!(c.command.line(), "rpc manage_prune --older-than 30d");
+        assert_eq!(backup(&v()).command().unwrap().line(), "rpc manage_backup");
     }
 
     #[test]
@@ -2109,7 +2087,7 @@ mod tests {
         assert_action(bk.command().unwrap(), Action::Backup);
         assert_eq!(
             bk.action().unwrap().to_command().line(),
-            "agent manage backup"
+            "rpc manage_backup"
         );
 
         let pd = prune_dry_run(30);
@@ -2256,7 +2234,7 @@ mod tests {
 
     #[test]
     fn output_formats_ok_summary_headline_and_text() {
-        let cmd = Command::new(&["manage", "backup"]);
+        let cmd = Command::from_action(Action::Backup);
         let ok = Output {
             command: cmd.clone(),
             code: Some(0),
@@ -2266,8 +2244,8 @@ mod tests {
             error: String::new(),
         };
         assert!(ok.ok());
-        assert_eq!(ok.summary(), "agent manage backup → exit 0 (12ms)");
-        assert_eq!(ok.headline(), "done: agent manage backup");
+        assert_eq!(ok.summary(), "rpc manage_backup → exit 0 (12ms)");
+        assert_eq!(ok.headline(), "done: rpc manage_backup");
         assert_eq!(ok.text(), "saved\n");
 
         let fail = Output {
@@ -2279,8 +2257,8 @@ mod tests {
             error: String::new(),
         };
         assert!(!fail.ok());
-        assert_eq!(fail.summary(), "agent manage backup → exit 2 (5ms)");
-        assert_eq!(fail.headline(), "failed (exit 2): agent manage backup");
+        assert_eq!(fail.summary(), "rpc manage_backup → exit 2 (5ms)");
+        assert_eq!(fail.headline(), "failed (exit 2): rpc manage_backup");
         assert_eq!(fail.text(), "out\n\nerr\n");
 
         let killed = Output {
@@ -2292,8 +2270,8 @@ mod tests {
             error: String::new(),
         };
         assert!(!killed.ok());
-        assert_eq!(killed.summary(), "agent manage backup → killed (3ms)");
-        assert_eq!(killed.headline(), "killed: agent manage backup");
+        assert_eq!(killed.summary(), "rpc manage_backup → killed (3ms)");
+        assert_eq!(killed.headline(), "killed: rpc manage_backup");
         assert_eq!(killed.text(), "(no output)\n");
 
         let not_run = Output {
@@ -2305,7 +2283,7 @@ mod tests {
             error: "not run: fixture".into(),
         };
         assert!(!not_run.ok());
-        assert_eq!(not_run.headline(), "not run: agent manage backup");
+        assert_eq!(not_run.headline(), "not run: rpc manage_backup");
         assert_eq!(not_run.text(), "not run: fixture\n");
 
         let cant_run = Output {
@@ -2317,10 +2295,10 @@ mod tests {
             error: "couldn't run agent: ENOENT".into(),
         };
         assert!(!cant_run.ok());
-        assert_eq!(cant_run.headline(), "couldn't run: agent manage backup");
+        assert_eq!(cant_run.headline(), "couldn't run: rpc manage_backup");
         assert_eq!(
             cant_run.summary(),
-            "agent manage backup → couldn't run agent: ENOENT (1ms)"
+            "rpc manage_backup → couldn't run agent: ENOENT (1ms)"
         );
     }
 
@@ -2542,6 +2520,7 @@ mod tests {
                             response: response.clone(),
                             force: false,
                             expect_tool: expect_tool.clone().unwrap_or_default(),
+                            text: String::new(),
                         }
                     );
                 }
@@ -2748,8 +2727,8 @@ mod tests {
                         ]
                     );
                     assert!(
-                        !action.to_args().iter().any(|a| a == "--brief"),
-                        "inline message must never be mapped to --brief"
+                        !action.to_args().iter().any(|a| a == "--message"),
+                        "inline message is sent over OP_SPAWN RPC only"
                     );
                 }
             }
@@ -2876,7 +2855,7 @@ mod tests {
                 expect_tool: Some("Edit".into()),
             }
             .to_args(),
-            vec!["deny", "worker@laptop-2", "--expect", "Edit"]
+            vec!["respond", "worker@laptop-2", "deny", "--expect", "Edit"]
         );
         assert_eq!(
             Action::Respond {
@@ -2886,7 +2865,7 @@ mod tests {
                 expect_tool: Some("Bash".into()),
             }
             .to_args(),
-            vec!["approve", "lead", "--always", "--expect", "Bash"]
+            vec!["respond", "lead", "always", "--expect", "Bash"]
         );
         assert_eq!(
             Action::TaskNote {

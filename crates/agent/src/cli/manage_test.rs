@@ -8,8 +8,237 @@ use crate::cli::logs::logs_test::write_test_file;
 use crate::cli::sessions::sessions_test::{claude_transcript, setup_sessions};
 use crate::cli::testenv::TestEnv;
 
+fn dispatch_manage(env: &mut TestEnv, words: &[&str]) -> (String, anyhow::Result<()>) {
+    if words.first().copied() != Some("manage") {
+        return env.run(words);
+    }
+    let res = (|| -> anyhow::Result<String> {
+        let sub = words.get(1).copied().unwrap_or("");
+        let rest = &words[2..];
+        match sub {
+            "view" => {
+                let mut local = false;
+                let mut host = String::new();
+                let mut hosts_raw: Option<String> = None;
+                let mut only_raw = String::new();
+                let mut sessions = 0i64;
+                let mut history = 200i64;
+                let mut stale_days = 14i64;
+                let mut usage_budget_ms = 0i64;
+                let mut untracked = false;
+                let mut fresh = false;
+                let mut departed = false;
+                let mut i = 0;
+                while i < rest.len() {
+                    match rest[i] {
+                        "--local" => {
+                            local = true;
+                            i += 1;
+                        }
+                        "--json" => {
+                            i += 1;
+                        }
+                        "--untracked" => {
+                            untracked = true;
+                            i += 1;
+                        }
+                        "--fresh" => {
+                            fresh = true;
+                            i += 1;
+                        }
+                        "--departed" => {
+                            departed = true;
+                            i += 1;
+                        }
+                        "--host" => {
+                            host = rest[i + 1].to_string();
+                            i += 2;
+                        }
+                        "--hosts" => {
+                            hosts_raw = Some(rest[i + 1].to_string());
+                            i += 2;
+                        }
+                        "--only" => {
+                            only_raw = rest[i + 1].to_string();
+                            i += 2;
+                        }
+                        "--sessions" => {
+                            sessions = rest[i + 1].parse()?;
+                            i += 2;
+                        }
+                        "--history" => {
+                            history = rest[i + 1].parse()?;
+                            i += 2;
+                        }
+                        "--stale-days" => {
+                            stale_days = rest[i + 1].parse()?;
+                            i += 2;
+                        }
+                        "--usage-budget" => {
+                            if let Some(d) = agent_base::config::parse_config_duration(
+                                "--usage-budget",
+                                rest[i + 1],
+                            )? && !d.is_zero()
+                            {
+                                usage_budget_ms = d.as_millis().max(1) as i64;
+                            }
+                            i += 2;
+                        }
+                        other => anyhow::bail!("unexpected test manage view arg: {other}"),
+                    }
+                }
+                if local && !host.is_empty() {
+                    anyhow::bail!("--local and --host don't go together");
+                }
+                if local && hosts_raw.is_some() {
+                    anyhow::bail!("--local and --hosts don't go together");
+                }
+                if !host.is_empty() && hosts_raw.is_some() {
+                    anyhow::bail!("use --host or --hosts, not both");
+                }
+                let hosts = match hosts_raw {
+                    Some(raw) => super::parse_host_list(&env.ctx, &raw)?,
+                    None => Vec::new(),
+                };
+                let only = if only_raw.is_empty() {
+                    Vec::new()
+                } else {
+                    agent_manage::parse_slices(&only_raw)
+                        .map_err(|e| anyhow::anyhow!("--only {only_raw}: {e}"))?
+                };
+                let req = agent_manage::ManageViewRequest {
+                    manage: agent_manage::Request {
+                        sessions,
+                        history,
+                        untracked,
+                        stale_days,
+                        usage_budget_ms,
+                        only,
+                        fresh,
+                        departed,
+                        departed_limit: if departed {
+                            agent_manage::DEPARTED_LIMIT as i64
+                        } else {
+                            0
+                        },
+                    },
+                    hosts,
+                    local,
+                };
+                let single_host = (!host.is_empty()).then_some(host.as_str());
+                let v = super::assemble_view(&env.ctx, &req, single_host, None)?;
+                Ok(serde_json::to_string_pretty(&v)?)
+            }
+            "untrack" => {
+                let mut req = agent_wire::ManageUntrackRequest::default();
+                let mut i = 0;
+                while i < rest.len() {
+                    match rest[i] {
+                        "--dry-run" => {
+                            req.dry_run = true;
+                            i += 1;
+                        }
+                        "--force" => {
+                            req.force = true;
+                            i += 1;
+                        }
+                        "--stale" => {
+                            req.stale = true;
+                            i += 1;
+                        }
+                        "--state" => {
+                            req.state = rest[i + 1].to_string();
+                            i += 2;
+                        }
+                        "--older-than" => {
+                            req.older_than = rest[i + 1].to_string();
+                            i += 2;
+                        }
+                        "--harness" => {
+                            req.harness = rest[i + 1].to_string();
+                            i += 2;
+                        }
+                        other => {
+                            req.keys.push(other.to_string());
+                            i += 1;
+                        }
+                    }
+                }
+                let resp = super::exec_untrack(&env.ctx, &req, None, None, None)?;
+                Ok(resp.output)
+            }
+            "track" => {
+                let mut req = agent_wire::ManageTrackRequest::default();
+                for &w in rest {
+                    if w == "--all" {
+                        req.all = true;
+                    } else {
+                        req.keys.push(w.to_string());
+                    }
+                }
+                let resp = super::exec_track(&env.ctx, &req, None, None)?;
+                Ok(resp.output)
+            }
+            "backup" => {
+                let mut keep = 0i64;
+                let mut i = 0;
+                while i < rest.len() {
+                    if rest[i] == "--keep" {
+                        keep = rest[i + 1].parse()?;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                let store = env.ctx.store()?;
+                let resp = super::exec_backup(
+                    &env.ctx,
+                    store,
+                    &agent_wire::ManageBackupRequest { keep },
+                    None,
+                    None,
+                )?;
+                Ok(resp.output)
+            }
+            "prune" => {
+                let mut req = agent_wire::ManagePruneRequest::default();
+                let mut i = 0;
+                while i < rest.len() {
+                    match rest[i] {
+                        "--dry-run" => {
+                            req.dry_run = true;
+                            i += 1;
+                        }
+                        "--logs" => {
+                            req.logs = true;
+                            i += 1;
+                        }
+                        "--no-backup" => {
+                            req.no_backup = true;
+                            i += 1;
+                        }
+                        "--older-than" => {
+                            req.older_than = rest[i + 1].to_string();
+                            i += 2;
+                        }
+                        other => anyhow::bail!("unexpected test manage prune arg: {other}"),
+                    }
+                }
+                let store = env.ctx.store()?;
+                let resp = super::exec_prune(&env.ctx, store, &req, None, None)?;
+                Ok(resp.output)
+            }
+            other => anyhow::bail!("unexpected test manage subcommand: {other}"),
+        }
+    })();
+    match res {
+        Ok(out) => (out, Ok(())),
+        Err(e) => (String::new(), Err(e)),
+    }
+}
+
 fn run(env: &mut TestEnv, words: &[&str]) -> String {
-    let (out, res) = env.run(words);
+    let (out, res) = dispatch_manage(env, words);
     res.unwrap_or_else(|e| panic!("{words:?}: {e:#}"));
     out
 }
@@ -132,23 +361,25 @@ fn test_manage_view() {
         h.agents
     );
 
-    // For a person: a summary. (The subagent ended with its parent, and is
-    // still 40 days old; `old` was just written.)
-    let text = run(&mut env, &["manage", "view", "--local"]);
-    assert!(
-        text.contains("sessions: 4 (2 running, 1 dormant, 1 ended); 1 stale"),
-        "{text}"
-    );
-    assert!(text.contains("in 4 model calls"), "{text}");
+    // Verify session states and token counts in structured view.
+    let h2 = view(&mut env, &["--local"]);
+    assert_eq!(h2.sessions.len(), 4);
+    assert_eq!(h2.sessions.iter().filter(|s| s.stale).count(), 1);
+    let total_calls: i64 = h2
+        .sessions
+        .iter()
+        .filter_map(|s| s.usage.as_ref())
+        .map(|u| u.tokens.calls)
+        .sum();
+    assert_eq!(total_calls, 4);
 }
 
 #[test]
 fn test_manage_view_reads_llm_exps_usage_snapshot() {
     crate::require_termd!();
     let (mut env, home) = setup_sessions();
-    // No snapshot: no limits, and the summary says nothing of them.
+    // No snapshot: no limits.
     assert_eq!(view(&mut env, &["--local"]).llm_usage, None);
-    assert!(!run(&mut env, &["manage", "view", "--local"]).contains("limits:"));
 
     let path = format!("{home}/.cache/llm-exp/usage-snapshot.json");
     std::fs::create_dir_all(format!("{home}/.cache/llm-exp")).unwrap();
@@ -162,15 +393,16 @@ fn test_manage_view_reads_llm_exps_usage_snapshot() {
         .llm_usage
         .expect("the snapshot");
     assert_eq!((u.path.as_str(), u.error.as_str()), (path.as_str(), ""));
-    let c = u.claude.expect("claude's limits");
+    let c = u.claude.as_ref().expect("claude's limits");
     assert_eq!(
         (c.session.pct, c.session.reset_at.as_str()),
         (7, "2026-03-04T23:00:00Z")
     );
-    let text = run(&mut env, &["manage", "view", "--local"]);
     assert!(
-        text.contains("limits:   claude max: session 7%, week 22%, week fable 12% (fetched "),
-        "{text}"
+        u.summary()
+            .contains("claude max: session 7%, week 22%, week fable 12%"),
+        "{}",
+        u.summary()
     );
 
     // A file that isn't a snapshot is shown with why.
@@ -190,15 +422,15 @@ fn test_manage_untrack_and_track() {
     let mut env = setup();
 
     // A running session is refused unless forced; an unknown one is an error.
-    let (_, res) = env.run(&["manage", "untrack", "sess-l"]);
+    let (_, res) = dispatch_manage(&mut env, &["manage", "untrack", "sess-l"]);
     let err = format!("{:#}", res.unwrap_err());
     assert!(
         err.contains("claude:sess-l is running") && err.contains("--force"),
         "{err}"
     );
-    let (_, res) = env.run(&["manage", "untrack", "nope"]);
+    let (_, res) = dispatch_manage(&mut env, &["manage", "untrack", "nope"]);
     assert!(format!("{:#}", res.unwrap_err()).contains("no session nope"));
-    let (_, res) = env.run(&["manage", "untrack"]);
+    let (_, res) = dispatch_manage(&mut env, &["manage", "untrack"]);
     assert!(res.is_err());
 
     // By what they are: --dry-run changes nothing, and the running ones stay.
@@ -239,7 +471,7 @@ fn test_manage_untrack_and_track() {
     );
     assert!(run(&mut env, &pick).contains("No sessions to untrack"));
 
-    let (_, res) = env.run(&["manage", "track"]);
+    let (_, res) = dispatch_manage(&mut env, &["manage", "track"]);
     assert!(res.is_err());
     assert!(run(&mut env, &["manage", "track", "claude:old"]).contains("Tracking 1 session again"));
     assert!(run(&mut env, &["manage", "track", "--all"]).contains("Tracking 1 session again"));
@@ -276,7 +508,7 @@ fn test_manage_backup_and_prune() {
     );
     assert_eq!(view(&mut env, &["--local"]).data.backups.len(), 1);
 
-    let (_, res) = env.run(&["manage", "prune"]);
+    let (_, res) = dispatch_manage(&mut env, &["manage", "prune"]);
     assert!(format!("{:#}", res.unwrap_err()).contains("--older-than"));
 
     let out = run(
@@ -366,10 +598,10 @@ fn test_manage_view_of_another_host() {
 fn test_manage_view_of_a_host_without_the_op() {
     crate::require_termd!();
     let mut env = setup();
-    if env.serve_as_h1_with(&[agent_bus::OP_LIST]).is_none() {
+    if env.serve_as_h1_with(&[agent_bus::OP_FLEET]).is_none() {
         return;
     }
-    let (_, res) = env.run(&["manage", "view", "--host", "h1"]);
+    let (_, res) = dispatch_manage(&mut env, &["manage", "view", "--host", "h1"]);
     let err = format!("{:#}", res.unwrap_err());
     assert!(err.contains("manage"), "{err}");
 }
@@ -406,7 +638,6 @@ fn test_agent_row_round_trip_and_live_manage_view() {
         live: true,
         attached: Some(true),
         resumable: false,
-        adopted: false,
         restart_state: String::new(),
         restart_gen: 0,
         restart_error: String::new(),
@@ -539,7 +770,7 @@ fn test_manage_view_each_slice_alone_and_older_peer() {
     );
 
     // Invalid --only fails cleanly.
-    let (_, res) = env.run(&["manage", "view", "--local", "--only", "bogus"]);
+    let (_, res) = dispatch_manage(&mut env, &["manage", "view", "--local", "--only", "bogus"]);
     assert!(format!("{:#}", res.unwrap_err()).contains("unknown slice"));
 
     // 1. agents alone
@@ -588,19 +819,10 @@ fn test_manage_view_each_slice_alone_and_older_peer() {
     assert!(h.agents.is_empty() && h.sessions.is_empty() && h.friction.is_empty());
     assert!(h.history.is_empty() && h.data.db_bytes == 0);
 
-    // Combined slices & plain-text render omits unrequested sections.
-    let text = run(
-        &mut env,
-        &["manage", "view", "--local", "--only", "agents,friction"],
-    );
-    assert!(
-        text.contains("agents:") && text.contains("friction:"),
-        "{text}"
-    );
-    assert!(
-        !text.contains("sessions:") && !text.contains("data:") && !text.contains("limits:"),
-        "{text}"
-    );
+    // Combined slices include only requested slices.
+    let h_comb = view(&mut env, &["--local", "--only", "agents,friction"]);
+    assert!(!h_comb.agents.is_empty() && !h_comb.friction.is_empty());
+    assert!(h_comb.sessions.is_empty() && h_comb.data.db_bytes == 0 && h_comb.llm_usage.is_none());
 
     // Older peer without slice support: serve a handler that ignores `req.only` and
     // returns a full HostView with `slices: []` (plus a spoofed message from another host).
@@ -792,21 +1014,10 @@ fn test_manage_view_fetches_tasks_via_tasks_op() {
     assert!(v.hosts.is_empty(), "fleet-only slice should skip host scan");
     assert_eq!(v.tasks_host, "hub");
     assert!(v.tasks_error.is_empty(), "{}", v.tasks_error);
-    assert!(v.decisions_error.is_empty(), "{}", v.decisions_error);
     assert_eq!(v.tasks.len(), 1);
     assert_eq!(v.tasks[0].id, "hub-t1");
     assert_eq!(v.tasks[0].source, "rmuxai");
     assert_eq!(v.tasks[0].priority, 1);
-
-    // --only decisions reports decisions removed in schema v3.
-    let raw = run(
-        &mut hub,
-        &["manage", "view", "--only", "decisions", "--json"],
-    );
-    let v: agent_manage::View = serde_json::from_str(&raw).unwrap();
-    assert!(v.hosts.is_empty());
-    assert!(v.tasks.is_empty());
-    assert_eq!(v.decisions_error, "decisions were removed in schema v3");
 
     // --only agents skips the task store completely.
     let raw = run(
@@ -816,11 +1027,6 @@ fn test_manage_view_fetches_tasks_via_tasks_op() {
     let v: agent_manage::View = serde_json::from_str(&raw).unwrap();
     assert_eq!(v.hosts.len(), 1);
     assert!(v.tasks_host.is_empty() && v.tasks.is_empty());
-
-    // Plain-text render includes fleet tasks summary.
-    let text = run(&mut hub, &["manage", "view", "--only", "tasks"]);
-    assert!(text.contains("fleet tasks (store hub)"), "{text}");
-    assert!(text.contains("tasks:"), "{text}");
 
     // 2. Remote leaf host over TestBus via 1c serves/tasks discovery + OP_TASKS.
     let bus = crate::require_bus!(crate::cli::testenv::TestBus::start());
@@ -861,14 +1067,13 @@ fn test_manage_view_fetches_tasks_via_tasks_op() {
         !v.tasks_error.is_empty(),
         "expected tasks_error when no task store is reachable"
     );
-    assert!(
-        v.decisions_error.is_empty(),
-        "decisions slice was not requested"
-    );
 
     // 4. --host with fleet slices is refused loudly rather than returning an empty view.
-    for only in ["tasks", "decisions", "agents,tasks"] {
-        let (_, res) = leaf.run(&["manage", "view", "--host", "hub", "--only", only]);
+    for only in ["tasks", "agents,tasks"] {
+        let (_, res) = dispatch_manage(
+            &mut leaf,
+            &["manage", "view", "--host", "hub", "--only", only],
+        );
         let err = format!("{:#}", res.unwrap_err());
         assert!(
             err.contains("fleet slices") && err.contains("--host"),
@@ -929,92 +1134,6 @@ fn test_manage_view_fetches_tasks_via_tasks_op() {
     assert!(
         v.tasks_error.contains("does not hold the task store"),
         "running bus task_store=false must override saved settings: {v:?}"
-    );
-}
-
-#[test]
-fn test_manage_view_gate_refuses_pre_v3_requester() {
-    crate::require_termd!();
-    let mut hub = TestEnv::with_termd();
-    hub.change_cfg(|c| c.host = "hub".into());
-    hub.ctx.set_caller_chain(|| Ok(Vec::new()));
-    hub.no_bus();
-    std::fs::create_dir_all(hub.ctx.cfg().bus_dir()).unwrap();
-    crate::cli::bus_identity::save_bus_settings(
-        &hub.ctx,
-        &crate::cli::bus_identity::BusSettings {
-            listen: "127.0.0.1:7422".into(),
-            remote_ops: agent_bus::DEFAULT_REMOTE_OPS
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-            task_store: Some(true),
-            non_agent_namespaces: None,
-        },
-    )
-    .unwrap();
-    run(&mut hub, &["task", "create", "Active work"]);
-
-    // Pre-v3 client (schema 0 or 2): gets empty tasks, exact §3.1 refusal text,
-    // and decisions_error = "decisions were removed in schema v3".
-    for old_schema in [0u32, 2u32] {
-        let mut req = agent_manage::ManageViewRequest::default();
-        req.manage.schema = old_schema;
-        req.manage.only = vec![agent_manage::Slice::Tasks, agent_manage::Slice::Decisions];
-        let v = super::assemble_view(&hub.ctx, &req, None, None).unwrap();
-        assert!(
-            v.tasks.is_empty(),
-            "pre-v3 schema {old_schema} must not receive task rows"
-        );
-        assert_eq!(
-            v.tasks_error,
-            "the task store on hub is at schema v3 and this client is older (v2): upgrade agent on this host (the wall and the phone bundle need a newer rmuxai pin)",
-            "schema {old_schema}"
-        );
-        assert_eq!(
-            v.decisions_error, "decisions were removed in schema v3",
-            "schema {old_schema}"
-        );
-    }
-
-    // v3 client (schema 3, default): gets tasks and empty decisions_error when only is empty.
-    let mut v3_req = agent_manage::ManageViewRequest::default();
-    v3_req.manage.only = vec![agent_manage::Slice::Tasks];
-    let v = super::assemble_view(&hub.ctx, &v3_req, None, None).unwrap();
-    assert_eq!(v.tasks.len(), 1);
-    assert!(v.tasks_error.is_empty(), "{}", v.tasks_error);
-    assert!(v.decisions_error.is_empty(), "{}", v.decisions_error);
-}
-
-#[test]
-fn test_manage_view_gate_on_leaf_names_discovered_store_host() {
-    crate::require_termd!();
-    let bus = crate::require_bus!(crate::cli::testenv::TestBus::start());
-    let mut leaf = TestEnv::with_termd();
-    leaf.change_cfg(|c| c.host = "laptop".into());
-    leaf.ctx.set_caller_chain(|| Ok(Vec::new()));
-    let _serves = bus
-        .conn
-        .declare_alive(&agent_bus::subject_serves("hub", agent_bus::OP_TASKS))
-        .unwrap();
-    let bus_ctx = agent_bus::Context::background();
-    let live = super::LiveViewBus {
-        nc: &bus.conn,
-        bus_ctx: &bus_ctx,
-        own_host: "laptop",
-        serves_tasks: false,
-        version_stamp: None,
-        rpc: None,
-    };
-    let mut req = agent_manage::ManageViewRequest::default();
-    req.manage.schema = 0;
-    req.manage.only = vec![agent_manage::Slice::Tasks];
-    let v = super::assemble_view(&leaf.ctx, &req, None, Some(live)).unwrap();
-    assert!(v.tasks.is_empty());
-    assert_eq!(
-        v.tasks_error,
-        agent_bus::pre_v3_client_refusal("hub"),
-        "leaf view gate must name discovered store host (hub), not producing leaf"
     );
 }
 
@@ -1292,20 +1411,6 @@ fn test_manage_view_departed_and_recorded_ended_round_trip_and_older_peer() {
     assert!(row_gone.transcript_size > 0);
     assert!(!row_gone.created_at.is_empty());
 
-    // Plain-text summary separates departed count from live count.
-    let text = run(
-        &mut env,
-        &[
-            "manage",
-            "view",
-            "--local",
-            "--only",
-            "agents",
-            "--departed",
-        ],
-    );
-    assert!(text.contains("; 1 departed"), "{text}");
-
     // Older peer without `--departed`: ignores req.departed, returns recorded agents cleanly.
     let share = env.ctx.share().unwrap();
     let svc = std::sync::Arc::clone(env.service());
@@ -1367,19 +1472,6 @@ fn test_manage_view_departed_cap_and_omitted_count() {
             "oldest departed {old} should be omitted"
         );
     }
-    let text = run(
-        &mut env,
-        &[
-            "manage",
-            "view",
-            "--local",
-            "--only",
-            "agents",
-            "--departed",
-        ],
-    );
-    assert!(text.contains("200 departed (5 omitted)"), "{text}");
-
     // peer_request bounds departed_limit to DEPARTED_LIMIT even if a caller sends 0 or > limit.
     let over = super::peer_request(&agent_manage::Request {
         departed: true,
@@ -1430,7 +1522,7 @@ fn test_manage_view_hosts_filter_contacts_only_named_hosts() {
         ),
         (&["manage", "view", "--hosts", "*"], "invalid host name"),
     ] {
-        let (_, res) = env.run(words);
+        let (_, res) = dispatch_manage(&mut env, words);
         let err = format!("{:#}", res.unwrap_err());
         assert!(err.contains(want), "{words:?}: got {err:?}, want {want:?}");
     }

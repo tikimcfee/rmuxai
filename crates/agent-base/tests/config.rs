@@ -153,9 +153,9 @@ fn test_load_from_file_partial_config() {
     let _env = env_lock();
     let dir = temp_dir();
     // Only set backend, the rest should be defaults.
-    let path = write_temp(&dir, "config-partial.json", r#"{"backend": "aider"}"#);
+    let path = write_temp(&dir, "config-partial.json", r#"{"backend": "agy"}"#);
     let cfg = config::load_from_file(&path).expect("load_from_file failed");
-    assert_eq!(cfg.backend, "aider");
+    assert_eq!(cfg.backend, "agy");
 
     let defaults = config::default_config();
     assert_eq!(cfg.session_prefix, defaults.session_prefix);
@@ -230,7 +230,7 @@ fn test_validate_valid_backend() {
     let _env = env_lock();
     for (name, backend) in [
         ("claude backend", "claude"),
-        ("aider backend", "aider"),
+        ("agy backend", "agy"),
         ("custom backend", "custom-backend"),
     ] {
         let mut cfg = config::default_config();

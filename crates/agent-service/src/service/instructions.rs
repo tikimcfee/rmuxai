@@ -1,13 +1,12 @@
-//! Go `internal/service/instructions.go`: the briefing every spawned agent
-//! gets, the shared `agent` skill text, its launch script, and the agent
-//! commands it may run unasked.
+//! The briefing every spawned agent gets, the shared `agent` skill text,
+//! its launch script, and confined dream/act command allowlists.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use anyhow::{Context, Result};
 
-use agent_allowcmd::Checker;
+use super::allowcmd::Checker;
 use agent_backend::{HookReport, Provider};
 use agent_base::gostd::{filepath, os as goos, strconv};
 use agent_base::util;
@@ -16,8 +15,8 @@ use agent_bus::{TaskDetail, TaskRef, TaskState};
 use super::agent_service::AgentService;
 use super::git_read::{ACT_WORKTREE_GIT_VERBS, DREAM_GIT_VERBS, git_read_allowed};
 
-/// Shared map of how to use `agent` (`agent skill show`, `SKILL.md` body, and
-/// the second half of every spawned agent's `instructions.md`).
+/// Shared map of how to use `agent` (`SKILL.md` body and the second half of
+/// every spawned agent's `instructions.md`).
 ///
 /// Kept short (~40 lines) as a map to `agent help <command>` rather than a
 /// full manual.
@@ -26,19 +25,18 @@ pub fn skill_text(binary: &str) -> String {
     format!(
         r#"# Coordinating agents with `agent`
 
-`agent` coordinates AI CLIs (`claude`, `agy`, `aider`, `shell`) in `g3d-termd` sessions on this host and across hosts (`NAME@HOST`); use `{bin}` (or `agent` on `PATH`) rather than `g3d` to reach other agents. Run `agent` for an orientation, `agent help` for all commands, and `agent help <command>` for flags and examples. Run each call as one plain command (not through a shell variable like `$A send ...`, pipes, or `&&`) so pre-allowed commands run without a permission prompt.
+`agent` coordinates AI CLIs (`claude`, `agy`, `shell`) in `g3d-termd` sessions on this host and across hosts (`NAME@HOST`); use `{bin}` (or `agent` on `PATH`) rather than `g3d` to reach other agents. Run `agent` for an orientation, `agent help` for all commands, and `agent help <command>` for flags and examples.
 
 ## Core loop
 
-    agent list                                                # agents here; --host HOST for another host
-    agent roster pick --task review                           # which harness, model and host suit the task (see below)
-    agent spawn helper --backend agy --model MODEL            # start a helper (<yourname>-<role> inside an agent)
-    agent send helper "the task"                            # send now, or hold while busy (--now types in at once)
+    agent fleet                                               # agents across this host and peers (--host HOST, --json)
+    agent spawn helper --backend agy --model MODEL            # start a helper (<yourname>-<role>; or --pick KIND)
+    agent send helper "the task"                              # send now, or hold while busy (--now types in at once)
     agent wait helper --for idle,waiting --next --timeout 30m # wait for that turn (--any returns at first of several)
     agent state get helper _result                            # latest final reply (claude and agy; NAME@HOST too, redacted)
     agent logs helper --talk                                  # its transcript: prompts, replies, one-line tool calls (NAME@HOST too)
+    agent logs helper --screen --lines 50                     # its live screen: for a dialog or a stuck turn, not for reading replies
     agent status helper -v                                    # status, source, pending prompt detail, held count
-    agent capture helper --lines 50                           # its screen: for a dialog or a stuck turn, not for reading replies
     agent cleanup helper                                      # stop and remove your helper (--ended cleans ended ones)
     agent index search "plain question"                       # find things: a ranked map of every project, from any host (--project P narrows it)
 
@@ -54,16 +52,14 @@ Don't default to your own harness and model: each one sees a problem differently
 
 - Messages from other agents start with `"[from NAME@HOST]"`: the sender can't see your terminal, so reply once with `agent send NAME@HOST "..."`, and wait for replies before reporting them.
 - Messages starting with `"[from a person on HOST]"` or `"[from a Claude session on HOST]"` came from someone with no agent record: answer in your own terminal output. `"[from an unverified caller on HOST]"` may be an agent: never relay it as a person's words.
-- `waiting` means blocked on a permission, workspace-trust, or CLI dialog: inspect `agent status NAME -v` and `agent capture NAME`; a person answers with `agent approve NAME --expect TOOL` or `agent deny NAME` (`agent wait --any --for waiting` watches for prompts).
+- `waiting` means blocked on a permission, workspace-trust, or CLI dialog: inspect `agent status NAME -v` and `agent logs NAME --screen`; a person answers with `agent respond NAME approve --expect TOOL`, `agent respond NAME deny`, or `agent respond NAME "<reply>"` (`agent wait --any --for waiting` watches for prompts).
 
 ## Fleet commands (`agent help <command>` for details)
 
 - `agent fleet [--host HOST] [--json] [--report]`: tree across hosts, stuck flags, focus, running jobs, stale handoffs, and friction.
-- `agent focus [NAME] [--clear] [--host HOST] [--follow]`: show, set, or follow which agent has focus.
 - `agent stage "<command>" [--host HOST] [--ns NS] [--id ID] [--cwd DIR]` (`--list`, `--close ID`): open a display terminal and stage a command for a person to press Enter.
 - `agent run <script> [args...]` (`--list`, `--show ID`, `--promote FILE`): run heavy scripts in a memory-limited scope so OOM spares your terminal.
-- `agent template list|start|resume [NAME] [--host HOST]` (local `add`/`remove`): start or resume pre-approved agent templates across hosts.
-- `agent revive NAME [--handoff FILE]`: continue an ended `claude` or `agy` agent on its conversation and re-brief it from its handoff doc.
+- `agent restart NAME` (`--self`, `--handoff FILE`): restart an agent at its turn boundary with handoff preservation and fresh rules/CLI.
 
 ## Work and problems
 
@@ -71,7 +67,7 @@ Check `agent friction list` first, vote with `agent friction +1 ID`, or file/clo
 
     agent friction add "summary" --kind help|error|missing|bug|docs|brief|handover|skill|other
     agent task done <id> --resolution "<what changed + rev/path>" [--outcome commit|note|action|wontfix]
-    agent friction resolve <id> --resolution "<root cause + fix + rev/path>"  # prompts for approval
+    agent friction resolve <id> --resolution "<root cause + fix + rev/path>"
 "#
     )
 }
@@ -140,96 +136,19 @@ You are agent {qname} on host {qhost}, started by {by} through rmuxai. Run `agen
     )
 }
 
-/// agentSafeCommands are the agent subcommands a spawned agent may run without
-/// a permission prompt: they read status, screens, transcripts, sessions, or
-/// history (a coordinator needs capture and logs to see why a helper is stuck,
-/// and sessions to find its peers), deliver
-/// messages that
-/// the recipient's own permission prompts still guard, file a hub report
-/// (`friction add`) or append a vote note (`friction +1`), or manage fleet
-/// tasks (`task ...`).
-/// approve/deny, keys, and send --force
-/// are left out: they would let one agent answer another agent's prompts,
-/// which is the user's call. So are spawn and cleanup, which start and stop
-/// agents: the user approves each one. So is friction resolve,
-/// which is for the people working on the tool.
-pub const AGENT_SAFE_COMMANDS: &[&str] = &[
-    "send",
-    "deliver",
-    "stage",
-    "list",
-    "status",
-    "statuses",
-    "wait",
-    "events",
-    "capture",
-    "logs",
-    "sessions",
-    "transcript",
-    // Reads only, here or on another host: never state set or clear.
-    "state get",
-    "state list",
-    "brief get",
-    "brief list",
-    "history",
-    "friction add",
-    "friction +1",
-    "friction list",
-    "friction show",
-    // Not bare "roster": safe commands match as a prefix, so it would allow
-    // roster set, disable and remove too. "roster list" is the same read.
-    "roster list",
-    "roster show",
-    "roster pick",
-    "roster picks",
-    "roster note",
-    // The index's reads only: never crawl, sync, embed, summarize, serve,
-    // root, project, alias or lexicon, which write or start a process.
-    "index search",
-    "index show",
-    "index tree",
-    "index related",
-    "index stale",
-    "index config",
-    "index usage",
-    "index misses",
-    // Fleet tasks: work items. task export and task import stay prompted.
-    "task list",
-    "task show",
-    "task get",
-    "task watch",
-    "task create",
-    "task add",
-    "task claim",
-    "task update",
-    "task note",
-    "task outbox",
-    "task check",
-    "task land-check",
-    "task install-check",
-    "task block",
-    "task done",
-    "task artifacts",
-    // Practice read-only status view (no arbitrary path reads or host mutations).
-    "practice status",
-];
-
-/// DREAM_READ_COMMANDS are what a dream's agent may run of the general
-/// agent commands, in place of AGENT_SAFE_COMMANDS: reading only. A dream
-/// sends no messages, files no friction (its own limitations go through
-/// `dream limitation`), and writes no roster note but through its verb.
+/// DREAM_READ_COMMANDS are what a dream's confined agent may run of the general
+/// agent commands: reading only. A dream sends no messages, files no friction
+/// (its own limitations go through `dream limitation`), and writes no roster
+/// note except through its verb.
 pub const DREAM_READ_COMMANDS: &[&str] = &[
     "help",
-    "list",
     // Every host's agents, jobs and friction: the live state a dream checks
     // a doc's claim about who runs what against.
     "fleet",
     "status",
-    "statuses",
     "logs",
     "sessions",
     "transcript",
-    "history",
     "friction list",
     "friction show",
     "roster list",
@@ -755,16 +674,12 @@ impl AgentService {
         let claude_config_dir = std::env::var_os("CLAUDE_CONFIG_DIR")
             .filter(|s| !s.is_empty())
             .map(std::path::PathBuf::from);
-        let applied_state = if matches!(backend_name, "claude" | "agy") {
-            agent_practice::materialize::inspect_harness_applied(
-                backend_name,
-                &active,
-                &home,
-                claude_config_dir.as_deref(),
-            )
-        } else {
-            agent_practice::materialize::HarnessAppliedState::NotApplied
-        };
+        let applied_state = agent_practice::materialize::inspect_harness_applied(
+            backend_name,
+            &active,
+            &home,
+            claude_config_dir.as_deref(),
+        );
         let (effective_ver, effective_sha) = match &applied_state {
             agent_practice::materialize::HarnessAppliedState::ManagedOlder {
                 practice_ver,
@@ -803,7 +718,6 @@ impl AgentService {
             backend_name,
             assigned_work,
             "",
-            "",
             resolved.as_ref(),
         );
         if inline.is_empty() {
@@ -822,7 +736,6 @@ impl AgentService {
     /// Keeps `inline_practice_rules` separate from `base_text` so
     /// [`write_instructions_with_practice`] can budget inline rules and
     /// start-here notes strictly within [`MAX_BRIEFING_BYTES`].
-    #[allow(clippy::too_many_arguments)]
     fn compose_briefing_parts(
         &self,
         name: &str,
@@ -830,7 +743,6 @@ impl AgentService {
         backend_name: &str,
         assigned_work: &str,
         role: &str,
-        cwd: &str,
         resolved_practice: Option<&ResolvedPractice>,
     ) -> (String, String, usize) {
         let bin = if self.cfg.agent_binary.is_empty() {
@@ -873,41 +785,11 @@ impl AgentService {
                             "Practice snapshot: {} v{} ({}).",
                             active.meta.store_id, eff_ver, eff_sha
                         );
-                        let mut inline = if has_practice_rules {
+                        let inline = if has_practice_rules {
                             rendered.markdown
                         } else {
                             String::new()
                         };
-                        if backend_name == "aider" {
-                            if !cwd.is_empty() {
-                                let repo = std::path::Path::new(cwd);
-                                for fname in ["AGENTS.md", "CLAUDE.md"] {
-                                    let p = repo.join(fname);
-                                    if p.is_file() {
-                                        inline.push_str(&format!(
-                                            "\nRepository rules: read `{}`.\n",
-                                            p.display()
-                                        ));
-                                        break;
-                                    }
-                                }
-                            }
-                            let skills: Vec<_> = active
-                                .store
-                                .skills
-                                .iter()
-                                .filter(|sk| sk.matches_host(&self.cfg.host))
-                                .collect();
-                            if !skills.is_empty() {
-                                inline.push_str("\n## Available Skills\n");
-                                for sk in skills {
-                                    inline.push_str(&format!(
-                                        "- `{}`: {}\n",
-                                        sk.name, sk.description
-                                    ));
-                                }
-                            }
-                        }
                         (banner, inline)
                     }
                 };
@@ -1005,7 +887,6 @@ impl AgentService {
             backend_name,
             assigned_work,
             role,
-            cwd,
             resolved_practice,
         );
         let mut notes: Vec<(NoteSection, String, String)> = Vec::new();
@@ -1090,54 +971,9 @@ impl AgentService {
         Ok(format!("sh {}", util::shell_quote(&path)))
     }
 
-    /// Active PreToolUse guard for `agent send -f/--file` and `--stdin`,
-    /// split into `(deny, ask)` while dream `confined_decision` still runs
-    /// first. Emitting `ask`/`deny` (instead of `None`) enforces Option B
-    /// even when broad user allow rules (e.g. `Bash(/.../agent *)`) match.
-    pub(crate) fn send_file_guard_decisions(
-        &self,
-        provider: &dyn Provider,
-        hr: &HookReport,
-    ) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
-        if hr.event != "PreToolUse" || hr.command.is_empty() || self.cfg.agent_binary.is_empty() {
-            return (None, None);
-        }
-        let is_agy = provider.name() == "agy";
-        if !is_agy && provider.as_hook_allower().is_none() {
-            return (None, None);
-        }
-        let c = Checker::new(self.cfg.agent_binary.clone(), AGENT_SAFE_COMMANDS);
-        match c.check_send_file_guard(&hr.command, &hr.cwd) {
-            agent_allowcmd::SendFileGuard::Allow => (None, None),
-            agent_allowcmd::SendFileGuard::Deny(why) => {
-                let reason = format!("rmuxai: blocked send -f credential read ({why})");
-                let out = if is_agy {
-                    agy_hook_decision_json("deny", &reason)
-                } else {
-                    claude_hook_decision_json("deny", &reason)
-                };
-                (Some(out), None)
-            }
-            agent_allowcmd::SendFileGuard::Ask(why) => {
-                let reason = format!("rmuxai: send -f/--stdin requires approval ({why})");
-                let out = if is_agy {
-                    agy_hook_decision_json("ask", &reason)
-                } else {
-                    claude_hook_decision_json("ask", &reason)
-                };
-                (None, Some(out))
-            }
-        }
-    }
-
-    /// hookApproval is the hook output that approves hr's shell command without
-    /// a prompt, or None. It approves what the allow rules can't match, since they
-    /// match the command's text: this binary by any path or symlink, or with -q
-    /// before the subcommand. Only one plain run of it with a subcommand in
-    /// AGENT_SAFE_COMMANDS qualifies (see allowcmd); anything else is left to the
-    /// normal permission flow, so nothing is ever denied here. The agent
-    /// called name may also run DREAM_AGENT_COMMANDS while its dream is open,
-    /// and `git -C <repo>` that reads (git_read.rs) in a repo of its dream.
+    /// PreToolUse hook approval for confined dream / act agents (`DREAM_READ_COMMANDS`,
+    /// `DREAM_AGENT_COMMANDS`, `ACT_AGENT_COMMANDS`, and read-only `git -C <repo>`).
+    /// Normal agents get `None` (no PreToolUse allowlist or blocker).
     pub(crate) fn hook_approval(
         &self,
         name: &str,
@@ -1154,17 +990,7 @@ impl AgentService {
             let reason = self.act_command_allowed(&run, &hr.command, &hr.cwd)?;
             return Some(ha.allow_output(reason));
         }
-        // A dream's agent gets its own, narrower list, never the general one
-        // (which sends messages and files friction).
         let Ok(Some(dream)) = self.storage.open_dream_of(name) else {
-            if !self.cfg.agent_binary.is_empty() {
-                let c = Checker::new(self.cfg.agent_binary.clone(), AGENT_SAFE_COMMANDS);
-                if c.check(&hr.command, &hr.cwd).is_ok() {
-                    return Some(ha.allow_output(
-                        "rmuxai: a safe agent command, pre-allowed for spawned agents",
-                    ));
-                }
-            }
             return None;
         };
         let reason = self.dream_command_allowed(dream.id, &hr.command, &hr.cwd)?;
@@ -1249,24 +1075,10 @@ impl AgentService {
         None
     }
 
-    /// allowedCommandPrefixes are the launch-time `--allowedTools` Bash
-    /// prefixes for AGENT_SAFE_COMMANDS. `"send"` is omitted here so Claude's
-    /// wildcard prefix cannot bypass `allowcmd`'s per-call `-f`/`--file` path
-    /// checks; plain `send` and safe `send -f` are approved through the
-    /// PreToolUse hook (`hook_approval`).
-    pub(crate) fn allowed_command_prefixes(&self) -> Vec<String> {
-        self.command_prefixes(AGENT_SAFE_COMMANDS)
-    }
-
-    /// The launch rules for subcommands `subs`, as the agent may type them.
-    /// `"send"` is never emitted as a launch-time wildcard prefix (see
-    /// [`Self::allowed_command_prefixes`]).
+    /// The launch rules for subcommands `subs`, as a confined dream/act agent may type them.
     pub(crate) fn command_prefixes(&self, subs: &[&str]) -> Vec<String> {
         let mut prefixes = Vec::new();
         for sub in subs {
-            if *sub == "send" {
-                continue;
-            }
             prefixes.push(format!("agent {sub}"));
             if !self.cfg.agent_binary.is_empty() {
                 prefixes.push(format!("{} {sub}", self.cfg.agent_binary));
@@ -1274,23 +1086,6 @@ impl AgentService {
         }
         prefixes
     }
-}
-
-fn claude_hook_decision_json(decision: &str, reason: &str) -> Vec<u8> {
-    let mut inner = std::collections::BTreeMap::new();
-    inner.insert("hookEventName", "PreToolUse");
-    inner.insert("permissionDecision", decision);
-    inner.insert("permissionDecisionReason", reason);
-    let out = serde_json::json!({ "hookSpecificOutput": inner });
-    serde_json::to_vec(&out).unwrap_or_default()
-}
-
-fn agy_hook_decision_json(decision: &str, reason: &str) -> Vec<u8> {
-    let out = serde_json::json!({
-        "decision": decision,
-        "reason": reason,
-    });
-    serde_json::to_vec(&out).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1377,7 +1172,6 @@ mod tests {
             "no agent record",
             "Stop hook feedback",
             "--now",
-            "not through a shell variable",
         ] {
             assert!(brief.contains(want), "briefing lacks {want}");
         }
@@ -1568,7 +1362,7 @@ mod tests {
             "`agent friction +1 ID`",
             "    agent friction add \"summary\" --kind help|error|missing|bug|docs|brief|handover|skill|other\n",
             "    agent task done <id> --resolution \"<what changed + rev/path>\" [--outcome commit|note|action|wontfix]\n",
-            "    agent friction resolve <id> --resolution \"<root cause + fix + rev/path>\"  # prompts for approval\n",
+            "    agent friction resolve <id> --resolution \"<root cause + fix + rev/path>\"\n",
         ] {
             assert!(brief.contains(want), "briefing lacks {want:?}");
         }
@@ -1576,51 +1370,6 @@ mod tests {
             assert!(
                 !brief.contains(gone),
                 "briefing must not reference removed command {gone:?}"
-            );
-        }
-
-        let prefixes = s.allowed_command_prefixes();
-        for want in [
-            "agent friction add",
-            "/opt/x/agent friction +1",
-            "agent friction list",
-            "agent friction show",
-            "agent task add",
-            "agent task get",
-            "agent task note",
-            "agent task outbox",
-            "agent history",
-            "agent capture",
-            "/opt/x/agent capture",
-            "agent logs",
-            "/opt/x/agent logs",
-            "agent stage",
-            "/opt/x/agent stage",
-        ] {
-            assert!(
-                prefixes.iter().any(|p| p == want),
-                "pre-allowed commands lack {want:?}"
-            );
-        }
-        for p in &prefixes {
-            // Closing friction (`friction resolve`) stays prompted until its
-            // dedicated pre-allow commit.
-            assert!(
-                !(p.contains("resolve") || p == "agent friction"),
-                "pre-allowed {p:?}: resolving friction stays prompted"
-            );
-            assert!(
-                !p.contains("friction accept")
-                    && !p.contains("friction link")
-                    && !p.contains("task ready")
-                    && !p.contains("task requeue")
-                    && !p.contains("findings")
-                    && !p.contains("decide"),
-                "pre-allowed {p:?}: removed or prompted command must not be pre-allowed"
-            );
-            assert!(
-                p != "agent send" && p != "/opt/x/agent send",
-                "pre-allowed {p:?}: send must be checked per call by hook_approval for -f path scoping"
             );
         }
     }
@@ -1636,7 +1385,7 @@ mod tests {
         for want in [
             "/opt/x/agent",
             "agent help <command>",
-            "agent list",
+            "agent fleet",
             "agent spawn helper --backend agy",
             "agent roster pick --task",
             "agent roster note",
@@ -1644,14 +1393,12 @@ mod tests {
             "agent stage",
             "agent wait helper --for idle,waiting --next",
             "agent state get helper _result",
+            "agent logs helper --screen",
             "agent cleanup helper",
-            "agent approve NAME --expect TOOL",
-            "agent deny NAME",
-            "agent fleet",
-            "agent focus",
+            "agent respond NAME approve --expect TOOL",
+            "agent respond NAME deny",
             "agent run",
-            "agent template",
-            "agent revive",
+            "agent restart",
             "agent friction add",
         ] {
             assert!(skill.contains(want), "skill_text lacks {want:?}");
@@ -2284,73 +2031,5 @@ mod tests {
         assert!(!whole.iter().any(|s| s.contains("cut to fit")));
         // No room at all: no sections, nothing over the budget.
         assert!(fit_notes(0, &notes).iter().all(String::is_empty));
-    }
-
-    #[test]
-    fn test_send_file_guard_returns_deny_or_ask_for_full_path_agent() {
-        let dir = tempfile::Builder::new()
-            .prefix("svc-send-guard-")
-            .tempdir()
-            .unwrap();
-        let bin = dir.path().join("agent");
-        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
-        let bin_s = bin.to_string_lossy().into_owned();
-        let work = dir.path().join("work");
-        std::fs::create_dir_all(&work).unwrap();
-        let work_s = work.to_string_lossy().into_owned();
-        let safe_file = work.join("report.md");
-        std::fs::write(&safe_file, "ok").unwrap();
-
-        let s = svc(Config {
-            host: "h".into(),
-            agent_binary: bin_s.clone(),
-            ..Default::default()
-        });
-        let claude = agent_backend::namedagents::new_claude_backend();
-        let agy = agent_backend::namedagents::new_agy_backend();
-
-        let make_hr = |command: String| HookReport {
-            event: "PreToolUse".into(),
-            command,
-            cwd: work_s.clone(),
-            ..Default::default()
-        };
-
-        // 1. Full-path `agent ... send x -f ~/.ssh/id_x` gets `deny` on both Claude and agy.
-        let ssh_hr = make_hr(format!("{bin_s} send peer@hub -f ~/.ssh/id_x"));
-        let (claude_deny, claude_ask) = s.send_file_guard_decisions(&claude, &ssh_hr);
-        assert!(claude_ask.is_none());
-        let v: serde_json::Value =
-            serde_json::from_slice(&claude_deny.expect("claude deny")).unwrap();
-        assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "deny");
-
-        let (agy_deny, agy_ask) = s.send_file_guard_decisions(&agy, &ssh_hr);
-        assert!(agy_ask.is_none());
-        let v: serde_json::Value = serde_json::from_slice(&agy_deny.expect("agy deny")).unwrap();
-        assert_eq!(v["decision"], "deny");
-
-        // 2. Full-path `agent ... send x -f /etc/hosts` gets `ask` (overrides broad settings.json allow).
-        if std::path::Path::new("/etc/hosts").is_file() {
-            let outside_hr = make_hr(format!("{bin_s} send peer -f /etc/hosts"));
-            let (claude_deny, claude_ask) = s.send_file_guard_decisions(&claude, &outside_hr);
-            assert!(claude_deny.is_none());
-            let v: serde_json::Value =
-                serde_json::from_slice(&claude_ask.expect("claude ask")).unwrap();
-            assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "ask");
-
-            let (agy_deny, agy_ask) = s.send_file_guard_decisions(&agy, &outside_hr);
-            assert!(agy_deny.is_none());
-            let v: serde_json::Value = serde_json::from_slice(&agy_ask.expect("agy ask")).unwrap();
-            assert_eq!(v["decision"], "ask");
-        }
-
-        // 3. Safe file inside cwd falls through to `hook_approval` -> `allow` on Claude.
-        let safe_hr = make_hr(format!("{bin_s} send peer -f {}", safe_file.display()));
-        assert_eq!(s.send_file_guard_decisions(&claude, &safe_hr), (None, None));
-        let allow_out = s
-            .hook_approval("lead", &claude, &safe_hr)
-            .expect("safe send -f approved");
-        let v: serde_json::Value = serde_json::from_slice(&allow_out).unwrap();
-        assert_eq!(v["hookSpecificOutput"]["permissionDecision"], "allow");
     }
 }

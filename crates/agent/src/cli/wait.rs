@@ -23,7 +23,7 @@ use super::flags;
 use super::output::{plural, usage_error};
 use super::remote::{canonical_host, is_remote_host};
 use super::root::{Ctx, command};
-use super::watch::{INTERRUPT_POLL, Interrupts};
+use super::signals::{INTERRUPT_POLL, Interrupts};
 
 // `agent wait`
 
@@ -32,7 +32,7 @@ pub const DOC: Doc = Doc {
     short: "Block until agents reach a status (exit 2 on timeout)",
     long: r#"Wait blocks until an agent's status is one of the given statuses, prints
 it, and exits 0. Statuses: idle, processing, waiting, error, ended, unknown
-("agent statuses" says what each means).
+("agent help status" says what each means).
 
 With --timeout, wait gives up after that long and exits 2. It exits 1 on
 errors, including the agent exiting while you wait for another status.
@@ -304,7 +304,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
             let found = other_agents(ctx)?;
             if found.is_empty() {
                 anyhow::bail!(
-                    "no other agents on host {} to wait on: agent list shows them",
+                    "no other agents on host {} to wait on: agent fleet shows them",
                     ctx.cfg().host
                 );
             }
@@ -472,7 +472,7 @@ impl Waiter<'_> {
         self.ctx.write_out(&format!("{r}: {}\n", obs.status))?;
         if obs.status == AGENT_STATUS_WAITING.as_str() && !obs.detail.is_empty() {
             self.ctx.hint(format!(
-                "{r} is asking: {}; agent status {r} -v shows all of it, then agent approve {r} or agent deny {r}",
+                "{r} is asking: {}; agent status {r} -v shows all of it, then agent respond {r} approve or agent respond {r} deny",
                 one_line_detail(&obs.detail)
             ));
         }
@@ -1001,7 +1001,7 @@ mod wait_test {
     #[test]
     fn wait_follow_prints_each_arrival_once() {
         crate::require_termd!();
-        let _serial = crate::cli::watch::INTERRUPT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = crate::cli::signals::INTERRUPT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let env = setup_wait(TestEnv::setup_cli(), AGENT_STATUS_IDLE);
         let svc = Arc::clone(env.service());
         let bg1 = when_printed(&env.out, "worker: waiting (permission: Bash: ls)", move || {
@@ -1036,7 +1036,7 @@ mod wait_test {
     #[test]
     fn wait_follow_no_names_picks_up_new_agents() {
         crate::require_termd!();
-        let _serial = crate::cli::watch::INTERRUPT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = crate::cli::signals::INTERRUPT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let env = setup_wait(TestEnv::setup_cli(), AGENT_STATUS_IDLE);
         WAIT_RELIST_INTERVAL_MS.store(30, Ordering::Relaxed);
         let share = env.ctx.share().unwrap();

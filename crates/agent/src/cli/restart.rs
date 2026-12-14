@@ -254,7 +254,6 @@ struct Candidate {
     name: String,
     backend: String,
     spawned_by: String,
-    adopted: bool,
     status: String,
     event: String,
     detail: String,
@@ -619,18 +618,6 @@ fn run_bulk(
                 continue;
             }
         }
-        if c.adopted {
-            report.skipped += 1;
-            report.entries.push(RestartReportEntry {
-                host: c.host,
-                name: c.name,
-                action: "skip".into(),
-                generation: 0,
-                detached: false,
-                detail: "adopted session".into(),
-            });
-            continue;
-        }
         if !resumable_backend(&c.backend) {
             report.skipped += 1;
             report.entries.push(RestartReportEntry {
@@ -845,7 +832,7 @@ fn send_restart_rpc(
     if target_host == own_host {
         let nc = ctx.bus_connect().map_err(|e| {
             e.context(format!(
-                "agent restart requires this host's bus (`agent bus start`) to drive event-driven turn-boundary restarts (for an already-ended agent without a bus, run `agent revive {}`)",
+                "agent restart requires this host's bus (`agent bus start`) to drive event-driven turn-boundary restarts (for an already-ended agent without a bus, run `agent resume {}`)",
                 req.agent
             ))
         })?;
@@ -930,7 +917,6 @@ fn flatten_fleet_agents(
             name: a.name,
             backend: a.backend,
             spawned_by: a.spawned_by,
-            adopted: a.adopted,
             status: a.status,
             event: a.event,
             detail: a.detail,
@@ -994,7 +980,6 @@ fn local_candidate_for(ctx: &Ctx, own_host: &str, name: &str) -> Option<Candidat
         name: a.name.clone(),
         backend: a.backend.clone(),
         spawned_by: a.spawned_by.clone(),
-        adopted: a.adopted,
         status,
         event,
         detail,
@@ -1045,7 +1030,6 @@ fn local_candidates(ctx: &Ctx, own_host: &str) -> anyhow::Result<Vec<Candidate>>
             name: a.name.clone(),
             backend: a.backend.clone(),
             spawned_by: a.spawned_by.clone(),
-            adopted: a.adopted,
             status,
             event,
             detail,

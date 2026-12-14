@@ -238,7 +238,7 @@ pub fn ignore_sigpipe() {
 }
 
 /// Go's runtime on a write to stdout or stderr that failed with EPIPE (its
-/// reader gone: `agent list | head -1`): unless the program ignores SIGPIPE,
+/// reader gone: `agent fleet | head -1`): unless the program ignores SIGPIPE,
 /// the process dies of SIGPIPE, at once and quietly, as a C program would
 /// (the shell sees 141). Rust's runtime ignores SIGPIPE instead, so without
 /// this every such write would be an error the command prints, and a command
@@ -480,15 +480,15 @@ mod tests {
 
     #[test]
     fn unknown_flag_suggestions() {
-        let err = flag_error(&cmd("list"), "unknown flag: --jsn");
+        let err = flag_error(&cmd("fleet"), "unknown flag: --jsn");
         assert_eq!(err.to_string(), "unknown flag: --jsn; did you mean --json?");
-        let err = flag_error(&cmd("list"), "unknown flag: --zzzzzz");
+        let err = flag_error(&cmd("fleet"), "unknown flag: --zzzzzz");
         assert!(
-            err.to_string().contains("see agent list --help"),
+            err.to_string().contains("see agent fleet --help"),
             "err = {err}"
         );
         // And from the parse itself.
-        let (_, _, err) = run_agent(&["list", "--jsn"]);
+        let (_, _, err) = run_agent(&["fleet", "--jsn"]);
         assert_eq!(
             err.as_deref(),
             Some("unknown flag: --jsn; did you mean --json?")
@@ -515,8 +515,8 @@ mod tests {
                 r#"unknown command "bogus" for "agent" (see agent help)"#,
             ),
             (
-                "lsit",
-                r#"unknown command "lsit" for "agent"; did you mean list? (see agent help)"#,
+                "flet",
+                r#"unknown command "flet" for "agent"; did you mean fleet? (see agent help)"#,
             ),
         ] {
             let (_, stderr, err) = run_agent(&[word]);
@@ -647,13 +647,6 @@ mod tests {
         }
     }
 
-    fn queue_args(a: &[&str]) -> crate::cli::queue::Args {
-        crate::cli::queue::Args {
-            from: String::new(),
-            args: words(a),
-        }
-    }
-
     fn send_args(a: &[&str]) -> crate::cli::send::Args {
         crate::cli::send::Args {
             force: false,
@@ -691,58 +684,11 @@ mod tests {
             ),
             (
                 "zzz",
-                r#"agent "zzz" not found on host local (2 agents there: agent list)"#,
+                r#"agent "zzz" not found on host local (2 agents there: agent fleet)"#,
             ),
         ] {
             let err = err_text(status::run(&env.ctx, &status_args(name, false, false)));
             assert_eq!(err, want, "status {name}");
-        }
-    }
-
-    // queue's hint about a missing watcher comes from the watch lock.
-    #[test]
-    fn queue_hints_only_without_a_watcher() {
-        use crate::cli::testenv::TestEnv;
-        use crate::cli::{queue, watch};
-        crate::require_termd!();
-        let env = TestEnv::setup_cli();
-        env.forbid_bus();
-
-        queue::run(&env.ctx, &queue_args(&["worker", "hi"])).unwrap();
-        let hints = env.take_err();
-        assert!(
-            hints.contains("no watcher is running"),
-            "hints = {hints:?}, want the missing-watcher hint"
-        );
-
-        let _lock = watch::hold_watch_lock(&env.ctx).unwrap();
-        env.ctx
-            .hinted
-            .store(false, std::sync::atomic::Ordering::Relaxed);
-        queue::run(&env.ctx, &queue_args(&["worker", "hi"])).unwrap();
-        assert_eq!(env.take_err(), "", "with a watcher running, hints printed");
-    }
-
-    // queue tags a message from "user" as send does: a person, or an AI session
-    // a person started.
-    #[test]
-    fn queue_tags_unrecorded_senders() {
-        use crate::cli::queue;
-        use crate::cli::testenv::TestEnv;
-        crate::require_termd!();
-        let mut env = TestEnv::setup_cli_private();
-        env.forbid_bus();
-        env.set_env("AGENT_NAME", "");
-        env.set_env("AI_AGENT", "");
-        for (claudecode, want) in [
-            ("", "[from a person on local] hi"),
-            ("1", "[from a Claude session on local] hi"),
-        ] {
-            env.set_env("CLAUDECODE", claudecode);
-            queue::run(&env.ctx, &queue_args(&["worker", "hi"])).unwrap();
-            let pending = env.store().get_pending_messages("worker", 100).unwrap();
-            let got = &pending.last().expect("a queued message").content;
-            assert_eq!(got, want, "CLAUDECODE={claudecode:?}");
         }
     }
 
@@ -775,13 +721,13 @@ mod tests {
         crate::require_termd!();
         let env = TestEnv::setup_cli();
         let err = err_text(send::run(&env.ctx, &send_args(&["worker", "hi"])));
-        let want = "agent worker is waiting on a prompt (permission: Bash: ls), where the message's Enter would answer it: see it with agent status worker -v, then agent approve worker or agent deny worker";
+        let want = "agent worker is waiting on a prompt (permission: Bash: ls), where the message's Enter would answer it: see it with agent status worker -v, then agent respond worker approve or agent respond worker deny";
         assert!(err.starts_with(want), "err = {err}");
     }
     #[test]
     fn session_commands_name_the_agents_session() {
+        use crate::cli::keys;
         use crate::cli::testenv::TestEnv;
-        use crate::cli::{key, keys, session};
         let env = TestEnv::with_termd();
         env.store()
             .create_agent(&agent_store::Agent {
@@ -794,42 +740,16 @@ mod tests {
             .unwrap();
         let want = r#"no session "worker", but there is an agent worker: this command takes session names, and its session is rpc-cli-worker"#;
         let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let ctx = &env.ctx;
-        let runs: [(&str, anyhow::Result<()>); 3] = [
-            (
-                "keys",
-                keys::run(
-                    ctx,
-                    &keys::Args {
-                        no_enter: false,
-                        args: args(&["worker", "hi"]),
-                        ..Default::default()
-                    },
-                ),
-            ),
-            (
-                "key",
-                key::run(
-                    ctx,
-                    &key::Args {
-                        args: args(&["worker", "Enter"]),
-                    },
-                ),
-            ),
-            (
-                "kill",
-                session::run_session_kill(
-                    ctx,
-                    &session::SessionKillArgs {
-                        args: args(&["worker"]),
-                    },
-                ),
-            ),
-        ];
-        for (name, res) in runs {
-            let err = res.err().map(|e| format!("{e:#}"));
-            assert_eq!(err.as_deref(), Some(want), "{name}");
-        }
+        let res = keys::run(
+            &env.ctx,
+            &keys::Args {
+                no_enter: false,
+                args: args(&["worker", "hi"]),
+                ..Default::default()
+            },
+        );
+        let err = res.err().map(|e| format!("{e:#}"));
+        assert_eq!(err.as_deref(), Some(want), "keys");
     }
     #[test]
     fn state_errors_and_clear() {
@@ -891,37 +811,6 @@ mod tests {
         );
     }
     #[test]
-    fn brief_get_missing() {
-        use crate::cli::brief;
-        use crate::cli::testenv::TestEnv;
-        let env = TestEnv::new();
-        env.store()
-            .set_task(&agent_store::Task {
-                name: "review-auth".to_string(),
-                content: "x".to_string(),
-                created_at: agent_store::Time::now(),
-                ..Default::default()
-            })
-            .unwrap();
-        let get = brief::BriefGetArgs {
-            json: false,
-            args: vec!["review-ath".to_string()],
-        };
-        let err = brief::run_brief_get(&env.ctx, &get).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            r#"no brief "review-ath"; did you mean review-auth?"#
-        );
-        assert_eq!(env.out.contents(), "");
-        let clear = brief::BriefClearArgs {
-            args: vec!["nope".to_string()],
-        };
-        assert!(
-            brief::run_brief_clear(&env.ctx, &clear).is_err(),
-            "brief clear of a missing brief: no error"
-        );
-    }
-    #[test]
     fn report_says_what_it_recorded() {
         use crate::cli::report;
         use crate::cli::testenv::TestEnv;
@@ -951,16 +840,18 @@ mod tests {
     #[test]
     fn json_output() {
         use crate::cli::testenv::TestEnv;
-        use crate::cli::{list, status};
+        use crate::cli::{fleet, status};
         crate::require_termd!();
         let env = TestEnv::setup_cli();
         env.forbid_bus();
 
-        list::run(
+        fleet::run(
             &env.ctx,
-            &list::Args {
-                host: String::new(),
+            &fleet::Args {
+                host: "local".to_string(),
                 json: true,
+                flat: false,
+                report: false,
                 args: vec![],
             },
         )
@@ -971,7 +862,7 @@ mod tests {
             r#""host": "local""#,
             r#""session": "rpc-cli-worker""#,
         ] {
-            assert!(out.contains(field), "list --json lacks {field}: {out}");
+            assert!(out.contains(field), "fleet --json lacks {field}: {out}");
         }
 
         status::run(&env.ctx, &status_args("worker", false, true)).unwrap();

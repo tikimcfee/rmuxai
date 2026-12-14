@@ -17,18 +17,16 @@ use crate::client::{CallbackSubscription, Conn, Msg};
 use crate::contract::{Caller, is_valid_name, rpc_caller_of, subject_rpc_any_caller};
 use crate::contract::{
     CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, DeliverResponse, FleetHost,
-    FleetRequest, FrictionRequest, FrictionResponse, KeysRequest, KeysResponse, ListRequest,
-    ListResponse, LogsRequest, LogsResponse, MAX_TRANSCRIPT_REPLY, MAX_TRANSCRIPT_SESSION_TOKEN,
-    OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_FRICTION, OP_INDEX, OP_KEYS, OP_LIST, OP_LOGS, OP_MANAGE,
-    OP_PRACTICE, OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER, OP_SEND, OP_SPAWN,
-    OP_STAGE, OP_STATE, OP_STATUS, OP_STREAM, OP_TASKS, OP_TEMPLATE, OP_TRANSCRIPT, PracticeReply,
+    FleetRequest, KeysRequest, KeysResponse, LogsRequest, LogsResponse, MAX_TRANSCRIPT_REPLY,
+    MAX_TRANSCRIPT_SESSION_TOKEN, OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_INDEX, OP_KEYS, OP_LOGS,
+    OP_MANAGE, OP_PRACTICE, OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER, OP_SEND,
+    OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_STREAM, OP_TASKS, OP_TRANSCRIPT, PracticeReply,
     PracticeRequest, RESPONSE_DELIVER, RPCResponse, RespondRequest, RestartRequest,
     RestartResponse, ResumeRequest, ResumeResponse, ReviveRequest, ReviveResponse, STAGE_ACTIONS,
     STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, SendRequest, SendResponse, SpawnRequest, SpawnResponse,
     StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest, StatusResponse,
-    TEMPLATE_ACTIONS, TEMPLATE_LIST, TaskReply, TaskRequest, TemplateRequest, TemplateResponse,
-    TranscriptRequest, TranscriptResponse, parse_agent_ref, validate_agent, validate_host,
-    validate_transcript_session_id,
+    TaskReply, TaskRequest, TranscriptRequest, TranscriptResponse, parse_agent_ref, validate_agent,
+    validate_host, validate_transcript_session_id,
 };
 use crate::runtime::{CancelFn, Context};
 
@@ -120,12 +118,9 @@ pub const MAX_TRANSCRIPT_IN_FLIGHT: usize = 8;
 
 /// Executes RPC ops on the local host, one method per op (`RPCHandler` in Go).
 pub trait Handler: Send + Sync + 'static {
-    /// Lists the host's agents, and its newest message lines if
-    /// `req.messages`.
-    fn list(&self, ctx: &Context, req: ListRequest) -> anyhow::Result<ListResponse>;
     fn status(&self, ctx: &Context, req: StatusRequest) -> anyhow::Result<StatusResponse>;
     fn capture(&self, ctx: &Context, req: CaptureRequest) -> anyhow::Result<CaptureResponse>;
-    fn send(&self, ctx: &Context, req: SendRequest) -> anyhow::Result<Option<SendResponse>>;
+    fn send(&self, ctx: &Context, req: SendRequest) -> anyhow::Result<SendResponse>;
     fn respond(&self, ctx: &Context, req: RespondRequest) -> anyhow::Result<()>;
     fn deliver(&self, ctx: &Context, req: RespondRequest) -> anyhow::Result<DeliverResponse>;
     fn keys(&self, ctx: &Context, req: KeysRequest) -> anyhow::Result<()>;
@@ -134,14 +129,10 @@ pub trait Handler: Send + Sync + 'static {
         anyhow::bail!("this host's bus doesn't type into terminals by id")
     }
     fn spawn(&self, ctx: &Context, req: SpawnRequest) -> anyhow::Result<SpawnResponse>;
-    fn friction(&self, ctx: &Context, req: FrictionRequest) -> anyhow::Result<FrictionResponse>;
     fn logs(&self, ctx: &Context, req: LogsRequest) -> anyhow::Result<LogsResponse>;
     fn resume(&self, ctx: &Context, req: ResumeRequest) -> anyhow::Result<ResumeResponse>;
     fn fleet(&self, _ctx: &Context, _req: FleetRequest) -> anyhow::Result<FleetHost> {
         anyhow::bail!("this host's bus doesn't serve {OP_FLEET}")
-    }
-    fn template(&self, _ctx: &Context, _req: TemplateRequest) -> anyhow::Result<TemplateResponse> {
-        anyhow::bail!("this host's bus doesn't serve {OP_TEMPLATE}")
     }
     fn manage(
         &self,
@@ -216,7 +207,6 @@ pub trait Handler: Send + Sync + 'static {
 type OpRunner = fn(&Context, &dyn Handler, &[u8]) -> anyhow::Result<Option<Box<RawValue>>>;
 
 const RPC_OPS: &[(&str, OpRunner)] = &[
-    (OP_LIST, run_list),
     (OP_STATUS, run_status),
     (OP_CAPTURE, run_capture),
     (OP_SEND, run_send),
@@ -225,9 +215,7 @@ const RPC_OPS: &[(&str, OpRunner)] = &[
     (OP_SPAWN, run_spawn),
     (OP_LOGS, run_logs),
     (OP_RESUME, run_resume),
-    (OP_FRICTION, run_friction),
     (OP_FLEET, run_fleet),
-    (OP_TEMPLATE, run_template),
     (OP_MANAGE, run_manage),
     (OP_ROSTER, run_roster),
     (OP_STAGE, run_stage),
@@ -267,10 +255,10 @@ fn log_mismatch(op: &str, what: &str, verified: &str, claimed: &str) {
 }
 
 /// What a `send` request's `from` says for a sender with no agent record
-/// instead of a name: a person (`user`), or a sender an older peer's message
-/// didn't tag (`remote`). They stay as they are: a person may interrupt, and
-/// export shows one as `person@<origin>`, the origin being the verified host.
-const PERSON_MARKERS: [&str; 2] = ["user", "remote"];
+/// instead of a name: a person (`user`). It stays as-is: a person may
+/// interrupt, and export shows one as `person@<origin>`, the origin being the
+/// verified host.
+const PERSON_MARKERS: [&str; 1] = ["user"];
 
 /// `claimed` (`name@host`, or a bare `name`: the caller, as its request
 /// names it in field `what`) with the caller's verified host in place of the
@@ -440,11 +428,6 @@ fn is_format_char(c: char) -> bool {
         | '\u{E0000}'..='\u{E0FFF}')
 }
 
-fn run_list(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
-    let req: ListRequest = decode(OP_LIST, data)?;
-    encode_opt(OP_LIST, h.list(ctx, req)?)
-}
-
 fn run_status(
     ctx: &Context,
     h: &dyn Handler,
@@ -472,10 +455,7 @@ fn run_send(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Optio
     if !PERSON_MARKERS.contains(&req.from.as_str()) {
         req.from = vouch(ctx, OP_SEND, "from", &req.from)?;
     }
-    match h.send(ctx, req)? {
-        Some(resp) => encode_opt(OP_SEND, resp),
-        None => Ok(None),
-    }
+    encode_opt(OP_SEND, h.send(ctx, req)?)
 }
 
 fn run_respond(
@@ -710,14 +690,6 @@ fn run_restart(
     encode_opt(OP_RESTART, h.restart(ctx, req)?)
 }
 
-fn run_friction(
-    _ctx: &Context,
-    _h: &dyn Handler,
-    _data: &[u8],
-) -> anyhow::Result<Option<Box<RawValue>>> {
-    anyhow::bail!("{}", agent_wire::FRICTION_MOVED_REFUSAL)
-}
-
 fn run_manage(
     ctx: &Context,
     h: &dyn Handler,
@@ -757,30 +729,8 @@ fn run_index(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Opti
 }
 
 fn run_tasks(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
-    let mut req: TaskRequest = match serde_json::from_slice(data) {
-        Ok(req) => req,
-        Err(e) => {
-            // A pre-v3 client's removed action or state fails to decode: it
-            // gets the upgrade text, not a decode error (design S0 §3.1).
-            // Only a JSON object can be an older client's request.
-            let schema = serde_json::from_slice::<serde_json::Value>(data)
-                .ok()
-                .filter(serde_json::Value::is_object)
-                .map(|v| {
-                    v.get("schema")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0)
-                });
-            if schema.is_some_and(|s| s < u64::from(crate::TASK_CLIENT_SCHEMA)) {
-                let host = match h.tasks(ctx, TaskRequest::new(crate::TaskAction::Info)) {
-                    Ok(TaskReply::Info(i)) if !i.store_host.is_empty() => i.store_host,
-                    _ => "this hub".to_string(),
-                };
-                anyhow::bail!("{}", crate::pre_v3_client_refusal(&host));
-            }
-            anyhow::bail!("malformed {OP_TASKS} request: {e}");
-        }
-    };
+    let mut req: TaskRequest = serde_json::from_slice(data)
+        .map_err(|e| anyhow::anyhow!("malformed {OP_TASKS} request: {e}"))?;
     req.from = vouch(ctx, OP_TASKS, "from", &req.from)?;
     encode_opt(OP_TASKS, h.tasks(ctx, req)?)
 }
@@ -798,17 +748,6 @@ fn run_practice(
 fn run_fleet(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
     let req: FleetRequest = decode(OP_FLEET, data)?;
     encode_opt(OP_FLEET, h.fleet(ctx, req)?)
-}
-
-fn run_template(
-    ctx: &Context,
-    h: &dyn Handler,
-    data: &[u8],
-) -> anyhow::Result<Option<Box<RawValue>>> {
-    let mut req: TemplateRequest = decode(OP_TEMPLATE, data)?;
-    check_template_request(&req)?;
-    req.from = vouch(ctx, OP_TEMPLATE, "from", &req.from)?;
-    encode_opt(OP_TEMPLATE, h.template(ctx, req)?)
 }
 
 fn run_stage(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
@@ -861,30 +800,6 @@ fn check_stage_request(req: &StageRequest) -> anyhow::Result<()> {
             }
         }
         _ => {}
-    }
-    Ok(())
-}
-
-fn check_template_request(req: &TemplateRequest) -> anyhow::Result<()> {
-    if !TEMPLATE_ACTIONS.contains(&req.action.as_str()) {
-        anyhow::bail!(
-            "unknown template action {} (want {})",
-            quote(&req.action),
-            TEMPLATE_ACTIONS.join(", ")
-        );
-    }
-    if req.action != TEMPLATE_LIST {
-        validate_agent(&req.template)?;
-        if !req.from.is_empty() {
-            let r = parse_agent_ref(&req.from)
-                .map_err(|e| anyhow::anyhow!("template request's from: {e}"))?;
-            if r.host.is_empty() {
-                anyhow::bail!(
-                    "template request's from {} names no host: want name@host",
-                    quote(&req.from)
-                );
-            }
-        }
     }
     Ok(())
 }
@@ -1049,7 +964,6 @@ impl Drop for RemoteWorkerGuard {
 // refreshes after an action (a send, a spawn, a resume) sees what the action
 // did.
 const CACHE_KEEPING_OPS: &[&str] = &[
-    OP_LIST,
     OP_STATUS,
     OP_CAPTURE,
     OP_LOGS,
@@ -1687,37 +1601,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_retired_ops_disjoint_from_served_ops() {
-        let mut seen = std::collections::HashSet::new();
-        for r in crate::contract::RETIRED_OPS {
-            assert!(!r.name.is_empty(), "retired op name must be non-empty");
-            assert!(
-                seen.insert(r.name),
-                "duplicate retired op {:?} in RETIRED_OPS",
-                r.name
-            );
-            assert!(
-                !ALL_OPS.contains(&r.name),
-                "retired op {:?} must not appear in ALL_OPS",
-                r.name
-            );
-            assert!(
-                !crate::contract::DEFAULT_REMOTE_OPS.contains(&r.name),
-                "retired op {:?} must not appear in DEFAULT_REMOTE_OPS",
-                r.name
-            );
-            if !r.replaced_by.is_empty() {
-                assert!(
-                    ALL_OPS.contains(&r.replaced_by),
-                    "retired op {:?} names unknown replacement {:?}",
-                    r.name,
-                    r.replaced_by
-                );
-            }
-        }
-    }
-
     fn verified(host: &str) -> Context {
         Context::background().with_caller(Caller::verified(host))
     }
@@ -1842,7 +1725,7 @@ mod tests {
     // invalidates them.
     #[test]
     fn test_read_only_ops_keep_the_manage_cache() {
-        assert!(CACHE_KEEPING_OPS.contains(&OP_LIST));
+        assert!(CACHE_KEEPING_OPS.contains(&OP_FLEET));
         assert!(CACHE_KEEPING_OPS.contains(&OP_STATUS));
         assert!(CACHE_KEEPING_OPS.contains(&OP_TASKS));
         assert!(CACHE_KEEPING_OPS.contains(&OP_PRACTICE));
@@ -1904,10 +1787,8 @@ mod tests {
         //    fresh:true requests all map to one canonical ReplyCache key.
         let (fresh_a, key_a) = manage_cache_key(br#"{"only":["friction"],"fresh":true}"#);
         let (fresh_b, key_b) = manage_cache_key(br#"{"only":["friction"]}"#);
-        // `schema: 0` is what a minimal (pre-v3 viewer) request decodes to.
         let full = serde_json::to_vec(&agent_wire::ManageRequest {
             only: vec![agent_wire::Slice::Friction],
-            schema: 0,
             ..Default::default()
         })
         .unwrap();
@@ -1917,110 +1798,19 @@ mod tests {
         assert!(!fresh_c);
         assert_eq!(key_a, key_b);
         assert_eq!(key_b, key_c);
-        // A v3 viewer gets a different reply (task rows, not `tasks_error`), so
-        // its request must never share a cache key with a pre-v3 viewer's.
-        let v3 = serde_json::to_vec(&agent_wire::ManageRequest {
-            only: vec![agent_wire::Slice::Friction],
-            ..Default::default()
-        })
-        .unwrap();
-        let (_, key_v3) = manage_cache_key(&v3);
-        assert_ne!(key_v3, key_c);
-    }
-
-    #[test]
-    fn a_pre_v3_tasks_request_that_fails_to_decode_gets_the_upgrade_text() {
-        struct InfoHandler;
-        impl Handler for InfoHandler {
-            fn list(&self, _: &Context, _: ListRequest) -> anyhow::Result<ListResponse> {
-                unreachable!()
-            }
-            fn status(&self, _: &Context, _: StatusRequest) -> anyhow::Result<StatusResponse> {
-                unreachable!()
-            }
-            fn capture(&self, _: &Context, _: CaptureRequest) -> anyhow::Result<CaptureResponse> {
-                unreachable!()
-            }
-            fn send(&self, _: &Context, _: SendRequest) -> anyhow::Result<Option<SendResponse>> {
-                unreachable!()
-            }
-            fn respond(&self, _: &Context, _: RespondRequest) -> anyhow::Result<()> {
-                unreachable!()
-            }
-            fn deliver(&self, _: &Context, _: RespondRequest) -> anyhow::Result<DeliverResponse> {
-                unreachable!()
-            }
-            fn keys(&self, _: &Context, _: KeysRequest) -> anyhow::Result<()> {
-                unreachable!()
-            }
-            fn spawn(&self, _: &Context, _: SpawnRequest) -> anyhow::Result<SpawnResponse> {
-                unreachable!()
-            }
-            fn friction(
-                &self,
-                _: &Context,
-                _: FrictionRequest,
-            ) -> anyhow::Result<FrictionResponse> {
-                unreachable!()
-            }
-            fn logs(&self, _: &Context, _: LogsRequest) -> anyhow::Result<LogsResponse> {
-                unreachable!()
-            }
-            fn resume(&self, _: &Context, _: ResumeRequest) -> anyhow::Result<ResumeResponse> {
-                unreachable!()
-            }
-            fn tasks(&self, _: &Context, req: TaskRequest) -> anyhow::Result<TaskReply> {
-                assert_eq!(req.action, crate::TaskAction::Info);
-                Ok(TaskReply::Info(crate::TaskStoreInfo {
-                    store_host: "hub".into(),
-                    schema_version: 3,
-                    ..Default::default()
-                }))
-            }
-        }
-        let ctx = Context::background();
-        // A v2 client's removed action and removed state: no `schema` field.
-        for raw in [
-            br#"{"action":"decide_list","from":"lead@laptop"}"#.as_slice(),
-            br#"{"action":"ready","from":"lead@laptop"}"#,
-            br#"{"action":"list","state":"in_progress"}"#,
-        ] {
-            let err = run_tasks(&ctx, &InfoHandler, raw).unwrap_err();
-            assert_eq!(
-                format!("{err:#}"),
-                crate::pre_v3_client_refusal("hub"),
-                "{}",
-                String::from_utf8_lossy(raw)
-            );
-        }
-        // Not JSON at all: a decode error, not an older client.
-        let err = run_tasks(&ctx, &InfoHandler, b"not json").unwrap_err();
-        assert!(
-            format!("{err:#}").starts_with("malformed tasks request"),
-            "{err:#}"
-        );
-        // A v3 client's malformed request is still a decode error.
-        let err = run_tasks(&ctx, &InfoHandler, br#"{"action":"ready","schema":3}"#).unwrap_err();
-        assert!(
-            format!("{err:#}").starts_with("malformed tasks request"),
-            "{err:#}"
-        );
     }
 
     #[test]
     fn test_transcript_request_validation_and_clamp() {
         struct CapHandler(Mutex<Option<TranscriptRequest>>);
         impl Handler for CapHandler {
-            fn list(&self, _: &Context, _: ListRequest) -> anyhow::Result<ListResponse> {
-                unreachable!()
-            }
             fn status(&self, _: &Context, _: StatusRequest) -> anyhow::Result<StatusResponse> {
                 unreachable!()
             }
             fn capture(&self, _: &Context, _: CaptureRequest) -> anyhow::Result<CaptureResponse> {
                 unreachable!()
             }
-            fn send(&self, _: &Context, _: SendRequest) -> anyhow::Result<Option<SendResponse>> {
+            fn send(&self, _: &Context, _: SendRequest) -> anyhow::Result<SendResponse> {
                 unreachable!()
             }
             fn respond(&self, _: &Context, _: RespondRequest) -> anyhow::Result<()> {
@@ -2033,13 +1823,6 @@ mod tests {
                 unreachable!()
             }
             fn spawn(&self, _: &Context, _: SpawnRequest) -> anyhow::Result<SpawnResponse> {
-                unreachable!()
-            }
-            fn friction(
-                &self,
-                _: &Context,
-                _: FrictionRequest,
-            ) -> anyhow::Result<FrictionResponse> {
                 unreachable!()
             }
             fn logs(&self, _: &Context, _: LogsRequest) -> anyhow::Result<LogsResponse> {
@@ -2216,7 +1999,7 @@ mod tests {
                 .is_none()
         );
         assert!(
-            st.release_slot_locked(SlotKind::RemoteOp(OP_LIST))
+            st.release_slot_locked(SlotKind::RemoteOp(OP_FLEET))
                 .is_none()
         );
         assert_eq!(st.in_flight, 0);
@@ -2256,9 +2039,9 @@ mod tests {
             clamp_warned: false,
         };
         let (debug_single, warn_single) = st_single
-            .release_slot_locked(SlotKind::LocalOp(OP_LIST))
+            .release_slot_locked(SlotKind::LocalOp(OP_FLEET))
             .expect("local_in_flight at 0 must clamp");
-        assert_eq!(debug_single, "local_in_flight underflow for list");
+        assert_eq!(debug_single, "local_in_flight underflow for fleet");
         assert!(warn_single.is_some());
         assert_eq!(st_single.local_in_flight, 0);
         assert_eq!(st_single.active_workers, 0);
@@ -2279,9 +2062,9 @@ mod tests {
             Condvar::new(),
         ));
 
-        let g_list = RemoteWorkerGuard {
+        let g_fleet = RemoteWorkerGuard {
             state: Arc::clone(&state),
-            op: OP_LIST,
+            op: OP_FLEET,
         };
         let g_index = RemoteWorkerGuard {
             state: Arc::clone(&state),
@@ -2296,7 +2079,7 @@ mod tests {
         drop(g_transcript);
 
         let panicked = std::thread::spawn(move || {
-            let _guard = g_list;
+            let _guard = g_fleet;
             panic!("simulated remote worker unwind");
         });
 
@@ -2331,7 +2114,7 @@ mod tests {
         ));
         let guard = RemoteWorkerGuard {
             state: Arc::clone(&state),
-            op: OP_LIST,
+            op: OP_FLEET,
         };
         let handle = std::thread::spawn(move || {
             let _guard = guard;

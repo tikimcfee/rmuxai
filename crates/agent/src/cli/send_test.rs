@@ -5,9 +5,8 @@
 use agent_store::{Agent, Time};
 
 use super::{Args, MAX_SEND_FILE_BYTES, from_agent, read_message, sender_id};
-use crate::cli::adopt_test::stand_under;
 use crate::cli::root::{Ctx, run_words};
-use crate::cli::testenv::TestEnv;
+use crate::cli::testenv::{TestEnv, stand_under};
 
 #[test]
 fn test_from_agent() {
@@ -77,7 +76,7 @@ fn test_env_that_isnt_utf8_is_set() {
     let (_, res) = env.run(&["send", "--force", "worker", "forced"]);
     assert_eq!(
         format!("{:#}", res.expect_err("refused")),
-        "--force needs a person at a terminal; agents answer dialogs through a person (agent approve/deny)"
+        "--force needs a person at a terminal; agents answer dialogs through a person (agent respond)"
     );
     env.set_env("AGENT_NAME", "");
 }
@@ -309,37 +308,6 @@ fn test_cli_send_from_file_and_stdin() {
         "stored = {:?}",
         pending[2].content
     );
-
-    // 4. Pre-allow hook (agent-allowcmd) with AGENT_SAFE_COMMANDS allows safe
-    //    `send -f` inside /tmp and refuses paths under credential stores.
-    let fake_bin = dir.path().join("agent");
-    std::fs::write(&fake_bin, "#!/bin/sh\n").unwrap();
-    let fake_bin_s = fake_bin.to_string_lossy().into_owned();
-    let checker = agent_allowcmd::Checker::new(&fake_bin_s, agent_service::AGENT_SAFE_COMMANDS);
-    checker
-        .check(
-            &format!("{fake_bin_s} send file-worker -f {msg_path_str}"),
-            &dir.path().to_string_lossy(),
-        )
-        .expect("send -f inside cwd/tmp should be pre-allowed");
-    checker
-        .check(
-            &format!("{fake_bin_s} send file-worker --file {msg_path_str}"),
-            &dir.path().to_string_lossy(),
-        )
-        .expect("send --file inside cwd/tmp should be pre-allowed");
-    let fake_ssh = dir.path().join(".ssh/id_test");
-    std::fs::create_dir_all(fake_ssh.parent().unwrap()).unwrap();
-    std::fs::write(&fake_ssh, "secret").unwrap();
-    assert!(
-        checker
-            .check(
-                &format!("{fake_bin_s} send file-worker -f {}", fake_ssh.display()),
-                &dir.path().to_string_lossy(),
-            )
-            .is_err(),
-        "send -f into .ssh must not be pre-allowed"
-    );
 }
 
 #[test]
@@ -534,28 +502,4 @@ fn test_send_file_and_stdin_validation_unit() {
         format!("{err:#}").contains("stdin exceeds the"),
         "{err:#}"
     );
-
-    // Drift guard (r16 H1): every value-taking flag clap accepts on `send`
-    // (other than `--file`) must be listed in `SEND_VALUE_FLAGS` or
-    // `ROOT_FLAGS`, so `--flag -- -f ...` can never hide `-f` behind `--`.
-    let cmd = crate::cli::root::command("send").def().clap_command();
-    for arg in cmd.get_arguments() {
-        // Bool flags under `go_syntax` use `require_equals(true)` (`--flag=bool`),
-        // so only flags without `require_equals` consume the next token as a value.
-        if !arg.get_action().takes_values() || arg.is_require_equals_set() {
-            continue;
-        }
-        let Some(long) = arg.get_long() else {
-            continue;
-        };
-        if long == "file" {
-            continue;
-        }
-        let flag = format!("--{long}");
-        assert!(
-            agent_allowcmd::SEND_VALUE_FLAGS.contains(&flag.as_str())
-                || agent_allowcmd::ROOT_FLAGS.contains(&flag.as_str()),
-            "value-taking send flag {flag} missing from agent_allowcmd::SEND_VALUE_FLAGS / ROOT_FLAGS"
-        );
-    }
 }

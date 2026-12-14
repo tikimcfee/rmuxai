@@ -87,7 +87,7 @@ pub const STATE_KEY_UNCHECKED: &str = "_unchecked";
 /// box that is still there after SUBMIT_ENTERS Enters.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "the message was typed into {agent}'s input box, but it is still there after {enters} Enters: don't send it again; agent capture {agent} shows it, and agent key {session} Enter submits it"
+    "the message was typed into {agent}'s input box, but it is still there after {enters} Enters: don't send it again; agent logs {agent} --screen shows it, and `agent keys {session} --key Enter` submits it"
 )]
 pub struct UnsubmittedError {
     pub agent: String,

@@ -2,4 +2,4 @@
 --- stdout
 --- stderr
 Error: invalid argument "abc" for "--lines" flag: strconv.ParseInt: parsing "abc": invalid syntax
-Usage: agent capture <name>[@host] [flags]
+Usage: agent logs <name|session-id|path> [flags]

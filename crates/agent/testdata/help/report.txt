@@ -1,6 +1,6 @@
 Report records an agent's status, so others don't have to infer it from
 terminal output. Statuses: idle, processing, waiting, error, ended (with an
---end-reason, quit unless given), unknown. "agent statuses" says what each
+--end-reason, quit unless given), unknown. "agent help status" says what each
 status and end reason means.
 
 Agents spawned with a hook-capable backend report automatically: a Claude
@@ -36,7 +36,7 @@ Flags:
       --spawn-id string     Drop the report unless the agent is still this spawn (set by spawn)
 
 Global Flags:
-      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
-      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
   -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
       --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

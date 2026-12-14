@@ -1,5 +1,5 @@
-//! Integration and unit tests for `agent_fleet::{fleet, focus, template_op}`
-//! and `agent_service::RpcExtras::{fleet, template}`.
+//! Integration and unit tests for `agent_fleet::{fleet, focus}`
+//! and `agent_service::RpcExtras::fleet`.
 //!
 //! Hermeticity (Rule 9):
 //! - All temp files, SQLite databases, git repos, transcripts, and bus dirs
@@ -19,30 +19,27 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 use agent_base::config::Config;
 use agent_bus::{
-    ALL_OPS, AgentInfo, Conn, Context, DEFAULT_RPC_TIMEOUT, Daemon, DaemonConfig, FleetAgent,
-    FleetHost, FleetRequest, FleetView, FocusEvent, Handler, ListResponse, OP_LIST, Publisher,
-    ResumeRequest, ResumeResponse, RpcClient, RpcServer, TEMPLATE_LIST, TEMPLATE_RESUME,
-    TEMPLATE_START, TemplateRequest, Time, connect_local, init_identity, serve_rpc, start_daemon,
-    trust_peer,
+    ALL_OPS, Conn, Context, DEFAULT_RPC_TIMEOUT, Daemon, DaemonConfig, FleetAgent, FleetHost,
+    FleetRequest, FleetView, FocusEvent, Handler, OP_STATUS, Publisher, ResumeRequest,
+    ResumeResponse, RpcClient, RpcServer, StatusRequest, StatusResponse, Time, connect_local,
+    init_identity, serve_rpc, start_daemon, trust_peer,
 };
 use agent_fleet::fleet::{
     self, HELD_STUCK_AFTER, HELD_STUCK_COUNT, Options as FleetOptions, WAITING_STUCK_AFTER,
 };
-use agent_fleet::templates::{self, Template};
-use agent_fleet::{focus, handoff, run, template_op};
+use agent_fleet::{focus, handoff, run};
 use agent_service::{
-    AGENT_STATUS_ENDED, AGENT_STATUS_IDLE, AGENT_STATUS_WAITING, AgentNotFoundError, AgentService,
-    RpcExtras, STATE_KEY_EFFORT, STATE_KEY_MODEL, STATE_KEY_SESSION_ID, new_rpc_handler,
-    new_rpc_handler_with,
+    AGENT_STATUS_IDLE, AGENT_STATUS_WAITING, AgentNotFoundError, AgentService, RpcExtras,
+    STATE_KEY_EFFORT, STATE_KEY_MODEL, STATE_KEY_SESSION_ID, new_rpc_handler, new_rpc_handler_with,
 };
-use agent_store::task_items::NewTaskItem;
+use agent_store::task_items::{NewTaskItem, NewTaskNote};
 use agent_store::{
-    AGENT_STATUS, Agent, Job, LegacyImportInput, MESSAGE_STATUS_DELIVERED, MESSAGE_STATUS_PENDING,
-    Message, OutboxVoteInput, StateEntry, Store, Time as StoreTime,
+    AGENT_STATUS, Agent, Job, MESSAGE_STATUS_DELIVERED, MESSAGE_STATUS_PENDING, Message,
+    OutboxVoteInput, StateEntry, Store, Time as StoreTime,
 };
 use agent_termd::{Ops, PaneInfo, Session as MuxSession};
 use anyhow::bail;
@@ -304,7 +301,6 @@ impl Ops for FakeMux {
 
 struct TestHost {
     dir: tempfile::TempDir,
-    data_dir: PathBuf,
     store: Arc<Store>,
     mux: Arc<FakeMux>,
     service: Arc<AgentService>,
@@ -362,7 +358,6 @@ impl TestHost {
         svc.set_deliverer_starter(|_| Ok(()));
         Self {
             dir,
-            data_dir,
             store,
             mux,
             service: Arc::new(svc),
@@ -426,20 +421,12 @@ fn start_bus_daemon(
     }
 }
 
-fn wait_until_peer_reachable(rpc: &RpcClient, host: &str) {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let ctx = Context::background();
-    loop {
-        let (call_ctx, _cancel) = Context::with_timeout(&ctx, Duration::from_millis(250));
-        if rpc.list_host(&call_ctx, host).is_ok() {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for leaf link to {host}"
-        );
-        std::thread::sleep(Duration::from_millis(25));
-    }
+fn wait_until_peer_reachable(conn: &agent_bus::Conn, caller: &str, host: &str, op: &str) {
+    conn.wait_queryable(
+        &agent_bus::subject_rpc_from(host, op, caller),
+        Duration::from_secs(5),
+    )
+    .unwrap_or_else(|e| panic!("timed out waiting for leaf link to {host} ({op}): {e:#}"));
 }
 
 fn fixed_time(year: i32, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> Time {
@@ -982,48 +969,48 @@ fn local_tree_sections_render_and_baseline_report() {
             job.memory_max = "24G".into();
             th.store.update_job_launch(&job).unwrap();
 
-            for (idx, (state, outcome, kind, summary)) in [
+            for (state, outcome, kind, summary) in [
                 ("open", "", "bug", "flag edge case"),
                 ("active", "", "docs", "clarify template start"),
                 ("done", "note", "bug", "fixed earlier"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            ] {
                 let mut meta = std::collections::BTreeMap::new();
                 meta.insert("friction_kind".into(), serde_json::json!(kind));
-                th.store
-                    .apply_outbox_import_legacy(&LegacyImportInput {
-                        store_host: "hub-main".into(),
-                        idem_key: format!("friction:fr-uid-{idx}"),
-                        applied_by_host: "hub-main".into(),
-                        legacy_ref: format!("friction:hub-main#{}", idx + 1),
-                        duplicate_of_idem_key: None,
-                        title: summary.into(),
-                        body: String::new(),
-                        state: state.into(),
-                        outcome: outcome.into(),
-                        resolution: if state == "done" {
-                            "fixed".into()
-                        } else {
-                            String::new()
+                let item = th
+                    .store
+                    .create_task_item(
+                        "hub-main",
+                        &NewTaskItem {
+                            title: summary.into(),
+                            source: "rmuxai".into(),
+                            created_by: "person@hub-main".into(),
+                            kind: "report".into(),
+                            origin_host: "hub-main".into(),
+                            ..Default::default()
                         },
-                        source: "rmuxai".into(),
-                        owner: String::new(),
-                        claim_host: String::new(),
-                        claim_agent: String::new(),
-                        claimed_at: None,
-                        error_signature: String::new(),
-                        origin_host: "hub-main".into(),
-                        created_by: "person@hub-main".into(),
-                        created_at: store_time(now),
-                        updated_at: store_time(now),
-                        closed_at: (state == "done").then(|| store_time(now)),
-                        import_note_author: "person@hub-main".into(),
-                        import_note_body: "imported".into(),
-                        import_note_meta: meta,
-                        votes: Vec::new(),
+                    )
+                    .unwrap();
+                th.store
+                    .mutate_task_item(&item.id, None, |c| {
+                        c.item.state = state.into();
+                        c.item.outcome = outcome.into();
+                        if state == "done" {
+                            c.item.resolution = "fixed".into();
+                        }
+                        Ok(())
                     })
+                    .unwrap();
+                th.store
+                    .add_task_note(
+                        &item.id,
+                        None,
+                        &NewTaskNote {
+                            kind: "import".into(),
+                            author: "person@hub-main".into(),
+                            body: "imported".into(),
+                            meta,
+                        },
+                    )
                     .unwrap();
             }
 
@@ -1202,25 +1189,12 @@ fn single_view(h: FleetHost) -> FleetView {
     }
 }
 
-/// Minimal handler for a peer whose bus serves `list` but not `fleet`.
-struct ListOnlyHandler {
-    agents: Vec<AgentInfo>,
-}
+/// Minimal handler for a peer whose bus serves `status` but not `fleet`.
+struct StatusOnlyHandler;
 
-impl Handler for ListOnlyHandler {
-    fn list(&self, _ctx: &Context, _req: agent_bus::ListRequest) -> anyhow::Result<ListResponse> {
-        Ok(ListResponse {
-            agents: self.agents.clone(),
-            agent_binary: "0.1.0-go".into(),
-            ..Default::default()
-        })
-    }
-    fn status(
-        &self,
-        _: &Context,
-        _: agent_bus::StatusRequest,
-    ) -> anyhow::Result<agent_bus::StatusResponse> {
-        bail!("unused")
+impl Handler for StatusOnlyHandler {
+    fn status(&self, _: &Context, _: StatusRequest) -> anyhow::Result<StatusResponse> {
+        Ok(StatusResponse::default())
     }
     fn capture(
         &self,
@@ -1233,7 +1207,7 @@ impl Handler for ListOnlyHandler {
         &self,
         _: &Context,
         _: agent_bus::SendRequest,
-    ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+    ) -> anyhow::Result<agent_bus::SendResponse> {
         bail!("unused")
     }
     fn respond(&self, _: &Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
@@ -1254,13 +1228,6 @@ impl Handler for ListOnlyHandler {
         _: &Context,
         _: agent_bus::SpawnRequest,
     ) -> anyhow::Result<agent_bus::SpawnResponse> {
-        bail!("unused")
-    }
-    fn friction(
-        &self,
-        _: &Context,
-        _: agent_bus::FrictionRequest,
-    ) -> anyhow::Result<agent_bus::FrictionResponse> {
         bail!("unused")
     }
     fn logs(
@@ -1334,26 +1301,7 @@ fn gather_with_rust_peer_list_list_peer_and_unreachable_peer() {
                 },
             )) as Arc<dyn Handler>;
 
-            let list_handler = Arc::new(ListOnlyHandler {
-                agents: vec![
-                    AgentInfo {
-                        name: "old-lead".into(),
-                        session: "s-old-lead".into(),
-                        backend: "claude".into(),
-                        status: "idle".into(),
-                        ..Default::default()
-                    },
-                    AgentInfo {
-                        name: "old-helper".into(),
-                        session: "s-old-helper".into(),
-                        backend: "claude".into(),
-                        spawned_by: "old-lead".into(),
-                        status: "ended".into(),
-                        end_reason: "quit".into(),
-                        ..Default::default()
-                    },
-                ],
-            }) as Arc<dyn Handler>;
+            let status_only_handler = Arc::new(StatusOnlyHandler) as Arc<dyn Handler>;
 
             let hub_bus = start_bus_daemon(&hub.bus_dir(), "hub-g", hub_leaf_port, None);
             let _rust_bus = start_bus_daemon(
@@ -1366,12 +1314,12 @@ fn gather_with_rust_peer_list_list_peer_and_unreachable_peer() {
                 &peer_list.bus_dir(),
                 "peer-list",
                 0,
-                Some((list_handler, vec![OP_LIST])),
+                Some((status_only_handler, vec![OP_STATUS])),
             );
 
             let rpc = RpcClient::new(hub_bus.conn.clone(), DEFAULT_RPC_TIMEOUT);
-            wait_until_peer_reachable(&rpc, "peer-rust");
-            wait_until_peer_reachable(&rpc, "peer-list");
+            wait_until_peer_reachable(&hub_bus.conn, "hub-g", "peer-rust", agent_bus::OP_FLEET);
+            wait_until_peer_reachable(&hub_bus.conn, "hub-g", "peer-list", OP_STATUS);
 
             let local_snap = fleet::local(
                 &hub.service,
@@ -1512,8 +1460,12 @@ fn focus_set_clear_cleanup_and_follow_across_leaf() {
             );
             let leaf_bus = start_bus_daemon(&leaf.bus_dir(), "leaf-focus", 0, None);
 
-            let leaf_rpc = RpcClient::new(leaf_bus.conn.clone(), DEFAULT_RPC_TIMEOUT);
-            wait_until_peer_reachable(&leaf_rpc, "hub-focus");
+            wait_until_peer_reachable(
+                &leaf_bus.conn,
+                "leaf-focus",
+                "hub-focus",
+                agent_bus::OP_FLEET,
+            );
 
             let hub_bus_dir = hub.bus_dir();
             let publisher = Publisher::new(move || connect_local(&hub_bus_dir, "hub-focus"));
@@ -1565,325 +1517,15 @@ fn focus_set_clear_cleanup_and_follow_across_leaf() {
 }
 
 #[test]
-fn template_op_list_start_resume_across_leaf_and_refusals() {
-    with_hard_deadline(
-        "template_op_list_start_resume_across_leaf_and_refusals",
-        HARD_TEST_DEADLINE,
-        || {
-            if !have_busd() {
-                return;
-            }
-            let hub = TestHost::new("hub-tmpl");
-            let leaf = TestHost::new("leaf-tmpl");
-
-            let bare = new_rpc_handler(Arc::clone(&hub.service));
-            let ctx = Context::background();
-            let fleet_refused = bare.fleet(&ctx, FleetRequest::default()).unwrap_err();
-            assert!(
-                format!("{fleet_refused:#}").contains("this host's bus doesn't serve fleet"),
-                "got: {fleet_refused:#}"
-            );
-            let tmpl_refused = bare
-                .template(
-                    &ctx,
-                    TemplateRequest {
-                        action: TEMPLATE_LIST.into(),
-                        ..Default::default()
-                    },
-                )
-                .unwrap_err();
-            assert!(
-                format!("{tmpl_refused:#}").contains("this host's bus doesn't serve template"),
-                "got: {tmpl_refused:#}"
-            );
-
-            let proj = hub.dir.path().join("builder-proj");
-            let lanes = proj.join("docs/lanes");
-            fs::create_dir_all(&lanes).unwrap();
-            let brief_file = lanes.join("builder.md");
-            fs::write(
-                &brief_file,
-                "# Builder\nCONFIDENTIAL_SENTINEL_DO_NOT_LEAK_OVER_LIST\n",
-            )
-            .unwrap();
-
-            templates::add(
-                &hub.data_dir,
-                Template::new(
-                    "builder",
-                    "claude",
-                    "claude-sonnet-4-6",
-                    proj.to_string_lossy().into_owned(),
-                    "docs/lanes/builder.md",
-                ),
-            )
-            .unwrap();
-
-            let resume_calls: Arc<Mutex<Vec<ResumeRequest>>> = Arc::new(Mutex::new(Vec::new()));
-            let resume_calls_cl = Arc::clone(&resume_calls);
-            let hub_store_for_resume = Arc::clone(&hub.store);
-            let hub_svc_for_resume = Arc::clone(&hub.service);
-            let hub_mux_for_resume = Arc::clone(&hub.mux);
-            let resume_fn: Arc<template_op::ResumeAgentFn> = Arc::new(move |_ctx, req| {
-                resume_calls_cl.lock().unwrap().push(req.clone());
-                let a = hub_svc_for_resume
-                    .storage()
-                    .get_agent(&req.agent)?
-                    .expect("resumed agent record");
-                hub_mux_for_resume.insert_live(&a.session_name, &a.cwd);
-                let now = StoreTime::now();
-                hub_store_for_resume.record_report(
-                    &[StateEntry {
-                        agent_name: req.agent.clone(),
-                        key: "_status".into(),
-                        value: AGENT_STATUS_IDLE.to_string(),
-                        updated_at: now,
-                    }],
-                    &req.agent,
-                    &["_end_reason".to_string()],
-                    Some(&agent_store::AgentEvent {
-                        kind: AGENT_STATUS.into(),
-                        agent: req.agent.clone(),
-                        at: now,
-                        status: AGENT_STATUS_IDLE.to_string(),
-                        ..Default::default()
-                    }),
-                )?;
-                Ok(ResumeResponse {
-                    name: a.name,
-                    session: a.session_name,
-                    backend: a.backend,
-                    cwd: a.cwd,
-                    status: AGENT_STATUS_IDLE.to_string(),
-                    ..Default::default()
-                })
-            });
-
-            let hub_leaf_port = free_local_port();
-            let hub_id = init_identity(hub.bus_dir(), "hub-tmpl").unwrap();
-            let leaf_id = init_identity(leaf.bus_dir(), "leaf-tmpl").unwrap();
-            trust_peer(hub.bus_dir(), leaf_id.public_bundle("")).unwrap();
-            trust_peer(
-                leaf.bus_dir(),
-                hub_id.public_bundle(&format!("tls://127.0.0.1:{hub_leaf_port}")),
-            )
-            .unwrap();
-
-            let hub_handler = Arc::new(new_rpc_handler_with(
-                Arc::clone(&hub.service),
-                RpcExtras {
-                    fleet: Some(fleet::rpc_handler(
-                        Arc::clone(&hub.service),
-                        Arc::clone(&hub.store),
-                        hub.cfg.clone(),
-                        fleet::HostBuild::default(),
-                    )),
-                    template: Some(template_op::rpc_handler(
-                        Arc::clone(&hub.service),
-                        hub.cfg.clone(),
-                        Some(resume_fn),
-                    )),
-                    ..Default::default()
-                },
-            )) as Arc<dyn Handler>;
-
-            let _hub_bus = start_bus_daemon(
-                &hub.bus_dir(),
-                "hub-tmpl",
-                hub_leaf_port,
-                Some((hub_handler, ALL_OPS.to_vec())),
-            );
-            let leaf_bus = start_bus_daemon(&leaf.bus_dir(), "leaf-tmpl", 0, None);
-
-            let rpc = RpcClient::new(leaf_bus.conn.clone(), DEFAULT_RPC_TIMEOUT);
-            wait_until_peer_reachable(&rpc, "hub-tmpl");
-
-            let list_resp = rpc
-                .template(
-                    &ctx,
-                    "hub-tmpl",
-                    TemplateRequest {
-                        action: TEMPLATE_LIST.into(),
-                        ..Default::default()
-                    },
-                )
-                .unwrap();
-            assert_eq!(list_resp.templates.len(), 1);
-            assert_eq!(list_resp.templates[0].name, "builder");
-            assert_eq!(list_resp.templates[0].model, "claude-sonnet-4-6");
-            assert_eq!(list_resp.templates[0].brief, "docs/lanes/builder.md");
-            let list_json = serde_json::to_string(&list_resp).unwrap();
-            assert!(!list_json.contains("CONFIDENTIAL_SENTINEL_DO_NOT_LEAK_OVER_LIST"));
-
-            let unknown_err = rpc
-                .template(
-                    &ctx,
-                    "hub-tmpl",
-                    TemplateRequest {
-                        action: TEMPLATE_START.into(),
-                        template: "nonexistent".into(),
-                        from: "coord@leaf-tmpl".into(),
-                    },
-                )
-                .unwrap_err();
-            assert!(
-                format!("{unknown_err:#}").contains("unknown template"),
-                "got: {unknown_err:#}"
-            );
-
-            // A template start the hub's own client makes over its bus can't
-            // name a parent on the hub: that agent didn't ask over the bus. (A
-            // session of its own: one's calls to its own queryables skip the
-            // bus's list.)
-            let hub_rpc = RpcClient::new(
-                connect_local(hub.bus_dir(), "hub-tmpl").unwrap(),
-                DEFAULT_RPC_TIMEOUT,
-            );
-            for from in ["coord@hub-tmpl", "coord@leaf-tmpl"] {
-                let self_err = hub_rpc
-                    .template(
-                        &ctx,
-                        "hub-tmpl",
-                        TemplateRequest {
-                            action: TEMPLATE_START.into(),
-                            template: "builder".into(),
-                            from: from.into(),
-                        },
-                    )
-                    .unwrap_err();
-                assert!(
-                    format!("{self_err:#}").contains("names an agent on this host"),
-                    "from {from}: expected same-host from refusal, got: {self_err:#}"
-                );
-            }
-
-            // The leaf claims to be on the hub: the hub's bus puts in the host
-            // the call came from, so the agent's parent is on the leaf.
-            let start_resp = rpc
-                .template(
-                    &ctx,
-                    "hub-tmpl",
-                    TemplateRequest {
-                        action: TEMPLATE_START.into(),
-                        template: "builder".into(),
-                        from: "coord@hub-tmpl".into(),
-                    },
-                )
-                .unwrap();
-            let started = start_resp.agent.expect("started agent info");
-            assert_eq!(started.name, "builder");
-            assert_eq!(started.backend, "claude");
-            assert_eq!(started.spawned_by, "coord@leaf-tmpl");
-            assert_eq!(started.cwd, proj.to_string_lossy());
-            assert_eq!(
-                hub.store
-                    .get_state("builder", STATE_KEY_MODEL)
-                    .unwrap()
-                    .unwrap()
-                    .value,
-                "claude-sonnet-4-6"
-            );
-
-            let dup_err = rpc
-                .template(
-                    &ctx,
-                    "hub-tmpl",
-                    TemplateRequest {
-                        action: TEMPLATE_START.into(),
-                        template: "builder".into(),
-                        from: "coord@leaf-tmpl".into(),
-                    },
-                )
-                .unwrap_err();
-            assert!(
-                format!("{dup_err:#}").contains("already running"),
-                "got: {dup_err:#}"
-            );
-
-            let resume_running_err = rpc
-                .template(
-                    &ctx,
-                    "hub-tmpl",
-                    TemplateRequest {
-                        action: TEMPLATE_RESUME.into(),
-                        template: "builder".into(),
-                        from: "coord@leaf-tmpl".into(),
-                    },
-                )
-                .unwrap_err();
-            assert!(
-                format!("{resume_running_err:#}").contains("already running"),
-                "got: {resume_running_err:#}"
-            );
-
-            let builder_rec = hub.store.get_agent("builder").unwrap().unwrap();
-            hub.mux.kill_session(&builder_rec.session_name).unwrap();
-
-            let ended_at = StoreTime::now();
-            hub.store
-                .record_report(
-                    &[
-                        StateEntry {
-                            agent_name: "builder".into(),
-                            key: "_status".into(),
-                            value: AGENT_STATUS_ENDED.to_string(),
-                            updated_at: ended_at,
-                        },
-                        StateEntry {
-                            agent_name: "builder".into(),
-                            key: "_end_reason".into(),
-                            value: "quit".into(),
-                            updated_at: ended_at,
-                        },
-                    ],
-                    "builder",
-                    &[],
-                    Some(&agent_store::AgentEvent {
-                        kind: AGENT_STATUS.into(),
-                        agent: "builder".into(),
-                        at: ended_at,
-                        status: AGENT_STATUS_ENDED.to_string(),
-                        end_reason: "quit".into(),
-                        ..Default::default()
-                    }),
-                )
-                .unwrap();
-
-            let start_ended_err = rpc
-                .template(
-                    &ctx,
-                    "hub-tmpl",
-                    TemplateRequest {
-                        action: TEMPLATE_START.into(),
-                        template: "builder".into(),
-                        from: "coord@leaf-tmpl".into(),
-                    },
-                )
-                .unwrap_err();
-            assert!(
-                format!("{start_ended_err:#}").contains("resume"),
-                "got: {start_ended_err:#}"
-            );
-
-            let resumed_resp = rpc
-                .template(
-                    &ctx,
-                    "hub-tmpl",
-                    TemplateRequest {
-                        action: TEMPLATE_RESUME.into(),
-                        template: "builder".into(),
-                        from: "coord@leaf-tmpl".into(),
-                    },
-                )
-                .unwrap();
-            assert_eq!(resumed_resp.agent.as_ref().unwrap().name, "builder");
-            let calls = resume_calls.lock().unwrap();
-            assert_eq!(calls.len(), 1);
-            assert_eq!(calls[0].agent, "builder");
-            assert_eq!(calls[0].resumed_by, "coord@leaf-tmpl");
-
-            let _ = hub.service.cleanup("builder");
-        },
+fn bare_rpc_handler_refuses_fleet() {
+    let hub = TestHost::new("hub-bare");
+    let bare = new_rpc_handler(Arc::clone(&hub.service));
+    let fleet_refused = bare
+        .fleet(&Context::background(), FleetRequest::default())
+        .unwrap_err();
+    assert!(
+        format!("{fleet_refused:#}").contains("this host's bus doesn't serve fleet"),
+        "got: {fleet_refused:#}"
     );
 }
 
@@ -2028,182 +1670,9 @@ fn focus_set_not_found_suggests_close_names_and_session_owner() {
             let nf_other = other_err.downcast_ref::<AgentNotFoundError>().unwrap();
             assert_eq!(nf_other.count, 2);
             assert!(
-                nf_other.to_string().contains("2 agents there: agent list"),
+                nf_other.to_string().contains("2 agents there: agent fleet"),
                 "got: {nf_other}"
             );
-        },
-    );
-}
-
-#[test]
-fn template_list_marks_broken_entries_while_start_and_resume_refuse_broken_only() {
-    with_hard_deadline(
-        "template_list_marks_broken_entries_while_start_and_resume_refuse_broken_only",
-        HARD_TEST_DEADLINE,
-        || {
-            if !have_busd() {
-                return;
-            }
-            let hub = TestHost::new("hub-broken");
-            let leaf = TestHost::new("leaf-broken");
-
-            let healthy_dir = hub.dir.path().join("healthy-proj");
-            let broken_brief_dir = hub.dir.path().join("broken-brief-proj");
-            let gone_cwd_dir = hub.dir.path().join("gone-cwd-proj");
-            for d in [&healthy_dir, &broken_brief_dir, &gone_cwd_dir] {
-                fs::create_dir_all(d).unwrap();
-            }
-            let healthy_brief = healthy_dir.join("brief.md");
-            let doomed_brief = broken_brief_dir.join("doomed.md");
-            fs::write(&healthy_brief, "# Healthy\n").unwrap();
-            fs::write(&doomed_brief, "# Doomed\n").unwrap();
-
-            templates::add(
-                &hub.data_dir,
-                Template::new(
-                    "healthy",
-                    "claude",
-                    "",
-                    healthy_dir.to_string_lossy().into_owned(),
-                    "brief.md",
-                ),
-            )
-            .unwrap();
-            templates::add(
-                &hub.data_dir,
-                Template::new(
-                    "missing-brief",
-                    "claude",
-                    "",
-                    broken_brief_dir.to_string_lossy().into_owned(),
-                    "doomed.md",
-                ),
-            )
-            .unwrap();
-            templates::add(
-                &hub.data_dir,
-                Template::new(
-                    "missing-cwd",
-                    "claude",
-                    "",
-                    gone_cwd_dir.to_string_lossy().into_owned(),
-                    "",
-                ),
-            )
-            .unwrap();
-
-            // Break two of the three templates on disk AFTER they were added.
-            fs::remove_file(&doomed_brief).unwrap();
-            fs::remove_dir_all(&gone_cwd_dir).unwrap();
-
-            let resume_fn: Arc<template_op::ResumeAgentFn> =
-                Arc::new(|_ctx, _req| bail!("resume should not be reached for broken template"));
-
-            let hub_leaf_port = free_local_port();
-            let hub_id = init_identity(hub.bus_dir(), "hub-broken").unwrap();
-            let leaf_id = init_identity(leaf.bus_dir(), "leaf-broken").unwrap();
-            trust_peer(hub.bus_dir(), leaf_id.public_bundle("")).unwrap();
-            trust_peer(
-                leaf.bus_dir(),
-                hub_id.public_bundle(&format!("tls://127.0.0.1:{hub_leaf_port}")),
-            )
-            .unwrap();
-
-            let hub_handler = Arc::new(new_rpc_handler_with(
-                Arc::clone(&hub.service),
-                RpcExtras {
-                    template: Some(template_op::rpc_handler(
-                        Arc::clone(&hub.service),
-                        hub.cfg.clone(),
-                        Some(resume_fn),
-                    )),
-                    ..Default::default()
-                },
-            )) as Arc<dyn Handler>;
-
-            let _hub_bus = start_bus_daemon(
-                &hub.bus_dir(),
-                "hub-broken",
-                hub_leaf_port,
-                Some((hub_handler, ALL_OPS.to_vec())),
-            );
-            let leaf_bus = start_bus_daemon(&leaf.bus_dir(), "leaf-broken", 0, None);
-            let rpc = RpcClient::new(leaf_bus.conn.clone(), DEFAULT_RPC_TIMEOUT);
-            wait_until_peer_reachable(&rpc, "hub-broken");
-
-            let ctx = Context::background();
-            // 1. `list` over the bus succeeds, returning the valid template with
-            //    empty `problem` (omitted in JSON) and marking both broken ones.
-            let list_resp = rpc
-                .template(
-                    &ctx,
-                    "hub-broken",
-                    TemplateRequest {
-                        action: TEMPLATE_LIST.into(),
-                        ..Default::default()
-                    },
-                )
-                .expect("template list must not fail when an entry is broken on disk");
-            assert_eq!(list_resp.templates.len(), 3);
-            assert_eq!(list_resp.templates[0].name, "healthy");
-            assert!(
-                list_resp.templates[0].problem.is_empty(),
-                "healthy template had problem: {}",
-                list_resp.templates[0].problem
-            );
-            let healthy_json = serde_json::to_string(&list_resp.templates[0]).unwrap();
-            assert!(!healthy_json.contains("problem"));
-
-            assert_eq!(list_resp.templates[1].name, "missing-brief");
-            assert!(
-                list_resp.templates[1].problem.contains("doomed.md"),
-                "got problem: {}",
-                list_resp.templates[1].problem
-            );
-
-            assert_eq!(list_resp.templates[2].name, "missing-cwd");
-            assert!(
-                list_resp.templates[2].problem.contains("gone-cwd-proj"),
-                "got problem: {}",
-                list_resp.templates[2].problem
-            );
-
-            // 2. `start` and `resume` of a broken template both refuse, naming the problem.
-            for action in [TEMPLATE_START, TEMPLATE_RESUME] {
-                let err = rpc
-                    .template(
-                        &ctx,
-                        "hub-broken",
-                        TemplateRequest {
-                            action: action.into(),
-                            template: "missing-brief".into(),
-                            from: "coord@leaf-broken".into(),
-                        },
-                    )
-                    .unwrap_err();
-                let msg = format!("{err:#}");
-                assert!(
-                    msg.contains("doomed.md"),
-                    "{action} should name missing brief problem, got: {msg}"
-                );
-            }
-
-            // 3. `start` of the healthy sibling still succeeds despite broken entries in templates.json.
-            let started = rpc
-                .template(
-                    &ctx,
-                    "hub-broken",
-                    TemplateRequest {
-                        action: TEMPLATE_START.into(),
-                        template: "healthy".into(),
-                        from: "coord@leaf-broken".into(),
-                    },
-                )
-                .expect("healthy sibling template should still start")
-                .agent
-                .unwrap();
-            assert_eq!(started.name, "healthy");
-            let _ = hub.service.cleanup("healthy");
         },
     );
 }
@@ -2455,7 +1924,7 @@ fn fleet_handoff_staleness_error_flags_unknown_with_reason() {
 fn friction_slice_compat_read_projects_hub_reports_and_stays_empty_on_leaf() {
     let hub = TestHost::new("hub-main");
     let leaf = TestHost::new("laptop-2");
-    let now = fixed_time(2026, 12, 12, 18, 0, 0);
+    let _now = fixed_time(2026, 12, 12, 18, 0, 0);
 
     // Hub: one open report with Kind/Practice headers + 1 vote, one plain task
     // (excluded), and one imported wontfix report.
@@ -2498,34 +1967,39 @@ fn friction_slice_compat_read_projects_hub_reports_and_stays_empty_on_leaf() {
             },
         )
         .unwrap();
+    let wontfix = hub
+        .store
+        .create_task_item(
+            "hub-main",
+            &NewTaskItem {
+                title: "wontfix report".into(),
+                source: "rmuxai".into(),
+                created_by: "person@hub-main".into(),
+                kind: "report".into(),
+                origin_host: "hub-main".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     hub.store
-        .apply_outbox_import_legacy(&LegacyImportInput {
-            store_host: "hub-main".into(),
-            idem_key: "friction:hub-w1".into(),
-            applied_by_host: "hub-main".into(),
-            legacy_ref: "friction:hub-main#9".into(),
-            duplicate_of_idem_key: None,
-            title: "wontfix report".into(),
-            body: String::new(),
-            state: "done".into(),
-            outcome: "wontfix".into(),
-            resolution: "by design".into(),
-            source: "rmuxai".into(),
-            owner: String::new(),
-            claim_host: String::new(),
-            claim_agent: String::new(),
-            claimed_at: None,
-            error_signature: String::new(),
-            origin_host: "hub-main".into(),
-            created_by: "person@hub-main".into(),
-            created_at: store_time(now),
-            updated_at: store_time(now),
-            closed_at: Some(store_time(now)),
-            import_note_author: "person@hub-main".into(),
-            import_note_body: "imported".into(),
-            import_note_meta: BTreeMap::from([("friction_kind".into(), serde_json::json!("docs"))]),
-            votes: Vec::new(),
+        .mutate_task_item(&wontfix.id, None, |c| {
+            c.item.state = "done".into();
+            c.item.outcome = "wontfix".into();
+            c.item.resolution = "by design".into();
+            Ok(())
         })
+        .unwrap();
+    hub.store
+        .add_task_note(
+            &wontfix.id,
+            None,
+            &NewTaskNote {
+                kind: "import".into(),
+                author: "person@hub-main".into(),
+                body: "imported".into(),
+                meta: BTreeMap::from([("friction_kind".into(), serde_json::json!("docs"))]),
+            },
+        )
         .unwrap();
 
     let hub_snap = agent_fleet::snapshot::build_host_snapshot(

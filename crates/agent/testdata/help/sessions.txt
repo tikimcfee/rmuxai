@@ -24,7 +24,7 @@ Filters (they combine, and apply to --json too):
                    directory or one inside it, symlinks resolved; anything
                    else: PROJECT contains P, ignoring case
   --harness H      claude, agy, kimi, or a workgroup agent's backend that
-                   keeps no transcript (aider)
+                   keeps no transcript (shell)
   --workgroup      owned by a workgroup agent; --local: not
 A filter and the limit pick sessions by the one at the top of their
 group: a subagent goes with the session that started it. A live agent's
@@ -37,7 +37,7 @@ AI-written one; agy's annotation title; Kimi's state.json title; a Claude
 subagent's description when it has none.
 
 STATUS (idle, processing, waiting, error, ended, unknown; an ended session
-shows its end reason, as in "ended (gone)"; "agent statuses" says what each
+shows its end reason, as in "ended (gone)"; "agent help status" says what each
 means):
   - a workgroup agent's current session: its last report, reconciled with
     Claude Code's session registry for Claude by the rule agent status uses:
@@ -94,7 +94,7 @@ Examples:
 Flags:
       --all              Every session, however many (the table shows the newest 25 without it)
       --dirs             Print the directories sessions scans instead of the sessions (--json: harness, path, origin, exists)
-      --harness string   Only this harness's sessions: claude, agy, kimi, or the backend of a workgroup agent with no transcript (aider)
+      --harness string   Only this harness's sessions: claude, agy, kimi, or the backend of a workgroup agent with no transcript (shell)
   -h, --help             help for sessions
       --json             Print the sessions as a JSON array
   -n, --limit int        Only the newest N sessions, each with its subagents (the table's default: 25; --json's: all)
@@ -104,7 +104,7 @@ Flags:
       --workgroup        Only sessions a workgroup agent owns
 
 Global Flags:
-      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
-      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
   -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
       --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

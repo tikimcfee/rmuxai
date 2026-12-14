@@ -99,7 +99,7 @@ fn test_attach_remote_refusals() {
     let err = attach::run(&env.ctx, &attach_args("ghost@h1")).expect_err("refused");
     assert!(
         format!("{err:#}").contains(
-            r#"agent "ghost" not found on host h1 (1 agent there: agent list --host h1)"#
+            r#"agent "ghost" not found on host h1 (1 agent there: agent fleet --host h1)"#
         ),
         "no such agent: {err:#}"
     );
@@ -644,7 +644,7 @@ fn test_setup_refuses_reserved_termd_namespace() {
     let mut guard = agent_termd::testing::EnvGuard::lock();
     for reserved in ["default", "wall"] {
         guard.set("RMUXAI_TERMD_NS", reserved);
-        for path in ["list", "adopt"] {
+        for path in ["fleet", "spawn"] {
             let (mut ctx, _, _) = Ctx::for_test();
             let err = ctx
                 .setup(&super::root::command(path))

@@ -11,7 +11,7 @@ use crate::dirs::{
 fn effective_harness<'a>(harness: &'a str, path: &str) -> &'a str {
     match harness {
         HARNESS_CLAUDE | HARNESS_AGY | HARNESS_KIMI => harness,
-        "aider" | "shell" => "",
+        "shell" => "",
         _ => harness_of(path),
     }
 }

@@ -14,7 +14,7 @@ use agent_backend::InputReader;
 use agent_base::await_;
 use agent_base::config::Config;
 use agent_service::{
-    AGENT_STATUS_ENDED, AdoptOptions, AgentService, Context, ResumeOptions, STATE_KEY_SESSION_ID,
+    AGENT_STATUS_ENDED, AgentService, Context, ResumeOptions, STATE_KEY_SESSION_ID,
     STATE_KEY_STATUS, SendOptions, SpawnOptions,
 };
 use agent_store::Store;
@@ -170,35 +170,6 @@ fn test_agent_service_end_to_end_on_termd() {
             Err(e) => (format!("{e:#}"), false),
         }
     });
-
-    // Adopt an existing termd terminal by its id (CurrentPane, $G3D_TERMD_ID),
-    // and Cleanup leaves the adopted terminal running.
-    let user_term = "dev-shell";
-    tc.create_session_in(
-        user_term,
-        &work_dir.path().to_string_lossy(),
-        &Default::default(),
-    )
-    .expect("CreateSessionIn(dev-shell)");
-    let adopted = svc
-        .adopt(AdoptOptions {
-            name: "adopted-dev".into(),
-            current_pane: user_term.into(),
-            ..Default::default()
-        })
-        .unwrap_or_else(|e| panic!("Adopt on termd: {e:#}"));
-    assert!(
-        adopted.agent.adopted && !adopted.agent.cwd.starts_with("file://"),
-        "Adopt result = {:?}",
-        adopted.agent
-    );
-    svc.cleanup("adopted-dev")
-        .unwrap_or_else(|e| panic!("Cleanup(adopted-dev): {e:#}"));
-    assert!(
-        tc.session_exists(user_term).unwrap_or(false),
-        "Cleanup killed an adopted termd terminal; must leave it running"
-    );
-    let _ = tc.kill_session(user_term);
 
     // Cleanup of the spawned agent snapshots its scrollback to its log and
     // kills its terminal.

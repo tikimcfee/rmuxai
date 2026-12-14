@@ -212,7 +212,7 @@ fn roster_note_checks_the_session() {
 fn roster_pick() {
     let mut env = env();
     let e = fails(&mut env, &["roster", "pick"]);
-    assert!(e.contains("--task is required") && e.contains("long-horizon") && e.contains("--saved"), "{e}");
+    assert!(e.contains("--task is required") && e.contains("long-horizon"), "{e}");
     let e = fails(&mut env, &["roster", "pick", "--task", "edit"]);
     assert!(e.contains("no entries to pick from"), "{e}");
 
@@ -232,7 +232,7 @@ fn roster_pick() {
     assert_eq!(lines[5], "  2. sh/ on local: agent spawn NAME --backend sh");
     assert_eq!(
         last_line(&out),
-        "Next: run the spawn line with your agent's name for NAME; agent roster show sh/small lists its notes; add --save NAME to keep this command."
+        "Next: run the spawn line with your agent's name for NAME; agent roster show sh/small lists its notes."
     );
 
     let out = must(&mut env, &["roster", "pick", "--task", "edit", "--prefer", "strong", "--json"]);
@@ -249,70 +249,6 @@ fn roster_pick() {
     assert!(e.contains("\"best\" isn't a preference: use fast, cheap, strong"), "{e}");
     let out = must(&mut env, &["roster", "pick", "--task", "kernel"]);
     assert!(out.contains("Nothing on record suits kernel"), "{out}");
-}
-
-#[test]
-fn roster_saved_picks() {
-    let mut env = env();
-    must(&mut env, &["roster", "set", "sh/small", "--tasks", "edit", "--speed", "fast", "--cost", "low"]);
-    must(&mut env, &["roster", "set", "sh/big", "--tasks", "edit", "--speed", "slow", "--cost", "high"]);
-
-    let out = must(&mut env, &["roster", "picks"]);
-    assert!(out.contains("There are none yet.") && last_line(&out).contains("--save NAME"), "{out}");
-
-    let out = must(&mut env, &["roster", "pick", "--task", "edit", "--prefer", "fast", "--save", "quick-edit"]);
-    assert!(
-        out.contains("Saved as quick-edit@1 (a new saved pick): agent roster pick --saved quick-edit prints it again.\n"),
-        "{out}"
-    );
-    assert!(!last_line(&out).contains("--save"), "{out}");
-    let out = must(&mut env, &["roster", "pick", "--task", "edit", "--prefer", "fast", "--save", "quick-edit"]);
-    assert!(out.contains("Not saved: quick-edit@1 already has this command."), "{out}");
-    let out = must(
-        &mut env,
-        &["roster", "pick", "--task", "edit", "--prefer", "strong", "--save", "quick-edit", "--json"],
-    );
-    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(v["saved"]["outcome"], "new_version");
-    assert_eq!(v["saved"]["pick"]["version"], 2);
-
-    let out = must(&mut env, &["roster", "picks"]);
-    let lines: Vec<&str> = out.lines().collect();
-    assert!(lines[0].starts_with("Saved picks on local: startup commands kept with pick --save"), "{out}");
-    assert!(lines[1].starts_with("NAME") && lines[1].contains("COMMAND"), "{out}");
-    assert!(
-        lines[2].starts_with("quick-edit@2") && lines[2].contains("sh/big") && lines[2].ends_with("agent spawn NAME --backend sh --model big"),
-        "{out}"
-    );
-    let out = must(&mut env, &["roster", "picks", "quick-edit"]);
-    assert!(out.starts_with("Saved pick quick-edit on local: every version, newest first\n"), "{out}");
-    assert!(out.contains("@2 ") && out.contains("@1 "), "{out}");
-    let v: serde_json::Value = serde_json::from_str(&must(&mut env, &["roster", "picks", "--json"])).unwrap();
-    assert_eq!(v["picks"][0]["name"], "quick-edit");
-    let e = fails(&mut env, &["roster", "picks", "nope"]);
-    assert!(e.contains("no saved pick nope"), "{e}");
-
-    // Replayed exactly, whatever the roster says now.
-    must(&mut env, &["roster", "disable", "sh/small"]);
-    let out = must(&mut env, &["roster", "pick", "--saved", "quick-edit@1"]);
-    let lines: Vec<&str> = out.lines().collect();
-    assert!(lines[0].starts_with("Saved pick quick-edit@1: for edit, saved by "), "{out}");
-    assert_eq!(lines[1], "  agent spawn NAME --backend sh --model small");
-    assert!(out.contains("Its entry sh/small on local now: off: disabled.\n"), "{out}");
-    assert!(last_line(&out).contains("agent roster pick --task edit picks again"), "{out}");
-    let out = must(&mut env, &["roster", "pick", "--saved", "quick-edit"]);
-    assert!(out.contains("--model big") && out.contains("now: available."), "{out}");
-    let v: serde_json::Value =
-        serde_json::from_str(&must(&mut env, &["roster", "pick", "--saved", "quick-edit@1", "--json"])).unwrap();
-    assert_eq!(v["available"], false);
-    assert_eq!(v["status"], "off: disabled");
-
-    let e = fails(&mut env, &["roster", "pick", "--saved", "quick-edit@9"]);
-    assert!(e.contains("has no version 9: it has 1 to 2"), "{e}");
-    let e = fails(&mut env, &["roster", "pick", "--saved", "quick-edit", "--task", "edit"]);
-    assert!(e.contains("saved") && e.contains("task"), "{e}");
-    let e = fails(&mut env, &["roster", "pick", "--task", "edit", "--save", "bad name"]);
-    assert!(e.contains("can't name a saved pick"), "{e}");
 }
 
 #[test]
@@ -418,16 +354,6 @@ fn roster_across_hosts() {
     assert!(e.contains("no bus answering for host \"typo\""), "{e}");
     let out = must(&mut h.hub, &["roster", "pick", "--task", "review", "--host", "hub"]);
     assert!(out.starts_with("Picked for review: sh/hubby on hub\n  agent spawn NAME --backend sh"), "{out}");
-
-    // A saved pick from the leaf is checked on the leaf.
-    must(&mut h.hub, &["roster", "pick", "--task", "edit", "--save", "leafy"]);
-    let out = must(&mut h.hub, &["roster", "pick", "--saved", "leafy"]);
-    assert!(out.contains("  agent spawn NAME@leaf --backend sh --model leafy\n"), "{out}");
-    assert!(out.contains("Its entry sh/leafy on leaf now: available."), "{out}");
-    let (_, _, res) = h.leaf.run(&["roster", "disable", "sh/leafy"]);
-    res.unwrap();
-    let out = must(&mut h.hub, &["roster", "pick", "--saved", "leafy"]);
-    assert!(out.contains("Its entry sh/leafy on leaf now: off: disabled."), "{out}");
 }
 
 // No bus: this host's roster, each linked host not read, and a hint.
@@ -458,7 +384,7 @@ fn roster_plan_limits() {
     let bin = env.dir.path().join("bin");
     std::fs::create_dir_all(home.join(".cache/llm-exp")).unwrap();
     std::fs::create_dir_all(&bin).unwrap();
-    for cli in ["claude", "agy", "aider"] {
+    for cli in ["claude", "agy", "bot"] {
         let p = bin.join(cli);
         std::fs::write(&p, "#!/bin/sh\n").unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -485,7 +411,7 @@ fn roster_plan_limits() {
         ("claude/claude-fable-5-2", "edit"),
         ("claude/claude-opus-5-5", "edit"),
         ("agy/gemini", "edit"),
-        ("aider/x", "review"),
+        ("bot/x", "review"),
     ] {
         must(&mut env, &["roster", "set", key, "--tasks", tasks]);
     }
@@ -497,14 +423,14 @@ fn roster_plan_limits() {
     assert!(line("agy/gemini").contains(&format!("off: at limit until {when}")), "{out}");
     assert!(!out.contains("limits not known"), "the list doesn't say it:\n{out}");
 
-    let out = must(&mut env, &["roster", "show", "aider/x"]);
+    let out = must(&mut env, &["roster", "show", "bot/x"]);
     assert!(out.contains("  limits:       limits not known\n"), "{out}");
     let out = must(&mut env, &["roster", "show", "claude/claude-opus-5-5"]);
     assert!(out.contains(&format!("  limits:       week 50%, resets {when}\n")), "{out}");
 
     let out = must(&mut env, &["roster", "pick", "--task", "edit"]);
     assert!(out.starts_with("Picked for edit: claude/claude-opus-5-5 on local\n"), "{out}");
-    // Near its limit, fable falls from a tie with opus to one with aider/x
+    // Near its limit, fable falls from a tie with opus to one with bot/x
     // (which doesn't list edit), and sorts after it by name.
     assert!(out.contains("3. claude/claude-fable-5-2 on local"), "{out}");
     assert!(!out.contains("agy/gemini"), "at its limit, not picked:\n{out}");

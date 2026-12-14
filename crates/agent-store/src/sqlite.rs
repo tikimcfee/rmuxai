@@ -21,11 +21,8 @@ use crate::models::*;
 use crate::roster::ROSTER_SCHEMA;
 use crate::session_reports::SESSION_REPORTS_SCHEMA;
 use crate::store_seq::install_write_seq;
-use crate::task_items::{
-    TASK_ITEMS_ADDED_COLUMNS, TASK_ITEMS_SCHEMA, migrate_task_items_v1_to_v2,
-    migrate_task_items_v2_to_v3,
-};
-use crate::task_outbox::{TASK_OUTBOX_ADDED_COLUMNS, TASK_OUTBOX_SCHEMA};
+use crate::task_items::{TASK_ITEMS_SCHEMA, check_pre_v3_task_store};
+use crate::task_outbox::TASK_OUTBOX_SCHEMA;
 use crate::tree::{
     AgentEvent, MESSAGE_EVENT_COLUMNS, Schema, TREE_SCHEMA, create_agent_tx, delete_agent_tx,
     insert_agent_event, replace_agent_tx,
@@ -135,7 +132,6 @@ impl Store {
 		created_at TEXT NOT NULL,
 		spawned_by TEXT,
 		cwd TEXT,
-		adopted INTEGER NOT NULL DEFAULT 0,
 		namespace TEXT NOT NULL DEFAULT ''
 	);
 
@@ -150,14 +146,6 @@ impl Store {
 
 	CREATE INDEX IF NOT EXISTS idx_messages_receiver_status
 		ON messages(receiver_id, status);
-
-	-- Tasks as standalone repository (not tied to agents)
-	CREATE TABLE IF NOT EXISTS tasks (
-		name TEXT PRIMARY KEY,
-		content TEXT NOT NULL,
-		source_file TEXT,
-		created_at TEXT NOT NULL
-	);
 
 	-- State as key-value store
 	CREATE TABLE IF NOT EXISTS state (
@@ -187,11 +175,11 @@ impl Store {
             + TASK_OUTBOX_SCHEMA;
 
         let conn = self.conn();
+        check_pre_v3_task_store(&conn)?;
         conn.execute_batch(&schema)?;
         for (table, column, def) in [
             ("agents", "spawned_by", "TEXT"),
             ("agents", "cwd", "TEXT"),
-            ("agents", "adopted", "INTEGER NOT NULL DEFAULT 0"),
             ("agents", "namespace", "TEXT NOT NULL DEFAULT ''"),
             ("runs", "end_reason", "TEXT NOT NULL DEFAULT ''"),
             ("messages", "urgency", "TEXT NOT NULL DEFAULT 'soon'"),
@@ -207,13 +195,9 @@ impl Store {
         .chain(MESSAGE_EVENT_COLUMNS)
         .chain(JOBS_ADDED_COLUMNS)
         .chain(DREAMS_ADDED_COLUMNS)
-        .chain(TASK_ITEMS_ADDED_COLUMNS)
-        .chain(TASK_OUTBOX_ADDED_COLUMNS)
         {
             add_column(&conn, table, column, def)?;
         }
-        migrate_task_items_v1_to_v2(&conn)?;
-        migrate_task_items_v2_to_v3(&conn)?;
         // Every dream's agent is a worker: those from before workers become
         // their dream's dreamer.
         conn.execute_batch(DREAM_WORKERS_MIGRATE)?;
@@ -311,7 +295,7 @@ impl Store {
     }
 
     /// replace_agent_with is replace_agent with state changes around it, all
-    /// in one transaction (agent revive's take-over): before is applied
+    /// in one transaction (revive's pane take-over): before is applied
     /// first (how the closing run ended, which closing it records), then the
     /// run is replaced, then after (what the new run starts with). Either all
     /// of it is recorded or none.
@@ -332,22 +316,6 @@ impl Store {
             apply(tx, before)?;
             replace_agent_tx(self, tx, agent)?;
             apply(tx, after)
-        })
-    }
-
-    /// update_agent_backend updates an agent's backend and its open run's
-    /// backend in place without closing the run (e.g. an adopted shell pane
-    /// where a CLI was later started).
-    pub fn update_agent_backend(&self, name: &str, backend: &str) -> Result<()> {
-        self.in_tx(|tx| {
-            tx.execute("UPDATE agents SET backend = ? WHERE name = ?", [backend, name])
-                .context("updating agent backend")?;
-            tx.execute(
-                "UPDATE runs SET backend = ? WHERE id = (SELECT MAX(id) FROM runs WHERE name = ? AND ended_at = '')",
-                [backend, name],
-            )
-            .context("updating run backend")?;
-            Ok(())
         })
     }
 
@@ -952,58 +920,6 @@ impl Store {
         conn.close().map_err(|(_, e)| anyhow!(e))
     }
 
-    /// set_task creates or updates a task in the repository.
-    pub fn set_task(&self, task: &Task) -> Result<()> {
-        self.exec(
-            "setting task",
-            &format!(
-                "
-		INSERT INTO tasks ({TASK_COLUMNS})
-		VALUES (?, ?, ?, ?)
-		ON CONFLICT(name) DO UPDATE SET
-			content = excluded.content,
-			source_file = excluded.source_file,
-			created_at = excluded.created_at
-	"
-            ),
-            params![
-                task.name,
-                task.content,
-                task.source_file,
-                task.created_at.format_rfc3339()
-            ],
-        )?;
-        Ok(())
-    }
-
-    /// get_task retrieves a task by name.
-    pub fn get_task(&self, name: &str) -> Result<Option<Task>> {
-        query_one(
-            &self.conn(),
-            &format!("SELECT {TASK_COLUMNS} FROM tasks WHERE name = ?"),
-            [name],
-            scan_task,
-        )
-        .context("querying task")
-    }
-
-    /// list_tasks retrieves all tasks.
-    pub fn list_tasks(&self) -> Result<Vec<Task>> {
-        query_all(
-            &self.conn(),
-            &format!("SELECT {TASK_COLUMNS} FROM tasks ORDER BY name ASC"),
-            [],
-            scan_task,
-        )
-        .context("querying tasks")
-    }
-
-    /// delete_task removes a task by name.
-    pub fn delete_task(&self, name: &str) -> Result<()> {
-        self.exec("deleting task", "DELETE FROM tasks WHERE name = ?", [name])?;
-        Ok(())
-    }
-
     /// set_state creates or updates a state entry for an agent.
     pub fn set_state(&self, entry: &StateEntry) -> Result<()> {
         self.exec("setting state", SET_STATE_QUERY, state_args(entry))?;
@@ -1229,7 +1145,8 @@ pub(crate) fn parse_time(s: &str) -> Time {
     Time::parse_or_zero(s)
 }
 
-pub(crate) const AGENT_COLUMNS: &str = "name, session_name, backend, task_file, log_file, created_at, spawned_by, cwd, adopted, namespace";
+pub(crate) const AGENT_COLUMNS: &str =
+    "name, session_name, backend, task_file, log_file, created_at, spawned_by, cwd, namespace";
 
 pub(crate) fn scan_agent(row: &Row<'_>) -> rusqlite::Result<Agent> {
     Ok(Agent {
@@ -1241,8 +1158,7 @@ pub(crate) fn scan_agent(row: &Row<'_>) -> rusqlite::Result<Agent> {
         created_at: parse_time(&text(row, 5)?),
         spawned_by: null_text(row, 6)?,
         cwd: null_text(row, 7)?,
-        adopted: null_int(row, 8)? != 0,
-        namespace: null_text(row, 9)?,
+        namespace: null_text(row, 8)?,
     })
 }
 
@@ -1286,17 +1202,6 @@ fn scan_message(row: &Row<'_>) -> rusqlite::Result<Message> {
         delivery_batch: null_int(row, 11)?,
         origin: null_text(row, 12)?,
         handover_of: null_int(row, 13)?,
-    })
-}
-
-const TASK_COLUMNS: &str = "name, content, source_file, created_at";
-
-fn scan_task(row: &Row<'_>) -> rusqlite::Result<Task> {
-    Ok(Task {
-        name: text(row, 0)?,
-        content: text(row, 1)?,
-        source_file: null_text(row, 2)?,
-        created_at: parse_time(&text(row, 3)?),
     })
 }
 

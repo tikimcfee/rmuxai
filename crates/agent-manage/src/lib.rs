@@ -1,5 +1,5 @@
-//! The manager's view of the fleet: what `agent manage --json` prints, what a
-//! host's bus answers op `manage` with, and what displays draw through
+//! The manager's view of the fleet: what a host's bus answers op `manage`
+//! (`control.sock` `view`) with, and what displays draw through
 //! `agent-manager-core`.
 //!
 //! Wire structs live in [`agent_wire`] and are re-exported here alongside pure
@@ -189,14 +189,7 @@ mod tests {
         assert!(h.sessions.is_empty() && h.data.tables.is_empty() && h.slices.is_empty());
         assert!(h.messages.is_empty());
         let r: Request = serde_json::from_str("{}").unwrap();
-        assert_eq!(r.schema, 0, "empty wire request decodes as pre-v3 schema 0");
-        assert_eq!(
-            r,
-            Request {
-                schema: 0,
-                ..Request::default()
-            }
-        );
+        assert_eq!(r, Request::default());
         assert_eq!(r.history, DEFAULT_HISTORY);
         assert_eq!(r.stale_days, DEFAULT_STALE_DAYS);
         assert!(r.only.is_empty() && r.wants(Slice::Agents) && r.wants(Slice::Usage));
@@ -241,7 +234,6 @@ mod tests {
             live: true,
             attached: Some(true),
             resumable: false,
-            adopted: false,
             restart_state: "failed".into(),
             restart_gen: 5,
             restart_error: "exit timed out".into(),
@@ -338,14 +330,13 @@ mod tests {
             );
         }
         assert_eq!(
-            parse_slices("decisions, usage, agents, tasks, agents").unwrap(),
-            vec![Slice::Agents, Slice::Usage, Slice::Tasks, Slice::Decisions]
+            parse_slices("usage, agents, tasks, agents").unwrap(),
+            vec![Slice::Agents, Slice::Usage, Slice::Tasks]
         );
         assert!(Slice::Agents.is_host() && !Slice::Agents.is_fleet());
         assert!(Slice::Tasks.is_fleet() && !Slice::Tasks.is_host());
-        assert!(Slice::Decisions.is_fleet() && !Slice::Decisions.is_host());
         assert_eq!(
-            host_slices(&[Slice::Agents, Slice::Tasks, Slice::Decisions]),
+            host_slices(&[Slice::Agents, Slice::Tasks]),
             vec![Slice::Agents]
         );
         assert!(parse_slices("").is_err());
@@ -477,7 +468,6 @@ mod tests {
             hosts: vec![],
             tasks_host: "hub".into(),
             tasks_error: String::new(),
-            decisions_error: "decisions were removed in schema v3".into(),
             tasks: vec![task],
         };
         let v_back: View = serde_json::from_str(&serde_json::to_string(&view).unwrap()).unwrap();
@@ -488,6 +478,5 @@ mod tests {
                 .unwrap();
         assert!(old_view.tasks.is_empty());
         assert_eq!(old_view.tasks_host, "");
-        assert_eq!(old_view.decisions_error, "");
     }
 }

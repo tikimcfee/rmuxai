@@ -12,16 +12,15 @@ use agent_bus::{
     AGENT_CHANGE_SPAWNED, CHANGED_AGENTS, CHANGED_FLEET, CHANGED_HISTORY, CHANGED_JOBS,
     CHANGED_SESSIONS, CHANGED_STATE, CHANGED_TASKS, ChangedEvent, Context, DEFAULT_RPC_TIMEOUT,
     FleetHost, FleetRequest, HostVersionFunnel, HostVersionState, OP_FLEET, OP_MANAGE, RPCResponse,
-    RpcClient, StoreBackstop, TEMPLATE_START, TaskAction, TaskConfigSetCheckRequest, TaskRequest,
-    TemplateRequest, decode_agent_change, decode_changed_event, publish_changed, serve_rpc,
-    subject_changed, subject_lifecycle, subject_local, subject_rpc_from,
+    RpcClient, StoreBackstop, TaskAction, TaskConfigSetCheckRequest, TaskRequest,
+    decode_agent_change, decode_changed_event, publish_changed, serve_rpc, subject_changed,
+    subject_lifecycle, subject_local, subject_rpc_from,
 };
 use agent_manage::{HostView, Request as ManageRequest, Slice};
-use agent_service::{AGENT_STATUS_ENDED, SendOptions, StatusReport, TaskCaller, watcher};
+use agent_service::{SendOptions, StatusReport, TaskCaller};
 use agent_store::task_items::NewTaskItem;
 use agent_store::{
-    Agent, CommandRecord, Job, MESSAGE_STATUS_PENDING, Message, SessionReport, Store,
-    StoreSeqReader, Time as StoreTime, UsageRow,
+    Agent, CommandRecord, Job, SessionReport, Store, StoreSeqReader, Time as StoreTime, UsageRow,
 };
 use serde::Deserialize;
 
@@ -291,32 +290,39 @@ fn test_audited_write_paths_bump_host_ver_and_invalidate_manage_cache() {
     must_run(&mut env, &["state", "clear", "worker", "phase"]);
     flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "state clear");
 
-    // 7. Brief write sites (`CHANGED_DATA`).
-    must_run(&mut env, &["brief", "set", "wire-notes", "contract notes"]);
-    flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "brief set");
-    must_run(&mut env, &["brief", "clear", "wire-notes"]);
-    flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "brief clear");
-
-    // 8. Manage untrack/track (`CHANGED_SESSIONS`), backup (`CHANGED_DATA`), and prune (`CHANGED_DATA`).
-    must_run(
-        &mut env,
-        &[
-            "manage",
-            "untrack",
-            "claude:11111111-2222-3333-4444-555555555555",
-        ],
-    );
+    // 7. Manage untrack/track (`CHANGED_SESSIONS`), backup (`CHANGED_DATA`), and prune (`CHANGED_DATA`).
+    super::manage::exec_untrack(
+        &env.ctx,
+        &agent_wire::ManageUntrackRequest {
+            keys: vec!["claude:11111111-2222-3333-4444-555555555555".into()],
+            ..Default::default()
+        },
+        None,
+        None,
+        None,
+    )
+    .unwrap();
     flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "manage untrack");
-    must_run(
-        &mut env,
-        &[
-            "manage",
-            "track",
-            "claude:11111111-2222-3333-4444-555555555555",
-        ],
-    );
+    super::manage::exec_track(
+        &env.ctx,
+        &agent_wire::ManageTrackRequest {
+            keys: vec!["claude:11111111-2222-3333-4444-555555555555".into()],
+            ..Default::default()
+        },
+        None,
+        None,
+    )
+    .unwrap();
     flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "manage track");
-    must_run(&mut env, &["manage", "backup"]);
+    let store = env.ctx.store().unwrap();
+    super::manage::exec_backup(
+        &env.ctx,
+        store,
+        &agent_wire::ManageBackupRequest { keep: 0 },
+        None,
+        None,
+    )
+    .unwrap();
     flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "manage backup");
 
     // Seed an old command_log row so `manage prune` actually deletes rows and emits `CHANGED_DATA`.
@@ -324,14 +330,23 @@ fn test_audited_write_paths_bump_host_ver_and_invalidate_manage_cache() {
         started_at: StoreTime::date_utc(2020, 1, 1, 0, 0, 0, 0),
         duration_ms: 5,
         host: "local".into(),
-        args: vec!["list".into()],
+        args: vec!["fleet".into()],
         ..Default::default()
     };
     env.store().log_command(&mut old_cmd).unwrap();
-    must_run(
-        &mut env,
-        &["manage", "prune", "--older-than", "1d", "--no-backup"],
-    );
+    super::manage::exec_prune(
+        &env.ctx,
+        store,
+        &agent_wire::ManagePruneRequest {
+            older_than: "1d".into(),
+            dry_run: false,
+            logs: false,
+            no_backup: true,
+        },
+        None,
+        None,
+    )
+    .unwrap();
     flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "manage prune");
 
     // 9b. `practice apply` (`CHANGED_PRACTICE`).
@@ -344,7 +359,7 @@ fn test_audited_write_paths_bump_host_ver_and_invalidate_manage_cache() {
     .unwrap();
     std::fs::write(
         practice_src.join("rules/10-core.md"),
-        "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy, aider, shell]\npriority: 10\n---\n\n# Core\nRule body.\n",
+        "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy, shell]\npriority: 10\n---\n\n# Core\nRule body.\n",
     )
     .unwrap();
     let practice_home = env.dir.path().join("practice-home");
@@ -446,30 +461,20 @@ fn test_audited_write_paths_bump_host_ver_and_invalidate_manage_cache() {
     env.service()
         .tasks(
             &task_caller,
-            TaskRequest {
-                from: String::new(),
-                proof: None,
-                schema: agent_wire::TASK_CLIENT_SCHEMA,
-                action: TaskAction::ConfigSetCheck(TaskConfigSetCheckRequest {
-                    source: "rmuxai".into(),
-                    script: "noop".into(),
-                    pin: false,
-                }),
-            },
+            TaskRequest::new(TaskAction::ConfigSetCheck(TaskConfigSetCheckRequest {
+                source: "rmuxai".into(),
+                script: "noop".into(),
+                pin: false,
+            })),
         )
         .unwrap();
     flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "tasks_config_set_check");
     env.service()
         .tasks(
             &task_caller,
-            TaskRequest {
-                from: String::new(),
-                proof: None,
-                schema: agent_wire::TASK_CLIENT_SCHEMA,
-                action: TaskAction::ConfigRmCheck {
-                    source: "rmuxai".into(),
-                },
-            },
+            TaskRequest::new(TaskAction::ConfigRmCheck {
+                source: "rmuxai".into(),
+            }),
         )
         .unwrap();
     flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "tasks_config_rm_check");
@@ -575,39 +580,7 @@ fn test_silent_write_sites_and_handoff_publish_changed_events() {
         ..Default::default()
     });
 
-    // 1. `MessageWatcher::fail_message` publishes `CHANGED_STATE` when an ended
-    //    agent's pending message is marked failed.
-    env.service()
-        .report(
-            "worker",
-            StatusReport {
-                status: AGENT_STATUS_ENDED,
-                event: "SessionEnd".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "worker ended report");
-    let mut pending = Message {
-        sender_id: "lead".into(),
-        receiver_id: "worker".into(),
-        content: "stale task".into(),
-        status: MESSAGE_STATUS_PENDING,
-        created_at: StoreTime::now(),
-        ..Default::default()
-    };
-    env.store().create_message(&mut pending).unwrap();
-    let worker_rec = env.store().get_agent("worker").unwrap().unwrap();
-    let w = watcher::new_watcher(
-        Arc::clone(env.service()),
-        Arc::clone(env.ctx.store().unwrap()),
-        Duration::from_secs(60),
-        [watcher::with_logger(watcher::Logger::discard())],
-    );
-    w.process_agent(&Context::background(), &worker_rec);
-    flush_and_expect_ver(&env, &host_ver, &mut expected, 1, "watcher fail_message");
-
-    // 3. `held.rs` `send_now` and `deliver_typed` rollbacks publish `CHANGED_STATE`
+    // 1. `held.rs` `send_now` and `deliver_typed` rollbacks publish `CHANGED_STATE`
     //    when typing fails with a non-Unsubmitted/non-Handover error.
     struct FailPasteOps;
     impl agent_termd::Ops for FailPasteOps {
@@ -799,48 +772,6 @@ fn test_silent_write_sites_and_handoff_publish_changed_events() {
     let _ = order_sub.unsubscribe();
     expected = host_ver.wait_ver(expected + 2, WAIT);
     let _ = env.ctx.termd().unwrap().kill_session("rpc-cli-shelly");
-
-    // 5. `template_op` (`OP_TEMPLATE` start) publishes `CHANGED_STATE` after
-    //    writing `STATE_KEY_TEMPLATE`.
-    let tmpl_path = std::path::PathBuf::from(env.ctx.data_dir()).join("templates");
-    std::fs::create_dir_all(&tmpl_path).unwrap();
-    agent_fleet::templates::add(
-        env.ctx.data_dir(),
-        agent_fleet::templates::Template {
-            name: "tmpl-bot".into(),
-            backend: "shell".into(),
-            cwd: env.dir.path().to_string_lossy().into_owned(),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let mut tmpl_sub = bus.conn.subscribe(&subject_changed("local")).unwrap();
-    bus.conn.flush().unwrap();
-    agent_fleet::template_op::handle(
-        &Context::background(),
-        env.service(),
-        env.ctx.cfg(),
-        TemplateRequest {
-            action: TEMPLATE_START.into(),
-            template: "tmpl-bot".into(),
-            from: "lead".into(),
-        },
-        None,
-    )
-    .unwrap();
-    env.ctx
-        .bus_publisher()
-        .flush(Duration::from_secs(2))
-        .unwrap();
-    let (tctx, _) = Context::with_timeout(&Context::background(), WAIT);
-    let tmpl_msg = tmpl_sub
-        .next_msg_ctx(&tctx)
-        .expect("template CHANGED_STATE");
-    let tmpl_ev = decode_changed_event(&tmpl_msg).unwrap();
-    assert_eq!(tmpl_ev.what, CHANGED_STATE);
-    assert_eq!(tmpl_ev.id, "tmpl-bot");
-    let _ = tmpl_sub.unsubscribe();
-    let _ = env.ctx.termd().unwrap().kill_session("rpc-cli-tmpl-bot");
 
     let _ = expected;
     funnel.stop();
@@ -1477,7 +1408,7 @@ fn test_store_backstop_zero_bump_on_execute_ctx_read_command() {
     cli_ctx.set_termd(Arc::clone(env.ctx.termd().unwrap()));
     let (bus_dir, bus_host) = (bus.dir.path().to_path_buf(), bus.host.clone());
     cli_ctx.set_bus_connect(move || agent_bus::connect_local(&bus_dir, &bus_host));
-    super::root::execute_ctx(&mut cli_ctx, &["list".to_string()]).unwrap();
+    super::root::execute_ctx(&mut cli_ctx, &["fleet".to_string()]).unwrap();
 
     // Confirm `command_log` actually wrote a row AND woke the OS watcher.
     let count_after = env

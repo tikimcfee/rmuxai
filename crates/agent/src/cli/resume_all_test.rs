@@ -119,11 +119,11 @@ fn test_resume_all() {
             ..Default::default()
         },
     );
-    gone_agent(env, "aid", "", "aider", "", "", StatusReport::default());
+    gone_agent(env, "aid", "", "shell", "", "", StatusReport::default());
     gone_agent(env, "blank", "", "claude", "", "", StatusReport::default());
 
     let skips = [
-        "skipped aid: agent aid runs aider: resume continues claude and agy sessions",
+        "skipped aid: agent aid runs shell: resume continues claude and agy sessions",
         "skipped blank: no session to resume agent blank on: its CLI never named one (agent logs blank --terminal shows what it did)",
         "skipped quitter: ended (quit), on purpose, not by a reboot: agent resume quitter resumes it",
     ];

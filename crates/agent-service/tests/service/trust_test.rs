@@ -194,7 +194,7 @@ fn test_trust_prompt_waiting_then_approved() {
         .unwrap_err();
     assert!(
         err.to_string()
-            .contains("agent approve worker trusts the folder"),
+            .contains("agent respond worker approve trusts the folder"),
         "send at the trust prompt: err = {err:#}"
     );
 
@@ -799,7 +799,7 @@ fn test_agy_trust_prompt_after_a_turn_is_waiting_and_approve_answers_it() {
         .send(&bg(), "worker", "hello", SendOptions::default())
         .unwrap_err();
     assert!(
-        err.to_string().contains("agent approve worker"),
+        err.to_string().contains("agent respond worker approve"),
         "send at the trust prompt: err = {err:#}"
     );
     assert!(term.keys.lock().unwrap().is_empty(), "send typed into it");
@@ -992,7 +992,7 @@ fn test_agy_trust_prompt_while_processing_and_background_tasks_running() {
         )
         .unwrap_err();
     assert!(
-        err.to_string().contains("agent approve worker"),
+        err.to_string().contains("agent respond worker approve"),
         "send --now at processing+trust modal: {err:#}"
     );
     assert!(term.keys.lock().unwrap().is_empty());

@@ -175,7 +175,7 @@ is read-only to you, as to every dream.
   who or what runs (which agents hold which work, which build or version
   is installed or pinned, which units or services run, which host does
   what) is a lead, not a fact: check it against the system as it is now
-  (`agent list` and `agent fleet`, the repo's pin files and `git log`, the
+  (`agent fleet`, the repo's pin files and `git log`, the
   digest's current state) before you propose it. Never carry such a claim
   from a doc into memory on the doc's word alone. A doc that says what is
   no longer so is a finding to fix, not a source.

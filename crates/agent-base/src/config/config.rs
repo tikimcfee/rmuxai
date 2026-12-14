@@ -15,7 +15,7 @@ use crate::gostd::{filepath, os};
 /// in JSON is integer nanoseconds, as Go's `time.Duration`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Config {
-    /// The name of the backend to use (e.g., "claude", "aider").
+    /// The name of the backend to use (e.g., "claude", "agy").
     pub backend: String,
 
     /// The path to the SQLite database file.
@@ -74,14 +74,11 @@ pub struct Config {
     pub termd_binary: String,
     pub g3d_binary: String,
 
-    /// Fleet task & decision store settings (`"tasks": { "floors": { ... }, "checks": { ... } }`).
+    /// Fleet task store settings (`"tasks": { "checks": { ... }, "sources": { ... } }`).
     pub tasks: TasksConfig,
 
     /// `agent run` settings (`"run": { "slots": ..., "memory_high": ..., ... }`).
     pub run: RunConfig,
-
-    /// `agent manage` defaults (`"manage": { "stale_days": ..., "history": ..., "hosts": ..., "usage_budget": ..., "backup_keep": ... }`).
-    pub manage: ManageConfig,
 
     /// `agent spawn` defaults (`"spawn": { "effort": ..., "models": { "<backend>": "<model>" } }`).
     pub spawn: SpawnConfig,
@@ -93,10 +90,6 @@ pub struct Config {
     pub quiet: bool,
 }
 
-/// Built-in default for `manage.stale_days` (`14` days).
-pub const DEFAULT_MANAGE_STALE_DAYS: i64 = 14;
-/// Built-in default for `manage.history` (`200` commands).
-pub const DEFAULT_MANAGE_HISTORY: i64 = 200;
 /// Valid reasoning efforts accepted by `spawn.effort` (canonical list in `agent_wire`).
 pub const VALID_SPAWN_EFFORTS: &[&str] = agent_wire::SPAWN_EFFORTS;
 
@@ -148,68 +141,6 @@ impl RunConfig {
     /// Returns the configured slot count for `name`, if defined.
     pub fn slot_count(&self, name: &str) -> Option<usize> {
         self.slots.get(name).copied()
-    }
-}
-
-/// `agent manage` defaults (`Config.manage`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ManageConfig {
-    /// Default `--stale-days` for `agent manage view` (`0` disables staleness). Default `14`.
-    pub stale_days: i64,
-    /// Default `--history` command count for `agent manage view` (`0` = none). Default `200`.
-    pub history: i64,
-    /// Default host list for `agent manage view` (empty = local + all trusted peers).
-    pub hosts: Vec<String>,
-    /// Default `--usage-budget` duration string (`""` = unbounded locally).
-    pub usage_budget: String,
-    /// Default `--keep` retention count for `agent manage backup` (`0` = keep all).
-    pub backup_keep: i64,
-}
-
-impl Default for ManageConfig {
-    fn default() -> Self {
-        Self {
-            stale_days: DEFAULT_MANAGE_STALE_DAYS,
-            history: DEFAULT_MANAGE_HISTORY,
-            hosts: Vec::new(),
-            usage_budget: String::new(),
-            backup_keep: 0,
-        }
-    }
-}
-
-impl ManageConfig {
-    /// Validates every `manage.*` setting.
-    pub fn validate(&self) -> anyhow::Result<()> {
-        if self.stale_days < 0 {
-            anyhow::bail!("manage.stale_days: must be >= 0 (got {})", self.stale_days);
-        }
-        if self.history < 0 {
-            anyhow::bail!("manage.history: must be >= 0 (got {})", self.history);
-        }
-        if self.backup_keep < 0 {
-            anyhow::bail!(
-                "manage.backup_keep: must be >= 0 (got {})",
-                self.backup_keep
-            );
-        }
-        for h in &self.hosts {
-            validate_config_host("manage.hosts", h)?;
-        }
-        validate_config_duration("manage.usage_budget", &self.usage_budget)?;
-        Ok(())
-    }
-
-    /// Parses `usage_budget` into milliseconds (`0` when empty/zero).
-    pub fn usage_budget_ms(&self) -> anyhow::Result<i64> {
-        let Some(d) = parse_config_duration("manage.usage_budget", &self.usage_budget)? else {
-            return Ok(0);
-        };
-        if d.is_zero() {
-            Ok(0)
-        } else {
-            Ok(d.as_millis().max(1) as i64)
-        }
     }
 }
 
@@ -349,28 +280,7 @@ pub fn validate_config_memory_size(key: &str, s: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Validates a host token stored in `config.json` (mirrors `agent_bus::validate_host`).
-pub fn validate_config_host(key: &str, host: &str) -> anyhow::Result<()> {
-    let ok = !host.is_empty()
-        && host.len() <= 64
-        && host
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_alphanumeric())
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    if !ok {
-        anyhow::bail!(
-            "{key}: invalid host name {}: use 1 to 64 letters, digits, '-' and '_', starting with a letter or digit",
-            crate::gostd::strconv::quote(host)
-        );
-    }
-    Ok(())
-}
-
 /// Parses a non-negative Go duration string (empty = `None`), naming `key` on error.
-/// Shared by `manage.usage_budget` in `config.json` and `agent manage view --usage-budget`.
 pub fn parse_config_duration(key: &str, s: &str) -> anyhow::Result<Option<Duration>> {
     let trimmed = s.trim();
     if trimmed.is_empty() {
@@ -385,12 +295,6 @@ pub fn parse_config_duration(key: &str, s: &str) -> anyhow::Result<Option<Durati
     let d =
         crate::gostd::time::parse_duration(trimmed).map_err(|e| anyhow::anyhow!("{key}: {e}"))?;
     Ok(Some(d))
-}
-
-/// Validates a non-negative Go duration string stored in `config.json` (empty = unset).
-pub fn validate_config_duration(key: &str, s: &str) -> anyhow::Result<()> {
-    let _ = parse_config_duration(key, s)?;
-    Ok(())
 }
 
 /// Validates `spawn.effort` (empty = unset).
@@ -925,7 +829,6 @@ const FIELDS: &[&str] = &[
     "g3d_binary",
     "tasks",
     "run",
-    "manage",
     "spawn",
     "focus",
     "quiet",
@@ -1075,7 +978,6 @@ impl Config {
             },
             "tasks" => self.set_tasks_field(value, meta),
             "run" => self.set_run_field(value, meta),
-            "manage" => self.set_manage_field(value, meta),
             "spawn" => self.set_spawn_field(value, meta),
             "focus" => self.set_focus_field(value, meta),
             _ => Ok(()),
@@ -1265,122 +1167,6 @@ impl Config {
             }
         }
         self.run.validate()?;
-        Ok(())
-    }
-
-    fn set_manage_field(
-        &mut self,
-        value: &Value,
-        mut meta: Option<&mut ConfigMeta>,
-    ) -> anyhow::Result<()> {
-        let obj = match value {
-            Value::Null => return Ok(()),
-            Value::Object(o) => o,
-            _ => anyhow::bail!("manage: expected object (got {})", json_kind(value)),
-        };
-        for (k, v) in obj {
-            if equal_fold(k, "stale_days") {
-                match v {
-                    Value::Null => {}
-                    Value::Number(n) => {
-                        let Some(raw) = n.as_i64() else {
-                            anyhow::bail!("manage.stale_days: expected non-negative integer");
-                        };
-                        if raw < 0 {
-                            anyhow::bail!("manage.stale_days: must be >= 0 (got {raw})");
-                        }
-                        self.manage.stale_days = raw;
-                        if let Some(m) = meta.as_deref_mut() {
-                            m.set_keys.insert("manage.stale_days".to_string());
-                        }
-                    }
-                    _ => {
-                        anyhow::bail!("manage.stale_days: expected integer (got {})", json_kind(v))
-                    }
-                }
-            } else if equal_fold(k, "history") {
-                match v {
-                    Value::Null => {}
-                    Value::Number(n) => {
-                        let Some(raw) = n.as_i64() else {
-                            anyhow::bail!("manage.history: expected non-negative integer");
-                        };
-                        if raw < 0 {
-                            anyhow::bail!("manage.history: must be >= 0 (got {raw})");
-                        }
-                        self.manage.history = raw;
-                        if let Some(m) = meta.as_deref_mut() {
-                            m.set_keys.insert("manage.history".to_string());
-                        }
-                    }
-                    _ => anyhow::bail!("manage.history: expected integer (got {})", json_kind(v)),
-                }
-            } else if equal_fold(k, "hosts") {
-                match v {
-                    Value::Null => {}
-                    Value::Array(arr) => {
-                        let mut hosts = Vec::with_capacity(arr.len());
-                        for item in arr {
-                            let Value::String(s) = item else {
-                                anyhow::bail!(
-                                    "manage.hosts: expected array of strings (got element {})",
-                                    json_kind(item)
-                                );
-                            };
-                            let trimmed = s.trim();
-                            validate_config_host("manage.hosts", trimmed)?;
-                            hosts.push(trimmed.to_string());
-                        }
-                        self.manage.hosts = hosts;
-                        if let Some(m) = meta.as_deref_mut() {
-                            m.set_keys.insert("manage.hosts".to_string());
-                        }
-                    }
-                    _ => anyhow::bail!(
-                        "manage.hosts: expected array of strings (got {})",
-                        json_kind(v)
-                    ),
-                }
-            } else if equal_fold(k, "usage_budget") {
-                match v {
-                    Value::Null => {}
-                    Value::String(s) => {
-                        validate_config_duration("manage.usage_budget", s)?;
-                        self.manage.usage_budget = s.trim().to_string();
-                        if let Some(m) = meta.as_deref_mut() {
-                            m.set_keys.insert("manage.usage_budget".to_string());
-                        }
-                    }
-                    _ => anyhow::bail!(
-                        "manage.usage_budget: expected duration string (got {})",
-                        json_kind(v)
-                    ),
-                }
-            } else if equal_fold(k, "backup_keep") {
-                match v {
-                    Value::Null => {}
-                    Value::Number(n) => {
-                        let Some(raw) = n.as_i64() else {
-                            anyhow::bail!("manage.backup_keep: expected non-negative integer");
-                        };
-                        if raw < 0 {
-                            anyhow::bail!("manage.backup_keep: must be >= 0 (got {raw})");
-                        }
-                        self.manage.backup_keep = raw;
-                        if let Some(m) = meta.as_deref_mut() {
-                            m.set_keys.insert("manage.backup_keep".to_string());
-                        }
-                    }
-                    _ => anyhow::bail!(
-                        "manage.backup_keep: expected integer (got {})",
-                        json_kind(v)
-                    ),
-                }
-            } else if let Some(m) = meta.as_deref_mut() {
-                m.unknown_keys.push(format!("manage.{k}"));
-            }
-        }
-        self.manage.validate()?;
         Ok(())
     }
 
@@ -1579,8 +1365,7 @@ impl Config {
     /// Reports whether any config field affecting `OP_MANAGE` replies changed
     /// (including `spawn.*` defaults surfaced in `Slice::Roster`).
     pub fn manage_cache_affected(&self, other: &Config) -> bool {
-        self.manage != other.manage
-            || self.spawn != other.spawn
+        self.spawn != other.spawn
             || self.claude_projects_dir != other.claude_projects_dir
             || self.agy_brain_dir != other.agy_brain_dir
             || self.kimi_sessions_dir != other.kimi_sessions_dir
@@ -1833,11 +1618,6 @@ mod stage_text_tests {
         assert_eq!(defaults.run.memory_high, "");
         assert_eq!(defaults.run.memory_max, "");
         assert_eq!(defaults.run.memory_swap_max, "");
-        assert_eq!(defaults.manage.stale_days, 14);
-        assert_eq!(defaults.manage.history, 200);
-        assert!(defaults.manage.hosts.is_empty());
-        assert_eq!(defaults.manage.usage_budget, "");
-        assert_eq!(defaults.manage.backup_keep, 0);
         assert_eq!(defaults.spawn.effort, "");
         assert!(defaults.spawn.models.is_empty());
         assert_eq!(defaults.focus.for_bot, "");
@@ -1857,14 +1637,6 @@ mod stage_text_tests {
                     "no_limit_ok": true,
                     "slots": {"heavy": 2},
                     "unknown_run": true
-                },
-                "manage": {
-                    "stale_days": 7,
-                    "history": 50,
-                    "hosts": ["hub", "laptop"],
-                    "usage_budget": "1500ms",
-                    "backup_keep": 5,
-                    "unknown_manage": "x"
                 },
                 "spawn": {
                     "effort": "high",
@@ -1889,12 +1661,6 @@ mod stage_text_tests {
         assert_eq!(cfg.run.memory_max, "24G");
         assert_eq!(cfg.run.memory_swap_max, "0");
         assert_eq!(cfg.run.slot_count("heavy"), Some(2));
-        assert_eq!(cfg.manage.stale_days, 7);
-        assert_eq!(cfg.manage.history, 50);
-        assert_eq!(cfg.manage.hosts, vec!["hub", "laptop"]);
-        assert_eq!(cfg.manage.usage_budget, "1500ms");
-        assert_eq!(cfg.manage.usage_budget_ms().unwrap(), 1500);
-        assert_eq!(cfg.manage.backup_keep, 5);
         assert_eq!(cfg.spawn.effort, "high");
         assert_eq!(cfg.spawn.model_for("CLAUDE"), Some("opus"));
         assert_eq!(cfg.spawn.model_for("agy"), Some("gemini-3.8-flash-medium"));
@@ -1907,11 +1673,6 @@ mod stage_text_tests {
             "run.memory_max",
             "run.memory_swap_max",
             "run.slots.heavy",
-            "manage.stale_days",
-            "manage.history",
-            "manage.hosts",
-            "manage.usage_budget",
-            "manage.backup_keep",
             "spawn.effort",
             "spawn.models.claude",
             "focus.for_bot",
@@ -1929,7 +1690,6 @@ mod stage_text_tests {
             "run.protect_termd",
             "run.no_limit_ok",
             "run.unknown_run",
-            "manage.unknown_manage",
             "spawn.unknown_spawn",
             "focus.unknown_focus",
             "tasks.unknown_tasks",
@@ -1960,18 +1720,6 @@ mod stage_text_tests {
             (
                 r#"{"run":{"memory_high":"24G","memory_max":"16G"}}"#,
                 "run.memory_high",
-            ),
-            (r#"{"manage":{"stale_days":-1}}"#, "manage.stale_days"),
-            (r#"{"manage":{"history":-2}}"#, "manage.history"),
-            (r#"{"manage":{"backup_keep":-3}}"#, "manage.backup_keep"),
-            (r#"{"manage":{"hosts":["bad host"]}}"#, "manage.hosts"),
-            (
-                r#"{"manage":{"usage_budget":"-5s"}}"#,
-                "manage.usage_budget",
-            ),
-            (
-                r#"{"manage":{"usage_budget":"notadur"}}"#,
-                "manage.usage_budget",
             ),
             (r#"{"spawn":{"effort":"ultra"}}"#, "spawn.effort"),
             (
@@ -2009,7 +1757,6 @@ mod stage_text_tests {
             super::TaskCheckConfig::by_name("rmuxai-check"),
         );
         next.spawn.effort = "xhigh".into();
-        next.manage.stale_days = 30;
         let (merged, restart_req) = startup.merge_live_reload(next.clone());
         assert_eq!(merged.host, "hub-start");
         assert_eq!(merged.termd_namespace, "agents");
@@ -2017,7 +1764,6 @@ mod stage_text_tests {
         assert_eq!(merged.session_prefix, "agent-");
         assert!(merged.tasks.checks.is_empty());
         assert_eq!(merged.spawn.effort, "xhigh");
-        assert_eq!(merged.manage.stale_days, 30);
         for key in [
             "host",
             "termd_namespace",

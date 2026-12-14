@@ -243,7 +243,7 @@ pub fn agent_flags(agent: &FleetAgent, now: Time) -> Vec<String> {
 }
 
 /// Formats a diagnostic flag for a failed or interrupted turn-boundary restart,
-/// capping any error text to one compact line for `agent fleet` / `agent manage`.
+/// capping any error text to one compact line for `agent fleet` / `OP_MANAGE`.
 fn restart_flag(state: &str, generation: u64, error: &str) -> Option<String> {
     let label = match state {
         "failed" => "restart failed",
@@ -429,7 +429,7 @@ pub fn build_agent_tree(agents: Vec<FleetAgent>) -> Vec<FleetAgent> {
     roots
 }
 
-/// Renders a [`FleetView`] in plain `agent list` style, omitting empty sections.
+/// Renders a [`FleetView`] as a host-grouped agent tree, omitting empty sections.
 pub fn render(view: &FleetView) -> String {
     let mut out = String::new();
     for (idx, host) in view.hosts.iter().enumerate() {

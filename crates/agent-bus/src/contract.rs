@@ -15,8 +15,8 @@ pub use agent_wire::{
     AGENT_CHANGE_REMOVED, AGENT_CHANGE_SPAWNED, AgentChangeEvent, CHANGED_AGENTS, CHANGED_DATA,
     CHANGED_FLEET, CHANGED_FRICTION, CHANGED_HISTORY, CHANGED_JOBS, CHANGED_PRACTICE,
     CHANGED_RESTART, CHANGED_ROSTER, CHANGED_SESSIONS, CHANGED_STATE, CHANGED_STORE, CHANGED_TASKS,
-    CHANGED_USAGE, ChangedEvent, FleetAgent, FleetFinding, FleetFriction, FleetHandoff, FleetHost,
-    FleetJob, FleetLongSession, FleetReport, FleetRequest, FleetView, FocusEvent, LINE_MESSAGE,
+    CHANGED_USAGE, ChangedEvent, FleetAgent, FleetFriction, FleetHandoff, FleetHost, FleetJob,
+    FleetLongSession, FleetReport, FleetRequest, FleetView, FocusEvent, LINE_MESSAGE,
     MAX_TRANSCRIPT_SESSION_ID, MAX_TRANSCRIPT_SESSION_TOKEN, MESSAGE_DELIVERED, MESSAGE_HELD,
     MESSAGE_LINES_KEPT, MESSAGE_PREVIEW_CHARS, MESSAGE_TYPED, MESSAGE_UNSENT, MessageLine,
     OP_SPAWN, RPCResponse, SessionEvent, StatusEvent, TRANSCRIPT_OFFSET_NONE,
@@ -33,17 +33,14 @@ use crate::gotime::Time;
 pub const SUBJECT_ROOT: &str = "rmux";
 
 // RPC operations a bus serves. Each host's config allowlists which ones
-// remote callers may use; OP_KEYS, OP_SPAWN and OP_RESUME are off for remote
-// callers by default. Action/fleet op constants (`OP_RESPOND`, `OP_LOGS`,
-// `OP_RESUME`, `OP_FRICTION`, `OP_FLEET`, `OP_MANAGE`, `OP_STAGE`, `OP_TASKS`,
+// remote callers may use. Action/fleet op constants (`OP_RESPOND`, `OP_LOGS`,
+// `OP_RESUME`, `OP_FLEET`, `OP_MANAGE`, `OP_STAGE`, `OP_TASKS`,
 // `OP_CLEANUP`, `OP_REVIVE`, `OP_TRANSCRIPT`) live in `agent_wire::actions` and
 // are re-exported above.
-pub const OP_LIST: &str = "list";
 pub const OP_STATUS: &str = "status";
 pub const OP_CAPTURE: &str = "capture";
 pub const OP_SEND: &str = "send";
 pub const OP_KEYS: &str = "keys";
-pub const OP_TEMPLATE: &str = "template";
 /// A host's roster (`agent roster`): read-only.
 pub const OP_ROSTER: &str = "roster";
 /// An agent's state (`agent state get|list NAME@HOST`): read-only, values
@@ -60,9 +57,6 @@ pub const OP_INDEX: &str = "index";
 /// `rmux/<host>/serves/practice`) serve snapshot sync (`meta`, `bundle`).
 pub const OP_PRACTICE: &str = "practice";
 
-/// Liveliness capability suffix (`rmux/<host>/serves/roster-view`) declared
-/// by a host whose bus supports `Slice::Roster` on `OP_MANAGE`.
-pub const SERVES_ROSTER_VIEW: &str = "roster-view";
 /// Event-driven turn-boundary restart of a running or ended agent
 /// (`agent restart`): waits for turn end, optional handoff, graceful exit,
 /// optional practice apply, and revive with preserved launch spec.
@@ -81,18 +75,15 @@ pub const MAX_PRACTICE_BUNDLE_BYTES: usize = 4 << 20;
 
 /// Lists every RPC op a bus serves to local clients.
 pub const ALL_OPS: &[&str] = &[
-    OP_LIST,
     OP_STATUS,
     OP_CAPTURE,
     OP_SEND,
     OP_RESPOND,
     OP_KEYS,
     OP_SPAWN,
-    OP_FRICTION,
     OP_LOGS,
     OP_RESUME,
     OP_FLEET,
-    OP_TEMPLATE,
     OP_MANAGE,
     OP_ROSTER,
     OP_STAGE,
@@ -110,39 +101,6 @@ pub const ALL_OPS: &[&str] = &[
 /// Ops a bus serves to other hosts unless configured otherwise: every op.
 /// `--remote-ops` narrows the list.
 pub const DEFAULT_REMOTE_OPS: &[&str] = ALL_OPS;
-
-/// One bus op that earlier builds served and this build no longer accepts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct RetiredOp {
-    pub name: &'static str,
-    /// Date the op was retired from the bus contract (ISO-8601 `YYYY-MM-DD`),
-    /// when recorded.
-    #[serde(skip_serializing_if = "str::is_empty")]
-    pub retired_at: &'static str,
-    /// Replacement op, when another op took over its role.
-    #[serde(skip_serializing_if = "str::is_empty")]
-    pub replaced_by: &'static str,
-}
-
-/// Ops retired from the bus contract (single canonical list used by
-/// `agent bus ops`, settings migration, and `--remote-ops` validation).
-pub const RETIRED_OPS: &[RetiredOp] = &[
-    RetiredOp {
-        name: "screen",
-        retired_at: "2026-12-09",
-        replaced_by: OP_STREAM,
-    },
-    RetiredOp {
-        name: "input",
-        retired_at: "2026-12-09",
-        replaced_by: OP_STREAM,
-    },
-];
-
-/// Reports whether `op` is listed in [`RETIRED_OPS`].
-pub fn is_retired_op(op: &str) -> bool {
-    RETIRED_OPS.iter().any(|r| r.name == op)
-}
 
 static BINARY_PATH_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^/[A-Za-z0-9._+,@%=/-]*$").unwrap());
@@ -511,129 +469,6 @@ where
     Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListRequest {
-    /// Also send the host's newest message lines ([`ListResponse::messages`]).
-    /// A host that predates them ignores it and sends none.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub messages: bool,
-}
-
-/// Flags this host's `agent attach` accepts when forwarded over ssh
-/// ([`ListResponse::attach_flags`]).
-pub const ATTACH_FLAGS: &[&str] = &["--no-take", "--watch", "--force"];
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ListResponse {
-    #[serde(default, deserialize_with = "null_default")]
-    pub agents: Vec<AgentInfo>,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub agent_binary: String,
-    /// Flags this host's `agent attach` accepts (e.g. `["--no-take", "--watch",
-    /// "--force"]`); empty from a host whose `agent` predates them.
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub attach_flags: Vec<String>,
-    /// The host's newest message lines ([`MESSAGE_LINES_KEPT`]), oldest
-    /// first, when the request asked for them; `None` otherwise, and from a
-    /// host that predates them (unknown).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub messages: Option<Vec<MessageLine>>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AgentInfo {
-    #[serde(default, deserialize_with = "null_default")]
-    pub name: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub namespace: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub session: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub backend: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub model: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub spawned_by: String,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub adopted: bool,
-    #[serde(default)]
-    pub created_at: Time,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub status: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub end_reason: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub detail: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub session_id: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub cwd: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attached: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resumable: Option<bool>,
-    /// Practice revision the agent started on (0 if unset / pre-practice host).
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub practice_ver: u64,
-    /// True when the host's active practice revision is newer than the agent's.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub practice_stale: bool,
-    /// Installed CLI version recorded when this agent started.
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub cli_version: String,
-    /// True when the installed harness binary on this host differs from `cli_version`.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub cli_stale: bool,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusRequest {
     #[serde(default, deserialize_with = "null_default")]
@@ -713,10 +548,8 @@ pub struct CaptureRequest {
     pub agent: String,
     #[serde(default)]
     pub lines: i64,
-    #[serde(default)]
-    pub raw: bool,
-    /// Ask for the screen as cells (termd's grid capture). A host that can answers with
-    /// `CaptureResponse::grid` and leaves `output` empty; an older one ignores this.
+    /// Ask for the screen as cells (termd's grid capture); the serving host
+    /// answers with `CaptureResponse::grid` and leaves `output` empty.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub grid: bool,
 }
@@ -934,16 +767,14 @@ pub struct SpawnRequest {
         skip_serializing_if = "String::is_empty"
     )]
     pub model: String,
-    /// The CLI's --effort; a host that predates it ignores it, and its
-    /// SpawnResponse then says none.
+    /// The CLI's `--effort`.
     #[serde(
         default,
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub effort: String,
-    /// Fleet task ID to link the spawned agent to (`agent spawn --task-id`);
-    /// a host that predates it ignores it, and its SpawnResponse then says none.
+    /// Fleet task ID to link the spawned agent to (`agent spawn --task-id`).
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -956,7 +787,7 @@ pub struct SpawnRequest {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpawnTaskStatus {
-    /// No `--task-id` was requested, or the serving host predates this field.
+    /// No `--task-id` was requested.
     #[default]
     None,
     /// Task artifacts were registered on the task store.
@@ -1010,7 +841,7 @@ pub struct SpawnResponse {
     pub model: String,
     /// Where `model` came from on the target host: `"request"` (from
     /// `SpawnRequest.model`), `"config"` (from target host's `spawn.models`),
-    /// or `""` (backend default / older peer).
+    /// or `""` (backend default).
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -1025,7 +856,7 @@ pub struct SpawnResponse {
     pub effort: String,
     /// Where `effort` came from on the target host: `"request"` (from
     /// `SpawnRequest.effort`), `"config"` (from target host's `spawn.effort`),
-    /// or `""` (backend default / older peer).
+    /// or `""` (backend default).
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -1140,91 +971,13 @@ pub struct StateResponse {
     pub truncated: i64,
 }
 
-// `ResumeRequest`/`ResumeResponse`, `CleanupRequest`/`CleanupResponse`, and
-// `FrictionRequest`/`FrictionResponse` (+ `FrictionRef`/`FrictionEntry`/`FRICTION_*`)
+// `ResumeRequest`/`ResumeResponse` and `CleanupRequest`/`CleanupResponse`
 // live in `agent_wire::actions` and are re-exported at the top of this module.
 
 // Wire event types (`StatusEvent`, `AgentChangeEvent`, `SessionEvent`,
 // `ChangedEvent`, `FocusEvent`, `MessageLine`) and canonical fleet types
 // (`FleetRequest`, `FleetView`, `FleetHost`, `FleetAgent`, ...) live in
 // `agent-wire` and are re-exported at the top of this module.
-
-pub const TEMPLATE_LIST: &str = "list";
-pub const TEMPLATE_START: &str = "start";
-pub const TEMPLATE_RESUME: &str = "resume";
-
-pub const TEMPLATE_ACTIONS: &[&str] = &[TEMPLATE_LIST, TEMPLATE_START, TEMPLATE_RESUME];
-
-/// One template entry in `<data dir>/templates.json` and [`TemplateResponse`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Template {
-    #[serde(default, deserialize_with = "null_default")]
-    pub name: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub backend: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub model: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub effort: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub cwd: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub brief: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub problem: String,
-}
-
-/// Request payload for `OP_TEMPLATE` (`rmux/<host>/rpc/template/<caller>`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TemplateRequest {
-    #[serde(default, deserialize_with = "null_default")]
-    pub action: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub template: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub from: String,
-}
-
-/// Response payload for `OP_TEMPLATE`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TemplateResponse {
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub templates: Vec<Template>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub agent: Option<AgentInfo>,
-}
 
 // `StageRequest`, `StageDisplay`, `StagedTerminalInfo`, `StagedInfo`, `StageResponse`,
 // and `STAGE_*` live in `agent_wire::actions` and are re-exported at the top of this module.
@@ -1290,9 +1043,7 @@ pub enum PracticeAction {
         expected_ver: u64,
     },
     /// Return the host's practice status (`agent practice status --host`):
-    /// active and applied versions, harnesses, repo overlays, stale agents.
-    /// Read-only. A host whose `agent` predates it fails to decode the request
-    /// and answers with that error.
+    /// active and applied versions, harnesses, and stale agents. Read-only.
     Status,
 }
 
@@ -1750,7 +1501,6 @@ mod task_contract_tests {
                 TaskRequest::new(TaskAction::Done(TaskDoneRequest {
                     id: "hub-t14".into(),
                     note: "cleanup complete".into(),
-                    force_reason: String::new(),
                     ..Default::default()
                 })),
             ),
@@ -1864,22 +1614,13 @@ mod task_contract_tests {
             assert_eq!(back, req, "round-trip for {expected_action}");
         }
 
-        // Minimal wire JSON with omitted optional fields decodes cleanly. A
-        // request without `schema` is from a client that predates schema v3.
-        let pre_v3 = |action| TaskRequest {
-            schema: 0,
-            ..TaskRequest::new(action)
-        };
+        // Minimal wire JSON with omitted optional fields decodes cleanly.
         let min_info: TaskRequest = serde_json::from_str(r#"{"action":"info"}"#).unwrap();
-        assert_eq!(min_info, pre_v3(TaskAction::Info));
+        assert_eq!(min_info, TaskRequest::new(TaskAction::Info));
         let min_list: TaskRequest = serde_json::from_str(r#"{"action":"list"}"#).unwrap();
         assert_eq!(
             min_list,
-            pre_v3(TaskAction::List(TaskListRequest::default()))
-        );
-        assert_eq!(
-            TaskRequest::new(TaskAction::Info).schema,
-            TASK_CLIENT_SCHEMA
+            TaskRequest::new(TaskAction::List(TaskListRequest::default()))
         );
     }
 
@@ -1942,9 +1683,7 @@ mod task_contract_tests {
         let replies = vec![
             TaskReply::Info(TaskStoreInfo {
                 store_host: "hub".into(),
-                schema_version: TASK_SCHEMA_VERSION,
                 prefixes: vec!["hub".into()],
-                features: vec![],
             }),
             TaskReply::Where(TaskWhereReply {
                 id: "hub-t12".into(),
@@ -1993,110 +1732,6 @@ mod task_contract_tests {
             serde_json::from_str::<TaskExportRecord>(&rec_json).unwrap(),
             export_rec
         );
-    }
-
-    #[test]
-    fn v1_wire_aliases_decode_and_emit_v2_neutral_names() {
-        let sha = "60c8777e00000000000000000000000000000000";
-
-        // 1. Old TaskUpdateRequest with `repo`, `git_ref` (v1 fields), `land_check` (v1 fields),
-        //    and `branch` / `worktree` artifact kinds decodes cleanly and re-emits ONLY v2 names.
-        let v1_update = format!(
-            r#"{{
-                "action": "update",
-                "id": "hub-t1",
-                "repo": "rmuxai",
-                "git_ref": {{
-                    "repo": "rmuxai",
-                    "branch": "feat-x",
-                    "commit_sha": "{sha}",
-                    "subject": "old wire",
-                    "pushed_origin": true,
-                    "origin_url": "github.com/org/rmuxai"
-                }},
-                "land_check": {{
-                    "default_ref": "origin/main",
-                    "default_tip_sha": "{sha}"
-                }},
-                "add_artifacts": [
-                    {{"kind": "branch", "host": "hub", "ref_value": "feat-x"}},
-                    {{"kind": "worktree", "host": "hub", "ref_value": "/var/tmp/wt"}}
-                ]
-            }}"#
-        );
-        let req: TaskRequest = serde_json::from_str(&v1_update).unwrap();
-        let TaskAction::Update(u) = &req.action else {
-            panic!("expected update");
-        };
-        assert_eq!(u.source.as_deref(), Some("rmuxai"));
-        let sr = u.source_ref.as_ref().unwrap();
-        assert_eq!(sr.source, "rmuxai");
-        assert_eq!(sr.line, "feat-x");
-        assert_eq!(sr.revision, sha);
-        assert!(sr.published);
-        assert_eq!(sr.source_url, "github.com/org/rmuxai");
-        let lc = u.land_check.as_ref().unwrap();
-        assert_eq!(lc.published_line, "origin/main");
-        assert_eq!(lc.published_tip, sha);
-        assert_eq!(u.add_artifacts[0].kind, TaskArtifactKind::Line);
-        assert_eq!(u.add_artifacts[1].kind, TaskArtifactKind::Checkout);
-
-        let re_encoded = serde_json::to_string(&req).unwrap();
-        for old_key in [
-            "\"repo\"",
-            "\"branch\"",
-            "\"worktree\"",
-            "\"commit_sha\"",
-            "\"pushed_origin\"",
-            "\"origin_url\"",
-            "\"git_ref\"",
-            "\"default_ref\"",
-            "\"default_tip_sha\"",
-        ] {
-            assert!(
-                !re_encoded.contains(old_key),
-                "re-encoded JSON must not emit legacy key {old_key}: {re_encoded}"
-            );
-        }
-        for new_key in [
-            "\"source\"",
-            "\"line\"",
-            "\"checkout\"",
-            "\"revision\"",
-            "\"published\"",
-            "\"source_url\"",
-            "\"source_ref\"",
-            "\"published_line\"",
-            "\"published_tip\"",
-        ] {
-            assert!(
-                re_encoded.contains(new_key),
-                "re-encoded JSON missing new key {new_key}: {re_encoded}"
-            );
-        }
-
-        // 2. Old TaskRef, TaskItem, TaskInstall, TaskRecordInstallRequest decode & re-emit v2.
-        let v1_item: TaskItem =
-            serde_json::from_str(r#"{"id":"hub-t1","title":"T","repo":"rmuxai"}"#).unwrap();
-        assert_eq!(v1_item.source, "rmuxai");
-        let item_out = serde_json::to_string(&v1_item).unwrap();
-        assert!(item_out.contains(r#""source":"rmuxai""#));
-        assert!(!item_out.contains(r#""repo""#));
-
-        let v1_inst: TaskInstall = serde_json::from_str(&format!(
-            r#"{{"item_id":"hub-t1","host":"laptop","build_commit":"{sha}","source":"fleet_build"}}"#
-        ))
-        .unwrap();
-        assert_eq!(v1_inst.build_revision, sha);
-        let inst_out = serde_json::to_string(&v1_inst).unwrap();
-        assert!(inst_out.contains(r#""build_revision""#));
-        assert!(!inst_out.contains(r#""build_commit""#));
-
-        let v1_rec_inst: TaskRecordInstallRequest = serde_json::from_str(&format!(
-            r#"{{"item_id":"hub-t1","host":"laptop","build_commit":"{sha}","source":"manual"}}"#
-        ))
-        .unwrap();
-        assert_eq!(v1_rec_inst.build_revision, sha);
     }
 
     #[test]

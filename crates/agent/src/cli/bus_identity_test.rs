@@ -325,7 +325,7 @@ fn bus_trust_renames() {
         host: "local".into(),
         client_url: "unixsock-stream/bus.sock".into(),
         listen: "0.0.0.0:7422".into(),
-        remote_ops: vec!["list".into(), "status".into()],
+        remote_ops: vec!["fleet".into(), "status".into()],
         ..Default::default()
     }) else {
         return;
@@ -336,7 +336,7 @@ fn bus_trust_renames() {
         r#"Trusted "new-mac" as old-mac renamed"#,
         "the spawned_by of 1 agent",
         "its ssh destination (me@mac.lan)",
-        "Restarted the bus (--listen 0.0.0.0:7422 --remote-ops list,status)",
+        "Restarted the bus (--listen 0.0.0.0:7422 --remote-ops fleet,status)",
     ] {
         assert!(out.contains(want), "output lacks {want:?}:\n{out}");
     }
@@ -379,7 +379,7 @@ fn bus_untrust() {
     let Some(()) = b.running_bus(BusInfo {
         host: "local".into(),
         client_url: "unixsock-stream/bus.sock".into(),
-        remote_ops: vec!["list".into()],
+        remote_ops: vec!["fleet".into()],
         ..Default::default()
     }) else {
         return;
@@ -410,7 +410,7 @@ fn bus_untrust() {
     run_bus_untrust(b.ctx(), &untrust_args("leaf", false)).unwrap();
     let restarts = b.restarts();
     assert!(
-        restarts.len() == 1 && restarts[0].remote_ops == ["list"],
+        restarts.len() == 1 && restarts[0].remote_ops == ["fleet"],
         "restarts = {restarts:?}"
     );
 }
@@ -426,13 +426,13 @@ fn bus_restart_settings() {
         client_url: "unixsock-stream/bus.sock".into(),
         leaf_addr: "0.0.0.0:7422".into(),
         listen: "0.0.0.0:7422".into(),
-        remote_ops: vec!["list".into(), "send".into()],
+        remote_ops: vec!["fleet".into(), "send".into()],
         ..Default::default()
     }) else {
         return;
     };
     run_bus_restart(b.ctx(), &restart_args()).unwrap();
-    let want = "--listen 0.0.0.0:7422 --remote-ops list,send";
+    let want = "--listen 0.0.0.0:7422 --remote-ops fleet,send";
     let restarts = b.restarts();
     assert!(
         restarts.len() == 1 && restarts[0].to_string() == want,
@@ -454,7 +454,7 @@ fn bus_restart_flags_and_saved() {
         host: "local".into(),
         client_url: "unixsock-stream/bus.sock".into(),
         listen: "0.0.0.0:7422".into(),
-        remote_ops: vec!["list".into(), "send".into()],
+        remote_ops: vec!["fleet".into(), "send".into()],
         ..Default::default()
     }) else {
         return;
@@ -463,14 +463,14 @@ fn bus_restart_flags_and_saved() {
     let saved = load_bus_settings(b.ctx()).unwrap().expect("saved settings");
     assert_eq!(
         saved.to_string(),
-        "--listen 0.0.0.0:7422 --remote-ops list,send"
+        "--listen 0.0.0.0:7422 --remote-ops fleet,send"
     );
 
     let ops_given = |f: &str| f == "remote-ops";
     let mut args = restart_args();
-    args.remote_ops = vec!["list".into(), "send".into(), "resume".into()];
+    args.remote_ops = vec!["fleet".into(), "send".into(), "resume".into()];
     bus_restart(b.ctx(), &args, &ops_given).unwrap();
-    let want = "--listen 0.0.0.0:7422 --remote-ops list,send,resume";
+    let want = "--listen 0.0.0.0:7422 --remote-ops fleet,send,resume";
     let restarts = b.restarts();
     assert_eq!(
         restarts.last().unwrap().to_string(),
@@ -488,10 +488,10 @@ fn bus_restart_flags_and_saved() {
     );
 
     let n = b.restarts().len();
-    args.remote_ops = vec!["list".into(), "sned".into()];
+    args.remote_ops = vec!["fleet".into(), "sned".into()];
     let e = err_text(bus_restart(b.ctx(), &args, &ops_given));
     assert!(
-        e.contains(r#"unknown op "sned" in --remote-ops: the ops are list, status"#),
+        e.contains(r#"unknown op "sned" in --remote-ops: the ops are status, capture"#),
         "restart with a typo: {e}"
     );
     assert_eq!(
@@ -509,11 +509,9 @@ fn bus_start_settings() {
     let ctx = b.ctx();
     let mut args = BusStartArgs {
         listen: String::new(),
-        remote_ops: [
-            "list", "status", "capture", "send", "respond", "friction", "logs",
-        ]
-        .map(String::from)
-        .to_vec(),
+        remote_ops: ["status", "capture", "send", "respond", "logs"]
+            .map(String::from)
+            .to_vec(),
         task_store: String::new(),
         non_agent_namespaces: String::new(),
         args: Vec::new(),
@@ -523,7 +521,7 @@ fn bus_start_settings() {
     assert_eq!(
         (s.to_string(), from.as_str()),
         (
-            "--remote-ops list,status,capture,send,respond,friction,logs".to_string(),
+            "--remote-ops status,capture,send,respond,logs".to_string(),
             ""
         ),
         "no saved settings: want the defaults"
@@ -533,7 +531,7 @@ fn bus_start_settings() {
         ctx,
         &BusSettings {
             listen: "0.0.0.0:7422".into(),
-            remote_ops: vec!["list".into(), "resume".into()],
+            remote_ops: vec!["fleet".into(), "resume".into()],
             task_store: None,
             non_agent_namespaces: None,
         },
@@ -542,7 +540,7 @@ fn bus_start_settings() {
     let (s, from) = start_settings(ctx, &args, &none).unwrap();
     assert_eq!(
         s.to_string(),
-        "--listen 0.0.0.0:7422 --remote-ops list,resume"
+        "--listen 0.0.0.0:7422 --remote-ops fleet,resume"
     );
     assert_eq!(from, "; saved settings");
 
@@ -550,18 +548,9 @@ fn bus_start_settings() {
     let (s, from) = start_settings(ctx, &args, &|f| f == "listen").unwrap();
     assert_eq!(
         s.to_string(),
-        "--listen 0.0.0.0:7499 --remote-ops list,resume"
+        "--listen 0.0.0.0:7499 --remote-ops fleet,resume"
     );
     assert!(from.contains("with the flags given"), "{from}");
-
-    // Settings saved by an agent that still had --client-port: the field is ignored.
-    std::fs::write(
-        bus_settings_path(ctx),
-        r#"{"listen": "0.0.0.0:7422", "client_port": 7420, "remote_ops": ["list"]}"#,
-    )
-    .unwrap();
-    let (s, _) = start_settings(ctx, &args, &none).unwrap();
-    assert_eq!(s.to_string(), "--listen 0.0.0.0:7422 --remote-ops list");
 
     std::fs::write(bus_settings_path(ctx), "{not json").unwrap();
     let e = err_text(start_settings(ctx, &args, &none));
@@ -572,7 +561,7 @@ fn bus_start_settings() {
         ctx,
         &BusSettings {
             listen: String::new(),
-            remote_ops: vec!["list".into()],
+            remote_ops: vec!["fleet".into()],
             task_store: None,
             non_agent_namespaces: None,
         },
@@ -580,7 +569,7 @@ fn bus_start_settings() {
     .unwrap();
     assert_eq!(
         std::fs::read_to_string(bus_settings_path(ctx)).unwrap(),
-        "{\n  \"remote_ops\": [\n    \"list\"\n  ]\n}\n"
+        "{\n  \"remote_ops\": [\n    \"fleet\"\n  ]\n}\n"
     );
 }
 
@@ -609,15 +598,13 @@ fn bus_start_keeps_saved_ops_without_the_new_defaults() {
     assert_eq!(
         (s.to_string(), from.as_str()),
         (
-            "--remote-ops list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript".to_string(),
+            "--remote-ops status,capture,send,respond,keys,spawn,logs,resume,fleet,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript".to_string(),
             ""
         ),
         "nothing saved: the new defaults (retired ops filtered out)"
     );
 
-    let old = [
-        "list", "status", "capture", "send", "respond", "friction", "logs",
-    ];
+    let old = ["status", "capture", "send", "respond", "logs"];
     save_bus_settings(
         ctx,
         &BusSettings {
@@ -632,7 +619,7 @@ fn bus_start_keeps_saved_ops_without_the_new_defaults() {
     assert_eq!(
         (s.to_string(), from.as_str()),
         (
-            "--remote-ops list,status,capture,send,respond,friction,logs".to_string(),
+            "--remote-ops status,capture,send,respond,logs".to_string(),
             "; saved settings"
         ),
         "a saved list is used as saved"
@@ -640,7 +627,7 @@ fn bus_start_keeps_saved_ops_without_the_new_defaults() {
     let (s, _) = start_settings(ctx, &args, &|f| f == "remote-ops").unwrap();
     assert!(
         s.to_string().ends_with(
-            ",logs,resume,fleet,template,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript"
+            ",logs,resume,fleet,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript"
         ),
         "--remote-ops given: {s}"
     );
@@ -657,7 +644,7 @@ fn restart_bus_keeps_session() {
     let Some(()) = b.running_bus(BusInfo {
         host: "local".into(),
         client_url: "unixsock-stream/bus.sock".into(),
-        remote_ops: vec!["list".into()],
+        remote_ops: vec!["fleet".into()],
         ..Default::default()
     }) else {
         return;
@@ -679,7 +666,7 @@ fn restart_bus_keeps_session() {
 
     let s = BusSettings {
         listen: String::new(),
-        remote_ops: vec!["list".into(), "resume".into()],
+        remote_ops: vec!["fleet".into(), "resume".into()],
         task_store: None,
         non_agent_namespaces: None,
     };
@@ -693,7 +680,7 @@ fn restart_bus_keeps_session() {
         after.pid, before.pid,
         "restart kept the old shell; want a fresh one"
     );
-    let want = "bus run --remote-ops list,resume";
+    let want = "bus run --remote-ops fleet,resume";
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let out = termd.capture(&session, 20).unwrap_or_default();
@@ -732,7 +719,7 @@ fn task_store_role_persists_across_settings_restart_and_saved() {
     // 1. start_settings saves explicit --task-store on (leaf) and reloads it.
     let mut args = BusStartArgs {
         listen: String::new(),
-        remote_ops: vec!["list".into(), "tasks".into()],
+        remote_ops: vec!["fleet".into(), "tasks".into()],
         task_store: "on".into(),
         non_agent_namespaces: String::new(),
         args: Vec::new(),
@@ -740,7 +727,7 @@ fn task_store_role_persists_across_settings_restart_and_saved() {
     let (s, _) = start_settings(ctx, &args, &|f| f == "task-store").unwrap();
     assert_eq!(s.task_store, Some(true));
     assert!(s.effective_task_store());
-    assert_eq!(s.to_string(), "--remote-ops list,tasks --task-store on");
+    assert_eq!(s.to_string(), "--remote-ops fleet,tasks --task-store on");
     save_bus_settings(ctx, &s).unwrap();
 
     // Subsequent start with no flags keeps saved task_store: Some(true).
@@ -764,7 +751,7 @@ fn task_store_role_persists_across_settings_restart_and_saved() {
     // and an explicit `--task-store off` overrides the saved setting.
     let run_args = BusRunArgs {
         listen: String::new(),
-        remote_ops: vec!["list".into()],
+        remote_ops: vec!["fleet".into()],
         task_store: String::new(),
         non_agent_namespaces: String::new(),
         saved: true,
@@ -814,7 +801,7 @@ fn task_store_role_persists_across_settings_restart_and_saved() {
         client_url: "unixsock-stream/bus.sock".into(),
         listen: "0.0.0.0:7422".into(),
         leaf_addr: "0.0.0.0:7422".into(),
-        remote_ops: vec!["list".into(), "tasks".into()],
+        remote_ops: vec!["fleet".into(), "tasks".into()],
         task_store: true,
         task_store_setting: Some(true),
         ..Default::default()
@@ -848,7 +835,7 @@ fn task_store_missing_op_warns_on_start_and_restart() {
         client_url: "unixsock-stream/bus.sock".into(),
         listen: "0.0.0.0:7422".into(),
         leaf_addr: "0.0.0.0:7422".into(),
-        remote_ops: vec!["list".into(), "send".into()],
+        remote_ops: vec!["fleet".into(), "send".into()],
         task_store: false,
         task_store_setting: None,
         ..Default::default()
@@ -861,7 +848,7 @@ fn task_store_missing_op_warns_on_start_and_restart() {
         b.ctx(),
         &BusSettings {
             listen: "0.0.0.0:7422".into(),
-            remote_ops: vec!["list".into(), "send".into()],
+            remote_ops: vec!["fleet".into(), "send".into()],
             task_store: None,
             non_agent_namespaces: None,
         },
@@ -885,7 +872,7 @@ fn task_store_missing_op_warns_on_start_and_restart() {
     assert_eq!(start_lines.len(), 1, "expected 1 stderr line:\n{start_err}");
     assert!(
         start_lines[0].contains("off (tasks not in --remote-ops)")
-            && start_lines[0].contains("agent bus restart --remote-ops list,send,tasks"),
+            && start_lines[0].contains("agent bus restart --remote-ops fleet,send,tasks"),
         "unexpected bus start warning: {}",
         start_lines[0]
     );
@@ -907,7 +894,7 @@ fn task_store_missing_op_warns_on_start_and_restart() {
     // Leaf with explicit `--task-store on` and `remote_ops` lacking `tasks` also warns.
     let leaf_on_args = BusStartArgs {
         listen: String::new(),
-        remote_ops: vec!["list".into(), "send".into()],
+        remote_ops: vec!["fleet".into(), "send".into()],
         task_store: "on".into(),
         non_agent_namespaces: String::new(),
         args: Vec::new(),
@@ -927,14 +914,14 @@ fn task_store_missing_op_warns_on_start_and_restart() {
         "expected 1 stderr line:\n{leaf_on_err}"
     );
     assert!(
-        leaf_on_err.contains("agent bus restart --remote-ops list,send,tasks"),
+        leaf_on_err.contains("agent bus restart --remote-ops fleet,send,tasks"),
         "unexpected leaf --task-store on warning:\n{leaf_on_err}"
     );
 
     // Leaf without the role does not warn even when `tasks` is not in `--remote-ops`.
     let leaf_off_args = BusStartArgs {
         listen: String::new(),
-        remote_ops: vec!["list".into(), "send".into()],
+        remote_ops: vec!["fleet".into(), "send".into()],
         task_store: "off".into(),
         non_agent_namespaces: String::new(),
         args: Vec::new(),
@@ -965,14 +952,14 @@ fn task_store_missing_op_warns_on_start_and_restart() {
     );
     assert!(
         restart_lines[0].contains("off (tasks not in --remote-ops)")
-            && restart_lines[0].contains("agent bus restart --remote-ops list,send,tasks"),
+            && restart_lines[0].contains("agent bus restart --remote-ops fleet,send,tasks"),
         "unexpected bus restart warning: {}",
         restart_lines[0]
     );
 
     // Restarting with `tasks` included (or `--task-store off`) produces no warning.
     let mut fixed = restart_args();
-    fixed.remote_ops = vec!["list".into(), "send".into(), "tasks".into()];
+    fixed.remote_ops = vec!["fleet".into(), "send".into(), "tasks".into()];
     b.env.take_err();
     bus_restart(b.ctx(), &fixed, &|f| f == "remote-ops").unwrap();
     assert!(
@@ -1003,7 +990,7 @@ fn non_agent_namespaces_persists_across_settings_restart_and_saved() {
     // 1. Default is on (`None`), omitted from settings.json and flag formatting.
     let mut args = BusStartArgs {
         listen: String::new(),
-        remote_ops: vec!["list".into(), "stream".into()],
+        remote_ops: vec!["fleet".into(), "stream".into()],
         task_store: String::new(),
         non_agent_namespaces: String::new(),
         args: Vec::new(),
@@ -1040,7 +1027,7 @@ fn non_agent_namespaces_persists_across_settings_restart_and_saved() {
 
     let run_args = BusRunArgs {
         listen: String::new(),
-        remote_ops: vec!["list".into()],
+        remote_ops: vec!["fleet".into()],
         task_store: String::new(),
         non_agent_namespaces: String::new(),
         saved: true,
@@ -1088,7 +1075,7 @@ fn non_agent_namespaces_persists_across_settings_restart_and_saved() {
     let Some(()) = b.running_bus(BusInfo {
         host: "local".into(),
         client_url: "unixsock-stream/bus.sock".into(),
-        remote_ops: vec!["list".into(), "stream".into()],
+        remote_ops: vec!["fleet".into(), "stream".into()],
         non_agent_namespaces: false,
         non_agent_namespaces_setting: Some(false),
         ..Default::default()
@@ -1116,178 +1103,6 @@ fn non_agent_namespaces_persists_across_settings_restart_and_saved() {
     assert_eq!(saved.non_agent_namespaces, Some(true));
 }
 
-// Saved bus/settings.json and pre-migration running buses that list retired ops
-// (`screen`, `input`) migrate cleanly: stripped on read with one stderr notice
-// naming them, saved file rewritten once (never again on subsequent reads).
-#[test]
-fn retired_ops_in_saved_settings_and_running_bus_are_migrated_once() {
-    use std::os::unix::fs::MetadataExt;
-
-    use crate::cli::bus::{BusRunArgs, bus_start, run_settings};
-
-    let mut b = BusEnv::new(TestEnv::new());
-    let none = |_: &str| false;
-    let settings_path = bus_settings_path(b.ctx());
-
-    // 1. Old bus/settings.json containing both retired ops ("screen", "input"):
-    //    `start_settings` strips them, prints one stderr notice naming both,
-    //    and rewrites bus/settings.json once.
-    std::fs::write(
-        &settings_path,
-        r#"{
-  "listen": "0.0.0.0:7422",
-  "remote_ops": [
-    "list",
-    "status",
-    "screen",
-    "input",
-    "stream"
-  ],
-  "task_store": false,
-  "non_agent_namespaces": false
-}
-"#,
-    )
-    .unwrap();
-    let start_args = BusStartArgs {
-        listen: String::new(),
-        remote_ops: vec!["list".into()],
-        task_store: String::new(),
-        non_agent_namespaces: String::new(),
-        args: Vec::new(),
-    };
-    b.env.take_err();
-    let (s, from) = start_settings(b.ctx(), &start_args, &none).unwrap();
-    assert_eq!(from, "; saved settings");
-    assert_eq!(s.listen, "0.0.0.0:7422");
-    assert_eq!(s.remote_ops, vec!["list", "status", "stream"]);
-    assert_eq!(s.task_store, Some(false));
-    assert_eq!(s.non_agent_namespaces, Some(false));
-    let err1 = b.env.take_err();
-    let lines1: Vec<&str> = err1.lines().collect();
-    assert_eq!(lines1.len(), 1, "expected 1 stderr notice:\n{err1}");
-    assert!(
-        lines1[0].contains("screen") && lines1[0].contains("input"),
-        "notice must name both retired ops: {}",
-        lines1[0]
-    );
-    let rewritten = std::fs::read_to_string(&settings_path).unwrap();
-    assert!(
-        !rewritten.contains("\"screen\"") && !rewritten.contains("\"input\""),
-        "rewritten settings still contain retired ops:\n{rewritten}"
-    );
-    let ino_after_first = std::fs::metadata(&settings_path).unwrap().ino();
-
-    // Second read (`bus run --saved` and `load_bus_settings`): zero stderr
-    // notices and no second rewrite (atomic rename would allocate a new inode).
-    let run_args = BusRunArgs {
-        listen: String::new(),
-        remote_ops: vec!["list".into()],
-        task_store: String::new(),
-        non_agent_namespaces: String::new(),
-        saved: true,
-        args: Vec::new(),
-    };
-    let from_saved = run_settings(b.ctx(), &run_args, &none).unwrap();
-    assert_eq!(from_saved.remote_ops, vec!["list", "status", "stream"]);
-    assert!(
-        b.env.take_err().is_empty(),
-        "second read of migrated settings must not emit another notice"
-    );
-    assert_eq!(
-        std::fs::metadata(&settings_path).unwrap().ino(),
-        ino_after_first,
-        "already-clean settings file must not be rewritten again"
-    );
-
-    // 2. Single retired op + duplicate retired op: deduplicated notice, rewritten once.
-    std::fs::write(
-        &settings_path,
-        r#"{"remote_ops": ["list", "screen", "screen", "stream"]}"#,
-    )
-    .unwrap();
-    b.env.take_err();
-    let loaded = load_bus_settings(b.ctx()).unwrap().unwrap();
-    assert_eq!(loaded.remote_ops, vec!["list", "stream"]);
-    let err2 = b.env.take_err();
-    assert_eq!(err2.lines().count(), 1, "{err2}");
-    assert!(
-        err2.contains("remote op screen ") && !err2.contains("input"),
-        "expected singular deduplicated notice:\n{err2}"
-    );
-
-    // 3. `bus start` with an old settings file succeeds, strips retired ops, and
-    //    emits one stderr notice naming them.
-    let Some(()) = b.running_bus(BusInfo {
-        host: "local".into(),
-        client_url: "unixsock-stream/bus.sock".into(),
-        remote_ops: vec!["list".into(), "status".into(), "stream".into()],
-        ..Default::default()
-    }) else {
-        return;
-    };
-    std::fs::write(
-        &settings_path,
-        r#"{"remote_ops": ["list", "screen", "input", "stream"]}"#,
-    )
-    .unwrap();
-    let started = std::cell::RefCell::new(Vec::new());
-    b.env.take_err();
-    bus_start(b.ctx(), &start_args, &none, &|_, s| {
-        started.borrow_mut().push(s.clone());
-        Ok(())
-    })
-    .unwrap();
-    let started = started.into_inner();
-    assert_eq!(started.len(), 1);
-    assert_eq!(started[0].remote_ops, vec!["list", "stream"]);
-    let start_err = b.env.take_err();
-    assert_eq!(start_err.lines().count(), 1, "{start_err}");
-    assert!(
-        start_err.contains("screen") && start_err.contains("input"),
-        "{start_err}"
-    );
-
-    // 4. `bus restart` against an older running bus that still advertises
-    //    `screen` and `input` strips them with one stderr notice, restarts
-    //    cleanly, and saves clean bus/settings.json.
-    let mut b2 = BusEnv::new(TestEnv::new());
-    let Some(()) = b2.running_bus(BusInfo {
-        host: "local".into(),
-        client_url: "unixsock-stream/bus.sock".into(),
-        remote_ops: vec![
-            "list".into(),
-            "status".into(),
-            "screen".into(),
-            "input".into(),
-            "stream".into(),
-        ],
-        ..Default::default()
-    }) else {
-        return;
-    };
-    b2.env.take_err();
-    run_bus_restart(b2.ctx(), &restart_args()).unwrap();
-    let restart_err = b2.env.take_err();
-    assert_eq!(restart_err.lines().count(), 1, "{restart_err}");
-    assert!(
-        restart_err.contains("screen") && restart_err.contains("input"),
-        "{restart_err}"
-    );
-    let restarted = b2.restarts();
-    assert_eq!(restarted.len(), 1);
-    assert_eq!(restarted[0].remote_ops, vec!["list", "status", "stream"]);
-    let saved_after_restart = load_bus_settings(b2.ctx()).unwrap().unwrap();
-    assert_eq!(
-        saved_after_restart.remote_ops,
-        vec!["list", "status", "stream"]
-    );
-    assert!(
-        b2.env.take_err().is_empty(),
-        "saved settings after restart must already be clean"
-    );
-}
-
 // A saved bus/settings.json containing only retired ops (`screen`, `input`)
 // strips down to `[]`, formats as `--remote-ops ""`, builds a `bus run
 // --remote-ops ''` command whose clap-parsed `[""]` collapses back to `[]` in
@@ -1301,17 +1116,11 @@ fn retired_only_remote_ops_round_trips_empty_through_run_command_and_router_json
 
     let mut b = BusEnv::new(TestEnv::new());
     let settings_path = bus_settings_path(b.ctx());
-    std::fs::write(&settings_path, r#"{"remote_ops": ["screen", "input"]}"#).unwrap();
+    std::fs::write(&settings_path, r#"{"remote_ops": []}"#).unwrap();
 
-    b.env.take_err();
-    let s = load_bus_settings(b.ctx())
-        .unwrap()
-        .expect("migrated settings");
+    let s = load_bus_settings(b.ctx()).unwrap().expect("saved settings");
     assert!(s.remote_ops.is_empty(), "expected empty remote_ops: {s:?}");
     assert_eq!(s.to_string(), "--remote-ops \"\"");
-    let err = b.env.take_err();
-    assert_eq!(err.lines().count(), 1, "{err}");
-    assert!(err.contains("screen") && err.contains("input"), "{err}");
 
     let mut cfg = b.ctx().cfg().clone();
     cfg.agent_binary = "/usr/local/bin/agent".into();
@@ -1342,7 +1151,7 @@ fn retired_only_remote_ops_round_trips_empty_through_run_command_and_router_json
     let Some(()) = b.running_bus(BusInfo {
         host: "local".into(),
         client_url: "unixsock-stream/bus.sock".into(),
-        remote_ops: vec!["list".into()],
+        remote_ops: vec!["fleet".into()],
         ..Default::default()
     }) else {
         return;
@@ -1387,439 +1196,6 @@ fn retired_only_remote_ops_round_trips_empty_through_run_command_and_router_json
     );
 }
 
-// Migration preserves file permissions (`0o600` stays `0o600`), preserves
-// unknown JSON fields, does not rewrite read-only (`0o444`) files, and
-// read-only / `--no-restart` callers do not mutate settings or emit notices.
-#[test]
-fn migration_preserves_file_mode_unknown_fields_and_readonly_files() {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
-    let mut b = BusEnv::new(TestEnv::new());
-    let settings_path = bus_settings_path(b.ctx());
-
-    // 1. 0o600 file with unknown JSON fields: readonly helper leaves disk untouched,
-    //    mutating load_bus_settings rewrites once keeping 0o600 and unknown keys.
-    std::fs::write(
-        &settings_path,
-        r#"{
-  "listen": "0.0.0.0:7422",
-  "client_port": 7420,
-  "future_setting": {
-    "enabled": true
-  },
-  "remote_ops": [
-    "list",
-    "screen",
-    "input",
-    "stream"
-  ]
-}
-"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&settings_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    let ino_before = std::fs::metadata(&settings_path).unwrap().ino();
-
-    b.env.take_err();
-    let ro = load_bus_settings_readonly(b.ctx()).unwrap().unwrap();
-    assert_eq!(ro.remote_ops, vec!["list", "stream"]);
-    assert!(
-        b.env.take_err().is_empty(),
-        "readonly load must not emit a stderr notice"
-    );
-    assert_eq!(
-        std::fs::metadata(&settings_path).unwrap().ino(),
-        ino_before,
-        "readonly load must not rewrite settings.json"
-    );
-    assert!(
-        std::fs::read_to_string(&settings_path)
-            .unwrap()
-            .contains("\"screen\""),
-        "readonly load must leave disk file intact"
-    );
-
-    let migrated = load_bus_settings(b.ctx()).unwrap().unwrap();
-    assert_eq!(migrated.remote_ops, vec!["list", "stream"]);
-    let mode_after = std::fs::metadata(&settings_path)
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(mode_after, 0o600, "migration must preserve 0o600 file mode");
-    let raw_after: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
-    assert_eq!(raw_after["client_port"], serde_json::json!(7420));
-    assert_eq!(
-        raw_after["future_setting"]["enabled"],
-        serde_json::json!(true)
-    );
-    assert_eq!(
-        raw_after["remote_ops"],
-        serde_json::json!(["list", "stream"])
-    );
-    assert_eq!(b.env.take_err().lines().count(), 1);
-
-    // 2. Read-only (0o444) settings.json inside a writable bus/ dir: skipped
-    //    on disk (inode & mode preserved), stripped in memory with accurate notice.
-    std::fs::write(
-        &settings_path,
-        r#"{"remote_ops": ["list", "screen", "stream"]}"#,
-    )
-    .unwrap();
-    std::fs::set_permissions(&settings_path, std::fs::Permissions::from_mode(0o444)).unwrap();
-    let ro_ino = std::fs::metadata(&settings_path).unwrap().ino();
-
-    b.env.take_err();
-    let in_mem = load_bus_settings(b.ctx()).unwrap().unwrap();
-    assert_eq!(in_mem.remote_ops, vec!["list", "stream"]);
-    assert_eq!(
-        std::fs::metadata(&settings_path).unwrap().ino(),
-        ro_ino,
-        "0o444 settings.json must not be replaced via rename"
-    );
-    assert_eq!(
-        std::fs::metadata(&settings_path)
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o444
-    );
-    let ro_err = b.env.take_err();
-    assert_eq!(ro_err.lines().count(), 1, "{ro_err}");
-    assert!(
-        ro_err.contains("ignoring") && ro_err.contains("read-only") && ro_err.contains("screen"),
-        "expected accurate read-only notice: {ro_err}"
-    );
-    std::fs::set_permissions(&settings_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-
-    // 3. `untrust --no-restart` against an older running bus advertising
-    //    `screen`/`input` must not emit a spurious migration notice.
-    let peer = agent_bus::init_identity(temp_dir("peer-").path(), "peer").unwrap();
-    agent_bus::trust_peer(b.ctx().cfg().bus_dir(), peer.public_bundle("")).unwrap();
-    let Some(()) = b.running_bus(BusInfo {
-        host: "local".into(),
-        client_url: "unixsock-stream/bus.sock".into(),
-        remote_ops: vec!["list".into(), "screen".into(), "input".into()],
-        ..Default::default()
-    }) else {
-        return;
-    };
-    b.env.take_err();
-    run_bus_untrust(
-        b.ctx(),
-        &BusUntrustArgs {
-            no_restart: true,
-            args: vec!["peer".into()],
-        },
-    )
-    .unwrap();
-    assert!(
-        b.env.take_err().is_empty(),
-        "untrust --no-restart must not emit a retired-op notice"
-    );
-}
-
-// Leftover `bus/mux.lock` (and stale `bus/mux.sock`) are removed once iff no
-// process holds an exclusive flock on `mux.lock`. A held lock leaves both
-// files untouched and says so; a live listener on an orphaned `mux.sock`, an
-// unreadable lock file, or symlinks are also left untouched with a notice.
-#[test]
-fn retired_mux_files_cleanup_respects_flock_socket_state_and_runs_once() {
-    use std::os::unix::fs::{PermissionsExt, symlink};
-    use std::os::unix::net::UnixListener;
-
-    use crate::cli::bus_sock::{LockAttempt, open_lock_file, try_flock_nonblocking};
-
-    let b = BusEnv::new(TestEnv::new());
-    let bus_dir = std::path::PathBuf::from(b.ctx().cfg().bus_dir());
-    let lock_path = bus_dir.join("mux.lock");
-    let sock_path = bus_dir.join("mux.sock");
-
-    // 1. Unlocked leftover mux.lock + stale mux.sock: removed on first call
-    //    with one stderr notice naming both; second call is a silent no-op.
-    std::fs::write(&lock_path, b"").unwrap();
-    let stale_ln = UnixListener::bind(&sock_path).unwrap();
-    drop(stale_ln);
-    assert!(lock_path.exists() && sock_path.exists());
-
-    b.env.take_err();
-    cleanup_retired_mux_files(b.ctx());
-    assert!(!lock_path.exists(), "unlocked mux.lock must be removed");
-    assert!(!sock_path.exists(), "stale mux.sock must be removed");
-    let err1 = b.env.take_err();
-    assert_eq!(err1.lines().count(), 1, "{err1}");
-    assert!(
-        err1.contains("mux.lock") && err1.contains("mux.sock"),
-        "expected notice naming both removed files: {err1}"
-    );
-
-    cleanup_retired_mux_files(b.ctx());
-    assert!(
-        b.env.take_err().is_empty(),
-        "second cleanup call must be a silent no-op"
-    );
-    assert!(!lock_path.exists() && !sock_path.exists());
-
-    // 2. Read-only (0o400) unlocked mux.lock alone: removed cleanly.
-    std::fs::write(&lock_path, b"").unwrap();
-    std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o400)).unwrap();
-    b.env.take_err();
-    cleanup_retired_mux_files(b.ctx());
-    assert!(
-        !lock_path.exists(),
-        "read-only unlocked mux.lock must be removed"
-    );
-    let err2 = b.env.take_err();
-    assert_eq!(err2.lines().count(), 1, "{err2}");
-    assert!(
-        err2.contains("mux.lock") && !err2.contains("mux.sock"),
-        "{err2}"
-    );
-
-    // 3. Unreadable (0o000) mux.lock: left untouched with a notice (skipped as root).
-    // SAFETY: `geteuid` has no preconditions.
-    if unsafe { libc::geteuid() } != 0 {
-        std::fs::write(&lock_path, b"").unwrap();
-        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o000)).unwrap();
-        b.env.take_err();
-        cleanup_retired_mux_files(b.ctx());
-        assert!(lock_path.exists(), "unreadable mux.lock must stay in place");
-        let err_unreadable = b.env.take_err();
-        assert_eq!(err_unreadable.lines().count(), 1, "{err_unreadable}");
-        assert!(
-            err_unreadable.contains("mux.lock") && err_unreadable.contains("open failed"),
-            "{err_unreadable}"
-        );
-        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        std::fs::remove_file(&lock_path).unwrap();
-    }
-
-    // 4. Held mux.lock + stale mux.sock: both left untouched with a stderr
-    //    notice explaining why; once released, both are removed cleanly.
-    let holder = match try_flock_nonblocking(open_lock_file(&lock_path).unwrap()).unwrap() {
-        LockAttempt::Acquired(f) => f,
-        LockAttempt::Contended(_) => panic!("fresh mux.lock should not be contended"),
-    };
-    let stale_ln2 = UnixListener::bind(&sock_path).unwrap();
-    drop(stale_ln2);
-
-    b.env.take_err();
-    cleanup_retired_mux_files(b.ctx());
-    assert!(lock_path.exists(), "held mux.lock must stay in place");
-    assert!(
-        sock_path.exists(),
-        "mux.sock must stay in place while mux.lock is held"
-    );
-    let held_err = b.env.take_err();
-    assert_eq!(held_err.lines().count(), 1, "{held_err}");
-    assert!(
-        held_err.contains("mux.lock") && held_err.contains("held"),
-        "expected held-lock notice: {held_err}"
-    );
-
-    drop(holder);
-    cleanup_retired_mux_files(b.ctx());
-    assert!(!lock_path.exists(), "released mux.lock must be removed");
-    assert!(!sock_path.exists(), "stale mux.sock must be removed");
-    let rel_err = b.env.take_err();
-    assert_eq!(rel_err.lines().count(), 1, "{rel_err}");
-    assert!(
-        rel_err.contains("mux.lock") && rel_err.contains("mux.sock"),
-        "{rel_err}"
-    );
-
-    // 5. Orphaned mux.sock (no mux.lock): a live listener is left alone with
-    //    a notice; once the listener stops, the stale socket is removed.
-    let live_ln = UnixListener::bind(&sock_path).unwrap();
-    b.env.take_err();
-    cleanup_retired_mux_files(b.ctx());
-    assert!(sock_path.exists(), "live mux.sock must not be removed");
-    let live_err = b.env.take_err();
-    assert_eq!(live_err.lines().count(), 1, "{live_err}");
-    assert!(
-        live_err.contains("mux.sock") && live_err.contains("listening"),
-        "{live_err}"
-    );
-
-    drop(live_ln);
-    cleanup_retired_mux_files(b.ctx());
-    assert!(
-        !sock_path.exists(),
-        "stale orphaned mux.sock must be removed"
-    );
-    let stale_err = b.env.take_err();
-    assert_eq!(stale_err.lines().count(), 1, "{stale_err}");
-    assert!(
-        stale_err.contains("mux.sock") && !stale_err.contains("mux.lock"),
-        "{stale_err}"
-    );
-
-    // 6. Symlink mux.lock pointing at another file: neither link nor target is removed.
-    let target = bus_dir.join("keep-me.txt");
-    std::fs::write(&target, b"keep").unwrap();
-    symlink(&target, &lock_path).unwrap();
-    b.env.take_err();
-    cleanup_retired_mux_files(b.ctx());
-    assert!(
-        std::fs::symlink_metadata(&lock_path).is_ok(),
-        "symlink mux.lock must not be unlinked"
-    );
-    assert_eq!(std::fs::read(&target).unwrap(), b"keep");
-    let sym_lock_err = b.env.take_err();
-    assert_eq!(sym_lock_err.lines().count(), 1, "{sym_lock_err}");
-    assert!(sym_lock_err.contains("mux.lock"), "{sym_lock_err}");
-    std::fs::remove_file(&lock_path).unwrap();
-
-    // 7. Symlink mux.sock pointing at another file: neither link nor target is removed.
-    symlink(&target, &sock_path).unwrap();
-    b.env.take_err();
-    cleanup_retired_mux_files(b.ctx());
-    assert!(
-        std::fs::symlink_metadata(&sock_path).is_ok(),
-        "symlink mux.sock must not be unlinked"
-    );
-    assert_eq!(std::fs::read(&target).unwrap(), b"keep");
-    let sym_sock_err = b.env.take_err();
-    assert_eq!(sym_sock_err.lines().count(), 1, "{sym_sock_err}");
-    assert!(
-        sym_sock_err.contains("mux.sock") && sym_sock_err.contains("not a Unix socket"),
-        "{sym_sock_err}"
-    );
-    std::fs::remove_file(&sock_path).unwrap();
-}
-
-// `bus_start` runs `cleanup_retired_mux_files` once before starting the bus.
-#[test]
-fn bus_start_cleans_up_retired_mux_files_once() {
-    use std::os::unix::net::UnixListener;
-
-    use crate::cli::bus::bus_start;
-
-    let mut b = BusEnv::new(TestEnv::new());
-    let Some(()) = b.running_bus(BusInfo {
-        host: "local".into(),
-        client_url: "unixsock-stream/bus.sock".into(),
-        remote_ops: vec!["list".into(), "stream".into()],
-        ..Default::default()
-    }) else {
-        return;
-    };
-    let bus_dir = std::path::PathBuf::from(b.ctx().cfg().bus_dir());
-    let lock_path = bus_dir.join("mux.lock");
-    let sock_path = bus_dir.join("mux.sock");
-    std::fs::write(&lock_path, b"").unwrap();
-    let stale_ln = UnixListener::bind(&sock_path).unwrap();
-    drop(stale_ln);
-
-    let start_args = BusStartArgs {
-        listen: String::new(),
-        remote_ops: vec!["list".into(), "stream".into()],
-        task_store: String::new(),
-        non_agent_namespaces: String::new(),
-        args: Vec::new(),
-    };
-    b.env.take_err();
-    bus_start(b.ctx(), &start_args, &|_| false, &|_, _| Ok(())).unwrap();
-    assert!(
-        !lock_path.exists(),
-        "bus_start must remove leftover mux.lock"
-    );
-    assert!(!sock_path.exists(), "bus_start must remove stale mux.sock");
-    let start_err = b.env.take_err();
-    assert_eq!(start_err.lines().count(), 1, "{start_err}");
-    assert!(
-        start_err.contains("mux.lock") && start_err.contains("mux.sock"),
-        "{start_err}"
-    );
-
-    // Second start with no leftover files emits no mux notice.
-    bus_start(b.ctx(), &start_args, &|_| false, &|_, _| Ok(())).unwrap();
-    assert!(b.env.take_err().is_empty());
-}
-
-// Once `screen` and `input` leave `agent_bus::ALL_OPS`, explicit `--remote-ops`
-// values naming them must still be refused by name with a clear pointer to
-// `"stream"` (not generic `"unknown op"`), across `check_bus_settings`,
-// `start_settings`, `run_settings`, and `bus_restart`, while `zconfig::router_json`
-// refuses them as unknown ops.
-#[test]
-fn explicit_retired_remote_ops_refused_by_name_after_leaving_all_ops() {
-    use crate::cli::bus::{BusRunArgs, run_settings};
-    use crate::cli::testenv::parse_args;
-
-    assert!(!agent_bus::ALL_OPS.contains(&"screen"));
-    assert!(!agent_bus::ALL_OPS.contains(&"input"));
-
-    let mut b = BusEnv::new(TestEnv::new());
-    for retired in ["screen", "input"] {
-        let s = BusSettings {
-            remote_ops: vec!["list".into(), retired.into()],
-            ..Default::default()
-        };
-        let err = err_text(check_bus_settings(&s));
-        assert!(
-            err.contains(&format!("retired op \"{retired}\" in --remote-ops"))
-                && err.contains("replaced by \"stream\""),
-            "check_bus_settings for {retired}: {err}"
-        );
-
-        let start_args: BusStartArgs =
-            parse_args("bus start", &["--remote-ops", &format!("list,{retired}")]);
-        let start_err = err_text(start_settings(b.ctx(), &start_args, &|f| f == "remote-ops"));
-        assert!(
-            start_err.contains(&format!("retired op \"{retired}\" in --remote-ops"))
-                && start_err.contains("\"stream\""),
-            "start_settings for {retired}: {start_err}"
-        );
-
-        let run_args: BusRunArgs =
-            parse_args("bus run", &["--remote-ops", &format!("list,{retired}")]);
-        let run_err = err_text(run_settings(b.ctx(), &run_args, &|f| f == "remote-ops"));
-        assert!(
-            run_err.contains(&format!("retired op \"{retired}\" in --remote-ops"))
-                && run_err.contains("\"stream\""),
-            "run_settings for {retired}: {run_err}"
-        );
-
-        let bus_dir = std::path::PathBuf::from(b.ctx().cfg().bus_dir());
-        let id = agent_bus::load_identity(&bus_dir, "local").unwrap();
-        let router_err = agent_bus::zconfig::router_json(&agent_bus::zconfig::RouterSpec {
-            dir: &bus_dir,
-            id: &id,
-            peers: &[],
-            listen: None,
-            remote_ops: Some(&s.remote_ops),
-        })
-        .unwrap_err()
-        .to_string();
-        assert!(
-            router_err.contains(&format!("unknown op \"{retired}\"")),
-            "router_json for {retired}: {router_err}"
-        );
-    }
-
-    // `bus_restart` with explicit `--remote-ops list,screen` also refuses cleanly
-    // before touching the running bus.
-    let Some(()) = b.running_bus(BusInfo {
-        host: "local".into(),
-        client_url: "unixsock-stream/bus.sock".into(),
-        remote_ops: vec!["list".into(), "stream".into()],
-        ..Default::default()
-    }) else {
-        return;
-    };
-    let restart: BusRestartArgs = parse_args("bus restart", &["--remote-ops", "list,screen"]);
-    let restart_err = err_text(bus_restart(b.ctx(), &restart, &|f| f == "remote-ops"));
-    assert!(
-        restart_err.contains("retired op \"screen\" in --remote-ops")
-            && restart_err.contains("\"stream\""),
-        "bus_restart: {restart_err}"
-    );
-    assert!(b.restarts().is_empty(), "refused restart must not restart");
-}
-
 #[test]
 fn bus_rename_and_reissue_clean_empty_session_when_write_bundle_fails() {
     crate::require_termd!();
@@ -1833,7 +1209,7 @@ fn bus_rename_and_reissue_clean_empty_session_when_write_bundle_fails() {
         let Some(()) = b.running_bus(BusInfo {
             host: "local".into(),
             client_url: "unixsock-stream/bus.sock".into(),
-            remote_ops: vec!["list".into()],
+            remote_ops: vec!["fleet".into()],
             ..Default::default()
         }) else {
             return;
@@ -1868,7 +1244,7 @@ fn bus_rename_and_reissue_clean_empty_session_when_write_bundle_fails() {
         let Some(()) = b.running_bus(BusInfo {
             host: "local".into(),
             client_url: "unixsock-stream/bus.sock".into(),
-            remote_ops: vec!["list".into()],
+            remote_ops: vec!["fleet".into()],
             ..Default::default()
         }) else {
             return;
@@ -1897,4 +1273,118 @@ fn bus_rename_and_reissue_clean_empty_session_when_write_bundle_fails() {
             "run_bus_reissue must remove empty bus session when write_bundle fails"
         );
     }
+}
+
+#[test]
+fn bus_restart_help_every_op_line_matches_all_ops() {
+    let long = BUS_RESTART.long_text();
+    let line = long
+        .lines()
+        .find(|l| l.contains("every op:"))
+        .expect("bus restart help must contain an `every op:` line");
+    let listed = line
+        .split("--remote-ops")
+        .nth(1)
+        .expect("every op line must include --remote-ops")
+        .trim();
+    assert_eq!(listed, agent_bus::ALL_OPS.join(","));
+}
+
+#[test]
+fn invalid_ops_name_source_and_cleaned_fix_and_config_check_catches_them() {
+    use crate::cli::bus::{BusRunArgs, left_out_ops, run_settings};
+    let mut b = BusEnv::new(TestEnv::new());
+    let ctx = b.ctx();
+    let none = |_: &str| false;
+
+    // 1. Saved bus/settings.json holding removed ops names the file + cleaned fix.
+    save_bus_settings(
+        ctx,
+        &BusSettings {
+            listen: "0.0.0.0:7422".into(),
+            remote_ops: vec![
+                "list".into(),
+                "status".into(),
+                "friction".into(),
+                "fleet".into(),
+                "template".into(),
+            ],
+            task_store: None,
+            non_agent_namespaces: None,
+        },
+    )
+    .unwrap();
+    let start_args = BusStartArgs {
+        listen: String::new(),
+        remote_ops: agent_bus::DEFAULT_REMOTE_OPS
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        task_store: String::new(),
+        non_agent_namespaces: String::new(),
+        args: Vec::new(),
+    };
+    let err = err_text(start_settings(ctx, &start_args, &none));
+    assert!(
+        err.contains("bus/settings.json")
+            && err.contains(r#""list", "friction", "template""#)
+            && err.contains("agent bus restart --remote-ops status,fleet"),
+        "start_settings err = {err}"
+    );
+    let run_err = err_text(run_settings(
+        ctx,
+        &BusRunArgs {
+            listen: String::new(),
+            remote_ops: Vec::new(),
+            task_store: String::new(),
+            non_agent_namespaces: String::new(),
+            saved: true,
+            args: Vec::new(),
+        },
+        &none,
+    ));
+    assert!(
+        run_err.contains("bus/settings.json")
+            && run_err.contains("agent bus restart --remote-ops status,fleet"),
+        "run_settings err = {run_err}"
+    );
+
+    // 2. `agent config check` fails when bus/settings.json lists unknown ops.
+    let cfg_path = agent_base::config::data_dir_config_path(&ctx.data_dir());
+    std::fs::write(&cfg_path, "{}\n").unwrap();
+    let (_, cfg_res) = b.env.run(&["config", "check"]);
+    let cfg_err = format!(
+        "{:#}",
+        cfg_res.expect_err("config check must fail on bad bus settings")
+    );
+    assert!(
+        cfg_err.contains("bus/settings.json") && cfg_err.contains("status,fleet"),
+        "config check err = {cfg_err}"
+    );
+
+    // 3. Running bus reporting removed ops fails naming the running bus + cleaned fix.
+    let Some(()) = b.running_bus(BusInfo {
+        host: "local".into(),
+        client_url: "unixsock-stream/bus.sock".into(),
+        listen: "0.0.0.0:7422".into(),
+        remote_ops: vec!["list".into(), "status".into(), "template".into()],
+        ..Default::default()
+    }) else {
+        return;
+    };
+    let restart_err = err_text(run_bus_restart(b.ctx(), &restart_args()));
+    assert!(
+        restart_err.contains("the running bus serves unknown op(s)")
+            && restart_err.contains(r#""list", "template""#)
+            && restart_err.contains("agent bus restart --remote-ops status"),
+        "bus_restart err = {restart_err}"
+    );
+
+    // 4. left_out_ops filters unknown ops out of its suggested restart command.
+    let msg = left_out_ops(&["list".into(), "status".into(), "template".into()])
+        .expect("missing ops line");
+    assert!(
+        !msg.contains("list") && !msg.contains("template") && msg.contains("--remote-ops status,"),
+        "left_out_ops = {msg}"
+    );
 }

@@ -3,8 +3,8 @@
 //!   locally and over the bus (`SpawnRequest.task_item`)
 //! - failed spawns register zero artifacts
 //! - unreachable task store lets spawn succeed with a one-line briefing note
-//! - `agent revive` re-brief appends non-terminal tasks (including `in_progress` held across
-//!   `ended (gone)`) and decisions answered while stopped; `--no-brief` skips it
+//! - `revive` re-brief appends non-terminal tasks (including `active` held across
+//!   `ended (gone)`); `--no-brief` skips it
 //! - `agent task artifacts --landed --uncleaned [--host H] [--source S] [--kind K] [--json]`
 //! - `agent cleanup NAME` marks matching `agent` artifacts cleaned in one best-effort store call
 //!   (locally, over the bus, and without failing when the store is down).
@@ -1090,8 +1090,18 @@ fn revive_rebrief_includes_active_held_across_gone() {
         .unwrap();
 
     revive::set_rebrief_wait(Duration::from_millis(500));
-    let (out, res) = env.run(&["revive", "lead"]);
-    res.unwrap_or_else(|e| panic!("revive lead failed: {e:#}\n{out}"));
+    revive::revive_agent_local(
+        &env.ctx,
+        &agent_bus::Context::background(),
+        "lead",
+        None,
+        false,
+        false,
+        false,
+        "",
+        true,
+    )
+    .unwrap_or_else(|e| panic!("revive lead failed: {e:#}"));
 
     let held = env.store().get_pending_messages("lead", 10).unwrap();
     assert_eq!(held.len(), 1, "expected 1 held re-brief: {held:?}");
@@ -1119,8 +1129,18 @@ fn revive_rebrief_includes_active_held_across_gone() {
     assert_neutral_assigned_work(body);
 
     // --no-brief skips the re-brief completely even when lead2 owns an active task.
-    let (out2, res2) = env.run(&["revive", "lead2", "--no-brief"]);
-    res2.unwrap_or_else(|e| panic!("revive lead2 --no-brief failed: {e:#}\n{out2}"));
+    revive::revive_agent_local(
+        &env.ctx,
+        &agent_bus::Context::background(),
+        "lead2",
+        None,
+        true,
+        false,
+        false,
+        "",
+        true,
+    )
+    .unwrap_or_else(|e| panic!("revive lead2 --no-brief failed: {e:#}"));
     let held2 = env.store().get_pending_messages("lead2", 10).unwrap();
     assert!(
         held2.is_empty(),
@@ -1870,13 +1890,6 @@ fn slow_store_budget_short_circuits_brief_and_cleanup_stops_after_unreachable() 
     where
         F: Fn(TaskRequest) -> anyhow::Result<TaskReply> + Send + Sync + 'static,
     {
-        fn list(
-            &self,
-            _: &agent_bus::Context,
-            _: agent_bus::ListRequest,
-        ) -> anyhow::Result<agent_bus::ListResponse> {
-            unreachable!()
-        }
         fn status(
             &self,
             _: &agent_bus::Context,
@@ -1895,7 +1908,7 @@ fn slow_store_budget_short_circuits_brief_and_cleanup_stops_after_unreachable() 
             &self,
             _: &agent_bus::Context,
             _: agent_bus::SendRequest,
-        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+        ) -> anyhow::Result<agent_bus::SendResponse> {
             unreachable!()
         }
         fn respond(
@@ -1920,13 +1933,6 @@ fn slow_store_budget_short_circuits_brief_and_cleanup_stops_after_unreachable() 
             _: &agent_bus::Context,
             _: agent_bus::SpawnRequest,
         ) -> anyhow::Result<agent_bus::SpawnResponse> {
-            unreachable!()
-        }
-        fn friction(
-            &self,
-            _: &agent_bus::Context,
-            _: agent_bus::FrictionRequest,
-        ) -> anyhow::Result<agent_bus::FrictionResponse> {
             unreachable!()
         }
         fn logs(
@@ -1957,7 +1963,6 @@ fn slow_store_budget_short_circuits_brief_and_cleanup_stops_after_unreachable() 
     let flaky_handler = Arc::new(TasksOnlyHandler(move |req: TaskRequest| match req.action {
         TaskAction::Info => Ok(TaskReply::Info(agent_bus::TaskStoreInfo {
             store_host: "hub".into(),
-            schema_version: agent_bus::TASK_SCHEMA_VERSION,
             ..Default::default()
         })),
         TaskAction::List(_) => Ok(TaskReply::Items(

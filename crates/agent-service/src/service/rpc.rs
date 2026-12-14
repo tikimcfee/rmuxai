@@ -8,25 +8,21 @@ use anyhow::{Result, anyhow, bail};
 
 use agent_backend::PermissionResponse;
 use agent_base::gostd::{filepath, strconv};
-use agent_base::types::resumable;
 use agent_bus::{
-    AgentInfo, CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, Context,
-    DeliverResponse, FileWatch, FleetHost, FleetRequest, FrictionRequest, FrictionResponse,
-    Handler, KeysRequest, KeysResponse, ListRequest, ListResponse, LogsRequest, LogsResponse,
-    MAX_STATE_REPLY, MESSAGE_LINES_KEPT, OP_CLEANUP, OP_FLEET, OP_LOGS, OP_RESTART, OP_RESUME,
-    OP_REVIVE, OP_TEMPLATE, OP_TRANSCRIPT, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS,
-    RESPONSE_DENY, RespondRequest, RestartRequest, RestartResponse, ResumeRequest, ResumeResponse,
-    ReviveRequest, ReviveResponse, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, SendRequest, SendResponse,
-    SpawnRequest, SpawnResponse, SpawnTaskStatus, StageDisplay, StageRequest, StageResponse,
-    StagedInfo, StagedTerminalInfo, StateEntryInfo, StateRequest, StateResponse, StatusRequest,
-    StatusResponse, TaskArtifactKind, TaskReply, TaskRequest, TemplateRequest, TemplateResponse,
-    TranscriptRequest, TranscriptResponse, parse_agent_ref, validate_task_id,
+    CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, Context, DeliverResponse,
+    FileWatch, FleetHost, FleetRequest, Handler, KeysRequest, KeysResponse, LogsRequest,
+    LogsResponse, MAX_STATE_REPLY, OP_CLEANUP, OP_FLEET, OP_LOGS, OP_RESTART, OP_RESUME, OP_REVIVE,
+    OP_TRANSCRIPT, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY, RESPONSE_TEXT,
+    RespondRequest, RestartRequest, RestartResponse, ResumeRequest, ResumeResponse, ReviveRequest,
+    ReviveResponse, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, SendRequest, SendResponse, SpawnRequest,
+    SpawnResponse, SpawnTaskStatus, StageDisplay, StageRequest, StageResponse, StagedInfo,
+    StagedTerminalInfo, StateEntryInfo, StateRequest, StateResponse, StatusRequest, StatusResponse,
+    TaskArtifactKind, TaskReply, TaskRequest, TranscriptRequest, TranscriptResponse,
+    parse_agent_ref, validate_task_id,
 };
 use agent_store::Agent;
 
-use super::agent_service::{
-    AGENT_STATUS_ENDED, AGENT_STATUS_UNKNOWN, AgentService, SpawnOptions, check_cwd,
-};
+use super::agent_service::{AGENT_STATUS_UNKNOWN, AgentService, SpawnOptions, check_cwd};
 use super::errors::remote_err;
 use super::events::bus_time;
 use super::held::{ErrNothingHeld, SendOptions};
@@ -84,9 +80,6 @@ pub type ManageCachePreFn =
 pub type RosterFn = Box<
     dyn Fn(&Context, agent_roster::RosterRequest) -> Result<agent_roster::HostRoster> + Send + Sync,
 >;
-/// The template op's logic, which lives in `agent-fleet`.
-pub type TemplateFn =
-    Box<dyn Fn(&Context, TemplateRequest) -> Result<TemplateResponse> + Send + Sync>;
 /// The index op's logic, which lives in the CLI (over `agent-index`): the
 /// index's own JSON in and out.
 pub type IndexFn =
@@ -118,7 +111,7 @@ pub type SpawnRegisterFn =
     Box<dyn Fn(&Agent, &str, &str, &str) -> SpawnRegisterOutput + Send + Sync>;
 
 /// RPCExtras serves the ops whose logic lives outside `agent-service`: what
-/// `agent logs` prints, `agent resume`, `agent fleet`, and `agent template`.
+/// `agent logs` prints, `agent resume`, and `agent fleet`.
 /// The bus's own process supplies them; a `None` entry refuses its op.
 #[derive(Default)]
 pub struct RpcExtras {
@@ -129,7 +122,6 @@ pub struct RpcExtras {
     pub revive: Option<ReviveFn>,
     pub restart: Option<RestartFn>,
     pub fleet: Option<FleetFn>,
-    pub template: Option<TemplateFn>,
     pub manage: Option<ManageFn>,
     pub manage_cache_pre: Option<ManageCachePreFn>,
     pub roster: Option<RosterFn>,
@@ -156,8 +148,7 @@ pub fn new_rpc_handler(s: Arc<AgentService>) -> RpcHandler {
     new_rpc_handler_with(s, RpcExtras::default())
 }
 
-/// NewRPCHandlerWith is new_rpc_handler, serving logs, resume, fleet and
-/// template through x.
+/// NewRPCHandlerWith is new_rpc_handler, serving logs, resume, and fleet through x.
 pub fn new_rpc_handler_with(s: Arc<AgentService>, x: RpcExtras) -> RpcHandler {
     RpcHandler { s, x }
 }
@@ -212,13 +203,6 @@ impl Handler for RpcHandler {
         fleet(ctx, req).map_err(remote_err)
     }
 
-    fn template(&self, ctx: &Context, req: TemplateRequest) -> Result<TemplateResponse> {
-        let Some(template) = &self.x.template else {
-            bail!("this host's bus doesn't serve {OP_TEMPLATE}");
-        };
-        template(ctx, req).map_err(remote_err)
-    }
-
     fn manage(
         &self,
         ctx: &Context,
@@ -258,29 +242,6 @@ impl Handler for RpcHandler {
         index(ctx, req).map_err(remote_err)
     }
 
-    fn list(&self, _ctx: &Context, req: ListRequest) -> Result<ListResponse> {
-        let agents = self.s.list()?;
-        let mut resp = ListResponse {
-            agents: Vec::with_capacity(agents.len()),
-            agent_binary: self.s.cfg.agent_binary.clone(),
-            attach_flags: agent_bus::ATTACH_FLAGS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-            // Only when asked via `req.messages`; unreadable: absent, so a reader
-            // takes it as unknown, not none.
-            messages: if req.messages {
-                self.s.message_lines(MESSAGE_LINES_KEPT).ok()
-            } else {
-                None
-            },
-        };
-        for a in &agents {
-            resp.agents.push(self.s.agent_info(a));
-        }
-        Ok(resp)
-    }
-
     fn status(&self, _ctx: &Context, req: StatusRequest) -> Result<StatusResponse> {
         let info = self.s.status_info(&req.agent).map_err(remote_err)?;
         Ok(StatusResponse {
@@ -304,14 +265,11 @@ impl Handler for RpcHandler {
     }
 
     fn capture(&self, _ctx: &Context, req: CaptureRequest) -> Result<CaptureResponse> {
-        // The asker draws cells itself; an asker that predates grid capture gets text (with
-        // --raw, SGR drawn here from the cells: no escape sequence the program wrote).
-        if req.grid
-            && let Some(g) = self
+        if req.grid {
+            let g = self
                 .s
                 .capture_grid(&req.agent, req.lines as i32)
-                .map_err(remote_err)?
-        {
+                .map_err(remote_err)?;
             return Ok(CaptureResponse {
                 output: String::new(),
                 grid: Some(serde_json::value::to_raw_value(&g)?),
@@ -319,7 +277,7 @@ impl Handler for RpcHandler {
         }
         let out = self
             .s
-            .capture(&req.agent, req.lines as i32, req.raw)
+            .capture(&req.agent, req.lines as i32, false)
             .map_err(remote_err)?;
         Ok(CaptureResponse {
             output: out,
@@ -327,7 +285,7 @@ impl Handler for RpcHandler {
         })
     }
 
-    fn send(&self, ctx: &Context, req: SendRequest) -> Result<Option<SendResponse>> {
+    fn send(&self, ctx: &Context, req: SendRequest) -> Result<SendResponse> {
         let inferred = sender_from_message(&req.message);
         let from = if !req.from.is_empty() {
             // Never let a remote agent spoof `from = "user"` to bypass
@@ -363,7 +321,7 @@ impl Handler for RpcHandler {
                 },
             )
             .map_err(remote_err)?;
-        Ok(Some(SendResponse {
+        Ok(SendResponse {
             status: res.status.to_string(),
             detail: res.detail,
             held: res.held,
@@ -378,20 +336,24 @@ impl Handler for RpcHandler {
             already_delivered_id: res.already_delivered_id,
             already_delivered_via: res.already_delivered_via,
             interrupted: res.interrupted,
-        }))
+        })
     }
 
     fn respond(&self, _ctx: &Context, req: RespondRequest) -> Result<()> {
+        let opts = PermissionOptions {
+            force: req.force,
+            expect_tool: req.expect_tool,
+        };
+        if req.response == RESPONSE_TEXT {
+            return self
+                .s
+                .respond_text(&req.agent, &req.text, opts)
+                .map(|_| ())
+                .map_err(remote_err);
+        }
         let resp = parse_permission_response(&req.response)?;
         self.s
-            .respond_permission(
-                &req.agent,
-                resp,
-                PermissionOptions {
-                    force: req.force,
-                    expect_tool: req.expect_tool,
-                },
-            )
+            .respond_keyword_or_text(&req.agent, resp, &req.text, opts)
             .map(|_| ())
             .map_err(remote_err)
     }
@@ -422,10 +384,6 @@ impl Handler for RpcHandler {
         self.s
             .keys_terminal(&req.ns, &req.terminal, &req.text, req.enter)
             .map_err(remote_err)
-    }
-
-    fn friction(&self, _ctx: &Context, req: FrictionRequest) -> Result<FrictionResponse> {
-        self.s.serve_friction(&req)
     }
 
     fn tasks(&self, ctx: &Context, req: TaskRequest) -> Result<TaskReply> {
@@ -563,13 +521,13 @@ impl Handler for RpcHandler {
         // checked none of it for a peer's spawn).
         if !req.task_content.is_empty() && !req.task_file.is_empty() {
             bail!(
-                "cannot specify both --brief and positional [task-file] {}",
+                "cannot specify both initial task content and positional [task-file] {}",
                 strconv::quote(&req.task_file)
             );
         }
         if req.backend == "shell" && (!req.task_content.is_empty() || !req.task_file.is_empty()) {
             bail!(
-                "backend \"shell\" does not take an initial --brief or [task-file]; use agent send or agent keys after spawning"
+                "backend \"shell\" does not take an initial task or [task-file]; use agent send or agent keys after spawning"
             );
         }
         if !req.task_file.is_empty() {
@@ -746,57 +704,6 @@ impl AgentService {
             return &self.cfg.termd_namespace;
         }
         agent_base::config::DEFAULT_TERMD_NAMESPACE
-    }
-
-    /// agentInfo describes an agent as the bus's list serves it: its resolved
-    /// status, and what export shows for a local agent.
-    pub fn agent_info(&self, a: &Agent) -> AgentInfo {
-        let (mut status, mut reason, mut detail) =
-            (AGENT_STATUS_UNKNOWN, String::new(), String::new());
-        let spawn_model = if let Ok(info) = self.status_info(&a.name) {
-            status = info.status;
-            reason = info.end_reason.as_str().to_string();
-            detail = info.detail;
-            info.model
-        } else {
-            self.state_value(&a.name, super::status::STATE_KEY_MODEL)
-        };
-        let session_id = self.last_session_id(&a.name);
-        let live_cfg = self.live_config();
-        let model = self.agent_model_with_cfg(a, &spawn_model, &session_id, &live_cfg);
-        let staleness = self.agent_staleness(a, status == AGENT_STATUS_ENDED);
-        let mut info = AgentInfo {
-            name: a.name.clone(),
-            namespace: self.agent_namespace_for(a).to_string(),
-            session: a.session_name.clone(),
-            backend: a.backend.clone(),
-            model,
-            spawned_by: a.spawned_by.clone(),
-            adopted: a.adopted,
-            created_at: bus_time(&a.created_at),
-            status: status.to_string(),
-            end_reason: reason,
-            detail,
-            session_id: session_id.clone(),
-            cwd: a.cwd.clone(),
-            practice_ver: staleness.practice_ver,
-            practice_stale: staleness.practice_stale,
-            cli_version: staleness.cli_version,
-            cli_stale: staleness.cli_stale,
-            ..Default::default()
-        };
-        if let Ok(ops) = self.ops_for(a)
-            && let Ok(exists) = ops.session_exists(&a.session_name)
-        {
-            info.attached = Some(exists);
-        }
-        info.resumable = Some(resumable(
-            &a.backend,
-            a.adopted,
-            &session_id,
-            status == AGENT_STATUS_ENDED,
-        ));
-        info
     }
 
     /// Keys sends text, then the special key, to an agent's session. Either may be
@@ -1092,7 +999,7 @@ mod tests {
             .expect("AgentNotFoundError");
         assert!(nf.remote, "expected remote_err to mark AgentNotFoundError");
         assert!(
-            err.to_string().contains("agent list --host hub"),
+            err.to_string().contains("agent fleet --host hub"),
             "unexpected message: {err}"
         );
 

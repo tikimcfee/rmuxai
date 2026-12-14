@@ -1,7 +1,7 @@
 # Roster
 
 Agents default to one harness and one model. The mechanics to do otherwise
-exist (`agent spawn --backend claude|agy|aider --model ...`, `NAME@HOST`),
+exist (`agent spawn --backend claude|agy --model ...`, `NAME@HOST`),
 but nothing helps an agent decide, and the briefing's own examples all say
 `--backend claude`. The roster is where an agent looks before it spawns:
 which harness and model each host can run, what each is good at, how fast
@@ -17,7 +17,7 @@ are in `crates/agent-roster`). Two tables in each host's store (`rmuxai.db`).
 
 `roster_entries`: one row per harness and model this host can run.
 
-- `harness` (`claude`, `agy`, `aider`, or a custom backend's name) and
+- `harness` (`claude`, `agy`, or a custom backend's name) and
   `model` (the string `spawn --model` takes; empty means the harness's
   default), the key, with an optional `effort` (`low` ... `max`) for
   harnesses that take one: the same model at another effort is its own row.
@@ -64,13 +64,13 @@ list.
 
 Computed when read, never stored (**built**):
 
-- the harness's CLI is on this host's `PATH` (`claude`, `agy`, `aider`; a
+- the harness's CLI is on this host's `PATH` (`claude`, `agy`; a
   custom backend isn't remembered after spawn, so its entry's harness name
   is looked for as its command);
 - the row is enabled;
 - its plan isn't at its limit, from the host's own llm-exp usage snapshot
-  (`agent_manage::llm_usage::read_snapshot`, the file `agent manage view`
-  reads), passed into the view (`agent_roster::Checks`): for claude the
+  (`agent_manage::llm_usage::read_snapshot`), passed into the view
+  (`agent_roster::Checks`): for claude the
   fullest of the session, the week, and the named model's week when the
   entry's model contains its name; for agy its fullest bar. At 90% an entry
   reads `near limit: week 93%, resets <when>` and `pick` takes 2 from its
@@ -83,8 +83,7 @@ Computed when read, never stored (**built**):
 ## Commands
 
 **built** on this host (`--host` and other hosts come with the bus op).
-`agent roster list` is `agent roster` under another name, for the
-pre-allow list below.
+`agent roster list` is an alias for `agent roster`.
 
 ```bash
 agent roster                                  # this host and every linked host: entries, availability, note counts
@@ -109,19 +108,6 @@ prints the top choice as a command line
 when it is elsewhere) and the next two with one line of why each. It never
 spawns; `spawn --pick` (below) does.
 
-### Saved picks
-
-**built** (`agent_roster::save_pick`, `saved`, `check_saved`). A pick is a startup command that worked, so it can be kept and replayed.
-`agent roster pick --task edit --save quick-edit` stores the chosen command
-as version 1 of `quick-edit` (a third table, `roster_picks`: name, version,
-the command's argv, harness, model, effort, host, task, the why, who saved
-it, when). Saving the same name again adds version 2 only when the command
-differs, and says so. `agent roster picks` lists them; `agent roster picks
-quick-edit` shows every version; `agent roster pick --saved
-quick-edit[@VERSION]` prints that exact command again, whatever the roster
-says now, with a line saying whether its entry is still available. Each
-saved pick keeps its revisions; the roster has no revert of its own.
-
 ### Self-explaining output
 
 **built**: each output ends with a `Next:` line. An agent should understand each command's output without the docs, the way
@@ -130,16 +116,11 @@ saved pick keeps its revisions; the roster has no revert of its own.
 its availability in words (`available`, `off: disabled`, `off: agy not on
 PATH`); note counts read as `2 good, 1 bad from 3 sessions`; `pick` says why
 it chose (`tasks include edit; 2 good notes on edit; fast`) and ends with
-what to run next (the spawn line, `agent roster show ...` for the notes,
-`--save NAME` to keep it). An empty roster says how to add an entry.
+what to run next (the spawn line and `agent roster show ...` for the notes). An empty roster says how to add an entry.
 
-`roster list`, `roster show`, `roster picks` and `roster pick` are
-read-only and pre-allowed for spawned agents. `roster note` only adds a
-note, like `friction add`, and is pre-allowed too. `set`, `enable`,
-`disable` and `remove` prompt the person. `pick --save` only adds a saved
-pick's version, as `note` adds a note, and goes with `pick`. Bare `roster` isn't on the list: safe commands match as a prefix,
-so it would pre-allow `roster set` and the rest too; the briefing says
-`agent roster list`.
+`roster list`, `roster show`, and `roster pick` are read-only; `roster note`
+only adds a note (like `friction add`), while `set`, `enable`, `disable`, and
+`remove` edit entries on this host.
 
 ## Across hosts
 
@@ -148,8 +129,7 @@ so it would pre-allow `roster set` and the rest too; the briefing says
 its roster over the bus (a new read-only op, `roster`), the way `fleet`
 does; nothing is copied between stores. A host that doesn't serve the op is
 shown as not read, with the fix, never as an error; `--host HOST` reads
-one. `pick` ranks every read host's entries, and `pick --saved` checks a
-saved pick on its own host. `roster` is added to the default remote ops, but hosts with
+one. `pick` ranks every read host's entries. `roster` is added to the default remote ops, but hosts with
 saved bus settings need `agent bus restart --remote-ops <list>,roster`;
 that is a person's call on each host.
 
@@ -160,11 +140,10 @@ CLI at that reasoning effort (both take `--effort
 low|medium|high|xhigh|max`). The levels are the roster's own
 (`agent_roster::EFFORTS`; `agent_service::validate_effort` checks against
 it), so an entry's `@EFFORT` is always one spawn takes. Like `--model`, it
-is refused for backends that take none (aider, shell, custom), kept on the
-agent (state key `_effort`) so `resume` and `revive` relaunch at it, shown
-by `status -v` and `fleet` (`claude opus@high`), carried over the bus on a
-remote spawn (a host that predates it says so), and taken by `template add
---effort`. A pick's spawn line carries the entry's `--effort`.
+is refused for backends that take none (shell, custom), kept on the
+agent (state key `_effort`) so `resume` and `restart` relaunch at it, shown
+by `status -v` and `fleet` (`claude opus@high`), and carried over the bus on a
+remote spawn. A pick's spawn line carries the entry's `--effort`.
 
 agy names each effort of a model as its own id, `<model>-<effort>`
 (`gemini-4-carbon-high`, `gemini-4-neon-xhigh`): what its transcripts
@@ -189,7 +168,6 @@ isn't drawn yet.
 ```bash
 agent spawn fixer --pick edit tasks/fix.md     # the roster chooses backend, model, effort and host
 agent spawn fixer@hub --pick edit              # from hub's roster only (--host hub too)
-agent spawn reviewer --saved quick-review@2    # a saved pick, on its own host
 ```
 
 `--pick KIND` gathers this host's and every linked host's roster and ranks
@@ -205,14 +183,8 @@ to spawn w and didn't: a host starts agents for others unless its bus's
 --remote-ops leaves spawn out ...`) and how to pick from this host only. A
 name or `--host` naming a host limits the pick to that host's roster.
 
-`--saved NAME[@VERSION]` spawns a saved pick's harness, model and effort on
-its own host (refused if the name or `--host` names another), after
-checking its entry there as `roster pick --saved` does: one that is off or
-gone is refused, with `roster pick --task KIND` to pick again; one whose
-host couldn't be read is spawned and says it wasn't checked.
-
-Both refuse `--backend`, `--backend-config`, `--model` and `--effort`, and
-each other. When nothing can be picked, the refusal says why, lists each
+`--pick` refuses `--backend`, `--backend-config`, `--model`, and `--effort`.
+When nothing can be picked, the refusal says why, lists each
 entry's availability as `roster list` shows it (and hosts not read), and
 how to add or enable an entry.
 
@@ -255,9 +227,7 @@ roster (`docs/ROSTER.md`) says what each host can run:
 agent roster list                                  # entries: availability, speed, cost, tasks, notes
 agent roster show claude/claude-haiku-5-5          # one entry and its notes (HARNESS/MODEL[@EFFORT])
 agent roster pick --task edit                      # a ready spawn line, and two runners-up with why
-agent roster pick --task edit --save quick-edit    # keep that command as a revision of quick-edit
-agent spawn fixer --pick edit                      # spawn the top pick directly (--saved quick-edit: a saved one)
-agent roster pick --saved quick-edit               # print it again (NAME@VERSION for an older one)
+agent spawn fixer --pick edit                      # spawn the top pick directly
 agent roster note claude/claude-haiku-5-5 --task edit --verdict good \
     --session claude:3f3a9c "renamed across 12 files cleanly" --why "..."
 agent roster set agy/MODEL --tasks review,research --speed medium --cost medium --good-at "..."
@@ -270,7 +240,5 @@ have run on this host, and `list` counts notes by distinct session, so one
 bad run doesn't read as a rule. `pick` scores an entry 2 for suiting the
 task and +1/-1 for each session with a good/bad note on it; it prints, never
 spawns. Inside Claude Code, the Agent tool's `model` option runs a subagent
-on another Claude model without a new agent. `pick --save` only adds a
-revision, as `note` adds a note, so it goes with `pick`; `set`, `enable`,
-`disable` and `remove` prompt the person.
+on another Claude model without a new agent.
 

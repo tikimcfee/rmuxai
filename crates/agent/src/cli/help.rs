@@ -65,8 +65,16 @@ pub fn usage(cmd: &Cmd) -> String {
             }
         } else {
             for (id, title) in &def.groups {
+                let mut members = def
+                    .subs
+                    .iter()
+                    .filter(|s| s.group_id == *id && listed(s))
+                    .peekable();
+                if members.peek().is_none() {
+                    continue;
+                }
                 out.push_str(&format!("\n\n{title}"));
-                for s in def.subs.iter().filter(|s| s.group_id == *id && listed(s)) {
+                for s in members {
                     out.push_str(&line(s));
                 }
             }

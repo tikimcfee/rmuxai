@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 /// the C locale and UTC ("Sat Nov 28 21:47:12 2026"). It is read from the kernel
 /// (`proc_pidinfo`), which costs no process; only when that can't read the process (one of
 /// another user's) does it run `ps`. A status check proves every Claude session it looks at
-/// this way, so a `ps` each made `agent list` and `fleet` slow on macOS.
+/// this way, so a `ps` each made `agent fleet` slow on macOS.
 pub(crate) fn proc_start(pid: i32) -> Option<String> {
     kernel_start(pid).or_else(|| ps_start(pid))
 }

@@ -58,7 +58,7 @@ The dream's digest, what it was given:
 - Sessions: `agent logs <session> --talk`, then `--grep TEXT` and `--start
   N --lines 1 --full`; `--since TIME` for what a session added lately.
   What you read of transcripts has its secrets redacted.
-- Live state: `agent list`, `agent fleet`, `agent sessions`, `agent dream
+- Live state: `agent fleet`, `agent sessions`, `agent dream
   state`, `agent friction list|show`, `agent
   index search "words"` and `agent index show <path>` (the map of every
   project: what a file is now), git that reads (`git -C <repo>

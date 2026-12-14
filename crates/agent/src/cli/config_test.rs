@@ -28,9 +28,12 @@ fn config_command_defaults_json_and_human() {
     assert_eq!(find("quiet")["value"], false);
     assert_eq!(find("quiet")["source"], "default");
     assert_eq!(find("default_scrollback")["default"], 500);
-    assert_eq!(find("manage.stale_days")["value"], 14);
-    assert_eq!(find("manage.history")["value"], 200);
-    assert_eq!(find("manage.backup_keep")["value"], 0);
+    assert!(
+        settings
+            .iter()
+            .all(|s| !s["key"].as_str().unwrap_or("").starts_with("manage.")),
+        "manage.* settings must be gone"
+    );
     assert!(
         settings
             .iter()
@@ -70,7 +73,6 @@ fn config_command_precedence_and_unknown_key_warning_even_when_quiet() {
             "backend": "claude",
             "unknown_top_key": 42,
             "run": {"memory_high": "20G", "memory_max": "24G", "memory_swap_max": "0", "protect_termd": false, "bogus_run": 1},
-            "manage": {"stale_days": 7, "history": 50, "hosts": ["hub"], "usage_budget": "1s", "backup_keep": 3},
             "spawn": {"effort": "high", "models": {"claude": "opus"}},
             "focus": {"for_bot": "phone"}
         }"#,
@@ -110,8 +112,6 @@ fn config_command_precedence_and_unknown_key_warning_even_when_quiet() {
     assert_eq!(find("run.memory_high")["value"], "20G");
     assert_eq!(find("run.memory_max")["value"], "24G");
     assert_eq!(find("run.memory_swap_max")["value"], "0");
-    assert_eq!(find("manage.stale_days")["value"], 7);
-    assert_eq!(find("manage.backup_keep")["value"], 3);
     assert_eq!(find("spawn.effort")["value"], "high");
     assert_eq!(find("spawn.models.claude")["value"], "opus");
     assert_eq!(find("focus.for_bot")["value"], "phone");
@@ -164,12 +164,12 @@ fn backend_config_file_has_no_unknown_warnings_and_names_file_on_error() {
 
     // Invalid value in `--backend-config` names BOTH the file path and dotted key.
     let bad_path = env.dir.path().join("bad-app.json");
-    std::fs::write(&bad_path, r#"{"manage":{"stale_days":-5}}"#).unwrap();
+    std::fs::write(&bad_path, r#"{"spawn":{"effort":"ultra"}}"#).unwrap();
     let bad_str = bad_path.to_string_lossy().into_owned();
     let (_out, res) = env.run(&["config", "--backend-config", &bad_str]);
-    let err = format!("{:#}", res.expect_err("negative stale_days must fail"));
+    let err = format!("{:#}", res.expect_err("invalid effort must fail"));
     assert!(
-        err.contains("bad-app.json") && err.contains("manage.stale_days"),
+        err.contains("bad-app.json") && err.contains("spawn.effort"),
         "expected file path and key in error, got: {err}"
     );
 }
@@ -256,146 +256,6 @@ fn focus_for_bot_from_config_override_clear_and_non_set_ops() {
     res.unwrap();
     let (_out, res) = env.run(&["focus", "--client", "wall", "--clear", "--json"]);
     res.unwrap();
-}
-
-#[test]
-fn manage_view_and_backup_config_precedence_and_overrides() {
-    let mut env = TestEnv::new();
-    env.no_bus();
-    env.ctx.set_termd(Arc::new(super::testenv::NoTerm));
-
-    // Seed 3 command-log rows so `--history` / `manage.history` visibly truncates.
-    for cmd in ["list", "status", "version"] {
-        let mut rec = agent_store::CommandRecord {
-            args: vec![cmd.to_string()],
-            started_at: agent_store::Time::now(),
-            ..Default::default()
-        };
-        env.store().log_command(&mut rec).unwrap();
-    }
-
-    // Seed an old Claude transcript so `manage.stale_days` visibly flags it stale.
-    let proj_dir = env.dir.path().join("claude-projects").join("-tmp-work");
-    std::fs::create_dir_all(&proj_dir).unwrap();
-    let tx_path = proj_dir.join("11111111-1111-1111-1111-111111111111.jsonl");
-    std::fs::write(
-        &tx_path,
-        "{\"type\":\"user\",\"cwd\":\"/tmp/work\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\n",
-    )
-    .unwrap();
-    // Set mtime to 10 days ago.
-    let ten_days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(10 * 86400);
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(&tx_path)
-        .unwrap()
-        .set_modified(ten_days_ago)
-        .unwrap();
-    let claude_dir_str = env
-        .dir
-        .path()
-        .join("claude-projects")
-        .to_string_lossy()
-        .into_owned();
-
-    write_config(
-        &env,
-        &format!(
-            r#"{{
-                "claude_projects_dir": {claude_dir_str:?},
-                "agy_brain_dir": "",
-                "kimi_sessions_dir": "",
-                "manage": {{
-                    "history": 1,
-                    "hosts": ["local"],
-                    "stale_days": 5,
-                    "usage_budget": "500us",
-                    "backup_keep": 1
-                }}
-            }}"#
-        ),
-    );
-
-    // `manage.history: 1` limits history; `manage.stale_days: 5` flags the 10-day-old session stale;
-    // `manage.usage_budget: "500us"` parses cleanly with the unified Go duration parser.
-    let (out, res) = env.run(&["manage", "view", "--only", "history,sessions", "--json"]);
-    res.unwrap();
-    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(v["hosts"].as_array().unwrap().len(), 1);
-    assert_eq!(v["hosts"][0]["history"].as_array().unwrap().len(), 1);
-    let sessions = v["hosts"][0]["sessions"].as_array().unwrap();
-    assert_eq!(sessions.len(), 1, "expected seeded session: {v}");
-    assert_eq!(
-        sessions[0]["stale"], true,
-        "manage.stale_days=5 must flag 10d session stale"
-    );
-
-    // `--stale-days 0` overrides `manage.stale_days: 5`; `--history 3` overrides `manage.history: 1`;
-    // `--local` does NOT conflict with `manage.hosts`.
-    let (out, res) = env.run(&[
-        "manage",
-        "view",
-        "--local",
-        "--history",
-        "3",
-        "--stale-days",
-        "0",
-        "--usage-budget",
-        "0",
-        "--only",
-        "history,sessions",
-        "--json",
-    ]);
-    res.unwrap();
-    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(v["hosts"][0]["history"].as_array().unwrap().len(), 3);
-    assert_eq!(
-        v["hosts"][0]["sessions"][0]["stale"], false,
-        "--stale-days 0 must override manage.stale_days=5"
-    );
-
-    // `--hosts ""` clears `manage.hosts`, and `+2s` / `""` both parse cleanly for `--usage-budget`.
-    for budget in ["+2s", ""] {
-        let (_out, res) = env.run(&[
-            "manage",
-            "view",
-            "--hosts",
-            "",
-            "--usage-budget",
-            budget,
-            "--only",
-            "agents",
-            "--json",
-        ]);
-        res.unwrap_or_else(|e| panic!("--usage-budget {budget:?} failed: {e:#}"));
-    }
-
-    // `manage.backup_keep: 1` deletes older backups automatically; `--keep 0` overrides to keep all.
-    let (_out, res) = env.run(&["manage", "backup"]);
-    res.unwrap();
-    let (_out, res) = env.run(&["manage", "backup"]);
-    res.unwrap();
-    let backups_dir = env.dir.path().join("backups");
-    let count_backups = || {
-        std::fs::read_dir(&backups_dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().ends_with(".db"))
-            .count()
-    };
-    assert_eq!(
-        count_backups(),
-        1,
-        "manage.backup_keep=1 should retain 1 backup"
-    );
-
-    let (_out, res) = env.run(&["manage", "backup", "--keep", "0"]);
-    res.unwrap();
-    assert_eq!(
-        count_backups(),
-        2,
-        "--keep 0 must override manage.backup_keep=1 and keep all backups"
-    );
 }
 
 #[test]

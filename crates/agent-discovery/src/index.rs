@@ -82,7 +82,7 @@ impl Index {
     }
 
     /// Names every harness a session has: [`HARNESSES`], and the backend of a
-    /// workgroup agent listed with no transcript (`aider`, say).
+    /// workgroup agent listed with no transcript (`shell`, say).
     pub fn harnesses(&self) -> Vec<String> {
         let mut out: Vec<String> = HARNESSES.iter().map(|s| (*s).to_string()).collect();
         for s in &self.j.sessions {

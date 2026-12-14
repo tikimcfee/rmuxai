@@ -166,7 +166,7 @@ fn highlighted_or(d: &Dialog, other: &str) -> String {
 /// dialogHint says how a person gets an agent past a dialog.
 pub(crate) fn dialog_hint(agent: &Agent) -> String {
     format!(
-        "agent deny {} closes it (Esc), agent approve {} picks the highlighted option (Enter), or agent capture {} shows it and agent key {} <key> answers it otherwise; held messages are typed in once it's gone",
+        "agent respond {} deny closes it (Esc), agent respond {} approve picks the highlighted option (Enter), or agent logs {} --screen shows it and `agent keys {} --key <chord>` answers it otherwise; held messages are typed in once it's gone",
         agent.name, agent.name, agent.name, agent.session_name
     )
 }

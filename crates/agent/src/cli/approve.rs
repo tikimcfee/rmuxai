@@ -1,140 +1,194 @@
-//! `agent approve`, `agent deny` (Go: internal/cli/approve.go).
+//! `agent respond`: answer an agent's waiting prompt (approve, always, deny, or freeform reply).
 use agent_base::types::PermissionResponse;
-use agent_bus::{AgentRef, RespondRequest};
+use agent_bus::{AgentRef, RESPONSE_TEXT, RespondRequest};
 use agent_service::{Context, PermissionOptions, one_line, permission_response_name};
 
 use super::command::{ArgRule, Def, Doc};
 use super::remote::{call_remote, parse_target};
 use super::root::Ctx;
 
-// `agent approve`
+// `agent respond`
 
-pub const DOC: Doc = Doc {
-    use_line: "approve <name>[@host]",
-    short: "Answer yes to an agent's permission prompt",
-    long: r#"Approve answers "yes" to the permission prompt an agent is waiting on, and
-says which prompt it answered.
+pub const RESPOND: Doc = Doc {
+    use_line: "respond <name>[@host] <reply...>",
+    short: "Answer an agent's prompt: approve, always, deny, or a freeform reply",
+    long: r#"Respond answers a prompt an agent is waiting on.
 
-Check what it's asking first: "agent status <name> -v" shows the pending
-tool call in full. Refuses unless the agent's status is "waiting", and refuses
-dialogs that are questions for the user rather than permission prompts (e.g.
-Claude's AskUserQuestion: answer those with "agent keys"; a send to a waiting
-Claude agent is held for the end of its turn). --force overrides both.
+Inspect what it is asking first with "agent status <name> -v" (or
+"agent logs <name> --screen"). Refuses unless the agent's status is "waiting"
+(--force overrides), and --expect TOOL refuses if the pending prompt changed
+to another tool in the meantime.
 
-Use --expect with the tool you inspected, so a prompt that replaced it in the
-meantime isn't approved blind. An agent on another host is addressed as
-name@host (needs a running bus); its host runs the same checks.
+Built-in responses (case-insensitive single word):
+  approve           approve a permission, workspace-trust, or CLI dialog prompt
+                    (--always picks "yes, don't ask again" when offered)
+  always            same as "approve --always"
+  deny              reject a permission, trust, or dialog prompt
+  yes, y, no, n     approve/deny at permission/trust/dialog prompts, or typed
+                    as literal text at interactive question prompts
 
-At the CLI's workspace trust prompt (Claude or agy in a folder it hasn't
-trusted; status shows tool "trust", detail "trust: <folder>"), approve
-picks "Yes, I trust this folder", which trusts it for good (so there is no
---always), and the CLI starts. --expect trust names that prompt. A message
-spawn held while the prompt was up goes in once the CLI is at its prompt.
+Any other reply (such as a choice number or short answer to an interactive
+question like AskUserQuestion / ask_question) is typed literally into the
+agent's waiting prompt followed by Enter. Freeform text is refused at binary
+permission, trust, and CLI dialog prompts unless --force is given, so a typo
+cannot accidentally approve a menu.
 
-At a dialog Claude shows on its own (an offer or notice at startup or
-after a turn; status shows tool "dialog", detail "dialog: <title>; Enter
-picks: <option>"), approve presses Enter, picking the option the detail
-names. --expect dialog names it. Held messages go in once the dialog is
-gone and the agent has been at its prompt for 10s."#,
-    example: r#"  agent status helper -v && agent approve helper --expect Bash
-  agent approve helper --always   # Claude's "yes, don't ask again" option
-  agent approve helper --expect trust   # trust the folder at its trust prompt
-  agent approve helper --expect dialog  # pick a dialog's highlighted option
-  agent approve helper@hub --expect Bash"#,
-    args: ArgRule::Exact(1),
+An agent on another host is addressed as name@host (needs a running bus)."#,
+    example: r#"  agent status helper -v && agent respond helper approve --expect Bash
+  agent respond helper always --expect Bash
+  agent respond helper deny --expect Bash
+  agent respond helper approve --expect trust
+  agent respond helper 2 --expect AskUserQuestion
+  agent respond helper@hub approve --expect Bash"#,
+    args: ArgRule::Min(2),
     ..Doc::DEFAULT
 };
 
-/// The flags and arguments of `agent approve`.
-#[derive(clap::Args, Debug, Clone)]
-pub struct Args {
-    #[arg(long = "always", help = "Approve and stop asking for this kind of action")]
+/// The flags and arguments of `agent respond`.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct RespondArgs {
+    #[arg(
+        long = "always",
+        help = "With approve: approve and stop asking for this kind of action"
+    )]
     pub always: bool,
     #[arg(
         long = "expect",
         value_name = "string",
         default_value = "",
-        help = "Refuse unless the pending prompt is for this tool (see status -v)",
+        help = "Refuse unless the pending prompt is for this tool (see status -v)"
     )]
     pub expect: String,
-    #[arg(long = "force", help = "Send even if the agent isn't waiting on a permission prompt")]
-    pub force: bool,
-    /// The positional arguments, checked against DOC.args.
-    #[arg(hide = true)]
-    pub args: Vec<String>,
-}
-
-pub fn def() -> Def {
-    leaf!(DOC, Args, run)
-}
-
-pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
-    let (resp, verb) = if args.always {
-        (PermissionResponse::ApproveAlways, "Always approved")
-    } else {
-        (PermissionResponse::Approve, "Approved")
-    };
-    respond_permission(ctx, &args.args[0], resp, verb, args.force, &args.expect)
-}
-
-// `agent deny`
-
-pub const DENY: Doc = Doc {
-    use_line: "deny <name>[@host]",
-    short: "Answer no to an agent's permission prompt",
-    long: r#"Deny rejects the permission prompt an agent is waiting on. For Claude this
-cancels the current turn; follow up with "agent send" to redirect it.
-
-Refuses unless the agent's status is "waiting" and the prompt is still on
-screen (override with --force): for Claude the deny key is Escape, which
-would cancel the turn if the prompt was answered in the meantime.
-
-At the CLI's workspace trust prompt, deny picks "No, exit": the CLI exits,
-and the agent is ended (quit).
-
-At a dialog Claude shows on its own (status shows tool "dialog"), deny
-presses Escape, which closes it (an offer takes it for "not now"); no turn
-is cancelled. Held messages go in once the agent has been at its prompt
-for 10s."#,
-    example: r#"  agent deny helper
-  agent deny helper --expect Bash
-  agent deny helper --expect trust   # decline its workspace trust prompt
-  agent deny helper --expect dialog  # close a dialog Claude showed on its own
-  agent deny helper@hub"#,
-    args: ArgRule::Exact(1),
-    ..Doc::DEFAULT
-};
-
-/// The flags and arguments of `agent deny`.
-#[derive(clap::Args, Debug, Clone)]
-pub struct DenyArgs {
     #[arg(
-        long = "expect",
-        value_name = "string",
-        default_value = "",
-        help = "Refuse unless the pending prompt is for this tool (see status -v)",
+        long = "force",
+        help = "Send even if the agent isn't waiting on a prompt"
     )]
-    pub expect: String,
-    #[arg(long = "force", help = "Send even if the agent isn't waiting on a permission prompt")]
     pub force: bool,
-    /// The positional arguments, checked against DENY.args.
+    /// The positional arguments, checked against RESPOND.args.
     #[arg(hide = true)]
     pub args: Vec<String>,
 }
 
-pub fn deny_def() -> Def {
-    leaf!(DENY, DenyArgs, run_deny)
+pub fn respond_def() -> Def {
+    leaf!(RESPOND, RespondArgs, run_respond)
 }
 
-pub fn run_deny(ctx: &Ctx, args: &DenyArgs) -> anyhow::Result<()> {
-    respond_permission(
-        ctx,
-        &args.args[0],
-        PermissionResponse::Deny,
-        "Denied",
-        args.force,
-        &args.expect,
-    )
+pub fn run_respond(ctx: &Ctx, args: &RespondArgs) -> anyhow::Result<()> {
+    let target = &args.args[0];
+    let reply = args.args[1..].join(" ");
+    if args.args.len() == 2 {
+        let raw = args.args[1].trim();
+        match raw.to_ascii_lowercase().as_str() {
+            "approve" => {
+                let (resp, verb) = if args.always {
+                    (PermissionResponse::ApproveAlways, "Always approved")
+                } else {
+                    (PermissionResponse::Approve, "Approved")
+                };
+                return respond_permission(ctx, target, resp, verb, "", args.force, &args.expect);
+            }
+            "yes" | "y" => {
+                let (resp, verb) = if args.always {
+                    (PermissionResponse::ApproveAlways, "Always approved")
+                } else {
+                    (PermissionResponse::Approve, "Approved")
+                };
+                let fallback = if args.always { "" } else { raw };
+                return respond_permission(
+                    ctx,
+                    target,
+                    resp,
+                    verb,
+                    fallback,
+                    args.force,
+                    &args.expect,
+                );
+            }
+            "always" => {
+                return respond_permission(
+                    ctx,
+                    target,
+                    PermissionResponse::ApproveAlways,
+                    "Always approved",
+                    "",
+                    args.force,
+                    &args.expect,
+                );
+            }
+            "deny" => {
+                if args.always {
+                    anyhow::bail!("--always goes with approve, not deny");
+                }
+                return respond_permission(
+                    ctx,
+                    target,
+                    PermissionResponse::Deny,
+                    "Denied",
+                    "",
+                    args.force,
+                    &args.expect,
+                );
+            }
+            "no" | "n" => {
+                if args.always {
+                    anyhow::bail!("--always goes with approve, not deny");
+                }
+                return respond_permission(
+                    ctx,
+                    target,
+                    PermissionResponse::Deny,
+                    "Denied",
+                    raw,
+                    args.force,
+                    &args.expect,
+                );
+            }
+            _ => {}
+        }
+    }
+    if args.always {
+        anyhow::bail!("--always goes with approve, not a freeform reply");
+    }
+    respond_freeform(ctx, target, &reply, args.force, &args.expect)
+}
+
+fn respond_freeform(
+    ctx: &Ctx,
+    name: &str,
+    reply: &str,
+    force: bool,
+    expect: &str,
+) -> anyhow::Result<()> {
+    let (r, remote) = parse_target(ctx, name)?;
+    if remote {
+        let req = RespondRequest {
+            agent: String::new(),
+            response: RESPONSE_TEXT.to_string(),
+            force,
+            expect_tool: expect.to_string(),
+            text: reply.to_string(),
+        };
+        call_remote(ctx, &r.host, |c| c.respond(&Context::background(), &r, req))?;
+        return ctx.write_out(&format!("Responded to {name}'s prompt.\n"));
+    }
+    let info = ctx.service()?.respond_text(
+        &r.name,
+        reply,
+        PermissionOptions {
+            force,
+            expect_tool: expect.to_string(),
+        },
+    )?;
+    let prompt = if !info.tool.is_empty() {
+        format!("{} prompt", info.tool)
+    } else {
+        "prompt".to_string()
+    };
+    let mut line = format!("Responded to {name}'s {prompt}");
+    if !info.detail.is_empty() {
+        line += &format!(" ({})", one_line(&info.detail));
+    }
+    ctx.write_out(&(line + ".\n"))
 }
 
 fn respond_permission(
@@ -142,23 +196,27 @@ fn respond_permission(
     name: &str,
     resp: PermissionResponse,
     verb: &str,
+    fallback_text: &str,
     force: bool,
     expect: &str,
 ) -> anyhow::Result<()> {
     let (r, remote) = parse_target(ctx, name)?;
-    let info = if remote {
-        remote_respond(ctx, &r, resp, force, expect)?;
-        None
+    let (info, sent_as_text) = if remote {
+        remote_respond(ctx, &r, resp, fallback_text, force, expect)?;
+        (None, !fallback_text.is_empty())
     } else {
-        Some(ctx.service()?.respond_permission(
+        let (info, as_text) = ctx.service()?.respond_keyword_or_text(
             &r.name,
             resp,
+            fallback_text,
             PermissionOptions {
                 force,
                 expect_tool: expect.to_string(),
             },
-        )?)
+        )?;
+        (Some(info), as_text)
     };
+    let verb = if sent_as_text { "Responded to" } else { verb };
     let prompt = match &info {
         Some(i) if !i.tool.is_empty() => format!("{} prompt", i.tool),
         _ => "prompt".to_string(),
@@ -170,7 +228,8 @@ fn respond_permission(
         line += &format!(" ({})", one_line(&i.detail));
     }
     ctx.write_out(&(line + ".\n"))?;
-    if resp == PermissionResponse::Deny
+    if !sent_as_text
+        && resp == PermissionResponse::Deny
         && let Some(i) = &info
         && !i.is_trust_prompt()
         && !i.is_dialog()
@@ -188,6 +247,7 @@ fn remote_respond(
     ctx: &Ctx,
     r: &AgentRef,
     resp: PermissionResponse,
+    fallback_text: &str,
     force: bool,
     expect: &str,
 ) -> anyhow::Result<()> {
@@ -197,6 +257,7 @@ fn remote_respond(
         response,
         force,
         expect_tool: expect.to_string(),
+        text: fallback_text.to_string(),
     };
     call_remote(ctx, &r.host, |c| c.respond(&Context::background(), r, req))
 }

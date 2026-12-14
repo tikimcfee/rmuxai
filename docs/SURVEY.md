@@ -15,7 +15,7 @@ messaging).
   to individual panes.
 - **What `rmuxai` uniquely provides:**
   1. **Real attachable terminals (`g3d-termd`) across multiple vendors**
-     (`claude`, `agy`, `aider`, custom JSON backends, and local-model sessions)
+     (`claude`, `agy`, custom JSON backends, and local-model sessions)
      without idle auto-retirement.
   2. **A self-hosted cross-machine bus with pinned TLS 1.3 and nkeys**—no
      vendor cloud relay or subscription login required, so API-key, enterprise,
@@ -23,8 +23,8 @@ messaging).
      same footing.
   3. **Remote permission inspection and `--expect`-guarded answering** across
      vendors after viewing the full tool input (`agent status -v`).
-  4. **Recursive spawning** (helpers nest under their parent in `agent list`,
-     and any agent can resume, revive or clean up another) and **agent-filed friction**
+  4. **Recursive spawning** (helpers nest under their parent in `agent fleet`,
+     and any agent can resume, restart, or clean up another) and **agent-filed friction**
      (`agent friction`) as an executable changelog.
 
 ## 2. Peer CLIs, orchestrators, and protocols
@@ -116,7 +116,7 @@ safe `agent` commands (`internal/allowcmd`), multi-agent `wait` (`--any`,
 Remaining candidates, roughly by leverage:
 
 1. **Hook-returned permission decisions:** let `agent hook` / `report --hook`
-   wait briefly for an `agent approve` / `deny` decision on `PermissionRequest`
+   wait briefly for an `agent respond` (`approve` / `deny`) decision on `PermissionRequest`
    (Claude) and `PreToolUse` (`agy`) and return the structured decision JSON on
    stdout, closing the screen-check keystroke race while keeping keystrokes as
    a fallback. Probe first whether a bounded wait delays the local TUI prompt

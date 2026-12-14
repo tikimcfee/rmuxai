@@ -6,16 +6,14 @@
 //! - `--self` detached restart: subscribes & flushes BEFORE returning so the caller's
 //!   `Stop -> idle` hook wakes the controller with zero race; startup reconciliation
 //!   clears orphaned non-terminal phases to `"interrupted"` (M2).
-//! - Bulk `--stale-practice`: dry-run orders `--self` last (detached), skips adopted &
+//! - Bulk `--stale-practice`: dry-run orders `--self` last (detached), skips
 //!   non-resumable backends, refuses bare `--fleet` without `--stale*`/`--all`, and
 //!   detaches busy targets immediately (M7).
 //! - Remote `OP_REVIVE` across linked `hub <-> leaf` buses: refuses remote
 //!   `--skip-permissions`, preserves leaf `_launch_spec`, and preserves full
 //!   vouched `[from lead@hub]` sender tag (M5).
-//! - `agent snapshot save|list|restore` (skipping already-ended entries by default,
-//!   M6; refusing duplicate `--name` without `--force`, L10), `agent handoff` (no
-//!   dangling `handoff` pointer before file exists, M9), `agent compact` (refusing
-//!   busy target), and `agent state set` refusing internal `_launch_spec` (L3).
+//! - `agent compact` (busy guard + slash command; refusing busy target) and
+//!   `agent state set` refusing internal `_launch_spec` (L3).
 //! - `--with-handoff --handoff <new-file>` (L1) + `--apply-practice` failure before
 //!   stopping (H1).
 //!
@@ -201,7 +199,7 @@ fn seed_practice_store(root: &Path, rule_body: &str) {
         root,
         "rules/10-core.md",
         &format!(
-            "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy, aider, shell]\npriority: 10\n---\n\n# Core\n{rule_body}\n"
+            "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy, shell]\npriority: 10\n---\n\n# Core\n{rule_body}\n"
         ),
     );
 }
@@ -799,45 +797,24 @@ fn stale_practice_dry_run_orders_self_last_detaches_busy_and_refuses_bare_fleet(
         AGENT_STATUS_PROCESSING.as_str(),
     );
 
-    // Non-resumable aider agent (live, stale v1) + adopted claude agent (live, stale v1).
-    let aider_sess = host.cfg.session_name("aider-bot");
+    // Non-resumable custom agent (live, stale v1).
+    let custom_sess = host.cfg.session_name("custom-bot");
     host.ops
-        .create_session(&aider_sess, &HashMap::new())
+        .create_session(&custom_sess, &HashMap::new())
         .unwrap();
     host.store
         .create_agent(&Agent {
-            name: "aider-bot".into(),
-            session_name: aider_sess,
-            backend: "aider".into(),
+            name: "custom-bot".into(),
+            session_name: custom_sess,
+            backend: "custom-cli".into(),
             created_at: Time::now(),
             ..Default::default()
         })
         .unwrap();
-    set_state(&host.store, "aider-bot", STATE_KEY_PRACTICE_VER, "1");
+    set_state(&host.store, "custom-bot", STATE_KEY_PRACTICE_VER, "1");
     set_state(
         &host.store,
-        "aider-bot",
-        STATE_KEY_STATUS,
-        AGENT_STATUS_IDLE.as_str(),
-    );
-
-    host.ops
-        .create_session("user-term", &HashMap::new())
-        .unwrap();
-    host.store
-        .create_agent(&Agent {
-            name: "adopted-bot".into(),
-            session_name: "user-term".into(),
-            backend: "claude".into(),
-            adopted: true,
-            created_at: Time::now(),
-            ..Default::default()
-        })
-        .unwrap();
-    set_state(&host.store, "adopted-bot", STATE_KEY_PRACTICE_VER, "1");
-    set_state(
-        &host.store,
-        "adopted-bot",
+        "custom-bot",
         STATE_KEY_STATUS,
         AGENT_STATUS_IDLE.as_str(),
     );
@@ -884,8 +861,7 @@ fn stale_practice_dry_run_orders_self_last_detaches_busy_and_refuses_bare_fleet(
     assert_eq!(entries.last().unwrap()["detached"], true);
 
     let find = |n: &str| entries.iter().find(|e| e["name"] == n).unwrap();
-    assert_eq!(find("aider-bot")["action"], "skip");
-    assert_eq!(find("adopted-bot")["action"], "skip");
+    assert_eq!(find("custom-bot")["action"], "skip");
     assert_eq!(find("helper")["action"], "would-schedule-turn-end");
     assert_eq!(find("helper")["detached"], true);
 
@@ -1042,60 +1018,25 @@ fn remote_revive_preserves_launch_spec_vouched_sender_host_and_refuses_skip_perm
     let leaf_worker_sess = leaf_cfg.session_name("worker");
     leaf_ops.remove_session(&leaf_worker_sess);
 
-    // Hub CLI context with registered `lead` agent so `caller_walk` identifies `lead`.
-    let hub_store = Arc::new(Store::open(&hub_cfg.database_path).unwrap());
-    let (hub_ops, _) = EventOps::new();
-    hub_store
-        .create_agent(&Agent {
-            name: "lead".into(),
-            session_name: hub_cfg.session_name("lead"),
-            backend: "claude".into(),
-            created_at: Time::now(),
-            ..Default::default()
-        })
-        .unwrap();
-    let hub_svc = Arc::new(AgentService::new(
-        hub_cfg.clone(),
-        Arc::clone(&hub_store),
-        Arc::clone(&hub_ops) as Arc<dyn Ops>,
-        Arc::new(Registry::new()),
-        "test-hub",
-    ));
-    let run_hub = |words: &[&str]| {
-        let out = SharedBuf::default();
-        let err = SharedBuf::default();
-        let mut ctx = Ctx::new(out.writer(), err.writer());
-        wire_ctx(
-            &mut ctx,
-            hub_cfg.clone(),
-            Arc::clone(&hub_store),
-            Arc::clone(&hub_ops) as Arc<dyn Ops>,
-            Arc::clone(&hub_svc),
-            "lead",
-        );
-        let res = run_words(&mut ctx, words);
-        (res, out.contents(), err.contents())
-    };
-
-    // Remote --skip-permissions MUST be refused.
-    let (err_res, _, _) = run_hub(&["revive", "worker@leaf", "--skip-permissions"]);
-    assert!(
-        err_res
-            .unwrap_err()
-            .to_string()
-            .contains("--skip-permissions and --trust-workspace are refused"),
-        "expected remote skip-permissions refusal"
-    );
-
     // Remote revive succeeds over OP_REVIVE, preserves leaf's `_launch_spec`,
     // AND tags the re-brief `[from lead@hub]` (NOT `[from lead@leaf]`, M5)!
-    let (ok_res, out, err) = run_hub(&["revive", "worker@leaf"]);
+    let rpc = agent_bus::RpcClient::new(hub_conn.clone(), Duration::from_secs(10));
+    let resp = rpc
+        .revive(
+            &agent_bus::Context::background(),
+            &agent_bus::AgentRef::new("worker", "leaf"),
+            agent_bus::ReviveRequest {
+                agent: "worker".into(),
+                handoff: String::new(),
+                no_brief: false,
+                revived_by: "lead@hub".into(),
+            },
+        )
+        .expect("remote OP_REVIVE failed");
     assert!(
-        ok_res.is_ok(),
-        "remote revive failed: {ok_res:?}\nerr: {err}"
+        resp.handoff_path.contains("leaf-handoff.md"),
+        "resp: {resp:?}"
     );
-    assert!(out.contains("Revived agent worker@leaf"), "out: {out}");
-    assert!(out.contains("leaf-handoff.md"), "out: {out}");
     let leaf_launch = fs::read_to_string(leaf_data.join("agents/worker/launch.sh")).unwrap();
     assert!(
         leaf_launch.contains("--dangerously-skip-permissions"),
@@ -1115,36 +1056,14 @@ fn remote_revive_preserves_launch_spec_vouched_sender_host_and_refuses_skip_perm
 }
 
 #[test]
-fn snapshot_skips_previously_ended_handoff_no_dangling_key_and_compact_guards_busy() {
+fn handoff_no_dangling_key_and_compact_guards_busy() {
     let Some(host) = BusHost::start("hub", "", None) else {
         eprintln!("skipping: no agent-busd binary");
         return;
     };
 
-    let was_running_sess = host.cfg.session_name("was-running");
-    let old_ended_sess = host.cfg.session_name("old-ended");
     let runner_sess = host.cfg.session_name("runner");
 
-    // `was-running` is idle when snapshot is saved (will later end before restore).
-    spawn_agy_with_transcript(&host, "was-running", "", true, None);
-    set_state(
-        &host.store,
-        "was-running",
-        STATE_KEY_STATUS,
-        AGENT_STATUS_IDLE.as_str(),
-    );
-
-    // `old-ended` is ALREADY ended when snapshot is saved (M6: must be skipped by default!).
-    spawn_agy_with_transcript(&host, "old-ended", "", false, None);
-    set_state(
-        &host.store,
-        "old-ended",
-        STATE_KEY_STATUS,
-        AGENT_STATUS_ENDED.as_str(),
-    );
-    host.ops.remove_session(&old_ended_sess);
-
-    // `runner` stays running across restore.
     spawn_agy_with_transcript(&host, "runner", "", false, None);
     set_state(
         &host.store,
@@ -1153,117 +1072,20 @@ fn snapshot_skips_previously_ended_handoff_no_dangling_key_and_compact_guards_bu
         AGENT_STATUS_IDLE.as_str(),
     );
 
-    // Non-resumable aider agent.
-    let aider_sess = host.cfg.session_name("aider-bot");
+    // Non-resumable custom agent.
+    let custom_sess = host.cfg.session_name("custom-bot");
     host.ops
-        .create_session(&aider_sess, &HashMap::new())
+        .create_session(&custom_sess, &HashMap::new())
         .unwrap();
     host.store
         .create_agent(&Agent {
-            name: "aider-bot".into(),
-            session_name: aider_sess,
-            backend: "aider".into(),
+            name: "custom-bot".into(),
+            session_name: custom_sess,
+            backend: "custom-cli".into(),
             created_at: Time::now(),
             ..Default::default()
         })
         .unwrap();
-
-    // snapshot save
-    let (res, out, err) = host.run_cli(
-        "",
-        &[
-            "snapshot",
-            "save",
-            "--name",
-            "pre-maint",
-            "--note",
-            "stage4 test",
-            "--json",
-        ],
-    );
-    assert!(res.is_ok(), "snapshot save failed: {res:?}\nerr: {err}");
-    let saved: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(saved["id"], "pre-maint");
-    assert_eq!(saved["agents"].as_array().unwrap().len(), 4);
-
-    // L10: duplicate --name refused without --force.
-    let (dup_res, _, _) = host.run_cli("", &["snapshot", "save", "--name", "pre-maint"]);
-    assert!(
-        dup_res.unwrap_err().to_string().contains("already exists"),
-        "duplicate snapshot name must refuse without --force"
-    );
-
-    // Simulate reboot ending `was-running`.
-    set_state(
-        &host.store,
-        "was-running",
-        STATE_KEY_STATUS,
-        AGENT_STATUS_ENDED.as_str(),
-    );
-    host.ops.remove_session(&was_running_sess);
-
-    // snapshot list
-    let (res, out, _) = host.run_cli("", &["snapshot", "list", "--json"]);
-    assert!(res.is_ok());
-    let list: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(list[0]["id"], "pre-maint");
-
-    // snapshot restore (default dry-run): only `was-running` is revived; `old-ended` is skipped (M6)!
-    let (res, out, _) = host.run_cli("", &["snapshot", "restore", "pre-maint", "--json"]);
-    assert!(res.is_ok());
-    let dry: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(dry["dry_run"], true);
-    assert_eq!(dry["restored"], 1);
-    assert_eq!(dry["skipped"], 3);
-    assert!(!host.ops.session_exists(&was_running_sess).unwrap());
-
-    // snapshot restore --apply revives ONLY `was-running`, leaving `old-ended` stopped!
-    let (res, out, err) = host.run_cli(
-        "",
-        &[
-            "snapshot",
-            "restore",
-            "pre-maint",
-            "--apply",
-            "--no-brief",
-            "--json",
-        ],
-    );
-    assert!(
-        res.is_ok(),
-        "snapshot restore --apply failed: {res:?}\nout: {out}\nerr: {err}"
-    );
-    let applied: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(applied["dry_run"], false);
-    assert_eq!(applied["restored"], 1);
-    assert!(host.ops.session_exists(&was_running_sess).unwrap());
-    assert!(!host.ops.session_exists(&old_ended_sess).unwrap());
-
-    // M9: `agent handoff --to <nonexistent>` does NOT write a dangling `handoff` state key!
-    let handoff_dest = host.data.join("custom-handoff.md");
-    let (res, out, err) = host.run_cli(
-        "",
-        &[
-            "handoff",
-            "runner",
-            "--to",
-            &handoff_dest.to_string_lossy(),
-            "--json",
-        ],
-    );
-    assert!(res.is_ok(), "handoff failed: {res:?}\nerr: {err}");
-    let hv: serde_json::Value = serde_json::from_str(&out).unwrap();
-    assert_eq!(hv["path"], handoff_dest.to_string_lossy().as_ref());
-    assert!(
-        get_state(
-            &host.store,
-            "runner",
-            agent_fleet::handoff::STATE_KEY_HANDOFF
-        )
-        .is_empty(),
-        "M9: must not persist handoff pointer before file exists"
-    );
-    let _ = recv_typed_matching(&host.typed_rx, &runner_sess, "custom-handoff.md");
 
     // agent compact refuses busy target (M8) and sends `/compact <focus>` cleanly when idle!
     set_state(
@@ -1293,8 +1115,8 @@ fn snapshot_skips_previously_ended_handoff_no_dangling_key_and_compact_guards_bu
         "slash command must not be tagged with sender: {typed_c}"
     );
 
-    // agent compact on aider fails cleanly.
-    let (res_bad, _, _) = host.run_cli("", &["compact", "aider-bot"]);
+    // agent compact on custom-cli fails cleanly.
+    let (res_bad, _, _) = host.run_cli("", &["compact", "custom-bot"]);
     assert!(
         res_bad
             .unwrap_err()

@@ -102,7 +102,7 @@ impl FakeSystemd {
             let info = BusInfo {
                 host: env.ctx.cfg().host.clone(),
                 client_url: "unixsock-stream/bus.sock".into(),
-                remote_ops: vec!["list".into(), "status".into()],
+                remote_ops: vec!["fleet".into(), "status".into()],
                 ..Default::default()
             };
             let data = serde_json::to_vec(&info).unwrap();
@@ -289,7 +289,7 @@ fn service_runs_the_bus() {
     let out = run(&mut env, &["bus", "service", "status"]);
     for want in [
         "rmuxai-bus.service: active, enabled",
-        "saved settings: --remote-ops list,status,capture,",
+        "saved settings: --remote-ops status,capture,",
         "rmuxai-resume.service: enabled; at boot it resumes every agent",
         "Linger is on",
     ] {
@@ -301,7 +301,7 @@ fn service_runs_the_bus() {
     let e = run_err(&mut env, &["bus", "start"]);
     assert!(e.contains("already running"), "{e}");
     sd.ran();
-    let out = run(&mut env, &["bus", "restart", "--remote-ops", "list,send"]);
+    let out = run(&mut env, &["bus", "restart", "--remote-ops", "fleet,send"]);
     assert!(
         out.contains("Bus restarted under systemd unit rmuxai-bus.service"),
         "{out}"
@@ -312,7 +312,7 @@ fn service_runs_the_bus() {
             .any(|c| c == "systemctl --user restart rmuxai-bus.service")
     );
     let saved = load_bus_settings(&env.ctx).unwrap().unwrap();
-    assert_eq!(saved.remote_ops, ["list", "send"]);
+    assert_eq!(saved.remote_ops, ["fleet", "send"]);
 
     // Installing again leaves the running bus and the resume unit alone.
     let out = run(&mut env, &["bus", "service", "install"]);
@@ -415,7 +415,7 @@ fn run_saved_settings() {
     let env = TestEnv::new();
     let args = BusRunArgs {
         listen: String::new(),
-        remote_ops: vec!["list".into()],
+        remote_ops: vec!["fleet".into()],
         task_store: String::new(),
         non_agent_namespaces: String::new(),
         saved: true,
@@ -427,14 +427,14 @@ fn run_saved_settings() {
     let got = run_settings(&env.ctx, &args, &none).unwrap();
     assert_eq!(
         (got.remote_ops.as_slice(), got.listen.as_str()),
-        (&["list".to_string()][..], "")
+        (&["fleet".to_string()][..], "")
     );
 
     save_bus_settings(
         &env.ctx,
         &BusSettings {
             listen: "0.0.0.0:7422".into(),
-            remote_ops: vec!["list".into(), "send".into()],
+            remote_ops: vec!["fleet".into(), "send".into()],
             task_store: None,
             non_agent_namespaces: None,
         },
@@ -442,12 +442,12 @@ fn run_saved_settings() {
     .unwrap();
     let got = run_settings(&env.ctx, &args, &none).unwrap();
     assert_eq!(got.listen, "0.0.0.0:7422");
-    assert_eq!(got.remote_ops, ["list", "send"]);
+    assert_eq!(got.remote_ops, ["fleet", "send"]);
     // A flag given wins; without --saved the file isn't read.
     let got = run_settings(&env.ctx, &args, &|f| f == "remote-ops").unwrap();
     assert_eq!(
         (got.remote_ops.as_slice(), got.listen.as_str()),
-        (&["list".to_string()][..], "0.0.0.0:7422")
+        (&["fleet".to_string()][..], "0.0.0.0:7422")
     );
     let plain = BusRunArgs {
         saved: false,
@@ -456,6 +456,6 @@ fn run_saved_settings() {
     let got = run_settings(&env.ctx, &plain, &none).unwrap();
     assert_eq!(
         (got.remote_ops.as_slice(), got.listen.as_str()),
-        (&["list".to_string()][..], "")
+        (&["fleet".to_string()][..], "")
     );
 }

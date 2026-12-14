@@ -98,21 +98,21 @@ pub struct AgentChangeEvent {
     pub change: String,
     /// Optional reason for [`AGENT_CHANGE_REMOVED`]: [`AGENT_CHANGE_REASON_CLEANUP`],
     /// [`AGENT_CHANGE_REASON_FAILED_SPAWN`] or [`AGENT_CHANGE_REASON_REPLACED`].
-    /// Omitted when empty (and by older hosts).
+    /// Omitted when empty.
     #[serde(
         default,
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub reason: String,
-    /// Termd namespace running this agent's terminal (omitted when empty or by older hosts).
+    /// Termd namespace running this agent's terminal (omitted when empty).
     #[serde(
         default,
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub namespace: String,
-    /// Termd terminal / session name for this agent (omitted when empty or by older hosts).
+    /// Termd terminal / session name for this agent (omitted when empty).
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -154,7 +154,7 @@ pub struct SessionEvent {
 
 /// A [`ChangedEvent`]'s `what`: friction entries, votes or links.
 pub const CHANGED_FRICTION: &str = "friction";
-/// A [`ChangedEvent`]'s `what`: the roster (entries, notes, saved picks).
+/// A [`ChangedEvent`]'s `what`: the roster (entries and notes).
 pub const CHANGED_ROSTER: &str = "roster";
 /// A [`ChangedEvent`]'s `what`: a command log row of a command that changes something.
 pub const CHANGED_HISTORY: &str = "history";
@@ -313,7 +313,7 @@ pub const MESSAGE_TYPED: &str = "typed";
 /// Held for a busy agent.
 pub const MESSAGE_HELD: &str = "held";
 /// A held message handed over: by a hook, the deliverer, `agent deliver`,
-/// `agent watch`, or typed ahead of a later send.
+/// or typed ahead of a later send.
 pub const MESSAGE_DELIVERED: &str = "delivered";
 /// Typed, but its Enter didn't submit it (`agent status` shows `unsent:`).
 pub const MESSAGE_UNSENT: &str = "unsent";

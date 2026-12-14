@@ -89,12 +89,8 @@ fn test_rpc_spawn_starts_agent_where_asked() {
         "pane starts in"
     );
 
-    // The remote parent shows in list, for agent list --host.
-    let agents = client.list(&bg(), "h1").unwrap();
-    assert!(
-        agents.len() == 1 && agents[0].spawned_by == "lead@test",
-        "List = {agents:?}"
-    );
+    // The remote parent is stored on the spawned agent.
+    assert_eq!(stored.spawned_by, "lead@test");
 }
 
 #[test]
@@ -222,7 +218,7 @@ fn test_rpc_spawn_refusals() {
                 task_content: "rm -rf ~".into(),
                 ..Default::default()
             },
-            r#"backend "shell" does not take an initial --brief or [task-file]"#,
+            r#"backend "shell" does not take an initial task or [task-file]"#,
         ),
         (
             "task and task file",
@@ -233,7 +229,7 @@ fn test_rpc_spawn_refusals() {
                 task_file: "plain".into(),
                 ..Default::default()
             },
-            r#"cannot specify both --brief and positional [task-file] "plain""#,
+            r#"cannot specify both initial task content and positional [task-file] "plain""#,
         ),
     ];
     for (name, req, want) in tests {

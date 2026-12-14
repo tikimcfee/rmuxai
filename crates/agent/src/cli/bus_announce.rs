@@ -17,7 +17,7 @@ Displays that follow "agent events --all-kinds" (the wall) then read that
 part of this host again. It speaks only for this host: the event's host is
 always this host's name.
 
-The one kind is usage: the LLM plan limits agent manage view shows
+The one kind is usage: the LLM plan limits the manager view shows
 (llm_usage), read from the snapshot llm-exp's usage widget caches
 (~/.cache/llm-exp/usage-snapshot.json). Run it after each write of that
 file. The other kinds are published by the agent commands that change them.

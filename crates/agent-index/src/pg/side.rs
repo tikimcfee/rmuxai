@@ -209,10 +209,6 @@ pub struct WorkItem {
     pub error: String,
     pub resolution: String,
     pub landed_rev: String,
-    /// The pre-v3 record it was imported from (`friction:<host>#<n>`).
-    pub legacy_ref: String,
-    /// The pre-v3 friction uid, when the import note says it.
-    pub legacy_uid: String,
     /// Where it was filed from (its project, when inside one).
     pub cwd: String,
     pub created_by: String,
@@ -306,12 +302,6 @@ pub fn work_note(w: &WorkItem, projects: &[(String, String)]) -> SideNote {
             seed = format!("{seed} ({rev})");
         }
     }
-    let legacy = match (w.legacy_ref.as_str(), w.legacy_uid.as_str()) {
-        ("", "") => String::new(),
-        (r, "") => format!("Imported from {r}."),
-        ("", u) => format!("Imported from friction {u}."),
-        (r, u) => format!("Imported from {r} (friction {u})."),
-    };
     let resolution = if w.resolution.trim().is_empty() {
         String::new()
     } else {
@@ -328,7 +318,6 @@ pub fn work_note(w: &WorkItem, projects: &[(String, String)]) -> SideNote {
         w.error.trim().to_string(),
         resolution,
         landed,
-        legacy,
     ];
     for n in &w.notes {
         parts.push(format!("Note by {} {}: {}", n.author, n.at, n.body.trim()));

@@ -271,7 +271,7 @@ fn test_logs_host_without_logs_op() {
     crate::require_termd!();
     let mut env = setup_logs();
     if env
-        .serve_as_h1_with(&[agent_bus::OP_LIST, agent_bus::OP_STATUS, agent_bus::OP_CAPTURE])
+        .serve_as_h1_with(&[agent_bus::OP_FLEET, agent_bus::OP_STATUS, agent_bus::OP_CAPTURE])
         .is_none()
     {
         eprintln!("skipping: no agent-busd");
@@ -280,7 +280,7 @@ fn test_logs_host_without_logs_op() {
     let (res, _, hints) = run_words(&mut env, &["logs", "worker@h1"]);
     let err = format!("{:#}", res.expect_err("no logs op"));
     assert!(
-        err.contains("does it allow \"logs\"") && hints.contains("agent capture worker@h1"),
+        err.contains("does it allow \"logs\"") && hints.contains("agent logs --screen worker@h1"),
         "remote: {err}, hint {hints:?}"
     );
 }
@@ -921,7 +921,7 @@ fn test_serve_logs_cut_page_keeps_its_start() {
         ..Default::default()
     };
     let resp = serve_logs(&env.ctx, &agent_bus::Context::background(), req(1)).unwrap();
-    assert!(resp.truncated > 0 && resp.parts, "not cut: {} bytes", resp.output.len());
+    assert!(resp.truncated > 0, "not cut: {} bytes", resp.output.len());
     assert!(resp.output.starts_with("#1 "), "page lost its start: {:?}", &resp.output[..40]);
     let (first, last) = (resp.first, resp.last);
     assert!(first == 1 && last > 1 && last < 301, "holds #{first}-#{last}");

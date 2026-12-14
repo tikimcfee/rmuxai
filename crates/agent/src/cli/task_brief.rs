@@ -1,4 +1,4 @@
-//! Task briefing and cleanup-artifact helpers for `agent spawn`, `agent revive`,
+//! Task briefing and cleanup-artifact helpers for `agent spawn`, `agent resume`,
 //! and `agent cleanup` (`docs/TASKS.md` sections 8.4–8.5).
 //!
 //! All task-store access flows through the 1c routing in `task_route` (direct on
@@ -570,7 +570,7 @@ fn register_spawn_artifacts_inner(
     }
 }
 
-/// Builds the "Assigned work" block appended to `agent revive`'s re-brief message.
+/// Builds the "Assigned work" block appended to `agent resume`'s re-brief message.
 ///
 /// Lists every non-terminal task owned by `name@host` (including `active`
 /// items held across `ended (gone)`). Bounded by [`BRIEF_FETCH_BUDGET`]; stops

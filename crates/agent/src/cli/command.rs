@@ -13,6 +13,9 @@ use super::root::{Ctx, Globals};
 /// binary's data dir (see Doc::long_text).
 pub const LOG_FILE: &str = "{log_file}";
 
+/// In a Doc's long text, stands for `agent_bus::ALL_OPS.join(",")` (see Doc::long_text).
+pub const ALL_BUS_OPS: &str = "{all_bus_ops}";
+
 /// A command's help text and rules: cobra.Command's Use, Aliases, Short, Long,
 /// Example and Args, and the flag rules cobra checks before running it.
 #[derive(Clone, Copy)]
@@ -59,12 +62,23 @@ impl Doc {
     /// where this binary keeps an agent's terminal log, which Go works out as it
     /// starts (config.DefaultConfig().LogDir).
     pub fn long_text(&self) -> Cow<'static, str> {
+        let mut out: Option<String> = None;
         if self.long.contains(LOG_FILE) {
             let dir = agent_base::config::default_config().log_dir;
             let file = agent_base::gostd::filepath::join(&[dir.as_str(), "<name>.log"]);
-            return Cow::Owned(self.long.replace(LOG_FILE, &file));
+            out = Some(self.long.replace(LOG_FILE, &file));
         }
-        Cow::Borrowed(self.long)
+        if self.long.contains(ALL_BUS_OPS) {
+            let ops = agent_bus::ALL_OPS.join(",");
+            out = Some(match out {
+                Some(s) => s.replace(ALL_BUS_OPS, &ops),
+                None => self.long.replace(ALL_BUS_OPS, &ops),
+            });
+        }
+        match out {
+            Some(s) => Cow::Owned(s),
+            None => Cow::Borrowed(self.long),
+        }
     }
 
     /// The command's name: the first word of its use line (cobra's Name).

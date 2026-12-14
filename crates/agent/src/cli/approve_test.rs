@@ -1,10 +1,12 @@
-//! `agent approve` and `agent deny` answering a Claude agent's permission
-//! prompt, as the CLI runs them: what they say they answered, the hint after
-//! a deny, the status they record, and the refusals once nothing waits.
+//! `agent respond` answering a Claude agent's permission prompt, as the CLI
+//! runs it: what it says it answered, the hint after a deny, the status it
+//! records, and the refusals once nothing waits.
 
 use std::time::{Duration, Instant};
 
-use agent_service::{AGENT_STATUS_IDLE, AGENT_STATUS_PROCESSING, AGENT_STATUS_WAITING, StatusReport};
+use agent_service::{
+    AGENT_STATUS_IDLE, AGENT_STATUS_PROCESSING, AGENT_STATUS_WAITING, StatusReport,
+};
 
 use crate::cli::testenv::TestEnv;
 
@@ -22,11 +24,18 @@ fn draw_prompt(env: &TestEnv) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let screen = t.capture("rpc-cli-worker", 0).unwrap_or_default();
-        let last = screen.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("");
+        let last = screen
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("");
         if last.trim() == "Esc to cancel" && screen.contains("2. No") {
             return;
         }
-        assert!(Instant::now() < deadline, "the dialog never showed:\n{screen}");
+        assert!(
+            Instant::now() < deadline,
+            "the dialog never showed:\n{screen}"
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -46,20 +55,23 @@ fn waiting_on(env: &TestEnv, detail: &str) {
 }
 
 #[test]
-fn approve_and_deny_answer_the_prompt() {
+fn respond_approve_and_deny_answer_the_prompt() {
     crate::require_termd!();
     let mut env = TestEnv::setup_cli();
     draw_prompt(&env);
 
-    let (out, res) = env.run(&["approve", "worker", "--expect", "Bash"]);
+    let (out, res) = env.run(&["respond", "worker", "approve", "--expect", "Bash"]);
     res.unwrap();
-    assert_eq!(out, "Approved worker's Bash prompt (permission: Bash: ls).\n");
+    assert_eq!(
+        out,
+        "Approved worker's Bash prompt (permission: Bash: ls).\n"
+    );
     assert_eq!(env.take_err(), "");
     let st = env.service().status_info("worker").unwrap();
     assert_eq!(st.status, AGENT_STATUS_PROCESSING, "after approve: {st:?}");
 
     waiting_on(&env, "permission: Bash: rm -rf build");
-    let (out, res) = env.run(&["approve", "worker", "--always"]);
+    let (out, res) = env.run(&["respond", "worker", "approve", "--always"]);
     res.unwrap();
     assert_eq!(
         out,
@@ -67,9 +79,12 @@ fn approve_and_deny_answer_the_prompt() {
     );
 
     waiting_on(&env, "permission: Bash: git push");
-    let (out, res) = env.run(&["deny", "worker"]);
+    let (out, res) = env.run(&["respond", "worker", "deny"]);
     res.unwrap();
-    assert_eq!(out, "Denied worker's Bash prompt (permission: Bash: git push).\n");
+    assert_eq!(
+        out,
+        "Denied worker's Bash prompt (permission: Bash: git push).\n"
+    );
     assert_eq!(
         env.take_err(),
         "hint: denying cancels Claude's turn: tell it what to do instead with agent send worker \"...\"\n"
@@ -78,12 +93,12 @@ fn approve_and_deny_answer_the_prompt() {
     assert_eq!(st.status, AGENT_STATUS_IDLE, "after deny: {st:?}");
 
     // Nothing waits now: both refuse, and say why.
-    for cmd in ["approve", "deny"] {
-        let (out, res) = env.run(&[cmd, "worker"]);
+    for reply in ["approve", "deny"] {
+        let (out, res) = env.run(&["respond", "worker", reply]);
         let err = format!("{:#}", res.unwrap_err());
         assert!(
             err.starts_with("agent worker is idle, not waiting on a permission prompt, so there is nothing to answer"),
-            "{cmd} with nothing waiting: {err}"
+            "respond {reply} with nothing waiting: {err}"
         );
         assert_eq!(out, "");
     }
@@ -92,16 +107,219 @@ fn approve_and_deny_answer_the_prompt() {
 // The prompt status describes may be gone from the screen (answered in the
 // meantime): no key is sent.
 #[test]
-fn approve_refuses_a_prompt_not_on_screen() {
+fn respond_approve_refuses_a_prompt_not_on_screen() {
     crate::require_termd!();
     let mut env = TestEnv::setup_cli();
-    let (out, res) = env.run(&["approve", "worker"]);
+    let (out, res) = env.run(&["respond", "worker", "approve"]);
     let err = format!("{:#}", res.unwrap_err());
     assert!(
-        err.starts_with("agent worker has no permission prompt on screen; it may have just been answered"),
+        err.starts_with(
+            "agent worker has no permission prompt on screen; it may have just been answered"
+        ),
         "{err}"
     );
     assert_eq!(out, "");
     let st = env.service().status_info("worker").unwrap();
-    assert_eq!(st.status, AGENT_STATUS_WAITING, "a refused approve changed the status");
+    assert_eq!(
+        st.status, AGENT_STATUS_WAITING,
+        "a refused approve changed the status"
+    );
+}
+
+#[test]
+fn respond_handles_approve_always_deny_and_freeform_replies() {
+    crate::require_termd!();
+    let mut env = TestEnv::setup_cli();
+    draw_prompt(&env);
+
+    // 1. `respond <name> approve --expect Bash`
+    let (out, res) = env.run(&["respond", "worker", "approve", "--expect", "Bash"]);
+    res.unwrap();
+    assert_eq!(
+        out,
+        "Approved worker's Bash prompt (permission: Bash: ls).\n"
+    );
+
+    // 2. `respond <name> always`
+    waiting_on(&env, "permission: Bash: cargo test");
+    let (out, res) = env.run(&["respond", "worker", "always"]);
+    res.unwrap();
+    assert_eq!(
+        out,
+        "Always approved worker's Bash prompt (permission: Bash: cargo test).\n"
+    );
+
+    // 3. `respond <name> deny` refuses `--always`
+    waiting_on(&env, "permission: Bash: rm -rf /tmp/x");
+    let (_, res) = env.run(&["respond", "worker", "deny", "--always"]);
+    assert!(format!("{:#}", res.unwrap_err()).contains("--always goes with approve, not deny"));
+
+    // 4. `respond <name> deny`
+    let (out, res) = env.run(&["respond", "worker", "deny"]);
+    res.unwrap();
+    assert_eq!(
+        out,
+        "Denied worker's Bash prompt (permission: Bash: rm -rf /tmp/x).\n"
+    );
+
+    // 5. Freeform reply to a non-binary question prompt (`AskUserQuestion`)
+    env.service()
+        .report(
+            "worker",
+            StatusReport {
+                status: AGENT_STATUS_WAITING,
+                detail: "question: Which database?".into(),
+                tool: "AskUserQuestion".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (_, res) = env.run(&["respond", "worker", "use postgres", "--always"]);
+    assert!(
+        format!("{:#}", res.unwrap_err())
+            .contains("--always goes with approve, not a freeform reply")
+    );
+    let (_, res) = env.run(&["respond", "worker", "2", "--expect", "Bash"]);
+    assert!(format!("{:#}", res.unwrap_err()).contains("waiting on \"AskUserQuestion\""));
+
+    let (out, res) = env.run(&[
+        "respond",
+        "worker",
+        "use",
+        "postgres",
+        "--expect",
+        "AskUserQuestion",
+    ]);
+    res.unwrap();
+    assert_eq!(
+        out,
+        "Responded to worker's AskUserQuestion prompt (question: Which database?).\n"
+    );
+    let st = env.service().status_info("worker").unwrap();
+    assert_eq!(st.status, AGENT_STATUS_PROCESSING);
+
+    // 6. Refuses freeform reply once idle.
+    env.service()
+        .report(
+            "worker",
+            StatusReport {
+                status: AGENT_STATUS_IDLE,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (_, res) = env.run(&["respond", "worker", "2"]);
+    assert!(format!("{:#}", res.unwrap_err()).contains("is idle, not waiting on a prompt"));
+}
+
+#[test]
+fn respond_guards_freeform_at_permission_and_trust_prompts_and_routes_remote_over_op_respond() {
+    crate::require_termd!();
+    let mut env = TestEnv::setup_cli();
+
+    // 1. Freeform reply (e.g. typo `aprove` or multi-word `deny please`) is refused at a permission prompt.
+    waiting_on(&env, "permission: Bash: rm -rf build");
+    for bad in [
+        vec!["respond", "worker", "aprove"],
+        vec!["respond", "worker", "deny", "please"],
+    ] {
+        let (_, res) = env.run(&bad);
+        let err = format!("{:#}", res.unwrap_err());
+        assert!(
+            err.contains("waiting on a permission prompt") && err.contains("not a question"),
+            "{bad:?}: {err}"
+        );
+        assert_eq!(
+            env.service().status_info("worker").unwrap().status,
+            AGENT_STATUS_WAITING
+        );
+    }
+
+    // 2. `--force` overrides the guard when explicitly requested.
+    let (out, res) = env.run(&["respond", "worker", "custom", "--force"]);
+    res.unwrap();
+    assert!(out.contains("Responded to worker's Bash prompt"), "{out}");
+
+    // 3. Freeform reply is refused at a workspace trust prompt.
+    env.service()
+        .report(
+            "worker",
+            StatusReport {
+                status: AGENT_STATUS_WAITING,
+                detail: "trust: folder trust prompt".into(),
+                tool: "trust".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (_, res) = env.run(&["respond", "worker", "ok"]);
+    let err = format!("{:#}", res.unwrap_err());
+    assert!(
+        err.contains("workspace trust prompt") && err.contains("not a question"),
+        "trust refusal: {err}"
+    );
+
+    // 4. `yes`/`y`/`no`/`n` at a question prompt are typed as text rather than permission approve/deny.
+    for word in ["yes", "no"] {
+        env.service()
+            .report(
+                "worker",
+                StatusReport {
+                    status: AGENT_STATUS_WAITING,
+                    detail: "question: Proceed with migration?".into(),
+                    tool: "AskUserQuestion".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (out, res) = env.run(&["respond", "worker", word]);
+        res.unwrap();
+        assert!(
+            out.starts_with("Responded to worker's AskUserQuestion prompt"),
+            "{word}: {out}"
+        );
+        assert_eq!(
+            env.service().status_info("worker").unwrap().status,
+            AGENT_STATUS_PROCESSING
+        );
+    }
+
+    // 5. Remote freeform routes over OP_RESPOND (not OP_KEYS): owning host enforces
+    //    the permission guard and records `responded` on a question prompt.
+    if env.serve_as_h1_with(&[agent_bus::OP_RESPOND]).is_none() {
+        eprintln!("skipping remote OP_RESPOND sub-check: no agent-busd");
+        return;
+    }
+    waiting_on(&env, "permission: Bash: git push");
+    let (_, res) = env.run(&["respond", "worker@h1", "aprove"]);
+    let err = format!("{:#}", res.unwrap_err());
+    assert!(
+        err.contains("waiting on a permission prompt"),
+        "remote permission guard: {err}"
+    );
+    env.service()
+        .report(
+            "worker",
+            StatusReport {
+                status: AGENT_STATUS_WAITING,
+                detail: "question: Pick port".into(),
+                tool: "AskUserQuestion".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (out, res) = env.run(&[
+        "respond",
+        "worker@h1",
+        "8080",
+        "--expect",
+        "AskUserQuestion",
+    ]);
+    res.unwrap();
+    assert_eq!(out, "Responded to worker@h1's prompt.\n");
+    assert_eq!(
+        env.service().status_info("worker").unwrap().status,
+        AGENT_STATUS_PROCESSING,
+        "owning host must record `responded` over OP_RESPOND"
+    );
 }

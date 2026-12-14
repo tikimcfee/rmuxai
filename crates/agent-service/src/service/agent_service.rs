@@ -12,7 +12,7 @@ use agent_backend::{Backend, Provider, ProviderConfig, Registry, TrustPrompter};
 use agent_base::config::{self, Config};
 use agent_base::gostd::{filepath, os as goos, strconv};
 use agent_base::util;
-use agent_store::{Agent, MESSAGE_STATUS_PENDING, Message, Store, Time};
+use agent_store::{Agent, Store, Time};
 use agent_termd::Ops;
 
 use super::ctx::{Ctx, CtxExt};
@@ -204,9 +204,9 @@ pub struct SpawnOptions {
     /// agent runs "dontAsk", so what its rules and the hook don't allow is
     /// refused rather than judged by the person's auto mode.
     pub permission_mode: String,
-    /// The agent subcommands its launch rules pre-allow, in place of
-    /// AGENT_SAFE_COMMANDS; None for those. A dream's agent gets
-    /// DREAM_READ_COMMANDS.
+    /// Explicit agent subcommands to pre-allow at launch (for confined
+    /// dream/act agents via `DREAM_READ_COMMANDS`); normal agents pass `None`
+    /// and add no launch-time `--allowedTools` rules.
     pub agent_commands: Option<Vec<&'static str>>,
     /// A confined role (a dream's agent): an agy agent's hooks decide every
     /// tool call and fail closed (confine.rs).
@@ -224,20 +224,13 @@ pub struct SpawnOptions {
     pub role: String,
 }
 
-/// The Go SpawnOptions' unexported fields, which only resume and adopt set:
-/// kept apart so SpawnOptions can be built with `..Default::default()`
-/// outside this crate.
+/// Unexported spawn fields set only by resume: kept apart so SpawnOptions can
+/// be built with `..Default::default()` outside this crate.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SpawnInternal {
     /// replacing is the ended agent's record a resume (AgentService::resume)
     /// takes over, None for a new agent.
     pub(crate) replacing: Option<Agent>,
-    /// existingSession is the person's own tmux session Adopt records the
-    /// agent in (store_agent marks the record Adopted); Spawn never takes it.
-    pub(crate) existing_session: String,
-    /// sessionCwd is the adopted session's working directory, for the
-    /// stored agent's Cwd.
-    pub(crate) session_cwd: String,
 }
 
 /// Reports whether name can be used as an agent name (delegates to the single
@@ -830,7 +823,6 @@ impl AgentService {
             .unwrap_or(0);
         let practice_stale = !is_ended
             && agent.backend != "shell"
-            && !(agent.adopted && practice_ver == 0)
             && active_practice_ver > 0
             && practice_ver != active_practice_ver;
 
@@ -964,7 +956,7 @@ impl AgentService {
         let session = self.cfg.session_name(name);
         if ops.session_exists(&session).unwrap_or(false) {
             bail!(
-                "session {session} already exists, but no agent {name} does (a leftover session?): pick another name, or agent session kill {session} first"
+                "session {session} already exists, but no agent {name} does (a leftover session?): pick another name, or `g3d --ns {target_ns} kill {session}` first"
             );
         }
         self.create_session_in_ns(ops, target_ns, name, dir, practice_ver)
@@ -987,30 +979,6 @@ impl AgentService {
                 existing.session_name,
                 existing.created_at.0.format("%Y-%m-%d %H:%M")
             );
-        }
-        Ok(())
-    }
-
-    /// prepareExistingSession checks that agent name and existing sessionName are
-    /// both free to adopt.
-    pub(crate) fn prepare_existing_session(&self, name: &str, session_name: &str) -> Result<()> {
-        self.check_agent_name_free(name)?;
-        let target_ns = self.agent_namespace();
-        let ops = self.ops_for_ns(target_ns)?;
-        let exists = ops
-            .session_exists(session_name)
-            .with_context(|| format!("checking session {}", strconv::quote(session_name)))?;
-        if !exists {
-            bail!("session {} not found", strconv::quote(session_name));
-        }
-        let agents = self.storage.list_agents().context("listing agents")?;
-        for a in &agents {
-            if a.session_name == session_name && self.agent_namespace_for(a) == target_ns {
-                bail!(
-                    "session {session_name} is already registered as agent {}",
-                    a.name
-                );
-            }
         }
         Ok(())
     }
@@ -1087,10 +1055,7 @@ impl AgentService {
         internal: &SpawnInternal,
         session_name: &str,
     ) -> Result<Agent> {
-        let mut cwd = internal.session_cwd.clone(); // an adopted session's
-        if cwd.is_empty() {
-            cwd = opts.cwd.clone(); // the session started here
-        }
+        let mut cwd = opts.cwd.clone();
         if cwd.is_empty() {
             cwd = goos::getwd().unwrap_or_default();
         }
@@ -1108,7 +1073,6 @@ impl AgentService {
             task_file: opts.task_file.clone(),
             log_file: self.cfg.log_path(&opts.name),
             spawned_by: opts.spawned_by.clone(),
-            adopted: !internal.existing_session.is_empty(),
             namespace,
             created_at: Time::now(),
         };
@@ -1120,17 +1084,13 @@ impl AgentService {
             None => self.storage.create_agent(&agent),
         };
         if let Err(e) = res {
-            if internal.existing_session.is_empty()
-                && let Ok(ops) = self.ops_for(&agent)
-            {
+            if let Ok(ops) = self.ops_for(&agent) {
                 let _ = ops.kill_session(session_name);
             }
             return Err(e.context("storing agent"));
         }
         let rollback = |err: anyhow::Error| -> Result<Agent> {
-            if internal.existing_session.is_empty()
-                && let Ok(ops) = self.ops_for(&agent)
-            {
+            if let Ok(ops) = self.ops_for(&agent) {
                 let _ = ops.kill_session(session_name);
             }
             if internal.replacing.is_none() {
@@ -1256,9 +1216,7 @@ impl AgentService {
         }
         self.save_launch_spec(name, &super::resume::LaunchSpec::from_spawn_options(opts))?;
         self.record_launch_practice_and_cli(name, provider.name(), &opts.role, resolved_practice)?;
-        if let Some(ip) = provider.as_instructions_provider()
-            && (provider.name() != "aider" || resolved_practice.is_some())
-        {
+        if let Some(ip) = provider.as_instructions_provider() {
             let path = self.write_instructions_with_practice(
                 name,
                 &opts.spawned_by,
@@ -1271,11 +1229,14 @@ impl AgentService {
             cmd = ip.with_instructions(&cmd, &path)?;
         }
         if let Some(ca) = provider.as_command_allower() {
-            let prefixes = match &opts.agent_commands {
-                Some(subs) => self.command_prefixes(subs),
-                None => self.allowed_command_prefixes(),
-            };
-            cmd = ca.allow_tools(&cmd, &prefixes, &opts.allow_tools, &opts.deny_tools);
+            let prefixes = opts
+                .agent_commands
+                .as_deref()
+                .map(|subs| self.command_prefixes(subs))
+                .unwrap_or_default();
+            if !prefixes.is_empty() || !opts.allow_tools.is_empty() || !opts.deny_tools.is_empty() {
+                cmd = ca.allow_tools(&cmd, &prefixes, &opts.allow_tools, &opts.deny_tools);
+            }
         }
         if let Some(pfp) = provider.as_prompt_flag_provider()
             && !init_msg.is_empty()
@@ -1295,7 +1256,7 @@ impl AgentService {
     /// with) once the first is answered. So after an answer spawn watches a
     /// little longer, and answers another prompt too if its folder is dir (or
     /// one already answered) under any name (same_folder); a prompt about
-    /// any other folder is left for a person (agent approve).
+    /// any other folder is left for a person (agent respond).
     fn confirm_trust(
         &self,
         ctx: &Ctx,
@@ -1487,7 +1448,7 @@ impl AgentService {
                     );
                 }
                 bail!(
-                    "agent {} is waiting on {prompt}, where the message's Enter would answer it: see it with agent status {} -v, then agent approve {} or agent deny {} (a person can send anyway with --force)",
+                    "agent {} is waiting on {prompt}, where the message's Enter would answer it: see it with agent status {} -v, then agent respond {} approve or agent respond {} deny (a person can send anyway with --force)",
                     agent.name,
                     agent.name,
                     agent.name,
@@ -1520,7 +1481,7 @@ impl AgentService {
             .is_some_and(|pr| pr.permission_prompt_visible(&screen))
         {
             bail!(
-                "agent {} has a permission prompt on screen, where the message's Enter would answer it: agent approve {} or agent deny {} first (a person can send anyway with --force)",
+                "agent {} has a permission prompt on screen, where the message's Enter would answer it: agent respond {} approve or agent respond {} deny first (a person can send anyway with --force)",
                 agent.name,
                 agent.name,
                 agent.name
@@ -1622,22 +1583,6 @@ impl AgentService {
         let _ = self.set_state(name, STATE_KEY_SENT_AT, &Time::now().format_rfc3339_nano());
     }
 
-    /// Queue queues a message for delivery when agent is idle.
-    pub fn queue(&self, sender_id: &str, receiver_id: &str, content: &str) -> Result<()> {
-        self.get_agent(receiver_id)?;
-
-        let mut msg = Message {
-            sender_id: sender_id.to_string(),
-            receiver_id: receiver_id.to_string(),
-            content: content.to_string(),
-            status: MESSAGE_STATUS_PENDING,
-            created_at: Time::now(),
-            ..Default::default()
-        };
-
-        self.create_held_message(&mut msg)
-    }
-
     /// Capture captures the current output from an agent's session.
     pub fn capture(&self, name: &str, lines: i32, raw: bool) -> Result<String> {
         let agent = self.get_agent(name)?;
@@ -1651,21 +1596,17 @@ impl AgentService {
             lines = self.live_config().default_scrollback as i32;
         }
 
-        // Plain text by default. Raw keeps the colors and styling, drawn here from termd's cells
-        // (its `grid` capture); a termd that predates it gives plain text, styled no other way.
-        if raw && let Some(g) = ops.capture_grid(&agent.session_name, lines)? {
+        // Plain text by default. Raw keeps the colors and styling, drawn here from termd's cells.
+        if raw {
+            let g = self.capture_grid(name, lines)?;
             return Ok(agent_termd::grid_styled(&g));
         }
         ops.capture(&agent.session_name, lines)
     }
 
     /// The agent's screen and up to `lines` rows of scrollback as termd's cells
-    /// (rows of style runs), or `None` when this host's termd predates grid capture.
-    pub fn capture_grid(
-        &self,
-        name: &str,
-        lines: i32,
-    ) -> Result<Option<g3d_wire::CaptureGridReply>> {
+    /// (rows of style runs).
+    pub fn capture_grid(&self, name: &str, lines: i32) -> Result<g3d_wire::CaptureGridReply> {
         let agent = self.get_agent(name)?;
         let ops = self.ops_for(&agent)?;
         if let Ok(false) = ops.session_exists(&agent.session_name) {
@@ -1676,7 +1617,8 @@ impl AgentService {
         } else {
             lines
         };
-        ops.capture_grid(&agent.session_name, lines)
+        ops.capture_grid(&agent.session_name, lines)?
+            .ok_or_else(|| anyhow!("g3d-termd does not support grid capture; upgrade g3d-termd"))
     }
 
     /// List returns all managed agents.
@@ -1701,12 +1643,10 @@ impl AgentService {
 
         let mut cleanup_errs = CleanupError::default();
 
-        // Snapshot scrollback first (unless adopted), so `agent logs --terminal`
-        // works after cleanup, as cleanup says: termd holds it in-daemon, and the
-        // exit command below can end the pane, and the session with it, before
-        // a later snapshot. (The Go took it after the exit, and so saved no log
-        // for an idle agent whose CLI quit.)
-        if !agent.adopted && matches!(ops.session_exists(&agent.session_name), Ok(true)) {
+        // Snapshot scrollback first, so `agent logs --terminal` works after
+        // cleanup: termd holds it in-daemon, and the exit command below can
+        // end the pane, and the session with it, before a later snapshot.
+        if matches!(ops.session_exists(&agent.session_name), Ok(true)) {
             let lines = self.live_config().default_scrollback.max(2000) as i32;
             if let Ok(out) = ops.capture(&agent.session_name, lines)
                 && !out.is_empty()
@@ -1718,11 +1658,9 @@ impl AgentService {
 
         // Ask an idle spawned agent to exit cleanly before the session is killed: its
         // hooks then record the exit, and some CLIs lose saved state when killed
-        // (agy's maintainers advise /exit). Only when idle (and not an adopted
-        // pre-existing user session, which cleanup leaves running): typed into a
-        // dialog, the exit command's Enter would answer the dialog instead.
-        if !agent.adopted
-            && let Ok(info) = self.status_info(name)
+        // (agy's maintainers advise /exit). Only when idle: typed into a dialog,
+        // the exit command's Enter would answer the dialog instead.
+        if let Ok(info) = self.status_info(name)
             && info.status == AGENT_STATUS_IDLE
             && let Ok(p) = self.provider(&agent)
             && !p.exit_command().is_empty()
@@ -1731,17 +1669,17 @@ impl AgentService {
             std::thread::sleep(CLEANUP_EXIT_GRACE);
         }
 
-        // (Unless adopted) kill the session in the agent's recorded namespace,
-        // leaving the namespace daemon itself running (other terminals may live
-        // there, and termd idle-exit owns daemon lifetime).
+        // Kill the session in the agent's recorded namespace, leaving the
+        // namespace daemon itself running (other terminals may live there,
+        // and termd idle-exit owns daemon lifetime).
         match ops.session_exists(&agent.session_name) {
             Err(e) => cleanup_errs.add(e.context("checking session exists")),
-            Ok(true) if !agent.adopted => {
+            Ok(true) => {
                 if let Err(e) = ops.kill_session(&agent.session_name) {
                     cleanup_errs.add(e.context("killing session"));
                 }
             }
-            Ok(_) => {}
+            Ok(false) => {}
         }
 
         // Delete messages
@@ -1782,9 +1720,6 @@ impl AgentService {
     /// (`ended`) / `LifecycleEvent` (`gone`) on the bus.
     pub fn send_exit_command(&self, name: &str) -> Result<String> {
         let agent = self.agent(name)?;
-        if agent.adopted {
-            return Err(self.adopted_resume_error(&agent));
-        }
         let p = self.provider(&agent)?;
         let cmd = p.exit_command();
         if cmd.is_empty() {
@@ -1798,14 +1733,10 @@ impl AgentService {
         Ok(cmd)
     }
 
-    /// Stops an agent's terminal session (for non-adopted agents) without
-    /// deleting its agent record or state. Used as a last-resort stop after
-    /// graceful exit failure or `--now`.
+    /// Stops an agent's terminal session without deleting its agent record
+    /// or state. Used as a last-resort stop after graceful exit failure or `--now`.
     pub fn stop_session(&self, name: &str) -> Result<()> {
         let agent = self.agent(name)?;
-        if agent.adopted {
-            return Err(self.adopted_resume_error(&agent));
-        }
         let ops = self.ops_for(&agent)?;
         if ops.session_exists(&agent.session_name)? {
             ops.kill_session(&agent.session_name)
@@ -1903,7 +1834,7 @@ fn init_message(opts: &SpawnOptions, from_file: impl Fn(&str) -> String) -> Stri
 /// workspace trust prompt.
 pub(crate) fn trust_prompt_send_err(agent: &Agent) -> anyhow::Error {
     anyhow!(
-        "agent {} is at {}'s workspace trust prompt, where the message's Enter would answer it: agent approve {} trusts the folder, agent deny {} declines it (its CLI exits), or clean it up and respawn with --trust-workspace",
+        "agent {} is at {}'s workspace trust prompt, where the message's Enter would answer it: agent respond {} approve trusts the folder, agent respond {} deny declines it (its CLI exits), or clean it up and respawn with --trust-workspace",
         agent.name,
         trust_backend_name(&agent.backend),
         agent.name,
@@ -1926,8 +1857,8 @@ pub(crate) fn sign_in_send_err(agent: &Agent) -> anyhow::Error {
 /// answerQuestionHint says how to answer the question dialog agent shows.
 pub(crate) fn answer_question_hint(agent: &Agent) -> String {
     format!(
-        "see it with agent capture {}, then answer it in its session (agent key {} 2 picks option 2)",
-        agent.name, agent.session_name
+        "see it with agent logs {} --screen, then answer it with agent respond {} <reply> (or `agent keys {} --key 2` to press a key directly)",
+        agent.name, agent.name, agent.session_name
     )
 }
 
@@ -1950,7 +1881,7 @@ impl AgentService {
             return exited_err(agent);
         };
         anyhow!(
-            "agent {}'s record says its CLI ended, but its {} CLI runs in its pane again (pid {}): agent revive {} --no-brief takes it over, and messages reach it from then on (run by a person, or by the agent itself)",
+            "agent {}'s record says its CLI ended, but its {} CLI runs in its pane again (pid {}): restart or resume it (`agent resume {}`) so messages reach it from then on",
             agent.name,
             agent.backend,
             cli.pid,

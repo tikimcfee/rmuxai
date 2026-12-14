@@ -10,7 +10,7 @@ use agent_store::{Agent, Time};
 use crate::cli::fleet::fleet_test::TwoHosts;
 use crate::cli::root::{CtxShare, SharedBuf, run_words};
 use crate::cli::testenv::TestEnv;
-use crate::cli::watch::{INTERRUPT_TESTS, interrupt_until};
+use crate::cli::signals::{INTERRUPT_TESTS, interrupt_until};
 
 /// Runs a command line on another thread, over share, until its notice
 /// ("... Ctrl-C stops.") is out.
@@ -155,10 +155,10 @@ fn test_focus_unpublished_says_so() {
     assert_eq!(agent_fleet::focus::get(env.store()).unwrap().unwrap().agent, "worker");
 }
 
-// review-4 W4: another host's focus, when that host answers nothing, isn't put
-// down to an older agent; one that answers list but not fleet is.
+// Another host's focus prints an honest hint whenever fleet is unanswered
+// (down, unlinked, or fleet excluded from --remote-ops).
 #[test]
-fn test_focus_remote_hint_only_for_a_host_that_answers() {
+fn test_focus_remote_hint_when_fleet_unanswered() {
     crate::require_termd!();
     let Some(mut h) = TwoHosts::new(false) else {
         eprintln!("skipping: no agent-busd");
@@ -168,12 +168,15 @@ fn test_focus_remote_hint_only_for_a_host_that_answers() {
     let (_, res) = h.hub.run(&["focus", "--host", "gone"]);
     let err = format!("{:#}", res.unwrap_err());
     assert!(err.contains("no bus answering for host \"gone\""), "{err}");
-    assert_eq!(h.hub.take_err(), "", "no hint for a host that answers nothing");
+    assert_eq!(
+        h.hub.take_err(),
+        "hint: gone didn't answer fleet: it may be down, unlinked, or its --remote-ops leaves fleet out\n"
+    );
     let (_, res) = h.hub.run(&["focus", "--host", "old"]);
     res.unwrap_err();
     assert_eq!(
         h.hub.take_err(),
-        "hint: old serves focus only if its bus allows fleet (agent bus status there shows what it allows; agent list --host old lists its agents)\n"
+        "hint: old didn't answer fleet: it may be down, unlinked, or its --remote-ops leaves fleet out\n"
     );
 }
 

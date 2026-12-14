@@ -156,9 +156,8 @@ answer.
     Fix: <resolution> (<landed rev>)`.
   - its text: the title, body (a report's without its kind header), the
     error (an attached command's), the resolution, the landed revision,
-    the legacy record (`legacy_ref`, and the friction uid of an imported
-    one, so an old number still finds it) and the human notes (`note`
-    rows only: no transitions, claims, votes or imports).
+    and the human notes (`note` rows only: no transitions, claims, votes,
+    or imports).
   - its edges: backticked paths in its body and resolution give
     `reported-in` edges; a task → report link gives `resolves` (or, a
     report duplicating another, `duplicates`), from either end, while

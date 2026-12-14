@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use crate::render::{agy_plugin_name, render_agy_plugin_json, render_always_on};
 use crate::snapshot::{ActivePractice, PracticeLock, SnapshotMeta, write_file_atomic};
 use crate::store::PracticeStore;
-use crate::{applied_manifest_path, backups_dir, is_safe_ident, practice_dir, rendered_dir};
+use crate::{applied_manifest_path, backups_dir, is_safe_ident, practice_dir};
 
 /// Marker embedded on line 1 of managed generated Markdown files.
 pub const MANAGED_MARKER: &str = "<!-- rmuxai-practice:managed ";
@@ -145,9 +145,6 @@ pub fn inspect_detected_harnesses(
     };
     let mut out = BTreeMap::new();
     for harness in detect_harnesses(&opts) {
-        if !matches!(harness.as_str(), "claude" | "agy") {
-            continue;
-        }
         let ver = match inspect_harness_applied(&harness, active, home, claude_config_dir) {
             HarnessAppliedState::MatchesActive => active.meta.practice_ver,
             HarnessAppliedState::ManagedOlder { practice_ver, .. } => practice_ver,
@@ -280,7 +277,6 @@ pub fn apply(
         match harness.as_str() {
             "claude" => claude_adapter(active, opts, &ownership, &mut ops, &mut conflicts)?,
             "agy" => agy_adapter(active, opts, &ownership, &mut ops, &mut conflicts)?,
-            "aider" => aider_adapter(active, data_dir, opts, &mut ops, &mut conflicts),
             _ => {}
         }
     }
@@ -356,9 +352,6 @@ fn detect_harnesses(opts: &ApplyOptions) -> Vec<String> {
         || has_executable("agy")
     {
         found.push("agy".to_string());
-    }
-    if has_executable("aider") {
-        found.push("aider".to_string());
     }
     found
 }
@@ -539,32 +532,6 @@ fn agy_adapter(
         );
     }
     Ok(())
-}
-
-fn aider_adapter(
-    active: &ActivePractice,
-    data_dir: &Path,
-    opts: &ApplyOptions,
-    ops: &mut Vec<Op>,
-    conflicts: &mut Vec<String>,
-) {
-    let rendered = render_always_on(&active.store, &opts.host, "aider", Some(&active.meta));
-    let dst = rendered_dir(data_dir).join("aider-conventions.md");
-    let dummy_root = practice_dir(data_dir);
-    let own = PracticeOwnership {
-        root: &dummy_root,
-        canon_root: None,
-    };
-    plan_file(
-        &dst,
-        rendered.markdown.into_bytes(),
-        "aider",
-        FileOwner::PluginOwned,
-        opts.force,
-        &own,
-        ops,
-        conflicts,
-    );
 }
 
 fn validate_skill_name(name: &str) -> Result<()> {

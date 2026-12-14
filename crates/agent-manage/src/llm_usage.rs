@@ -18,7 +18,7 @@ pub fn snapshot_path() -> Option<std::path::PathBuf> {
 /// `read_snapshot` reads the snapshot llm-exp caches for its usage widget, when this host
 /// has one (`$HOME/` [`SNAPSHOT_PATH`]). Only the file is read: no provider is asked and no
 /// credential touched. A file that can't be read gives an [`LlmUsage`] saying why; no file
-/// (or no `$HOME`) gives `None`. `agent manage view` and the roster both read it here.
+/// (or no `$HOME`) gives `None`. `OP_MANAGE` and the roster both read it here.
 pub fn read_snapshot() -> Option<LlmUsage> {
     let path = snapshot_path()?.to_string_lossy().into_owned();
     match std::fs::read(&path) {
@@ -84,7 +84,7 @@ mod tests {
              agy: gemini 5h 0%; openrouter: $1.50 of $10.00; failed: kimi"
         );
 
-        // What `agent manage view` sends reads back the same.
+        // What `OP_MANAGE` sends reads back the same.
         let again: LlmUsage = serde_json::from_str(&serde_json::to_string(&u).unwrap()).unwrap();
         assert_eq!(again, u);
     }

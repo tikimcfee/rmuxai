@@ -52,11 +52,6 @@ pub fn applied_manifest_path(data_dir: impl AsRef<Path>) -> PathBuf {
     practice_dir(data_dir).join("applied.json")
 }
 
-/// Directory for rendered standalone files (e.g. aider conventions).
-pub fn rendered_dir(data_dir: impl AsRef<Path>) -> PathBuf {
-    practice_dir(data_dir).join("rendered")
-}
-
 /// Directory storing backups created by `agent practice apply --force`.
 pub fn backups_dir(data_dir: impl AsRef<Path>) -> PathBuf {
     practice_dir(data_dir).join("backups")

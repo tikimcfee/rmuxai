@@ -22,7 +22,7 @@ fn seed_store(root: &Path) {
     write(
         root,
         "rules/10-core.md",
-        "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy, aider, shell]\npriority: 10\n---\n\n# Core\nFollow repository conventions.\n",
+        "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy, shell]\npriority: 10\n---\n\n# Core\nFollow repository conventions.\n",
     );
 }
 

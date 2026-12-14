@@ -2,7 +2,7 @@ Set adds an entry for a harness and model this host can run, or changes
 the fields given on one that exists, leaving the rest. A new entry is
 enabled. Give a flag an empty value ("") to clear it.
 
-The harness is the backend spawn takes (claude, agy, aider, or a custom
+The harness is the backend spawn takes (claude, agy, or a custom
 backend's name, which is also looked for on PATH); the model is what spawn
 --model takes, empty for the harness's default (claude/).
 
@@ -24,7 +24,7 @@ Flags:
       --tasks string     The task kinds it suits, comma-separated (agent help roster lists them)
 
 Global Flags:
-      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
-      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
   -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
       --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

@@ -6,7 +6,7 @@ use crate::gotime::Time;
 use crate::models::{CommandFilter, CommandRecord};
 use crate::sqlite::{Store, int, parse_time, query_all, text};
 
-/// COMMAND_LOG_SCHEMA records every agent invocation (agent history). Rows
+/// COMMAND_LOG_SCHEMA records every agent invocation. Rows
 /// are written once, when a command ends, and pruned to the newest
 /// COMMAND_LOG_KEEP.
 pub(crate) const COMMAND_LOG_SCHEMA: &str = r#"

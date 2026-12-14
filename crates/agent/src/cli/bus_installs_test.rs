@@ -335,13 +335,6 @@ struct PeerFleetHandler {
 }
 
 impl Handler for PeerFleetHandler {
-    fn list(
-        &self,
-        _: &agent_bus::Context,
-        _: agent_bus::ListRequest,
-    ) -> anyhow::Result<agent_bus::ListResponse> {
-        unreachable!()
-    }
     fn status(
         &self,
         _: &agent_bus::Context,
@@ -360,7 +353,7 @@ impl Handler for PeerFleetHandler {
         &self,
         _: &agent_bus::Context,
         _: agent_bus::SendRequest,
-    ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+    ) -> anyhow::Result<agent_bus::SendResponse> {
         unreachable!()
     }
     fn respond(&self, _: &agent_bus::Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
@@ -381,13 +374,6 @@ impl Handler for PeerFleetHandler {
         _: &agent_bus::Context,
         _: agent_bus::SpawnRequest,
     ) -> anyhow::Result<agent_bus::SpawnResponse> {
-        unreachable!()
-    }
-    fn friction(
-        &self,
-        _: &agent_bus::Context,
-        _: agent_bus::FrictionRequest,
-    ) -> anyhow::Result<agent_bus::FrictionResponse> {
         unreachable!()
     }
     fn logs(
@@ -725,10 +711,8 @@ fn install_watcher_skips_older_peer_without_build_revision_and_explains_in_task_
     assert!(det.installs.is_empty());
     let shown = format_task_detail(&det);
     assert!(
-        shown.contains("oldpeer: waiting (")
-            && shown.contains("c7253f9")
-            && shown.contains("without full build_revision"),
-        "task show should explain why older peer was skipped:\n{shown}"
+        shown.contains("oldpeer: waiting (") && shown.contains("reported no build_revision"),
+        "task show should explain why peer without build_revision was skipped:\n{shown}"
     );
     let note_count_first = det.notes.len();
 

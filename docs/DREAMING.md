@@ -268,8 +268,8 @@ project's own folder name never hides that project's paths),
 never raised as unpushed).
 
 The briefs put live state above docs and memory: a claim about who or what
-runs (agents, builds, pins, units, hosts) is checked against `agent list`,
-`agent fleet`, the repo's pin files, git and the current state before it
+runs (agents, builds, pins, units, hosts) is checked against `agent fleet`,
+the repo's pin files, git and the current state before it
 is written, never copied from a doc on its word; a doc that disagrees is
 a finding (below), not a source. The critic rejects an idea that states
 such a claim on a doc's word alone.
@@ -342,8 +342,8 @@ shown. The brief points the start-here note's Tripwires at it, with the
 three-session rule.
 
 On this host's data, the groups that come out on top are real trips:
-`agent send` to an agent whose session ended, `agent history --limit`
-(no such flag), agy's `read_file` on a path that doesn't exist, Edit's
+`agent send` to an agent whose session ended, unknown CLI flags, agy's
+`read_file` on a path that doesn't exist, Edit's
 "String to replace not found" and "File has not been read yet", `pkill`
 killing the agent's own shell (exit 144).
 
@@ -367,12 +367,11 @@ state key `dream` set to the id. `--dry-run` says what it would do.
 Nobody watches a dream, so its agent runs in Claude's `dontAsk` mode:
 whatever its launch rules and the PreToolUse hook don't allow is refused,
 never left to a person's own permission mode. Of the general agent
-commands it gets only the reading ones (`DREAM_READ_COMMANDS`: list,
-fleet, status, logs, sessions, transcript, history, friction list and
+commands it gets only the reading ones (`DREAM_READ_COMMANDS`: fleet,
+status, logs, sessions, transcript, friction list and
 show, task list, show, outbox, and artifacts, roster list and show, dream
 state, and the
-index's search, show, tree, related and stale), in place of what other
-agents are pre-allowed: it
+index's search, show, tree, related and stale): it
 sends no messages and files no friction or roster notes but through its
 verbs. The index is read-only to it (no crawl, root, alias, embed or
 summarize); its brief tells it to check a claim about the code against
@@ -385,8 +384,8 @@ for a speech corpus pulled another session's sign-in URL into its
 context, and sharpened it on 2026-11-27: don't delete text a dreamer
 reads. A dreamer that sees a chunk with its context cut out assumes, and
 writes down something not quite accurate, or undoes something right; the
-real risk is a secret. So `agent logs` and `agent transcript` (and `agent
-history`'s recorded commands) replace each secret in place with a marker
+real risk is a secret. So `agent logs` and `agent transcript` (and the
+command log's recorded commands) replace each secret in place with a marker
 (`[redacted: token]`, `[redacted: secret]`, `[redacted: sign-in URL]`
 with its scheme and host kept, `[redacted: email]`, `[redacted: private
 key]`; `agent_dream::scrub::redact`), in text, code, tool inputs, outputs

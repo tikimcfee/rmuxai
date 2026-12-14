@@ -1,7 +1,6 @@
 //! Zero-sleep end-to-end integration tests for `t247` (`new-agent` rmuxai half):
 //! - `CAP_ROSTER` in `control.sock` `Hello`
 //! - Opt-in `Slice::Roster` (`HostView.roster`) locally and across peers, plus
-//!   stripping `Slice::Roster` for older peers lacking `serves/roster-view`, and
 //!   unconditional `defaults` verification via `build_local_roster_view_with`
 //! - `config.json` `spawn.*` live reload bumping `host_ver` via
 //!   `HostVersionFunnel` and pushing stamped `changed{roster}` events
@@ -10,7 +9,7 @@
 //!   - canonical validation (reserved `"send"`, `~user`, relative cwd, `shell`+message, target mismatch)
 //!   - direct proof of off-slot execution (`active_rpc_workers() == 0`, `local_in_flight_count() == 0`)
 //!     while 8 spawns are blocked on one connection AND while a real `exec_control_spawn` is mid-startup,
-//!     with `OP_VIEW` and `OP_LIST` answering on the same connection
+//!     with `OP_VIEW` and `OP_FLEET` answering on the same connection
 //!   - per-`(host, name)` exact + case-fold deduplication, key release on re-spawn, and cap (`8`) immediate refusal
 //!   - half-close (`SHUT_WR`) waiting for reply, deterministic disconnect-before-reply (`wait_active_conns`),
 //!     and panic recovery (`"internal error"`, slot and key freed)
@@ -29,11 +28,10 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use agent_bus::{
-    ALL_OPS, CHANGED_ROSTER, CaptureRequest, CaptureResponse, Context, DeliverResponse,
-    FrictionRequest, FrictionResponse, Handler, HostVersionFunnel, HostVersionState, KeysRequest,
-    ListRequest, ListResponse, LogsRequest, LogsResponse, OP_LIST, OP_MANAGE,
-    OP_SPAWN as BUS_OP_SPAWN, OP_TASKS, RespondRequest, ResumeRequest, ResumeResponse,
-    SERVES_ROSTER_VIEW, SendRequest, SendResponse, SpawnRequest as BusSpawnRequest,
+    ALL_OPS, CHANGED_ROSTER, CaptureRequest, CaptureResponse, Context, DeliverResponse, FleetHost,
+    FleetRequest, Handler, HostVersionFunnel, HostVersionState, KeysRequest, LogsRequest,
+    LogsResponse, OP_FLEET, OP_MANAGE, OP_SPAWN as BUS_OP_SPAWN, OP_TASKS, RespondRequest,
+    ResumeRequest, ResumeResponse, SendRequest, SendResponse, SpawnRequest as BusSpawnRequest,
     SpawnResponse as BusSpawnResponse, StatusRequest, StatusResponse, TaskReply, TaskRequest,
     init_identity, serve_rpc, subject_serves, trust_peer,
 };
@@ -414,23 +412,22 @@ fn roster_slice_hello_cap_and_config_reload_changed_roster_via_funnel() {
 }
 
 #[test]
-fn older_peer_without_serves_roster_view_gets_slice_stripped() {
+fn peer_serves_roster_slice_directly() {
     let bus = crate::require_bus!(TestBus::start_as("hub"));
     let hub_env = new_bus_env(&bus, "hub");
 
     let peer_id_dir = tempfile::tempdir().unwrap();
-    let peer_id = init_identity(peer_id_dir.path(), "oldpeer").unwrap();
+    let peer_id = init_identity(peer_id_dir.path(), "peer1").unwrap();
     trust_peer(
         Path::new(&hub_env.ctx.cfg().bus_dir()),
         peer_id.public_bundle(""),
     )
     .unwrap();
 
-    // Serve OP_MANAGE for "oldpeer" WITHOUT declaring `serves/roster-view`.
-    let peer_env = new_bus_env(&bus, "oldpeer");
+    let peer_env = new_bus_env(&bus, "peer1");
     let peer_handler =
         Arc::new(bus_handler_with_restart_and_version(&peer_env.ctx, None, None).unwrap());
-    let _peer_rpc = serve_rpc(&bus.conn, "oldpeer", peer_handler, &[OP_MANAGE]).unwrap();
+    let _peer_rpc = serve_rpc(&bus.conn, "peer1", peer_handler, &[OP_MANAGE]).unwrap();
     bus.conn.flush().unwrap();
 
     let (control_path, _host_ver, _funnel, _rpc, mut control) = start_scratch_control(
@@ -444,7 +441,7 @@ fn older_peer_without_serves_roster_view_gets_slice_stripped() {
     );
     let mut client = SockClient::connect(&control_path);
 
-    // 1. Mixed slices [Agents, Roster]: oldpeer gets Roster stripped, stays reachable with roster=None.
+    // 1. Mixed slices [Agents, Roster]: both hub and peer return RosterView.
     let resp = client.call(ControlOp::Rpc {
         target: String::new(),
         rpc: OP_VIEW.into(),
@@ -462,13 +459,13 @@ fn older_peer_without_serves_roster_view_gets_slice_stripped() {
     assert!(resp.ok, "{}", resp.error);
     let view: ManageView = serde_json::from_str(resp.data.unwrap().get()).unwrap();
     let hub_hv = view.hosts.iter().find(|h| h.host == "hub").unwrap();
-    let peer_hv = view.hosts.iter().find(|h| h.host == "oldpeer").unwrap();
+    let peer_hv = view.hosts.iter().find(|h| h.host == "peer1").unwrap();
     assert!(hub_hv.roster.is_some());
-    assert!(peer_hv.reachable, "oldpeer error: {}", peer_hv.error);
-    assert!(peer_hv.roster.is_none());
+    assert!(peer_hv.reachable, "peer1 error: {}", peer_hv.error);
+    assert!(peer_hv.roster.is_some());
     assert!(peer_hv.slices.contains(&Slice::Roster));
 
-    // 2. Roster-only request: oldpeer is cleanly skipped (not fabricated or errored).
+    // 2. Roster-only request returns peer's RosterView directly.
     let resp_only = client.call(ControlOp::Rpc {
         target: String::new(),
         rpc: OP_VIEW.into(),
@@ -491,36 +488,12 @@ fn older_peer_without_serves_roster_view_gets_slice_stripped() {
             .iter()
             .any(|h| h.host == "hub" && h.roster.is_some())
     );
-    assert!(!view_only.hosts.iter().any(|h| h.host == "oldpeer"));
-
-    // 3. Once oldpeer advertises `serves/roster-view`, Roster-only returns its RosterView.
-    let _serves_rv = bus
-        .conn
-        .declare_alive(&subject_serves("oldpeer", SERVES_ROSTER_VIEW))
-        .unwrap();
-    bus.conn.flush().unwrap();
-    let resp_after = client.call(ControlOp::Rpc {
-        target: String::new(),
-        rpc: OP_VIEW.into(),
-        payload: Some(
-            serde_json::to_value(ManageViewRequest {
-                manage: agent_wire::ManageRequest {
-                    only: vec![Slice::Roster],
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .unwrap(),
-        ),
-    });
-    assert!(resp_after.ok, "{}", resp_after.error);
-    let view_after: ManageView = serde_json::from_str(resp_after.data.unwrap().get()).unwrap();
-    let peer_after = view_after
+    let peer_only = view_only
         .hosts
         .iter()
-        .find(|h| h.host == "oldpeer")
-        .expect("oldpeer should now be present");
-    assert!(peer_after.roster.is_some());
+        .find(|h| h.host == "peer1")
+        .expect("peer1 should be present");
+    assert!(peer_only.roster.is_some());
 
     control.stop();
 }
@@ -869,15 +842,15 @@ fn op_spawn_off_slot_counters_dedup_cap_half_close_disconnect_panic_and_stop() {
         "OP_VIEW on same connection must succeed while 8 spawns are blocked: {}",
         view_same_conn.error
     );
-    let list_same_conn = c1.call(ControlOp::Rpc {
+    let fleet_same_conn = c1.call(ControlOp::Rpc {
         target: "hub".into(),
-        rpc: OP_LIST.into(),
+        rpc: OP_FLEET.into(),
         payload: None,
     });
     assert!(
-        list_same_conn.ok,
-        "OP_LIST on same connection must succeed while 8 spawns are blocked: {}",
-        list_same_conn.error
+        fleet_same_conn.ok,
+        "OP_FLEET on same connection must succeed while 8 spawns are blocked: {}",
+        fleet_same_conn.error
     );
 
     let ninth = c2.call(ControlOp::Rpc {
@@ -1041,16 +1014,13 @@ struct StubHandler {
 }
 
 impl Handler for StubHandler {
-    fn list(&self, _: &Context, _: ListRequest) -> anyhow::Result<ListResponse> {
-        Ok(ListResponse::default())
-    }
     fn status(&self, _: &Context, _: StatusRequest) -> anyhow::Result<StatusResponse> {
         unimplemented!()
     }
     fn capture(&self, _: &Context, _: CaptureRequest) -> anyhow::Result<CaptureResponse> {
         unimplemented!()
     }
-    fn send(&self, _: &Context, _: SendRequest) -> anyhow::Result<Option<SendResponse>> {
+    fn send(&self, _: &Context, _: SendRequest) -> anyhow::Result<SendResponse> {
         unimplemented!()
     }
     fn respond(&self, _: &Context, _: RespondRequest) -> anyhow::Result<()> {
@@ -1062,8 +1032,8 @@ impl Handler for StubHandler {
     fn keys(&self, _: &Context, _: KeysRequest) -> anyhow::Result<()> {
         unimplemented!()
     }
-    fn friction(&self, _: &Context, _: FrictionRequest) -> anyhow::Result<FrictionResponse> {
-        unimplemented!()
+    fn fleet(&self, _: &Context, _: FleetRequest) -> anyhow::Result<FleetHost> {
+        Ok(FleetHost::default())
     }
     fn logs(&self, _: &Context, _: LogsRequest) -> anyhow::Result<LogsResponse> {
         unimplemented!()
@@ -1126,7 +1096,7 @@ fn op_spawn_local_tilde_remote_tilde_empty_stamp_refused_remote_and_remote_stop(
     )
     .unwrap();
 
-    // `nospawn` serves only OP_LIST, NOT OP_SPAWN.
+    // `nospawn` serves only OP_FLEET, NOT OP_SPAWN.
     let _nospawn_rpc = serve_rpc(
         &bus.conn,
         "nospawn",
@@ -1134,7 +1104,7 @@ fn op_spawn_local_tilde_remote_tilde_empty_stamp_refused_remote_and_remote_stop(
             on_spawn: None,
             on_tasks: None,
         }),
-        &[OP_LIST],
+        &[OP_FLEET],
     )
     .unwrap();
 
@@ -1345,7 +1315,7 @@ fn op_spawn_real_exec_is_off_slot_and_stop_cancels_mid_startup() {
         payload: Some(
             serde_json::to_value(SpawnRequest {
                 name: "real-mid-stop".into(),
-                backend: "aider".into(),
+                backend: "agy".into(),
                 cwd: Some("~".into()),
                 ..Default::default()
             })
@@ -1431,13 +1401,11 @@ fn op_spawn_stop_cancels_brief_fetch_leg_and_uses_person_actor() {
         Arc::new(StubHandler {
             on_spawn: None,
             on_tasks: Some(Box::new(move |_ctx, req| {
-                // `ensure_v2_store_for_action` may probe `Info` first; answer Info
-                // immediately and block strictly on `recv()` (no timeout escape)
-                // on the actual brief-fetch `Show`/`List`.
+                // Answer Info immediately and block strictly on `recv()`
+                // (no timeout escape) on the actual brief-fetch `Show`/`List`.
                 match req.action {
                     agent_bus::TaskAction::Info => Ok(TaskReply::Info(agent_bus::TaskStoreInfo {
                         store_host: "tstore".into(),
-                        schema_version: agent_bus::TASK_SCHEMA_VERSION,
                         ..Default::default()
                     })),
                     agent_bus::TaskAction::Where { id } => {

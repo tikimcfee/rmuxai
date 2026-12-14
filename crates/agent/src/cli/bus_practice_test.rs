@@ -102,7 +102,7 @@ fn seed_store(root: &Path, rule_text: &str) {
         root,
         "rules/10-core.md",
         &format!(
-            "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy, aider, shell]\npriority: 10\n---\n\n# Core\n{rule_text}\n"
+            "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy, shell]\npriority: 10\n---\n\n# Core\n{rule_text}\n"
         ),
     );
 }
@@ -341,13 +341,6 @@ fn watcher_rejects_tampered_bundle_without_mutating_local_snapshot() {
     // Rogue hub advertises v2 with tampered content_sha256.
     struct RogueHandler;
     impl Handler for RogueHandler {
-        fn list(
-            &self,
-            _: &Context,
-            _: agent_bus::ListRequest,
-        ) -> anyhow::Result<agent_bus::ListResponse> {
-            anyhow::bail!("unused")
-        }
         fn status(
             &self,
             _: &Context,
@@ -366,7 +359,7 @@ fn watcher_rejects_tampered_bundle_without_mutating_local_snapshot() {
             &self,
             _: &Context,
             _: agent_bus::SendRequest,
-        ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+        ) -> anyhow::Result<agent_bus::SendResponse> {
             anyhow::bail!("unused")
         }
         fn respond(&self, _: &Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
@@ -387,13 +380,6 @@ fn watcher_rejects_tampered_bundle_without_mutating_local_snapshot() {
             _: &Context,
             _: agent_bus::SpawnRequest,
         ) -> anyhow::Result<agent_bus::SpawnResponse> {
-            anyhow::bail!("unused")
-        }
-        fn friction(
-            &self,
-            _: &Context,
-            _: agent_bus::FrictionRequest,
-        ) -> anyhow::Result<agent_bus::FrictionResponse> {
             anyhow::bail!("unused")
         }
         fn logs(
@@ -870,7 +856,7 @@ fn rejected_first_sync_leaves_no_practice_dir_and_corrupt_config_fails_closed() 
     let scratch = TempDir::new().unwrap();
     let old_settings = super::bus_identity::BusSettings {
         listen: String::new(),
-        remote_ops: vec!["list".into(), "status".into()],
+        remote_ops: vec!["fleet".into(), "status".into()],
         task_store: None,
         non_agent_namespaces: None,
     };
@@ -888,9 +874,9 @@ fn rejected_first_sync_leaves_no_practice_dir_and_corrupt_config_fails_closed() 
     let warn =
         super::bus_identity::practice_store_missing_op_warning(scratch.path(), &old_settings)
             .expect("expected warning when source configured without practice op");
-    assert!(warn.contains("agent bus restart --remote-ops list,status,practice"));
+    assert!(warn.contains("agent bus restart --remote-ops fleet,status,practice"));
     let ok_settings = super::bus_identity::BusSettings {
-        remote_ops: vec!["list".into(), OP_PRACTICE.into()],
+        remote_ops: vec!["fleet".into(), OP_PRACTICE.into()],
         ..old_settings
     };
     assert!(

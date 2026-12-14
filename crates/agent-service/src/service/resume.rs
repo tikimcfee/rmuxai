@@ -1,6 +1,6 @@
 //! Go `internal/service/resume.go`.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 
 use serde::{Deserialize, Serialize};
 
@@ -98,15 +98,10 @@ impl AgentService {
     /// Resume relaunches an ended agent on its session, under its own record:
     /// the same name, backend and parent, so its helpers stay its helpers, its
     /// own state keys stay, and messages held for it are delivered. It starts
-    /// in opts.cwd, where the session ran. Only an
-    /// ended claude or agy agent that rmuxai started can be resumed: an adopted
-    /// one runs in the person's own tmux session (adopted_resume_error). A failed
-    /// resume leaves it ended.
+    /// in opts.cwd, where the session ran. Only an ended claude or agy agent
+    /// can be resumed. A failed resume leaves it ended.
     pub fn resume(&self, ctx: &Ctx, opts: ResumeOptions) -> Result<Agent> {
         let agent = self.get_agent(&opts.name)?;
-        if agent.adopted {
-            return Err(self.adopted_resume_error(&agent));
-        }
         let (info, _) = self.resolve_status(&agent.name)?;
         self.resume_refusal(&agent, &info.status, &opts.session_id)?;
 
@@ -160,7 +155,6 @@ impl AgentService {
             },
             SpawnInternal {
                 replacing: Some(agent.clone()),
-                ..Default::default()
             },
         )?;
         // Messages held for it when it ended never went out: the deliverer types
@@ -180,9 +174,6 @@ impl AgentService {
         status: &AgentStatus,
         session_id: &str,
     ) -> Result<()> {
-        if agent.adopted {
-            return Err(self.adopted_resume_error(agent));
-        }
         if !resumable_backend(&agent.backend) {
             bail!(
                 "agent {} runs {}: resume continues claude and agy sessions",
@@ -298,36 +289,6 @@ impl AgentService {
             self.set_state(name, STATE_KEY_RESTART_ERROR, err)
                 .with_context(|| format!("storing {STATE_KEY_RESTART_ERROR}"))
         }
-    }
-
-    /// AdoptedResumeError is why an adopted agent can't be resumed: its session is
-    /// the person's own, so rmuxai neither types a launch into their shell nor
-    /// makes a session to replace it. It says what to do instead.
-    pub fn adopted_resume_error(&self, agent: &Agent) -> anyhow::Error {
-        let cli = if agent.backend == "agy" {
-            "agy"
-        } else {
-            "claude"
-        };
-        if !self
-            .ops_for(agent)
-            .ok()
-            .and_then(|ops| ops.session_exists(&agent.session_name).ok())
-            .unwrap_or(false)
-        {
-            return anyhow!(
-                "agent {} is an adopted session (session {}, which is gone): resume doesn't relaunch CLIs in sessions rmuxai didn't start; agent cleanup {}, then agent spawn {} --backend {cli} --continue (or --resume <session>) starts it in a session of rmuxai's own",
-                agent.name,
-                agent.session_name,
-                agent.name,
-                agent.name
-            );
-        }
-        anyhow!(
-            "agent {} is an adopted session (session {}): resume doesn't relaunch CLIs in sessions rmuxai didn't start; start the CLI there yourself ({cli} -c continues its last conversation), and adopt keeps tracking it",
-            agent.name,
-            agent.session_name
-        )
     }
 
     /// clearRunState deletes the reserved state keys that describe the agent's

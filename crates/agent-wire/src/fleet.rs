@@ -1,11 +1,10 @@
 //! Canonical fleet and manager wire structs: `FleetHost`/`FleetAgent` (`OP_FLEET`),
-//! `HostView`/`AgentRow` (`OP_MANAGE`), slices, token/LLM usage, and task/decision rows.
+//! `HostView`/`AgentRow` (`OP_MANAGE`), slices, token/LLM usage, and task rows.
 //!
 //! Two projections live here — [`FleetHost`] (tree `agents`, `spawned_by`,
-//! `friction: Option<FleetFriction>`, plus additive `friction_rows`) for `OP_FLEET`,
+//! `friction: Option<FleetFriction>`) for `OP_FLEET`,
 //! and [`HostView`] (flat `agents`, `parent`, `friction: Vec<FrictionRow>`) for
-//! `OP_MANAGE` — both built by the single canonical builder in `agent-fleet` so
-//! existing callers remain byte-compatible.
+//! `OP_MANAGE` — both built by the single canonical builder in `agent-fleet`.
 //! TODO(5d): collapse [`HostView`]/[`AgentRow`] into [`FleetHost`]/[`FleetAgent`]
 //! once every consumer reads `agent-wire`.
 
@@ -36,7 +35,7 @@ pub const DEFAULT_HISTORY: i64 = 200;
 /// Default cap on sessions per host applied by the local-only `control.sock`
 /// [`OP_VIEW`] op when `sessions == 0` (omitted), keeping replies safely under
 /// `control.sock`'s 16 MiB frame ceiling. Callers may pass a positive `sessions`
-/// value to override; CLI `agent manage view` keeps its own unbounded local default.
+/// value to override.
 pub const DEFAULT_VIEW_SESSIONS: i64 = 200;
 
 /// Default transcript token-counting budget (in milliseconds) applied by the
@@ -60,8 +59,7 @@ pub const SNAPSHOT_PATH: &str = ".cache/llm-exp/usage-snapshot.json";
 ///
 /// Host slices (`agents`..`usage`) live on each host snapshot (`OP_MANAGE`).
 /// Fleet slice (`tasks`) lives at the top level of [`ManageView`] and is served
-/// by the task store host through `OP_TASKS` (`Slice::Decisions` is kept on the
-/// wire for decode compatibility and returns `decisions_error`).
+/// by the task store host through `OP_TASKS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Slice {
@@ -73,13 +71,12 @@ pub enum Slice {
     Usage,
     Roster,
     Tasks,
-    Decisions,
 }
 
 impl Slice {
     /// All default slices (`HOST_ALL` + `FLEET_ALL`), excluding opt-in
     /// [`Slice::Roster`].
-    pub const ALL: [Slice; 8] = [
+    pub const ALL: [Slice; 7] = [
         Slice::Agents,
         Slice::Sessions,
         Slice::Friction,
@@ -87,7 +84,6 @@ impl Slice {
         Slice::Data,
         Slice::Usage,
         Slice::Tasks,
-        Slice::Decisions,
     ];
 
     /// Default host slices included when `only` is empty (`OP_MANAGE`).
@@ -102,14 +98,14 @@ impl Slice {
     ];
 
     /// Fleet-wide slices served by the task store (`OP_TASKS`) on [`ManageView`].
-    pub const FLEET_ALL: [Slice; 2] = [Slice::Tasks, Slice::Decisions];
+    pub const FLEET_ALL: [Slice; 1] = [Slice::Tasks];
 
     pub fn is_host(self) -> bool {
-        !matches!(self, Slice::Tasks | Slice::Decisions)
+        !matches!(self, Slice::Tasks)
     }
 
     pub fn is_fleet(self) -> bool {
-        matches!(self, Slice::Tasks | Slice::Decisions)
+        matches!(self, Slice::Tasks)
     }
 
     pub fn is_opt_in(self) -> bool {
@@ -126,7 +122,6 @@ impl Slice {
             Slice::Usage => "usage",
             Slice::Roster => "roster",
             Slice::Tasks => "tasks",
-            Slice::Decisions => "decisions",
         }
     }
 
@@ -140,7 +135,6 @@ impl Slice {
             "usage" => Slice::Usage,
             "roster" => Slice::Roster,
             "tasks" => Slice::Tasks,
-            "decisions" => Slice::Decisions,
             _ => return None,
         })
     }
@@ -189,14 +183,14 @@ pub fn parse_slices(s: &str) -> Result<Vec<Slice>, String> {
         }
         let Some(slice) = Slice::parse(p) else {
             return Err(format!(
-                "unknown slice {p:?} (want agents, sessions, friction, history, data, usage, roster, tasks, decisions)"
+                "unknown slice {p:?} (want agents, sessions, friction, history, data, usage, roster, tasks)"
             ));
         };
         out.push(slice);
     }
     if out.is_empty() {
         return Err(
-            "expected at least one slice (agents, sessions, friction, history, data, usage, roster, tasks, decisions)"
+            "expected at least one slice (agents, sessions, friction, history, data, usage, roster, tasks)"
                 .to_string(),
         );
     }
@@ -506,8 +500,8 @@ pub struct FleetView {
 pub struct FleetHost {
     #[serde(default, deserialize_with = "null_default")]
     pub host: String,
-    /// Per-process `agent bus run` instance UUID; empty from older peers or
-    /// local reads outside a bus.
+    /// Per-process `agent bus run` instance UUID; empty for local reads
+    /// outside a bus.
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -515,7 +509,7 @@ pub struct FleetHost {
     )]
     pub bus_instance: String,
     /// Monotonic host state version (starts at 1 per `bus_instance`; 0 when
-    /// unknown or from older peers).
+    /// read outside a bus).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub host_ver: u64,
     #[serde(
@@ -524,8 +518,8 @@ pub struct FleetHost {
         skip_serializing_if = "String::is_empty"
     )]
     pub build: String,
-    /// Full canonical build revision (40-hex for git); empty from older peers
-    /// or builds without VCS info.
+    /// Full canonical build revision (40-hex for git); empty for builds
+    /// without VCS info.
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -580,26 +574,8 @@ pub struct FleetHost {
     pub handoffs: Vec<FleetHandoff>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub friction: Option<FleetFriction>,
-    /// Detailed friction rows (separate key from `friction` summary object so
-    /// existing `OP_FLEET` decoders stay byte-compatible).
-    /// TODO(5d): unify `friction` summary and `friction_rows` once legacy
-    /// `OP_FLEET` decoders are retired.
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub friction_rows: Vec<FrictionRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<FleetReport>,
-    /// Retired in schema v3 (findings live as hub reports in the task store).
-    /// Always empty; kept for one-release wire decode compatibility.
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub findings: Vec<FleetFinding>,
     /// Active published/cached practice revision on this host (0 when none).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub practice_ver: u64,
@@ -648,31 +624,6 @@ pub struct FleetOutbox {
     pub waiting: i64,
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub refused: i64,
-}
-
-/// One open finding in a [`FleetHost`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FleetFinding {
-    #[serde(default)]
-    pub id: i64,
-    /// The directory it is about; "" for the machine.
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub project: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub kind: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub summary: String,
-    /// The agent it was routed to; "" while it waits for one.
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub owner: String,
 }
 
 /// One agent in a [`FleetHost`].
@@ -823,7 +774,7 @@ pub struct FleetAgent {
     )]
     pub children: Vec<FleetAgent>,
     /// True when the agent has a live record (not cleaned up). Defaults to `true`
-    /// and is omitted when `true` for wire compatibility with older peers.
+    /// and is omitted when `true` to keep payloads compact.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub live: bool,
     /// Whether its terminal session exists; `None` when unknown.
@@ -848,9 +799,6 @@ pub struct FleetAgent {
     /// True when the installed harness binary differs from `cli_version`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub cli_stale: bool,
-    /// True when this agent was adopted from a person's existing terminal session.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub adopted: bool,
     /// Current or last turn-boundary restart phase (`waiting_turn_end`,
     /// `waiting_jobs`, `handoff`, `stopping`, `restarting`, `restarted`,
     /// `skipped`, `failed`, `interrupted`), empty when never restarted.
@@ -911,7 +859,6 @@ impl Default for FleetAgent {
             practice_stale: false,
             cli_version: String::new(),
             cli_stale: false,
-            adopted: false,
             restart_state: String::new(),
             restart_gen: 0,
             restart_error: String::new(),
@@ -1080,29 +1027,21 @@ pub struct ManageRequest {
     #[serde(default)]
     pub usage_budget_ms: i64,
     /// Which slices to populate (`agents`, `sessions`, `friction`, `history`,
-    /// `data`, `usage`). Empty means every slice (also what an older peer
-    /// always returns).
+    /// `data`, `usage`, `roster`). Empty means every default slice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub only: Vec<Slice>,
     /// Bypass the serving host's reply cache (used for event-triggered reads so
-    /// a cached reply from before the event isn't returned). An older peer
-    /// ignores this field.
+    /// a cached reply from before the event isn't returned).
     #[serde(default, skip_serializing_if = "is_false")]
     pub fresh: bool,
     /// Also include departed (cleaned up) agents in the `agents` slice (`live: false`,
-    /// `ended_at` set, `resumable: false`). An older peer ignores this field.
+    /// `ended_at` set, `resumable: false`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub departed: bool,
     /// Cap on departed agents returned per host when `departed` is true; 0 means
     /// [`DEPARTED_LIMIT`] (200), and values above [`DEPARTED_LIMIT`] are clamped to it.
-    /// An older peer ignores this field.
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub departed_limit: i64,
-    /// Task-store schema the requester speaks ([`crate::tasks::TASK_CLIENT_SCHEMA`]);
-    /// absent (0) from viewers that predate schema v3, which get
-    /// `tasks_error` in place of task rows they would misread (design S0 §3.2).
-    #[serde(default)]
-    pub schema: u32,
 }
 
 impl ManageRequest {
@@ -1128,7 +1067,6 @@ impl Default for ManageRequest {
             fresh: false,
             departed: false,
             departed_limit: 0,
-            schema: crate::tasks::TASK_CLIENT_SCHEMA,
         }
     }
 }
@@ -1141,8 +1079,7 @@ pub const OP_VIEW: &str = "view";
 /// Request payload for the local-only `control.sock` [`OP_VIEW`] (`"view"`) op.
 ///
 /// Flattens [`ManageRequest`] fields at the top level alongside `hosts` and
-/// `local` so callers send one flat JSON object matching `agent manage view`
-/// options (`--hosts`, `--local`, `--only`, `--fresh`, `--departed`, etc.).
+/// `local` so callers send one flat JSON object.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManageViewRequest {
     #[serde(flatten)]
@@ -1161,13 +1098,12 @@ pub struct ManageViewRequest {
     pub local: bool,
 }
 
-/// The fleet as `agent manage view --json` sees it.
+/// The fleet view returned by `control.sock` [`OP_VIEW`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ManageView {
     #[serde(default)]
     pub at: String,
-    /// The host that made the view: the one whose data the `agent manage`
-    /// commands act on.
+    /// The host that assembled the view (whose data local `manage_*` RPCs act on).
     #[serde(default)]
     pub host: String,
     #[serde(default)]
@@ -1179,9 +1115,6 @@ pub struct ManageView {
     /// Error reaching the task store for [`Self::tasks`].
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tasks_error: String,
-    /// Error reported when a caller requests retired [`Slice::Decisions`].
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub decisions_error: String,
     /// Fleet work items from the task store (`Slice::Tasks`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tasks: Vec<TaskRow>,
@@ -1196,8 +1129,8 @@ pub struct ManageView {
 pub struct HostView {
     #[serde(default)]
     pub host: String,
-    /// Per-process `agent bus run` instance UUID; empty from older peers or
-    /// local reads outside a bus.
+    /// Per-process `agent bus run` instance UUID; empty for local reads
+    /// outside a bus.
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -1205,12 +1138,12 @@ pub struct HostView {
     )]
     pub bus_instance: String,
     /// Monotonic host state version (starts at 1 per `bus_instance`; 0 when
-    /// unknown or from older peers).
+    /// read outside a bus).
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub host_ver: u64,
     #[serde(default)]
     pub build: String,
-    /// Full canonical build revision (40-hex for git); empty from older peers.
+    /// Full canonical build revision (40-hex for git); empty without VCS info.
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -1258,8 +1191,7 @@ pub struct HostView {
     #[serde(default)]
     pub data: DataReport,
     /// Its LLM plan limits as llm-exp's usage widget shows them, from the
-    /// snapshot llm-exp caches; `None` where there is no such file (or the
-    /// host's `agent` is older).
+    /// snapshot llm-exp caches; `None` where there is no such file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_usage: Option<LlmUsage>,
     /// Active published/cached practice revision on this host (0 when none).
@@ -1298,9 +1230,8 @@ impl HostView {
     }
 
     /// Drops every host slice not listed in `only` and records the kept host
-    /// slices in [`Self::slices`]. Fleet-level slices (`tasks`, `decisions`)
-    /// are ignored on `HostView`. Used to trim a reply from an older peer that
-    /// ignored [`ManageRequest::only`].
+    /// slices in [`Self::slices`]. Fleet-level slices (`tasks`) are ignored on
+    /// `HostView`.
     pub fn retain_slices(&mut self, only: &[Slice]) {
         if only.is_empty() {
             return;
@@ -1354,7 +1285,7 @@ pub struct AgentRow {
     pub backend: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
-    /// Terminal session id on this host (`agent-<name>` or adopted session).
+    /// Terminal session id on this host (`agent-<name>`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub session: String,
     /// `g3d-termd` namespace on this host (e.g. `"agents"`).
@@ -1409,18 +1340,15 @@ pub struct AgentRow {
     /// What needs a look, as `agent fleet` flags it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flags: Vec<String>,
-    /// It has a live record (not cleaned up). Defaults to `true` when omitted
-    /// on the wire because older hosts only emit recorded agents.
+    /// It has a live record (not cleaned up). Defaults to `true` when omitted.
     #[serde(default = "default_true")]
     pub live: bool,
-    /// Whether its terminal session exists; `None` when unknown (older host).
+    /// Whether its terminal session exists; `None` when unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attached: Option<bool>,
     /// Whether `agent resume` would continue it.
     #[serde(default)]
     pub resumable: bool,
-    #[serde(default)]
-    pub adopted: bool,
     /// Current or last turn-boundary restart phase, empty when never restarted.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub restart_state: String,
@@ -1468,7 +1396,6 @@ impl Default for AgentRow {
             live: default_true(),
             attached: None,
             resumable: false,
-            adopted: false,
             restart_state: String::new(),
             restart_gen: 0,
             restart_error: String::new(),
@@ -1692,7 +1619,7 @@ pub struct Footprint {
     pub bytes: i64,
 }
 
-/// A database backup `agent manage backup` made.
+/// A database backup created by `manage_backup`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Backup {
     #[serde(default)]
@@ -1739,7 +1666,6 @@ pub struct TaskRow {
     pub parent_id: String,
     #[serde(
         default,
-        alias = "repo",
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
@@ -1894,16 +1820,15 @@ pub struct TaskRefRow {
     pub id: i64,
     #[serde(default, deserialize_with = "null_default")]
     pub item_id: String,
-    #[serde(default, alias = "repo", deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "null_default")]
     pub source: String,
     #[serde(
         default,
-        alias = "branch",
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
     pub line: String,
-    #[serde(default, alias = "commit_sha", deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "null_default")]
     pub revision: String,
     #[serde(
         default,
@@ -1915,11 +1840,10 @@ pub struct TaskRefRow {
     pub verified_on: String,
     #[serde(default, deserialize_with = "null_default")]
     pub verified_at: String,
-    #[serde(default, alias = "pushed_origin")]
+    #[serde(default)]
     pub published: bool,
     #[serde(
         default,
-        alias = "origin_url",
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
@@ -1946,7 +1870,7 @@ pub struct TaskInstallRow {
     pub item_id: String,
     #[serde(default, deserialize_with = "null_default")]
     pub host: String,
-    #[serde(default, alias = "build_commit", deserialize_with = "null_default")]
+    #[serde(default, deserialize_with = "null_default")]
     pub build_revision: String,
     #[serde(default, deserialize_with = "null_default")]
     pub installed_at: String,

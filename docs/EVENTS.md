@@ -117,9 +117,10 @@ never abandoned.
 - `tool_id` is the call that started the subagent, where the harness records it (Claude's
   meta.json `toolUseId`); absent for agy and Kimi.
 - `workgroup.parent` is absent when a person spawned the agent.
-- `status` and `end_reason` are the words `agent statuses` prints with their meanings
-  (`crates/agent-base/src/types/status.rs`); `docs/ARCHITECTURE.md` ("Sessions") says where each
-  session's comes from. `ended` always carries an `end_reason`: `quit` (the CLI ended it and
+- `status` and `end_reason` are the canonical status/reason values defined in
+  `crates/agent-base/src/types/status.rs` (`docs/ARCHITECTURE.md`, "Statuses and end reasons");
+  `docs/ARCHITECTURE.md` ("Sessions") says where each session's comes from. `ended` always
+  carries an `end_reason`: `quit` (the CLI ended it and
   said so), `gone` (its process isn't running and nothing recorded it ending), `replaced`
   (its agent went on in a newer session), `finished` (a subagent that finished its task),
   `parent` (a subagent whose parent session ended), `closed` (its agent was cleaned up).

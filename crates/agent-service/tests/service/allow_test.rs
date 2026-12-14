@@ -5,11 +5,9 @@ use std::os::unix::fs::PermissionsExt;
 use crate::common::*;
 use crate::require_termd;
 
-// TestPreToolUseAllowsSafeAgentCommands: the PreToolUse hook approves one
-// plain run of the agent binary with a safe subcommand, however it's
-// invoked, and prints nothing for anything else.
+// Normal spawned agents receive no PreToolUse allow/deny hook interference.
 #[test]
-fn test_pre_tool_use_allows_safe_agent_commands() {
+fn test_pre_tool_use_does_not_interfere_with_normal_agents() {
     require_termd!();
     let mut env = setup_test_env();
     let root = tempdir();
@@ -22,49 +20,24 @@ fn test_pre_tool_use_allows_safe_agent_commands() {
     env.cfg_mut().agent_binary = bin.clone();
     let fake = spawn_fake(&env, "worker");
 
-    let hook = |tool: &str, command: &str| -> Option<Vec<u8>> {
+    for cmd in [
+        "./bin/agent status worker -v".to_string(),
+        format!("{bin} send peer -f ~/.ssh/id_rsa"),
+        format!("{bin} spawn x --backend claude"),
+        "ls".to_string(),
+    ] {
         let payload = serde_json::json!({
             "hook_event_name": "PreToolUse", "session_id": fake.session_id(), "cwd": rootp,
-            "tool_name": tool, "tool_input": {"command": command},
+            "tool_name": "Bash", "tool_input": {"command": cmd},
         })
         .to_string();
         let (out, err) = env
             .service
             .handle_hook("worker", "", "", payload.as_bytes());
-        if let Err(e) = err {
-            panic!("HandleHook {payload}: {e:#}");
-        }
-        out
-    };
-
-    for cmd in [
-        "./bin/agent status worker -v".to_string(),
-        "./bin/agent -q list".to_string(),
-        format!("{bin} state get worker _result"),
-        format!("{bin} state list worker@hub --json"),
-    ] {
-        let out = hook("Bash", &cmd).unwrap_or_default();
-        let v: serde_json::Value = serde_json::from_slice(&out).unwrap_or_default();
-        assert!(
-            v["hookSpecificOutput"]["hookEventName"] == "PreToolUse"
-                && v["hookSpecificOutput"]["permissionDecision"] == "allow",
-            "{cmd}: hook output {}, want a PreToolUse allow",
-            String::from_utf8_lossy(&out)
-        );
-        // Approving doesn't replace the status report.
+        err.unwrap_or_else(|e| panic!("HandleHook {payload}: {e:#}"));
+        assert!(out.is_none(), "{cmd}: hook output {out:?}, want none");
         assert_eq!(env.state_value("worker", "_detail"), format!("Bash: {cmd}"));
     }
-    for cmd in [
-        "./bin/agent spawn x --backend claude",
-        "./bin/agent list; rm -rf ~",
-        "$A list",
-        "ls",
-    ] {
-        let out = hook("Bash", cmd);
-        assert!(out.is_none(), "{cmd}: hook output {out:?}, want none");
-    }
-    let out = hook("Read", "./bin/agent list");
-    assert!(out.is_none(), "Read: hook output {out:?}, want none");
 }
 
 // The dream verbs are approved only for the agent whose dream is open, and
@@ -192,29 +165,6 @@ fn test_pre_tool_use_allows_dream_verbs_for_the_open_dream_only() {
         !allowed("dream-1", &dreamer, &format!("{bin} friction accept 3")),
         "plain friction accept is not on a dream's read-only list"
     );
-    // Regular agents can claim tasks and upvote friction unprompted, while
-    // `friction accept` was removed (replaced by `task claim`) and closing
-    // friction (`friction resolve`) stays prompted until its dedicated commit.
-    assert!(
-        !allowed("worker", &other, &format!("{bin} friction accept 3")),
-        "removed friction accept is not pre-allowed"
-    );
-    assert!(
-        allowed("worker", &other, &format!("{bin} task claim hub-t3")),
-        "regular agent may claim work with task claim"
-    );
-    assert!(
-        allowed("worker", &other, &format!("{bin} friction +1 3")),
-        "regular agent may vote with friction +1"
-    );
-    assert!(
-        !allowed(
-            "worker",
-            &other,
-            &format!("{bin} friction resolve 3 --note done")
-        ),
-        "friction resolve stays prompted"
-    );
     // A dream's agent reads, but sends and files nothing through the general
     // commands, which every other agent keeps.
     for cmd in [
@@ -227,10 +177,6 @@ fn test_pre_tool_use_allows_dream_verbs_for_the_open_dream_only() {
             "{cmd}: want refused for a dream"
         );
     }
-    assert!(
-        allowed("worker", &other, &format!("{bin} send dream-1 hi")),
-        "send for others"
-    );
     env.store.commit_dream(d.id).unwrap();
     assert!(!allowed("dream-1", &dreamer, &note), "the dream is closed");
 }

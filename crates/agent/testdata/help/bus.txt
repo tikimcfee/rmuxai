@@ -19,7 +19,7 @@ terminals here and start processes as this user (agent keys --host,
 agent spawn name@<this host>, agent resume name@<this host>); with
 cleanup, it can stop agents here (agent cleanup name@<this host>). A
 shorter list narrows what peers may call, e.g. without those four:
---remote-ops list,status,capture,send,respond,friction,logs,fleet,template,manage,roster,state.
+--remote-ops status,capture,send,respond,logs,fleet,manage,roster,state.
 
 Changing trust:
 
@@ -63,14 +63,14 @@ Available Commands:
   service     Run the bus from boot (systemd user units)
   announce    Announce on the bus that this host's usage changed
   probe       Probe peer bus links and wake reconnect retries now
-  ops         List the bus ops this build serves by default and any retired ops
+  ops         List the bus ops this build serves by default
 
 Flags:
   -h, --help   help for bus
 
 Global Flags:
-      --backend string          Backend for spawn or adopt: claude, aider, agy, or shell (spawn requires it or --backend-config; adopt auto-detects)
-      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait/watch for agents spawned with it
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
   -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
       --termd-ns string         g3d-termd namespace (default: agents; never default or wall)
 

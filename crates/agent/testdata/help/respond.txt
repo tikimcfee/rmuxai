@@ -1,0 +1,45 @@
+Respond answers a prompt an agent is waiting on.
+
+Inspect what it is asking first with "agent status <name> -v" (or
+"agent logs <name> --screen"). Refuses unless the agent's status is "waiting"
+(--force overrides), and --expect TOOL refuses if the pending prompt changed
+to another tool in the meantime.
+
+Built-in responses (case-insensitive single word):
+  approve           approve a permission, workspace-trust, or CLI dialog prompt
+                    (--always picks "yes, don't ask again" when offered)
+  always            same as "approve --always"
+  deny              reject a permission, trust, or dialog prompt
+  yes, y, no, n     approve/deny at permission/trust/dialog prompts, or typed
+                    as literal text at interactive question prompts
+
+Any other reply (such as a choice number or short answer to an interactive
+question like AskUserQuestion / ask_question) is typed literally into the
+agent's waiting prompt followed by Enter. Freeform text is refused at binary
+permission, trust, and CLI dialog prompts unless --force is given, so a typo
+cannot accidentally approve a menu.
+
+An agent on another host is addressed as name@host (needs a running bus).
+
+Usage:
+  agent respond <name>[@host] <reply...> [flags]
+
+Examples:
+  agent status helper -v && agent respond helper approve --expect Bash
+  agent respond helper always --expect Bash
+  agent respond helper deny --expect Bash
+  agent respond helper approve --expect trust
+  agent respond helper 2 --expect AskUserQuestion
+  agent respond helper@hub approve --expect Bash
+
+Flags:
+      --always          With approve: approve and stop asking for this kind of action
+      --expect string   Refuse unless the pending prompt is for this tool (see status -v)
+      --force           Send even if the agent isn't waiting on a prompt
+  -h, --help            help for respond
+
+Global Flags:
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
+      --termd-ns string         g3d-termd namespace (default: agents; never default or wall)

@@ -28,13 +28,6 @@ struct VersionedReadHandler {
 }
 
 impl Handler for VersionedReadHandler {
-    fn list(
-        &self,
-        _: &Context,
-        _: agent_bus::ListRequest,
-    ) -> anyhow::Result<agent_bus::ListResponse> {
-        anyhow::bail!("unused")
-    }
     fn status(
         &self,
         _: &Context,
@@ -53,7 +46,7 @@ impl Handler for VersionedReadHandler {
         &self,
         _: &Context,
         _: agent_bus::SendRequest,
-    ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+    ) -> anyhow::Result<agent_bus::SendResponse> {
         anyhow::bail!("unused")
     }
     fn respond(&self, _: &Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
@@ -74,13 +67,6 @@ impl Handler for VersionedReadHandler {
         _: &Context,
         _: agent_bus::SpawnRequest,
     ) -> anyhow::Result<agent_bus::SpawnResponse> {
-        anyhow::bail!("unused")
-    }
-    fn friction(
-        &self,
-        _: &Context,
-        _: agent_bus::FrictionRequest,
-    ) -> anyhow::Result<agent_bus::FrictionResponse> {
         anyhow::bail!("unused")
     }
     fn logs(

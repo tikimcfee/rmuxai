@@ -1,8 +1,8 @@
 # Other hosts and the bus
 
-Reaching agents on other hosts, starting them from templates, and setting up
-the bus, moved from `CLAUDE.md`, whose core loop works the same with
-`NAME@HOST`. `docs/CLI-REFERENCE.md` has the rest of the reference.
+Reaching agents on other hosts and setting up the bus, split out from
+`CLAUDE.md`, whose core loop works the same with `NAME@HOST`.
+`docs/CLI-REFERENCE.md` has the rest of the reference.
 
 ## Other Hosts
 
@@ -14,12 +14,12 @@ hostname). Address an agent on another
 host as `name@host`:
 
 ```bash
-agent list --host hub
+agent fleet --host hub
 agent status helper@hub -v
 agent send helper@hub "run the tests"
 agent wait helper@hub --for idle,waiting --next --timeout 30m
-agent capture helper@hub --lines 100
-agent approve helper@hub --expect Bash
+agent logs helper@hub --screen --lines 100
+agent respond helper@hub approve --expect Bash
 agent spawn helper@hub --backend claude --cwd /srv/project tasks/build.md
 ```
 
@@ -33,17 +33,15 @@ lists it there. Its ids open the same way: `agent index show ID@HOST`
 (and `tree`, `related`; or `--host H`) reads that host's index, by id,
 never by path, and a host with no index asks every one that answers.
 
-`status`, `capture`, `logs`, `state get`, `state list`, `send`,
-`deliver`, `wait`, `events`, `approve`, `deny`, `keys`, `spawn`, `resume`,
-`cleanup` and `attach` take `name@host` (`spawn` also takes `--host hub`). Host names
-match ignoring case for this host and the peers it trusts (a hub trusts
-every peer): `@mac-studio` reaches `Mac-Studio`. A host known only through the
-hub is reached by its exact name; a "no bus answering" error names the
-hosts this one knows. Not across hosts: `state set` and `state clear` (they
-change this host's state only: have the agent set it, or run them on that
-host), `queue` (use `send`), `revive` (use `resume
-name@host`, or run `revive` on that host), `cleanup --ended` (run it on that
-host).
+`status`, `logs` (including `--screen`), `state get`, `state list`, `send`,
+`deliver`, `wait`, `events`, `respond`, `keys`, `spawn`, `resume`, `restart`,
+`cleanup`, and `attach` take `name@host` (`spawn` also takes `--host hub`).
+Host names match ignoring case for this host and the peers it trusts (a hub
+trusts every peer): `@mac-studio` reaches `Mac-Studio`. A host known only
+through the hub is reached by its exact name; a "no bus answering" error names
+the hosts this one knows. Not across hosts: `state set` and `state clear` (they
+change this host's state only: have the agent set it, or run them on that host)
+and `cleanup --ended` (run it on that host).
 The other host's bus serves only its `--remote-ops`, which by default is
 every op (`keys`, `spawn`, `resume` and `cleanup` included): with
 those, a linked host can type into terminals, start processes there as its
@@ -67,16 +65,14 @@ earlier input and termd's buffer is full), `unanswered` (no bus answered:
 the host is down, not linked, or doesn't serve `keys`), or `error`. To
 another host it rides the `keys` op, which a host serves unless its
 `--remote-ops` leaves it out; serving it lets every linked host type into
-any terminal there, a person's own shells included. `keys` stays off the
-pre-allowed list, on purpose.
+any terminal there, a person's own shells included.
 
 A remote spawn's `--cwd` and task file are paths on that host (`--cwd`
-absolute; without it, the agent starts in that user's home directory);
-`--brief` is read from your own store and its content sent. `--resume`,
+absolute; without it, the agent starts in that user's home directory). `--resume`,
 `--attach`, `--backend-config`, `--skip-permissions`, and
 `--trust-workspace` are refused: run spawn on that host for those. A host
 that serves `spawn` lets every linked host run commands there as its user
-(spawn an agent, then approve its prompts). Spawned by agent `lead` on `laptop`, its
+(spawn an agent, then answer its prompts). Spawned by agent `lead` on `laptop`, its
 parent there is `lead@laptop`, and it replies with `agent send
 lead@laptop`; spawned by a person, it has no parent. Spawn prints the agent as
 `name@host` with its status, so `agent wait helper@hub` follows it.
@@ -92,48 +88,16 @@ agent cleanup helper@hub             # that host's own cleanup, over its cleanup
 redacted there before it leaves (secrets replaced in place, pasted blocks
 labelled as data; with `--terminal`, the terminal log's lines with their
 secrets replaced), cut to fit a bus message (512 KB; the newest events are
-kept, and stderr says how much was left out). A host whose agent predates
-that sends its logs unredacted, which `--scrub` (and a dream's agent)
-refuses. `--talk`, `--grep`, `--start` and `--since` (resolved here) go
-along, and that host picks the events; one whose agent predates them prints
-its last `--lines` events unfiltered, and stderr says so.
+kept, and stderr says how much was left out). `--talk`, `--grep`, `--start`,
+and `--since` (resolved here) go along, and that host picks the events.
 `cleanup name@host` runs that host's cleanup of the name, with its
 refusals (an agent can't clean itself up), and prints its lines under the
 host's name; that host's command log records who asked, from which
 verified host. `resume name@host` runs that host's resume, so its
-refusals are that host's (not claude or agy, no session, not ended,
-adopted); like `spawn`, it starts a process as that host's user, and like a
-remote spawn it refuses `--skip-permissions` and `--trust-workspace` (run
-resume on that host for those).
-
-### Starting agents across hosts with templates
-
-```bash
-# on hub (local only: edits .rmuxai/templates.json):
-agent template add builder --backend claude --cwd /srv/project --brief docs/lanes/builder.md --model claude-opus-5-5
-agent template remove builder
-
-# from any linked host (served by default in --remote-ops; omit --host for this host):
-agent template list --host hub
-agent template start builder --host hub     # spawns builder@hub from hub's template
-agent template resume builder --host hub    # resumes builder@hub if it has ended
-```
-
-Templates let peers start or resume pre-approved agents on another host,
-including one whose `--remote-ops` leaves open `spawn` and `resume` out. `template add`
-requires `--backend` (`claude`, `agy`, `aider`, or `shell`) and `--cwd`
-(optional `--brief`, relative to `--cwd` or this directory, `--model` and
-`--effort`). A
-`start` or `resume` request carries only the template's name and who asks: no
-command, `cwd`, model, or brief crosses the bus. The receiving host reads its
-own `.rmuxai/templates.json` and spawns the agent named after the template:
-started by an agent, `spawned_by` is that agent (`name@host` across the bus) so
-replies go back; started by a person, it has no parent. `start` refuses when
-the template's agent already exists (running, or ended and not cleaned up);
-`template resume` brings back an ended template agent regardless of which host
-or caller started it. A host with no `templates.json` starts nothing; `add` and
-`remove` are local only (`remove` leaves any running agent of that name
-untouched).
+refusals are that host's (not claude or agy, no session, not ended); like
+`spawn`, it starts a process as that host's user, and like a remote spawn it
+refuses `--skip-permissions` and `--trust-workspace` (run resume on that host
+for those).
 
 ```bash
 agent attach helper@hub              # opens over bus stream.sock with local g3d --fd
@@ -181,7 +145,7 @@ agent bus trust <other-host>.pub.json           # compare the printed key/pin wi
 agent bus start --listen 0.0.0.0:7422           # hub (Linux: allow 7422/tcp from the LAN)
 agent bus start                                 # every other machine
 agent bus status                                # running? which peers are linked?
-agent bus ops --json                            # ops this build serves by default and retired ops
+agent bus ops --json                            # ops compiled into this build and default remote ops
 ```
 
 The bus runs in `g3d-termd` session `rmux-bus`. `agent bus restart` restarts it
@@ -214,7 +178,6 @@ instead of the session, and the bus's output is in the journal (`journalctl
 the bus and resumes those agents in that order; `--no-resume` removes it. The
 units start at boot only with linger on (`loginctl enable-linger`); `service
 status` says. `--dry-run` prints the units and commands and changes nothing.
-These prompt the person when an agent runs them.
 
 Dropping a peer, or renaming a host:
 
@@ -261,7 +224,7 @@ agent name is what the caller says. Only verified calls are served
 (historical store or log entries from earlier releases can still carry
 `(host not verified)`). Replies aren't signed in v1. Status events are
 hints that `wait` confirms with a real status check. Text from other hosts is stripped of terminal control
-sequences; `capture --raw` and `--json` get the other host's cells and
+sequences; `logs --screen --raw` and `--json` get the other host's cells and
 draw them here, so no escape sequence from it is ever printed.
 
 **macOS:** from inside a background `g3d-termd` daemon, the bus (`agent-busd`)

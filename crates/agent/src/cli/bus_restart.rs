@@ -377,9 +377,6 @@ impl RestartController {
             return self.handle_cancel(svc, &name);
         }
         let agent = svc.agent(&name)?;
-        if agent.adopted {
-            return Err(svc.adopted_resume_error(&agent));
-        }
         if !resumable_backend(&agent.backend) {
             anyhow::bail!(
                 "agent {name} uses backend {:?}, which is not resumable (stop and re-spawn instead)",
@@ -1542,8 +1539,8 @@ fn wait_for_background_events(
     }
 }
 
-/// Shared event-driven turn-completion waiter for `restart --with-handoff`,
-/// `agent handoff --wait`, and `agent compact --wait` (M8).
+/// Shared event-driven turn-completion waiter for `restart --with-handoff`
+/// and `agent compact --wait` (M8).
 /// Ignores stale `idle` events stamped before `sent_at` unless `processing` has
 /// been seen, continues waiting through mid-turn permission prompts (`waiting`),
 /// and bails cleanly if the agent is removed.
@@ -1669,7 +1666,7 @@ fn apply_active_practice_at(
     let Some(active) = load_active(data_dir)? else {
         return Ok(None);
     };
-    if !matches!(backend, "claude" | "agy" | "aider") {
+    if !matches!(backend, "claude" | "agy") {
         return Ok(None);
     }
     if is_harness_applied_at(backend, &active, home, claude_dir) {

@@ -278,9 +278,10 @@ impl Host {
         Background { child, out, err }
     }
 
-    /// The text agent capture prints for agent, or "" on an error.
+    /// The text agent logs --screen prints for agent, or "" on an error.
     pub fn screen(&self, agent: &str) -> String {
-        self.run(&["capture", agent, "--lines", "200"]).stdout
+        self.run(&["logs", agent, "--screen", "--lines", "200"])
+            .stdout
     }
 
     /// Waits until agent's screen has a line that is want, trimmed.

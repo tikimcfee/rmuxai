@@ -240,7 +240,7 @@ fn test_index_select_workgroup() {
             name: "aid".to_string(),
             store: "/s".to_string(),
             host: "h".to_string(),
-            backend: "aider".to_string(),
+            backend: "shell".to_string(),
             live: true,
             created_at: Some(now - TimeDelta::hours(48)),
             ..Agent::default()
@@ -283,8 +283,8 @@ fn test_index_select_workgroup() {
     );
     assert_eq!(resolved.len(), 1);
     assert_eq!(resolved[0].workgroup.as_ref().unwrap().name, "aid");
-    assert_eq!(resolved[0].harness, "aider");
-    assert!(x.harnesses().iter().any(|h| h == "aider"));
+    assert_eq!(resolved[0].harness, "shell");
+    assert!(x.harnesses().iter().any(|h| h == "shell"));
 }
 
 #[test]

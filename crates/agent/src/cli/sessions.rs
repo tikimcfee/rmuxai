@@ -48,7 +48,7 @@ Filters (they combine, and apply to --json too):
                    directory or one inside it, symlinks resolved; anything
                    else: PROJECT contains P, ignoring case
   --harness H      claude, agy, kimi, or a workgroup agent's backend that
-                   keeps no transcript (aider)
+                   keeps no transcript (shell)
   --workgroup      owned by a workgroup agent; --local: not
 A filter and the limit pick sessions by the one at the top of their
 group: a subagent goes with the session that started it. A live agent's
@@ -61,7 +61,7 @@ AI-written one; agy's annotation title; Kimi's state.json title; a Claude
 subagent's description when it has none.
 
 STATUS (idle, processing, waiting, error, ended, unknown; an ended session
-shows its end reason, as in "ended (gone)"; "agent statuses" says what each
+shows its end reason, as in "ended (gone)"; "agent help status" says what each
 means):
   - a workgroup agent's current session: its last report, reconciled with
     Claude Code's session registry for Claude by the rule agent status uses:
@@ -110,6 +110,7 @@ Session: the "session" line agent transcript opens with."#,
   agent sessions --local --harness claude
   agent sessions --json --since 1d"#,
     args: ArgRule::None,
+    hidden: true,
     ..Doc::DEFAULT
 };
 
@@ -130,7 +131,7 @@ pub struct Args {
         long = "harness",
         value_name = "string",
         default_value = "",
-        help = "Only this harness's sessions: claude, agy, kimi, or the backend of a workgroup agent with no transcript (aider)",
+        help = "Only this harness's sessions: claude, agy, kimi, or the backend of a workgroup agent with no transcript (shell)",
     )]
     pub harness: String,
     #[arg(long = "json", help = "Print the sessions as a JSON array")]
@@ -254,7 +255,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let (live, claude_err) = live_now(ctx);
     let mut index = discovery::new_index(&dirs, &agents);
     // A workgroup agent with no transcript is listed under its backend's name
-    // (aider, say), so that is a harness to filter on too.
+    // (shell, say), so that is a harness to filter on too.
     let harnesses = index.harnesses();
     if !q.harness.is_empty() && !harnesses.contains(&q.harness) {
         anyhow::bail!(
@@ -421,7 +422,7 @@ fn store_utc_or_none(t: &agent_store::Time) -> Option<DateTime<Utc>> {
 /// every historical ended run in this host's store — plus any other `agent`
 /// binary's store discovered from unrecorded agent sessions in `termd` — with
 /// the transcript history each name recorded, for `agent sessions`, `agent
-/// transcript`, and `agent manage`.
+/// transcript`, and `OP_MANAGE`.
 pub(crate) fn workgroup_agents(ctx: &Ctx) -> anyhow::Result<Vec<discovery::Agent>> {
     let data_dir = ctx.data_dir();
     let own = filepath::clean(&data_dir);

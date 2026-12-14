@@ -205,8 +205,8 @@ fn test_remote_resume() {
         let want = format!(
             "h1 couldn't resume {name}: {}",
             format!("{local:#}").replacen(
-                "(1 agent there: agent list)",
-                "(1 agent there: agent list --host local)",
+                "(1 agent there: agent fleet)",
+                "(1 agent there: agent fleet --host local)",
                 1
             )
         );
@@ -349,7 +349,7 @@ fn test_remote_deliver() {
     });
 
     // Not served: a host whose --remote-ops leave out respond.
-    crate::require_bus!(env.serve_as_h1_with(&[agent_bus::OP_LIST]));
+    crate::require_bus!(env.serve_as_h1_with(&[agent_bus::OP_FLEET]));
     let (_, res) = env.run(&["deliver", "dworker@h1"]);
     let err = format!("{:#}", res.expect_err("not served"));
     assert!(err.contains("respond"), "respond not served: {err}");
@@ -527,50 +527,21 @@ fn test_remote_cleanup() {
     );
 }
 
-// A host whose agent predates the parts flags sends its last --lines
-// events, unfiltered: asked to filter, that fails (as --scrub refuses an
-// unscrubbed reply); asked only --talk, it is a notice.
 #[test]
-fn test_remote_logs_older_host_unfiltered() {
+fn test_remote_logs_cut_notice() {
     use super::remote_ops::{LogsAsked, cut_notice};
     let r = agent_bus::AgentRef {
         name: "worker".into(),
         host: "h1".into(),
     };
-    let old = agent_bus::LogsResponse::default();
     let ask = |f: fn(&mut agent_bus::LogsRequest)| {
         let mut req = agent_bus::LogsRequest::default();
         f(&mut req);
         LogsAsked::of(&req)
     };
-    for f in [
-        (|q: &mut agent_bus::LogsRequest| q.grep = "x".into()) as fn(&mut _),
-        |q| q.since = "2026-08-01T12:00:00Z".into(),
-        |q| q.start = 2,
-    ] {
-        let err = ask(f).older_host(&r, &old).unwrap_err();
-        assert!(format!("{err:#}").contains("unfiltered"), "{err:#}");
-    }
-    let talk = ask(|q| q.talk = true);
-    assert!(
-        talk.older_host(&r, &old)
-            .unwrap()
-            .unwrap()
-            .contains("--talk")
-    );
-    let new = agent_bus::LogsResponse {
-        parts: true,
-        ..Default::default()
-    };
-    assert_eq!(
-        ask(|q| q.grep = "x".into()).older_host(&r, &new).unwrap(),
-        None
-    );
-    assert_eq!(ask(|_| {}).older_host(&r, &old).unwrap(), None);
 
     // A cut page's notice says which end went and which events it holds.
     let page = agent_bus::LogsResponse {
-        parts: true,
         truncated: 2048,
         first: 5,
         last: 9,

@@ -11,22 +11,21 @@ so it stays current where this file can drift.
 `agent` is two binaries installed side by side: the Rust CLI `agent`
 (`crates/agent`) and `agent-busd` (`crates/agent-busd`), the embedded Zenoh
 router that `agent bus run` starts as a child. Each agent is an AI CLI
-(Claude Code, agy, aider, shell, or a custom one) running in its own
+(Claude Code, agy, shell, or a custom one) running in its own
 `g3d-termd` session (namespace `agents` by default). `agent` starts those
 sessions, types into them, and records everything about them in one SQLite
 database per data dir. Claude and agy agents report their own status through
 lifecycle hooks: Claude Code runs `agent hook` for every session on the
-machine (registered once by `agent hooks install` or `agent skill install`),
+machine (registered once by `agent hooks install`),
 and each agy agent's hooks run `agent report --hook`; nothing has to scrape
 their screens. Claude Code's own session registry says which Claude sessions
 are running and where. An optional bus (one `agent-busd` + `agent bus run`
-pair per host) lets `name@host` commands, fleet views, template starts, status
+pair per host) lets `name@host` commands, fleet views, status
 and focus events, and `agent wait` reach other machines.
 
 Most `agent` commands are short-lived: open the database when needed, do one
 thing, exit. The longer-lived processes are the agents' CLIs, `agent run`
-(runs a script in its own memory-limited scope until it finishes), `agent watch`
-(delivers queued messages), and `agent bus run` + `agent-busd` (the bus).
+(runs a script in its own memory-limited scope until it finishes), and `agent bus run` + `agent-busd` (the bus).
 
 The data dir is `.rmuxai/` next to the `agent` binary
 (`agent_base::config::default_config`), so a dev build in `bin/` has its own
@@ -34,25 +33,23 @@ The data dir is `.rmuxai/` next to the `agent` binary
 
 ```
 .rmuxai/
-├── rmuxai.db               # agents, runs, agent_events, messages, tasks, state, session_reports, command_log, task_items, task_links, task_refs, task_deps, task_notes, task_artifacts, task_installs, task_applied, task_outbox, task_outbox_acks, task_meta, jobs, scripts, host_state
-├── templates.json           # optional: agent templates this host agrees to start over the bus
-├── scripts/<name>           # scripts promoted by `agent run --promote`
+├── rmuxai.db               # agents, runs, agent_events, messages, state, session_reports, command_log, task_items, task_links, task_refs, task_deps, task_notes, task_artifacts, task_installs, task_applied, task_outbox, task_outbox_acks, task_meta, jobs, scripts, host_state
+├── scripts/<name>          # scripts promoted by `agent run --promote`
 ├── logs/
-│   ├── <name>.log           # terminal scrollback snapshot (written on cleanup)
-│   ├── <name>.transcripts   # "<backend>\t<path>" per CLI transcript (survives cleanup)
-│   └── hook-errors.log      # what `agent hook` failed at, one line each
-├── backups/                 # Claude Code's settings.json, copied before `agent hooks` edits it;
-│                            #   rmuxai-<date>-<time>.db, the database as `agent manage backup` copied it
-├── agents/<name>/           # per-agent bundle, removed by cleanup
-│   ├── instructions.md      # the briefing
-│   ├── launch.sh            # the backend's full launch command
-│   ├── deliver.lock         # flock held by `agent deliver --wait <name>`
-│   ├── deliver.log          # output of detached `agent deliver --wait <name>`
-│   ├── AGENTS.md            # agy only: the briefing, where agy loads it
-│   └── .agents/hooks.json   # agy only: the hooks bundle
-├── bus/                     # bus identity, peers/, settings.json, ssh.json, bus.url, bus.log (plus busd.ready/links/err on macOS)
-├── state/                   # created by Config::ensure_dirs, unused (state is in the DB)
-└── watch.lock               # flock held by each running `agent watch`
+│   ├── <name>.log          # terminal scrollback snapshot (written on cleanup)
+│   ├── <name>.transcripts  # "<backend>\t<path>" per CLI transcript (survives cleanup)
+│   └── hook-errors.log     # what `agent hook` failed at, one line each
+├── backups/                # Claude Code's settings.json, copied before `agent hooks` edits it;
+│                           #   rmuxai-<date>-<time>.db, database backups written by `manage_backup`
+├── agents/<name>/          # per-agent bundle, removed by cleanup
+│   ├── instructions.md     # the briefing
+│   ├── launch.sh           # the backend's full launch command
+│   ├── deliver.lock        # flock held by `agent deliver --wait <name>`
+│   ├── deliver.log         # output of detached `agent deliver --wait <name>`
+│   ├── AGENTS.md           # agy only: the briefing, where agy loads it
+│   └── .agents/hooks.json  # agy only: the hooks bundle
+├── bus/                    # bus identity, peers/, settings.json, ssh.json, bus.url, bus.log (plus busd.ready/links/err on macOS)
+└── state/                  # created by Config::ensure_dirs, unused (state is in the DB)
 ```
 
 ## Crate map
@@ -65,18 +62,17 @@ below them in this list:
 |---|---|
 | `crates/agent` | `main.rs` (`cli::execute`, `cli::exit::exit_code`) and `cli/`: one module per command (or group), cobra-compatible command lookup and pflag-compatible flag parsing (`command.rs`, `flags.rs`, `help.rs`, `root.rs`), `Ctx`, remote routing (`remote.rs`, `remote_ops.rs`), output and exit codes (`output.rs`, `exit.rs`), and the command log (`history.rs`). |
 | `crates/agent-manager-core` | Pure, zero-subprocess UI-free shared fleet model (`Model`, `Effect`, `MessageLog`, sorting/filtering, task pages and offers carrying both CLI `Command` and typed `Action` via `Offer::action`/`Command::action`/`Confirm::action`, `ItemRead::to_rpc`/`ItemRead::answer`, `BusLine::from_kinded`, `Model::on_event`/`on_event_at`, text sanitization, and `follow.rs` bus-stream bookkeeping), consumed by the wall (`glyph3d-rs`). Tracks which slices visible UI wants (`agents` default), updates tool-level, `UserPromptSubmit`, and `held`-count events in place (refreshing wanted host slices with `fresh: true` on `Stop`/`SessionStart`, `usage` included as the fallback for hosts that don't announce, `agents` on `waiting`, and one host's `usage` alone on `Changed{usage}`; a failed read without `agents` leaves that host as shown rather than unreachable; `tasks` and `usage` wanted again read `fresh: true`), selectively re-reads validated single tasks on `Changed{tasks, id}` via `OP_TASKS` (bounded concurrency, not held by a whole-view read running meanwhile, falling back to fleet slice refresh when `id` is empty or above cap, and refreshing fleet slices when the store host comes back up), and deduplicates per-host message backlogs with bounded first-sight emission. |
-| `crates/agent-fleet` | Fleet features ([`docs/FLEET.md`](FLEET.md)): canonical host-read builder (`snapshot.rs`: `build_host_snapshot`, `CanonicalHost::into_fleet_host`, `CanonicalHost::into_host_view`) shared by `OP_FLEET` and `OP_MANAGE`, cross-host `fleet` view and baseline `--report` (`fleet.rs`), host `focus` and `--follow` (`focus.rs`), `templates.json` management (`templates.rs`) and `template` RPC handler (`template_op.rs`), handoff lookup, staleness, and re-brief (`handoff.rs`), heavy-job runner `run` with Linux systemd scopes (`run.rs`, `run/`), and `skill` installer/viewer (`skill.rs`). |
-| `crates/agent-service` | `AgentService` (`service/`): spawn, adopt, resume, revive, send, handover, submit checks, held-message delivery, capture, cleanup, status resolution (`status_info`), canonical departed-agent resolution (`departed.rs`), message-line formatting (`message_lines.rs`), reports, hooks, permission/trust/dialog answers, shared `skill_text` and agent briefing (`instructions.rs`), task and outbox handlers (`tasks.rs`, `task_outbox.rs`), and `RpcHandler` (`rpc.rs`); plus `watcher` (`watcher.rs`, the `agent watch` loop). |
+| `crates/agent-fleet` | Fleet features ([`docs/FLEET.md`](FLEET.md)): canonical host-read builder (`snapshot.rs`: `build_host_snapshot`, `CanonicalHost::into_fleet_host`, `CanonicalHost::into_host_view`) shared by `OP_FLEET` and `OP_MANAGE`, cross-host `fleet` view and baseline `--report` (`fleet.rs`), host `focus` and `--follow` (`focus.rs`), handoff lookup, staleness, and re-brief (`handoff.rs`), heavy-job runner `run` with Linux systemd scopes (`run.rs`, `run/`), and `skill` markdown helper (`skill.rs`). |
+| `crates/agent-service` | `AgentService` (`service/`): spawn, resume, revive, send, handover, submit checks, held-message delivery, capture, cleanup, status resolution (`status_info`), canonical departed-agent resolution (`departed.rs`), message-line formatting (`message_lines.rs`), reports, hooks, permission/trust/dialog answers, strict command lexer (`allowcmd.rs`) and dream/act confinement (`confine.rs`), shared `skill_text` and agent briefing (`instructions.rs`), task and outbox handlers (`tasks.rs`, `task_outbox.rs`), and `RpcHandler` (`rpc.rs`). |
 | `crates/agent-manage` | Manager view rules, session classification (`SessionState`, `classify`, `is_stale`), `llm-exp` cached plan-limit reading (`llm_usage.rs`), and `human_*` formatters, re-exporting the wire types (`View`, `HostView`, `Slice`, `AgentRow`, `MessageLine`, `SessionRow`, `FrictionRow`, `HistoryRow`, `DataReport`, `LlmUsage`, `TaskRow`/`TaskDetail`) from `agent-wire`. |
 | `crates/agent-bus` | Bus client and RPC server behind plain blocking functions (`zenoh`, `tokio` and `rustls` stay internal; depends on `agent-wire`, not `agent-manage`): contract (`contract.rs`: key expressions, ops, wire types), identity and trust bundles (`identity.rs`), the router and client configuration with all of the bus's security policy (`zconfig.rs`), local client and `RpcClient` (`client.rs`), `RpcServer` (`rpc.rs`), monotonic host version state and FIFO self-host event funnel (`version.rs`: `HostVersionState`, `HostVersionFunnel`), status and focus events and `wait` (`events.rs`), and `agent-busd` child management (`daemon.rs`). |
 | `crates/agent-wire` | Zero-I/O wire contract crate (`chrono`, `serde`, `serde_json` only): shared `Time`, name validation, RPC envelope/request/response types, bus event structs (`MessageLine`, `FocusEvent`, `ClientFocus`, `StatusEvent`, `ChangedEvent`, etc.), fleet/manage view projections (`FleetHost`, `FleetAgent`, `HostView`, `AgentRow`, `SessionRow`, `FrictionRow`, `HistoryRow`, `Slice`), and local control-plane types. |
 | `crates/agent-busd` | The bus server: an embedded Zenoh router built from `agent_bus::zconfig`, with the files and stdin protocol `agent bus run` expects (`busd.ready`, `busd.links`, `bus.url`), started as a child by `agent bus run`. |
-| `crates/agent-backend` | Backend traits (`Backend`, `Provider`, and optional capability traits in `provider.rs`), `Registry` (`registry.rs`), custom JSON backends (`generic.rs`), recorded session-name lookup (`session_name.rs`), and `namedagents/` (`claude.rs`, `claude_hooks.rs`, `claude_settings.rs`, `claude_dialog.rs`, `agy.rs`, `aider.rs`, `shell.rs`, `trust.rs`, `hooks.rs`). |
+| `crates/agent-backend` | Backend traits (`Backend`, `Provider`, and optional capability traits in `provider.rs`), `Registry` (`registry.rs`), custom JSON backends (`generic.rs`), recorded session-name lookup (`session_name.rs`), and `namedagents/` (`claude.rs`, `claude_hooks.rs`, `claude_settings.rs`, `claude_dialog.rs`, `agy.rs`, `shell.rs`, `trust.rs`, `hooks.rs`). |
 | `crates/agent-discovery` | `agent sessions` (`dirs.rs`, `index.rs`, `sessions.rs`, `resolve.rs`, `continue.rs`, `claude.rs`, `agy.rs`, `kimi.rs`, `lock_*.rs`): harness transcript directories, head/tail metadata scan, workgroup join, `continue` session picker, and `reconcile_native` / `resolve`. |
 | `crates/agent-transcript` | Readers for Claude Code, agy, and Kimi Code session transcripts (`claude.rs`, `claude_rewind.rs`, `agy.rs`, `kimi.rs`, `meta.rs`, `tools.rs`, `final.rs`, `transcript.rs`) into one event stream (`events.rs`, [`docs/EVENTS.md`](EVENTS.md)), and the resumable count of a transcript's token usage (`usage.rs`). |
 | `crates/agent-claudereg` | Reads Claude Code's session registry (`~/.claude/sessions/<pid>.json`; `registry.rs`), proves each entry against running processes (`proof.rs`, `proof_*.rs`), places terminal panes (`running.rs`), and follows `continued-in` chains (`continued.rs`). |
 | `crates/agent-termd` | `Ops` and `Client` (`ops.rs`, `client.rs`, `wire.rs`, `chord.rs`, `paths.rs`, `grid.rs`) over `g3d-termd`'s Unix socket protocol (v1.5), built on the `g3d` and `g3d-wire` crates, in a dedicated namespace (`agents` by default, refusing `default` and `wall`), plus display discovery and staged display terminals (`stage.rs`); `testing.rs` isolates tests in private socket dirs. |
-| `crates/agent-allowcmd` | `Checker` (`allowcmd.rs`): strict shell lexer deciding whether a command line is one plain run of a given binary with a safe subcommand, for `PreToolUse` approval. |
 | `crates/agent-store` | `Store` over bundled SQLite (`rusqlite`): schema, column migrations, transactions, and queries (`sqlite.rs`, `tree.rs`, `models.rs`, `commands.rs`, `task_items.rs`, `task_outbox.rs`, `store_seq.rs`, `session_reports.rs`, `host_rename.rs`, `jobs.rs`, `host_state.rs`, `manage.rs`, `gotime.rs`, `gojson.rs`). |
 | `crates/agent-base` | Shared bottom layer: `config` (`Config`, defaults, paths, namespace rules), `types` (`Status`, `EndReason`, `STATUSES`, `END_REASONS`, `HookReport`, `PermissionResponse`, `resumable`), `macos` (`Info.plist` detection and disclaimed spawn), `await_` (condition polling), `util` (shell quoting/splitting, ANSI stripping/sanitizing, `terminal_lines`, `similar`, `read_proc_tree`, `proc_ancestors`, `proc_args`, `write_file_atomic`), and `gostd` (path cleaning, OS error wording, `%q` quoting, duration formatting). |
 | `crates/agent-buildinfo` | Leaf crate (`build.rs` + `lib.rs`) recording git revision, dirty flag, commit time, `rustc` version, and platform; depended on only by `crates/agent` so a commit or index change does not recompile the shared library crates or `agent-busd`. |
@@ -115,8 +111,9 @@ wall terminals). `g3d-termd` gives:
    `restart`/`busy` states; `session_env` reads `env` preferring
    `source == "request"`; and `respawn_pane` preserves `cwd`, `env_base`, and
    request `env` across a shell restart.
-4. **Escape hatches.** `agent session`, `keys`, and `key` expose low-level
-   session operations for when the higher-level commands fail.
+4. **Escape hatches.** `agent keys` (including `--key <chord>` and `--terminal`)
+   and local `g3d --ns agents` subcommands expose low-level session operations
+   when the higher-level commands are not enough.
 
 **Typing messages.** A message (a send, held messages typed in, spawn's
 first message) is typed with `Ops::paste_text`. Wrapping in bracketed paste
@@ -193,8 +190,8 @@ records a long multi-line typed message as the request itself
 
 The cost is that input is typed, not delivered: a message is "sent" once its
 keys are in the terminal, whether or not the CLI read it, and anything typed
-at a dialog answers the dialog. `send` and the watcher guard against that
-(see [Messages](#messages)).
+at a dialog answers the dialog. `send` and the held-message deliverer guard
+against that (see [Messages](#messages)).
 
 ## Spawning an agent
 
@@ -213,17 +210,17 @@ at a dialog answers the dialog. `send` and the watcher guard against that
    [Agent events and message lines](#agent-events-and-message-lines)). The record exists before the CLI starts, because
    hooks report against it immediately. When `spawn --handoff <file>` is
    given (`crates/agent/src/cli/spawn.rs`), its absolute path is stored as
-   the agent's `handoff` state key for `agent revive`.
+   the agent's `handoff` state key for `agent restart` / `revive`.
 5. Builds the launch command from the backend's capabilities (below), writes
    it to `agents/<name>/launch.sh`, and types only `sh <path>` into the
    session. Typed input sits in the terminal's canonical-mode buffer until
    the shell's line editor is up, and macOS caps that at 1024 bytes
-   (`MAX_CANON`), which a launch command with its flags and pre-allowed
-   command rules can pass.
+   (`MAX_CANON`), which a launch command with its flags and confined-role
+   rules can pass.
 6. Waits `startup_delay` (2s), confirms the workspace trust prompt if
    `--trust-workspace`, and types the first message unless it went on the
-   command line. The first message is the `--brief` content, or the backend's
-   "read this task file" line for a task file. Where the CLI's input box
+   command line. The first message is the backend's "read this task file" line
+   for a task file (or `task_content` when provided). Where the CLI's input box
    can be read (Claude), spawn first waits for it, or a dialog in its
    place, as `send` does (`await_input_box`). If the trust prompt is up
    instead, the first message is held (a pending message, as for a busy
@@ -242,30 +239,30 @@ capability traits (`crates/agent-backend/src/provider.rs`, queried via
 `Provider::as_<trait>`) they support; `launch_command` applies each one it
 finds:
 
-| Trait | claude | agy | aider |
-|---|---|---|---|
-| `HookProvider`: maps hook payloads to status | yes | yes | — |
-| `GlobalHooker`: hooks from the CLI's user settings, for every session | `--session-id <id>`; spawn fails unless `agent hooks install` has registered this binary's hook | — | — |
-| `SpawnHooker`: hooks wired into each spawn's launch command | — | `--add-dir <agent dir>` (or a symlink to it, below) with `.agents/hooks.json`, plus the exit wrapper | — |
-| `InstructionsProvider`: the briefing; an unreadable one fails the spawn | `--append-system-prompt '<instructions.md>'`, inline: Claude Code's `/restart` refuses a session launched with `--append-system-prompt-file` (or any of `CLAUDE_RESTART_BLOCKING_FLAGS`) | `AGENTS.md` in the `--add-dir` directory | — |
-| `CommandAllower`: pre-allowed commands | `--allowedTools 'Bash(agent status:*)' ...` | — | — |
-| `PromptFlagProvider`: first message on the command line | — | `-i '<task>'` | — |
-| `PromptHandover`: a long message typed as a short line, its text handed over by `UserPromptSubmit` | yes | — | — |
-| `ModelChooser`: `spawn --model` | `--model '<model>'` | `--model '<model>'`, ahead of the exit wrapper | `--model '<model>'` |
-| `EffortChooser`: `spawn --effort` (one of `agent_roster::EFFORTS`) | `--effort '<level>'` | `--effort '<level>'`, ahead of the exit wrapper; with a model, `--model '<model>-<level>'` instead (`model_at_effort`: agy's variant ids carry the effort) | — |
-| `SessionNamer`: names the CLI session after the agent | `--name '<agent>'` | — | — |
-| `TrustPrompter`: reads and answers the trust prompt | moves to "Yes, I trust this folder" first (the default is "No, exit") | Enter ("Yes" is the default) | — |
-| `NativeStatusProvider` | Claude Code's session registry | — | — |
-| `PaneSessionProvider`: the session a pane runs | the registry, placed by the process tree | — | — |
-| `PermissionResponder` | yes | yes | — |
-| `TranscriptProvider` | `agent_transcript::Claude` | `agent_transcript::Agy` | — |
-| `HookDeliverer`: held messages from a hook's output | `Stop` → `additionalContext` | `PostInvocation` → `injectSteps` + `force_continue` | — |
-| `HookAllower`: approves a safe `agent` command from a hook | `PreToolUse` → `permissionDecision: allow` | — | — |
-| `InputReader`: the input line, so typing never lands in a draft | after `❯` | after `>` | — |
-| `SubmitChecker`: a typed message's Enter can arrive as a newline, so typing checks it submitted | yes | — | — |
-| `TurnEndReader`: a turn that ended with no hook | — (native status) | the footer under the input box | — |
-| `QuestionPrompter`: a question dialog with no hook | — (`PermissionRequest`) | `ask_question`'s `Question 1/N:` | — |
-| `DialogReader`: any other dialog with no hook (offers, notices, pickers), and its keys | a footer of key hints under a border, at the bottom or right above the input box; Enter / Escape | — | — |
+| Trait | claude | agy |
+|---|---|---|
+| `HookProvider`: maps hook payloads to status | yes | yes |
+| `GlobalHooker`: hooks from the CLI's user settings, for every session | `--session-id <id>`; spawn fails unless `agent hooks install` has registered this binary's hook | — |
+| `SpawnHooker`: hooks wired into each spawn's launch command | — | `--add-dir <agent dir>` (or a symlink to it, below) with `.agents/hooks.json`, plus the exit wrapper |
+| `InstructionsProvider`: the briefing; an unreadable one fails the spawn | `--append-system-prompt '<instructions.md>'`, inline: Claude Code's `/restart` refuses a session launched with `--append-system-prompt-file` (or any of `CLAUDE_RESTART_BLOCKING_FLAGS`) | `AGENTS.md` in the `--add-dir` directory |
+| `CommandAllower`: pre-allowed commands | `--allowedTools 'Bash(agent status:*)' ...` | — |
+| `PromptFlagProvider`: first message on the command line | — | `-i '<task>'` |
+| `PromptHandover`: a long message typed as a short line, its text handed over by `UserPromptSubmit` | yes | — |
+| `ModelChooser`: `spawn --model` | `--model '<model>'` | `--model '<model>'`, ahead of the exit wrapper |
+| `EffortChooser`: `spawn --effort` (one of `agent_roster::EFFORTS`) | `--effort '<level>'` | `--effort '<level>'`, ahead of the exit wrapper; with a model, `--model '<model>-<level>'` instead (`model_at_effort`: agy's variant ids carry the effort) |
+| `SessionNamer`: names the CLI session after the agent | `--name '<agent>'` | — |
+| `TrustPrompter`: reads and answers the trust prompt | moves to "Yes, I trust this folder" first (the default is "No, exit") | Enter ("Yes" is the default) |
+| `NativeStatusProvider` | Claude Code's session registry | — |
+| `PaneSessionProvider`: the session a pane runs | the registry, placed by the process tree | — |
+| `PermissionResponder` | yes | yes |
+| `TranscriptProvider` | `agent_transcript::Claude` | `agent_transcript::Agy` |
+| `HookDeliverer`: held messages from a hook's output | `Stop` → `additionalContext` | `PostInvocation` → `injectSteps` + `force_continue` |
+| `HookAllower`: approves a safe `agent` command from a hook | `PreToolUse` → `permissionDecision: allow` | — |
+| `InputReader`: the input line, so typing never lands in a draft | after `❯` | after `>` |
+| `SubmitChecker`: a typed message's Enter can arrive as a newline, so typing checks it submitted | yes | — |
+| `TurnEndReader`: a turn that ended with no hook | — (native status) | the footer under the input box |
+| `QuestionPrompter`: a question dialog with no hook | — (`PermissionRequest`) | `ask_question`'s `Question 1/N:` |
+| `DialogReader`: any other dialog with no hook (offers, notices, pickers), and its keys | a footer of key hints under a border, at the bottom or right above the input box; Enter / Escape | — |
 
 Notes on each:
 
@@ -316,33 +313,21 @@ Notes on each:
 - **The briefing** (`crates/agent-service/src/service/instructions.rs`)
   combines a per-agent header (its name, host, who started it, how held
   messages arrive, and `{name}-<role>` helper naming) with the shared
-  `skill_text` that `agent skill` also installs: how to message, wait on, and
-  read other agents, fleet commands, and how to file friction. It uses the
-  binary's full path, since the agent's shell may not have it on `PATH`.
-- **Pre-allowed commands** (`AGENT_SAFE_COMMANDS`): `send`, `deliver`, `list`,
-  `status`, `statuses`, `wait`, `events`, `capture`, `logs`, `stage`, `sessions`,
-  `transcript`, `state get`, `state list`, `brief get`, `brief list`, `history`,
-  `friction add`, `friction +1`, `friction list`, `friction show`, the task
-  work-item verbs (`task list`, `show`, `get`, `watch`, `create`, `add`,
-  `claim`, `update`, `note`, `outbox`, `check`, `land-check`, `install-check`,
-  `block`, `done`, `artifacts`), the
-  roster's reads and `roster note`, `practice status`/`proposals`, and the
-  index's reads (`index search`, `show`, `tree`, `related`, `stale`, `config`,
-  `usage`, `misses`). Each becomes two rules, `agent <cmd>` and
-  `<full binary path> <cmd>`, for that Claude session only. Left out on
-  purpose: `approve`, `deny`, `keys`, and `send --force` (one agent answering
-  another's prompts), `spawn` and `cleanup` (a person approves each), `task
-  requeue`/`export`/`import`/`config`, and `friction resolve`. Rules
-  match the literal command text, so `./bin/agent send` or `agent -q send`
-  would still prompt; the PreToolUse hook covers those (next item).
-- **The PreToolUse approval** (`AgentService::hook_approval`,
-  `agent_allowcmd::Checker` in `crates/agent-allowcmd/src/allowcmd.rs`):
-  for a Bash call, the hook prints Claude's
+  `skill_text` that `agent practice apply` also installs as `SKILL.md`: how to
+  message, wait on, and read other agents, fleet commands, and how to file
+  friction. It uses the binary's full path, since the agent's shell may not
+  have it on `PATH`.
+- **PreToolUse confinement (`DREAM_READ_COMMANDS` and `allowcmd.rs`):** normal
+  spawned agents have no `PreToolUse` command allowlist or blocker (`PreToolUse`
+  only enforces `--interrupt` message delivery for them). For confined dream
+  and dream-act agents, `AgentService::hook_approval` uses
+  `service::allowcmd::Checker` (`crates/agent-service/src/service/allowcmd.rs`)
+  to evaluate Bash calls against `DREAM_READ_COMMANDS` (and read-only
+  `git -C <repo>` commands via `git_read.rs`), printing Claude's
   `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow",...}}`
-  when the command is exactly one run of this binary with a subcommand in
-  `AGENT_SAFE_COMMANDS` (the same list the rules come from), and nothing
-  otherwise, so the normal permission flow decides. Instead of a full shell
-  parser, `agent-allowcmd` uses a narrow hand-written lexer (`literal_words`)
+  only when the command is one plain run of this binary with an allowed
+  subcommand, and failing closed otherwise (`confine.rs`). Instead of a full
+  shell parser, `allowcmd` uses a narrow hand-written lexer (`literal_words`)
   that accepts only shapes it understands completely and fails closed on
   anything else. The program may be the bare name (resolved on the hook's
   `PATH` against the payload's `cwd`, expanding leading `~` as bash does and
@@ -353,8 +338,7 @@ Notes on each:
   are refused after the subcommand too. Refused: more than one command,
   pipes, `&&`/`||`, `&`, `!`, subshells and compound commands, assignments
   (`A=1 agent ...`), `env` and other wrappers, any `$` expansion or
-  substitution (so `$A send` still prompts: the hook can't see the shell's
-  variables), globs, braces, tildes, unquoted backslashes (except plain
+  substitution, globs, braces, tildes, unquoted backslashes (except plain
   `\\\n` line continuations between words), control characters other than
   `\n`/`\t` inside quotes, comments (zsh without `interactive_comments` reads
   `#` as text), and every redirection except `>/dev/null`, `2>/dev/null`,
@@ -362,9 +346,7 @@ Notes on each:
   refused because macOS `/bin/bash` 3.2 splits `&>>` into `&` + `>>`).
   Unquoted text is limited to `[A-Za-z0-9_@%+=:,./-]` with no leading `=`
   (even after an empty quote `""=cmd`, defending zsh's `=cmd`), so a word
-  means the same in bash and zsh; anything else must be quoted. It never
-  denies. Checked live (Claude Code 2.1.310): the allow skips the prompt in
-  default mode, and a settings `deny` rule still wins over it. The decision
+  means the same in bash and zsh; anything else must be quoted. The decision
   is made before the status report is recorded, so a failed report doesn't
   lose it; an unknown agent or stale spawn id gets nothing.
 - **Trust prompts** are handled at spawn only with `--trust-workspace`,
@@ -379,11 +361,11 @@ Notes on each:
   given. After an answer it watches 3 polls more and answers another prompt
   too (3 in all) when its folder is the agent's under any name
   (`same_folder`, comparing resolved paths), as a CLI may ask about each
-  name in turn; a prompt about another folder is left for `agent approve`.
+  name in turn; a prompt about another folder is left for `agent respond`.
   Without `--trust-workspace`, the agent is `waiting` at the prompt — even
   when `agy`'s hooks already report `processing` (a `-i` turn started behind
   the modal, or `Stop` with background tasks running) — spawn says so, and
-  `agent approve` answers it. Both CLIs draw the same
+  `agent respond <name> approve --expect trust` answers it. Both CLIs draw the same
   dialog (`crates/agent-backend/src/namedagents/trust.rs`): an
   `Accessing workspace:` header over the folder (wrapped at the screen's
   width), a question (Claude's `Quick safety check`, agy's `Do you trust the
@@ -397,29 +379,28 @@ Notes on each:
 - **Custom JSON backends** (`--backend-config`) have no provider: their
   launch command is typed as is, with no launch script, hooks, briefing, or
   dialog handling. The registry knows them only from the file, so it must be
-  passed again to `status`, `wait`, and `watch`.
+  passed again to `status` and `wait`.
 
 ### spawned_by and cleanup
 
-`spawned_by` builds the agent tree that `list` shows (helpers after their
+`spawned_by` builds the agent tree that `fleet` shows (helpers after their
 parent), and `cleanup` (`crates/agent/src/cli/cleanup.rs`) uses it only to
 order its work and its notes: it grants nothing. Any caller, person or
 agent, may clean up any agent, resume it (`resume.rs`, `resume_all.rs`, the
-bus's `resume` op) or revive it (`revive.rs`). Cleanup refuses one thing, a
-sanity check rather than a permission: an agent cleaning up itself, since
-its own session would die partway. It removes helpers before their parents,
-and a helper's own helpers that the command doesn't name stay, with a note
-naming them.
+bus's `resume` op), or restart it (`restart.rs`, `bus_restart.rs`). Cleanup
+refuses one thing, a sanity check rather than a permission: an agent cleaning
+up itself, since its own session would die partway. It removes helpers before
+their parents, and a helper's own helpers that the command doesn't name stay,
+with a note naming them.
 
 An agent spawned over the bus (`spawn name@host`) gets `spawned_by`
 `<caller>@<caller host>` on that host, or "" when a person spawned it.
 Such a parent names no local agent, so its helpers nest under nothing in
-`list` there; `cleanup` doesn't cross hosts, so they are cleaned up on that
-host. Its host is the one the bus verified (see [Verified
-callers](#verified-callers)); the name is the caller's claim, like a
-`[from name@host]` tag's. It must carry a host: the bus refuses a bare
-`spawned_by`, which would make the new agent a helper of the serving host's
-agent of that name.
+`fleet` there; `cleanup` reaches other hosts via `cleanup name@host`. Its host
+is the one the bus verified (see [Verified callers](#verified-callers)); the
+name is the caller's claim, like a `[from name@host]` tag's. It must carry a
+host: the bus refuses a bare `spawned_by`, which would make the new agent a
+helper of the serving host's agent of that name.
 
 `cleanup --ended` picks the names itself, from every agent's
 `status_info` (the resolved status, so an agent whose session is gone
@@ -427,8 +408,7 @@ counts though its last report said idle), all read before anything is
 removed: every ended agent here but the caller, with a note naming an
 ended agent's helpers that stay because they haven't ended. `--dry-run`
 stops after the choice, printing each agent's end, what `cleanup` would do
-to its session (kill it, leave an adopted one running, or nothing if it's
-gone) and `StatusInfo::held`.
+to its session (kill it, or nothing if it's gone) and `StatusInfo::held`.
 
 `AgentService::cleanup` types the backend's exit command (`/exit`) into an
 idle agent and waits 1.5s, so the CLI exits cleanly and its hooks record it.
@@ -437,29 +417,28 @@ session, deletes the agent's messages and agent dir, and deletes the record;
 state rows go with it through the foreign key's `ON DELETE CASCADE`. The same
 transaction closes the agent's run (with its last `_status`, `_end_reason` and
 `_transcript`) and records a `removed` agent event, so the run stays readable
-(`manage view --departed`). The terminal log and the transcripts list stay.
+(departed rows in `OP_MANAGE`). The terminal log and the transcripts list stay.
 
 
 ### Resuming an ended agent
 
 `agent resume <name>` (`AgentService::resume`,
 `crates/agent-service/src/service/resume.rs`) starts an ended claude or
-agy agent again on its last session, under its own record (`agent revive`
-builds on this to re-brief from its handoff doc or take over a CLI restarted
-in its pane; see [Fleet features](#fleet-features)). The CLI (`resume_agent`
-in `crates/agent/src/cli/resume.rs`, which the bus's `resume` op runs too)
-finds that session as `agent transcript <name>` does (`resume_session`),
-checks it can be continued (`check_resumable`, as `spawn --resume`), and
-passes the directory it ran in as `ResumeOptions::cwd`, where the session
-starts. A session that recorded no directory takes the agent record's `cwd`
-(where its session started): agy ties a conversation to its workspace in
-`history.jsonl` only in some lines (its prompts' carry no conversation id),
-so a conversation can have none recorded yet.
+agy agent again on its last session, under its own record (`AgentService::revive`,
+used by `agent restart` and `OP_REVIVE`, builds on this to re-brief from its
+handoff doc or take over a CLI restarted in its pane; see [Fleet features](#fleet-features)).
+The CLI (`resume_agent` in `crates/agent/src/cli/resume.rs`, which the bus's
+`resume` op runs too) finds that session as `agent transcript <name>` does
+(`resume_session`), checks it can be continued (`check_resumable`, as
+`spawn --resume`), and passes the directory it ran in as `ResumeOptions::cwd`,
+where the session starts. A session that recorded no directory takes the agent
+record's `cwd` (where its session started): agy ties a conversation to its
+workspace in `history.jsonl` only in some lines (its prompts' carry no
+conversation id), so a conversation can have none recorded yet.
 It doesn't `chdir`: the bus serves requests concurrently in one process.
 The service then:
 
-1. Refuses an adopted agent (`adopted_resume_error`), and refuses unless
-   the agent's resolved status is `ended`; then kills a leftover
+1. Refuses unless the agent's resolved status is `ended`; then kills a leftover
    session (a CLI that quit leaves its pane's shell).
 2. Writes `_status` `ended` and its end reason, so its run closes with how
    it really ended (a reboot fires no hook).
@@ -479,21 +458,11 @@ The service then:
 Its name, backend and parent stay, so its helpers stay its helpers. A
 failed resume leaves the agent ended (its record and files are kept).
 
-An adopted agent (`agent adopt`) runs in a session the person made,
-so resume refuses it: rmuxai doesn't type a launch into their shell, and
-doesn't create an `agent-<name>` session to replace theirs. The error says
-to start the CLI there (`claude -c` continues its last conversation), which
-pane adoption then tracks; if their session is gone, to clean the agent up
-and `spawn --continue` (or `--resume`) it in a session of rmuxai's own.
-The CLI refuses before it looks for the session or enters its directory.
-`spawn` therefore never runs in an existing session: `adopt` records the
-agent itself (`store_agent` with `existing_session`).
-
 `agent resume --all` (`run_resume_all`,
 `crates/agent/src/cli/resume_all.rs`) reads every agent's resolved status
 first, so each is judged as things stood before any resume. It picks the ones
 `ended (gone)` for which `resume_refusal` has no objection (claude or agy,
-not adopted, a session from `last_session_id`); every other ended agent is
+with a session from `last_session_id`); every other ended agent is
 listed as skipped, with its end reason (ended on purpose) or the refusal.
 Inside an agent it leaves out only the caller. The picked agents are sorted
 by depth in the agent tree (`Teams::depth`),
@@ -537,7 +506,7 @@ command stays unmarked from any sender, or it would no longer be one
 (`mark_sender`): `agent_service::is_slash_command` takes `/name` followed by a
 space or the end (`/model opus`, `/plugin:skill args`), and not a path
 (`/tmp/out.txt is ready`, which has a second slash first). Who sent it is then
-only in the sending host's command log (`agent history`). Claude's `/model`
+only in the sending host's command log (`command_log`). Claude's `/model`
 also saves the model as the default for every new session in the user's
 settings, so `spawn --model` is how to run one agent on another model. Before
 typing, `check_can_send` refuses an `ended` agent (the text would run in the
@@ -575,8 +544,7 @@ with agent B's `AGENT_NAME`, and A's messages went out as `[from B@host]`
 
 Only where the walk reaches neither (a process detached from its session,
 or under a pane this store records no agent for, such as another agent
-binary's) does `AGENT_NAME` count, as before. A person typing at a terminal
-(stdin a TTY, no `AGENT_NAME`) in an adopted agent's pane is a person.
+binary's) does `AGENT_NAME` count, as before.
 `send --force`'s refusal still reads `AGENT_NAME`: anything that has it is
 refused.
 
@@ -694,12 +662,11 @@ would land in a person's draft, so `type_held` returns `InputBlockedError`:
 `send` holds the message instead (`Held for X until its input line is
 empty`), the deliverer keeps waiting, and `status -v` shows `held: N,
 waiting for an empty input line (it has text in it)`. A line that isn't on
-screen says something covers it, which `agent capture` shows: a dialog or
+screen says something covers it, which `agent logs <name> --screen` shows: a dialog or
 notice no status reads.
-5. **`agent watch`**, if running, delivers pending rows as before.
 
-Every deliverer claims rows before delivering (`claim_pending_messages`, or
-`claim_message` per row for the watcher), so each message is delivered once;
+Every deliverer claims rows before delivering (`claim_pending_messages`),
+so each message is delivered once;
 `type_held` puts its rows back to `pending` if typing fails. Messages
 held for an agent whose session ends stay `pending` (`status -v` says they won't
 be delivered) until `cleanup` deletes them. `StatusInfo::held` counts the
@@ -726,7 +693,7 @@ through `type_message` (`crates/agent-service/src/service/submit.rs`):
    3 Enters in all.
 4. If the message is still there, it records the box's text as
    `_unsubmitted` and returns `UnsubmittedError`, which says not to send the
-   message again and that `agent key <session> Enter` submits it.
+   message again and that `agent keys <session> --key Enter` submits it.
 
 If the box never shows the text in step 1, something else took the keys:
 a dialog that came up after the sender's screen check (see [Dialogs no
@@ -753,29 +720,14 @@ the checks off. A responsive Claude takes about 0.3s per message.
 sit in the box) rather than holding them again. While the box still shows
 `_unsubmitted`, `status` prints an `unsent:` line (`unsubmitted_at` in
 `--json`), and the input-line check says `a message typed into it wasn't
-submitted: agent key <session> Enter submits it` instead of `it has text in
+submitted: agent keys <session> --key Enter submits it` instead of `it has text in
 it`, so `send` and `status -v` name the cause. `send --now` types after it
 and submits both.
 
-Remote sends get this on the receiving host: `SendRequest.now` (ignored by
-older hosts, which always type) and an optional `SendResponse` (older hosts
-send none, and the CLI says just `Sent`); `SendResponse.held_until` is the
-backend's `delivery_point` (`its turn ends`, `its current step ends`), for
-the `Held for X until ...` line. Backends without `HookDeliverer` keep
-typing.
-
-### Queue
-
-`agent queue` to an agent that holds messages is `send` (no watcher
-needed). For other agents it stores a `pending` row in `messages`. `agent
-watch` (`crates/agent-service/src/watcher.rs`) delivers it: every
-`--interval` (2s) it checks each agent that has pending messages and, when the
-agent is `idle` or `error` (a failed turn leaves the CLI at its prompt, and no
-hook fires again until the next prompt), claims the oldest and types it
-(`send` with `now: true`). `processing` and `waiting` hold the message;
-`ended` fails it, as do 5 `unknown` checks in a row or 3 failed sends
-(backoff 1s, doubling). Each watcher holds a shared `flock` on
-`.rmuxai/watch.lock`, which is how `queue` tells whether one is running.
+Remote sends get this on the receiving host: `SendRequest.now` and
+`SendResponse` (with `held_until` set to the backend's `delivery_point` —
+`its turn ends`, `its current step ends` — for the `Held for X until ...`
+line). Backends without `HookDeliverer` keep typing.
 
 ## Status
 
@@ -783,8 +735,8 @@ hook fires again until the next prompt), claims the oldest and types it
 
 An agent and a session have the same statuses. The words and what each
 means live in one place, `types::STATUSES` and `types::END_REASONS`
-(`crates/agent-base/src/types/status.rs`); `agent statuses` prints them, and
-`agent status -v` prints the one that applies on a `means:` line.
+(`crates/agent-base/src/types/status.rs`), and `agent status -v` prints the one
+that applies on a `means:` line.
 
 | Status | Means |
 |---|---|
@@ -865,7 +817,7 @@ The rules between native and report are one function,
   pane runs no other session, and the last report says the agent is alive,
   the status is `ended (gone)` ("session not running"): the CLI died
   without its `SessionEnd` hook (crash, `kill -9`, OOM). Otherwise the
-  watcher would type queued messages into the shell. When the pane couldn't
+  held-message deliverer would type queued messages into the shell. When the pane couldn't
   be read, the detail says why.
 - A registry entry with a kind or status rmuxai doesn't know is never
   guessed at: that session's native status is `unknown`, detail naming the
@@ -975,11 +927,12 @@ the status `waiting`, source `scrape`, tool `dialog`, detail `dialog:
   typing path's screen check (`check_screen`), naming the dialog, what
   Enter would pick, and how to get past it.
 - spawn holds the first message (`hold_first_message`).
-- `approve` presses Enter (the highlighted option), `deny` Escape (closes
-  it; the offer takes it for "Not now"), both only while that dialog is on
-  screen (`respond_dialog`); `--expect dialog` names it, `approve --always`
-  is refused. Nothing is recorded: the screen says what happens next.
-  `agent key <session> <key>` answers it otherwise.
+- `respond approve` presses Enter (the highlighted option), `respond deny`
+  Escape (closes it; the offer takes it for "Not now"), both only while that
+  dialog is on screen (`respond_dialog`); `--expect dialog` names it,
+  `approve --always` is refused. Nothing is recorded: the screen says what
+  happens next. `agent keys <session> --key <chord>` (or `g3d --ns agents key`
+  locally) answers it otherwise.
 
 ### Claude Code's session registry
 
@@ -1104,7 +1057,7 @@ one's). `agent sessions` then joins the agent to the session the scan found
 under that id. A pane that runs nothing of the backend's, or the same
 session, changes nothing, and status goes on as above. (For backends without
 a session registry, such as an agy restarted by hand in its pane, `agent
-revive` performs the equivalent takeover on demand; see [Fleet
+restart` / `OP_REVIVE` performs the equivalent takeover on demand; see [Fleet
 features](#fleet-features).)
 
 ### Reports and the reserved state keys
@@ -1117,7 +1070,7 @@ two concurrent reports:
 |---|---|
 | `_status` | `idle`, `processing`, `waiting`, `error`, `ended` (or `unknown`) |
 | `_end_reason` | with `ended`: how the session ended (`quit`, `gone`, ...); empty otherwise, since every report writes it |
-| `_event` | the hook event, `report` for `agent report`, `approved`/`denied`, `trusted`/`trust-declined` (approve/deny at a trust prompt), `delivered` (a hook handed over held messages), `adopted` (its pane runs another session), `revived` (`agent revive` took over a running CLI in its pane) |
+| `_event` | the hook event, `report` for `agent report`, `approved`/`denied`, `trusted`/`trust-declined` (approve/deny at a trust prompt), `delivered` (a hook handed over held messages), `adopted` (its pane runs another session), `revived` (`AgentService::revive` took over a running CLI in its pane) |
 | `_detail` | one line of context, e.g. `Bash: cargo test` or `permission: ...` |
 | `_tool` | the tool the event concerns |
 | `_tool_input` | the full JSON input of a call that may need permission (≤64 KiB); always written, so it never outlives its call |
@@ -1499,7 +1452,7 @@ on), so it makes none.
 ## Agent events and message lines
 
 Displays consume the live fleet state over `control.sock` (`view` / `OP_MANAGE`
-and `events_subscribe`) or `agent manage view --json` + `agent events --all-kinds`.
+and `events_subscribe`) or `agent events --all-kinds`.
 Underneath, the store keeps append-only `agent_events` and `runs` rows:
 
 - **Agent events.** Spawn, cleanup (and a failed spawn's cleanup), and every
@@ -1507,7 +1460,7 @@ Underneath, the store keeps append-only `agent_events` and `runs` rows:
   as the write it describes. The newest 20000 are kept (pruned every 100th
   insert, like the command log).
 - **Runs.** Spawn opens one, cleanup closes it with the last status, end reason
-  and transcript, so `agent manage view --departed` (`agent_service::departed_agents`)
+  and transcript, so `OP_MANAGE` with `departed: true` (`agent_service::departed_agents`)
   lists departed agents without scanning the command log.
 - **Message lines (`MessageLine`).** Each step of a message to one of this
   host's agents records an `agent_events` row of kind `message` and publishes
@@ -1694,19 +1647,19 @@ fleet` (`--host`, `--report`, `--json`), populates `Options::session_name` via
 `cli::remote_ops::bus_handler_with_restart_and_version`
 (`crates/agent/src/cli/remote_ops.rs`).
 
-### `agent manage`
+### Fleet manage RPC (`OP_MANAGE` and `control.sock`)
 
-One document per host for a manager to draw (`agent_wire::HostView`, re-exported
-by `agent_manage`), and the data management behind it. `cli::manage`
-(`crates/agent/src/cli/manage.rs`) builds it in `local_host_with_version` via
-`agent_fleet::snapshot::build_host_snapshot`, computing only the slices
-requested via `--only` / `Request::only` (`agents`, `sessions`, `friction`,
-`history`, `data`, `usage`; empty means all slices, and `run_view` trims replies
-from older peers that ignore `only`):
+One document per host for a display/manager to draw (`agent_wire::HostView`,
+re-exported by `agent_manage`), and the local data-management RPCs behind it.
+`cli::manage` (`crates/agent/src/cli/manage.rs`) builds it in
+`local_host_with_version` via `agent_fleet::snapshot::build_host_snapshot`,
+computing only the slices requested via `Request::only` (`agents`, `sessions`,
+`friction`, `history`, `data`, `usage`, `practice`, `roster`, `tasks`; empty
+means all slices):
 
 - **agents**: built by `agent_fleet::snapshot::build_host_snapshot` and
   projected via `CanonicalHost::into_host_view` (flat `agents` with `parent`
-  keeping the tree), with `resumable`, `adopted`, terminal attachability
+  keeping the tree), with `resumable`, terminal attachability
   (`session`, `namespace`, `live`, `attached`), transcript metadata
   (`transcript`, `harness`, `transcript_size`, `transcript_mtime`), and status
   details (`event`, `tool`, `tool_input` when waiting — redacted via
@@ -1779,9 +1732,9 @@ Only slices whose every input is event- or file-invalidated are cached:
 - **Computed fresh per request (never cached):**
   - `Agents` (live or departed): depends on wall-clock `stuck` flags
     (`now - since > 10m` / `now - oldest_held > 10m`), screen-scraped trust and
-    CLI dialogs, hookless backends (`aider`, `shell`), and live transcript stats.
+    CLI dialogs, hookless backends (`shell`), and live transcript stats.
   - `Sessions`: disk transcript scan, token counting, and wall-clock `stale`.
-  - `Data`: `backups/`/`logs/`/`briefs/`, transcript footprints, and untriggered
+  - `Data`: `backups/`/`logs/`, transcript footprints, and untriggered
     `table_counts()` (`command_log`, `roster_*`, `scripts`, `session_usage`).
   - `History`: untriggered `command_log`.
 - **Cached until invalidated (subsets of `{Friction, Usage}`):**
@@ -1835,26 +1788,6 @@ exposed on `AgentService` as `cli_session_name`) reads a session's recorded
 name or title back from Claude's live registry (`name_source != "derived"`) or
 transcript (`custom-title`, `agent-name`, `ai-title`), agy's
 `annotations/<id>.pbtxt`, and Kimi's `state.json`.
-
-### Templates (`agent template`)
-
-`<data dir>/templates.json` (`0600`) lists the named agent configurations
-(`name`, `backend`, `model`, `cwd`, `brief`) this host agrees to start or
-resume on request from a peer, without letting the caller supply a command,
-`cwd`, model, or brief (design: [`docs/FLEET.md`](FLEET.md) "Templates").
-`agent_fleet::templates` (`crates/agent-fleet/src/templates.rs`: `load`,
-`list`, `get`, `add`, `remove`, `validate`) reads and atomically writes the
-file while preserving unknown JSON keys; `agent_fleet::template_op`
-(`crates/agent-fleet/src/template_op.rs`: `handle`, `rpc_handler`) serves
-`list`, `start` (refusing running or ended-but-uncleaned records, and setting
-`spawned_by` to `req.from`: `name@host` for a remote agent, `name` for a local
-agent, `""` for a person), and `resume`. `cli::template`
-(`crates/agent/src/cli/template.rs`: `list`, `start`, `resume`, `add`,
-`remove`, plus `serve_template` wired into `RpcExtras::template` in
-`crates/agent/src/cli/remote_ops.rs`) takes `--backend` (`claude`, `agy`,
-`aider`, `shell`) from the global flag and requires `--cwd` on `add`, and
-passes `resumed_by = ""` inside `serve_template` so any peer may resume a
-host's template agent.
 
 ### Focus and follow (`agent focus`)
 
@@ -1930,7 +1863,7 @@ provenance. `--promote` copies reusable scripts to `<data dir>/scripts/<name>`;
 each run checks the content read against the SHA-256 the `scripts` table
 recorded.
 
-### Shared skill and briefing (`agent skill`)
+### Shared skill and briefing
 
 `agent_service::skill_text`
 (`crates/agent-service/src/service/instructions.rs`) holds the concise map
@@ -1940,27 +1873,25 @@ spawned agents' `instructions.md` and `AGENTS.md` from the same source, and
 `write_instructions` adds the machine and project start-here notes after it,
 cut to keep the whole under `MAX_BRIEFING_BYTES` (22,000: agy keeps only about
 the first 24,000 bytes of `AGENTS.md`; docs/DREAMING.md has the cut) (design:
-[`docs/FLEET.md`](FLEET.md) "`agent skill install`").
-`agent_fleet::skill` (`crates/agent-fleet/src/skill.rs`: `install`,
-`install_with`, `show`, `skill_markdown`) writes
-`<claude_config_dir>/skills/agent/SKILL.md` plus `install_claude_hooks`
-(backing up `settings.json` to `<data dir>/backups/`) for Claude Code and
-`~/.gemini/config/skills/agent/SKILL.md` for agy; `cli::skill`
-(`crates/agent/src/cli/skill.rs`) implements `agent skill install`
-(`--harness claude|agy`) and `agent skill show`.
+[`docs/FLEET.md`](FLEET.md) "Shared `agent` skill and briefing").
+`agent_fleet::skill` (`crates/agent-fleet/src/skill.rs`: `SKILL_NAME`,
+`SKILL_DESCRIPTION`, `skill_markdown`) formats the frontmatter+body used when
+`agent practice apply` installs `SKILL.md` for Claude Code and agy.
 
-### Reviving an ended agent (`agent revive`)
+### Reviving an ended agent (`AgentService::revive` / `OP_REVIVE`)
 
-`agent revive` (`crates/agent/src/cli/revive.rs`,
-`crates/agent-service/src/service/revive.rs`, and `agent_fleet::handoff` in
+`AgentService::revive` (`crates/agent-service/src/service/revive.rs`,
+`crates/agent/src/cli/revive.rs` plumbing, and `agent_fleet::handoff` in
 `crates/agent-fleet/src/handoff.rs`; design: [`docs/FLEET.md`](FLEET.md)
-"Revive") brings an ended `claude` or `agy` agent back on its own conversation
-and sends a re-brief pointing at its handoff doc (`--handoff`, else state key
-`handoff`, else `<cwd>/docs/lanes/<name>.md`). `AgentService::revive_case`
-distinguishes an empty/gone pane (resumed via `resume_agent`) from a pane where
-a person already started the backend CLI again by hand (friction #51:
-`take_over_pane_cli` adopts the running PID and session ID, opens a new run,
-records `revived`, and clears stale `_spawn_id` without killing the pane).
+"Revive / relaunch (`agent restart` and `OP_REVIVE`)") is invoked by
+`agent restart` and `OP_REVIVE` to bring an ended `claude` or `agy` agent back
+on its own conversation and send a re-brief pointing at its handoff doc
+(`--handoff`, else state key `handoff`, else `<cwd>/docs/lanes/<name>.md`).
+`AgentService::revive_case` distinguishes an empty/gone pane (resumed via
+`resume_agent`) from a pane where a person already started the backend CLI
+again by hand (friction #51: `take_over_pane_cli` adopts the running PID and
+session ID, opens a new run, records `revived`, and clears stale `_spawn_id`
+without killing the pane).
 
 ### `_result` for agy and fleet friction kinds
 
@@ -2447,16 +2378,13 @@ link, as they bind an event's host (a peer may only put under `rmux/<its host>/.
 - Before a handler runs, `serve_rpc` puts the verified host into each `name@host` the request
   claims for its caller, and onto each bare name (`vouch` in `crates/agent-bus/src/rpc.rs`; a
   name that isn't an agent name is refused), and says on `agent bus run`'s stderr when the
-  claim named another host: `send`'s `[from ...]` tag and `from` (but `user` and `remote`,
-  send's marks for a sender with no agent record, stay: a person may interrupt, and message lines
+  claim named another host: `send`'s `[from ...]` tag and `from` (but `user`,
+  send's mark for a sender with no agent record, stays: a person may interrupt, and message lines
   show one as `person@<origin>`, the origin being the verified host);
-  `spawn`'s `spawned_by`; `resume`'s `resumed_by`; `template`'s `from` (the started agent's
-  `spawned_by`); `stage`'s `from` (`RMUXAI_STAGED_BY`; none given: `person@<host>`);
-  `friction`'s `by` (link, unlink, resolve: the entry's `linked_by`, `resolved_by`; none
-  given: `person@<host>`); `input` `open`'s `from` (the command log's `input open`/`close`
-  rows; none given: `person@<host>`); and the `index` op's `host` (its query log's).
-  `send`'s origin (in `MessageLine`s) is the verified host too. Agent
-  names stay the caller's claim.
+  `spawn`'s `spawned_by`; `resume`'s `resumed_by`; `stage`'s `from`
+  (`RMUXAI_STAGED_BY`; none given: `person@<host>`); and the `index` op's `host`
+  (its query log's). `send`'s origin (in `MessageLine`s) is the verified host too.
+  Agent names stay the caller's claim.
 - A `send` message from a bus caller starts with a tag of one of `send`'s forms and one space
   (`[from name@host] `, `[from a person on host] `, `[from a Claude session on host] `, `[from
   a <tool> session on host] `, `[from an AI session on host] `), whose host is replaced, or
@@ -2471,10 +2399,6 @@ link, as they bind an event's host (a peer may only put under `rmux/<its host>/.
   new message, and `agent-dream`'s evidence splits on `\n[from `. A `[from` within a line is
   text. Out of reach, and left so: look-alike letters (`[fr`+Cyrillic `o`+`m`) and `[ from`,
   which no parser here takes for a tag but a reader might.
-- `friction`'s `from` names an entry, not the caller. For a link or an unlink it must be on
-  the caller's host (else refused). A resolve follows links, so a host resolves a third host's
-  entry for one linked to it (`#2@h2` because `#1@h1` is resolved), and the serving host
-  closes only an entry its own links tie to that one.
 - `keys` and a spawn's task carry text the bus can't vet: a `[from ...]` typed
   through them is just text.
 
@@ -2485,14 +2409,12 @@ forgeries crossing when the hub's list is off too.
 
 The bus serves local clients every op (`ALL_OPS`). Peers get `--remote-ops`, default
 `DEFAULT_REMOTE_OPS`, which is `ALL_OPS` too:
-`list,status,capture,send,respond,keys,spawn,friction,logs,resume,fleet,template,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript`.
+`status,capture,send,respond,keys,spawn,logs,resume,fleet,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript`.
 A shorter `--remote-ops` narrows what peers may call, and the access list enforces it.
-A list saved in `bus/settings.json` by an earlier `agent` stays as saved: `agent bus start`
-saves the whole list it ran with, so a new op (`state`, say) reaches peers only once that
-host's bus restarts with it (`agent bus restart --remote-ops <its list>,state`), with an
-`agent-busd` that knows it (it refuses an op not in its own `ALL_OPS`). Retired ops
-(`screen`, `input`) are stripped automatically by `load_bus_settings` (rewriting
-`bus/settings.json` once) and `running_bus_settings`, with one stderr notice naming them.
+A list saved in `bus/settings.json` stays as saved: `agent bus start`
+saves the whole list it ran with, and unknown ops in `bus/settings.json` fail fast
+so removed ops are never silently accepted (`agent bus restart --remote-ops ...`
+updates the saved list).
 - `keys` types anything, and `spawn` and `resume` start a process on the host as the
   bus's user; served by default, so a linked host can do both.
 - `keys` with a `terminal` (`agent keys --terminal T [--ns NS] --host H`) types into any
@@ -2508,7 +2430,7 @@ host's bus restarts with it (`agent bus restart --remote-ops <its list>,state`),
   `keys`, and the error says what to run there) and `error` for its `--json` output. A host
   from before `terminal` refuses such a request as one for an agent with no name. Serving
   `keys` lets every linked peer type into a person's own shells too.
-- `logs`, `transcript`, `fleet` and `state` only read, like `capture` and `list`. `transcript`
+- `logs`, `transcript`, `fleet`, and `state` only read, like `capture`. `transcript`
   serves bounded, serving-host-scrubbed pages of either a store-registered agent's current
   transcript (fast store-only path via `validate_agent_name` and `svc.transcripts`; consistent with
   `logs`, a cleaned-up agent's registered transcripts remain served with `status: "ended"`,
@@ -2559,8 +2481,6 @@ host's bus restarts with it (`agent bus restart --remote-ops <its list>,state`),
   liveliness token `rmux/<host>/serves/index` while its bus runs with `index` in
   `--remote-ops`; `agent index search` on a host with no index asks the holders
   (`Conn::alive_now`).
-- `template` is safe to serve by default: a host with no `templates.json` starts nothing,
-  and any start uses only the receiving host's own template parameters.
 - `stream` opens generic, credit-windowed bidirectional byte streams across the bus
   (`rmux/<target>/stream/open/<caller>` and `rmux/<target>/s/<caller>/<id>/{c2s,s2c}`),
   leaving protocol parsing to the endpoints ([Generic bus byte stream](#generic-bus-byte-stream-streamsock)).
@@ -2568,8 +2488,6 @@ host's bus restarts with it (`agent bus restart --remote-ops <its list>,state`),
   (non-agent namespaces like `rs-wall` and `default` are served by default and can be
   turned off per host with `--non-agent-namespaces off`; `agents` is always served) and
   logs every stream open and close to `command_log`.
-- `friction` is on by default: what it lets a peer do (read entries, link them, resolve a
-  linked one) is far less than `send` already does.
 
 ### RPC ops
 
@@ -2586,59 +2504,56 @@ returns and gone before `stop` returns. Every active op replies with an
 `RPCResponse{error, data}`. `RpcClient` (`crates/agent-bus/src/client.rs`)
 times out after 10s by default (`FLEET_TIMEOUT` = 3s for `fleet`,
 `STAGE_TIMEOUT` = 15s for `stage`, `DELIVER_TIMEOUT` = 30s for `deliver`,
-`SPAWN_TIMEOUT` = 2m for `spawn`, `resume`, and `template` `start`/`resume`)
+`SPAWN_TIMEOUT` = 2m for `spawn` and `resume`)
 and strips terminal control
 sequences from text another host sent (`util::sanitize_terminal`, including
-strings nested inside `StatusResponse.tool_input` JSON). `capture --raw` and
-`--json` never take the other host's VT: the request asks for cells
-(`CaptureRequest.grid`, with `raw` false), a host whose termd has grid capture
-(protocol 1.7, feature `capture_grid`) answers with `CaptureResponse.grid`
-(termd's `CaptureGridReply` carried as opaque JSON through `agent-bus`: rows of
-style runs and the cursor), and the asker draws it (`agent_termd::grid_styled`:
-one SGR sequence where the style changes, run text without control characters;
-`--json` prints the cells, cleaned by `agent_termd::clean_grid`). A host that
-predates it ignores `grid` and sends plain
-text, which `--raw` prints as is. So a hostile host's screen can't set titles,
+strings nested inside `StatusResponse.tool_input` JSON). `logs --screen --raw`
+and `--json` never take the other host's VT: the request asks for cells
+(`CaptureRequest.grid`, with `raw` false), the target host's termd answers with
+`CaptureResponse.grid` (`CaptureGridReply` carried as opaque JSON through
+`agent-bus`: rows of style runs and the cursor), and the asker draws it
+(`agent_termd::grid_styled`: one SGR sequence where the style changes, run text
+without control characters; `--json` prints the cells, cleaned by
+`agent_termd::clean_grid`). So a hostile host's screen can't set titles,
 write the clipboard, move the cursor, or switch modes in your terminal, and
-nothing it sent is interpreted. Asked the old way (`raw` true, no `grid`, by
-an older asker), a host draws SGR from its cells too. Locally, `capture --raw`
-draws from termd's cells the same way (plain text where termd predates grid
-capture); termd's `vt` format, a replay program for a terminal of the same
-size, is left to what replays it (live repaint) and to the status readers that
-read the input line's dim text (`capture_styled`).
+nothing it sent is interpreted. Locally, `logs --screen --raw`
+draws from termd's cells the same way; termd's `vt` format, a replay program
+for a terminal of the same size, is left to what replays it (live repaint) and
+to the status readers that read the input line's dim text (`capture_styled`).
 
 | Op | Request → reply | CLI | Remote by default |
 |---|---|---|---|
-| `list` | `ListRequest` → `ListResponse` (`agent_binary`: the serving host's agent binary, absolute; agents: `name`, `namespace`, `session`, `backend`, `model`, `spawned_by`, `adopted`, `created_at`, resolved `status`, `end_reason`, `detail`, `session_id`, `cwd`, `attached`, `resumable`; older hosts omit `namespace`, `detail` onward, or `model`) | `list --host H` | yes |
 | `status` | `StatusRequest` → `StatusResponse` (mirrors `StatusInfo`) | `status`, `wait` | yes |
-| `capture` | `CaptureRequest` → `CaptureResponse` | `capture` | yes |
-| `send` | `SendRequest` (`now`) → `SendResponse` (status, held, typed); none from older hosts | `send` | yes |
-| `respond` | `RespondRequest` (`approve`, `approve_always`, `deny`, `force`, `expect_tool`) → none; with `deliver`, → `DeliverResponse` (`typed`, `held`, `status`) | `approve`, `deny`, `deliver` | yes |
-| `keys` | `KeysRequest` (`agent`: text, then a key) → none; with `terminal` (and `ns`, `text`, `enter`; no agent or key) → `KeysResponse` (`typed`, `reason`: `no_terminal`/`input_full`) | `keys name@host`, `keys --terminal T --host H` | no |
-| `spawn` | `SpawnRequest` (`agent`, `backend`, `cwd`, `task_file`, `task_content`, `spawned_by`, `model`) → `SpawnResponse` (`name`, `session`, `backend`, `spawned_by`, `cwd`, `task_file`, `model`, `status`, `end_reason`) | `spawn name@host`, `spawn --host H` | no |
-| `logs` | `LogsRequest` (`agent`, `lines`, `full`, `json`, `terminal`, `talk`, `grep`, `start`, `since`: RFC 3339) → `LogsResponse` (`output`: what `agent logs` prints there, `hint`: its stderr hint, `truncated`: bytes left out, `scrubbed`: redacted there, `parts`: it read talk, grep, start and since) | `logs name@host` | yes |
-| `transcript` | `TranscriptRequest` (`agent`, `session_id`, `from` default `-1`, `from_seq` default `-1`, `until` default `-1`, `tail`, `max_bytes`, `talk`, `results`, `requests` refused when `true`, `session_token`) → `TranscriptResponse` (`agent`, path-free `session`, scrubbed bounded `events` with `tool.result.structured` dropped and tool/system payloads capped at 8 KiB, `from`, `first_at`, `has_earlier`, `next_from`, `next_seq`, `size`, `truncated`, `eof`, `scrubbed`, HMAC-authenticated `session_token` with optional `@<origin_hex>`, `session_changed`); resolves store-validated agents (`svc.transcripts`) or exact indexed `session_id`s (local and linked peers, canonical `session_dirs` containment + `fstat (dev, ino)` open check), capped at `MAX_TRANSCRIPT_REPLY` (512 KB, 256-byte wrapper reserve) | `RpcClient::transcript` / `control.sock` | yes |
+| `capture` | `CaptureRequest` → `CaptureResponse` | `logs --screen` | yes |
+| `send` | `SendRequest` (`now`, `urgency`, `topic`, `supersede`) → `SendResponse` (status, held, typed, message_id) | `send` | yes |
+| `respond` | `RespondRequest` (`approve`, `approve_always`, `deny`, `text`, `force`, `expect_tool`) → none; with `deliver`, → `DeliverResponse` (`typed`, `held`, `status`) | `respond`, `deliver` | yes |
+| `keys` | `KeysRequest` (`agent`: text or key) → none; with `terminal` (and `ns`, `text`, `enter`; no agent or key) → `KeysResponse` (`typed`, `reason`: `no_terminal`/`input_full`) | `keys name@host`, `keys --terminal T --host H` | yes |
+| `spawn` | `SpawnRequest` (`agent`, `backend`, `cwd`, `task_file`, `task_content`, `spawned_by`, `model`, `effort`, `role`, `task_id`) → `SpawnResponse` | `spawn name@host`, `spawn --host H` | yes |
+| `logs` | `LogsRequest` (`agent`, `lines`, `full`, `json`, `terminal`, `talk`, `grep`, `start`, `since`: RFC 3339) → `LogsResponse` (`output`: what `agent logs` prints there, `hint`: its stderr hint, `truncated`: bytes left out, `scrubbed`: redacted there) | `logs name@host` | yes |
+| `transcript` | `TranscriptRequest` (`agent`, `session_id`, `from` default `-1`, `from_seq` default `-1`, `until` default `-1`, `tail`, `max_bytes`, `talk`, `results`, `requests` refused when `true`, `session_token`) → `TranscriptResponse` (`agent`, path-free `session`, scrubbed bounded `events` with `tool.result.structured` dropped and tool/system payloads capped at 8 KiB, `from`, `first_at`, `has_earlier`, `next_from`, `next_seq`, `size`, `truncated`, `eof`, `scrubbed`, HMAC-authenticated `session_token` with optional `@<origin_hex>`, `session_changed`); resolves store-validated agents (`svc.transcripts`) or exact indexed `session_id`s (local and linked peers, canonical `session_dirs` containment + `fstat (dev, ino)` open check), capped at `MAX_TRANSCRIPT_REPLY` (512 KB, 256-byte wrapper reserve) | `agent transcript name@host` / `control.sock` | yes |
 | `state` | `StateRequest` (`agent`, `key`: one key, or empty for all) → `StateResponse` (`entries`: `key`, `value` redacted, `updated_at`; `keys`: the keys set, when the one asked for isn't; `redacted`: keys whose values had secrets replaced; `cut`, `truncated`: keys cut to fit `MAX_STATE_REPLY` and bytes left out) | `state get name@host`, `state list name@host` | yes |
-| `resume` | `ResumeRequest` (`agent`, `resumed_by`) → `ResumeResponse` (`name`, `session`, `backend`, `session_id`, `cwd`, `held`, `status`, `end_reason`) | `resume name@host` | no |
+| `resume` | `ResumeRequest` (`agent`, `resumed_by`) → `ResumeResponse` (`name`, `session`, `backend`, `session_id`, `cwd`, `held`, `status`, `end_reason`) | `resume name@host` | yes |
+| `revive` | `ReviveRequest` (`agent`, `handoff`, `no_brief`, `revived_by`) → `ReviveResponse` | `restart` / `control.sock` | yes |
+| `restart` | `RestartRequest` → `RestartResponse` (turn-boundary `RestartController`) | `restart` | yes |
 | `cleanup` | `CleanupRequest` (`agent`, `cleaned_by`: vouched `name@host`, empty for a person) → `CleanupResponse` (`output`: the lines `agent cleanup` printed there, `cleaned`: whether it went through in full); the serving host refuses the asking agent itself and a caller whose host the bus couldn't verify, clears focus in the asker's name, and logs a command row (`cleanup NAME`, its agent field the asker: `name@host`, or `person@host`, the host the verified one) | `cleanup name@host` | yes |
-| `friction` | `FrictionRequest` (`action`: `get` `ids`; `list` `status` (comma-separated words of `FRICTION_LIST_STATUSES`; empty: open and accepted), `kind`, `filed_by`; `link`/`unlink`/`resolve` `id`, with `from` (required), `by`, `note`; resolve's `uid` and `status`; resolve closes only an entry linked to `from`) → `FrictionResponse` (`entries` with their `links`, `requested`, `filed_by` and `created_at`; `missing`, `resolved`; a list's first `MAX_FRICTION_LIST` (500) entries and `more`, the count left out); `get` and `list` only read; a host older than `list` answers "unknown friction action" | `friction show`/`show N@HOST`/`list`/`list --host`/`links`/`link`/`unlink`/`resolve` | yes |
 | `fleet` | `FleetRequest` (`report`) → `FleetHost` (agent tree, flags, focus, running jobs, stale handoffs, friction, optional 7d `--report`) | `fleet`, `focus --host H` | yes |
-| `manage` | `agent_manage::Request` (`sessions`, `history`, `untracked`, `stale_days`, `usage_budget_ms`) → `agent_manage::HostView` | `manage view` | yes |
-| `template` | `TemplateRequest` (`action`: `list`/`start`/`resume`, `template`, `from`) → `TemplateResponse` (`templates`, `agent`) | `template list`/`start`/`resume` | yes |
+| `manage` | `agent_manage::Request` (`sessions`, `history`, `untracked`, `stale_days`, `usage_budget_ms`, `only`, `departed`, `fresh`) → `agent_manage::HostView` | `control.sock` (`view`) | yes |
+| `roster` | `RosterRequest` → `RosterView` | `roster`, `spawn --pick` | yes |
 | `stage` | `StageRequest` (`action`: `list`/`stage`/`close`, `ns`, `id`, `text`, `cwd`, `from`) → `StageResponse` (`host`, `active_ns`, `displays`, `terminals`, `staged`, `closed`, `reason`, `error`) | `stage [--list\|--close] [--host H]` | yes |
-| `index` | the index's own JSON, `agent_index::remote::Ask` (`query`, `queries`, `kind`, `project`, `limit`, `corpus`, `lexical`, `rerank`, `caller_project`, `who`, `host`) → `Answer` (`indexed`: false from a host with no index; `result`: the search's answer, each file hit with its `blob`; `projects`: each hit's project's `path`, `root`, `root_path`, `rel`, `branch`, `head`, `synced_at`, `synced_commit`; `left_out`, `cut`, `hint`, `miss`), cut to `MAX_INDEX_REPLY` (512 KB) by hits, never the provenance | `index search` on a host with no index, or `--host` | yes |
+| `index` | the index's own JSON, `agent_index::remote::Ask` → `Answer` (cut to `MAX_INDEX_REPLY` = 512 KB) | `index search`/`show`/`tree`/`related` | yes |
+| `tasks` | `TaskRequest` (`schema: 3`, `action`) → `TaskResponse` (tasks, reports/friction, outbox apply, artifacts, installs) | `task`, `friction` | yes |
+| `practice` | `PracticeRequest` (`status` / snapshot pull) → `PracticeResponse` | `practice sync`/`status` | yes |
+| `stream` | credit-windowed bidirectional byte streams (`termd/<ns>`, `transcript/<agent>`) | `attach name@host`, `transcript --follow` | yes |
 
 `rpc::tests::test_all_ops_matches_rpc_ops` (`crates/agent-bus/src/rpc.rs`)
-keeps `ALL_OPS` and the server's op table in step. `logs`, `transcript`, `resume`, `cleanup`,
-`fleet`, and `template` run logic outside `agent-service` (`logs::serve_logs`,
-`transcript::serve_transcript`, `resume::resume_agent`, `cleanup::serve_cleanup`, `fleet::local_host`, and
-`template::serve_template` in
-`crates/agent/src/cli/`, backed by `agent_fleet::fleet` and
-`agent_fleet::template_op`), so `RpcHandler` takes them as
-`agent_service::RpcExtras` (`crates/agent-service/src/service/rpc.rs`).
+keeps `ALL_OPS` and the server's op table in step. `logs`, `transcript`,
+`resume`, `cleanup`, `fleet`, `manage`, `roster`, `practice`, `revive`, and
+`restart` run logic outside `agent-service` (`crates/agent/src/cli/`, backed by
+`agent_fleet::fleet` and `agent_fleet::snapshot`), so `RpcHandler` takes them
+as `agent_service::RpcExtras` (`crates/agent-service/src/service/rpc.rs`).
 `agent bus run` serves `cli::remote_ops::bus_handler`
-(`crates/agent/src/cli/remote_ops.rs`), which populates all four extras.
-A handler without an extra entry refuses that op.
+(`crates/agent/src/cli/remote_ops.rs`), which populates them. A handler without
+an extra entry refuses that op.
 
 `logs` replies with what `agent logs` prints on the serving host, built as
 chunks (`LogsChunk`: an event, or with `--full` its lines; a JSON line; a
@@ -2677,7 +2592,7 @@ host's own. The client waits up to `DELIVER_TIMEOUT` (30s): typing into
 Claude waits for each message to be taken in.
 
 `resume` runs the serving host's own `resume_agent`, so a refusal is that
-host's resume's (adopted, not claude or agy, no session, not ended), and
+host's resume's (not claude or agy, no session, not ended), and
 an agent not found is not found there. `resumed_by` is the caller as
 `name@host` (a bare name is refused as malformed); it grants nothing, since
 any caller may resume any agent. As for `spawn`, the caller refuses `--skip-permissions`
@@ -2688,18 +2603,15 @@ another host with its permission checks bypassed. The client waits up to
 remote side runs the same service code as a local call (`send` holds a
 message for a busy Claude agent and refuses to type into dialogs;
 `respond_permission` still checks the screen), and the CLI
-adds the `[from ...]` prefix before the request leaves. For `spawn`, the
-caller reads `--brief` from its own store and sends the content
-(`task_content`); `task_file` and `cwd` are paths on the remote host, `cwd`
+adds the `[from ...]` prefix before the request leaves. For `spawn`,
+`task_file` and `cwd` are paths on the remote host, `cwd`
 absolute (empty: the home directory of the user the bus runs as), and a relative
 `task_file` is relative to `cwd`. The caller refuses `--resume`,
 `--attach`, `--backend-config`, `--skip-permissions` and
 `--trust-workspace` for a remote spawn before sending; `SpawnRequest` has
 no field for `--skip-permissions`, `--trust-workspace` or `--resume`, so a
 peer can't ask for them either. `model` is checked against
-`agent_service::validate_model` on both sides and shell-quoted on the launch line;
-a host that predates it ignores it and replies with no `model`, and the
-caller says the agent runs on its CLI's default. (Confirming a trust prompt is saved in the
+`agent_service::validate_model` on both sides and shell-quoted on the launch line. (Confirming a trust prompt is saved in the
 host user's CLI config and would outlast the agent.) So `cwd` must be a
 directory the CLI already trusts there, or a person there confirms the
 prompt. A `spawned_by` naming the serving host itself (in any case) is
@@ -2710,11 +2622,11 @@ routes `name@host`: a bare name or `name@<this host>` stays local and needs
 no bus.
 
 Host names match ignoring case, but subjects don't: a request to
-`rmux/mac-studio/rpc/list` reaches no bus when the host is `Mac-Studio`.
+`rmux/mac-studio/rpc/fleet` reaches no bus when the host is `Mac-Studio`.
 So the CLI spells a host as the bus does before it builds a subject
 (`canonical_host`): this host's name, or a trusted peer's (`bus/peers/`),
-whichever matches ignoring case; `name@host`, `list --host`, `spawn
---host`, `wait` and `manage view --hosts` all go through it. A hub trusts every
+whichever matches ignoring case; `name@host`, `fleet --host`, `spawn
+--host`, and `wait` all go through it. A hub trusts every
 peer, so it knows every spelling; a leaf trusts only the hub, and reaches
 other leaves by the exact name it is given. A request no bus answers fails
 with `agent_bus::NoRespondersError`, to which the CLI adds the hosts it knows.
@@ -2741,11 +2653,11 @@ validates `control.sock`'s path length up front alongside `bus.sock` and
 - **Wire contract (`crates/agent-wire/src/control.rs`):**
   - `hello` → `ControlHelloData { local_host, bus_instance, host_ver, stream_socket, capabilities }` (`["rpc", "events", "focus", "transcript", "view", "manage_ops", "events_unsubscribe", "transcript_tail", "transcript_session"]`), with envelope `(bus_instance, host_ver)` stamped.
   - `rpc { target, rpc, payload }` → rejects `OP_STREAM` (which uses `stream.sock`).
-    - **Local-only control ops (`LOCAL_ONLY_OPS`: `view`, `manage_backup`, `manage_prune`, `manage_track`, `manage_untrack`, `friction_resolve`):** strictly local to `control.sock` — never registered in `agent_bus::ALL_OPS`, `RPC_OPS`, `RpcServer` queryables, or Zenoh peer ACLs. Rejected immediately if `target` is `"all"`, `"tasks"`, or any remote host; when `target` is `""` or `own_host`, acquires one slot from `RpcServer`'s single shared `MAX_LOCAL_IN_FLIGHT` (32) local budget (`RpcServer::acquire_local_slot`, drained on `RpcServer::stop()`), runs with `catch_unwind` isolation and `conn_ctx`/`stop_ctx` cancellation, and stamps pre-read `(bus_instance, host_ver)` on the envelope. Because `control.sock` authenticates by peer UID (mode `0600` in a `0700` dir), any same-user local process can call it and mutations are recorded as the person (`"user"` / `"a person"`): this follows rmuxai's goodwill model of host-level vouching and is a deliberate local escape hatch rather than per-process identity isolation. `view` takes `ManageViewRequest` (flattened `ManageRequest` with CLI defaults `history: 200`, `stale_days: 14`, plus `hosts` capped at `64` and `local`) and calls the shared `cli/manage.rs::assemble_view` (the same function `agent manage view` calls), building the local `HostView` through `RpcServer::dispatch_local_with_slot(OP_MANAGE)` (reusing the event-invalidated reply cache without consuming a second slot) and borrowing `serve_bus`'s live `nc` (never closing it, zero `bus.sock` reconnects) with a bounded 8-worker pool for peers (`retain_slices` applied), merged fleet tasks across `serves/tasks` hosts, and `tasks_error`/`decisions_error` (pre-v3 or empty `view` payloads default to schema 0 and hit the view gate). When omitted (`0`), the `view` op defaults `sessions` to `DEFAULT_VIEW_SESSIONS` (`200`) and `usage_budget_ms` to `DEFAULT_VIEW_USAGE_BUDGET_MS` (`2000`) so replies stay well within `control.sock`'s 16 MiB frame ceiling and cannot stall shutdown (CLI `agent manage view` keeps its own unbounded local defaults); replies still exceeding 16 MiB fail with guidance to narrow `only`, `sessions`, or `history`. `manage_backup`, `manage_prune`, `manage_track`, and `manage_untrack` reuse the shared `cli/manage.rs::exec_*` implementations (`manage_backup` and `manage_prune` open a dedicated SQLite connection wired to `sqlite3_interrupt` on cancellation so `VACUUM INTO` / `VACUUM` never stalls the bus's main store connection; `manage_prune` and `manage_untrack` require explicit `dry_run` on the wire), call `RpcServer::invalidate_manage_cache()` on non-dry-run mutations, and publish `ChangedEvent` (`data` / `sessions`) directly on `nc` via `publish_changed_on` so `HostVersionFunnel` bumps `host_ver` and notifies subscribers. Legacy `friction_resolve` refuses immediately with the moved-to-hub-task-store message.
+    - **Local-only control ops (`LOCAL_ONLY_OPS`: `view`, `manage_backup`, `manage_prune`, `manage_track`, `manage_untrack`, `outbox_appended`):** strictly local to `control.sock` — never registered in `agent_bus::ALL_OPS`, `RPC_OPS`, `RpcServer` queryables, or Zenoh peer ACLs. Rejected immediately if `target` is `"all"`, `"tasks"`, or any remote host; when `target` is `""` or `own_host`, acquires one slot from `RpcServer`'s single shared `MAX_LOCAL_IN_FLIGHT` (32) local budget (`RpcServer::acquire_local_slot`, drained on `RpcServer::stop()`), runs with `catch_unwind` isolation and `conn_ctx`/`stop_ctx` cancellation, and stamps pre-read `(bus_instance, host_ver)` on the envelope. Because `control.sock` authenticates by peer UID (mode `0600` in a `0700` dir), any same-user local process can call it and mutations are recorded as the person (`"user"` / `"a person"`): this follows rmuxai's goodwill model of host-level vouching and is a deliberate local escape hatch rather than per-process identity isolation. `view` takes `ManageViewRequest` (flattened `ManageRequest` with defaults `history: 200`, `stale_days: 14`, plus `hosts` capped at `64` and `local`) and calls `cli/manage.rs::assemble_view`, building the local `HostView` through `RpcServer::dispatch_local_with_slot(OP_MANAGE)` (reusing the event-invalidated reply cache without consuming a second slot) and borrowing `serve_bus`'s live `nc` (never closing it, zero `bus.sock` reconnects) with a bounded 8-worker pool for peers (`retain_slices` applied), merged fleet tasks across `serves/tasks` hosts, and `tasks_error`. When omitted (`0`), the `view` op defaults `sessions` to `DEFAULT_VIEW_SESSIONS` (`200`) and `usage_budget_ms` to `DEFAULT_VIEW_USAGE_BUDGET_MS` (`2000`) so replies stay well within `control.sock`'s 16 MiB frame ceiling and cannot stall shutdown; replies still exceeding 16 MiB fail with guidance to narrow `only`, `sessions`, or `history`. `manage_backup`, `manage_prune`, `manage_track`, and `manage_untrack` run the `cli/manage.rs::exec_*` implementations (`manage_backup` and `manage_prune` open a dedicated SQLite connection wired to `sqlite3_interrupt` on cancellation so `VACUUM INTO` / `VACUUM` never stalls the bus's main store connection; `manage_prune` and `manage_untrack` require explicit `dry_run` on the wire), call `RpcServer::invalidate_manage_cache()` on non-dry-run mutations, and publish `ChangedEvent` (`data` / `sessions`) directly on `nc` via `publish_changed_on` so `HostVersionFunnel` bumps `host_ver` and notifies subscribers.
     - Local (`target == ""` or `canonical_host == own_host`) dispatches in-process via `RpcServer::dispatch_local` reusing `ReplyCache`, `serve_one`, and `vouch` as `Caller::verified(own_host)` because `control.sock` peers are UID-verified local clients (zero `bus.sock` reconnects), under its own `MAX_LOCAL_IN_FLIGHT` (32) budget separate from remote `MAX_IN_FLIGHT` (32) so local load cannot starve remote peers, and stamps envelope `(bus_instance, host_ver)`.
     - Remote (`target == "<peer>"`) routes through `serve_bus`'s live `nc` via `RpcClient::call_raw` (honoring op-specific timeouts and sanitizing JSON strings/keys + nested `tool_input` via `clean_json`), leaving envelope `bus_instance`/`host_ver` unstamped (each host body carries its own stamp where the op has one).
     - `target == "tasks"` accepts only `OP_TASKS` (`tasks`), resolves the active store via `task_store_hosts` (and `resolve_task_store_for_id` when multiple stores exist and the payload carries an ID), and dispatches locally or remotely as resolved.
-    - `target == "all"` accepts only read-only ops (`manage`, `fleet`, `list`, `status`, `roster`, `state`, `logs`, `capture`, `index`), refusing all other ops clearly. It fans out with bounded parallelism (at most 8 remote workers per call) across `own_host` (in-process with an op-matched deadline: `FLEET_TIMEOUT` for `fleet`/`roster`, `DEFAULT_RPC_TIMEOUT` otherwise) and the deduplicated union of trusted and currently alive peers, returning a host-keyed `ControlHostResult` map preserving per-host errors with an unstamped envelope.
+    - `target == "all"` accepts only read-only ops (`manage`, `fleet`, `status`, `roster`, `state`, `logs`, `capture`, `index`), refusing all other ops clearly. It fans out with bounded parallelism (at most 8 remote workers per call) across `own_host` (in-process with an op-matched deadline: `FLEET_TIMEOUT` for `fleet`/`roster`, `DEFAULT_RPC_TIMEOUT` otherwise) and the deduplicated union of trusted and currently alive peers, returning a host-keyed `ControlHostResult` map preserving per-host errors with an unstamped envelope.
   - `events_subscribe { hosts }` → registers on a single shared `LocalEventsHub` (listening on `HostVersionFunnel::fanout()` strictly after `on_bump` invalidates the manage cache and `host_ver` advances; decode failures also emit `Connected(dropped)`) and on one shared remote-event + liveliness subscription on `nc` that excludes own-host `Put` subjects (encoding each event once and sharing the serialized line across matching subscribers; unexpected remote subscription failure is logged, emits `Connected(dropped)`, and degrades `agent bus status`). Own-host `ControlEvent` frames carry post-bump `(bus_instance, host_ver)`; remote and liveliness frames omit them. Each connection enforces a bounded outbound event queue (default 256 KiB, which also caps single event size): on overflow, it drops event guards and queued unsent events, keeps only the unwritten tail of any partially-written frame plus `ControlClosingEvent { ev: "closing", reason: "slow_subscriber", limit_bytes, message }`, and stays in the `poll` loop on `POLLOUT` and shutdown (zero timers, bounded memory) so a client that resumes reading sees whole NDJSON lines followed by the closing notice and EOF. Re-subscribing never clears a latched overflow.
   - `events_unsubscribe` → detaches the connection's `LocalEventsHub` and remote-event subscriptions, drops queued unsent event frames (preserving any partially-written frame and non-event replies, and never clearing a latched `slow_overflow`), and stamps `(bus_instance, host_ver)` on the OK reply while keeping the socket open and owned focus records intact. Idempotent when already unsubscribed; a subsequent `events_subscribe` re-subscribes cleanly on the same connection.
   - `focus_set` / `focus_clear` → writes `host_state["focus/<client>"]` (carrying an internal `control_owner` marker in SQLite only, never on the wire), publishes `rmux/<host>/focus/<client>`, and tracks `client -> owner_conn_id` under a single mutex. On connection EOF, `control.sock` atomically clears only rows still owned by that connection (preserving reclaims by newer connections and out-of-band CLI `agent focus --client` / `agent cleanup` writes); on startup, `control.sock` clears and publishes stale control-owned rows left by a prior crashed bus instance while leaving CLI-written rows untouched.
@@ -3114,7 +3026,7 @@ fails the command), JSON, fields only grow. The keys are in `crates/agent-bus/sr
 | `rmux/<host>/agent/<name>/status` | `StatusEvent` (above; also carries sanitized, length-bounded optional `session_id` and `transcript`; never `tool_input`, which is served redacted and capped via `OP_MANAGE`) | every recorded report |
 | `rmux/<host>/agent/<name>/lifecycle` | `{host, agent, change: "spawned"\|"removed", reason?, at}` | the service, after the store commits an agent's spawned or removed event: spawn, a failed spawn's removal, cleanup; a resume or revive closes the run and opens the next, so it publishes removed then spawned |
 | `rmux/<host>/session` | `{host, harness: "claude", session_id, event, status, agent?, at}` | the global Claude hook (`handle_claude_hook`), when it records a session's report for SessionStart, UserPromptSubmit, Stop, SessionEnd or Notification; `status` as the report records it, `agent` when an agent owns the session. A session no agent owns (a person's own) is published only while this host's bus serves `manage` to linked hosts (below) |
-| `rmux/<host>/changed` | `{host, what: "friction"\|"roster"\|"history"\|"tasks"\|"usage"\|"practice"\|"restart"\|"sessions"\|"data"\|"jobs"\|"state", id?, at}` | directly at each write site: `roster` (`cli/roster.rs`, `cli/dream*.rs`); `tasks` (`service/tasks.rs`, covering tasks, reports/friction, task config, outbox apply, and install-watcher status); `usage` (`agent bus announce usage`); `practice` (`practice publish`, `practice sync` / `PracticeWatcher`, `practice apply`, and turn-boundary restart apply); `restart` (`RestartController` phase transitions); `sessions` (`manage untrack`/`track`); `data` (`manage backup`/`prune`, `brief set`/`clear`, `run --promote`/`--unpromote`); `jobs` (`agent_fleet::run` create/end/gone, including lazy settle during `run --list`/`--show`, `task check --job`, and `OP_FLEET`); `state` (`cli/state.rs`, `cli/handoff.rs`, `spawn`/`revive`/`bus_restart` handoff state, `template_op`, `bus trust --renames`, `watcher` `fail_message`, and `held.rs` error rollbacks); and `history` from `cli/history.rs::record_command` at exit for mutating CLI commands (producing a second bump after the write-site event) plus `serve_cleanup` and `bus_stream` inside `agent bus run` (`friction` remains recognized as a wire constant for compat) |
+| `rmux/<host>/changed` | `{host, what: "friction"\|"roster"\|"history"\|"tasks"\|"usage"\|"practice"\|"restart"\|"sessions"\|"data"\|"jobs"\|"state", id?, at}` | directly at each write site: `roster` (`cli/roster.rs`, `cli/dream*.rs`); `tasks` (`service/tasks.rs`, covering tasks, reports/friction, task config, outbox apply, and install-watcher status); `usage` (`agent bus announce usage`); `practice` (`practice publish`, `practice sync` / `PracticeWatcher`, `practice apply`, and turn-boundary restart apply); `restart` (`RestartController` phase transitions); `sessions` (`manage_untrack`/`manage_track`); `data` (`manage_backup`/`manage_prune`, `run --promote`/`--unpromote`); `jobs` (`agent_fleet::run` create/end/gone, including lazy settle during `run --list`/`--show`, `task check --job`, and `OP_FLEET`); `state` (`cli/state.rs`, `spawn`/`revive`/`bus_restart` handoff state, `bus trust --renames`, and `held.rs` error rollbacks); and `history` from `cli/history.rs::record_command` at exit for mutating CLI commands (producing a second bump after the write-site event) plus `serve_cleanup` and `bus_stream` inside `agent bus run` |
 | `rmux/<host>/message` | `MessageLine` (`{type?: "message", id?, msg, origin?, from, to, at?, state?, via?, preview?}`; empty strings, zero `id`, and zero `at` are omitted on the wire) | the service, on every message step (`typed`, `held`, `delivered`, `unsent`) recorded on the destination host |
 | `rmux/<host>/alive` | a liveliness token, no payload | `agent bus run`, for as long as it runs |
 | `rmux/<host>/serves/<what>` | a liveliness token | a host advertising what it serves: `index` (when configured for pg and `index` is in `--remote-ops`) and `tasks` (when the task store role is on and `tasks` is in `--remote-ops`, declared alongside the `tasks` RPC queryable) |
@@ -3123,7 +3035,7 @@ fails the command), JSON, fields only grow. The keys are in `crates/agent-bus/sr
 command path is in `READS`, `WRITES` or `DEPENDS`, or is a group that only prints its help (a
 read). `DEPENDS` decides by flags and arguments (`run_reads`): `focus` bare, with `--host`,
 `--follow` or `--json` reads, with a name, `--terminal` or `--clear` writes; `stage --list`,
-`run --list|--show`, `roster pick` without `--save`, `hooks|bus service|dream schedule
+`run --list|--show`, `hooks|bus service|dream schedule
 status`, `bus ssh <host>`, and `dream config` bare or `get` read. `--help`
 always reads. A test walks `testdata/help/paths.txt` and fails on a command that isn't
 classified, so a new one has to choose; every `DREAM_READ_COMMANDS` entry is a read. Commands
@@ -3239,9 +3151,8 @@ treated like SSH:
   linked peer run commands there as the bus's user, as `keys` does: with `send`
   and `respond` (which also types an agent's held messages, `agent deliver
   name@host`) a peer can spawn a Claude agent and approve its Bash prompts, or
-  spawn aider and send it `/run ...`. A host that shouldn't allow that narrows
-  its `--remote-ops`, and `template` with a local `templates.json` still allows
-  pre-approved cross-host starts there. Peers can't publish events (status, lifecycle,
+  spawn a shell agent and send it commands. A host that shouldn't allow that narrows
+  its `--remote-ops`. Peers can't publish events (status, lifecycle,
   focus, messages, sessions, store changes) as another host, hold another host's liveliness
   tokens, serve or catch another host's calls, answer in its place, or call as another
   host: a reply travels back on its query's own path, and every call names its caller's
@@ -3420,25 +3331,24 @@ and one still running 5s after that is an error.
 One SQLite database, `.rmuxai/rmuxai.db`, through `rusqlite` with bundled
 SQLite (`crates/agent-store/src/sqlite.rs`). Each `Store` holds one
 `Connection` behind a `Mutex`; concurrent processes (`agent` commands, hooks,
-`agent bus run`, `agent watch`) coordinate through SQLite's file locks and WAL.
+`agent bus run`) coordinate through SQLite's file locks and WAL.
 
 ### Schema
 
 | Table | Columns | Notes |
 |---|---|---|
-| `agents` | `name` PK, `session_name`, `backend`, `task_file`, `log_file`, `created_at`, `spawned_by`, `cwd`, `adopted`, `namespace` | one row per live agent (`namespace` empty means `"agents"` for pre-column rows) |
+| `agents` | `name` PK, `session_name`, `backend`, `task_file`, `log_file`, `created_at`, `spawned_by`, `cwd`, `namespace` | one row per live agent (`namespace` empty means `"agents"` for pre-column rows) |
 | `runs` | `id`, `name`, `parent`, `backend`, `session`, `cwd`, `created_at`, `ended_at`, `status`, `transcript`, `end_reason` | one per spawn; cleanup sets `ended_at` and the last status, transcript and end reason; indexed on `(name, id)` |
-| `agent_events` | `id`, `at`, `kind`, `agent`, `run`, `status`, `event`, `detail`, `tool`, `tool_input`, `session_id`, `transcript`, `end_reason` | `spawned`/`status`/`removed`/`message`, for `fleet` and `manage view`; the newest 20000 are kept |
+| `agent_events` | `id`, `at`, `kind`, `agent`, `run`, `status`, `event`, `detail`, `tool`, `tool_input`, `session_id`, `transcript`, `end_reason` | `spawned`/`status`/`removed`/`message`, for `fleet` and `OP_MANAGE`; the newest 20000 are kept |
 | `session_reports` | `session_id` PK, `harness`, `status`, `end_reason`, `event`, `detail`, `transcript`, `at` | the global hook's last report for every Claude session it heard (a subagent's under `agent-<id>`), for `agent sessions`; a write older than the stored one is dropped; never pruned |
-| `messages` | `id`, `sender_id`, `receiver_id`, `content`, `status`, `created_at` | held and queued messages: `pending`/`delivered`/`failed`, and `handover` for a long message typed as a short line whose `UserPromptSubmit` hook hands it over; indexed on `(receiver_id, status)`; claimed with `UPDATE ... WHERE status = 'pending'` (or `'handover'`, by id and receiver) |
-| `tasks` | `name` PK, `content`, `source_file`, `created_at` | independent of agents |
+| `messages` | `id`, `sender_id`, `receiver_id`, `content`, `status`, `created_at`, `urgency`, `topic`, `superseded_by`, `delivered_at`, `delivery_via`, `delivery_batch` | held and queued messages: `pending`/`delivered`/`superseded`/`failed`, and `handover` for a long message typed as a short line whose `UserPromptSubmit` hook hands it over; indexed on `(receiver_id, status)` |
 | `state` | `agent_name`, `key`, `value`, `updated_at`; PK `(agent_name, key)` | FK to `agents` with `ON DELETE CASCADE`: state needs an agent record |
-| `command_log` | `id`, `started_at`, `duration_ms`, `host`, `agent`, `parent`, `cwd`, `args` (JSON), `exit_code`, `error`, `build` | `agent history`; indexed on `(agent, id)` |
+| `command_log` | `id`, `started_at`, `duration_ms`, `host`, `agent`, `parent`, `cwd`, `args` (JSON), `exit_code`, `error`, `build` | command audit log (recorded by `cli/history.rs::record_command`, read by `friction` failed-command auto-attach and `OP_MANAGE`); indexed on `(agent, id)` |
 | `task_items`, `task_links`, `task_refs`, `task_deps`, `task_notes`, `task_artifacts`, `task_installs`, `task_applied`, `task_meta` | unified fleet work items (`kind = task\|report`), links (`resolves`\|`duplicate`), revision refs, deps, audit/vote notes, artifacts, installs, outbox idempotency log (`applied_by_host`), and store metadata (`schema_version = '3'`, `land_scan:<source>`, `land_url:<source>`) | hub task store (`crates/agent-store/src/task_items.rs`, `docs/TASKS.md` §2) |
 | `task_outbox`, `task_outbox_acks` | `seq`, `idem_key`, `action`, `created_by`, `created_at`, `requeue_of`; acks `seq`, `outcome`, `item_id`, `detail`, `at` | per-host local outbox queue for offline report creates, votes, and note-only appends (`crates/agent-store/src/task_outbox.rs`) |
 | `jobs` | `id`, `script`, `path`, `sha256`, `content`, `started_by`, `host`, `cwd`, `args` (JSON), `unit`, `memory_high`, `memory_max`, `memory_swap_max`, `note`, `started_at`, `ended_at`, `exit_code`, `pid`, `pid_start` | `agent run` job records (`crates/agent-store/src/jobs.rs`); `ended_at` is `''` and `exit_code` `NULL` while running |
 | `scripts` | `name` PK, `sha256`, `source`, `promoted_by`, `promoted_at` | scripts promoted to `<data dir>/scripts/<name>` by `agent run --promote` |
-| `untracked_sessions` | `harness`, `session_id` (PK together), `path`, `title`, `by`, `at` | sessions a person told `agent manage` to stop tracking; the transcripts are untouched |
+| `untracked_sessions` | `harness`, `session_id` (PK together), `path`, `title`, `by`, `at` | sessions hidden from `OP_MANAGE` views (`manage_untrack`); the transcripts are untouched |
 | `session_usage` | `path` PK, `size`, `scan` (JSON), `at` | each transcript's token count and where the count stopped (`agent_transcript::usage::Scan`); a cache, rebuilt from the transcript when missing |
 | `host_state` | `key` PK, `value`, `updated_at` | host-scoped key-value entries (`crates/agent-store/src/host_state.rs`): `focus` (`FocusEvent` JSON) and `run.protect_termd` |
 
@@ -3499,13 +3409,10 @@ original via a `task_links (kind = duplicate)` edge; votes are stored as
 command from the command log within 15 minutes (`error_signature`). `add`
 refuses a summary similar to an open report's (word overlap,
 `crates/agent/src/cli/friction_similar.rs`), lists the matches, and exits 3;
-`--new` files anyway. Pre-v3 numeric IDs (`150`, `13@workstation`) resolve
-through `legacy_ref`. When the hub task store is unreachable, `friction add`
+`--new` files anyway. When the hub task store is unreachable, `friction add`
 and `friction +1` (without `--if-version`) queue in the local `task_outbox`
 table and `OutboxWatcher` delivers them once the hub is back. Resolved entries,
-via `friction export`, are the tool's changelog. Legacy `OP_FRICTION` and
-`OP_FRICTION_RESOLVE` RPCs refuse with a pointer to upgrade and run `agent
-friction list`.
+via `friction export`, are the tool's changelog.
 
 ## CLI conventions
 
@@ -3526,11 +3433,11 @@ Shared by every command (`crates/agent/src/cli/mod.rs`, `command.rs`,
   backend `Registry` (including `--backend-config`) for every command except
   `help` and `version`; `store()`, `termd()`, `service()`, `bus_connect()`, and
   `bus_publisher()` open lazily on first call, so commands that need no store
-  (`help`, `version`, `statuses`) create no `.rmuxai/` directory.
+  (`help`, `version`) create no `.rmuxai/` directory.
 - **stdout is the result, stderr the hint.** `Ctx::hint` prints at most one
   suggested next step per command, only after a real check showed it's
   needed; `-q` drops it. Commands whose stdout is a data stream (`events`,
-  `watch`) say what they're doing once with `Ctx::notice`.
+  `transcript --follow`) say what they're doing once with `Ctx::notice`.
 - **Errors say what failed, what was found, and what to try.** Unknown
   commands, subcommands, and flags get "did you mean" suggestions
   (`util::similar`: one edit per three letters, so a typo finds its command
@@ -3543,12 +3450,11 @@ Shared by every command (`crates/agent/src/cli/mod.rs`, `command.rs`,
   Commands return `ExitError` (`cli/exit.rs`) for non-1 codes instead of
   calling `process::exit`, so `execute_ctx` still records the run and flushes
   the bus publisher; `main.rs` exits with `exit::exit_code(&err)`.
-- **`--json`** (on `list`, `status`, `state get`/`list`, `brief get`/`list`,
-  `session list`, `bus status`, `logs`, `history`, `friction list`/`show`,
-  `run --list`/`--show`, `events`, `fleet`, `focus`, `manage view`, `template list`)
-  goes through `Ctx::print_json`: indented, with `&`, `<`, `>` unescaped.
-  Streams (`events --json`, `focus --follow --json`)
-  print one compact object per line instead.
+- **`--json`** (on `fleet`, `status`, `state get`/`list`, `bus status`, `logs`,
+  `sessions`, `friction list`/`show`, `task list`/`show`, `roster`, `config`,
+  `run --list`/`--show`, `events`, `focus`) goes through `Ctx::print_json`:
+  indented, with `&`, `<`, `>` unescaped. Streams (`events --json`,
+  `focus --follow --json`, `fleet --flat`) print one compact object per line instead.
 - **Help is grouped by task** (`commands!` in `cli/mod.rs`), and tested:
   `help_examples_parse` (`crates/agent/src/cli/commands_test.rs`) parses
   every example line in every command's help and fails on an unknown command or
@@ -3579,13 +3485,12 @@ skip when there is none.
     stand-ins for `claude`/`agy`, private `g3d-termd` namespace, and optional
     throwaway bus run by the installed `agent-busd`), subprocess E2E (`tests/binary.rs`, `tests/e2e_*.rs`),
     and help/usage fixtures (`tests/help_fixtures.rs`).
-  - `agent-service`: `AgentService` spawn, adopt, resume, revive, send,
+  - `agent-service`: `AgentService` spawn, resume, revive, send,
     handover, submit checks, held delivery, dialog/trust/permission handling,
-    RPC ops (`tests/service/`), and `watcher` (`tests/watcher.rs`).
+    `allowcmd` confinement (`tests/allowcmd_test.rs`), and RPC ops (`tests/service/`).
   - `agent-fleet`: fleet view and thresholds (`tests/fleet_view_test.rs`),
-    templates and handoff staleness (`tests/fleet_lib_test.rs`), `run` scopes
-    and script promotion (`tests/run_test.rs`), and `skill` installation
-    (`tests/skill_test.rs`).
+    handoff staleness (`tests/fleet_lib_test.rs`), and `run` scopes and script
+    promotion (`tests/run_test.rs`).
   - `agent-bus`: real `agent-busd` hubs and leaves (the workspace build) on
     ephemeral loopback ports, trust and the public-CA refusal, the access-control
     list against a hostile trusted leaf, RPC across links, status and focus
@@ -3594,7 +3499,7 @@ skip when there is none.
     linking (`crates/agent-busd/tests/`).
   - `agent-backend`, `agent-transcript` (against fixtures in
     `crates/agent-transcript/testdata/`), `agent-discovery`,
-    `agent-claudereg`, `agent-allowcmd`, `agent-termd`, `agent-store`, and
+    `agent-claudereg`, `agent-termd`, `agent-store`, and
     `agent-base`.
 - **`g3d-termd`** is used by `agent-termd`, `agent-service`, and CLI tests that
   open terminals (`require_termd!()` skips when `g3d-termd` isn't installed).
@@ -3627,10 +3532,8 @@ skip when there is none.
 
 - Replies over the bus are unsigned (see the security model).
 - One hub per bus network; the hub is trusted and can forge events.
-- `state`, `queue`, and `revive` are per host and not served over the bus:
-  `state get name@host` and `revive name@host` are refused (use `resume
-  name@host` or run `revive` on that host), and `queue` refuses other hosts in
-  favor of `send`.
+- `state set` and `state clear` are per host and refuse `name@host` (`state get`
+  and `state list` work over the bus).
 - A coordinator not spawned by `agent` has no agent record, so it can't
   `state set` (the state table's foreign key).
 - A reused parent name inherits the old parent's helpers (`spawned_by` is a
@@ -3648,9 +3551,10 @@ skip when there is none.
 - If `agy` has not flushed its closing `PLANNER_RESPONSE` transcript line
   within 200ms of firing `Stop`, `_result` for that turn stays empty; `agent
   logs` still reads it once flushed.
-- An `agy` CLI started by hand in an existing agent pane and adopted by `agent
-  revive` runs without spawn-wired hooks until restarted through `agent`: its
-  status comes from screen scraping and messages are typed rather than held.
+- An `agy` CLI started by hand in an existing agent pane and taken over by
+  `agent restart` / `OP_REVIVE` runs without spawn-wired hooks until restarted
+  through `agent`: its status comes from screen scraping and messages are typed
+  rather than held.
 - On Linux systems where `systemd-oomd` monitors the root-owned user slice
   rather than user-owned cgroups, `ManagedOOMPreference=avoid` on user
   `g3d-termd` units is not honoured by `oomd` (`agent run` notes this once; the
@@ -3691,20 +3595,19 @@ skip when there is none.
 - On macOS, starting a `g3d-termd`-hosted leaf bus that dials a hub using an
   `agent-busd` built without the embedded `Info.plist` currently prints
   the Local Network warning from both `agent_bus::daemon` and `cli::bus_macos`.
-- `agent capture` reads managed agents only, not raw sessions.
-- `approve`/`deny` can still hit a prompt answered in the milliseconds
-  between the screen check and the keypress.
+- `agent logs --screen` reads managed agents only, not raw sessions.
+- `agent respond` can still hit a prompt answered in the milliseconds between
+  the screen check and the keypress.
 - Two data dirs on one machine can't both `bus start` in one `g3d-termd`
   namespace: they share the `rmux-bus` session name.
-- An old binary writing into a store that has `agent_events` (a downgrade)
-  records no events.
 - `runs`, `session_reports` (one row per Claude session and subagent the
-  global hook heard) and `jobs` are pruned only by `agent manage prune`, which
-  a person runs; nothing prunes them on its own.
-- No harness records its model's context window, so `agent manage` reports
+  global hook heard) and `jobs` are pruned only by `manage_prune` over
+  `control.sock`; nothing prunes them on its own.
+- No harness records its model's context window, so `OP_MANAGE` reports
   context as a token count, not a share of the window.
-- `agent manage`'s actions are local: op `manage` is read-only, so untracking,
-  backing up and pruning another host's data means running the command there.
+- `OP_MANAGE` is read-only: untracking, backing up, and pruning run locally via
+  `control.sock` (`manage_untrack`, `manage_track`, `manage_backup`,
+  `manage_prune`).
 - Claude Code's session registry and hook payloads are its internal files,
   not a contract. A registry entry with a kind or status rmuxai doesn't
   know reads as `unknown` for that session until `agent-claudereg` learns it;
@@ -3725,7 +3628,7 @@ skip when there is none.
   Claude CLI that started before the install, or with the hooks removed,
   reports nothing and holds no messages until it is restarted; native
   status and pane adoption still see it.
-- Pane adoption happens in a status check (`status`, `list`, `wait`, a
+- Pane adoption happens in a status check (`status`, `fleet`, `wait`, a
   `send`); `sessions` shows the new session only after one.
 - The open friction entries: `agent friction list`.
 
@@ -3757,8 +3660,9 @@ history: commit `0c2eab5` is the last with `legacy/`. What stays from the Go is 
 schema, the bus's subjects and payloads, and the Go-style JSON, time and path
 encoding in `agent_base::gostd`, which is what is on disk and on the wire.
 
-- [`docs/FLEET.md`](FLEET.md): design of `fleet`, `focus`, `template`, `run`,
-  `skill`, `revive`, session naming at launch, and `_result` for agy.
+- [`docs/FLEET.md`](FLEET.md): design of `fleet`, `focus`, `run`, shared
+  skill/briefing, `revive`/`restart`, session naming at launch, and `_result`
+  for agy.
 - [`docs/DEVELOPMENT.md`](DEVELOPMENT.md): pre-commit checks, parallel
   worktree worker setup, rolling fleet installs, and public-repo hygiene.
 - [`docs/SURVEY.md`](SURVEY.md): comparison with native CLI orchestration,

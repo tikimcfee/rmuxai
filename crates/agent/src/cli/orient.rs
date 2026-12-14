@@ -1,17 +1,15 @@
 //! `agent` with no arguments: a short orientation (Go: internal/cli/orient.go).
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use agent_bus::AgentInfo;
 use agent_service::AGENT_STATUS_UNKNOWN;
 use agent_store::Agent;
 
 use super::bus::{bus_set_up, query_bus};
 use super::cleanup::Teams;
-use super::list::team_order;
 use super::output::plural;
 use super::root::{Ctx, RootArgs};
-use super::watch::watcher_running;
 
 /// How many agents the orientation names (Go: orientMaxAgents).
 const ORIENT_MAX_AGENTS: usize = 8;
@@ -57,20 +55,9 @@ pub fn orient(ctx: &Ctx, me: &str) -> anyhow::Result<String> {
         }
     }
 
-    // The agents that matter to you: your helpers, or everyone, in the
-    // order agent list shows them.
-    let infos: Vec<AgentInfo> = agents
-        .iter()
-        .map(|a| AgentInfo {
-            name: a.name.clone(),
-            spawned_by: a.spawned_by.clone(),
-            ..Default::default()
-        })
-        .collect();
-    let mut shown: Vec<&Agent> = team_order(&infos)
-        .iter()
-        .filter_map(|a| t.agents.get(&a.name))
-        .collect();
+    // The agents that matter to you: your helpers, or everyone, in team order.
+    let ordered = team_order(&agents);
+    let mut shown: Vec<&Agent> = ordered.iter().collect();
     if !me.is_empty() {
         shown = t
             .helpers(me)
@@ -82,7 +69,7 @@ pub fn orient(ctx: &Ctx, me: &str) -> anyhow::Result<String> {
         w += "Agents here: none yet.\n";
     } else if !me.is_empty() && shown.is_empty() {
         w += &format!(
-            "Your helpers: none ({} here: agent list).\n",
+            "Your helpers: none ({} here: agent fleet).\n",
             plural(agents.len(), "agent")
         );
     } else {
@@ -105,20 +92,17 @@ pub fn orient(ctx: &Ctx, me: &str) -> anyhow::Result<String> {
         && let Ok(pending) = ctx.store()?.get_pending_messages(me, 100)
         && !pending.is_empty()
     {
-        let mut line = format!(
-            "Queued for you: {}, delivered when you're idle",
-            plural(pending.len(), "message")
-        );
-        if svc.holds_messages_named(me) {
-            line = format!(
+        let line = if svc.holds_messages_named(me) {
+            format!(
                 "Held for you: {}, delivered when this turn ends",
                 plural(pending.len(), "message")
-            );
-        } else if let (running, true) = watcher_running(ctx)
-            && !running
-        {
-            line += ", but no watcher is running to deliver (agent watch)";
-        }
+            )
+        } else {
+            format!(
+                "Queued for you: {}, delivered when you're idle",
+                plural(pending.len(), "message")
+            )
+        };
         w += &format!("{line}.\n");
     }
 
@@ -137,7 +121,7 @@ fn agent_statuses(ctx: &Ctx, agents: &[&Agent]) -> anyhow::Result<String> {
     let mut parts = Vec::new();
     for (i, a) in agents.iter().enumerate() {
         if i == ORIENT_MAX_AGENTS {
-            parts.push(format!("and {} more (agent list)", agents.len() - i));
+            parts.push(format!("and {} more (agent fleet)", agents.len() - i));
             break;
         }
         let (mut status, mut held) = (AGENT_STATUS_UNKNOWN.to_string(), String::new());
@@ -174,4 +158,43 @@ fn bus_summary(ctx: &Ctx) -> String {
         s += "; this host is the hub";
     }
     s
+}
+
+/// Lists each agent's helpers right after it, transitively, and otherwise
+/// keeps the agents' order (Go: teamOrder).
+pub(crate) fn team_order(agents: &[Agent]) -> Vec<Agent> {
+    let listed: HashSet<&str> = agents.iter().map(|a| a.name.as_str()).collect();
+    let mut helpers: HashMap<&str, Vec<&Agent>> = HashMap::new();
+    for a in agents {
+        if listed.contains(a.spawned_by.as_str()) {
+            helpers.entry(a.spawned_by.as_str()).or_default().push(a);
+        }
+    }
+
+    fn place<'a>(
+        a: &'a Agent,
+        helpers: &HashMap<&str, Vec<&'a Agent>>,
+        placed: &mut HashSet<&'a str>,
+        out: &mut Vec<Agent>,
+    ) {
+        if !placed.insert(a.name.as_str()) {
+            return;
+        }
+        out.push(a.clone());
+        for h in helpers.get(a.name.as_str()).into_iter().flatten() {
+            place(h, helpers, placed, out);
+        }
+    }
+
+    let mut out = Vec::with_capacity(agents.len());
+    let mut placed = HashSet::new();
+    for a in agents {
+        if !listed.contains(a.spawned_by.as_str()) {
+            place(a, &helpers, &mut placed, &mut out);
+        }
+    }
+    for a in agents {
+        place(a, &helpers, &mut placed, &mut out);
+    }
+    out
 }

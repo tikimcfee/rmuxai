@@ -15,7 +15,7 @@ use crate::{
 };
 
 /// Known harness identifiers recognized in rule metadata.
-pub const KNOWN_HARNESSES: &[&str] = &["claude", "agy", "aider", "shell", "all"];
+pub const KNOWN_HARNESSES: &[&str] = &["claude", "agy", "shell", "all"];
 
 /// Top-level `practice.toml` manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

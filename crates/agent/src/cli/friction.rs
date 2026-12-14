@@ -24,8 +24,7 @@ use super::history::clip;
 use super::root::{self, Ctx};
 use super::task_outbox::{print_queued, queue_if_unreachable};
 use super::task_route::{
-    call_task_op, clean_inline_multiline, clean_line, is_store_unreachable, is_task_not_found,
-    local_verified_host,
+    call_task_op, clean_inline_multiline, clean_line, is_store_unreachable, local_verified_host,
 };
 
 #[path = "friction_similar.rs"]
@@ -57,11 +56,6 @@ pub const FRICTION_SIMILAR_EXIT_CODE: i32 = 3;
 /// How far back add and +1 look for the caller's failed command.
 const FRICTION_ATTACH_WINDOW: TimeDelta = TimeDelta::minutes(15);
 
-
-/// Exact refusal returned by legacy `OP_FRICTION` and `OP_FRICTION_RESOLVE`
-/// handlers in schema v3.
-pub use agent_bus::FRICTION_MOVED_REFUSAL;
-
 // `agent friction`
 
 pub const DOC: Doc = Doc {
@@ -84,14 +78,11 @@ command from the past 15 minutes; --no-command skips it. When the hub task
 store is unreachable, add and +1 (without --if-version) queue locally and
 drain when the hub is back ("agent task outbox").
 
-IDs are task report ids (like t301 or workstation-t301). Pre-v3 legacy
-numbers also resolve: 150 means friction:<this host>#150 and 13@laptop-2
-means friction:laptop-2#13."#,
+IDs are task report ids (like t301 or workstation-t301)."#,
     example: r#"  agent friction list
   agent friction add "wait --timeout doesn't say what status it last saw" --kind error
   agent friction +1 t301 "hit it again with --next"
   agent friction show t301
-  agent friction show 13@laptop-2
   agent friction resolve t301 --resolution "wait names the last status (abc1234)""#,
     args: ArgRule::Any,
     ..Doc::DEFAULT
@@ -111,100 +102,17 @@ pub fn def() -> Def {
     )
 }
 
-/// Parsed friction ID ready to send to the hub task store.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ParsedFrictionId {
-    /// ID string passed to `OP_TASKS` (e.g. `t301`, `hub-t301`,
-    /// `friction:workstation#150`, `friction:laptop-2#13`).
-    pub wire_id: String,
-    /// When the caller named a legacy friction number (`150`, `#150`,
-    /// `13@laptop-2`, or `friction:host#13`), holds `(host, number)` for the
-    /// exact schema-v3 not-found message.
-    pub legacy_friction: Option<(String, i64)>,
-}
-
-/// Parses a friction ID argument (`t301`, `hub-t301`, `150`, `#150`,
-/// `13@laptop-2`, `#13@laptop-2`, `friction:host#n`, `finding:host#n`) into
-/// the wire ID sent to `OP_TASKS`.
-///
-/// A bare number is always a legacy friction number on this host (never `tN`).
-pub(crate) fn parse_friction_id(ctx: &Ctx, arg: &str) -> anyhow::Result<ParsedFrictionId> {
-    let local_host = local_verified_host(ctx);
-    parse_friction_id_with_host(&ctx.cfg().bus_dir(), &local_host, arg)
-}
-
-pub(crate) fn parse_friction_id_with_host(
-    bus_dir: &str,
-    local_host: &str,
-    arg: &str,
-) -> anyhow::Result<ParsedFrictionId> {
+/// Parses a friction report ID argument (`t301` or `<host>-t301`) into the
+/// wire ID sent to `OP_TASKS`.
+pub(crate) fn parse_friction_id(arg: &str) -> anyhow::Result<String> {
     let raw = arg.trim();
-    if raw.is_empty() {
-        anyhow::bail!(
-            "{} isn't a friction id: pass a report id like t301 or a legacy number like 150 or 13@laptop-2 (agent friction list shows them)",
-            strconv::quote(arg)
-        );
-    }
-
-    if let Some(rest) = raw.strip_prefix("friction:") {
-        let legacy = rest.rsplit_once('#').and_then(|(h, n_str)| {
-            let n: i64 = n_str.parse().ok().filter(|n| *n >= 1)?;
-            validate_host(h).ok()?;
-            Some((h.to_string(), n))
-        });
-        return Ok(ParsedFrictionId {
-            wire_id: raw.to_string(),
-            legacy_friction: legacy,
-        });
-    }
-    if raw.starts_with("finding:") {
-        return Ok(ParsedFrictionId {
-            wire_id: raw.to_string(),
-            legacy_friction: None,
-        });
-    }
-
-    if let Some((num_part, host_part)) = raw.split_once('@') {
-        let n = parse_positive_friction_num(num_part).ok_or_else(|| {
-            anyhow::anyhow!(
-                "{} isn't a friction id: remote legacy ids look like 13@laptop-2 (agent friction list shows report ids)",
-                strconv::quote(arg)
-            )
-        })?;
-        validate_host(host_part)?;
-        let canon = agent_bus::canonical_host(bus_dir, local_host, host_part);
-        return Ok(ParsedFrictionId {
-            wire_id: format!("friction:{canon}#{n}"),
-            legacy_friction: Some((canon, n)),
-        });
-    }
-
-    if let Some(n) = parse_positive_friction_num(raw) {
-        return Ok(ParsedFrictionId {
-            wire_id: format!("friction:{local_host}#{n}"),
-            legacy_friction: Some((local_host.to_string(), n)),
-        });
-    }
-
     if is_short_task_id(raw) || agent_store::parse_task_id(raw).is_ok() {
-        return Ok(ParsedFrictionId {
-            wire_id: raw.to_string(),
-            legacy_friction: None,
-        });
+        return Ok(raw.to_string());
     }
-
     anyhow::bail!(
-        "{} isn't a friction id: pass a report id like t301 or a legacy number like 150 or 13@laptop-2 (agent friction list shows them)",
+        "{} isn't a friction id: pass a report id like t301 or hub-t301 (agent friction list shows them)",
         strconv::quote(arg)
     )
-}
-
-fn parse_positive_friction_num(s: &str) -> Option<i64> {
-    let s = s.strip_prefix('#').unwrap_or(s);
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    s.parse::<i64>().ok().filter(|n| *n >= 1)
 }
 
 pub(crate) use super::task_route::is_short_task_id;
@@ -226,23 +134,6 @@ pub(crate) fn display_report_id_for_host(full_id: &str, own_host: &str) -> Strin
         return format!("t{seq}");
     }
     full_id.to_string()
-}
-
-/// Replaces a store "task not found" error for a legacy friction ref with the
-/// exact schema-v3 message.
-pub(crate) fn translate_legacy_not_found(
-    parsed: &ParsedFrictionId,
-    err: anyhow::Error,
-) -> anyhow::Error {
-    if let Some((host, num)) = &parsed.legacy_friction {
-        let want = format!("task {:?} not found", parsed.wire_id.trim());
-        if is_task_not_found(&err, &parsed.wire_id) || format!("{err:#}").contains(&want) {
-            return anyhow::anyhow!(
-                "no friction #{num} from {host}; reports now have ids like t301 (agent friction list)"
-            );
-        }
-    }
-    err
 }
 
 /// Encodes optional friction `--kind` (when non-default) and `--practice`
@@ -347,7 +238,7 @@ When the hub task store is unreachable, add queues the report in this host's
 local outbox and exits 0; it is delivered automatically when the hub is back."#,
     example: r#"  agent friction add "send's help doesn't say the message is typed into the terminal" --kind help
   agent friction add "no way to wait for several agents at once" --kind missing --detail "..."
-  agent friction add "status says unknown for aider agents" --kind bug --detail-file notes.md --new"#,
+  agent friction add "status says unknown for shell agents" --kind bug --detail-file notes.md --new"#,
     args: ArgRule::Exact(1),
     exclusive: &[&["detail", "detail-file"]],
     ..Doc::DEFAULT
@@ -660,7 +551,7 @@ pub fn friction_vote_def() -> Def {
 }
 
 pub fn run_friction_vote(ctx: &Ctx, args: &FrictionVoteArgs) -> anyhow::Result<()> {
-    let parsed = parse_friction_id(ctx, &args.args[0])?;
+    let wire_id = parse_friction_id(&args.args[0])?;
     let attached = last_failed_command(ctx, args.no_command);
     let error_signature = match &attached {
         Some(c) => serde_json::to_string(c)?,
@@ -672,7 +563,7 @@ pub fn run_friction_vote(ctx: &Ctx, args: &FrictionVoteArgs) -> anyhow::Result<(
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
     let req = TaskVoteRequest {
-        id: parsed.wire_id.clone(),
+        id: wire_id.clone(),
         note,
         error_signature,
         expected_version: args.if_version,
@@ -681,7 +572,7 @@ pub fn run_friction_vote(ctx: &Ctx, args: &FrictionVoteArgs) -> anyhow::Result<(
     match call_task_op(
         ctx,
         "",
-        Some(&parsed.wire_id),
+        Some(&wire_id),
         TaskAction::Vote(req.clone()),
         None,
     ) {
@@ -713,16 +604,15 @@ pub fn run_friction_vote(ctx: &Ctx, args: &FrictionVoteArgs) -> anyhow::Result<(
                         .find(|l| {
                             l.kind == TaskLinkKind::Duplicate
                                 && l.report_id == detail.item.id
-                                && (l.task_id == parsed.wire_id
-                                    || l.task_id.ends_with(&format!("-{}", parsed.wire_id)))
+                                && (l.task_id == wire_id
+                                    || l.task_id.ends_with(&format!("-{wire_id}")))
                         })
                         .map(|l| l.task_id.clone())
                 })
                 .or_else(|| {
-                    (parsed.legacy_friction.is_none()
-                        && detail.item.id != parsed.wire_id
-                        && !detail.item.id.ends_with(&format!("-{}", parsed.wire_id)))
-                    .then(|| parsed.wire_id.clone())
+                    (detail.item.id != wire_id
+                        && !detail.item.id.ends_with(&format!("-{wire_id}")))
+                    .then(|| wire_id.clone())
                 })
                 .map(|d| format!("; {} is a duplicate of it", clean_line(&d)))
                 .unwrap_or_default();
@@ -737,7 +627,7 @@ pub fn run_friction_vote(ctx: &Ctx, args: &FrictionVoteArgs) -> anyhow::Result<(
             let queued = queue_if_unreachable(ctx, &OutboxAction::Vote(req), err)?;
             print_queued(ctx, &queued, args.json)
         }
-        Err(err) => Err(translate_legacy_not_found(&parsed, err)),
+        Err(err) => Err(err),
     }
 }
 
@@ -902,10 +792,6 @@ fn report_matches_by(created_by: &str, want: &str) -> bool {
     }
     let actor = created_by.split_once('@').map_or(created_by, |(a, _)| a);
     if actor.eq_ignore_ascii_case(want) {
-        return true;
-    }
-    // Historical `--by user` matches person@<host> as well as legacy user@<host>.
-    if want.eq_ignore_ascii_case("user") && actor.eq_ignore_ascii_case("person") {
         return true;
     }
     false
@@ -1139,12 +1025,9 @@ pub const FRICTION_SHOW: Doc = Doc {
 detail, attached failed command (error_signature), votes, linked tasks and
 duplicates, and resolution.
 
-ID can be a report id (t301, workstation-t301) or a pre-v3 legacy number
-(150 for this host's friction #150, or 13@laptop-2 for laptop-2's #13)."#,
+ID is a report id (t301, workstation-t301)."#,
     example: r#"  agent friction show t301
-  agent friction show t301 --json
-  agent friction show 150
-  agent friction show 13@laptop-2"#,
+  agent friction show t301 --json"#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
 };
@@ -1164,17 +1047,16 @@ pub fn friction_show_def() -> Def {
 }
 
 pub fn run_friction_show(ctx: &Ctx, args: &FrictionShowArgs) -> anyhow::Result<()> {
-    let parsed = parse_friction_id(ctx, &args.args[0])?;
+    let wire_id = parse_friction_id(&args.args[0])?;
     let reply = call_task_op(
         ctx,
         "",
-        Some(&parsed.wire_id),
+        Some(&wire_id),
         TaskAction::Show {
-            id: parsed.wire_id.clone(),
+            id: wire_id.clone(),
         },
         None,
-    )
-    .map_err(|e| translate_legacy_not_found(&parsed, e))?;
+    )?;
     let TaskReply::Detail(detail) = reply else {
         anyhow::bail!("unexpected task show reply: {reply:?}");
     };
@@ -1196,20 +1078,14 @@ pub fn format_report_show(d: &TaskDetail) -> String {
     let (_, _, clean_detail) = parse_report_body(&item.body);
 
     let mut b = String::new();
-    let legacy_suffix = if item.legacy_ref.is_empty() {
-        String::new()
-    } else {
-        format!(" [{}]", clean_line(&item.legacy_ref))
-    };
     let _ = writeln!(
         b,
-        "{} {}, {}, +{} (v{}){}: {}",
+        "{} {}, {}, +{} (v{}): {}",
         clean_line(&item.id),
         kind,
         state_label(item),
         votes.len(),
         item.version,
-        legacy_suffix,
         clean_line(&item.title)
     );
     let host_part = if item.origin_host.is_empty() {
@@ -1435,19 +1311,19 @@ pub fn friction_resolve_def() -> Def {
 }
 
 pub(crate) fn build_resolve_request(
-    ctx: &Ctx,
+    _ctx: &Ctx,
     args: &FrictionResolveArgs,
-) -> anyhow::Result<(ParsedFrictionId, TaskDoneRequest)> {
-    let parsed = parse_friction_id(ctx, &args.args[0])?;
+) -> anyhow::Result<(String, TaskDoneRequest)> {
+    let wire_id = parse_friction_id(&args.args[0])?;
     let mut resolution = args.resolution.trim().to_string();
     let dup_id = if args.dup.trim().is_empty() {
         String::new()
     } else {
-        let dup = parse_friction_id(ctx, &args.dup)?;
-        if dup.wire_id == parsed.wire_id {
-            anyhow::bail!("report {} can't be a duplicate of itself", parsed.wire_id);
+        let dup = parse_friction_id(&args.dup)?;
+        if dup == wire_id {
+            anyhow::bail!("report {wire_id} can't be a duplicate of itself");
         }
-        dup.wire_id
+        dup
     };
 
     if dup_id.is_empty() && resolution.is_empty() {
@@ -1468,28 +1344,26 @@ pub(crate) fn build_resolve_request(
     };
 
     let req = TaskDoneRequest {
-        id: parsed.wire_id.clone(),
+        id: wire_id.clone(),
         note: resolution.clone(),
-        force_reason: String::new(),
         resolution,
         outcome,
         duplicate_of: dup_id,
         expected_version: args.if_version,
     };
-    Ok((parsed, req))
+    Ok((wire_id, req))
 }
 
 pub fn run_friction_resolve(ctx: &Ctx, args: &FrictionResolveArgs) -> anyhow::Result<()> {
-    let (parsed, req) = build_resolve_request(ctx, args)?;
+    let (wire_id, req) = build_resolve_request(ctx, args)?;
     let dup_target = req.duplicate_of.clone();
     let reply = call_task_op(
         ctx,
         "",
-        Some(&parsed.wire_id),
+        Some(&wire_id),
         TaskAction::Done(req),
         None,
-    )
-    .map_err(|e| translate_legacy_not_found(&parsed, e))?;
+    )?;
     let TaskReply::Item(item) = reply else {
         anyhow::bail!("unexpected task done reply: {reply:?}");
     };

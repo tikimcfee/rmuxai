@@ -5,10 +5,10 @@
 //! file). Where the Go takes a `context.Context` only to end its waits, the
 //! methods that can wait take a [`Ctx`] (see ctx.rs); the rest take none.
 
-mod adopt;
 #[cfg(test)]
 mod agent_change_reasons_test;
 mod agent_service;
+mod allowcmd;
 mod caller;
 mod confine;
 mod ctx;
@@ -16,7 +16,6 @@ mod departed;
 mod dialog;
 mod errors;
 mod events;
-mod friction;
 mod git_read;
 mod gone;
 mod handover;
@@ -42,8 +41,8 @@ mod tasks_test;
 mod transcripts;
 mod trust;
 
-pub use adopt::*;
 pub use agent_service::*;
+pub use allowcmd::{Checker, LookPathFn};
 pub use caller::termd_cgroup_leaf;
 pub use confine::STATE_KEY_DREAM_READ;
 pub use ctx::{CancelFn, Context, ContextError};
@@ -54,15 +53,14 @@ pub use departed::{
 pub use dialog::*;
 pub use errors::AgentNotFoundError;
 pub use events::*;
-pub use friction::*;
 pub use gone::*;
 pub use handover::*;
 pub use held::*;
 pub use hook::*;
 pub use instructions::{
-    ACT_AGENT_COMMANDS, AGENT_SAFE_COMMANDS, AssignedWorkBrief, BRIEF_DATA_CLOSE, BRIEF_DATA_OPEN,
-    BriefContext, DREAM_READ_COMMANDS, MAX_BRIEF_TASKS, MAX_BRIEF_TITLE_CHARS,
-    MAX_BRIEF_TOTAL_BYTES, MAX_BRIEFING_BYTES, format_assigned_work, skill_text,
+    ACT_AGENT_COMMANDS, AssignedWorkBrief, BRIEF_DATA_CLOSE, BRIEF_DATA_OPEN, BriefContext,
+    DREAM_READ_COMMANDS, MAX_BRIEF_TASKS, MAX_BRIEF_TITLE_CHARS, MAX_BRIEF_TOTAL_BYTES,
+    MAX_BRIEFING_BYTES, format_assigned_work, skill_text,
 };
 pub use message_lines::{message_line, message_preview, message_sender};
 pub use model::{

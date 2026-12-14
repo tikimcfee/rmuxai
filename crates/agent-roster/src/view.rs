@@ -239,7 +239,7 @@ fn is_executable(p: &Path) -> bool {
 }
 
 /// The command a harness's CLI runs as: its own name for the built-in
-/// backends (claude, agy, aider). A custom backend isn't remembered after
+/// backends (claude, agy). A custom backend isn't remembered after
 /// spawn, so its entry's harness name is taken for its command too.
 fn harness_command(harness: &str) -> &str {
     harness

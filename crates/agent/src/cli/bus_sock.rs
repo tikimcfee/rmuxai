@@ -13,7 +13,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 pub(crate) use agent_bus::check_socket_path_len;
 
-use super::watch::nonblocking_pipe;
+use super::signals::nonblocking_pipe;
 
 /// Returns the absolute path `<bus_dir>/<filename>`.
 pub(crate) fn bus_dir_file_path(bus_dir: &Path, filename: &str) -> PathBuf {

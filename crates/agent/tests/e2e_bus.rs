@@ -85,11 +85,11 @@ fn link(hub: &Host, laptop: &Host) {
     });
 }
 
-// fleet, focus and template across the two data dirs: each host's bus (its
-// `agent bus run`, in a termd pane) answers fleet and template, and carries
-// focus changes to a follower on the other host.
+// fleet and focus across the two data dirs: each host's bus (its
+// `agent bus run`, in a termd pane) answers fleet and carries focus changes
+// to a follower on the other host.
 #[test]
-fn e2e_fleet_focus_template_two_hosts() {
+fn e2e_fleet_and_focus_two_hosts() {
     require_termd!();
     require_busd!();
     let hub = Host::new("hub");
@@ -172,63 +172,6 @@ fn e2e_fleet_focus_template_two_hosts() {
         code == 0 || code == -libc::SIGINT,
         "focus --follow on SIGINT: {code}"
     );
-
-    // template: the hub's own, started from the laptop.
-    let work = hub.work();
-    std::fs::write(work.join("brief.md"), "build it\n").unwrap();
-    let dir = work.to_string_lossy().into_owned();
-    hub.run(&[
-        "template",
-        "add",
-        "builder",
-        "--backend",
-        "shell",
-        "--cwd",
-        &dir,
-        "--brief",
-        "brief.md",
-    ])
-    .ok("template add");
-    let o = laptop
-        .run(&["template", "list", "--host", "hub"])
-        .ok("template list --host");
-    assert_eq!(
-        o.stdout,
-        format!("builder: shell\n  cwd: {dir}\n  brief: brief.md\n")
-    );
-    let o = laptop
-        .run(&["template", "start", "builder", "--host", "hub"])
-        .ok("template start --host");
-    eprintln!(
-        "agent template start builder --host hub (on laptop):\n{}",
-        o.stdout
-    );
-    assert!(
-        o.stdout.starts_with(&format!(
-            "Started agent builder@hub (session agent-builder, backend shell) from its template on hub, in {dir}.\n"
-        )),
-        "{}",
-        o.stdout
-    );
-    let o = hub.run(&["list"]).ok("list");
-    assert!(o.stdout.contains("builder: "), "{}", o.stdout);
-    let o = laptop.run(&["template", "start", "builder", "--host", "hub"]);
-    assert_eq!(o.code, 1);
-    assert!(
-        o.stderr.starts_with(
-            "Error: hub couldn't start template builder: template \"builder\" is already running"
-        ),
-        "{}",
-        o.stderr
-    );
-    let o = laptop.run(&["template", "remove", "builder", "--host", "hub"]);
-    assert_eq!(o.code, 1);
-    assert!(
-        o.stderr
-            .contains("templates are edited only on their own host"),
-        "{}",
-        o.stderr
-    );
 }
 
 // A message sent from the laptop to an agent on the hub is recorded on the
@@ -279,19 +222,6 @@ fn e2e_message_lines_two_hosts() {
             "; echo remote-$((40+2))".into(),
         )
     };
-    // Recorded on the hub in `manage view --local --only agents --json`.
-    let o = hub
-        .run(&["manage", "view", "--local", "--only", "agents", "--json"])
-        .ok("manage view on the hub");
-    let lines = json(&o.stdout)["hosts"][0]["messages"].clone();
-    let recorded = lines.as_array().cloned().unwrap_or_default();
-    assert!(
-        recorded.len() == 1 && want(&recorded[0]),
-        "hub's manage view messages: {lines}"
-    );
-    let msg = recorded[0]["msg"].as_str().unwrap().to_string();
-    assert!(msg.starts_with("hub:"), "{msg}");
-
     // Followed from the laptop via `agent events --all-kinds --all-hosts`.
     let out = wait_for("the message event on the laptop", || {
         let s = follow.stdout();
@@ -303,25 +233,41 @@ fn e2e_message_lines_two_hosts() {
         .map(json)
         .find(|l| l["kind"] == "message")
         .unwrap();
-    assert!(want(&line) && line["msg"] == msg.as_str(), "{line}");
+    assert!(
+        want(&line) && line["msg"].as_str().unwrap_or("").starts_with("hub:"),
+        "{line}"
+    );
     let code = follow.stop(libc::SIGINT);
     assert!(
         code == 0 || code == -libc::SIGINT,
         "events --all-kinds on SIGINT: {code}"
     );
 
-    // And visible from the laptop via `manage view --hosts hub --only agents --json`.
-    let o = laptop
-        .run(&[
-            "manage", "view", "--hosts", "hub", "--only", "agents", "--json",
-        ])
-        .ok("manage view --hosts hub");
-    let lines = json(&o.stdout)["hosts"][0]["messages"].clone();
+    // And visible from the laptop via control.sock `view` (`hosts: ["hub"], only: ["agents"]`).
+    let mut sock =
+        std::os::unix::net::UnixStream::connect(laptop.data_dir().join("bus/control.sock"))
+            .expect("connect laptop control.sock");
+    sock.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    {
+        use std::io::Write as _;
+        writeln!(
+            sock,
+            r#"{{"id":1,"op":"rpc","target":"","rpc":"view","payload":{{"hosts":["hub"],"only":["agents"]}}}}"#
+        )
+        .unwrap();
+        sock.flush().unwrap();
+    }
+    let mut resp_line = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(sock), &mut resp_line).unwrap();
+    let resp = json(&resp_line);
+    assert_eq!(resp["ok"], true, "control.sock view: {resp}");
+    let lines = resp["data"]["hosts"][0]["messages"].clone();
     assert!(
         lines
             .as_array()
             .is_some_and(|ls| ls.len() == 1 && want(&ls[0])),
-        "laptop's manage view messages: {lines}"
+        "laptop's control.sock view messages: {lines}"
     );
 }
 
@@ -535,10 +481,11 @@ fn e2e_bus_two_hosts() {
     hub.wait_line("w", "ready-42");
     hub.run(&["report", "idle", "--as", "w"]).ok("report");
 
-    let o = laptop.run(&["list", "--host", "hub"]).ok("list --host");
+    let o = laptop
+        .run(&["fleet", "--host", "hub", "--json"])
+        .ok("fleet --host");
     assert!(
-        o.stdout
-            .starts_with("w: idle (shell)\n  session: agent-w\n"),
+        o.stdout.contains("\"name\": \"w\"") && o.stdout.contains("\"session\": \"agent-w\""),
         "{}",
         o.stdout
     );
@@ -556,8 +503,8 @@ fn e2e_bus_two_hosts() {
         "{screen}"
     );
     let o = laptop
-        .run(&["capture", "w@hub", "--lines", "20"])
-        .ok("capture name@host");
+        .run(&["logs", "w@hub", "--screen", "--lines", "20"])
+        .ok("logs --screen name@host");
     assert!(o.stdout.contains("remote-42"), "{}", o.stdout);
 
     // Status events, as the bus carries them.
@@ -951,8 +898,8 @@ fn e2e_stage_across_two_hosts() {
 
     // 6. Narrowing laptop's --remote-ops to exclude stage refuses remote stage with unanswered.
     laptop
-        .run(&["bus", "restart", "--remote-ops", "list"])
-        .ok("bus restart --remote-ops list");
+        .run(&["bus", "restart", "--remote-ops", "fleet"])
+        .ok("bus restart --remote-ops fleet");
     wait_for("the laptop to link again after restart", || {
         let s = hub.run(&["bus", "status"]).stdout;
         let ok = s.contains("linked peers: 1;");
@@ -962,7 +909,7 @@ fn e2e_stage_across_two_hosts() {
     assert_eq!(o.code, 1, "{o:?}");
     assert_eq!(json(&o.stdout)["reason"], "unanswered", "{}", o.stdout);
     assert!(
-        o.stderr.contains("--remote-ops leaves stage out"),
+        o.stderr.contains("does its --remote-ops allow stage?"),
         "{}",
         o.stderr
     );

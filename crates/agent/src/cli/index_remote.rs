@@ -291,13 +291,6 @@ fn ask_index<Req: serde::Serialize + Sync, T>(
     let mut unindexed = Vec::new();
     let mut unanswered = Vec::new();
     for (host, reply) in replies {
-        let reply = reply.map_err(|e| {
-            if remote::is_too_old(&e) {
-                anyhow::anyhow!("{}", too_old(&host))
-            } else {
-                e
-            }
-        });
         match reply.and_then(|v| read(&host, v)) {
             Ok(Some(ans)) => answers.push(ans),
             Ok(None) => unindexed.push(host),
@@ -305,7 +298,7 @@ fn ask_index<Req: serde::Serialize + Sync, T>(
                 return Err(e.context(format!("asking {host}'s index")));
             }
             Err(e) if agent_bus::is_unanswered(&e) => unanswered.push(format!(
-                "{host} (its bus doesn't answer index: it is down, runs an older agent, or leaves index out of its --remote-ops)"
+                "{host} (its bus doesn't answer index: it is down or leaves index out of its --remote-ops)"
             )),
             Err(e) => unanswered.push(format!("{host} ({e:#})")),
         }
@@ -325,14 +318,6 @@ fn ask_index<Req: serde::Serialize + Sync, T>(
         ctx.hint(format!("not asked: {}", unanswered.join("; ")));
     }
     Ok(answers)
-}
-
-/// What an older host's index, which reads every ask as a search, is said
-/// to be.
-fn too_old(host: &str) -> String {
-    format!(
-        "{host}'s agent is too old to answer index show, tree or related (it answers search only): update agent there"
-    )
 }
 
 /// Where a show, tree or related reads from: this host's index, with the
@@ -460,9 +445,8 @@ pub(crate) fn run_remote_view(
     };
     let answers: Vec<ViewAnswer> = ask_index(ctx, host, &ask, |h, v| {
         let mut ans: ViewAnswer = serde_json::from_value(v)?;
-        // An index that read it as a search: an older one.
         if ans.ask != what {
-            anyhow::bail!("{}", too_old(h));
+            anyhow::bail!("{h}'s index answered {:?}, expected {what:?}", ans.ask);
         }
         ans.host = h.to_string();
         Ok(ans.indexed.then_some(ans))

@@ -1242,7 +1242,7 @@ fn send_keys_no_enter(ns: &str, id: &str, text: &str) -> Result<Option<StageRefu
 }
 
 fn send_ctrl_u(ns: &str, id: &str) -> Result<Option<StageRefusal>> {
-    let ev = parse_special_key("c-u").expect("c-u is a valid chord");
+    let ev = parse_special_key("ctrl+u").expect("ctrl+u is a valid chord");
     with_attach_writer(ns, id, "key", |c, handle| {
         request_raw(c, g3d_wire::Op::Key(ev.into_wire_key(handle)))?;
         Ok(())

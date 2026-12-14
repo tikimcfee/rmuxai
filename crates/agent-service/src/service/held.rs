@@ -17,8 +17,7 @@
 //!     has sat at its prompt for a while, or immediately for an interrupt
 //!     (deliver_held);
 //!   - the next send that finds the agent at its prompt (or `send --now` when
-//!     the input line is empty), which types the held messages ahead of its own;
-//!   - `agent watch`, if one runs, coalescing all pending messages per idle tick.
+//!     the input line is empty), which types the held messages ahead of its own.
 //!
 //! Each claims the rows atomically before delivering, so a message is
 //! delivered once.
@@ -792,11 +791,11 @@ impl AgentService {
             // feedback survey, say, friction #44), which keys typed now would
             // answer.
             None => format!(
-                "it isn't on screen: something covers it, which agent capture {} shows",
+                "it isn't on screen: something covers it, which agent logs {} --screen shows",
                 agent.name
             ),
             Some(text) if self.unsubmitted_text(agent, &text) => format!(
-                "a message typed into it wasn't submitted: agent key {} Enter submits it",
+                "a message typed into it wasn't submitted: `agent keys {} --key Enter` submits it",
                 agent.session_name
             ),
             Some(text) if !text.is_empty() => "it has text in it".to_string(),

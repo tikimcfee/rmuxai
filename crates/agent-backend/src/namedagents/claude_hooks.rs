@@ -43,20 +43,10 @@ impl GlobalHooker for ClaudeBackend {
     fn hooks_installed(&self, binary: &str) -> anyhow::Result<()> {
         let path = claude_settings_path()?;
         let r = claude_hooks_status(&path, binary)?;
-        let has_current = r.events.values().any(|&s| s == HookState::Current);
         let missing: Vec<&str> = CLAUDE_HOOK_EVENTS
             .iter()
             .copied()
-            .filter(|e| {
-                let st = r.events.get(*e).copied().unwrap_or_default();
-                // Hosts upgrading from 13-event settings before re-running
-                // `agent hooks install` still have Stop installed, so let spawn
-                // degrade gracefully to Stop rather than failing.
-                if *e == "PostToolBatch" && st == HookState::Missing && has_current {
-                    return false;
-                }
-                st != HookState::Current
-            })
+            .filter(|e| r.events.get(*e).copied().unwrap_or_default() != HookState::Current)
             .collect();
         let live = live_others(&r.others);
         if !missing.is_empty() && !live.is_empty() {
@@ -67,7 +57,7 @@ impl GlobalHooker for ClaudeBackend {
         }
         if !missing.is_empty() {
             anyhow::bail!(
-                "Claude Code's settings ({path}) don't run this binary's hook on {}, so a Claude agent couldn't report its status, take held messages, or run pre-approved agent commands: agent hooks install registers it",
+                "Claude Code's settings ({path}) don't run this binary's hook on {}, so a Claude agent couldn't report its status or take held messages: agent hooks install registers it",
                 missing.join(", ")
             );
         }

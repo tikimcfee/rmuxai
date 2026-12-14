@@ -1291,11 +1291,6 @@ fn validate_host_build(canon_host: &str, hb: &HostBuild) -> Result<String, Strin
     let raw_rev = hb.build_revision.trim();
     let short_build = hb.build.trim();
     if raw_rev.is_empty() {
-        if !short_build.is_empty() {
-            return Err(format!(
-                "host {canon_host} runs an older build ({short_build}) without full build_revision; upgrade agent on {canon_host}"
-            ));
-        }
         return Err(format!(
             "host {canon_host} reported no build_revision; upgrade agent on {canon_host}"
         ));

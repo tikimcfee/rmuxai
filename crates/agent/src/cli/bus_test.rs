@@ -66,11 +66,9 @@ impl Drop for SessionName {
 fn default_start_args() -> BusStartArgs {
     BusStartArgs {
         listen: String::new(),
-        remote_ops: [
-            "list", "status", "capture", "send", "respond", "friction", "logs",
-        ]
-        .map(String::from)
-        .to_vec(),
+        remote_ops: ["status", "capture", "send", "respond", "logs"]
+            .map(String::from)
+            .to_vec(),
         task_store: String::new(),
         non_agent_namespaces: String::new(),
         args: Vec::new(),
@@ -197,7 +195,7 @@ fn bus_run_serves_until_stopped() {
     agent_bus::init_identity(cfg.bus_dir(), "local").unwrap();
     let args = BusRunArgs {
         listen: String::new(),
-        remote_ops: vec!["list".into(), "status".into()],
+        remote_ops: vec!["fleet".into(), "status".into()],
         task_store: String::new(),
         non_agent_namespaces: String::new(),
         saved: false,
@@ -219,7 +217,7 @@ fn bus_run_serves_until_stopped() {
         };
         assert_eq!(info.host, "local");
         assert_eq!(info.client_url, locator, "{info:?}");
-        assert_eq!(info.remote_ops, ["list", "status"]);
+        assert_eq!(info.remote_ops, ["fleet", "status"]);
         assert!(info.trusted.is_empty());
         assert!(
             info.stream_serving,
@@ -276,7 +274,6 @@ fn bus_run_serves_until_stopped() {
                     "events_unsubscribe",
                     "transcript_tail",
                     "transcript_session",
-                    "practice",
                     "roster",
                 ]
             );
@@ -284,10 +281,10 @@ fn bus_run_serves_until_stopped() {
 
         // Its RPC ops answer for this host.
         let nc = ctx.bus_connect().unwrap();
-        let agents = agent_bus::RpcClient::new(nc, Duration::from_secs(5))
-            .list(&agent_bus::Context::background(), "local")
-            .expect("list over the bus");
-        assert!(agents.is_empty());
+        let fh = agent_bus::RpcClient::new(nc, Duration::from_secs(5))
+            .fleet(&agent_bus::Context::background(), "local", agent_bus::FleetRequest::default())
+            .expect("fleet over the bus");
+        assert!(fh.agents.is_empty());
 
         bus_status(ctx, false).unwrap();
         let text_before_json = env.take_out();
@@ -354,14 +351,14 @@ fn bus_run_serves_until_stopped() {
         "{out}"
     );
     assert!(
-        out.contains("  remote ops allowed: list, status\n"),
+        out.contains("  remote ops allowed: fleet, status\n"),
         "{out}"
     );
     // The ops the default serves that the list leaves out, and how to add them.
     assert!(
         out.contains("  not served to peers (the default serves them): capture, send, ")
             && out.contains(
-                ", cleanup, revive, restart, stream, transcript; to serve every op: agent bus restart --remote-ops list,status,capture,"
+                ", cleanup, revive, restart, stream, transcript; to serve every op: agent bus restart --remote-ops fleet,status,capture,"
             ),
         "{out}"
     );
@@ -384,13 +381,13 @@ fn bus_run_command_line() {
     ctx.set_cfg(cfg);
     let s = BusSettings {
         listen: "0.0.0.0:7422".into(),
-        remote_ops: vec!["list".into(), "send".into()],
+        remote_ops: vec!["fleet".into(), "send".into()],
         task_store: None,
         non_agent_namespaces: None,
     };
     assert_eq!(
         bus_run_command(&ctx, "local", &s).unwrap(),
-        "env AGENT_HOST='local' '/opt/my agent/agent' bus run --remote-ops 'list,send' --listen '0.0.0.0:7422'"
+        "env AGENT_HOST='local' '/opt/my agent/agent' bus run --remote-ops 'fleet,send' --listen '0.0.0.0:7422'"
     );
     let e = bus_run_command(&ctx, "elsewhere", &s).unwrap_err();
     assert!(
@@ -421,7 +418,7 @@ fn bus_start_and_run_reject_overlong_socket_dir_up_front() {
     ctx.set_cfg(cfg.clone());
     let s = BusSettings {
         listen: String::new(),
-        remote_ops: vec!["list".into()],
+        remote_ops: vec!["fleet".into()],
         task_store: None,
         non_agent_namespaces: None,
     };
@@ -442,7 +439,7 @@ fn bus_start_and_run_reject_overlong_socket_dir_up_front() {
     let stop = BusStop::new().unwrap();
     let run_args = BusRunArgs {
         listen: String::new(),
-        remote_ops: vec!["list".into()],
+        remote_ops: vec!["fleet".into()],
         saved: false,
         task_store: String::new(),
         non_agent_namespaces: String::new(),
@@ -1177,7 +1174,7 @@ fn bus_start_waits_longer_than_busd() {
 fn bus_run_args_match() {
     let words = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
     assert!(is_bus_run_args(&words(
-        "env AGENT_HOST=local /opt/agent bus run --remote-ops list"
+        "env AGENT_HOST=local /opt/agent bus run --remote-ops fleet"
     )));
     assert!(is_bus_run_args(&words("/opt/agent bus run")));
     assert!(!is_bus_run_args(&words("/opt/agent bus status")));
@@ -1954,7 +1951,7 @@ fn bus_status_shows_real_port_when_saved_listen_is_port_zero() {
         &env.ctx,
         &BusSettings {
             listen: "127.0.0.1:0".into(),
-            remote_ops: vec!["list".into(), "status".into()],
+            remote_ops: vec!["fleet".into(), "status".into()],
             task_store: Some(false),
             non_agent_namespaces: None,
         },
@@ -2074,25 +2071,19 @@ fn left_out_ops_names_what_a_saved_list_lacks() {
         .map(|s| s.to_string())
         .collect();
     assert_eq!(left_out_ops(&all), None);
-    // An older running bus that still advertises retired ops (`screen`, `input`)
-    // while missing `stream` must get a restart suggestion with retired ops
-    // filtered out so the suggested command won't fail check_bus_settings.
-    let mut old: Vec<String> = all
+    let old: Vec<String> = all
         .iter()
         .filter(|o| *o != agent_bus::OP_STREAM)
         .cloned()
         .collect();
     let mut expected = old.clone();
     expected.push(agent_bus::OP_STREAM.to_string());
-    old.extend(agent_bus::RETIRED_OPS.iter().map(|r| r.name.to_string()));
     let line = left_out_ops(&old).unwrap();
     assert!(
         line.starts_with(&format!(
             "  not served to peers (the default serves them): {}; ",
             agent_bus::OP_STREAM
-        )) && line.ends_with(&format!("--remote-ops {}\n", expected.join(",")))
-            && !line.contains("screen")
-            && !line.contains("input"),
+        )) && line.ends_with(&format!("--remote-ops {}\n", expected.join(","))),
         "{line}"
     );
 }
@@ -2206,7 +2197,7 @@ fn bus_run_exits_when_busd_dies_unexpectedly() {
 
     let args = BusRunArgs {
         listen: String::new(),
-        remote_ops: vec!["list".into(), "status".into()],
+        remote_ops: vec!["fleet".into(), "status".into()],
         task_store: String::new(),
         non_agent_namespaces: String::new(),
         saved: false,
@@ -2380,135 +2371,6 @@ fn bus_session_env_and_respawn_overlay_configured_vars() {
     respawn_bus_session(&ctx).unwrap();
     let passed = ops.respawn_env.lock().unwrap().clone().unwrap();
     assert_eq!(passed, got);
-}
-
-// `serve_bus` (`agent bus run`) removes leftover unlocked `bus/mux.lock` and
-// stale `bus/mux.sock` once on startup, and leaves both alone with a stderr
-// notice when another process holds an exclusive flock on `mux.lock`.
-#[test]
-fn serve_bus_cleans_up_unlocked_retired_mux_files_and_respects_held_lock() {
-    use std::os::unix::net::UnixListener;
-    use std::sync::Mutex;
-
-    use super::super::bus_sock::{LockAttempt, open_lock_file, try_flock_nonblocking};
-
-    let Some(busd) = busd_binary() else {
-        eprintln!(
-            "skipping: no agent-busd binary (run `cargo build -p agent-busd` or `make test`)"
-        );
-        return;
-    };
-
-    struct ReadyNotifyWriter(Option<std::sync::mpsc::SyncSender<()>>);
-    impl std::io::Write for ReadyNotifyWriter {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            if !buf.is_empty()
-                && let Some(tx) = self.0.take()
-            {
-                let _ = tx.try_send(());
-            }
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for SharedBuf {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().write(buf)
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    let env = TestEnv::new();
-    let cfg = env.ctx.cfg().clone();
-    agent_bus::init_identity(cfg.bus_dir(), "local").unwrap();
-    let bus_dir = std::path::PathBuf::from(cfg.bus_dir());
-    let lock_path = bus_dir.join("mux.lock");
-    let sock_path = bus_dir.join("mux.sock");
-    let args = BusRunArgs {
-        listen: String::new(),
-        remote_ops: vec!["list".into(), "status".into(), "stream".into()],
-        task_store: String::new(),
-        non_agent_namespaces: String::new(),
-        saved: false,
-        args: Vec::new(),
-    };
-
-    let run_once = || -> String {
-        let err_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
-        let mut serve_ctx = Ctx::new(
-            Box::new(ReadyNotifyWriter(Some(ready_tx))),
-            Box::new(SharedBuf(Arc::clone(&err_buf))),
-        );
-        serve_ctx.base_cfg = Some(cfg.clone());
-        serve_ctx.set_cfg(cfg.clone());
-        serve_ctx.set_termd(Arc::new(NoTerm));
-        serve_ctx.set_caller_chain(|| Ok(Vec::new()));
-
-        let stop = BusStop::new().unwrap();
-        std::thread::scope(|s| {
-            let stop_ref = &stop;
-            let args_ref = &args;
-            let busd_clone = busd.clone();
-            let run = s.spawn(move || serve_bus(&serve_ctx, args_ref, Some(busd_clone), stop_ref));
-            let _stop_on_panic = StopOnDrop(&stop);
-            ready_rx
-                .recv_timeout(BUS_START_TIMEOUT)
-                .expect("serve_bus exited or timed out before coming up");
-            stop.stop();
-            run.join().unwrap().expect("serve_bus");
-        });
-        String::from_utf8(err_buf.lock().unwrap().clone()).unwrap()
-    };
-
-    // 1. Held mux.lock + stale mux.sock: serve_bus leaves both alone and says so.
-    let holder = match try_flock_nonblocking(open_lock_file(&lock_path).unwrap()).unwrap() {
-        LockAttempt::Acquired(f) => f,
-        LockAttempt::Contended(_) => panic!("fresh mux.lock should not be contended"),
-    };
-    let stale_ln = UnixListener::bind(&sock_path).unwrap();
-    drop(stale_ln);
-
-    let err_held = run_once();
-    assert!(lock_path.exists(), "held mux.lock must stay in place");
-    assert!(
-        sock_path.exists(),
-        "mux.sock must stay in place while mux.lock is held"
-    );
-    assert!(
-        err_held.contains("mux.lock") && err_held.contains("held"),
-        "expected held-lock stderr notice: {err_held}"
-    );
-
-    // 2. After the lock is released, serve_bus removes both files once.
-    drop(holder);
-    let err_removed = run_once();
-    assert!(
-        !lock_path.exists(),
-        "unlocked mux.lock must be removed on serve_bus"
-    );
-    assert!(
-        !sock_path.exists(),
-        "stale mux.sock must be removed on serve_bus"
-    );
-    assert!(
-        err_removed.contains("mux.lock") && err_removed.contains("mux.sock"),
-        "expected removal stderr notice: {err_removed}"
-    );
-
-    // 3. Subsequent serve_bus start has no retired mux files and emits no notice.
-    let err_clean = run_once();
-    assert!(
-        !err_clean.contains("mux.lock") && !err_clean.contains("mux.sock"),
-        "unexpected mux notice after cleanup: {err_clean}"
-    );
-    assert!(!lock_path.exists() && !sock_path.exists());
 }
 
 #[test]
@@ -3049,7 +2911,7 @@ fn serve_bus_declares_alive_only_after_local_bus_answers() {
     ctx.set_termd(Arc::new(NoTerm));
     let args = BusRunArgs {
         listen: String::new(),
-        remote_ops: vec!["list".into()],
+        remote_ops: vec!["fleet".into()],
         saved: false,
         task_store: String::new(),
         non_agent_namespaces: String::new(),
@@ -3464,14 +3326,6 @@ fn bus_ops_plain_and_json_match_contract() {
         .collect();
     assert_eq!(got_ops, agent_bus::ALL_OPS);
     assert_eq!(got_defaults, agent_bus::DEFAULT_REMOTE_OPS);
-
-    let retired = v["retired"].as_array().expect("retired array");
-    assert_eq!(retired.len(), agent_bus::RETIRED_OPS.len());
-    for (got, want) in retired.iter().zip(agent_bus::RETIRED_OPS.iter()) {
-        assert_eq!(got["name"].as_str(), Some(want.name));
-        assert_eq!(got["retired_at"].as_str(), Some(want.retired_at));
-        assert_eq!(got["replaced_by"].as_str(), Some(want.replaced_by));
-    }
 
     // Extra positional args are rejected.
     let (_, res) = env.run(&["bus", "ops", "extra"]);

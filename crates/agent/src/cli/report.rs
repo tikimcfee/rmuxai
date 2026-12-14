@@ -15,7 +15,7 @@ pub const DOC: Doc = Doc {
     short: "Record an agent's status by hand (claude/agy agents report automatically)",
     long: r#"Report records an agent's status, so others don't have to infer it from
 terminal output. Statuses: idle, processing, waiting, error, ended (with an
---end-reason, quit unless given), unknown. "agent statuses" says what each
+--end-reason, quit unless given), unknown. "agent help status" says what each
 status and end reason means.
 
 Agents spawned with a hook-capable backend report automatically: a Claude
@@ -36,6 +36,7 @@ The agent name defaults to AGENT_NAME."#,
   agent report --hook --as helper < payload.json
   agent report --hook --as helper --event PreInvocation < payload.json"#,
     args: ArgRule::Max(2),
+    hidden: true,
     ..Doc::DEFAULT
 };
 

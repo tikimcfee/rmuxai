@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_bus::{
-    ALL_OPS, CHANGED_PRACTICE, Context, DEFAULT_RPC_TIMEOUT, Handler, OP_LIST, OP_PRACTICE,
+    ALL_OPS, CHANGED_PRACTICE, Context, DEFAULT_RPC_TIMEOUT, Handler, OP_FLEET, OP_PRACTICE,
     PracticeAction, PracticeBundle, PracticeMeta, PracticeReply, PracticeRequest, PracticeStatus,
     RemoteError, RpcClient, is_unanswered, practice_store_hosts, serve_rpc, subject_serves,
 };
@@ -19,13 +19,6 @@ struct PracticeStub {
 }
 
 impl Handler for PracticeStub {
-    fn list(
-        &self,
-        _: &Context,
-        _: agent_bus::ListRequest,
-    ) -> anyhow::Result<agent_bus::ListResponse> {
-        anyhow::bail!("unused")
-    }
     fn status(
         &self,
         _: &Context,
@@ -44,7 +37,7 @@ impl Handler for PracticeStub {
         &self,
         _: &Context,
         _: agent_bus::SendRequest,
-    ) -> anyhow::Result<Option<agent_bus::SendResponse>> {
+    ) -> anyhow::Result<agent_bus::SendResponse> {
         anyhow::bail!("unused")
     }
     fn respond(&self, _: &Context, _: agent_bus::RespondRequest) -> anyhow::Result<()> {
@@ -67,19 +60,19 @@ impl Handler for PracticeStub {
     ) -> anyhow::Result<agent_bus::SpawnResponse> {
         anyhow::bail!("unused")
     }
-    fn friction(
-        &self,
-        _: &Context,
-        _: agent_bus::FrictionRequest,
-    ) -> anyhow::Result<agent_bus::FrictionResponse> {
-        anyhow::bail!("unused")
-    }
     fn logs(
         &self,
         _: &Context,
         _: agent_bus::LogsRequest,
     ) -> anyhow::Result<agent_bus::LogsResponse> {
         anyhow::bail!("unused")
+    }
+    fn fleet(
+        &self,
+        _: &Context,
+        _: agent_bus::FleetRequest,
+    ) -> anyhow::Result<agent_bus::FleetHost> {
+        Ok(agent_bus::FleetHost::default())
     }
     fn resume(
         &self,
@@ -282,7 +275,7 @@ fn leaf_reads_hub_practice_status_over_the_bus() {
         status: Some(sample_status()),
     });
     let _hub_rpc = serve_rpc(&pair.hub_conn, "hub", hub_handler, ALL_OPS).unwrap();
-    request(&pair.leaf_conn, "hub", OP_LIST).unwrap();
+    request(&pair.leaf_conn, "hub", OP_FLEET).unwrap();
 
     let rpc = RpcClient::new(pair.leaf_conn.clone(), DEFAULT_RPC_TIMEOUT);
     let st = rpc
@@ -295,7 +288,7 @@ fn leaf_reads_hub_practice_status_over_the_bus() {
 
 #[test]
 fn practice_status_from_a_host_whose_remote_ops_leave_out_practice_is_unanswered() {
-    let allowed = Some(vec![OP_LIST.to_string()]);
+    let allowed = Some(vec![OP_FLEET.to_string()]);
     let Some(pair) = linked_pair(allowed, None) else {
         return;
     };
@@ -306,7 +299,7 @@ fn practice_status_from_a_host_whose_remote_ops_leave_out_practice_is_unanswered
     let _hub_rpc = serve_rpc(&pair.hub_conn, "hub", hub_handler, ALL_OPS).unwrap();
     // An allowed op crosses the link first, so the refusal below is the
     // hub's --remote-ops and not a link still coming up.
-    request(&pair.leaf_conn, "hub", OP_LIST).unwrap();
+    request(&pair.leaf_conn, "hub", OP_FLEET).unwrap();
 
     let rpc = RpcClient::new(pair.leaf_conn.clone(), Duration::from_millis(150));
     let err = rpc
@@ -326,7 +319,7 @@ fn a_far_side_error_comes_back_as_a_remote_error() {
         status: None,
     });
     let _hub_rpc = serve_rpc(&pair.hub_conn, "hub", hub_handler, ALL_OPS).unwrap();
-    request(&pair.leaf_conn, "hub", OP_LIST).unwrap();
+    request(&pair.leaf_conn, "hub", OP_FLEET).unwrap();
 
     let rpc = RpcClient::new(pair.leaf_conn.clone(), DEFAULT_RPC_TIMEOUT);
     let err = rpc

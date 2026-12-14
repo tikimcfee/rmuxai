@@ -20,17 +20,14 @@ pub mod transcript;
 pub mod validate;
 
 pub use actions::{
-    CleanupRequest, CleanupResponse, DeliverResponse, FRICTION_ACTIONS, FRICTION_GET,
-    FRICTION_LINK, FRICTION_LIST, FRICTION_LIST_STATUSES, FRICTION_RESOLVE, FRICTION_UNLINK,
-    FrictionEntry, FrictionRef, FrictionRequest, FrictionResponse, LogsRequest, LogsResponse,
-    MAX_FRICTION_LIST, MAX_LOGS_REPLY, MAX_TRANSCRIPT_REPLY, OP_CLEANUP, OP_FLEET, OP_FRICTION,
-    OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME, OP_REVIVE, OP_STAGE, OP_TASKS, OP_TRANSCRIPT,
-    RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DELIVER, RESPONSE_DENY, RespondRequest,
-    ResumeRequest, ResumeResponse, ReviveRequest, ReviveResponse, STAGE_ACTIONS,
-    STAGE_AMBIGUOUS_DISPLAY, STAGE_BUSY, STAGE_CLOSE, STAGE_DISALLOWED_NS, STAGE_ERROR,
-    STAGE_INPUT_FULL, STAGE_LIST, STAGE_NO_DISPLAY, STAGE_NO_TERMINAL, STAGE_NOT_STAGED,
-    STAGE_STAGE, STAGE_UNANSWERED, StageDisplay, StageRequest, StageResponse, StagedInfo,
-    StagedTerminalInfo,
+    CleanupRequest, CleanupResponse, DeliverResponse, LogsRequest, LogsResponse, MAX_LOGS_REPLY,
+    MAX_TRANSCRIPT_REPLY, OP_CLEANUP, OP_FLEET, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME,
+    OP_REVIVE, OP_STAGE, OP_TASKS, OP_TRANSCRIPT, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS,
+    RESPONSE_DELIVER, RESPONSE_DENY, RESPONSE_TEXT, RespondRequest, ResumeRequest, ResumeResponse,
+    ReviveRequest, ReviveResponse, STAGE_ACTIONS, STAGE_AMBIGUOUS_DISPLAY, STAGE_BUSY, STAGE_CLOSE,
+    STAGE_DISALLOWED_NS, STAGE_ERROR, STAGE_INPUT_FULL, STAGE_LIST, STAGE_NO_DISPLAY,
+    STAGE_NO_TERMINAL, STAGE_NOT_STAGED, STAGE_STAGE, STAGE_UNANSWERED, StageDisplay, StageRequest,
+    StageResponse, StagedInfo, StagedTerminalInfo,
 };
 pub use control::{
     CAP_ROSTER, CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS, CONTROL_EV_BUS,
@@ -50,7 +47,7 @@ pub use events::{
 };
 pub use fleet::{
     AgentRow, Backup, ClaudeLimits, DEFAULT_HISTORY, DEFAULT_STALE_DAYS, DEFAULT_VIEW_SESSIONS,
-    DEFAULT_VIEW_USAGE_BUDGET_MS, DEPARTED_LIMIT, DataReport, ExtraUsage, FleetAgent, FleetFinding,
+    DEFAULT_VIEW_USAGE_BUDGET_MS, DEPARTED_LIMIT, DataReport, ExtraUsage, FleetAgent,
     FleetFriction, FleetHandoff, FleetHost, FleetJob, FleetLongSession, FleetOutbox, FleetReport,
     FleetRequest, FleetView, Footprint, FrictionRow, HistoryRow, HostView, Limit, LlmUsage,
     ManageRequest, ManageView, ManageViewRequest, MoneyUsage, OP_VIEW, QuotaBar, QuotaBars,
@@ -59,11 +56,9 @@ pub use fleet::{
     canonical_slices, host_slices, is_all_host_slices, is_all_slices, parse_slices,
 };
 pub use local_ops::{
-    FrictionPeerOutcome, FrictionPeerResult, FrictionResolveRequest, FrictionResolveResponse,
     ManageBackupRequest, ManageBackupResponse, ManagePruneRequest, ManagePruneResponse,
     ManageTrackRequest, ManageTrackResponse, ManageUntrackRequest, ManageUntrackResponse,
-    OP_FRICTION_RESOLVE, OP_MANAGE_BACKUP, OP_MANAGE_PRUNE, OP_MANAGE_TRACK, OP_MANAGE_UNTRACK,
-    OP_OUTBOX_APPENDED,
+    OP_MANAGE_BACKUP, OP_MANAGE_PRUNE, OP_MANAGE_TRACK, OP_MANAGE_UNTRACK, OP_OUTBOX_APPENDED,
 };
 pub use roster_view::{
     OP_SPAWN, RosterPickDefault, RosterView, RosterViewEntry, SpawnDefault, SpawnRequest,
@@ -84,9 +79,8 @@ pub use tasks::{
     TaskWhereReply,
 };
 pub use tasks::{
-    FRICTION_MOVED_REFUSAL, LegacyRecord, LegacySource, LegacyVote, OutboxAction,
-    OutboxApplyRequest, OutboxEntry, OutboxEntryResult, OutboxOutcome, TASK_CLIENT_SCHEMA,
-    TaskKind, TaskLink, TaskLinkKind, TaskOutcome, TaskVoteRequest, encode_report_body_headers,
+    OutboxAction, OutboxApplyRequest, OutboxEntry, OutboxEntryResult, OutboxOutcome, TaskKind,
+    TaskLink, TaskLinkKind, TaskOutcome, TaskVoteRequest, encode_report_body_headers,
     parse_report_body_headers, report_compat_status,
 };
 pub use text::{
@@ -213,13 +207,6 @@ mod tests {
                 open: 1,
                 by_kind: BTreeMap::from([("bug".into(), 1)]),
             }),
-            friction_rows: vec![FrictionRow {
-                id: 7,
-                kind: "bug".into(),
-                status: "open".into(),
-                summary: "something broke".into(),
-                ..Default::default()
-            }],
             messages: vec![MessageLine {
                 r#type: LINE_MESSAGE.into(),
                 id: 9,
@@ -248,10 +235,8 @@ mod tests {
                 "agents": null,
                 "jobs": null,
                 "handoffs": null,
-                "findings": null,
                 "messages": null,
-                "client_focus": null,
-                "friction_rows": null
+                "client_focus": null
             }"#,
         )
         .unwrap();
@@ -661,7 +646,7 @@ mod tests {
         let raw_req = serde_json::to_string(&full_req).unwrap();
         let back_req: TranscriptRequest = serde_json::from_str(&raw_req).unwrap();
         assert_eq!(back_req, full_req);
-        // Defaults are omitted on wire for backward compatibility with older peers.
+        // Defaults are omitted on wire to keep minimal requests compact.
         let min_json = serde_json::to_string(&minimal).unwrap();
         for omitted in ["session_id", "from_seq", "tail"] {
             assert!(
@@ -894,6 +879,7 @@ mod tests {
             response: RESPONSE_APPROVE.into(),
             force: false,
             expect_tool: "Bash".into(),
+            text: String::new(),
         };
         assert_eq!(
             serde_json::to_string(&respond_req).unwrap(),
@@ -908,37 +894,6 @@ mod tests {
             serde_json::from_str::<DeliverResponse>(&serde_json::to_string(&deliver_resp).unwrap())
                 .unwrap(),
             deliver_resp
-        );
-
-        let friction_req = FrictionRequest {
-            action: FRICTION_LIST.into(),
-            status: "open,accepted".into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            serde_json::to_string(&friction_req).unwrap(),
-            r#"{"action":"list","status":"open,accepted"}"#
-        );
-        let friction_resp = FrictionResponse {
-            entries: vec![FrictionEntry {
-                host: "workstation".into(),
-                id: 12,
-                uid: "u-12".into(),
-                status: "open".into(),
-                kind: "bug".into(),
-                summary: "something broke".into(),
-                votes: 2,
-                created_at: at,
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
-        assert_eq!(
-            serde_json::from_str::<FrictionResponse>(
-                &serde_json::to_string(&friction_resp).unwrap()
-            )
-            .unwrap(),
-            friction_resp
         );
 
         let stage_req = StageRequest {
@@ -1069,24 +1024,11 @@ mod tests {
         assert_eq!(def.manage.stale_days, DEFAULT_STALE_DAYS);
         assert!(def.hosts.is_empty());
         assert!(!def.local);
-        // Empty JSON `{}` decodes identically to `Default` (M1), except for
-        // `schema`: a request without it comes from a viewer that predates
-        // schema v3 (0), while this build's `Default` speaks v3.
-        assert_eq!(def.manage.schema, TASK_CLIENT_SCHEMA);
+        // Empty JSON `{}` decodes identically to `Default` (M1).
         let empty = serde_json::from_str::<ManageRequest>("{}").unwrap();
-        assert_eq!(empty.schema, 0);
-        assert_eq!(
-            empty,
-            ManageRequest {
-                schema: 0,
-                ..ManageRequest::default()
-            }
-        );
+        assert_eq!(empty, ManageRequest::default());
         let empty_view = serde_json::from_str::<ManageViewRequest>("{}").unwrap();
-        assert_eq!(empty_view.manage.schema, 0);
-        let mut def_pre_v3 = ManageViewRequest::default();
-        def_pre_v3.manage.schema = 0;
-        assert_eq!(empty_view, def_pre_v3);
+        assert_eq!(empty_view, ManageViewRequest::default());
         // Explicit zeros still override defaults.
         let explicit_zero: ManageViewRequest =
             serde_json::from_str(r#"{"history":0,"stale_days":0}"#).unwrap();
@@ -1104,7 +1046,6 @@ mod tests {
                 fresh: true,
                 departed: true,
                 departed_limit: 25,
-                ..Default::default()
             },
             hosts: vec!["laptop-2".into(), "workstation".into()],
             local: false,
@@ -1134,12 +1075,11 @@ mod tests {
     }
 
     #[test]
-    fn local_only_manage_and_friction_wire_round_trip() {
+    fn local_only_manage_wire_round_trip() {
         assert_eq!(OP_MANAGE_BACKUP, "manage_backup");
         assert_eq!(OP_MANAGE_PRUNE, "manage_prune");
         assert_eq!(OP_MANAGE_TRACK, "manage_track");
         assert_eq!(OP_MANAGE_UNTRACK, "manage_untrack");
-        assert_eq!(OP_FRICTION_RESOLVE, "friction_resolve");
 
         let backup_req = ManageBackupRequest { keep: 5 };
         assert_eq!(
@@ -1226,70 +1166,6 @@ mod tests {
             )
             .unwrap(),
             untrack_req
-        );
-
-        let fr_req = FrictionResolveRequest {
-            id: 7,
-            note: "fixed".into(),
-            wontfix: false,
-            only: true,
-            linked: false,
-        };
-        assert_eq!(
-            serde_json::from_str::<FrictionResolveRequest>(
-                &serde_json::to_string(&fr_req).unwrap()
-            )
-            .unwrap(),
-            fr_req
-        );
-        let fr_linked = FrictionResolveRequest {
-            id: 7,
-            linked: true,
-            ..Default::default()
-        };
-        assert_eq!(
-            serde_json::from_str::<FrictionResolveRequest>(
-                &serde_json::to_string(&fr_linked).unwrap()
-            )
-            .unwrap(),
-            fr_linked
-        );
-        let fr_resp = FrictionResolveResponse {
-            entry: FrictionEntry {
-                id: 7,
-                host: "workstation".into(),
-                status: "resolved".into(),
-                resolution: "fixed".into(),
-                ..Default::default()
-            },
-            peers: vec![
-                FrictionPeerResult {
-                    host: "laptop-2".into(),
-                    id: 12,
-                    outcome: FrictionPeerOutcome::Unreachable,
-                    detail: "offline".into(),
-                },
-                FrictionPeerResult {
-                    host: "phone".into(),
-                    id: 3,
-                    outcome: FrictionPeerOutcome::Resolved,
-                    detail: String::new(),
-                },
-            ],
-            left: vec![FrictionRef {
-                host: "laptop-2".into(),
-                id: 12,
-                uid: "u12".into(),
-            }],
-            error: String::new(),
-            output: "Resolved friction #7.\n".into(),
-        };
-        assert_eq!(
-            serde_json::from_str::<FrictionResolveResponse>(
-                &serde_json::to_string(&fr_resp).unwrap()
-            )
-            .unwrap(),
-            fr_resp
         );
 
         // L3: `dry_run` is required on the wire for prune and untrack.

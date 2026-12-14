@@ -244,16 +244,8 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     };
 
     let res = if remote {
-        let answers_list = std::cell::Cell::new(false);
-        call_remote(ctx, &host, |c| {
-            let bg = Context::background();
-            c.stage(&bg, &host, &req).inspect_err(|e| {
-                if agent_bus::is_unanswered(e) {
-                    answers_list.set(c.list_host(&bg, &host).is_ok());
-                }
-            })
-        })
-        .map_err(|e| wrap_remote_err(&host, answers_list.get(), e))
+        call_remote(ctx, &host, |c| c.stage(&Context::background(), &host, &req))
+            .map_err(|e| wrap_remote_err(&host, e))
     } else {
         ctx.service()
             .and_then(|s| s.stage_local(&req, &local_by))
@@ -305,21 +297,11 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     }
 }
 
-fn wrap_remote_err(
-    host: &str,
-    answers_list: bool,
-    err: anyhow::Error,
-) -> (&'static str, anyhow::Error) {
+fn wrap_remote_err(host: &str, err: anyhow::Error) -> (&'static str, anyhow::Error) {
     if super::remote::is_no_responders(&err) {
-        let note = if answers_list {
-            format!(
-                "{host} didn't answer stage: its bus's --remote-ops leaves stage out (check `agent bus status` on {host}), or {host} runs an older agent build without stage"
-            )
-        } else {
-            format!(
-                "{host} didn't answer stage (is {host}'s bus running and linked, and does its --remote-ops allow stage?)"
-            )
-        };
+        let note = format!(
+            "{host} didn't answer stage (is {host}'s bus running and linked, and does its --remote-ops allow stage?)"
+        );
         (STAGE_UNANSWERED, err.context(note))
     } else {
         (STAGE_ERROR, err)

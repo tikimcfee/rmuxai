@@ -1,6 +1,6 @@
 //! Wire payloads and op names for strictly local `control.sock` management ops
 //! (`manage_backup`, `manage_prune`, `manage_track`, `manage_untrack`,
-//! `friction_resolve`).
+//! `outbox_appended`).
 //!
 //! None of these op names are registered in `agent-bus::ALL_OPS`,
 //! `DEFAULT_REMOTE_OPS`, `RpcServer` queryables, or Zenoh peer ACLs. They
@@ -10,7 +10,6 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::actions::{FrictionEntry, FrictionRef};
 use crate::fleet::Backup;
 use crate::serde_helpers::{is_false, null_default};
 
@@ -26,10 +25,6 @@ pub const OP_MANAGE_TRACK: &str = "manage_track";
 
 /// Local-only `control.sock` op: stop tracking sessions (transcripts stay).
 pub const OP_MANAGE_UNTRACK: &str = "manage_untrack";
-
-/// Local-only `control.sock` op: resolve a local friction entry (and its
-/// linked peer entries unless `only` is true).
-pub const OP_FRICTION_RESOLVE: &str = "friction_resolve";
 
 /// Local-only `control.sock` op: fire-and-forget wake sent by the CLI after
 /// appending an entry to this host's `task_outbox` so `OutboxWatcher` drains
@@ -177,91 +172,6 @@ pub struct ManageUntrackResponse {
     pub bytes: i64,
     #[serde(default)]
     pub skipped_running: usize,
-    #[serde(default)]
-    pub output: String,
-}
-
-/// Request payload for local-only `control.sock` op [`OP_FRICTION_RESOLVE`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FrictionResolveRequest {
-    /// Local friction entry ID (must be `>= 1`).
-    #[serde(default)]
-    pub id: i64,
-    /// Resolution note (required unless `linked` is true).
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub note: String,
-    /// Close as `wontfix` instead of `resolved`.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub wontfix: bool,
-    /// Resolve only this local entry without propagating to linked peers.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub only: bool,
-    /// Propagate an already-closed entry's own resolution to still-open linked
-    /// peers (`agent friction resolve <id> --linked`). Mutually exclusive with
-    /// `note`, `wontfix`, and `only`.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub linked: bool,
-}
-
-/// Outcome of propagating a friction resolution to one linked entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FrictionPeerOutcome {
-    Resolved,
-    Already,
-    Refused,
-    Unreachable,
-    NotFound,
-}
-
-/// Structured result for one peer entry visited while propagating a friction
-/// resolution.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FrictionPeerResult {
-    #[serde(default, deserialize_with = "null_default")]
-    pub host: String,
-    #[serde(default)]
-    pub id: i64,
-    pub outcome: FrictionPeerOutcome,
-    /// Optional detail (refusal/unreachable error, already-closed status, or
-    /// mismatched-entry summary) when non-empty.
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub detail: String,
-}
-
-/// Response payload for local-only `control.sock` op [`OP_FRICTION_RESOLVE`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FrictionResolveResponse {
-    pub entry: FrictionEntry,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub peers: Vec<FrictionPeerResult>,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub left: Vec<FrictionRef>,
-    /// Non-empty when propagation failed partway after the local entry was
-    /// resolved (or during a `linked` retry); `entry`, `peers`, and `left`
-    /// preserve everything completed before the error.
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub error: String,
     #[serde(default)]
     pub output: String,
 }

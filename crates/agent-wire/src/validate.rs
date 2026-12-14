@@ -309,7 +309,7 @@ mod tests {
 
     #[test]
     fn validate_backend_name_rules() {
-        for ok in ["claude", "agy", "aider", "shell", "my-custom_backend.v2"] {
+        for ok in ["claude", "agy", "shell", "my-custom_backend.v2"] {
             assert!(validate_backend_name(ok).is_ok(), "{ok}");
         }
         for bad in [
