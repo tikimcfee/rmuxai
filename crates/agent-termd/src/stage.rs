@@ -832,54 +832,92 @@ fn pick_active_ns_label(cfg: &StageConfig, displays: &[DisplayInfo]) -> String {
     String::new()
 }
 
-fn scan_socket_dir() -> Result<RawSocketScan> {
-    let dir = socket_dir();
-    if let Err(err) = check_socket_dir(&dir) {
+#[derive(Default)]
+struct SocketDirEntries {
+    wall_socks: Vec<(String, std::path::PathBuf)>,
+    termd_socks: Vec<String>,
+}
+
+/// Lists the sorted names of live, non-exiting `g3d-termd` namespaces found in
+/// [`crate::socket_dir`].
+///
+/// Enforces [`check_test_server`] and [`check_socket_dir`], validates every
+/// `termd-<ns>.sock` filename, and probes each candidate over its socket so
+/// stale sockets and exiting daemons are omitted.
+pub fn running_termd_namespaces() -> Result<Vec<String>> {
+    check_test_server()?;
+    let entries = scan_socket_dir_entries(&socket_dir())?;
+    let mut live = BTreeSet::new();
+    for ns in entries.termd_socks {
+        if let Ok(Some(doc)) = status_of_ns(&ns)
+            && !doc.daemon.exiting
+        {
+            live.insert(ns);
+        }
+    }
+    Ok(live.into_iter().collect())
+}
+
+fn scan_socket_dir_entries(dir: &Path) -> Result<SocketDirEntries> {
+    if let Err(err) = check_socket_dir(dir) {
         if err.chain().any(|e| {
             e.downcast_ref::<io::Error>()
                 .is_some_and(|ioe| ioe.kind() == io::ErrorKind::NotFound)
         }) {
-            return Ok(RawSocketScan::default());
+            return Ok(SocketDirEntries::default());
         }
         return Err(err);
     }
 
-    let entries = match std::fs::read_dir(&dir) {
+    let entries = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(RawSocketScan::default()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(SocketDirEntries::default()),
         Err(e) => return Err(e.into()),
     };
 
-    let mut wall_socks = Vec::new();
-    let mut termd_socks = Vec::new();
+    use std::os::unix::fs::FileTypeExt as _;
+    let mut out = SocketDirEntries::default();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(s) = name.to_str() else {
             continue;
         };
+        let path = dir.join(s);
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+            continue;
+        }
         if let Some(ns) = s
             .strip_prefix("wall-")
             .and_then(|r| r.strip_suffix(".sock"))
         {
             if validate_termd_name("termd namespace", ns).is_ok() {
-                wall_socks.push((ns.to_owned(), dir.join(s)));
+                out.wall_socks.push((ns.to_owned(), path));
             }
         } else if let Some(ns) = s
             .strip_prefix("termd-")
             .and_then(|r| r.strip_suffix(".sock"))
             && validate_termd_name("termd namespace", ns).is_ok()
         {
-            termd_socks.push(ns.to_owned());
+            out.termd_socks.push(ns.to_owned());
         }
     }
+    Ok(out)
+}
+
+fn scan_socket_dir() -> Result<RawSocketScan> {
+    let dir = socket_dir();
+    let entries = scan_socket_dir_entries(&dir)?;
 
     let mut out = RawSocketScan::default();
-    for (ns, path) in wall_socks {
+    for (ns, path) in entries.wall_socks {
         if probe_wall_control(&path)? {
             out.wall_controls.insert(ns);
         }
     }
-    for ns in termd_socks {
+    for ns in entries.termd_socks {
         if let Some(doc) = status_of_ns(&ns)?
             && !doc.daemon.exiting
         {
@@ -1747,6 +1785,44 @@ mod tests {
                 },
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn running_termd_namespaces_lists_live_sorted_and_skips_stale_and_invalid() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if !testing::available() {
+            return;
+        }
+        let srv = testing::setup();
+        testing::create_terminal_in_dir(srv.dir(), "rs-stage", "t1").unwrap();
+        testing::create_terminal_in_dir(srv.dir(), "default", "t1").unwrap();
+        testing::create_terminal_in_dir(srv.dir(), "agents", "t1").unwrap();
+
+        // Stale non-socket, stale unclosed Unix socket, invalid filename, and symlink entries must be omitted.
+        std::fs::write(srv.dir().join("termd-stale.sock"), b"").unwrap();
+        let dead_sock =
+            std::os::unix::net::UnixListener::bind(srv.dir().join("termd-dead.sock")).unwrap();
+        drop(dead_sock);
+        std::fs::write(srv.dir().join("termd-bad name.sock"), b"").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            srv.dir().join("termd-agents.sock"),
+            srv.dir().join("termd-link.sock"),
+        )
+        .unwrap();
+
+        let got = running_termd_namespaces().unwrap();
+        assert_eq!(got, vec!["agents", "default", "rs-stage"]);
+
+        // Unsafe socket dir permissions fail closed.
+        std::fs::set_permissions(srv.dir(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = running_termd_namespaces();
+        std::fs::set_permissions(srv.dir(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(
+            err.is_err(),
+            "unsafe 0755 socket dir must fail closed, got {err:?}"
         );
     }
 }

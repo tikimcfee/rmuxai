@@ -1023,11 +1023,14 @@ pub fn serve_bus_with_log(
         ctx.share()?,
         super::bus_gone::stderr_log(),
     );
-    let handler = Arc::new(super::remote_ops::bus_handler_with_restart_and_version(
-        ctx,
-        Some(Arc::clone(&restart_ctrl)),
-        Some(Arc::clone(&host_ver)),
-    )?);
+    let handler = Arc::new(
+        super::remote_ops::bus_handler_with_restart_version_and_ns(
+            ctx,
+            Some(Arc::clone(&restart_ctrl)),
+            Some(Arc::clone(&host_ver)),
+            Some(serve_non_agent_namespaces),
+        )?,
+    );
     let served_ops: Vec<&str> = agent_bus::ALL_OPS
         .iter()
         .copied()

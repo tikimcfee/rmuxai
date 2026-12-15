@@ -45,6 +45,7 @@ pub use paths::{
     attach_binary, check_test_server, daemon_binary, is_cargo_test_exe, is_test_binary, log_path,
     socket_dir, socket_path, validate_namespace, validate_terminal_id,
 };
+pub use stage::running_termd_namespaces;
 pub use typing::{Refusal, for_namespace, type_into};
 pub use wire::{
     MAX_CLIENT_BYTES, NotRunningError, UnsafeSocketError, WireError, check_socket_dir, daemon_env,

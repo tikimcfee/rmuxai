@@ -207,6 +207,7 @@ impl CanonicalHost {
             agents,
             departed_omitted: self.departed_omitted,
             messages: self.messages,
+            termd_namespaces: Vec::new(),
             sessions,
             sessions_omitted,
             usage_pending,

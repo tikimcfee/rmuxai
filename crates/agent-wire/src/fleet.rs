@@ -1174,6 +1174,11 @@ pub struct HostView {
     /// oldest first), populated as part of the `agents` slice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub messages: Vec<MessageLine>,
+    /// Live, non-exiting `g3d-termd` namespaces served by this host over
+    /// `stream.sock` (sorted, filtered by `--non-agent-namespaces`),
+    /// populated as part of the `agents` slice.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub termd_namespaces: Vec<String>,
     /// Sessions, newest first by last write. A subagent's is wherever its own
     /// last write puts it: group them by `parent_session`.
     #[serde(default)]
@@ -1241,6 +1246,7 @@ impl HostView {
             self.agents.clear();
             self.departed_omitted = 0;
             self.messages.clear();
+            self.termd_namespaces.clear();
         }
         if !kept.contains(&Slice::Sessions) {
             self.sessions.clear();

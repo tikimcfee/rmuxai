@@ -1690,3 +1690,141 @@ fn test_manage_view_hosts_filter_contacts_only_named_hosts() {
         (4, 2, 1)
     );
 }
+
+#[test]
+fn filter_served_termd_namespaces_matches_non_agent_policy() {
+    let env = TestEnv::new();
+    env.ctx
+        .set_termd(std::sync::Arc::new(crate::cli::testenv::NoTerm));
+    let svc = env.service();
+    let candidates = [
+        "rs-stage", "default", "agents", "wall", "team-b", "scratch", "agents", // duplicate
+        "", ".", "..", "bad/ns", "bad name",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect::<Vec<_>>();
+
+    // `--non-agent-namespaces on` (default): advertise all validated namespaces, sorted & deduped.
+    assert_eq!(
+        super::filter_served_termd_namespaces(svc, true, candidates.clone()),
+        vec!["agents", "default", "rs-stage", "scratch", "team-b", "wall"]
+    );
+
+    // `--non-agent-namespaces off`: advertise ONLY allowed agent namespaces (configured primary + stored agents).
+    assert_eq!(
+        super::filter_served_termd_namespaces(svc, false, candidates.clone()),
+        vec!["agents"]
+    );
+
+    // Registering a stored agent in `team-b` immediately permits `team-b` under `--non-agent-namespaces off`.
+    env.ctx
+        .store()
+        .unwrap()
+        .create_agent(&agent_store::Agent {
+            name: "worker-b".into(),
+            session_name: "rpc-cli-worker-b".into(),
+            backend: "shell".into(),
+            namespace: "team-b".into(),
+            created_at: Time::now(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        super::filter_served_termd_namespaces(svc, false, candidates.clone()),
+        vec!["agents", "team-b"]
+    );
+
+    // Deleting that agent revokes `team-b` immediately.
+    env.ctx.store().unwrap().delete_agent("worker-b").unwrap();
+    assert_eq!(
+        super::filter_served_termd_namespaces(svc, false, candidates),
+        vec!["agents"]
+    );
+}
+
+#[test]
+fn local_host_populates_termd_namespaces_respecting_non_agent_flag_and_settings() {
+    crate::require_termd!();
+    let env = TestEnv::with_termd_private();
+    let sock_dir = agent_termd::socket_dir();
+    let agent_ns = env.cfg.termd_namespace.clone();
+    agent_termd::testing::create_terminal_in_dir(&sock_dir, &agent_ns, "t1").unwrap();
+    agent_termd::testing::create_terminal_in_dir(&sock_dir, "default", "t1").unwrap();
+    agent_termd::testing::create_terminal_in_dir(&sock_dir, "rs-stage", "t1").unwrap();
+    agent_termd::testing::create_terminal_in_dir(&sock_dir, "team-b", "t1").unwrap();
+
+    let mut all_ns = vec![
+        agent_ns.clone(),
+        "default".to_string(),
+        "rs-stage".to_string(),
+        "team-b".to_string(),
+    ];
+    all_ns.sort();
+    let mut agent_plus_team = vec![agent_ns.clone(), "team-b".to_string()];
+    agent_plus_team.sort();
+
+    let agents_req = agent_manage::Request {
+        only: vec![agent_manage::Slice::Agents],
+        ..Default::default()
+    };
+
+    // Default (no bus/settings.json, no explicit override): `--non-agent-namespaces on`.
+    let hv_default =
+        super::local_host_with_version_and_ns(&env.ctx, &agents_req, None, None).unwrap();
+    assert_eq!(hv_default.termd_namespaces, all_ns);
+
+    // Explicit `Some(false)` (live `agent bus run --non-agent-namespaces off`): agent namespaces only.
+    let hv_off =
+        super::local_host_with_version_and_ns(&env.ctx, &agents_req, None, Some(false)).unwrap();
+    assert_eq!(hv_off.termd_namespaces, vec![agent_ns.clone()]);
+
+    // Adding a stored agent in `team-b` exposes `team-b` even with `--non-agent-namespaces off`.
+    env.ctx
+        .store()
+        .unwrap()
+        .create_agent(&agent_store::Agent {
+            name: "worker-b".into(),
+            session_name: "rpc-cli-worker-b".into(),
+            backend: "shell".into(),
+            namespace: "team-b".into(),
+            created_at: Time::now(),
+            ..Default::default()
+        })
+        .unwrap();
+    let hv_off_with_agent =
+        super::local_host_with_version_and_ns(&env.ctx, &agents_req, None, Some(false)).unwrap();
+    assert_eq!(hv_off_with_agent.termd_namespaces, agent_plus_team);
+
+    // Saved `bus/settings.json` with `non_agent_namespaces: Some(false)` governs `None` fallback,
+    // while explicit `Some(true)` still overrides it (matching live bus flags).
+    std::fs::create_dir_all(env.ctx.cfg().bus_dir()).unwrap();
+    crate::cli::bus_identity::save_bus_settings(
+        &env.ctx,
+        &crate::cli::bus_identity::BusSettings {
+            listen: String::new(),
+            remote_ops: agent_bus::DEFAULT_REMOTE_OPS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            task_store: None,
+            non_agent_namespaces: Some(false),
+        },
+    )
+    .unwrap();
+    let hv_from_settings =
+        super::local_host_with_version_and_ns(&env.ctx, &agents_req, None, None).unwrap();
+    assert_eq!(hv_from_settings.termd_namespaces, agent_plus_team);
+    let hv_override_on =
+        super::local_host_with_version_and_ns(&env.ctx, &agents_req, None, Some(true)).unwrap();
+    assert_eq!(hv_override_on.termd_namespaces, all_ns);
+
+    // Non-Agents slice omits `termd_namespaces`.
+    let friction_req = agent_manage::Request {
+        only: vec![agent_manage::Slice::Friction],
+        ..Default::default()
+    };
+    let hv_friction =
+        super::local_host_with_version_and_ns(&env.ctx, &friction_req, None, Some(true)).unwrap();
+    assert!(hv_friction.termd_namespaces.is_empty());
+}

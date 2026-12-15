@@ -357,6 +357,7 @@ mod tests {
                 to: "lead@hub".into(),
                 ..MessageLine::default()
             }],
+            termd_namespaces: vec!["agents".into(), "rs-stage".into()],
             sessions: vec![SessionRow {
                 session_id: "s1".into(),
                 harness: "claude".into(),
@@ -383,10 +384,14 @@ mod tests {
         assert_eq!(h.slices, vec![Slice::Agents]);
         assert_eq!(h.agents.len(), 1);
         assert_eq!(h.messages.len(), 1);
+        assert_eq!(h.termd_namespaces, vec!["agents", "rs-stage"]);
         assert!(h.sessions.is_empty() && h.sessions_omitted == 0 && h.usage_pending == 0);
         assert!(h.friction.is_empty() && h.history.is_empty());
         assert_eq!(h.data.db_bytes, 0);
         assert!(h.llm_usage.is_none());
+
+        h.retain_slices(&[Slice::Friction]);
+        assert!(h.termd_namespaces.is_empty());
     }
 
     #[test]

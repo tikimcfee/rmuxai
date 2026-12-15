@@ -252,6 +252,30 @@ mod tests {
         assert_eq!(hv.build_revision, "");
         assert!(!hv.local_changes);
         assert_eq!(hv.practice_ver, 0);
+        assert!(hv.termd_namespaces.is_empty());
+
+        // Empty `termd_namespaces` is omitted on the wire; populated values round-trip cleanly.
+        let empty_wire = serde_json::to_string(&hv).unwrap();
+        assert!(
+            !empty_wire.contains("termd_namespaces"),
+            "empty termd_namespaces must be omitted: {empty_wire}"
+        );
+        let with_ns = HostView {
+            host: "workstation".into(),
+            reachable: true,
+            termd_namespaces: vec!["agents".into(), "default".into(), "rs-stage".into()],
+            ..Default::default()
+        };
+        let ns_wire = serde_json::to_string(&with_ns).unwrap();
+        assert!(
+            ns_wire.contains(r#""termd_namespaces":["agents","default","rs-stage"]"#),
+            "{ns_wire}"
+        );
+        let ns_back: HostView = serde_json::from_str(&ns_wire).unwrap();
+        assert_eq!(
+            ns_back.termd_namespaces,
+            vec!["agents", "default", "rs-stage"]
+        );
     }
 
     /// Golden wire-compatibility test: an older consumer decoding `MessageLine`

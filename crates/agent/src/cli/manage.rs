@@ -1,6 +1,6 @@
 //! Internal manage/view engine backing `OP_MANAGE` (`bus_control.rs`, `remote_ops.rs`)
 //! and `dream` session inspection (`all_rows`).
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -504,6 +504,18 @@ pub(crate) fn local_host_with_version(
     req: &Request,
     version_stamp: Option<(String, u64)>,
 ) -> anyhow::Result<HostView> {
+    local_host_with_version_and_ns(ctx, req, version_stamp, None)
+}
+
+/// Same as [`local_host_with_version`], accepting the running bus's explicit
+/// `--non-agent-namespaces` setting (`None` falls back to `bus/settings.json`,
+/// defaulting to `true`).
+pub(crate) fn local_host_with_version_and_ns(
+    ctx: &Ctx,
+    req: &Request,
+    version_stamp: Option<(String, u64)>,
+    serve_non_agent_namespaces: Option<bool>,
+) -> anyhow::Result<HostView> {
     let svc = ctx.service()?;
     let store = ctx.store()?;
     let now = Utc::now();
@@ -522,10 +534,15 @@ pub(crate) fn local_host_with_version(
         DEPARTED_LIMIT
     };
     let build = super::fleet::host_build();
-    let is_explicit_leaf = matches!(
-        super::bus_identity::load_bus_settings(ctx),
-        Ok(Some(saved)) if !saved.effective_task_store()
-    );
+    let saved_bus_settings = super::bus_identity::load_bus_settings(ctx).ok().flatten();
+    let is_explicit_leaf = saved_bus_settings
+        .as_ref()
+        .is_some_and(|saved| !saved.effective_task_store());
+    let effective_non_agent_ns = serve_non_agent_namespaces.unwrap_or_else(|| {
+        saved_bus_settings
+            .as_ref()
+            .is_none_or(|saved| saved.effective_non_agent_namespaces())
+    });
     let snap = build_host_snapshot(
         svc,
         store,
@@ -603,6 +620,9 @@ pub(crate) fn local_host_with_version(
         None
     };
     let mut hv = snap.into_host_view(slices, sessions, omitted, usage_pending, data, llm);
+    if wants_agents {
+        hv.termd_namespaces = collect_served_termd_namespaces(svc, effective_non_agent_ns);
+    }
     if wants_roster {
         hv.roster = match build_local_roster_view(ctx) {
             Ok(r) => Some(r),
@@ -613,6 +633,51 @@ pub(crate) fn local_host_with_version(
         };
     }
     Ok(hv)
+}
+
+/// Filters live `g3d-termd` namespaces by this host's `--non-agent-namespaces`
+/// policy, matching [`super::bus_stream::BusServiceResolver`]'s exact gate.
+///
+/// When `serve_non_agent_namespaces` is `true`, every validated namespace is
+/// kept; when `false`, only namespaces accepted by
+/// [`agent_service::AgentService::is_allowed_agent_namespace`] are kept.
+/// Returns a sorted, deduplicated list.
+pub(crate) fn filter_served_termd_namespaces(
+    svc: &agent_service::AgentService,
+    serve_non_agent_namespaces: bool,
+    live_namespaces: impl IntoIterator<Item = String>,
+) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    for ns in live_namespaces {
+        if ns.is_empty() || ns == "." || ns == ".." {
+            continue;
+        }
+        if agent_base::config::validate_termd_name("termd namespace", &ns).is_err() {
+            continue;
+        }
+        if !serve_non_agent_namespaces && !svc.is_allowed_agent_namespace(&ns) {
+            continue;
+        }
+        out.insert(ns);
+    }
+    out.into_iter().collect()
+}
+
+fn collect_served_termd_namespaces(
+    svc: &agent_service::AgentService,
+    serve_non_agent_namespaces: bool,
+) -> Vec<String> {
+    if agent_termd::check_test_server().is_err() {
+        return Vec::new();
+    }
+    let live = match agent_termd::running_termd_namespaces() {
+        Ok(ns) => ns,
+        Err(err) => {
+            eprintln!("agent: termd namespace discovery unavailable: {err:#}");
+            return Vec::new();
+        }
+    };
+    filter_served_termd_namespaces(svc, serve_non_agent_namespaces, live)
 }
 
 /// Builds `HostView.roster` for this host (`Slice::Roster`), combining
