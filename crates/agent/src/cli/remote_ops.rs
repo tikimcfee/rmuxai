@@ -18,7 +18,7 @@ use super::root::{Ctx, CtxShare, SharedBuf};
 /// and resume, whose logic lives here in the CLI (Go: busHandler). Each
 /// request gets a Ctx of its own over ctx's store, termd and service.
 pub fn bus_handler(ctx: &Ctx) -> anyhow::Result<RpcHandler> {
-    bus_handler_with_opts(ctx, Arc::clone(ctx.service()?), None, None)
+    bus_handler_with_opts(ctx, Arc::clone(ctx.service()?), None, None, None)
 }
 
 /// [`bus_handler`] wired with a host-local [`RestartController`] for `OP_RESTART`.
@@ -37,13 +37,31 @@ pub fn bus_handler_with_restart_and_version(
     restart: Option<Arc<RestartController>>,
     host_ver: Option<Arc<agent_bus::HostVersionState>>,
 ) -> anyhow::Result<RpcHandler> {
-    bus_handler_with_opts(ctx, Arc::clone(ctx.service()?), restart, host_ver)
+    bus_handler_with_restart_version_and_ns(ctx, restart, host_ver, None)
+}
+
+/// [`bus_handler_with_restart_and_version`] also wiring this bus's live
+/// `--non-agent-namespaces` setting so `HostView.termd_namespaces` matches
+/// [`super::bus_stream::BusServiceResolver`]'s exact gate.
+pub fn bus_handler_with_restart_version_and_ns(
+    ctx: &Ctx,
+    restart: Option<Arc<RestartController>>,
+    host_ver: Option<Arc<agent_bus::HostVersionState>>,
+    serve_non_agent_namespaces: Option<bool>,
+) -> anyhow::Result<RpcHandler> {
+    bus_handler_with_opts(
+        ctx,
+        Arc::clone(ctx.service()?),
+        restart,
+        host_ver,
+        serve_non_agent_namespaces,
+    )
 }
 
 /// bus_handler serving svc's ops (tests: a service with a config of its
 /// own); logs and resume still run on ctx's.
 pub fn bus_handler_with(ctx: &Ctx, svc: Arc<AgentService>) -> anyhow::Result<RpcHandler> {
-    bus_handler_with_opts(ctx, svc, None, None)
+    bus_handler_with_opts(ctx, svc, None, None, None)
 }
 
 fn bus_handler_with_opts(
@@ -51,6 +69,7 @@ fn bus_handler_with_opts(
     svc: Arc<AgentService>,
     restart_ctrl: Option<Arc<RestartController>>,
     host_ver: Option<Arc<agent_bus::HostVersionState>>,
+    serve_non_agent_namespaces: Option<bool>,
 ) -> anyhow::Result<RpcHandler> {
     let share = ctx.share()?;
     let logs_share = share.clone();
@@ -98,7 +117,12 @@ fn bus_handler_with_opts(
                 // stamped version is never newer than the snapshot contents.
                 let stamp = manage_ver.as_ref().map(|v| v.snapshot());
                 let qctx = manage_share.quiet_ctx();
-                super::manage::local_host_with_version(&qctx, &req, stamp)
+                super::manage::local_host_with_version_and_ns(
+                    &qctx,
+                    &req,
+                    stamp,
+                    serve_non_agent_namespaces,
+                )
             })),
             manage_cache_pre: Some(Box::new(move |req| {
                 super::manage::manage_cache_pre(&manage_data_dir, req)

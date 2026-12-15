@@ -288,6 +288,7 @@ fn merge_host_slices(
                     slot.agents = next;
                 }
                 slot.messages = hv.messages.clone();
+                slot.termd_namespaces = hv.termd_namespaces.clone();
             }
             Slice::Sessions => {
                 slot.sessions = hv.sessions.clone();
@@ -6125,5 +6126,46 @@ mod tests {
                 .map(|d| (d.item.title.as_str(), d.item.state.as_str())),
             Some(("from rpc", "active"))
         );
+    }
+
+    #[test]
+    fn merge_host_slices_updates_and_preserves_termd_namespaces() {
+        let mut slot = HostView {
+            host: "hub".into(),
+            reachable: true,
+            slices: vec![Slice::Agents],
+            termd_namespaces: vec!["agents".into(), "default".into()],
+            ..HostView::default()
+        };
+
+        // A non-Agents slice merge (e.g. Friction) must preserve existing termd_namespaces.
+        merge_host_slices(
+            &mut slot,
+            HostView {
+                host: "hub".into(),
+                reachable: true,
+                slices: vec![Slice::Friction],
+                termd_namespaces: Vec::new(),
+                ..HostView::default()
+            },
+            &[Slice::Friction],
+            false,
+        );
+        assert_eq!(slot.termd_namespaces, vec!["agents", "default"]);
+
+        // An Agents slice merge updates termd_namespaces to the fresh list.
+        merge_host_slices(
+            &mut slot,
+            HostView {
+                host: "hub".into(),
+                reachable: true,
+                slices: vec![Slice::Agents],
+                termd_namespaces: vec!["agents".into(), "rs-stage".into()],
+                ..HostView::default()
+            },
+            &[Slice::Agents],
+            false,
+        );
+        assert_eq!(slot.termd_namespaces, vec!["agents", "rs-stage"]);
     }
 }

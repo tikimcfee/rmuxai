@@ -2649,6 +2649,7 @@ pub(crate) fn clean_host_view(v: &mut agent_wire::HostView) {
         agents,
         departed_omitted,
         messages,
+        termd_namespaces,
         sessions,
         sessions_omitted,
         usage_pending,
@@ -2676,6 +2677,9 @@ pub(crate) fn clean_host_view(v: &mut agent_wire::HostView) {
     assert_clean_scalar(departed_omitted);
     for m in messages {
         clean_message_line(m);
+    }
+    for ns in termd_namespaces {
+        sanitize_terminal_in_place(ns);
     }
     for s in sessions {
         clean_session_row(s);
@@ -3609,6 +3613,7 @@ mod tests {
             agents: hv_agents,
             departed_omitted: 0,
             messages: dirty_messages.clone(),
+            termd_namespaces: vec![dirty("agents"), dirty("rs-stage")],
             sessions: dirty_sessions.clone(),
             sessions_omitted: 0,
             usage_pending: 0,
@@ -4263,6 +4268,7 @@ mod tests {
             agents,
             departed_omitted: 0,
             messages,
+            termd_namespaces: vec!["agents".to_string(), "default".to_string()],
             sessions,
             sessions_omitted: 0,
             usage_pending: 0,
