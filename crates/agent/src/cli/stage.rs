@@ -470,18 +470,19 @@ mod tests {
             .collect();
         crate::require_bus!(env.serve_as_h1());
 
-        // Stage into `--ns default` over the bus (`--host h1`).
+        // Stage over the bus (`--host h1`) into a group of this test's own: tests share a termd
+        // directory, and another one stages into `default`.
         let (out, res) = env.run(&[
             "stage",
             "echo bus-$((20+22))",
             "--ns",
-            "default",
+            "over-bus",
             "--host",
             "h1",
         ]);
         res.unwrap();
         assert!(
-            out.contains("Staged in terminal \"stage-1\" in namespace \"default\" on h1")
+            out.contains("Staged in terminal \"stage-1\" in namespace \"over-bus\" on h1")
                 && out.contains("waiting for Enter")
                 && out.contains("echo bus-$((20+22))")
                 && !out.contains("bus-42"),
@@ -493,7 +494,7 @@ mod tests {
             "stage",
             "echo next",
             "--ns",
-            "default",
+            "over-bus",
             "--id",
             "stage-1",
             "--host",
@@ -503,21 +504,21 @@ mod tests {
         assert!(err.contains("already exists"), "{err}");
 
         // `--list --json` reports the staged terminal.
-        let (out, res) = env.run(&["stage", "--list", "--host", "h1", "--json"]);
+        let (out, res) = env.run(&["stage", "--list", "--ns", "over-bus", "--host", "h1", "--json"]);
         res.unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert_eq!(v["host"], "h1");
         assert_eq!(v["terminals"][0]["id"], "stage-1");
-        assert_eq!(v["terminals"][0]["ns"], "default");
+        assert_eq!(v["terminals"][0]["ns"], "over-bus");
         // A person staged it: the host is the one the bus verified, this env's.
         assert_eq!(v["terminals"][0]["by"], "person@local");
 
         // `--close` removes the staged terminal.
-        let (out, res) = env.run(&["stage", "--close", "stage-1", "--host", "h1"]);
+        let (out, res) = env.run(&["stage", "--close", "stage-1", "--ns", "over-bus", "--host", "h1"]);
         res.unwrap();
         assert_eq!(
             out,
-            "Closed staged terminal \"stage-1\" in namespace \"default\" on h1.\n"
+            "Closed staged terminal \"stage-1\" in namespace \"over-bus\" on h1.\n"
         );
 
         // When a peer narrows `stage` out of `--remote-ops`, `--json` says `unanswered`.
