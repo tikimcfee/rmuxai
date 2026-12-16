@@ -676,8 +676,10 @@ mod tests {
             let _ = done_tx.send(());
         });
 
+        // Only a deadlock bound: other tests in this binary hold the env lock for seconds
+        // (each setup() for its whole run), so the writer may queue behind them.
         done_rx
-            .recv_timeout(Duration::from_secs(5))
+            .recv_timeout(Duration::from_secs(60))
             .expect("re-entrant SharedGuard deadlocked behind waiting EnvGuard writer");
         reader.join().expect("reader thread");
     }
