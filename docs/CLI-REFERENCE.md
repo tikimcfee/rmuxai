@@ -573,38 +573,25 @@ from that host's bus rather than through `fleet`. A record is a hint and grants
 nothing: check the target before typing into it. `docs/FLEET.md` ("Client
 focus") has the JSON shape.
 
-### Staging commands on a display
+### Staging commands
 
 ```bash
-agent stage 'cargo test -p mycrate'                  # active display here: open a clean terminal, type without Enter
-agent stage --host laptop 'git status -sb'           # on another host's active display, over the bus
-agent stage --run --id dev 'npm run dev'             # type it and press Enter, for people to watch
-agent stage --cwd ~/src/app --ns default 'make lint' # explicit cwd and display namespace
-agent stage --list --host laptop                     # displays (active marked *) and staged terminals
-agent stage --close stage-1 --host laptop            # close a terminal agent stage created
+agent stage 'cargo test -p mycrate'              # new terminal in namespace default, typed, waiting for Enter
+agent stage --run --id dev 'npm run dev'         # type it and press Enter, for people to watch
+agent stage --ns lab --host laptop 'git status'  # in another namespace, on another host
+agent stage --list --host laptop                 # stage's terminals, by namespace
+agent stage --close dev                          # close one (never a terminal stage didn't open)
 ```
 
-`stage` discovers a host's display `g3d-termd` namespaces (any namespace a
-display client views, i.e. with a subscriber on one of its terminals whose
-termd client name is exactly one in that host's `display_clients`, plus
-`default` (`desktop`) and the configured `display_namespace`; every other
-namespace but the host's agents namespace is refused), opens a clean login shell (`env_base:
-None`, tagged `RMUXAI_STAGED=1` and `RMUXAI_STAGED_BY=<caller>`), types
-`<text>`, and prints the screen. It always opens a new terminal (`--id` names
-it; an id that exists is refused) and never types into an existing one: that
-is `agent keys --terminal`. Without `--run` the command waits for a person's
-Enter: a command a permission check refused must be staged this way. With
-`--run`, Enter is pressed once the typed text shows at the end of the screen
-(not waited for after); if it never shows, Enter isn't pressed, the reply's
-`ran` is `false`, and stage exits non-zero. `ran` comes back on every staged
-reply; a host that predates `--run` leaves it out, which reads as not run.
-Remote `--run` also needs `keys` in that host's `--remote-ops`. Heavy jobs go
-to `agent run`. `<text>` is one line of at most 4096 non-control characters
-(no newlines, tabs, or escapes), with no bidi, zero-width or line-separator
-characters either: a person approves what they see, so it must be what runs.
-With `--ns` omitted, `stage` requires an actively viewed display and refuses
-with `no_display` rather than starting an unseen daemon. `--close` closes only
-`RMUXAI_STAGED=1` terminals.
+`stage` opens a new terminal in `--ns` (default `default`), types the command,
+and prints the screen; Stage shows every namespace, so it can be watched there.
+Without `--run` the command waits for a person's Enter: a command a permission
+check refused must be staged this way. With `--run`, Enter goes in once the
+typed text shows; the reply's `ran` says whether it did (stage exits non-zero
+if not, and a host that predates `--run` leaves `ran` out). It never types into
+an existing terminal (`agent keys --terminal` does), `--id` that exists is
+refused, and remote `--run` needs `keys` in that host's `--remote-ops`. Heavy
+jobs go to `agent run`.
 
 ### Events, for displays
 
@@ -889,8 +876,6 @@ CLI flags always override `config.json` for a single run:
 | `backend` | string | `""` | `--backend` (restart-required for running bus) |
 | `host` | string | hostname | `AGENT_HOST` when unset in config (restart-required) |
 | `termd_namespace` | string | `"agents"` | `--termd-ns`, `RMUXAI_TERMD_NS` (restart-required) |
-| `display_namespace` | string | `""` | `RMUXAI_DISPLAY_NS` |
-| `display_clients` | list of strings | `["glyph-host-stage"]` | config.json only: termd client names that are a person's display for `agent stage` (exact, case-sensitive; `[]` admits none; `null` restores the default) |
 | `default_scrollback` | int | `500` | `agent logs --screen --lines` |
 | `startup_delay` | int (ns) | `2000000000` (2s) | post-launch wait before sending initial task (`0` disables) |
 | `submit_wait` | int (ns) | `3000000000` (3s) | input-box submission check timeout (`0` disables) |
@@ -912,7 +897,7 @@ CLI flags always override `config.json` for a single run:
 
 **Validation & warnings:** Unknown keys in `<data dir>/config.json` are ignored and emit a warning on stderr naming the file and key (even when `quiet: true`), and are also listed in `agent config [--json]` (`warnings` is always present in JSON). Unknown-key warnings are suppressed (and cleared from `agent config`) for `--backend-config <file>`, which may be a custom backend definition. Invalid values (wrong type, out of range, bad syntax) fail fast with an error naming both the key and file.
 
-**Live reload in `agent bus run`:** Unless started with `--backend-config` (which disables watching and shows `config watcher: disabled (--backend-config)`), the bus watches `<data dir>/config.json` using OS file notifications (`inotify` `IN_CLOSE_WRITE`/rename/delete on Linux, `kqueue` on macOS; zero polling). Edits apply live to `spawn.*`, `run.*`, `focus.*`, `quiet` (preserving a startup `-q`/`--quiet=false` override), `display_namespace` and `display_clients` (validated on reload), `default_scrollback`, `startup_delay`, `submit_wait`, and transcript directories, invalidating the manage view cache when view-affecting keys change and publishing `changed:roster` through the host version funnel whenever `spawn.*` changes. Save edits atomically via write-to-temp + rename: a delete-then-create save briefly reloads built-in defaults between unlink and recreate. Invalid edits preserve the previous valid config and surface in `agent bus status` (`config watcher: error: ...`). Startup-fixed keys (`host`, `database_path`, `log_dir`, `state_dir`, `termd_namespace`, `termd_binary`, `g3d_binary`, `agent_binary`, `backend`, `session_prefix`, `tasks`) stay unchanged until the bus restarts and log a restart-required notice on stderr when changed in the file.
+**Live reload in `agent bus run`:** Unless started with `--backend-config` (which disables watching and shows `config watcher: disabled (--backend-config)`), the bus watches `<data dir>/config.json` using OS file notifications (`inotify` `IN_CLOSE_WRITE`/rename/delete on Linux, `kqueue` on macOS; zero polling). Edits apply live to `spawn.*`, `run.*`, `focus.*`, `quiet` (preserving a startup `-q`/`--quiet=false` override), `default_scrollback`, `startup_delay`, `submit_wait`, and transcript directories, invalidating the manage view cache when view-affecting keys change and publishing `changed:roster` through the host version funnel whenever `spawn.*` changes. Save edits atomically via write-to-temp + rename: a delete-then-create save briefly reloads built-in defaults between unlink and recreate. Invalid edits preserve the previous valid config and surface in `agent bus status` (`config watcher: error: ...`). Startup-fixed keys (`host`, `database_path`, `log_dir`, `state_dir`, `termd_namespace`, `termd_binary`, `g3d_binary`, `agent_binary`, `backend`, `session_prefix`, `tasks`) stay unchanged until the bus restarts and log a restart-required notice on stderr when changed in the file.
 
 ## Data
 

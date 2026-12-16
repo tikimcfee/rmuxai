@@ -338,9 +338,6 @@ pub const STAGE_CLOSE: &str = "close";
 
 pub const STAGE_ACTIONS: &[&str] = &[STAGE_STAGE, STAGE_LIST, STAGE_CLOSE];
 
-pub const STAGE_NO_DISPLAY: &str = "no_display";
-pub const STAGE_AMBIGUOUS_DISPLAY: &str = "ambiguous_display";
-pub const STAGE_DISALLOWED_NS: &str = "disallowed_ns";
 pub const STAGE_NOT_STAGED: &str = "not_staged";
 pub const STAGE_NO_TERMINAL: &str = "no_terminal";
 pub const STAGE_INPUT_FULL: &str = "input_full";
@@ -390,29 +387,6 @@ pub struct StageRequest {
     pub from: String,
 }
 
-/// One display (or agent) namespace reported by [`StageResponse`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StageDisplay {
-    #[serde(default, deserialize_with = "null_default")]
-    pub ns: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub kind: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub viewer: String,
-    #[serde(default)]
-    pub running: bool,
-    #[serde(default)]
-    pub active: bool,
-    #[serde(default)]
-    pub terminals: i64,
-    #[serde(default)]
-    pub staged: i64,
-}
-
 /// One live staged terminal reported by `agent stage --list`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagedTerminalInfo {
@@ -458,20 +432,6 @@ pub struct StagedInfo {
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
-    pub kind: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub viewer: String,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub active: bool,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
     pub cwd: String,
     #[serde(
         default,
@@ -486,18 +446,6 @@ pub struct StagedInfo {
 pub struct StageResponse {
     #[serde(default, deserialize_with = "null_default")]
     pub host: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub active_ns: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub displays: Vec<StageDisplay>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged: Option<StagedInfo>,
     #[serde(

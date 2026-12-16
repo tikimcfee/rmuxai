@@ -669,9 +669,8 @@ fn e2e_bus_start_waits_out_a_slow_launch() {
     h.bus_started.set(false);
 }
 
-// Display discovery and command staging across two hosts with separate termd
-// socket dirs: hub has no display; laptop has a namespace Stage views
-// (custom-stage, with an unstaged user-shell) and an unviewed wall-host daemon.
+// Command staging across two hosts with separate termd socket dirs: laptop has
+// a namespace (custom-stage) holding an unstaged user-shell.
 #[test]
 fn e2e_stage_across_two_hosts() {
     require_termd!();
@@ -679,57 +678,12 @@ fn e2e_stage_across_two_hosts() {
     let hub = Host::new_isolated_termd("hub");
     let laptop = Host::new_isolated_termd("laptop");
     link(&hub, &laptop);
-
-    // Unviewed background wall-host daemon + custom-stage viewed by Stage + unstaged user-shell on laptop.
-    agent_termd::testing::create_terminal_in_dir(laptop.termd_dir(), "wall-host", "bg-1")
-        .expect("decoy wall-host");
     agent_termd::testing::create_terminal_in_dir(laptop.termd_dir(), "custom-stage", "user-shell")
         .expect("unstaged user-shell");
-    let _stage_view = agent_termd::testing::view_terminal_in_dir(
-        laptop.termd_dir(),
-        "custom-stage",
-        "user-shell",
-        "glyph-host-stage",
-    )
-    .expect("Stage views user-shell");
     let proj = laptop.root.path().join("home/proj");
     std::fs::create_dir_all(&proj).unwrap();
 
-    // 1. Hub has no active display: refused with no_display rather than starting an unseen daemon.
-    let o = hub.run(&["stage", "echo local", "--json"]);
-    assert_eq!(o.code, 1, "{o:?}");
-    assert_eq!(json(&o.stdout)["reason"], "no_display", "{}", o.stdout);
-    assert!(
-        o.stderr.contains("no active display on hub"),
-        "{}",
-        o.stderr
-    );
-
-    // 2. Laptop --list discovers custom-stage (active) and ignores the wall-host daemon;
-    //    explicit --ns wall-host is refused as disallowed_ns.
-    let o = hub
-        .run(&["stage", "--list", "--host", "laptop"])
-        .ok("stage --list --host laptop");
-    assert!(
-        o.stdout
-            .contains("* custom-stage  display (glyph-host-stage, viewed now, 1 terminal)")
-            && !o.stdout.contains("wall-host"),
-        "{}",
-        o.stdout
-    );
-    let o = hub.run(&[
-        "stage",
-        "--host",
-        "laptop",
-        "--ns",
-        "wall-host",
-        "echo bad",
-        "--json",
-    ]);
-    assert_eq!(o.code, 1, "{o:?}");
-    assert_eq!(json(&o.stdout)["reason"], "disallowed_ns", "{}", o.stdout);
-
-    // 3. Agent w on hub stages a command onto laptop's active display in ~/proj:
+    // 1. Agent w on hub stages a command in laptop's custom-stage in ~/proj:
     //    opens stage-1, types without pressing Enter, and records RMUXAI_STAGED_BY=w@hub.
     hub.run(&["spawn", "w", "--backend", "shell"]).ok("spawn w");
     let o = hub
@@ -738,6 +692,8 @@ fn e2e_stage_across_two_hosts() {
                 "stage",
                 "--host",
                 "laptop",
+                "--ns",
+                "custom-stage",
                 "--cwd",
                 "~/proj",
                 "echo staged-$((6*7))",
@@ -748,7 +704,7 @@ fn e2e_stage_across_two_hosts() {
         .ok("stage from w@hub");
     assert!(
         o.stdout.starts_with(
-            "Staged in terminal \"stage-1\" in namespace \"custom-stage\" on laptop (display, viewed now; waiting for Enter):\n"
+            "Staged in terminal \"stage-1\" in namespace \"custom-stage\" on laptop (waiting for Enter):\n"
         ) && o.stdout.contains("echo staged-$((6*7))")
             && !o.stdout.contains("staged-42"),
         "{}",
@@ -769,7 +725,6 @@ fn e2e_stage_across_two_hosts() {
         .run(&["stage", "--list", "--host", "laptop", "--json"])
         .ok("stage --list --json");
     let list_json = json(&o.stdout);
-    assert_eq!(list_json["active_ns"], "custom-stage", "{list_json}");
     assert_eq!(list_json["terminals"][0]["id"], "stage-1", "{list_json}");
     assert_eq!(list_json["terminals"][0]["by"], "w@hub", "{list_json}");
     assert_eq!(
@@ -778,7 +733,7 @@ fn e2e_stage_across_two_hosts() {
         "{list_json}"
     );
 
-    // 4. --run opens the next terminal on laptop and presses Enter there: the command runs.
+    // 2. --run opens the next terminal on laptop and presses Enter there: the command runs.
     let o = hub
         .run_with(
             &[
@@ -786,6 +741,8 @@ fn e2e_stage_across_two_hosts() {
                 "--run",
                 "--host",
                 "laptop",
+                "--ns",
+                "custom-stage",
                 "echo remote-$((20+22))",
                 "--json",
             ],
@@ -807,7 +764,7 @@ fn e2e_stage_across_two_hosts() {
         (s, ok)
     });
 
-    // 5. An existing id is never typed into, and an unstaged user-shell is never closed;
+    // 3. An existing id is never typed into, and an unstaged user-shell is never closed;
     //    stage-1 closes cleanly.
     let o = hub.run(&[
         "stage",
@@ -850,7 +807,7 @@ fn e2e_stage_across_two_hosts() {
         "unstaged user-shell must survive: {user_still_there:?}"
     );
 
-    // 6. Narrowing laptop's --remote-ops to exclude stage refuses remote stage with unanswered.
+    // 4. Narrowing laptop's --remote-ops to exclude stage refuses remote stage with unanswered.
     laptop
         .run(&["bus", "restart", "--remote-ops", "fleet"])
         .ok("bus restart --remote-ops fleet");

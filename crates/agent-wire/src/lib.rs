@@ -24,10 +24,9 @@ pub use actions::{
     MAX_TRANSCRIPT_REPLY, OP_CLEANUP, OP_FLEET, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME,
     OP_REVIVE, OP_STAGE, OP_TASKS, OP_TRANSCRIPT, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS,
     RESPONSE_DELIVER, RESPONSE_DENY, RESPONSE_TEXT, RespondRequest, RespondResponse, ResumeRequest,
-    ResumeResponse, ReviveRequest, ReviveResponse, STAGE_ACTIONS, STAGE_AMBIGUOUS_DISPLAY,
-    STAGE_CLOSE, STAGE_DISALLOWED_NS, STAGE_ERROR, STAGE_INPUT_FULL, STAGE_LIST, STAGE_NO_DISPLAY,
-    STAGE_NO_TERMINAL, STAGE_NOT_STAGED, STAGE_STAGE, STAGE_UNANSWERED, StageDisplay, StageRequest,
-    StageResponse, StagedInfo, StagedTerminalInfo,
+    ResumeResponse, ReviveRequest, ReviveResponse, STAGE_ACTIONS, STAGE_CLOSE, STAGE_ERROR,
+    STAGE_INPUT_FULL, STAGE_LIST, STAGE_NO_TERMINAL, STAGE_NOT_STAGED, STAGE_STAGE,
+    STAGE_UNANSWERED, StageRequest, StageResponse, StagedInfo, StagedTerminalInfo,
 };
 pub use control::{
     CAP_ROSTER, CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS, CONTROL_EV_BUS,
@@ -931,21 +930,10 @@ mod tests {
         );
         let stage_resp = StageResponse {
             host: "workstation".into(),
-            active_ns: "wall".into(),
-            displays: vec![StageDisplay {
-                ns: "wall".into(),
-                kind: "display".into(),
-                viewer: "glyph3d".into(),
-                running: true,
-                active: true,
-                terminals: 4,
-                staged: 1,
-            }],
             staged: Some(StagedInfo {
-                ns: "wall".into(),
+                ns: "default".into(),
                 id: "staged-1".into(),
                 ran: true,
-                active: true,
                 ..Default::default()
             }),
             ..Default::default()

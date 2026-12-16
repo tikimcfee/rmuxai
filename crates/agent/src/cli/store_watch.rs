@@ -1277,7 +1277,7 @@ impl BusConfigReloadState {
 }
 
 /// Reloads `<data dir>/config.json` into `svc`'s live config overlay,
-/// validating `termd_namespace`/`display_namespace`, invalidating the manage
+/// validating `termd_namespace`, invalidating the manage
 /// view cache when manage-affecting keys change, keeping the previous valid
 /// config on parse/validation errors, re-applying startup flag overrides, and
 /// logging unknown keys or newly changed restart-required keys via `log`.
@@ -2552,14 +2552,14 @@ mod tests {
             "status must report reload error"
         );
 
-        // 4. Invalid `display_namespace` -> rejected by validate_termd(), keeps prior valid config.
-        atomic_write(r#"{"display_namespace":"bad/ns","spawn":{"effort":"low"}}"#);
+        // 4. Invalid `termd_namespace` -> rejected by validate_termd(), keeps prior valid config.
+        atomic_write(r#"{"termd_namespace":"bad/ns","spawn":{"effort":"low"}}"#);
         rx.recv_timeout(WAIT)
-            .expect("watcher must fire on invalid display_namespace");
+            .expect("watcher must fire on invalid termd_namespace");
         assert_eq!(
             svc.live_config().spawn.effort,
             "xhigh",
-            "invalid display_namespace must keep previous valid config"
+            "invalid termd_namespace must keep previous valid config"
         );
         assert!(
             status
@@ -2567,18 +2567,6 @@ mod tests {
                 .starts_with("error:"),
             "status must report validate_termd error"
         );
-
-        // 4b. An invalid `display_clients` entry is refused too and keeps the prior config;
-        //     a valid list then applies live.
-        atomic_write(r#"{"display_clients":["kiosk-view "],"spawn":{"effort":"low"}}"#);
-        rx.recv_timeout(WAIT)
-            .expect("watcher must fire on invalid display_clients");
-        assert_eq!(svc.live_config().spawn.effort, "xhigh");
-        assert_eq!(svc.live_config().display_clients(), ["glyph-host-stage"]);
-        atomic_write(r#"{"display_clients":["kiosk-view"],"spawn":{"effort":"xhigh"}}"#);
-        rx.recv_timeout(WAIT)
-            .expect("watcher must fire on valid display_clients");
-        assert_eq!(svc.live_config().display_clients(), ["kiosk-view"]);
 
         // 5. Valid JSON editing restart-required `host` & `tasks.checks` + live `spawn.effort` ->
         //    preserves startup host and tasks, applies live field, logs restart notice once, clears error.

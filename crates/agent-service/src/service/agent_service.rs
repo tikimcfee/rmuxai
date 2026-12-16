@@ -1005,10 +1005,6 @@ impl AgentService {
             ("AGENT_HOST".to_string(), self.cfg.host.clone()),
             ("RMUXAI_TERMD_NS".to_string(), ns),
         ]);
-        let display_namespace = self.live_config().display_namespace;
-        if !display_namespace.is_empty() {
-            env.insert("RMUXAI_DISPLAY_NS".into(), display_namespace);
-        }
         if !self.cfg.termd_binary.is_empty() {
             env.insert("G3D_TERMD_BIN".into(), self.cfg.termd_binary.clone());
         }

@@ -979,7 +979,7 @@ pub struct StateResponse {
 // (`FleetRequest`, `FleetView`, `FleetHost`, `FleetAgent`, ...) live in
 // `agent-wire` and are re-exported at the top of this module.
 
-// `StageRequest`, `StageDisplay`, `StagedTerminalInfo`, `StagedInfo`, `StageResponse`,
+// `StageRequest`, `StagedTerminalInfo`, `StagedInfo`, `StageResponse`,
 // and `STAGE_*` live in `agent_wire::actions` and are re-exported at the top of this module.
 
 /// Sentinel error meaning no bus is running on this host.

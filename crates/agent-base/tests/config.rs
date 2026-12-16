@@ -265,45 +265,20 @@ fn test_validate_termd() {
 }
 
 #[test]
-fn test_display_clients_default_replace_empty_and_invalid() {
-    let mut cfg = Config::default();
-    assert_eq!(cfg.display_clients(), ["glyph-host-stage"]);
-
-    // Setting the key replaces the default; [] admits none; null goes back to the default.
-    cfg.unmarshal_json(br#"{"display_clients":["kiosk-view","wall-view"]}"#)
-        .unwrap();
-    assert_eq!(cfg.display_clients(), ["kiosk-view", "wall-view"]);
-    cfg.unmarshal_json(br#"{"display_clients":[]}"#).unwrap();
-    assert!(cfg.display_clients().is_empty());
-    cfg.unmarshal_json(br#"{"display_clients":null}"#).unwrap();
-    assert_eq!(cfg.display_clients(), ["glyph-host-stage"]);
-
-    // Entries that could never be one exact termd client name are refused, as is a non-list.
-    let long = format!(r#"{{"display_clients":["{}"]}}"#, "x".repeat(129));
-    for bad in [
-        r#"{"display_clients":[""]}"#,
-        r#"{"display_clients":[" kiosk"]}"#,
-        r#"{"display_clients":["kiosk "]}"#,
-        r#"{"display_clients":["kio\nsk"]}"#,
-        r#"{"display_clients":["kio\u0007sk"]}"#,
-        r#"{"display_clients":["kio\u200bsk"]}"#,
-        r#"{"display_clients":["ok", 3]}"#,
-        r#"{"display_clients":"kiosk"}"#,
-        long.as_str(),
-    ] {
-        let mut c = Config::default();
-        assert!(c.unmarshal_json(bad.as_bytes()).is_err(), "accepted {bad}");
-    }
-    let mut ok = Config::default();
-    ok.unmarshal_json(format!(r#"{{"display_clients":["{}"]}}"#, "x".repeat(128)).as_bytes())
-        .unwrap();
-
-    // validate_termd checks a list set in code too.
-    let mut cfg = Config {
-        display_clients: Some(vec!["fine".into(), "bad\u{7}".into()]),
-        ..Default::default()
-    };
-    assert!(cfg.validate_termd().is_err());
+fn test_removed_display_keys_still_load_as_unknown() {
+    let tmp = temp_dir();
+    let path = s(&tmp.path().join("config.json"));
+    std::fs::write(
+        &path,
+        r#"{"backend":"claude","display_namespace":"rs-stage","display_clients":["x"]}"#,
+    )
+    .unwrap();
+    let loaded = config::load_from_file_with_meta(&path).unwrap();
+    assert_eq!(loaded.config.backend, "claude");
+    assert_eq!(
+        loaded.meta.unknown_keys,
+        ["display_namespace", "display_clients"]
+    );
 }
 
 // ===========================================================================

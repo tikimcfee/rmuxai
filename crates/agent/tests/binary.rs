@@ -1015,7 +1015,7 @@ fn config_cli_env_source_and_static_defaults() {
     let b = Bin::new();
     let o = b.run_as(
         b.dir.path(),
-        &[("RMUXAI_DISPLAY_NS", "test-wall")],
+        &[("RMUXAI_TERMD_NS", "test-ns")],
         &["config", "--json"],
     );
     assert_eq!(o.code, 0, "stderr: {}", o.stderr);
@@ -1025,13 +1025,13 @@ fn config_cli_env_source_and_static_defaults() {
     let settings = v["settings"].as_array().unwrap();
     let dn = settings
         .iter()
-        .find(|s| s["key"] == "display_namespace")
+        .find(|s| s["key"] == "termd_namespace")
         .unwrap();
-    assert_eq!(dn["value"], "test-wall");
+    assert_eq!(dn["value"], "test-ns");
     assert_eq!(dn["source"], "env");
     assert_eq!(
-        dn["default"], "",
-        "built-in default must not reflect RMUXAI_DISPLAY_NS env var"
+        dn["default"], "agents",
+        "built-in default must not reflect RMUXAI_TERMD_NS env var"
     );
 
     // Bad value in <data dir>/config.json fails naming both file and dotted key.

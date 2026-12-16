@@ -15,10 +15,10 @@ use agent_bus::{
     OP_TRANSCRIPT, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY, RESPONSE_TEXT,
     RespondRequest, RespondResponse, RestartRequest, RestartResponse, ResumeRequest,
     ResumeResponse, ReviveRequest, ReviveResponse, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE,
-    SendRequest, SendResponse, SpawnRequest, SpawnResponse, SpawnTaskStatus, StageDisplay,
-    StageRequest, StageResponse, StagedInfo, StagedTerminalInfo, StateEntryInfo, StateRequest,
-    StateResponse, StatusRequest, StatusResponse, TaskArtifactKind, TaskReply, TaskRequest,
-    TranscriptRequest, TranscriptResponse, parse_agent_ref, validate_task_id,
+    SendRequest, SendResponse, SpawnRequest, SpawnResponse, SpawnTaskStatus, StageRequest,
+    StageResponse, StagedInfo, StagedTerminalInfo, StateEntryInfo, StateRequest, StateResponse,
+    StatusRequest, StatusResponse, TaskArtifactKind, TaskReply, TaskRequest, TranscriptRequest,
+    TranscriptResponse, parse_agent_ref, validate_task_id,
 };
 use agent_store::Agent;
 
@@ -825,66 +825,67 @@ impl AgentService {
     /// Runs a `stage`, `list`, or `close` request on this host, recording `by`
     /// as `RMUXAI_STAGED_BY` when creating a terminal.
     pub fn stage_local(&self, req: &StageRequest, by: &str) -> Result<StageResponse> {
-        let live = self.live_config();
-        let scfg = agent_termd::stage::StageConfig {
-            agents_ns: self.cfg.termd_namespace.clone(),
-            display_clients: live.display_clients(),
-            display_ns: live.display_namespace,
-            session_prefix: self.cfg.session_prefix.clone(),
-            daemon_bin: self.cfg.termd_binary.clone(),
-        };
+        use agent_termd::stage;
         let host = self.cfg.host.clone();
-
-        match req.action.as_str() {
-            STAGE_LIST => match agent_termd::stage::list_staged(&scfg, &req.ns)? {
-                Ok(disc) => Ok(discovery_to_response(&host, disc)),
-                Err(refusal) => Ok(refusal_to_response(&host, &refusal)),
-            },
-            STAGE_CLOSE => match agent_termd::stage::close_staged(&scfg, &req.ns, &req.id)? {
-                Ok(closed) => {
-                    let mut resp = discovery_to_response(&host, closed.discovery);
-                    resp.closed = true;
-                    resp.staged = Some(StagedInfo {
-                        ns: closed.ns,
-                        id: closed.id,
-                        ..Default::default()
-                    });
-                    Ok(resp)
-                }
-                Err(refusal) => Ok(refusal_to_response(&host, &refusal)),
-            },
+        let mut resp = StageResponse {
+            host: host.clone(),
+            ..Default::default()
+        };
+        let done = match req.action.as_str() {
+            STAGE_LIST => {
+                resp.terminals = stage::list_staged(&req.ns)?
+                    .into_iter()
+                    .map(|t| StagedTerminalInfo {
+                        ns: t.ns,
+                        id: t.id,
+                        cwd: t.cwd,
+                        title: t.title,
+                        created_at: t.created_at,
+                        by: t.by,
+                    })
+                    .collect();
+                Ok(())
+            }
+            STAGE_CLOSE => stage::close_staged(&req.ns, &req.id)?.map(|ns| {
+                resp.closed = true;
+                resp.staged = Some(StagedInfo {
+                    ns,
+                    id: req.id.clone(),
+                    ..Default::default()
+                });
+            }),
             STAGE_STAGE => {
+                let cfg = stage::StageConfig {
+                    session_prefix: self.cfg.session_prefix.clone(),
+                    daemon_bin: self.cfg.termd_binary.clone(),
+                };
                 let cwd = resolve_stage_cwd(&req.cwd)?;
                 check_cwd(&cwd)?;
-                let clean_by = agent_base::util::sanitize_terminal(by);
-                let opts = agent_termd::stage::StageOptions {
+                let opts = stage::StageOptions {
                     ns: req.ns.clone(),
                     id: req.id.clone(),
                     text: req.text.clone(),
                     run: req.run,
                     cwd,
-                    by: clean_by,
+                    by: agent_base::util::sanitize_terminal(by),
                 };
-                match agent_termd::stage::stage_command(&scfg, &opts)? {
-                    Ok(out) => {
-                        let mut resp = discovery_to_response(&host, out.discovery);
-                        resp.staged = Some(StagedInfo {
-                            ns: out.staged.ns,
-                            id: out.staged.id,
-                            ran: out.staged.ran,
-                            kind: out.staged.kind,
-                            viewer: out.staged.viewer,
-                            active: out.staged.active,
-                            cwd: out.staged.cwd,
-                            screen: out.staged.screen,
-                        });
-                        Ok(resp)
-                    }
-                    Err(refusal) => Ok(refusal_to_response(&host, &refusal)),
-                }
+                stage::stage_command(&cfg, &opts)?.map(|out| {
+                    resp.staged = Some(StagedInfo {
+                        ns: out.ns,
+                        id: out.id,
+                        ran: out.ran,
+                        cwd: out.cwd,
+                        screen: out.screen,
+                    });
+                })
             }
             other => bail!("unknown stage action {}", strconv::quote(other)),
+        };
+        if let Err(refusal) = done {
+            resp.reason = refusal.reason().to_string();
+            resp.error = refusal.message(&host);
         }
+        Ok(resp)
     }
 }
 
@@ -900,48 +901,6 @@ fn resolve_stage_cwd(given: &str) -> Result<String> {
         return Ok(filepath::join(&[home.as_str(), rest]));
     }
     Ok(given.to_string())
-}
-
-fn discovery_to_response(host: &str, disc: agent_termd::stage::Discovery) -> StageResponse {
-    StageResponse {
-        host: host.to_string(),
-        active_ns: disc.active_ns,
-        displays: disc
-            .displays
-            .into_iter()
-            .map(|d| StageDisplay {
-                ns: d.ns,
-                kind: d.kind,
-                viewer: d.viewer,
-                running: d.running,
-                active: d.active,
-                terminals: d.terminals as i64,
-                staged: d.staged as i64,
-            })
-            .collect(),
-        terminals: disc
-            .terminals
-            .into_iter()
-            .map(|t| StagedTerminalInfo {
-                ns: t.ns,
-                id: t.id,
-                cwd: t.cwd,
-                title: t.title,
-                created_at: t.created_at,
-                by: t.by,
-            })
-            .collect(),
-        ..Default::default()
-    }
-}
-
-fn refusal_to_response(host: &str, refusal: &agent_termd::stage::StageRefusal) -> StageResponse {
-    StageResponse {
-        host: host.to_string(),
-        reason: refusal.reason().to_string(),
-        error: refusal.message(host),
-        ..Default::default()
-    }
 }
 
 const PERMISSION_RESPONSES: &[(&str, PermissionResponse)] = &[

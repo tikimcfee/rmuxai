@@ -1801,9 +1801,6 @@ pub(crate) fn bus_session_env(ctx: &Ctx) -> HashMap<String, String> {
     if !cfg.termd_namespace.is_empty() {
         env.insert("RMUXAI_TERMD_NS".into(), cfg.termd_namespace.clone());
     }
-    if !cfg.display_namespace.is_empty() {
-        env.insert("RMUXAI_DISPLAY_NS".into(), cfg.display_namespace.clone());
-    }
     if !cfg.termd_binary.is_empty() {
         env.insert("G3D_TERMD_BIN".into(), cfg.termd_binary.clone());
     }

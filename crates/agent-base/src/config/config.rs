@@ -65,18 +65,6 @@ pub struct Config {
     /// The g3d-termd namespace (default "agents"; never "default").
     pub termd_namespace: String,
 
-    /// Optional preferred display g3d-termd namespace for `agent stage`
-    /// (`display_namespace` in config JSON, or `$RMUXAI_DISPLAY_NS`). Empty
-    /// means auto-discover from the namespaces display clients view.
-    pub display_namespace: String,
-
-    /// The termd client names (`HELLO.client`, exact and case-sensitive)
-    /// whose subscription to a terminal means a person sees its namespace, so
-    /// `agent stage` may write there (`display_clients` in config JSON only).
-    /// `None` is [`DEFAULT_DISPLAY_CLIENTS`]; an empty list admits no client.
-    /// Read it through [`Config::display_clients`].
-    pub display_clients: Option<Vec<String>>,
-
     /// Optional explicit paths to g3d-termd and g3d.
     pub termd_binary: String,
     pub g3d_binary: String,
@@ -483,37 +471,6 @@ pub fn validate_task_check_entry(source: &str, check: &TaskCheckConfig) -> anyho
     Ok(())
 }
 
-/// The display clients `agent stage` recognizes when `display_clients` isn't set.
-pub const DEFAULT_DISPLAY_CLIENTS: &[&str] = &["glyph-host-stage"];
-
-/// The longest termd client name (termd's `MAX_CLIENT_BYTES`): a longer
-/// `display_clients` entry could never match.
-pub const MAX_DISPLAY_CLIENT_BYTES: usize = 128;
-
-/// Checks one `display_clients` entry. It is matched exactly against a termd
-/// client name, so it must be one: non-empty, at most
-/// [`MAX_DISPLAY_CLIENT_BYTES`], without surrounding whitespace, control
-/// characters, or characters that display as something else.
-pub fn validate_display_client(name: &str) -> anyhow::Result<()> {
-    let q = crate::gostd::strconv::quote(name);
-    if name.is_empty() {
-        anyhow::bail!("display_clients: a client name is empty");
-    }
-    if name.len() > MAX_DISPLAY_CLIENT_BYTES {
-        anyhow::bail!("display_clients: {q} is longer than {MAX_DISPLAY_CLIENT_BYTES} bytes");
-    }
-    if name.trim() != name {
-        anyhow::bail!("display_clients: {q} has surrounding whitespace");
-    }
-    if name
-        .chars()
-        .any(|c| c.is_control() || is_display_deceptive(c))
-    {
-        anyhow::bail!("display_clients: {q} has control or invisible characters");
-    }
-    Ok(())
-}
-
 /// Maximum length, in Unicode scalar values, of text staged by `agent stage`.
 pub const MAX_STAGE_TEXT_CHARS: usize = 4096;
 
@@ -714,8 +671,7 @@ pub fn agent_binary_path() -> String {
 }
 
 /// Built-in default [`Config`] without applying environment variable overrides
-/// (`AGENT_HOST`, `RMUXAI_TERMD_NS`, `RMUXAI_DISPLAY_NS`, `G3D_TERMD_BIN`,
-/// `G3D_BIN`). Used by `agent config` so the `DEFAULT` column reflects static
+/// (`AGENT_HOST`, `RMUXAI_TERMD_NS`, `G3D_TERMD_BIN`, `G3D_BIN`). Used by `agent config` so the `DEFAULT` column reflects static
 /// defaults rather than ambient environment variables.
 pub fn static_default_config() -> Config {
     let base_dir = get_storage_dir();
@@ -818,7 +774,6 @@ pub fn load_from_file_with_meta(path: &str) -> anyhow::Result<LoadedConfig> {
 
     let mut cfg = default_config();
     cfg.termd_namespace = DEFAULT_TERMD_NAMESPACE.to_string();
-    cfg.display_namespace = String::new();
     cfg.termd_binary = String::new();
     cfg.g3d_binary = String::new();
 
@@ -861,8 +816,6 @@ const FIELDS: &[&str] = &[
     "agy_brain_dir",
     "kimi_sessions_dir",
     "termd_namespace",
-    "display_namespace",
-    "display_clients",
     "termd_binary",
     "g3d_binary",
     "tasks",
@@ -944,8 +897,7 @@ impl Config {
         };
         match field {
             "backend" | "database_path" | "log_dir" | "state_dir" | "session_prefix"
-            | "agent_binary" | "host" | "termd_namespace" | "display_namespace"
-            | "termd_binary" | "g3d_binary" => {
+            | "agent_binary" | "host" | "termd_namespace" | "termd_binary" | "g3d_binary" => {
                 let s = match value {
                     Value::Null => return Ok(()),
                     Value::String(s) => s.clone(),
@@ -960,7 +912,6 @@ impl Config {
                     "agent_binary" => self.agent_binary = s,
                     "host" => self.host = s,
                     "termd_namespace" => self.termd_namespace = s,
-                    "display_namespace" => self.display_namespace = s,
                     "termd_binary" => self.termd_binary = s,
                     "g3d_binary" => self.g3d_binary = s,
                     _ => {}
@@ -1003,26 +954,6 @@ impl Config {
                     _ => {}
                 }
                 record(field);
-                Ok(())
-            }
-            "display_clients" => {
-                let names = match value {
-                    Value::Null => None,
-                    Value::Array(items) => Some(
-                        items
-                            .iter()
-                            .map(|v| match v {
-                                Value::String(s) => validate_display_client(s).map(|()| s.clone()),
-                                _ => Err(type_err("[]string")),
-                            })
-                            .collect::<anyhow::Result<Vec<_>>>()?,
-                    ),
-                    _ => return Err(type_err("[]string")),
-                };
-                if names.is_some() {
-                    record(field);
-                }
-                self.display_clients = names;
                 Ok(())
             }
             "quiet" => match value {
@@ -1342,11 +1273,6 @@ impl Config {
             self.termd_namespace = v;
             env_keys.insert("termd_namespace".to_string());
         }
-        let v = getenv("RMUXAI_DISPLAY_NS");
-        if !v.is_empty() {
-            self.display_namespace = v;
-            env_keys.insert("display_namespace".to_string());
-        }
         let v = getenv("G3D_TERMD_BIN");
         if !v.is_empty() {
             self.termd_binary = v;
@@ -1429,18 +1355,6 @@ impl Config {
             || self.kimi_sessions_dir != other.kimi_sessions_dir
     }
 
-    /// The display clients in effect: `display_clients`, else
-    /// [`DEFAULT_DISPLAY_CLIENTS`].
-    pub fn display_clients(&self) -> Vec<String> {
-        match &self.display_clients {
-            Some(names) => names.clone(),
-            None => DEFAULT_DISPLAY_CLIENTS
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-        }
-    }
-
     /// Checks that required configuration is present.
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.backend.is_empty() {
@@ -1449,20 +1363,12 @@ impl Config {
         Ok(())
     }
 
-    /// Checks termd_namespace (defaulting empty to "agents"), any configured
-    /// display_namespace, and display_clients.
+    /// Checks termd_namespace (defaulting empty to "agents").
     pub fn validate_termd(&mut self) -> anyhow::Result<()> {
         if self.termd_namespace.is_empty() {
             self.termd_namespace = DEFAULT_TERMD_NAMESPACE.to_string();
         }
-        validate_termd_namespace(&self.termd_namespace)?;
-        if !self.display_namespace.is_empty() {
-            validate_termd_name("display namespace", &self.display_namespace)?;
-        }
-        for name in self.display_clients.iter().flatten() {
-            validate_display_client(name)?;
-        }
-        Ok(())
+        validate_termd_namespace(&self.termd_namespace)
     }
 
     /// Creates necessary directories if they don't exist.

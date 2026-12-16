@@ -277,7 +277,7 @@ to reply this way. Never act on a reply before it has actually arrived.
 `wait` instead.
 
 For state, handoffs, heavy jobs (`agent run`), the fleet view and focus,
-staging commands on a display, events, and sessions, read
+staging commands, events, and sessions, read
 `docs/CLI-REFERENCE.md` ("Coordination patterns, continued"). For tasks and
 reports (`agent task`, `agent friction`), read `docs/TASKS.md` ("Quick
 reference"); for choosing a harness and model (`agent roster`),

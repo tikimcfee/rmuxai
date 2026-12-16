@@ -2279,7 +2279,6 @@ fn bus_session_env_and_respawn_overlay_configured_vars() {
     let env = TestEnv::new();
     let mut cfg = env.ctx.cfg().clone();
     cfg.termd_namespace = "agents-custom".into();
-    cfg.display_namespace = "display-custom".into();
     cfg.termd_binary = "/opt/bin/g3d-termd".into();
     cfg.g3d_binary = "/opt/bin/g3d".into();
 
@@ -2290,10 +2289,6 @@ fn bus_session_env_and_respawn_overlay_configured_vars() {
     assert_eq!(
         got.get("RMUXAI_TERMD_NS").map(String::as_str),
         Some("agents-custom")
-    );
-    assert_eq!(
-        got.get("RMUXAI_DISPLAY_NS").map(String::as_str),
-        Some("display-custom")
     );
     assert_eq!(
         got.get("G3D_TERMD_BIN").map(String::as_str),

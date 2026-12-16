@@ -287,41 +287,6 @@ pub fn create_terminal_in_dir(dir: &Path, ns: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// A lossy raw `watch` subscription to terminal `id` with no history.
-fn watch_subscribe(id: &str) -> g3d_wire::Subscribe {
-    g3d_wire::Subscribe {
-        id: id.to_owned(),
-        mode: g3d_wire::Mode::Raw,
-        role: g3d_wire::Role::Watch,
-        history_rows: Some(0),
-        flow: Some(g3d_wire::Flow::Lossy),
-        cols: None,
-        rows: None,
-        if_vacant: None,
-        transient: None,
-        lease: None,
-        viewport: None,
-        state_events: None,
-        suspended: None,
-        last_created_at: None,
-    }
-}
-
-/// Watches terminal `id` in `ns` inside `dir` as `HELLO.client` `client`, the
-/// way a display showing it does; the subscription lasts until the returned
-/// connection drops.
-pub fn view_terminal_in_dir(dir: &Path, ns: &str, id: &str, client: &str) -> Result<g3d::Client> {
-    assert_isolated_dir(dir);
-    let path = dir.join(format!("termd-{ns}.sock"));
-    let sock = crate::wire::connect_unix(&path, std::time::Duration::from_secs(2))?;
-    let mut c = g3d::Client::handshake(sock, client)
-        .map_err(|e| anyhow::anyhow!("handshake {}: {e}", path.display()))?;
-    let _: g3d_wire::SubscribeReply = c
-        .request(g3d_wire::Op::Subscribe(watch_subscribe(id)))
-        .map_err(|e| anyhow::anyhow!("subscribe {id} in {ns} as {client}: {e}"))?;
-    Ok(c)
-}
-
 /// Captures plain screen text from terminal `id` in `ns` inside `dir`.
 pub fn capture_terminal_in_dir(dir: &Path, ns: &str, id: &str) -> Result<String> {
     #[derive(serde::Deserialize)]
@@ -595,7 +560,22 @@ impl TestClient {
         sub.set_read_timeout(Some(timeout))
             .map_err(|e| anyhow::anyhow!("set read timeout: {e}"))?;
         let _: g3d_wire::SubscribeReply = sub
-            .request(g3d_wire::Op::Subscribe(watch_subscribe(session)))
+            .request(g3d_wire::Op::Subscribe(g3d_wire::Subscribe {
+                id: session.to_owned(),
+                mode: g3d_wire::Mode::Raw,
+                role: g3d_wire::Role::Watch,
+                history_rows: Some(0),
+                flow: Some(g3d_wire::Flow::Lossy),
+                cols: None,
+                rows: None,
+                if_vacant: None,
+                transient: None,
+                lease: None,
+                viewport: None,
+                state_events: None,
+                suspended: None,
+                last_created_at: None,
+            }))
             .map_err(|e| anyhow::anyhow!("subscribe {session:?}: {e}"))?;
         let deadline = std::time::Instant::now() + timeout;
         loop {

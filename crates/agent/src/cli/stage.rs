@@ -10,60 +10,36 @@ use agent_base::gostd::filepath;
 use agent_base::gostd::strconv::quote;
 use agent_bus::{
     AgentRef, Context, STAGE_CLOSE, STAGE_ERROR, STAGE_LIST, STAGE_STAGE, STAGE_UNANSWERED,
-    StageDisplay, StageRequest, StageResponse,
+    StageRequest, StageResponse, StagedTerminalInfo,
 };
 use clap::{ArgMatches, FromArgMatches as _};
 
 use super::command::{ArgRule, Cmd, Def, Doc};
 use super::logs::{abs_path, go_json};
-use super::output::plural;
 use super::remote::{call_remote, canonical_host, is_remote_host};
 use super::root::Ctx;
 
 pub const DOC: Doc = Doc {
     use_line: "stage <text> [--run] | --list | --close <id>",
-    short: "Open a terminal on a display and type a command there (Enter with --run)",
-    long: r#"Stage opens a new terminal where a person sees it (a display namespace), types
-a command into it, and prints what the screen shows. It never types into an
-existing terminal: "agent keys --terminal" does that.
+    short: "Open a terminal and type a command there (Enter with --run)",
+    long: r#"Stage opens a new terminal in namespace --ns (default: "default", starting
+its daemon if needed), types a command, and prints the screen. Stage shows
+every namespace, so the terminal is there to watch or pick up later. It never
+types into an existing terminal: "agent keys --terminal" does that.
 
-Two modes:
-  - Without --run, the command waits at the prompt for a person to read and
-    press Enter. Use it when a person should decide: a command refused by a
-    permission check must be staged this way, never with --run.
-  - With --run, Enter is pressed once the typed command shows on screen, so
-    it runs where people can watch it (a server, a build, a demo). If the text
-    never shows, Enter isn't pressed: the reply says not run and stage exits
-    non-zero. Stage returns once Enter is pressed; it doesn't wait for the
-    command. Heavy jobs belong in "agent run" (a memory-limited scope) instead.
+Without --run, the command waits at the prompt for a person to press Enter: a
+command refused by a permission check must be staged this way. With --run,
+Enter is pressed once the typed command shows on screen; stage doesn't wait
+for the command, and if the text never shows it exits non-zero, not run.
+Heavy jobs belong in "agent run" (a memory-limited scope).
 
-The command is one quoted single-line argument of at most 4096 characters with
-no control characters: join multi-step commands with && or ;. Characters that
-would show something other than what runs (bidi controls, zero-width
-characters, line separators) are refused too: a person approves what they see.
-
-When --ns is omitted, stage discovers the host's display namespaces and picks
-the one a person sees now:
-  - the display_namespace configured in app settings / $RMUXAI_DISPLAY_NS;
-  - else the namespace a display client views: a subscriber on one of its
-    terminals whose termd client name is exactly one in display_clients
-    (config.json; default ["glyph-host-stage"]; [] admits none);
-  - else "default" when a viewer (such as "g3d attach") is attached to it.
-If no display is active right now, stage refuses (no_display) rather than
-starting an unseen daemon; pass --ns default (then "g3d attach <id>") or
---host <peer>. Any other namespace than these and the host's agents namespace
-is refused.
-
-The new terminal starts cleanly (g3d new --clean: a login shell in the desktop
-session's environment, never the bus's, in the user's home directory unless
---cwd is given) as stage-1, stage-2, ... or --id <id> (an id that exists is
-refused), marked with RMUXAI_STAGED=1.
-
---list shows the host's display namespaces (marking the active one with *) and
-any staged terminals. --close <id> closes a staged terminal, refusing any
-terminal stage didn't create. --host <host> runs on another host over the bus
-(op "stage", served to linked peers by default; --remote-ops narrows it);
---run there also needs keys in that host's --remote-ops."#,
+The command is one line of at most 4096 characters: no control, bidi or
+zero-width characters (a person approves what they see). New terminals start
+clean (a login shell in the desktop session's environment, in ~ unless --cwd),
+named stage-1, stage-2, ... or --id (an id that exists is refused), and marked
+RMUXAI_STAGED=1. --list shows those, by namespace; --close closes one and
+never a terminal stage didn't open. --host runs it on another host over the
+bus (op "stage"); --run there also needs keys in that host's --remote-ops."#,
     example: r#"  agent stage "make install" --host laptop-2
   agent stage --run "npm run dev" --id dev --cwd ~/src/app
   agent stage --list --host laptop-2
@@ -113,14 +89,14 @@ pub struct Args {
     pub run: bool,
     #[arg(
         long = "list",
-        help = "List display namespaces and staged terminals"
+        help = "List the terminals agent stage opened, by namespace"
     )]
     pub list: bool,
     #[arg(
         long = "ns",
         value_name = "string",
         default_value = "",
-        help = "Target termd namespace (default: active display on stage; all on --list/--close)"
+        help = "Namespace to open the terminal in (default: default; all on --list/--close)"
     )]
     pub ns: String,
     /// Positional command text, checked by `stage_args`.
@@ -346,23 +322,13 @@ fn print_staged(ctx: &Ctx, resp: &StageResponse, remote: bool, run: bool) -> any
     } else {
         String::new()
     };
-    let display = match (s.kind.as_str(), s.active) {
-        ("display", true) => "display, viewed now",
-        ("display", false) => "display, not viewed now",
-        ("desktop", true) => "desktop, viewed now",
-        ("desktop", false) => "desktop, not viewed now",
-        ("agents", true) => "agents namespace, viewed now",
-        ("agents", false) => "agents namespace",
-        (_, true) => "viewed now",
-        (_, false) => "not viewed now",
-    };
     let (done, after) = match (run, s.ran) {
         (_, true) => ("Ran", "Enter pressed, not waited for"),
         (true, false) => ("Typed", "not run, waiting for Enter"),
         (false, false) => ("Staged", "waiting for Enter"),
     };
     let mut out = format!(
-        "{done} in terminal {} in namespace {}{on_host} ({display}; {after}):\n",
+        "{done} in terminal {} in namespace {}{on_host} ({after}):\n",
         quote(&s.id),
         quote(&s.ns)
     );
@@ -393,103 +359,40 @@ fn print_closed(ctx: &Ctx, resp: &StageResponse, remote: bool) -> anyhow::Result
 }
 
 fn print_list(ctx: &Ctx, resp: &StageResponse) -> anyhow::Result<()> {
-    let mut out = format!("Displays on {}:\n", resp.host);
-    if resp.displays.is_empty() {
-        out.push_str("  (none)\n");
-    } else {
-        let ns_w = resp
-            .displays
-            .iter()
-            .map(|d| d.ns.len())
-            .max()
-            .unwrap_or(7)
-            .max(7);
-        for d in &resp.displays {
-            let mark = if !resp.active_ns.is_empty() && d.ns == resp.active_ns {
-                '*'
-            } else {
-                ' '
-            };
-            let detail = display_detail(d);
-            let _ = writeln!(out, "{mark} {:<ns_w$}  {} ({detail})", d.ns, d.kind);
-        }
-    }
-
-    out.push('\n');
     if resp.terminals.is_empty() {
-        let _ = writeln!(out, "No staged terminals on {}.", resp.host);
-        return ctx.write_out(&out);
+        return ctx.write_out(&format!("No staged terminals on {}.\n", resp.host));
     }
-
-    let _ = writeln!(out, "Staged terminals on {}:", resp.host);
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64);
-    let ns_w = resp
-        .terminals
-        .iter()
-        .map(|t| t.ns.len())
-        .max()
-        .unwrap_or(9)
-        .max("NAMESPACE".len());
-    let id_w = resp
-        .terminals
-        .iter()
-        .map(|t| t.id.len())
-        .max()
-        .unwrap_or(2)
-        .max("ID".len());
-    let cwd_w = resp
-        .terminals
-        .iter()
-        .map(|t| t.cwd.len())
-        .max()
-        .unwrap_or(3)
-        .clamp("CWD".len(), 36);
-    let by_w = resp
-        .terminals
-        .iter()
-        .map(|t| if t.by.is_empty() { 1 } else { t.by.len() })
-        .max()
-        .unwrap_or(2)
-        .clamp("BY".len(), 24);
-
-    let _ = writeln!(
-        out,
-        "  {:<ns_w$}  {:<id_w$}  {:<cwd_w$}  {:<by_w$}  {:>5}  TITLE",
-        "NAMESPACE", "ID", "CWD", "BY", "AGE"
-    );
+    let width = |f: fn(&StagedTerminalInfo) -> usize, min: usize, max: usize| {
+        resp.terminals.iter().map(f).max().unwrap_or(0).clamp(min, max)
+    };
+    let id_w = width(|t| t.id.len(), "ID".len(), 64);
+    let cwd_w = width(|t| t.cwd.len(), "CWD".len(), 36);
+    let by_w = width(|t| t.by.len().max(1), "BY".len(), 24);
+    let mut out = format!("Staged terminals on {}, by namespace:\n", resp.host);
+    let mut ns = "";
     for t in &resp.terminals {
-        let age = format_age_ms(now_ms, t.created_at);
+        if t.ns != ns {
+            ns = &t.ns;
+            let _ = writeln!(out, "{ns}");
+            let _ = writeln!(
+                out,
+                "  {:<id_w$}  {:<cwd_w$}  {:<by_w$}  {:>5}  TITLE",
+                "ID", "CWD", "BY", "AGE"
+            );
+        }
         let by = if t.by.is_empty() { "-" } else { t.by.as_str() };
         let title = if t.title.is_empty() { "-" } else { t.title.as_str() };
+        let age = format_age_ms(now_ms, t.created_at);
         let _ = writeln!(
             out,
-            "  {:<ns_w$}  {:<id_w$}  {:<cwd_w$}  {:<by_w$}  {:>5}  {title}",
-            t.ns, t.id, t.cwd, by, age
+            "  {:<id_w$}  {:<cwd_w$}  {by:<by_w$}  {age:>5}  {title}",
+            t.id, t.cwd
         );
     }
     ctx.write_out(&out)
-}
-
-fn display_detail(d: &StageDisplay) -> String {
-    if !d.running && !d.active {
-        return "not running".to_string();
-    }
-    let mut parts = Vec::new();
-    if !d.viewer.is_empty() {
-        parts.push(d.viewer.clone());
-    }
-    parts.push(if d.active {
-        "viewed now".to_string()
-    } else {
-        "not viewed now".to_string()
-    });
-    parts.push(plural(d.terminals as usize, "terminal"));
-    if d.staged > 0 {
-        parts.push(format!("{} staged", d.staged));
-    }
-    parts.join(", ")
 }
 
 fn format_age_ms(now_ms: i64, created_ms: i64) -> String {

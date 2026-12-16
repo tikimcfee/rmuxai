@@ -1,44 +1,21 @@
-Stage opens a new terminal where a person sees it (a display namespace), types
-a command into it, and prints what the screen shows. It never types into an
-existing terminal: "agent keys --terminal" does that.
+Stage opens a new terminal in namespace --ns (default: "default", starting
+its daemon if needed), types a command, and prints the screen. Stage shows
+every namespace, so the terminal is there to watch or pick up later. It never
+types into an existing terminal: "agent keys --terminal" does that.
 
-Two modes:
-  - Without --run, the command waits at the prompt for a person to read and
-    press Enter. Use it when a person should decide: a command refused by a
-    permission check must be staged this way, never with --run.
-  - With --run, Enter is pressed once the typed command shows on screen, so
-    it runs where people can watch it (a server, a build, a demo). If the text
-    never shows, Enter isn't pressed: the reply says not run and stage exits
-    non-zero. Stage returns once Enter is pressed; it doesn't wait for the
-    command. Heavy jobs belong in "agent run" (a memory-limited scope) instead.
+Without --run, the command waits at the prompt for a person to press Enter: a
+command refused by a permission check must be staged this way. With --run,
+Enter is pressed once the typed command shows on screen; stage doesn't wait
+for the command, and if the text never shows it exits non-zero, not run.
+Heavy jobs belong in "agent run" (a memory-limited scope).
 
-The command is one quoted single-line argument of at most 4096 characters with
-no control characters: join multi-step commands with && or ;. Characters that
-would show something other than what runs (bidi controls, zero-width
-characters, line separators) are refused too: a person approves what they see.
-
-When --ns is omitted, stage discovers the host's display namespaces and picks
-the one a person sees now:
-  - the display_namespace configured in app settings / $RMUXAI_DISPLAY_NS;
-  - else the namespace a display client views: a subscriber on one of its
-    terminals whose termd client name is exactly one in display_clients
-    (config.json; default ["glyph-host-stage"]; [] admits none);
-  - else "default" when a viewer (such as "g3d attach") is attached to it.
-If no display is active right now, stage refuses (no_display) rather than
-starting an unseen daemon; pass --ns default (then "g3d attach <id>") or
---host <peer>. Any other namespace than these and the host's agents namespace
-is refused.
-
-The new terminal starts cleanly (g3d new --clean: a login shell in the desktop
-session's environment, never the bus's, in the user's home directory unless
---cwd is given) as stage-1, stage-2, ... or --id <id> (an id that exists is
-refused), marked with RMUXAI_STAGED=1.
-
---list shows the host's display namespaces (marking the active one with *) and
-any staged terminals. --close <id> closes a staged terminal, refusing any
-terminal stage didn't create. --host <host> runs on another host over the bus
-(op "stage", served to linked peers by default; --remote-ops narrows it);
---run there also needs keys in that host's --remote-ops.
+The command is one line of at most 4096 characters: no control, bidi or
+zero-width characters (a person approves what they see). New terminals start
+clean (a login shell in the desktop session's environment, in ~ unless --cwd),
+named stage-1, stage-2, ... or --id (an id that exists is refused), and marked
+RMUXAI_STAGED=1. --list shows those, by namespace; --close closes one and
+never a terminal stage didn't open. --host runs it on another host over the
+bus (op "stage"); --run there also needs keys in that host's --remote-ops.
 
 Usage:
   agent stage <text> [--run] | --list | --close <id> [flags]
@@ -56,8 +33,8 @@ Flags:
       --host string    Host to stage, list, or close on (default: this host)
       --id string      Id for the new terminal (default: stage-1, stage-2, ...)
       --json           Print the reply as JSON
-      --list           List display namespaces and staged terminals
-      --ns string      Target termd namespace (default: active display on stage; all on --list/--close)
+      --list           List the terminals agent stage opened, by namespace
+      --ns string      Namespace to open the terminal in (default: default; all on --list/--close)
       --run            Press Enter once the typed command shows (default: leave it for a person)
 
 Global Flags:

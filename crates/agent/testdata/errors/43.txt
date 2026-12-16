@@ -40,7 +40,7 @@ Talk and observe:
 
 Tools and state:
   state       Read and write agents' key-value state
-  stage       Open a terminal on a display and type a command there (Enter with --run)
+  stage       Open a terminal and type a command there (Enter with --run)
   index       Find things across the dev tree: search, show and map its projects
   friction    File what got in your way using agent, and read what others filed
   task        Track fleet work items, verified revision refs, and cleanup artifacts

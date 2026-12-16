@@ -1806,30 +1806,22 @@ set/clear and falling back to polling `focus::get` every 1s (`STORE_POLL`) when
 (`crates/agent/src/cli/cleanup.rs`, `clear_focus`) calls
 `focus::clear_if_with_publisher` when removing the focused agent.
 
-### Staging commands on a display (`agent stage`)
+### Staging commands (`agent stage`)
 
 `agent stage` (`crates/agent/src/cli/stage.rs`, `AgentService::stage_local` and
 `stage_remote` in `crates/agent-service/src/service/rpc.rs`, and
-`agent_termd::stage` in `crates/agent-termd/src/stage.rs`) discovers a host's
-display `g3d-termd` namespaces, opens a new clean login shell there (never an
-existing terminal), and types `<text>`: without `--run` it waits for a
-person's Enter; with `--run` Enter goes in (through `agent keys`' `type_into`)
-once the text shows at the end of the screen. Discovery inspects `g3d::paths::socket_dir()` without
-spawning any daemon: a `termd-<ns>.sock` namespace is a display (`kind:
-"display"`, active) when a subscriber on one of its terminals has a termd client
-name exactly in the host's `display_clients` (default `["glyph-host-stage"]`);
-`default` (`desktop`, active when something is attached) and the configured
-`display_namespace` qualify too, and every other namespace but the host's
-agents namespace is refused. `classify_ns` is that whole boundary. New terminals are created with
-`env_base: None` (a clean login environment, never the bus daemon's) and tagged
-with `RMUXAI_STAGED=1` and `RMUXAI_STAGED_BY=<caller>` (`source == "request"`
-in `Op::Env`), which `--close` checks so unstaged terminals are never closed,
-and `<text>` is
-validated in both the CLI and the bus op (`validate_stage_text`: 1..=4096
-characters, no control bytes). Over the bus (`stage` op), the serving host sets
-`RMUXAI_STAGED_BY` from the request's validated foreign `name@host` sender, its
-host the verified caller's (with no sender, `person@<verified host>`), and
-never trusts a caller-supplied attribution, and refuses `run` unless its
+`agent_termd::stage` in `crates/agent-termd/src/stage.rs`) opens a new clean
+login shell (`env_base: None`) in `--ns` (default `default`, its daemon started
+if need be), types `<text>` (`validate_stage_text`: one line, 1..=4096
+characters, no control or deceptive characters), and with `--run` presses Enter
+through `agent keys`' `type_into` once the text shows at the end of the screen.
+Namespaces are groups, all visible in Stage, so there is no discovery and no
+namespace allowlist (`agent keys --terminal` already reaches any terminal).
+Terminals carry `RMUXAI_STAGED=1` and `RMUXAI_STAGED_BY=<caller>`
+(`source == "request"` in `Op::Env`); `--list` and `--close` act only on those.
+Over the bus (`stage` op), the serving host sets `RMUXAI_STAGED_BY` from the
+request's validated foreign `name@host` sender (with none, `person@<verified
+host>`), never a caller-supplied attribution, and refuses `run` unless its
 saved `--remote-ops` include `keys`.
 
 ### Heavy jobs (`agent run`)

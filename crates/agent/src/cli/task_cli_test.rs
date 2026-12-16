@@ -4882,24 +4882,19 @@ fn test_cli_double_dash_and_flag_equals_protect_free_text() {
     .unwrap();
     assert_eq!(shown_task["id"], tid);
 
-    // `agent stage -- <line>` accepts `--` before a single-line command containing flags
-    // (returns `no_display` in this test env rather than a flag-parse error).
-    let stage_err = run_cli(
-        &env,
-        &[
-            "stage",
-            "--",
-            "agent task note --json -- hub-t1 --resolution=fixed",
-        ],
-        Some(true),
-        None,
-    )
-    .unwrap_err();
-    let stage_msg = format!("{stage_err:#}");
-    assert!(
-        !stage_msg.contains("unknown flag") && !stage_msg.contains("unexpected argument"),
-        "stage -- must parse staged line as positional, not flags: {stage_msg}"
-    );
+    // `agent stage -- <line>` accepts `--` before a single-line command containing flags:
+    // the line is typed as text (or, without a termd here, fails on that, not on flags).
+    let line = "agent task note --json -- hub-t1 --resolution=fixed";
+    match run_cli(&env, &["stage", "--", line], Some(true), None) {
+        Ok(out) => assert!(out.contains(line), "{out}"),
+        Err(e) => {
+            let msg = format!("{e:#}");
+            assert!(
+                !msg.contains("unknown flag") && !msg.contains("unexpected argument"),
+                "stage -- must parse staged line as positional, not flags: {msg}"
+            );
+        }
+    }
 }
 
 #[test]

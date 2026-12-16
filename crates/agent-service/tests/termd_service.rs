@@ -353,7 +353,6 @@ fn test_spawn_and_resume_scrub_tool_namespace_env_from_caller() {
     let cfg = Config {
         backend: "agy".into(),
         termd_namespace: ns.into(),
-        display_namespace: "display-live".into(),
         database_path: p("rmuxai.db"),
         log_dir: p("logs"),
         state_dir: p("state"),
@@ -429,8 +428,8 @@ fn test_spawn_and_resume_scrub_tool_namespace_env_from_caller() {
         );
         assert_eq!(
             tc.session_env(session_name, "RMUXAI_DISPLAY_NS"),
-            "display-live",
-            "{phase}: RMUXAI_DISPLAY_NS should come from service config, not caller"
+            "",
+            "{phase}: the caller's stale RMUXAI_DISPLAY_NS must not leak"
         );
         assert_eq!(
             tc.session_env(session_name, "G3D_TERMD_BIN"),

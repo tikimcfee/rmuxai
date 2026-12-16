@@ -28,10 +28,6 @@ fn config_command_defaults_json_and_human() {
     assert_eq!(find("quiet")["value"], false);
     assert_eq!(find("quiet")["source"], "default");
     assert_eq!(find("default_scrollback")["default"], 500);
-    let clients = serde_json::json!(["glyph-host-stage"]);
-    assert_eq!(find("display_clients")["value"], clients);
-    assert_eq!(find("display_clients")["default"], clients);
-    assert_eq!(find("display_clients")["source"], "default");
     assert!(
         settings
             .iter()
@@ -484,22 +480,4 @@ fn config_check_verifies_presence_and_zero_warnings() {
     assert_eq!(v["ok"], false);
     assert_eq!(v["exists"], true);
     assert_eq!(v["warnings"].as_array().unwrap().len(), 1);
-}
-
-#[test]
-fn config_command_shows_display_clients_from_config() {
-    let mut env = TestEnv::new();
-    write_config(&env, r#"{"display_clients":[]}"#);
-    let (out, res) = env.run(&["config", "--json"]);
-    res.unwrap();
-    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
-    let row = v["settings"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|s| s["key"] == "display_clients")
-        .unwrap()
-        .clone();
-    assert_eq!(row["value"], serde_json::json!([]));
-    assert_eq!(row["source"], "config");
 }
