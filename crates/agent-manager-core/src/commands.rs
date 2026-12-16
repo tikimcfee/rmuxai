@@ -168,6 +168,9 @@ pub enum Action {
         /// `RESPONSE_DENY`, or `RESPONSE_DELIVER`.
         response: String,
         expect_tool: Option<String>,
+        /// The agent row's `status_at` when the person saw the prompt: an answer to any other
+        /// prompt is refused.
+        expect_prompt: Option<String>,
     },
     /// `rpc manage_untrack [--force] <keys...>` (local host only, RPC-only).
     Untrack { keys: Vec<String>, force: bool },
@@ -237,6 +240,7 @@ impl Action {
                 agent,
                 response,
                 expect_tool,
+                ..
             } => {
                 let addr = target_addr(host, agent);
                 let mut args = match response.as_str() {
@@ -467,6 +471,7 @@ impl Action {
                 agent,
                 response,
                 expect_tool,
+                expect_prompt,
             } => {
                 if !matches!(
                     response.as_str(),
@@ -476,6 +481,11 @@ impl Action {
                         "invalid respond response {response:?}: expected approve, approve_always, deny or deliver"
                     )));
                 }
+                let wire_expect_prompt = if response == RESPONSE_DELIVER {
+                    String::new()
+                } else {
+                    expect_prompt.clone().unwrap_or_default()
+                };
                 let wire_expect_tool = if response == RESPONSE_DELIVER {
                     String::new()
                 } else {
@@ -491,8 +501,8 @@ impl Action {
                             response: response.clone(),
                             force: false,
                             expect_tool: wire_expect_tool,
+                            expect_prompt: wire_expect_prompt,
                             text: String::new(),
-                            ..Default::default()
                         },
                     )?,
                 })
@@ -2339,24 +2349,28 @@ mod tests {
                 agent: "lead".into(),
                 response: RESPONSE_APPROVE.into(),
                 expect_tool: Some("Bash".into()),
+                expect_prompt: Some("2026-12-03T15:00:00.000000001-06:00".into()),
             },
             Action::Respond {
                 host: Some("laptop-2".into()),
                 agent: "worker".into(),
                 response: RESPONSE_DENY.into(),
                 expect_tool: Some("Edit".into()),
+                expect_prompt: None,
             },
             Action::Respond {
                 host: None,
                 agent: "lead".into(),
                 response: RESPONSE_APPROVE_ALWAYS.into(),
                 expect_tool: None,
+                expect_prompt: None,
             },
             Action::Respond {
                 host: None,
                 agent: "lead".into(),
                 response: RESPONSE_DELIVER.into(),
                 expect_tool: None,
+                expect_prompt: None,
             },
             Action::Untrack {
                 keys: vec!["claude:abc".into()],
@@ -2505,6 +2519,7 @@ mod tests {
                     agent,
                     response,
                     expect_tool,
+                    expect_prompt,
                 } => {
                     let rpc = action.to_rpc().unwrap();
                     assert_eq!(rpc.op, OP_RESPOND);
@@ -2521,8 +2536,8 @@ mod tests {
                             response: response.clone(),
                             force: false,
                             expect_tool: expect_tool.clone().unwrap_or_default(),
+                            expect_prompt: expect_prompt.clone().unwrap_or_default(),
                             text: String::new(),
-                            ..Default::default()
                         }
                     );
                 }
@@ -2824,6 +2839,7 @@ mod tests {
                 agent: "lead".into(),
                 response: "bogus".into(),
                 expect_tool: None,
+                expect_prompt: None,
             }
             .to_rpc(),
             Err(ActionRpcError::InvalidField(_))
@@ -2843,6 +2859,7 @@ mod tests {
                 agent: "lead".into(),
                 response: RESPONSE_APPROVE.into(),
                 expect_tool: Some("Bash".into()),
+                expect_prompt: None,
             }
             .to_rpc()
             .unwrap()
@@ -2855,6 +2872,7 @@ mod tests {
                 agent: "worker".into(),
                 response: RESPONSE_DENY.into(),
                 expect_tool: Some("Edit".into()),
+                expect_prompt: None,
             }
             .to_args(),
             vec!["respond", "worker@laptop-2", "deny", "--expect", "Edit"]
@@ -2865,6 +2883,7 @@ mod tests {
                 agent: "lead".into(),
                 response: RESPONSE_APPROVE_ALWAYS.into(),
                 expect_tool: Some("Bash".into()),
+                expect_prompt: None,
             }
             .to_args(),
             vec!["respond", "lead", "always", "--expect", "Bash"]
@@ -2918,6 +2937,7 @@ mod tests {
                         agent: "lead".into(),
                         response: RESPONSE_APPROVE.into(),
                         expect_tool: None,
+                        expect_prompt: None,
                     }
                     .to_rpc(),
                     Err(ActionRpcError::InvalidField(_))
@@ -2932,6 +2952,7 @@ mod tests {
             agent: "lead".into(),
             response: RESPONSE_DELIVER.into(),
             expect_tool: Some("Bash".into()),
+            expect_prompt: None,
         }
         .to_rpc()
         .unwrap();
