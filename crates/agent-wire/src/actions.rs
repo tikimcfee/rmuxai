@@ -378,7 +378,7 @@ pub struct StageRequest {
         skip_serializing_if = "String::is_empty"
     )]
     pub text: String,
-    /// Press Enter once the typed text shows (`agent stage --run`).
+    /// Run the text now instead of typing it for a person (`agent stage --run`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub run: bool,
     #[serde(

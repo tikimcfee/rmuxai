@@ -35,7 +35,7 @@ Flags:
       --json           Print the reply as JSON
       --list           List the terminals agent stage opened, by namespace
       --ns string      Namespace to open the terminal in (default: default; all on --list/--close)
-      --run            Press Enter once the typed command shows (default: leave it for a person)
+      --run            Run the command now; the terminal stays when it ends (default: type it for a person)
 
 Global Flags:
       --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)

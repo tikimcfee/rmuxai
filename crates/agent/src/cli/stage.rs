@@ -84,7 +84,7 @@ pub struct Args {
     pub json: bool,
     #[arg(
         long = "run",
-        help = "Press Enter once the typed command shows (default: leave it for a person)"
+        help = "Run the command now; the terminal stays when it ends (default: type it for a person)"
     )]
     pub run: bool,
     #[arg(

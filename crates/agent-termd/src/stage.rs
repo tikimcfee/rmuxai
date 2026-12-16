@@ -104,7 +104,8 @@ pub struct StageOptions {
     pub id: String,
     /// Command line to type.
     pub text: String,
-    /// Press Enter once the typed text shows on screen.
+    /// Run `text` now in the new terminal's login shell, which stays when it
+    /// ends, instead of typing it for a person.
     pub run: bool,
     /// Working directory for the new terminal (resolved absolute path).
     pub cwd: String,
@@ -213,10 +214,10 @@ pub fn stage_command(
         None
     };
     let (id, cwd) = create_clean_terminal(cfg, ns, &opts.id, &opts.cwd, &opts.by, argv)?;
-    wait_for_prompt(ns, &id);
     let screen = if opts.run {
         capture_plain(ns, &id).unwrap_or_default()
     } else {
+        wait_for_prompt(ns, &id);
         if let Some(refusal) = type_text(ns, &id, &opts.text)? {
             return Ok(Err(refusal));
         }
@@ -234,8 +235,9 @@ pub fn stage_command(
 /// How `--run` starts its terminal: the user's login shell, interactive, runs
 /// `text` as its argument (never spliced into the script), so the line means
 /// what it would typed at that shell's prompt; then it becomes an interactive
-/// login shell.
-const RUN_SCRIPT: &str = r#"printf '%s\n' "$ $1"; eval "$1"; exec "$0" -l"#;
+/// login shell. Ctrl-C stops the command, not the terminal: the script catches
+/// INT while it runs (a caught signal is reset for the command itself).
+const RUN_SCRIPT: &str = r#"printf '%s\n' "$ $1"; trap : INT; eval "$1"; trap - INT; exec "$0" -l"#;
 
 fn run_argv(text: &str) -> Result<Vec<String>> {
     let shell = std::env::var("SHELL")
@@ -840,6 +842,33 @@ mod tests {
                 lab.session_exists("bad").unwrap(),
                 "{shell}: no prompt after the error"
             );
+        }
+    }
+
+    #[test]
+    fn ctrl_c_stops_a_run_command_not_its_terminal() {
+        if !testing::available() {
+            return;
+        }
+        for shell in ["/bin/bash", "/bin/sh"] {
+            if !Path::new(shell).exists() {
+                continue;
+            }
+            let mut srv = testing::setup();
+            private_shell(&mut srv, shell);
+            let lab = testing::new_test_client("lab");
+            stage("lab", "long", "sleep 600", true).unwrap().unwrap();
+            lab.wait_screen("long", 20, Duration::from_secs(5), |s| {
+                s.contains("$ sleep 600")
+            })
+            .unwrap();
+            lab.send_special_key("long", "ctrl+c").unwrap();
+            lab.send_keys("long", "echo back-$((40+2))").unwrap();
+            lab.send_special_key("long", "Enter").unwrap();
+            lab.wait_screen("long", 20, Duration::from_secs(5), |s| {
+                s.contains("back-42")
+            })
+            .unwrap_or_else(|e| panic!("{shell}: no shell after Ctrl-C: {e:#}"));
         }
     }
 
