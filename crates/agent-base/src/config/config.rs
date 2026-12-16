@@ -62,13 +62,20 @@ pub struct Config {
     pub agy_brain_dir: Option<String>,
     pub kimi_sessions_dir: Option<String>,
 
-    /// The g3d-termd namespace (default "agents"; never "default" or "wall").
+    /// The g3d-termd namespace (default "agents"; never "default").
     pub termd_namespace: String,
 
     /// Optional preferred display g3d-termd namespace for `agent stage`
     /// (`display_namespace` in config JSON, or `$RMUXAI_DISPLAY_NS`). Empty
-    /// means auto-discover from running wall/desktop namespaces.
+    /// means auto-discover from the namespaces display clients view.
     pub display_namespace: String,
+
+    /// The termd client names (`HELLO.client`, exact and case-sensitive)
+    /// whose subscription to a terminal means a person sees its namespace, so
+    /// `agent stage` may write there (`display_clients` in config JSON only).
+    /// `None` is [`DEFAULT_DISPLAY_CLIENTS`]; an empty list admits no client.
+    /// Read it through [`Config::display_clients`].
+    pub display_clients: Option<Vec<String>>,
 
     /// Optional explicit paths to g3d-termd and g3d.
     pub termd_binary: String,
@@ -476,11 +483,42 @@ pub fn validate_task_check_entry(source: &str, check: &TaskCheckConfig) -> anyho
     Ok(())
 }
 
+/// The display clients `agent stage` recognizes when `display_clients` isn't set.
+pub const DEFAULT_DISPLAY_CLIENTS: &[&str] = &["glyph-host-stage"];
+
+/// The longest termd client name (termd's `MAX_CLIENT_BYTES`): a longer
+/// `display_clients` entry could never match.
+pub const MAX_DISPLAY_CLIENT_BYTES: usize = 128;
+
+/// Checks one `display_clients` entry. It is matched exactly against a termd
+/// client name, so it must be one: non-empty, at most
+/// [`MAX_DISPLAY_CLIENT_BYTES`], without surrounding whitespace, control
+/// characters, or characters that display as something else.
+pub fn validate_display_client(name: &str) -> anyhow::Result<()> {
+    let q = crate::gostd::strconv::quote(name);
+    if name.is_empty() {
+        anyhow::bail!("display_clients: a client name is empty");
+    }
+    if name.len() > MAX_DISPLAY_CLIENT_BYTES {
+        anyhow::bail!("display_clients: {q} is longer than {MAX_DISPLAY_CLIENT_BYTES} bytes");
+    }
+    if name.trim() != name {
+        anyhow::bail!("display_clients: {q} has surrounding whitespace");
+    }
+    if name
+        .chars()
+        .any(|c| c.is_control() || is_display_deceptive(c))
+    {
+        anyhow::bail!("display_clients: {q} has control or invisible characters");
+    }
+    Ok(())
+}
+
 /// Maximum length, in Unicode scalar values, of text staged by `agent stage`.
 pub const MAX_STAGE_TEXT_CHARS: usize = 4096;
 
 /// The termd namespace rmuxai uses when none is configured: isolated from
-/// interactive ("default") and wall ("wall") terminals. Go's
+/// interactive ("default") terminals. Go's
 /// `termd.DefaultNamespace`, defined here because agent-base depends on no
 /// other crate; agent-termd reuses it.
 pub const DEFAULT_TERMD_NAMESPACE: &str = "agents";
@@ -510,13 +548,12 @@ pub fn validate_termd_name(what: &str, s: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Go's `termd.ValidateNamespace`: a valid name, and not "default" or
-/// "wall", which interactive and wall sessions use.
+/// A valid termd name, and not "default", which interactive sessions use.
 pub fn validate_termd_namespace(ns: &str) -> anyhow::Result<()> {
     validate_termd_name("termd namespace", ns)?;
-    if ns == "default" || ns == "wall" {
+    if ns == "default" {
         anyhow::bail!(
-            "termd namespace {} is reserved for interactive and wall sessions; use a dedicated namespace such as {}",
+            "termd namespace {} is reserved for interactive sessions; use a dedicated namespace such as {}",
             crate::gostd::strconv::quote(ns),
             crate::gostd::strconv::quote(DEFAULT_TERMD_NAMESPACE)
         );
@@ -825,6 +862,7 @@ const FIELDS: &[&str] = &[
     "kimi_sessions_dir",
     "termd_namespace",
     "display_namespace",
+    "display_clients",
     "termd_binary",
     "g3d_binary",
     "tasks",
@@ -965,6 +1003,26 @@ impl Config {
                     _ => {}
                 }
                 record(field);
+                Ok(())
+            }
+            "display_clients" => {
+                let names = match value {
+                    Value::Null => None,
+                    Value::Array(items) => Some(
+                        items
+                            .iter()
+                            .map(|v| match v {
+                                Value::String(s) => validate_display_client(s).map(|()| s.clone()),
+                                _ => Err(type_err("[]string")),
+                            })
+                            .collect::<anyhow::Result<Vec<_>>>()?,
+                    ),
+                    _ => return Err(type_err("[]string")),
+                };
+                if names.is_some() {
+                    record(field);
+                }
+                self.display_clients = names;
                 Ok(())
             }
             "quiet" => match value {
@@ -1371,6 +1429,18 @@ impl Config {
             || self.kimi_sessions_dir != other.kimi_sessions_dir
     }
 
+    /// The display clients in effect: `display_clients`, else
+    /// [`DEFAULT_DISPLAY_CLIENTS`].
+    pub fn display_clients(&self) -> Vec<String> {
+        match &self.display_clients {
+            Some(names) => names.clone(),
+            None => DEFAULT_DISPLAY_CLIENTS
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        }
+    }
+
     /// Checks that required configuration is present.
     pub fn validate(&self) -> anyhow::Result<()> {
         if self.backend.is_empty() {
@@ -1379,8 +1449,8 @@ impl Config {
         Ok(())
     }
 
-    /// Checks termd_namespace (defaulting empty to "agents") and any configured
-    /// display_namespace.
+    /// Checks termd_namespace (defaulting empty to "agents"), any configured
+    /// display_namespace, and display_clients.
     pub fn validate_termd(&mut self) -> anyhow::Result<()> {
         if self.termd_namespace.is_empty() {
             self.termd_namespace = DEFAULT_TERMD_NAMESPACE.to_string();
@@ -1388,6 +1458,9 @@ impl Config {
         validate_termd_namespace(&self.termd_namespace)?;
         if !self.display_namespace.is_empty() {
             validate_termd_name("display namespace", &self.display_namespace)?;
+        }
+        for name in self.display_clients.iter().flatten() {
+            validate_display_client(name)?;
         }
         Ok(())
     }

@@ -200,9 +200,10 @@ fn new_shell<'a>(c: &'a Client, prefix: &str) -> SessionGuard<'a> {
 }
 
 #[test]
-fn test_namespace_refuses_default_and_wall() {
+fn test_namespace_refuses_default() {
     let _srv: SharedGuard = require();
-    for reserved in ["default", "wall"] {
+    {
+        let reserved = "default";
         assert!(
             Client::new(Options {
                 namespace: reserved.to_owned(),

@@ -384,7 +384,8 @@ mod tests {
 
     #[test]
     fn allow_predicate_always_refuses_reserved_even_if_configured_as_primary() {
-        for reserved in ["default", "wall"] {
+        {
+            let reserved = "default";
             let dir = tempfile::tempdir().unwrap();
             let data = dir.path().join(".rmuxai");
             let cfg = Config {

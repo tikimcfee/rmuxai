@@ -6,8 +6,9 @@
 //!   (`\n`, `\r`, `\t`, ESC, Ctrl-C, NUL, ...).
 //! - Writes (`create`, `send_keys`, `c-u` draft clear, `kill`) only ever target
 //!   a namespace classified as a display or the host's agent namespace
-//!   (`agents_ns`): one Stage is viewing (a [`STAGE_VIEWER_CLIENT`] subscriber
-//!   on one of its terminals), `"default"`, or the configured display
+//!   (`agents_ns`): one a display client views (a subscriber on one of its
+//!   terminals whose termd client name is exactly one of
+//!   [`StageConfig::display_clients`]), `"default"`, or the configured display
 //!   namespace. Every other namespace is refused, whatever its name.
 //! - New terminals start with `env_base: None` (`g3d new --clean`, inheriting
 //!   the desktop session's environment rather than `agent` or `agent bus run`)
@@ -47,9 +48,6 @@ pub const STAGED_ENV_VAL: &str = "1";
 pub const STAGED_BY_ENV_KEY: &str = "RMUXAI_STAGED_BY";
 /// Prefix used when minting default terminal ids (`stage-1`, `stage-2`, ...).
 pub const STAGE_ID_PREFIX: &str = "stage-";
-/// `HELLO.client` of Stage's (glyph-host's) terminal connections: a namespace
-/// with a subscriber of this name is one a person sees in Stage.
-pub const STAGE_VIEWER_CLIENT: &str = "glyph-host-stage";
 
 // Structured refusal codes shared with `agent_bus` and `--json` output.
 pub const REASON_NO_DISPLAY: &str = "no_display";
@@ -76,6 +74,9 @@ pub struct StageConfig {
     pub agents_ns: String,
     /// Optional configured display namespace (`Config::display_namespace`).
     pub display_ns: String,
+    /// termd client names that are a person's display
+    /// (`Config::display_clients()`): matched exactly. Empty admits none.
+    pub display_clients: Vec<String>,
     /// Agent session prefix (default `"agent-"`), refused when creating `--id`.
     pub session_prefix: String,
     /// Optional explicit path to `g3d-termd`.
@@ -104,7 +105,7 @@ impl StageConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DisplayInfo {
     pub ns: String,
-    /// `"stage"`, `"desktop"`, `"configured"`, or `"agents"`.
+    /// `"display"`, `"desktop"`, `"configured"`, or `"agents"`.
     pub kind: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub viewer: String,
@@ -184,7 +185,7 @@ pub struct StageOptions {
 pub enum StageRefusal {
     /// `--ns` omitted and no display on the host currently has a viewer.
     NoDisplay,
-    /// `--ns` omitted and Stage is viewing several namespaces.
+    /// `--ns` omitted and display clients view several namespaces.
     AmbiguousDisplay { namespaces: Vec<String> },
     /// `--ns` named a namespace that is neither a display nor the agent namespace.
     DisallowedNs { ns: String },
@@ -223,10 +224,10 @@ impl StageRefusal {
         };
         match self {
             Self::NoDisplay => format!(
-                "no active display{on_host} (Stage shows no terminal here and nothing is attached to namespace \"default\"); show a terminal in Stage, pass --ns default (then g3d attach <id>), or pass --host <peer>"
+                "no active display{on_host} (no client in config display_clients views a terminal and nothing is attached to namespace \"default\"); show a terminal on a display, set display_namespace, pass --ns default (then g3d attach <id>), or pass --host <peer>"
             ),
             Self::AmbiguousDisplay { namespaces } => format!(
-                "Stage shows terminals from several namespaces{on_host} ({}); pass --ns <ns> to choose one",
+                "display clients view terminals in several namespaces{on_host} ({}); pass --ns <ns> to choose one",
                 namespaces
                     .iter()
                     .map(|n| quote(n))
@@ -234,7 +235,7 @@ impl StageRefusal {
                     .join(", ")
             ),
             Self::DisallowedNs { ns } => format!(
-                "namespace {}{on_host} is not a display or agent namespace; agent stage writes only to namespaces Stage shows, \"default\", the configured display namespace, and the host's agents namespace",
+                "namespace {}{on_host} is not a display or agent namespace; agent stage writes only to namespaces a client in config display_clients views, \"default\", config display_namespace, and the host's agents namespace",
                 quote(ns)
             ),
             Self::NotStaged { ns, id } => format!(
@@ -542,12 +543,13 @@ struct NsClass {
     active: bool,
 }
 
-/// Whether Stage is viewing a terminal in the namespace `doc` describes.
-fn stage_views(doc: &StatusDoc) -> bool {
+/// The first subscriber in `doc` whose client name is exactly one of `clients`.
+fn display_viewer<'a>(doc: &'a StatusDoc, clients: &[String]) -> Option<&'a str> {
     doc.terminals
         .iter()
         .flat_map(|t| &t.subscribers)
-        .any(|sub| sub.client == STAGE_VIEWER_CLIENT)
+        .map(|sub| sub.client.as_str())
+        .find(|client| clients.iter().any(|c| c == client))
 }
 
 /// The first client owning a terminal in `doc`, else the first attached one.
@@ -562,13 +564,13 @@ fn attached_client(doc: &StatusDoc) -> Option<String> {
 /// Classifies `ns` from its status (`None` when its daemon isn't running), or
 /// `None` when `agent stage` may not write to it. This is the whole write
 /// boundary: the configured display namespace, the host's agents namespace, a
-/// namespace Stage is viewing, and `"default"`. Nothing else qualifies, by name
-/// or by viewer.
+/// namespace a display client views, and `"default"`. Nothing else qualifies,
+/// by name or by viewer.
 fn classify_ns(cfg: &StageConfig, ns: &str, doc: Option<&StatusDoc>) -> Option<NsClass> {
-    let stage = doc.is_some_and(stage_views);
+    let display = doc.and_then(|d| display_viewer(d, &cfg.display_clients));
     let kind = if !cfg.display_ns.is_empty() && ns == cfg.display_ns {
-        if stage {
-            "stage"
+        if display.is_some() {
+            "display"
         } else if ns == "default" {
             "desktop"
         } else {
@@ -576,17 +578,16 @@ fn classify_ns(cfg: &StageConfig, ns: &str, doc: Option<&StatusDoc>) -> Option<N
         }
     } else if ns == cfg.effective_agents_ns() {
         "agents"
-    } else if stage {
-        "stage"
+    } else if display.is_some() {
+        "display"
     } else if ns == "default" {
         "desktop"
     } else {
         return None;
     };
-    let viewer = if stage {
-        STAGE_VIEWER_CLIENT.to_owned()
-    } else {
-        doc.and_then(attached_client).unwrap_or_default()
+    let viewer = match display {
+        Some(client) => client.to_owned(),
+        None => doc.and_then(attached_client).unwrap_or_default(),
     };
     Some(NsClass {
         kind,
@@ -596,8 +597,8 @@ fn classify_ns(cfg: &StageConfig, ns: &str, doc: Option<&StatusDoc>) -> Option<N
 }
 
 /// The namespace a stage without `--ns` goes to: the configured display
-/// namespace, else the one namespace Stage is viewing, else `"default"` when a
-/// viewer is attached to it.
+/// namespace, else the one namespace display clients view, else `"default"`
+/// when a viewer is attached to it.
 fn pick_display_ns(
     cfg: &StageConfig,
     disc: &Discovery,
@@ -608,7 +609,7 @@ fn pick_display_ns(
     let viewed: Vec<String> = disc
         .displays
         .iter()
-        .filter(|d| d.kind == "stage" && d.active)
+        .filter(|d| d.kind == "display" && d.active)
         .map(|d| d.ns.clone())
         .collect();
     match viewed.len() {
@@ -715,7 +716,7 @@ fn build_discovery(cfg: &StageConfig, scan: &Daemons, ns_filter: &str) -> Discov
 fn kind_rank(kind: &str) -> u8 {
     match kind {
         "configured" => 0,
-        "stage" => 1,
+        "display" => 1,
         "desktop" => 2,
         "agents" => 3,
         _ => 4,
@@ -730,7 +731,7 @@ fn pick_active_ns_label(cfg: &StageConfig, displays: &[DisplayInfo]) -> String {
     }
     let viewed: Vec<&DisplayInfo> = displays
         .iter()
-        .filter(|d| d.kind == "stage" && d.active)
+        .filter(|d| d.kind == "display" && d.active)
         .collect();
     match viewed.len() {
         1 => return viewed[0].ns.clone(),
@@ -1318,44 +1319,90 @@ mod tests {
         }
     }
 
-    #[test]
-    fn write_boundary_admits_only_stage_viewed_default_configured_and_agents() {
-        let cfg = StageConfig::default();
-
-        // A namespace Stage is viewing is a display, whatever its name.
-        let viewed = doc_with(&[(STAGE_VIEWER_CLIENT, "watch")]);
-        for ns in ["rs-stage", "custom", "wall"] {
-            let cls = classify_ns(&cfg, ns, Some(&viewed)).expect(ns);
-            assert_eq!((cls.kind, cls.active), ("stage", true), "{ns}");
-            assert_eq!(cls.viewer, STAGE_VIEWER_CLIENT);
+    /// The config a host has when `display_clients` isn't set.
+    fn default_cfg() -> StageConfig {
+        StageConfig {
+            display_clients: agent_base::config::Config::default().display_clients(),
+            ..Default::default()
         }
+    }
 
-        // Any other client name, a retired wall's included, admits nothing: neither do
-        // names that only resemble Stage's, nor a namespace's name, nor its connection count.
-        for client in [
-            "glyph3d-wall",
-            "glyph3d-wall/1",
-            "glyph3d-native",
-            "glyph3d-cli/attach",
-            "glyph-host-stage2",
-            "glyph-host-stage/x",
-            "Glyph-Host-Stage",
-            " glyph-host-stage",
-            "glyph-stage",
-            "tinytab-stage",
-            "rmuxai-auto/stage",
-            "",
-        ] {
+    fn cfg_with(clients: &[&str]) -> StageConfig {
+        StageConfig {
+            display_clients: clients.iter().map(|c| c.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// What `stage` without `--ns` picks given each namespace's status.
+    fn pick(
+        cfg: &StageConfig,
+        namespaces: &[(&str, StatusDoc)],
+    ) -> std::result::Result<String, StageRefusal> {
+        let displays = namespaces
+            .iter()
+            .filter_map(|(ns, doc)| {
+                classify_ns(cfg, ns, Some(doc)).map(|c| display(ns, c.kind, c.active))
+            })
+            .collect();
+        pick_display_ns(
+            cfg,
+            &Discovery {
+                displays,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Asserts `cfg` admits no namespace through any of `clients`, in any role.
+    fn assert_no_client_admits(cfg: &StageConfig, clients: &[&str]) {
+        for client in clients {
             for role in ["watch", "attach", "own"] {
                 let doc = doc_with(&[(client, role)]);
                 for ns in ["rs-stage", "wall", "wall-host", "custom"] {
                     assert!(
-                        classify_ns(&cfg, ns, Some(&doc)).is_none(),
-                        "{ns} admitted by {client:?} ({role})"
+                        classify_ns(cfg, ns, Some(&doc)).is_none(),
+                        "{ns} admitted by {client:?} ({role}) with {:?}",
+                        cfg.display_clients
                     );
                 }
             }
         }
+    }
+
+    #[test]
+    fn write_boundary_admits_only_display_viewed_default_configured_and_agents() {
+        let cfg = default_cfg();
+        assert_eq!(cfg.display_clients, ["glyph-host-stage"]);
+
+        // A namespace the default display client views is a display, whatever its name,
+        // and the viewer shown is the client's own name.
+        let viewed = doc_with(&[("glyph-host-stage", "watch")]);
+        for ns in ["rs-stage", "custom", "wall"] {
+            let cls = classify_ns(&cfg, ns, Some(&viewed)).expect(ns);
+            assert_eq!((cls.kind, cls.active), ("display", true), "{ns}");
+            assert_eq!(cls.viewer, "glyph-host-stage");
+        }
+
+        // Any other client name admits nothing: a retired wall's, names that only resemble
+        // the configured one, a namespace's name, or its connection count.
+        assert_no_client_admits(
+            &cfg,
+            &[
+                "glyph3d-wall",
+                "glyph3d-wall/1",
+                "glyph3d-native",
+                "glyph3d-cli/attach",
+                "glyph-host-stage2",
+                "glyph-host-stage/x",
+                "Glyph-Host-Stage",
+                " glyph-host-stage",
+                "glyph-stage",
+                "tinytab-stage",
+                "rmuxai-auto/stage",
+                "",
+            ],
+        );
         for ns in ["wall", "rs-stage", "rs-wall", "stage"] {
             assert!(
                 classify_ns(&cfg, ns, None).is_none(),
@@ -1378,24 +1425,61 @@ mod tests {
         let agents = classify_ns(&cfg, "agents", None).unwrap();
         assert_eq!((agents.kind, agents.active), ("agents", false));
 
-        // Stage showing agent screens leaves the agents namespace an agents namespace.
+        // A display showing agent screens leaves the agents namespace an agents namespace.
         let agents = classify_ns(&cfg, "agents", Some(&viewed)).unwrap();
         assert_eq!((agents.kind, agents.active), ("agents", true));
 
         // The configured display namespace is writable by name.
         let cfg = StageConfig {
             display_ns: "kiosk".into(),
-            ..Default::default()
+            ..default_cfg()
         };
         assert_eq!(classify_ns(&cfg, "kiosk", None).unwrap().kind, "configured");
         assert_eq!(
             classify_ns(&cfg, "kiosk", Some(&viewed)).unwrap().kind,
-            "stage"
+            "display"
         );
     }
 
     #[test]
-    fn pick_display_prefers_the_one_stage_namespace_then_an_attached_default() {
+    fn display_clients_are_exact_names_and_replace_the_default() {
+        // A custom name is admitted, and the default it replaced no longer is.
+        let cfg = cfg_with(&["kiosk-view"]);
+        let cls = classify_ns(&cfg, "lobby", Some(&doc_with(&[("kiosk-view", "watch")]))).unwrap();
+        assert_eq!((cls.kind, cls.viewer.as_str()), ("display", "kiosk-view"));
+        assert_no_client_admits(
+            &cfg,
+            &[
+                "glyph-host-stage",
+                "kiosk-view2",
+                "kiosk-vie",
+                "Kiosk-View",
+                "KIOSK-VIEW",
+                " kiosk-view",
+                "kiosk-view ",
+                "kiosk-view/1",
+                "kiosk",
+                "",
+            ],
+        );
+
+        // An empty list admits no client: only the configured, default and agents namespaces.
+        let none = cfg_with(&[]);
+        assert_no_client_admits(&none, &["glyph-host-stage", "kiosk-view"]);
+        assert_eq!(classify_ns(&none, "default", None).unwrap().kind, "desktop");
+        assert_eq!(classify_ns(&none, "agents", None).unwrap().kind, "agents");
+        let configured = StageConfig {
+            display_ns: "lobby".into(),
+            ..none
+        };
+        assert_eq!(
+            classify_ns(&configured, "lobby", None).unwrap().kind,
+            "configured"
+        );
+    }
+
+    #[test]
+    fn pick_display_prefers_the_one_display_namespace_then_an_attached_default() {
         let cfg = StageConfig::default();
         let disc = |displays: Vec<DisplayInfo>| Discovery {
             displays,
@@ -1406,23 +1490,11 @@ mod tests {
                 &cfg,
                 &disc(vec![
                     display("default", "desktop", true),
-                    display("rs-stage", "stage", true),
+                    display("rs-stage", "display", true),
                     display("agents", "agents", true),
                 ])
             ),
             Ok("rs-stage".to_owned())
-        );
-        assert_eq!(
-            pick_display_ns(
-                &cfg,
-                &disc(vec![
-                    display("a", "stage", true),
-                    display("b", "stage", true)
-                ])
-            ),
-            Err(StageRefusal::AmbiguousDisplay {
-                namespaces: vec!["a".into(), "b".into()]
-            })
         );
         assert_eq!(
             pick_display_ns(
@@ -1444,10 +1516,38 @@ mod tests {
             ),
             Err(StageRefusal::NoDisplay)
         );
+
+        // Two display clients viewing two namespaces are ambiguous; on one namespace they aren't.
+        let cfg = cfg_with(&["kiosk-view", "wall-view"]);
+        assert_eq!(
+            pick(
+                &cfg,
+                &[
+                    ("lobby", doc_with(&[("kiosk-view", "watch")])),
+                    ("hall", doc_with(&[("wall-view", "watch")])),
+                ]
+            ),
+            Err(StageRefusal::AmbiguousDisplay {
+                namespaces: vec!["lobby".into(), "hall".into()]
+            })
+        );
+        assert_eq!(
+            pick(
+                &cfg,
+                &[
+                    (
+                        "lobby",
+                        doc_with(&[("kiosk-view", "watch"), ("wall-view", "watch")])
+                    ),
+                    ("hall", doc_with(&[("someone-else", "watch")])),
+                ]
+            ),
+            Ok("lobby".to_owned())
+        );
     }
 
     #[test]
-    fn discovery_finds_stage_ignores_unviewed_daemons_and_stages_without_enter() {
+    fn discovery_finds_a_display_ignores_unviewed_daemons_and_stages_without_enter() {
         if !testing::available() {
             return;
         }
@@ -1460,19 +1560,19 @@ mod tests {
         let _wall = testing::view_terminal_in_dir(srv.dir(), "wall-host", "bg-1", "glyph3d-native")
             .unwrap();
 
-        // Stage views a terminal in `custom-stage`.
+        // The default display client views a terminal in `custom-stage`.
         testing::create_terminal_in_dir(srv.dir(), "custom-stage", "viewed").unwrap();
         let _stage =
-            testing::view_terminal_in_dir(srv.dir(), "custom-stage", "viewed", STAGE_VIEWER_CLIENT)
+            testing::view_terminal_in_dir(srv.dir(), "custom-stage", "viewed", "glyph-host-stage")
                 .unwrap();
 
-        let cfg = StageConfig::default();
+        let cfg = default_cfg();
         let disc = list_staged(&cfg, "").unwrap().unwrap();
         assert_eq!(disc.active_ns, "custom-stage");
         assert!(
             disc.displays
                 .iter()
-                .any(|d| d.ns == "custom-stage" && d.kind == "stage" && d.active),
+                .any(|d| d.ns == "custom-stage" && d.kind == "display" && d.active),
             "displays: {:?}",
             disc.displays
         );
@@ -1523,7 +1623,7 @@ mod tests {
         .unwrap();
         assert_eq!(out.staged.ns, "custom-stage");
         assert_eq!(out.staged.id, "stage-1");
-        assert_eq!(out.staged.kind, "stage");
+        assert_eq!(out.staged.kind, "display");
         assert!(out.staged.created);
         assert!(!out.staged.replaced);
         assert!(out.staged.active);
@@ -1623,9 +1723,9 @@ mod tests {
             return;
         }
         let srv = testing::setup();
-        let cfg = StageConfig::default();
+        let cfg = default_cfg();
 
-        // Stage views nothing and nothing is attached to `default` -> `no_display`.
+        // No display client views anything and nothing is attached to `default` -> `no_display`.
         let err = stage_command(
             &cfg,
             &StageOptions {

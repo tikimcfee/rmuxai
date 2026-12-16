@@ -162,7 +162,7 @@ Give any of those flags to change just that setting, e.g. --remote-ops
 with the whole list peers may call, --task-store on|off for the fleet
 task store role (default: on when --listen is set, off otherwise), or
 --non-agent-namespaces on|off for serving non-agent termd namespaces
-(rs-wall, default, etc.) over stream (default: on; agents is
+(rs-stage, default, etc.) over stream (default: on; agents is
 always served). The settings it restarts with are saved, as agent bus
 start saves them, so a later agent bus start (after a reboot, say) runs
 the same way. A list saved by an earlier agent stays as saved: give the
@@ -206,7 +206,7 @@ pub struct BusRestartArgs {
         long = "non-agent-namespaces",
         value_name = "string",
         default_value = "",
-        help = "Serve non-agent termd namespaces (rs-wall, default, etc.) over stream instead: on or off (default: on)"
+        help = "Serve non-agent termd namespaces (rs-stage, default, etc.) over stream instead: on or off (default: on)"
     )]
     pub non_agent_namespaces: String,
     /// The positional arguments, checked against BUS_RESTART.args.
@@ -253,7 +253,7 @@ pub struct BusSettings {
     /// when `listen` is set (hub) and off on leaves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_store: Option<bool>,
-    /// Serving non-agent termd namespaces (`rs-wall`, `default`, etc.) over
+    /// Serving non-agent termd namespaces (`rs-stage`, `default`, etc.) over
     /// `stream` (`--non-agent-namespaces on|off`). `None` defaults to on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub non_agent_namespaces: Option<bool>,

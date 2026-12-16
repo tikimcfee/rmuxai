@@ -360,7 +360,7 @@ pub struct BusRunArgs {
         long = "non-agent-namespaces",
         value_name = "string",
         default_value = "",
-        help = "Serve non-agent termd namespaces (rs-wall, default, etc.) over stream: on or off (default: on)"
+        help = "Serve non-agent termd namespaces (rs-stage, default, etc.) over stream: on or off (default: on)"
     )]
     pub non_agent_namespaces: String,
     #[arg(
@@ -436,7 +436,7 @@ pub struct BusInfo {
     /// Explicit `--task-store on|off` setting, if overridden from the `--listen` default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_store_setting: Option<bool>,
-    /// Whether this bus serves non-agent termd namespaces (`rs-wall`, `default`, etc.)
+    /// Whether this bus serves non-agent termd namespaces (`rs-stage`, `default`, etc.)
     /// over `stream` (default: on; `agents` is always served).
     #[serde(default = "default_true")]
     pub non_agent_namespaces: bool,
@@ -1620,7 +1620,7 @@ later start without them uses the saved ones: on the hub, agent bus
 start after a reboot listens for peers again, and peers may call the
 same ops. The task store role (--task-store on|off) defaults to on when
 --listen is set (the hub) and off on leaves. Non-agent termd namespaces
-(--non-agent-namespaces on|off: rs-wall, default, etc. over
+(--non-agent-namespaces on|off: rs-stage, default, etc. over
 stream) default to on; agents is always served. A flag given
 changes just that setting, and is saved. agent bus restart takes the
 same flags."#,
@@ -1663,7 +1663,7 @@ pub struct BusStartArgs {
         long = "non-agent-namespaces",
         value_name = "string",
         default_value = "",
-        help = "Serve non-agent termd namespaces (rs-wall, default, etc.) over stream: on or off (default: on)"
+        help = "Serve non-agent termd namespaces (rs-stage, default, etc.) over stream: on or off (default: on)"
     )]
     pub non_agent_namespaces: String,
     /// The positional arguments, checked against BUS_START.args.

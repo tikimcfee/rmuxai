@@ -934,7 +934,7 @@ mod tests {
             active_ns: "wall".into(),
             displays: vec![StageDisplay {
                 ns: "wall".into(),
-                kind: "wall".into(),
+                kind: "display".into(),
                 viewer: "glyph3d".into(),
                 running: true,
                 active: true,

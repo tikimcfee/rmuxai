@@ -30,8 +30,8 @@ name@host addresses a managed agent instead of a session, on any host
 narrowed with --remote-ops.
 
 --terminal types into any g3d-termd terminal by its id, an agent's or not:
-in namespace --ns (default: the one the host runs its agents in; "wall"
-and "default", the wall's and people's own, go too), on --host (default:
+in namespace --ns (default: the one the host runs its agents in; "default",
+people's own, goes too), on --host (default:
 this host). The text is one argument. It types as an attached writer
 (termd's attach role), so the terminal's owner keeps it. It prints that it
 typed, or says why not and exits 1: no_terminal (no such terminal),
@@ -157,8 +157,8 @@ fn check_flags(flags: &Args, args: &[String]) -> anyhow::Result<()> {
     };
     agent_base::config::validate_termd_name("terminal id", terminal)?;
     if !flags.ns.is_empty() {
-        // Any namespace: "default" and "wall" too (the terminals people and
-        // walls use), since keys only writes to a terminal that is there.
+        // Any namespace, "default" (people's own) too, since keys only writes to
+        // a terminal that is there.
         agent_base::config::validate_termd_name("termd namespace", &flags.ns)?;
     }
     match n {

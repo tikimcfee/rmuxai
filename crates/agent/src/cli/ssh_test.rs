@@ -642,7 +642,8 @@ fn test_attach_local_modes_and_durable_spawn() {
 #[test]
 fn test_setup_refuses_reserved_termd_namespace() {
     let mut guard = agent_termd::testing::EnvGuard::lock();
-    for reserved in ["default", "wall"] {
+    {
+        let reserved = "default";
         guard.set("RMUXAI_TERMD_NS", reserved);
         for path in ["fleet", "spawn"] {
             let (mut ctx, _, _) = Ctx::for_test();

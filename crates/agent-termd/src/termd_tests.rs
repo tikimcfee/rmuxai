@@ -127,7 +127,8 @@ fn test_validate_namespace() {
             "validate_namespace({valid:?}) failed"
         );
     }
-    for reserved in ["default", "wall"] {
+    {
+        let reserved = "default";
         let err = validate_namespace(reserved).unwrap_err();
         assert!(
             err.to_string().contains("reserved"),
@@ -1557,13 +1558,13 @@ fn test_errors_quote_names_as_go_does() {
         "termd namespace \"bad\\x01ns\" must be 1 to 64 bytes of [A-Za-z0-9._-]"
     );
     let err = Client::new(Options {
-        namespace: "wall".to_owned(),
+        namespace: "default".to_owned(),
         ..Default::default()
     })
     .unwrap_err();
     assert_eq!(
         format!("{err:#}"),
-        "termd namespace \"wall\" is reserved for interactive and wall sessions; \
+        "termd namespace \"default\" is reserved for interactive sessions; \
          use a dedicated namespace such as \"agents\""
     );
 

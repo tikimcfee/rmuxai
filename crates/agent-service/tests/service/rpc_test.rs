@@ -267,6 +267,70 @@ fn test_stage_remote_rejects_spoofed_host_and_ignores_caller_by() {
     assert!(env.service.stage_remote(&close, None).unwrap().closed);
 }
 
+/// The serving host's own live `display_clients` decide which namespaces `stage` may write
+/// to, on the local path and for a remote caller alike; a config reload changes the answer.
+#[test]
+fn test_stage_follows_the_hosts_live_display_clients() {
+    require_termd!();
+    let env = setup_test_env_private();
+    let dir = agent_termd::socket_dir();
+    agent_termd::testing::create_terminal_in_dir(&dir, "lobby", "screen").unwrap();
+    let _view =
+        agent_termd::testing::view_terminal_in_dir(&dir, "lobby", "screen", "kiosk-view").unwrap();
+    let list = agent_bus::StageRequest {
+        action: agent_bus::STAGE_LIST.to_string(),
+        ns: "lobby".to_string(),
+        ..Default::default()
+    };
+    let remote_list = agent_bus::StageRequest {
+        from: "lead@workstation".to_string(),
+        ..list.clone()
+    };
+    let caller = agent_bus::Caller::verified("workstation");
+    let reasons = || {
+        [
+            env.service.stage_local(&list, "lead").unwrap(),
+            env.service
+                .stage_remote(&remote_list, Some(&caller))
+                .unwrap(),
+        ]
+    };
+
+    // The default display client isn't viewing `lobby`: refused.
+    for resp in reasons() {
+        assert_eq!(
+            resp.reason,
+            agent_termd::stage::REASON_DISALLOWED_NS,
+            "{resp:?}"
+        );
+        assert!(resp.error.contains("display_clients"), "{}", resp.error);
+    }
+
+    // A reload naming the client admits it, and shows the client's own name.
+    let mut cfg = env.service.live_config();
+    cfg.display_clients = Some(vec!["kiosk-view".to_string()]);
+    env.service.update_live_config(cfg.clone());
+    for resp in reasons() {
+        assert_eq!(resp.reason, "", "{resp:?}");
+        let d = resp.displays.iter().find(|d| d.ns == "lobby").unwrap();
+        assert_eq!(
+            (d.kind.as_str(), d.viewer.as_str(), d.active),
+            ("display", "kiosk-view", true)
+        );
+    }
+
+    // An empty list admits no client again.
+    cfg.display_clients = Some(Vec::new());
+    env.service.update_live_config(cfg);
+    for resp in reasons() {
+        assert_eq!(
+            resp.reason,
+            agent_termd::stage::REASON_DISALLOWED_NS,
+            "{resp:?}"
+        );
+    }
+}
+
 #[test]
 fn test_historical_unverified_state_and_message_entries_read_cleanly() {
     use agent_store::{Agent, StateEntry, Time};

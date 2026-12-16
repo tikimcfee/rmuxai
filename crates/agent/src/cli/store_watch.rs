@@ -2568,6 +2568,18 @@ mod tests {
             "status must report validate_termd error"
         );
 
+        // 4b. An invalid `display_clients` entry is refused too and keeps the prior config;
+        //     a valid list then applies live.
+        atomic_write(r#"{"display_clients":["kiosk-view "],"spawn":{"effort":"low"}}"#);
+        rx.recv_timeout(WAIT)
+            .expect("watcher must fire on invalid display_clients");
+        assert_eq!(svc.live_config().spawn.effort, "xhigh");
+        assert_eq!(svc.live_config().display_clients(), ["glyph-host-stage"]);
+        atomic_write(r#"{"display_clients":["kiosk-view"],"spawn":{"effort":"xhigh"}}"#);
+        rx.recv_timeout(WAIT)
+            .expect("watcher must fire on valid display_clients");
+        assert_eq!(svc.live_config().display_clients(), ["kiosk-view"]);
+
         // 5. Valid JSON editing restart-required `host` & `tasks.checks` + live `spawn.effort` ->
         //    preserves startup host and tasks, applies live field, logs restart notice once, clears error.
         logs.lock().unwrap().clear();

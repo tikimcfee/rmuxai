@@ -403,8 +403,7 @@ impl AgentService {
     /// resolved namespace matches [`Self::agent_namespace`] it returns the
     /// service's primary client (preserving mock `Ops` in unit tests); any
     /// other namespace lazily builds and caches a `g3d-termd` client for `ns`
-    /// (validating via `agent_termd::Client::new`, which refuses `"default"`
-    /// and `"wall"`).
+    /// (validating via `agent_termd::Client::new`, which refuses `"default"`).
     pub fn ops_for_ns(&self, ns: &str) -> Result<Arc<dyn Ops>> {
         let eff = if ns.is_empty() {
             agent_base::config::DEFAULT_TERMD_NAMESPACE
@@ -446,7 +445,7 @@ impl AgentService {
     /// 1. Empty `ns` resolves to [`agent_base::config::DEFAULT_TERMD_NAMESPACE`]
     ///    (`"agents"`).
     /// 2. [`agent_base::config::validate_termd_namespace`] must pass (so
-    ///    `"default"` and `"wall"` are always refused, even if configured as
+    ///    `"default"` is always refused, even if configured as
     ///    the primary namespace).
     /// 3. The host's own configured [`Self::agent_namespace`] is always allowed
     ///    with no stored-agent requirement; any other validated namespace is

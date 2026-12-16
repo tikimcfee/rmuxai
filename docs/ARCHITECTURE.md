@@ -1814,11 +1814,12 @@ set/clear and falling back to polling `focus::get` every 1s (`STORE_POLL`) when
 display `g3d-termd` namespaces, opens or reuses a clean login shell there, and
 types `<text>` without pressing Enter so a person sees the prompt and command
 before running it. Discovery inspects `g3d::paths::socket_dir()` without
-spawning any daemon: it matches `wall-<ns>.sock` control sockets held live by
-`glyph3d-native` (`active: true` when `connect()` succeeds) alongside `wall`,
-`default` (`desktop`), and configured `display_namespace` `termd-<ns>.sock` daemons
-(`active: true` when `StatusDoc.daemon.connections >= 2`), ignoring background
-`wall-host` daemons and agent/test namespaces. New terminals are created with
+spawning any daemon: a `termd-<ns>.sock` namespace is a display (`kind:
+"display"`, active) when a subscriber on one of its terminals has a termd client
+name exactly in the host's `display_clients` (default `["glyph-host-stage"]`);
+`default` (`desktop`, active when something is attached) and the configured
+`display_namespace` qualify too, and every other namespace but the host's
+agents namespace is refused. `classify_ns` is that whole boundary. New terminals are created with
 `env_base: None` (a clean login environment, never the bus daemon's) and tagged
 with `RMUXAI_STAGED=1` and `RMUXAI_STAGED_BY=<caller>` (`source == "request"`
 in `Op::Env`), which `--id` reuse and `--close` check so unstaged terminals are

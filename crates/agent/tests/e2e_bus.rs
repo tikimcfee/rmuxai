@@ -689,7 +689,7 @@ fn e2e_stage_across_two_hosts() {
         laptop.termd_dir(),
         "custom-stage",
         "user-shell",
-        agent_termd::stage::STAGE_VIEWER_CLIENT,
+        "glyph-host-stage",
     )
     .expect("Stage views user-shell");
     let proj = laptop.root.path().join("home/proj");
@@ -712,7 +712,7 @@ fn e2e_stage_across_two_hosts() {
         .ok("stage --list --host laptop");
     assert!(
         o.stdout
-            .contains("* custom-stage  stage (glyph-host-stage, viewed now, 1 terminal)")
+            .contains("* custom-stage  display (glyph-host-stage, viewed now, 1 terminal)")
             && !o.stdout.contains("wall-host"),
         "{}",
         o.stdout
@@ -748,7 +748,7 @@ fn e2e_stage_across_two_hosts() {
         .ok("stage from w@hub");
     assert!(
         o.stdout.starts_with(
-            "Staged in terminal \"stage-1\" in namespace \"custom-stage\" on laptop (Stage, viewed now; waiting for Enter):\n"
+            "Staged in terminal \"stage-1\" in namespace \"custom-stage\" on laptop (display, viewed now; waiting for Enter):\n"
         ) && o.stdout.contains("echo staged-$((6*7))")
             && !o.stdout.contains("staged-42"),
         "{}",

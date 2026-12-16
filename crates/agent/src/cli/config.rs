@@ -26,7 +26,8 @@ config.json for one run: boolean flags negate with --flag=false (e.g.
 
 When agent bus run is running, edits to <data dir>/config.json apply live to
 the bus (spawn.*, manage.*, run.*, focus.*, quiet, display_namespace,
-default_scrollback, startup_delay, submit_wait, and transcript dirs);
+display_clients, default_scrollback, startup_delay, submit_wait, and transcript
+dirs);
 startup-fixed keys (host, database_path, log_dir, state_dir, termd_namespace,
 termd_binary, g3d_binary, agent_binary, backend, session_prefix, and tasks.*)
 require a bus restart.
@@ -208,6 +209,12 @@ fn build_report(ctx: &Ctx) -> ConfigReport {
         "display_namespace",
         json!(cfg.display_namespace),
         json!(defaults.display_namespace),
+        false,
+    );
+    push(
+        "display_clients",
+        json!(cfg.display_clients()),
+        json!(defaults.display_clients()),
         false,
     );
     push(

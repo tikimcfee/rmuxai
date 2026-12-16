@@ -2187,7 +2187,7 @@ mod tests {
         }
 
         // `--non-agent-namespaces off` refuses non-agent namespaces while allowing agents.
-        for ns in ["termd/rs-wall", "termd/default", "termd/wall"] {
+        for ns in ["termd/rs-stage", "termd/default", "termd/wall"] {
             let err = resolver_off.connect("leaf", ns).err().unwrap();
             assert_eq!(err.code, StreamErrorCode::Refused, "service={ns:?}: {err}");
             assert!(

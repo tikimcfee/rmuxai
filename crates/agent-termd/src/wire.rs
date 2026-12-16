@@ -747,8 +747,8 @@ pub(crate) fn ensure_daemon(ns: &str, daemon_bin: &str) -> Result<g3d::Client> {
     ensure_daemon_as(ns, daemon_bin, false, ClientName::default_client())
 }
 
-/// [`ensure_daemon`], allowing reserved display namespaces (`"default"`,
-/// `"wall"`) when `any` is `true` (used by [`crate::stage`] after verifying the
+/// [`ensure_daemon`], allowing the reserved `"default"` namespace when `any`
+/// is `true` (used by [`crate::stage`] after verifying the
 /// target namespace is a display or agent namespace).
 #[allow(dead_code)]
 pub(crate) fn ensure_daemon_for(ns: &str, daemon_bin: &str, any: bool) -> Result<g3d::Client> {

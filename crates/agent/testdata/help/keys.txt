@@ -14,8 +14,8 @@ name@host addresses a managed agent instead of a session, on any host
 narrowed with --remote-ops.
 
 --terminal types into any g3d-termd terminal by its id, an agent's or not:
-in namespace --ns (default: the one the host runs its agents in; "wall"
-and "default", the wall's and people's own, go too), on --host (default:
+in namespace --ns (default: the one the host runs its agents in; "default",
+people's own, goes too), on --host (default:
 this host). The text is one argument. It types as an attached writer
 (termd's attach role), so the terminal's owner keeps it. It prints that it
 typed, or says why not and exits 1: no_terminal (no such terminal),

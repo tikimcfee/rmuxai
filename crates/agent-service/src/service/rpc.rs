@@ -817,9 +817,11 @@ impl AgentService {
     /// Runs a `stage`, `list`, or `close` request on this host, recording `by`
     /// as `RMUXAI_STAGED_BY` when creating a terminal.
     pub fn stage_local(&self, req: &StageRequest, by: &str) -> Result<StageResponse> {
+        let live = self.live_config();
         let scfg = agent_termd::stage::StageConfig {
             agents_ns: self.cfg.termd_namespace.clone(),
-            display_ns: self.live_config().display_namespace,
+            display_clients: live.display_clients(),
+            display_ns: live.display_namespace,
             session_prefix: self.cfg.session_prefix.clone(),
             daemon_bin: self.cfg.termd_binary.clone(),
         };

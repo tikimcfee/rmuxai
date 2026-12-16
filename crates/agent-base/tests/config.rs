@@ -250,11 +250,7 @@ fn test_validate_termd() {
     for (ns, msg) in [
         (
             "default",
-            r#"termd namespace "default" is reserved for interactive and wall sessions; use a dedicated namespace such as "agents""#,
-        ),
-        (
-            "wall",
-            r#"termd namespace "wall" is reserved for interactive and wall sessions; use a dedicated namespace such as "agents""#,
+            r#"termd namespace "default" is reserved for interactive sessions; use a dedicated namespace such as "agents""#,
         ),
         (
             "a b",
@@ -266,6 +262,48 @@ fn test_validate_termd() {
     }
     cfg.termd_namespace = "my.agents_2-x".to_string();
     cfg.validate_termd().unwrap();
+}
+
+#[test]
+fn test_display_clients_default_replace_empty_and_invalid() {
+    let mut cfg = Config::default();
+    assert_eq!(cfg.display_clients(), ["glyph-host-stage"]);
+
+    // Setting the key replaces the default; [] admits none; null goes back to the default.
+    cfg.unmarshal_json(br#"{"display_clients":["kiosk-view","wall-view"]}"#)
+        .unwrap();
+    assert_eq!(cfg.display_clients(), ["kiosk-view", "wall-view"]);
+    cfg.unmarshal_json(br#"{"display_clients":[]}"#).unwrap();
+    assert!(cfg.display_clients().is_empty());
+    cfg.unmarshal_json(br#"{"display_clients":null}"#).unwrap();
+    assert_eq!(cfg.display_clients(), ["glyph-host-stage"]);
+
+    // Entries that could never be one exact termd client name are refused, as is a non-list.
+    let long = format!(r#"{{"display_clients":["{}"]}}"#, "x".repeat(129));
+    for bad in [
+        r#"{"display_clients":[""]}"#,
+        r#"{"display_clients":[" kiosk"]}"#,
+        r#"{"display_clients":["kiosk "]}"#,
+        r#"{"display_clients":["kio\nsk"]}"#,
+        r#"{"display_clients":["kio\u0007sk"]}"#,
+        r#"{"display_clients":["kio\u200bsk"]}"#,
+        r#"{"display_clients":["ok", 3]}"#,
+        r#"{"display_clients":"kiosk"}"#,
+        long.as_str(),
+    ] {
+        let mut c = Config::default();
+        assert!(c.unmarshal_json(bad.as_bytes()).is_err(), "accepted {bad}");
+    }
+    let mut ok = Config::default();
+    ok.unmarshal_json(format!(r#"{{"display_clients":["{}"]}}"#, "x".repeat(128)).as_bytes())
+        .unwrap();
+
+    // validate_termd checks a list set in code too.
+    let mut cfg = Config {
+        display_clients: Some(vec!["fine".into(), "bad\u{7}".into()]),
+        ..Default::default()
+    };
+    assert!(cfg.validate_termd().is_err());
 }
 
 // ===========================================================================

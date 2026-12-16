@@ -71,7 +71,7 @@ fn refusal_of(ops: &dyn Ops, terminal: &str, err: anyhow::Error) -> Result<Optio
 
 /// The termd client to type into namespace `ns` with: `own` when `ns` is
 /// empty or is `own`'s, else a new client made from `opts` (its namespace set
-/// to `ns`). Any namespace goes, including `"default"` and `"wall"`
+/// to `ns`). Any namespace goes, including `"default"`
 /// ([`Client::for_input`]); the client is for [`type_into`] only.
 pub fn for_namespace(own: &Arc<dyn Ops>, ns: &str, opts: Options) -> Result<Arc<dyn Ops>> {
     if ns.is_empty() || ns == own.namespace() {

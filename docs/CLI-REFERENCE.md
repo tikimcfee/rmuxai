@@ -107,7 +107,7 @@ directory), says which (id, title, when last active), and goes on as
 `--resume` with it. Either refuses a session still running.
 
 `--termd-ns <ns>` (or `RMUXAI_TERMD_NS`) places the spawned agent in that
-`g3d-termd` namespace (default `agents`; `default` and `wall` are reserved)
+`g3d-termd` namespace (default `agents`; `default` is reserved)
 and records it on the agent row, so follow-up per-agent commands (`status`,
 `fleet`, `send`, `logs`, `attach`, `resume`, `restart`, `cleanup`) resolve
 the agent's recorded namespace automatically. `cleanup` kills only the session
@@ -583,9 +583,10 @@ agent stage --list --host laptop                     # displays (active marked *
 agent stage --close stage-1 --host laptop            # close a terminal agent stage created
 ```
 
-`stage` discovers a host's display `g3d-termd` namespaces (any namespace Stage
-is viewing, i.e. with a `glyph-host-stage` subscriber on one of its terminals,
-plus `default` (`desktop`) and the configured `display_namespace`; every other
+`stage` discovers a host's display `g3d-termd` namespaces (any namespace a
+display client views, i.e. with a subscriber on one of its terminals whose
+termd client name is exactly one in that host's `display_clients`, plus
+`default` (`desktop`) and the configured `display_namespace`; every other
 namespace but the host's agents namespace is refused), opens a clean login shell (`env_base:
 None`, tagged `RMUXAI_STAGED=1` and `RMUXAI_STAGED_BY=<caller>`), types
 `<text>` without pressing Enter, and prints the screen so the caller sees the
@@ -883,6 +884,7 @@ CLI flags always override `config.json` for a single run:
 | `host` | string | hostname | `AGENT_HOST` when unset in config (restart-required) |
 | `termd_namespace` | string | `"agents"` | `--termd-ns`, `RMUXAI_TERMD_NS` (restart-required) |
 | `display_namespace` | string | `""` | `RMUXAI_DISPLAY_NS` |
+| `display_clients` | list of strings | `["glyph-host-stage"]` | config.json only: termd client names that are a person's display for `agent stage` (exact, case-sensitive; `[]` admits none; `null` restores the default) |
 | `default_scrollback` | int | `500` | `agent logs --screen --lines` |
 | `startup_delay` | int (ns) | `2000000000` (2s) | post-launch wait before sending initial task (`0` disables) |
 | `submit_wait` | int (ns) | `3000000000` (3s) | input-box submission check timeout (`0` disables) |
@@ -904,7 +906,7 @@ CLI flags always override `config.json` for a single run:
 
 **Validation & warnings:** Unknown keys in `<data dir>/config.json` are ignored and emit a warning on stderr naming the file and key (even when `quiet: true`), and are also listed in `agent config [--json]` (`warnings` is always present in JSON). Unknown-key warnings are suppressed (and cleared from `agent config`) for `--backend-config <file>`, which may be a custom backend definition. Invalid values (wrong type, out of range, bad syntax) fail fast with an error naming both the key and file.
 
-**Live reload in `agent bus run`:** Unless started with `--backend-config` (which disables watching and shows `config watcher: disabled (--backend-config)`), the bus watches `<data dir>/config.json` using OS file notifications (`inotify` `IN_CLOSE_WRITE`/rename/delete on Linux, `kqueue` on macOS; zero polling). Edits apply live to `spawn.*`, `run.*`, `focus.*`, `quiet` (preserving a startup `-q`/`--quiet=false` override), `display_namespace` (validated on reload), `default_scrollback`, `startup_delay`, `submit_wait`, and transcript directories, invalidating the manage view cache when view-affecting keys change and publishing `changed:roster` through the host version funnel whenever `spawn.*` changes. Save edits atomically via write-to-temp + rename: a delete-then-create save briefly reloads built-in defaults between unlink and recreate. Invalid edits preserve the previous valid config and surface in `agent bus status` (`config watcher: error: ...`). Startup-fixed keys (`host`, `database_path`, `log_dir`, `state_dir`, `termd_namespace`, `termd_binary`, `g3d_binary`, `agent_binary`, `backend`, `session_prefix`, `tasks`) stay unchanged until the bus restarts and log a restart-required notice on stderr when changed in the file.
+**Live reload in `agent bus run`:** Unless started with `--backend-config` (which disables watching and shows `config watcher: disabled (--backend-config)`), the bus watches `<data dir>/config.json` using OS file notifications (`inotify` `IN_CLOSE_WRITE`/rename/delete on Linux, `kqueue` on macOS; zero polling). Edits apply live to `spawn.*`, `run.*`, `focus.*`, `quiet` (preserving a startup `-q`/`--quiet=false` override), `display_namespace` and `display_clients` (validated on reload), `default_scrollback`, `startup_delay`, `submit_wait`, and transcript directories, invalidating the manage view cache when view-affecting keys change and publishing `changed:roster` through the host version funnel whenever `spawn.*` changes. Save edits atomically via write-to-temp + rename: a delete-then-create save briefly reloads built-in defaults between unlink and recreate. Invalid edits preserve the previous valid config and surface in `agent bus status` (`config watcher: error: ...`). Startup-fixed keys (`host`, `database_path`, `log_dir`, `state_dir`, `termd_namespace`, `termd_binary`, `g3d_binary`, `agent_binary`, `backend`, `session_prefix`, `tasks`) stay unchanged until the bus restarts and log a restart-required notice on stderr when changed in the file.
 
 ## Data
 

@@ -36,8 +36,9 @@ approves what they see.
 When --ns is omitted, stage discovers the host's display namespaces and picks
 the one a person sees now:
   - the display_namespace configured in app settings / $RMUXAI_DISPLAY_NS;
-  - else the namespace Stage is viewing (a glyph-host-stage subscriber on one
-    of its terminals);
+  - else the namespace a display client views: a subscriber on one of its
+    terminals whose termd client name is exactly one in display_clients
+    (config.json; default ["glyph-host-stage"]; [] admits none);
   - else "default" when a viewer (such as "g3d attach") is attached to it.
 If no display is active right now, stage refuses (no_display) rather than
 starting an unseen daemon; pass --ns default (then "g3d attach <id>") or
@@ -344,8 +345,8 @@ fn print_staged(ctx: &Ctx, resp: &StageResponse, remote: bool) -> anyhow::Result
 fn staged_paren_note(s: &StagedInfo) -> String {
     let mut parts = Vec::new();
     let disp = match (s.kind.as_str(), s.active) {
-        ("stage", true) => "Stage, viewed now",
-        ("stage", false) => "Stage, not viewed now",
+        ("display", true) => "display, viewed now",
+        ("display", false) => "display, not viewed now",
         ("desktop", true) => "desktop, viewed now",
         ("desktop", false) => "desktop, not viewed now",
         ("agents", true) => "agents namespace, viewed now",
