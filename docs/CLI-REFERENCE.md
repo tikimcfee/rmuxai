@@ -299,8 +299,8 @@ in-process and remotely over the bus; see `docs/EVENTS.md`).
 (whenever the bus is set up, including while stopped), and `agent bus status
 --json` includes `"stream_socket"`, `"stream"`, `"stream_counts"` (while
 running), `"control_socket"`, and `"control"`. Remote `termd/<ns>` access
-requires `stream` in `--remote-ops`; non-agent namespaces (`rs-wall`,
-`default`, etc.) are served by default and can be toggled per host with `agent
+requires `stream` in `--remote-ops` (without it, `HostView.termd_namespaces`
+is empty); non-agent namespaces (`rs-stage`, `default`, etc.) are served by default and can be toggled per host with `agent
 bus start|restart --non-agent-namespaces on|off` (`agents` is always served).
 Each stream open and close is recorded in the target host's command log.
 
@@ -583,9 +583,10 @@ agent stage --list --host laptop                     # displays (active marked *
 agent stage --close stage-1 --host laptop            # close a terminal agent stage created
 ```
 
-`stage` discovers a host's display `g3d-termd` namespaces (`wall-<ns>.sock` from
-`glyph3d-native`, plus `wall`, `default` (`desktop`), and configured `display_namespace`,
-ignoring background `wall-host` daemons), opens a clean login shell (`env_base:
+`stage` discovers a host's display `g3d-termd` namespaces (any namespace Stage
+is viewing, i.e. with a `glyph-host-stage` subscriber on one of its terminals,
+plus `default` (`desktop`) and the configured `display_namespace`; every other
+namespace but the host's agents namespace is refused), opens a clean login shell (`env_base:
 None`, tagged `RMUXAI_STAGED=1` and `RMUXAI_STAGED_BY=<caller>`), types
 `<text>` without pressing Enter, and prints the screen so the caller sees the
 prompt and command waiting for a person's Enter. `<text>` is one line of at most

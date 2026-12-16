@@ -11,14 +11,14 @@ approves what they see.
 
 When --ns is omitted, stage discovers the host's display namespaces and picks
 the one a person sees now:
-  - a wall namespace (any namespace with a live wall-<ns>.sock control socket
-    or a glyph3d-wall / glyph3d-native / glyph3d-cli subscriber, or "wall");
-  - else "default" when a viewer (such as "g3d attach") is attached to it;
-  - or the display_namespace configured in app settings / $RMUXAI_DISPLAY_NS.
+  - the display_namespace configured in app settings / $RMUXAI_DISPLAY_NS;
+  - else the namespace Stage is viewing (a glyph-host-stage subscriber on one
+    of its terminals);
+  - else "default" when a viewer (such as "g3d attach") is attached to it.
 If no display is active right now, stage refuses (no_display) rather than
 starting an unseen daemon; pass --ns default (then "g3d attach <id>") or
---host <peer>. Non-display, non-agent namespaces (such as wall-host) are
-refused.
+--host <peer>. Any other namespace than these and the host's agents namespace
+is refused.
 
 New terminals start cleanly (g3d new --clean: a login shell in the desktop
 session's environment, never the bus's, in the user's home directory unless

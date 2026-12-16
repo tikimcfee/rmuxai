@@ -669,50 +669,9 @@ fn e2e_bus_start_waits_out_a_slow_launch() {
     h.bus_started.set(false);
 }
 
-struct FakeWallControl {
-    path: std::path::PathBuf,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl FakeWallControl {
-    fn bind(dir: &std::path::Path, ns: &str) -> Self {
-        let path = dir.join(format!("wall-{ns}.sock"));
-        let _ = std::fs::remove_file(&path);
-        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind wall control");
-        listener.set_nonblocking(true).unwrap();
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_bg = std::sync::Arc::clone(&stop);
-        let handle = std::thread::spawn(move || {
-            while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
-                if let Ok((stream, _)) = listener.accept() {
-                    drop(stream);
-                } else {
-                    std::thread::sleep(std::time::Duration::from_millis(15));
-                }
-            }
-        });
-        Self {
-            path,
-            stop,
-            handle: Some(handle),
-        }
-    }
-}
-
-impl Drop for FakeWallControl {
-    fn drop(&mut self) {
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
 // Display discovery and command staging across two hosts with separate termd
-// socket dirs: hub has no display; laptop has a custom wall namespace
-// (wall-custom-wall.sock + unstaged user-shell) and a decoy wall-host daemon.
+// socket dirs: hub has no display; laptop has a namespace Stage views
+// (custom-stage, with an unstaged user-shell) and an unviewed wall-host daemon.
 #[test]
 fn e2e_stage_across_two_hosts() {
     require_termd!();
@@ -721,12 +680,18 @@ fn e2e_stage_across_two_hosts() {
     let laptop = Host::new_isolated_termd("laptop");
     link(&hub, &laptop);
 
-    // Decoy background wall-host daemon + active custom-wall display + unstaged user-shell on laptop.
+    // Unviewed background wall-host daemon + custom-stage viewed by Stage + unstaged user-shell on laptop.
     agent_termd::testing::create_terminal_in_dir(laptop.termd_dir(), "wall-host", "bg-1")
         .expect("decoy wall-host");
-    agent_termd::testing::create_terminal_in_dir(laptop.termd_dir(), "custom-wall", "user-shell")
+    agent_termd::testing::create_terminal_in_dir(laptop.termd_dir(), "custom-stage", "user-shell")
         .expect("unstaged user-shell");
-    let _wall_ctl = FakeWallControl::bind(laptop.termd_dir(), "custom-wall");
+    let _stage_view = agent_termd::testing::view_terminal_in_dir(
+        laptop.termd_dir(),
+        "custom-stage",
+        "user-shell",
+        agent_termd::stage::STAGE_VIEWER_CLIENT,
+    )
+    .expect("Stage views user-shell");
     let proj = laptop.root.path().join("home/proj");
     std::fs::create_dir_all(&proj).unwrap();
 
@@ -740,14 +705,14 @@ fn e2e_stage_across_two_hosts() {
         o.stderr
     );
 
-    // 2. Laptop --list discovers custom-wall (active) and ignores the decoy wall-host daemon;
+    // 2. Laptop --list discovers custom-stage (active) and ignores the wall-host daemon;
     //    explicit --ns wall-host is refused as disallowed_ns.
     let o = hub
         .run(&["stage", "--list", "--host", "laptop"])
         .ok("stage --list --host laptop");
     assert!(
         o.stdout
-            .contains("* custom-wall  wall (glyph3d-native, viewed now, 1 terminal)")
+            .contains("* custom-stage  stage (glyph-host-stage, viewed now, 1 terminal)")
             && !o.stdout.contains("wall-host"),
         "{}",
         o.stdout
@@ -783,15 +748,18 @@ fn e2e_stage_across_two_hosts() {
         .ok("stage from w@hub");
     assert!(
         o.stdout.starts_with(
-            "Staged in terminal \"stage-1\" in namespace \"custom-wall\" on laptop (wall, viewed now; waiting for Enter):\n"
+            "Staged in terminal \"stage-1\" in namespace \"custom-stage\" on laptop (Stage, viewed now; waiting for Enter):\n"
         ) && o.stdout.contains("echo staged-$((6*7))")
             && !o.stdout.contains("staged-42"),
         "{}",
         o.stdout
     );
-    let raw_screen =
-        agent_termd::testing::capture_terminal_in_dir(laptop.termd_dir(), "custom-wall", "stage-1")
-            .unwrap();
+    let raw_screen = agent_termd::testing::capture_terminal_in_dir(
+        laptop.termd_dir(),
+        "custom-stage",
+        "stage-1",
+    )
+    .unwrap();
     assert!(
         raw_screen.contains("echo staged-$((6*7))") && !raw_screen.contains("staged-42"),
         "staged command must not execute before Enter:\n{raw_screen}"
@@ -801,7 +769,7 @@ fn e2e_stage_across_two_hosts() {
         .run(&["stage", "--list", "--host", "laptop", "--json"])
         .ok("stage --list --json");
     let list_json = json(&o.stdout);
-    assert_eq!(list_json["active_ns"], "custom-wall", "{list_json}");
+    assert_eq!(list_json["active_ns"], "custom-stage", "{list_json}");
     assert_eq!(list_json["terminals"][0]["id"], "stage-1", "{list_json}");
     assert_eq!(list_json["terminals"][0]["by"], "w@hub", "{list_json}");
     assert_eq!(
@@ -836,12 +804,12 @@ fn e2e_stage_across_two_hosts() {
         o.stdout
     );
     laptop
-        .run(&["keys", "--terminal", "stage-1", "--ns", "custom-wall", ""])
+        .run(&["keys", "--terminal", "stage-1", "--ns", "custom-stage", ""])
         .ok("person presses Enter");
     let after_enter = wait_for("replaced-42 after Enter on laptop", || {
         let s = agent_termd::testing::capture_terminal_in_dir(
             laptop.termd_dir(),
-            "custom-wall",
+            "custom-stage",
             "stage-1",
         )
         .unwrap_or_default();
@@ -859,7 +827,7 @@ fn e2e_stage_across_two_hosts() {
         "--id",
         "user-shell",
         "--ns",
-        "custom-wall",
+        "custom-stage",
         "--host",
         "laptop",
         "echo nope",
@@ -884,11 +852,11 @@ fn e2e_stage_across_two_hosts() {
         .ok("stage --close stage-1");
     assert_eq!(
         o.stdout,
-        "Closed staged terminal \"stage-1\" in namespace \"custom-wall\" on laptop.\n"
+        "Closed staged terminal \"stage-1\" in namespace \"custom-stage\" on laptop.\n"
     );
     let user_still_there = agent_termd::testing::capture_terminal_in_dir(
         laptop.termd_dir(),
-        "custom-wall",
+        "custom-stage",
         "user-shell",
     );
     assert!(
