@@ -938,7 +938,7 @@ fn remote_revive_preserves_launch_spec_vouched_sender_host_and_refuses_skip_perm
     })
     .unwrap();
     let hub_conn = agent_bus::connect_local(hub_cfg.bus_dir(), "hub").unwrap();
-    // Pure event-driven link readiness via `follow_alive` on leaf's alive key (zero polling!).
+    // Event-driven link and ops readiness via `follow_alive` on leaf's alive key.
     let mut leaf_alive_sub = hub_conn.follow_alive(&subject_alive("leaf")).unwrap();
     hub_conn.flush().unwrap();
 
@@ -954,13 +954,6 @@ fn remote_revive_preserves_launch_spec_vouched_sender_host_and_refuses_skip_perm
     .unwrap();
 
     let leaf_conn = agent_bus::connect_local(leaf_cfg.bus_dir(), "leaf").unwrap();
-    let _leaf_alive = leaf_conn.declare_alive(&subject_alive("leaf")).unwrap();
-    let (link_ctx, _c) = Context::with_timeout(&Context::background(), WAIT_TIMEOUT);
-    let _ = leaf_alive_sub
-        .next_msg_ctx(&link_ctx)
-        .expect("timed out waiting for leaf alive liveliness event");
-    let _ = leaf_alive_sub.unsubscribe();
-
     let leaf_store = Arc::new(Store::open(&leaf_cfg.database_path).unwrap());
     let (leaf_ops, leaf_rx) = EventOps::new();
     let leaf_svc = Arc::new(AgentService::new(
@@ -981,6 +974,14 @@ fn remote_revive_preserves_launch_spec_vouched_sender_host_and_refuses_skip_perm
     );
     let leaf_handler = Arc::new(bus_handler_with_restart(&leaf_ctx, None).unwrap());
     let leaf_rpc = serve_rpc(&leaf_conn, "leaf", leaf_handler, ALL_OPS).unwrap();
+    // Declared after the ops, as `agent bus run` does: the hub that sees `leaf` alive has
+    // its ops already. The other way round the revive below can find no bus on `leaf`.
+    let _leaf_alive = leaf_conn.declare_alive(&subject_alive("leaf")).unwrap();
+    let (link_ctx, _c) = Context::with_timeout(&Context::background(), WAIT_TIMEOUT);
+    let _ = leaf_alive_sub
+        .next_msg_ctx(&link_ctx)
+        .expect("timed out waiting for leaf alive liveliness event");
+    let _ = leaf_alive_sub.unsubscribe();
 
     // Create an ended agy agent on `leaf` with saved _launch_spec + handoff doc.
     let cwd = leaf_data.join("work/worker");
