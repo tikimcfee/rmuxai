@@ -172,7 +172,9 @@ pub fn list_staged(ns_filter: &str) -> Result<Vec<StagedTerminal>> {
     let mut out = Vec::new();
     for (ns, doc) in groups(ns_filter)? {
         let ids: Vec<String> = doc.terminals.iter().map(|t| t.id.clone()).collect();
-        let staged_by = staged_map_for_ns(&ns, &ids)?;
+        let Some(staged_by) = staged_map_for_ns(&ns, &ids)? else {
+            continue;
+        };
         for t in doc.terminals {
             if let Some(by) = staged_by.get(&t.id) {
                 out.push(StagedTerminal {
@@ -269,10 +271,10 @@ pub fn close_staged(ns: &str, id: &str) -> Result<std::result::Result<String, St
         if !doc.terminals.iter().any(|t| t.id == id) {
             continue;
         }
-        if staged_map_for_ns(&cand, &ids)?.contains_key(id) {
-            staged.push(cand);
-        } else {
-            unowned.push(cand);
+        match staged_map_for_ns(&cand, &ids)? {
+            Some(by) if by.contains_key(id) => staged.push(cand),
+            Some(_) => unowned.push(cand),
+            None => {}
         }
     }
     let target = match (staged.len(), unowned.pop()) {
@@ -413,8 +415,9 @@ struct EnvEntry {
 
 /// Queries `Op::Env` for every terminal in `ids` over a single connection to
 /// `ns`, returning `id -> staged_by` for each terminal carrying
-/// `RMUXAI_STAGED=1` (`source == "request"`).
-fn staged_map_for_ns(ns: &str, ids: &[String]) -> Result<BTreeMap<String, String>> {
+/// `RMUXAI_STAGED=1` (`source == "request"`). `None`: the group ended since its
+/// status was read, as groups do.
+fn staged_map_for_ns(ns: &str, ids: &[String]) -> Result<Option<BTreeMap<String, String>>> {
     #[derive(Deserialize)]
     struct EnvReplyBody {
         #[serde(default)]
@@ -422,9 +425,9 @@ fn staged_map_for_ns(ns: &str, ids: &[String]) -> Result<BTreeMap<String, String
     }
 
     if ids.is_empty() {
-        return Ok(BTreeMap::new());
+        return Ok(Some(BTreeMap::new()));
     }
-    with_read_conn_as(ns, true, &STAGE_CLIENT, |c| {
+    let staged = with_read_conn_as(ns, true, &STAGE_CLIENT, |c| {
         let mut out = BTreeMap::new();
         for id in ids {
             let query = g3d_wire::Op::Env(g3d_wire::EnvQuery { id: id.clone() });
@@ -449,7 +452,12 @@ fn staged_map_for_ns(ns: &str, ids: &[String]) -> Result<BTreeMap<String, String
             }
         }
         Ok(out)
-    })
+    });
+    match staged {
+        Ok(out) => Ok(Some(out)),
+        Err(_) if matches!(status_of_ns(ns), Ok(None)) => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 fn check_creatable_id(cfg: &StageConfig, id: &str) -> Result<()> {
@@ -679,6 +687,16 @@ mod tests {
         srv.env().set("HOME", &home);
         srv.env().set("HISTFILE", home.join("history"));
         srv.env().set("SHELL", shell);
+    }
+
+    /// Groups end while a list is being read: that is an answer, not a failure.
+    #[test]
+    fn a_group_that_ended_holds_no_staged_terminals() {
+        let _srv = testing::setup();
+        assert_eq!(
+            staged_map_for_ns("ended", &["stage-1".to_owned()]).unwrap(),
+            None
+        );
     }
 
     #[test]
