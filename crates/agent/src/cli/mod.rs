@@ -47,7 +47,9 @@ pub mod bus_gone;
 pub mod bus_control;
 mod bus_dir_watch;
 mod bus_identity;
+// bus run's watch on the termd socket dir: a namespace starting or stopping publishes changed{agents}.
 pub mod bus_installs;
+mod bus_termd_ns;
 // bus run's event-driven practice store sync watcher (runs on leaf hosts).
 pub mod bus_practice;
 // bus run's event-driven local task outbox delivery watcher (runs on every host).

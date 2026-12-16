@@ -1177,6 +1177,7 @@ pub struct HostView {
     /// Live, non-exiting `g3d-termd` namespaces served by this host over
     /// `stream.sock` (sorted, filtered by `--non-agent-namespaces`; empty when
     /// `stream` isn't in `--remote-ops`), populated as part of the `agents` slice.
+    /// A namespace starting or stopping publishes `changed{agents}`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub termd_namespaces: Vec<String>,
     /// Sessions, newest first by last write. A subagent's is wherever its own

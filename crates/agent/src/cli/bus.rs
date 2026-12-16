@@ -1209,6 +1209,18 @@ pub fn serve_bus_with_log(
             },
         )?);
     }
+    // HostView.termd_namespaces lists what stream serves: while it serves, a termd namespace
+    // starting or stopping publishes changed{agents}, so its readers refetch.
+    let _termd_ns_watch = if serves_stream {
+        let (nc, host) = (nc.clone(), host.clone());
+        super::bus_termd_ns::TermdNsWatcher::start(move |_| {
+            super::root::publish_changed_on(&nc, &host, agent_bus::CHANGED_AGENTS, "termd");
+        })
+        .inspect_err(|e| eprintln!("agent bus: termd namespace watcher not started: {e:#}"))
+        .ok()
+    } else {
+        None
+    };
     // Event-driven install watcher: runs only while this host serves the fleet
     // task store (`serve_tasks`), verifying landed `rmuxai` tasks against each
     // host's running build on `Alive(up)`, task/source changes, and own host at start.
