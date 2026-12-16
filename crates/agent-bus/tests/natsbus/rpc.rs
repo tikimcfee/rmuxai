@@ -96,6 +96,7 @@ fn test_rpc_all_ops_round_trip() {
                 text: String::new(),
                 force: false,
                 expect_tool: "Bash".to_string(),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -107,6 +108,7 @@ fn test_rpc_all_ops_round_trip() {
             text: String::new(),
             force: false,
             expect_tool: "Bash".to_string(),
+            ..Default::default()
         }))
     );
 

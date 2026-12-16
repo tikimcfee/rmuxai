@@ -291,3 +291,52 @@ fn test_status_stop_ends_pending_prompts() {
     );
     assert_eq!(pending_keys(&env, "worker"), 0, "after Stop");
 }
+
+// A person saw Read prompt A, A was answered elsewhere, and Read prompt B came up: an
+// answer naming A (expect_prompt) is refused with nothing sent, though the tool matches.
+#[test]
+fn test_respond_naming_an_answered_prompt_is_refused() {
+    require_termd!();
+    let mut env = setup_test_env();
+    env.cfg_mut().agent_binary = "/opt/x/agent".into();
+    let fake = spawn_fake(&env, "worker");
+    fake.set(|s| {
+        s.native_found = true;
+        s.native = Status::Waiting;
+    });
+
+    hook_as(&env, &fake, "worker", &read_hook("PermissionRequest", "/a"));
+    let seen = prompt_id(&want_prompt(&env, "worker", "/a", ""));
+    assert!(!seen.is_empty());
+    hook_as(&env, &fake, "worker", &read_hook("PostToolUse", "/a"));
+    hook_as(&env, &fake, "worker", &read_hook("PermissionRequest", "/b"));
+    let now = prompt_id(&want_prompt(&env, "worker", "/b", ""));
+    assert_ne!(seen, now);
+
+    let stale = PermissionOptions {
+        expect_tool: "Read".into(),
+        expect_prompt: seen,
+        force: false,
+    };
+    let err = env
+        .service
+        .respond_permission("worker", PermissionResponse::Approve, stale.clone())
+        .unwrap_err();
+    assert!(format!("{err:#}").contains("nothing was sent"), "{err:#}");
+    let err = env.service.respond_text("worker", "2", stale).unwrap_err();
+    assert!(format!("{err:#}").contains("nothing was sent"), "{err:#}");
+    want_prompt(&env, "worker", "/b", "");
+    assert_eq!(pending_keys(&env, "worker"), 1, "prompt B was answered");
+
+    // Naming B answers B.
+    env.service
+        .respond_permission(
+            "worker",
+            PermissionResponse::Approve,
+            PermissionOptions {
+                expect_prompt: now,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+}

@@ -1499,6 +1499,7 @@ impl RpcClient {
             force: false,
             expect_tool: String::new(),
             text: String::new(),
+            ..Default::default()
         };
         let mut resp: DeliverResponse = long.call_agent(ctx, ref_, OP_RESPOND, &req)?;
         resp.status = clean(&resp.status);

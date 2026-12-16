@@ -903,6 +903,7 @@ mod tests {
             force: false,
             expect_tool: "Bash".into(),
             text: String::new(),
+            ..Default::default()
         };
         assert_eq!(
             serde_json::to_string(&respond_req).unwrap(),

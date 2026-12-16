@@ -167,6 +167,7 @@ fn respond_freeform(
             force,
             expect_tool: expect.to_string(),
             text: reply.to_string(),
+            ..Default::default()
         };
         let rr = call_remote(ctx, &r.host, |c| c.respond(&Context::background(), &r, req))?;
         (rr.tool, rr.detail)
@@ -177,6 +178,7 @@ fn respond_freeform(
             PermissionOptions {
                 force,
                 expect_tool: expect.to_string(),
+                ..Default::default()
             },
         )?;
         (info.tool, info.detail)
@@ -213,6 +215,7 @@ fn respond_permission(
             PermissionOptions {
                 force,
                 expect_tool: expect.to_string(),
+                ..Default::default()
             },
         )?;
         let is_trust_or_dialog = info.is_trust_prompt() || info.is_dialog();
@@ -271,6 +274,7 @@ fn remote_respond(
         force,
         expect_tool: expect.to_string(),
         text: fallback_text.to_string(),
+        ..Default::default()
     };
     call_remote(ctx, &r.host, |c| c.respond(&Context::background(), r, req))
 }

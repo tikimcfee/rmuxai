@@ -366,6 +366,21 @@ pub struct PermissionOptions {
     /// ExpectTool, if set, refuses unless the pending prompt is for this tool,
     /// so a prompt that replaced the one you inspected isn't answered blind.
     pub expect_tool: String,
+    /// ExpectPrompt, if set, refuses unless the pending prompt is the one the
+    /// sender saw: the status's `status_at` ([`prompt_id`]), which a hook
+    /// prompt takes from the time it was raised, so a later prompt for the same
+    /// tool isn't answered with an answer meant for an earlier one.
+    pub expect_prompt: String,
+}
+
+/// The id of the prompt `info` describes, as `AgentRow.status_at` carries it.
+pub fn prompt_id(info: &StatusInfo) -> String {
+    if info.updated_at.is_zero() {
+        return String::new();
+    }
+    agent_bus::Time::from(info.updated_at.0)
+        .utc()
+        .format_or_empty()
 }
 
 /// promptsIn picks the pending prompts out of an agent's state entries,
@@ -1416,6 +1431,13 @@ impl AgentService {
                 strconv::quote(&opts.expect_tool)
             );
         }
+        if !opts.expect_prompt.is_empty() && prompt_id(&info) != opts.expect_prompt {
+            bail!(
+                "agent {name}'s prompt changed (you saw the one at {}, it now shows the one at {}); nothing was sent: check it with agent status {name} -v",
+                opts.expect_prompt,
+                prompt_id(&info)
+            );
+        }
         if info.is_trust_prompt() {
             return self.respond_trust(&agent, info, resp);
         }
@@ -1589,6 +1611,13 @@ impl AgentService {
                 "agent {name} is waiting on {}, not {}: check the new prompt with agent status {name} -v before answering it",
                 strconv::quote(&info.tool),
                 strconv::quote(&opts.expect_tool)
+            );
+        }
+        if !opts.expect_prompt.is_empty() && prompt_id(&info) != opts.expect_prompt {
+            bail!(
+                "agent {name}'s prompt changed (you saw the one at {}, it now shows the one at {}); nothing was sent: check it with agent status {name} -v",
+                opts.expect_prompt,
+                prompt_id(&info)
             );
         }
         if info.is_sign_in_prompt() {

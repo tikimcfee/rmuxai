@@ -343,6 +343,7 @@ impl Handler for RpcHandler {
         let opts = PermissionOptions {
             force: req.force,
             expect_tool: req.expect_tool,
+            expect_prompt: req.expect_prompt,
         };
         let backend = self
             .s

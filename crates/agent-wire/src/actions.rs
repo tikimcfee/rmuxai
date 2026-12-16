@@ -50,6 +50,14 @@ pub struct RespondRequest {
         skip_serializing_if = "String::is_empty"
     )]
     pub expect_tool: String,
+    /// The `status_at` of the prompt the sender saw (`AgentRow.status_at`):
+    /// refused, with nothing sent, when the agent now shows another prompt.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub expect_prompt: String,
     /// Freeform reply text (`RESPONSE_TEXT`), or fallback literal text when
     /// `y`/`yes`/`n`/`no` answers a question prompt instead of a permission menu.
     #[serde(

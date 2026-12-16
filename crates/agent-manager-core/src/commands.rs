@@ -492,6 +492,7 @@ impl Action {
                             force: false,
                             expect_tool: wire_expect_tool,
                             text: String::new(),
+                            ..Default::default()
                         },
                     )?,
                 })
@@ -2521,6 +2522,7 @@ mod tests {
                             force: false,
                             expect_tool: expect_tool.clone().unwrap_or_default(),
                             text: String::new(),
+                            ..Default::default()
                         }
                     );
                 }
