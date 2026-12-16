@@ -1,10 +1,13 @@
 //! Display-namespace discovery and command staging (`agent stage`).
 //!
 //! Safety invariants enforced here:
-//! - Staging never presses Enter, and rejects empty text, text over
+//! - Staging always opens a new terminal and never types into an existing
+//!   one. It rejects empty text, text over
 //!   [`agent_base::config::MAX_STAGE_TEXT_CHARS`], and any control character
-//!   (`\n`, `\r`, `\t`, ESC, Ctrl-C, NUL, ...).
-//! - Writes (`create`, `send_keys`, `c-u` draft clear, `kill`) only ever target
+//!   (`\n`, `\r`, `\t`, ESC, Ctrl-C, NUL, ...). It presses Enter only with
+//!   [`StageOptions::run`], and only once the typed text shows at the end of
+//!   the screen.
+//! - Writes (`create`, typing, `kill`) only ever target
 //!   a namespace classified as a display or the host's agent namespace
 //!   (`agents_ns`): one a display client views (a subscriber on one of its
 //!   terminals whose termd client name is exactly one of
@@ -13,10 +16,8 @@
 //! - New terminals start with `env_base: None` (`g3d new --clean`, inheriting
 //!   the desktop session's environment rather than `agent` or `agent bus run`)
 //!   and carry `RMUXAI_STAGED=1` (`source == "request"` in `Op::Env`).
-//! - Existing terminals are reused (`--id`) or closed (`--close`) only when
-//!   `Op::Env` proves `RMUXAI_STAGED=1` (`source == "request"`), and reuse
-//!   clears a prior draft with `Ctrl-U` only when the terminal's foreground is
-//!   its own shell (`processes <= 1`) and not on the alternate screen.
+//! - `--close` closes a terminal only when `Op::Env` proves `RMUXAI_STAGED=1`
+//!   (`source == "request"`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -28,17 +29,18 @@ use agent_base::gostd::strconv::quote;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::chord::parse_special_key;
 use crate::client::{
-    DEFAULT_NAMESPACE, DaemonStatus, StatusDoc, TerminalStatus, resolve_terminal_cwd,
+    Client, DEFAULT_NAMESPACE, DaemonStatus, Options, StatusDoc, TerminalStatus,
+    resolve_terminal_cwd,
 };
 use crate::paths::{check_test_server, socket_dir, validate_terminal_id};
 use crate::wire::{
-    HelloClient, WireError, check_socket_dir, dial_namespace_as, ensure_daemon_as, is_not_running,
+    HelloClient, check_socket_dir, dial_namespace_as, ensure_daemon_as, is_not_running,
     is_wire_code, request, request_raw, with_read_conn_as, wrap_err,
 };
 
-const STAGE_CLIENT: HelloClient = HelloClient::from_static_ascii("rmuxai-auto/stage");
+const STAGE_CLIENT_NAME: &str = "rmuxai-auto/stage";
+const STAGE_CLIENT: HelloClient = HelloClient::from_static_ascii(STAGE_CLIENT_NAME);
 
 /// Request-env marker proving `agent stage` created a terminal.
 pub const STAGED_ENV_KEY: &str = "RMUXAI_STAGED";
@@ -55,16 +57,13 @@ pub const REASON_AMBIGUOUS_DISPLAY: &str = "ambiguous_display";
 pub const REASON_DISALLOWED_NS: &str = "disallowed_ns";
 pub const REASON_NOT_STAGED: &str = "not_staged";
 pub const REASON_NO_TERMINAL: &str = "no_terminal";
-pub const REASON_BUSY: &str = "busy";
 pub const REASON_INPUT_FULL: &str = "input_full";
 
 const DEFAULT_COLS: u16 = 120;
 const DEFAULT_ROWS: u16 = 40;
 const PROMPT_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
-const PROMPT_POLL: Duration = Duration::from_millis(40);
-const CLEAR_WAIT_TIMEOUT: Duration = Duration::from_millis(125);
 const ECHO_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
-const ECHO_POLL: Duration = Duration::from_millis(25);
+const POLL: Duration = Duration::from_millis(25);
 const MAX_SCREEN_LINES: usize = 12;
 
 /// Host configuration governing namespace discovery and terminal creation.
@@ -136,10 +135,9 @@ pub struct StagedTerminal {
 pub struct StagedResult {
     pub ns: String,
     pub id: String,
+    /// Enter was pressed ([`StageOptions::run`] and the typed text showed).
     #[serde(default)]
-    pub created: bool,
-    #[serde(default)]
-    pub replaced: bool,
+    pub ran: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kind: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -148,8 +146,6 @@ pub struct StagedResult {
     pub active: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub cwd: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub cwd_mismatch: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub screen: String,
 }
@@ -167,15 +163,15 @@ pub struct Discovery {
 pub struct StageOptions {
     /// Target namespace (`""` auto-selects the active display namespace).
     pub ns: String,
-    /// Terminal id (`""` mints the first unused `stage-N`).
+    /// New terminal's id (`""` mints the first unused `stage-N`); one that
+    /// exists already is refused.
     pub id: String,
-    /// Command line to type without Enter.
+    /// Command line to type.
     pub text: String,
-    /// Working directory for newly created terminals (resolved absolute path).
+    /// Press Enter once the typed text shows on screen.
+    pub run: bool,
+    /// Working directory for the new terminal (resolved absolute path).
     pub cwd: String,
-    /// True when the caller explicitly passed `--cwd` (used to surface
-    /// `cwd_mismatch` when reusing an existing terminal in another directory).
-    pub cwd_explicit: bool,
     /// Sanitized provenance label stored in `RMUXAI_STAGED_BY`.
     pub by: String,
 }
@@ -189,16 +185,10 @@ pub enum StageRefusal {
     AmbiguousDisplay { namespaces: Vec<String> },
     /// `--ns` named a namespace that is neither a display nor the agent namespace.
     DisallowedNs { ns: String },
-    /// Existing terminal was not created by `agent stage`.
+    /// `--close` named a terminal `agent stage` didn't create.
     NotStaged { ns: String, id: String },
     /// Named terminal does not exist (on `--close`, or raced exit).
     NoTerminal { ns: String, id: String },
-    /// Existing staged terminal is on the alternate screen or running a child program.
-    Busy {
-        ns: String,
-        id: String,
-        detail: String,
-    },
     /// Program's input buffer in `g3d-termd` is full.
     InputFull { ns: String, id: String },
 }
@@ -211,7 +201,6 @@ impl StageRefusal {
             Self::DisallowedNs { .. } => REASON_DISALLOWED_NS,
             Self::NotStaged { .. } => REASON_NOT_STAGED,
             Self::NoTerminal { .. } => REASON_NO_TERMINAL,
-            Self::Busy { .. } => REASON_BUSY,
             Self::InputFull { .. } => REASON_INPUT_FULL,
         }
     }
@@ -239,7 +228,7 @@ impl StageRefusal {
                 quote(ns)
             ),
             Self::NotStaged { ns, id } => format!(
-                "terminal {} in namespace {}{on_host} wasn't created by agent stage; agent stage never takes over or closes terminals it didn't create",
+                "terminal {} in namespace {}{on_host} wasn't created by agent stage; agent stage never closes terminals it didn't create",
                 quote(id),
                 quote(ns)
             ),
@@ -257,11 +246,6 @@ impl StageRefusal {
                     )
                 }
             }
-            Self::Busy { ns, id, detail } => format!(
-                "staged terminal {} in namespace {}{on_host} {detail}; wait for it to return to its shell prompt or omit --id to open a new terminal",
-                quote(id),
-                quote(ns)
-            ),
             Self::InputFull { ns, id } => format!(
                 "terminal {} in namespace {}{on_host} didn't take the text: its input buffer in termd is full",
                 quote(id),
@@ -314,8 +298,8 @@ pub fn list_staged(
     Ok(Ok(build_discovery(cfg, &scan, ns_filter)))
 }
 
-/// Opens (or reuses `--id` in) a display or agent namespace, types `opts.text`
-/// without pressing Enter, and captures the resulting screen.
+/// Opens a new terminal in a display or agent namespace, types `opts.text`
+/// (then Enter with `opts.run`, once the text shows), and captures the screen.
 pub fn stage_command(
     cfg: &StageConfig,
     opts: &StageOptions,
@@ -348,68 +332,14 @@ pub fn stage_command(
         }
     };
 
-    let existing_doc = scan.get(&target_ns);
-    let existing_term = if !opts.id.is_empty() {
-        existing_doc.and_then(|d| d.terminals.iter().find(|t| t.id == opts.id))
-    } else {
-        None
+    check_creatable_id(cfg, &opts.id)?;
+    check_cwd_dir(&opts.cwd)?;
+    let (id, final_cwd) = create_clean_terminal(cfg, &target_ns, &opts.id, &opts.cwd, &opts.by)?;
+    wait_for_prompt(&target_ns, &id);
+    let (raw_screen, ran) = match type_then_run(&target_ns, &id, &opts.text, opts.run)? {
+        Ok(typed) => typed,
+        Err(refusal) => return Ok(Err(refusal)),
     };
-
-    let (id, created, replaced, final_cwd, cwd_mismatch) = if let Some(t) = existing_term {
-        // Reusing an existing terminal: verify `agent stage` created it, check
-        // that its foreground is its own shell and not on the alt screen, and
-        // clear any prior draft with Ctrl-U.
-        let staged_by = staged_map_for_ns(&target_ns, std::slice::from_ref(&t.id));
-        if !staged_by.contains_key(&t.id) {
-            return Ok(Err(StageRefusal::NotStaged {
-                ns: target_ns,
-                id: opts.id.clone(),
-            }));
-        }
-        if t.alt {
-            return Ok(Err(StageRefusal::Busy {
-                ns: target_ns,
-                id: opts.id.clone(),
-                detail: "is on the alternate screen".to_owned(),
-            }));
-        }
-        if t.processes > 1 {
-            return Ok(Err(StageRefusal::Busy {
-                ns: target_ns,
-                id: opts.id.clone(),
-                detail: format!(
-                    "is running a foreground command ({} processes)",
-                    t.processes
-                ),
-            }));
-        }
-
-        let replaced = match clear_draft_line(&target_ns, &opts.id)? {
-            Ok(r) => r,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        let actual_cwd = resolve_terminal_cwd(&t.pwd, &t.cwd);
-        let mismatch =
-            if opts.cwd_explicit && !opts.cwd.is_empty() && !same_dir(&actual_cwd, &opts.cwd) {
-                opts.cwd.clone()
-            } else {
-                String::new()
-            };
-        (opts.id.clone(), false, replaced, actual_cwd, mismatch)
-    } else {
-        check_creatable_id(cfg, &opts.id)?;
-        check_cwd_dir(&opts.cwd)?;
-        let (id, actual_cwd) =
-            create_clean_terminal(cfg, &target_ns, &opts.id, &opts.cwd, &opts.by)?;
-        wait_for_prompt(&target_ns, &id);
-        (id, true, false, actual_cwd, String::new())
-    };
-
-    if let Some(refusal) = send_keys_no_enter(&target_ns, &id, &opts.text)? {
-        return Ok(Err(refusal));
-    }
-
-    let raw_screen = wait_for_echo(&target_ns, &id, &opts.text);
     let screen = trim_screen(&raw_screen, MAX_SCREEN_LINES);
 
     let after_scan = scan_socket_dir()?;
@@ -425,13 +355,11 @@ pub fn stage_command(
         staged: StagedResult {
             ns: target_ns,
             id,
-            created,
-            replaced,
+            ran,
             kind: cls.kind.to_owned(),
             viewer: cls.viewer,
             active: cls.active,
             cwd: final_cwd,
-            cwd_mismatch,
             screen,
         },
     }))
@@ -913,12 +841,6 @@ fn check_creatable_id(cfg: &StageConfig, id: &str) -> Result<()> {
     if id == "rmux-bus" {
         bail!("terminal id \"rmux-bus\" is reserved for the agent bus");
     }
-    if id.starts_with("gx-") {
-        bail!(
-            "terminal id {} starts with \"gx-\", which displays reserve for attached agent screens",
-            quote(id)
-        );
-    }
     let prefix = cfg.effective_session_prefix();
     if !prefix.is_empty() && id.starts_with(prefix) {
         bail!(
@@ -948,16 +870,9 @@ fn check_cwd_dir(cwd: &str) -> Result<()> {
     }
 }
 
-fn same_dir(a: &str, b: &str) -> bool {
-    if a == b {
-        return true;
-    }
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
-    }
-}
-
+/// Creates a terminal in `ns` (starting its daemon if need be) with a clean
+/// login environment marked [`STAGED_ENV_KEY`], named `explicit_id` or the
+/// first free `stage-N`, and returns its id and working directory.
 fn create_clean_terminal(
     cfg: &StageConfig,
     ns: &str,
@@ -978,61 +893,42 @@ fn create_clean_terminal(
     if !by.is_empty() && !by.contains('\0') {
         env.insert(STAGED_BY_ENV_KEY.to_owned(), Some(by.to_owned()));
     }
-
-    let cwd_opt = (!cwd.is_empty()).then(|| cwd.to_owned());
-
-    if !explicit_id.is_empty() {
-        let create = g3d_wire::Create {
-            id: explicit_id.to_owned(),
-            cols: DEFAULT_COLS,
-            rows: DEFAULT_ROWS,
-            cwd: cwd_opt.clone(),
-            env: Some(env),
-            env_base: None,
-            if_exists: Some(g3d_wire::IfExists::Error),
-            ..Default::default()
-        };
-        let reply: CreateReplyBody = request(&mut c, g3d_wire::Op::Create(create))
-            .map_err(|e| wrap_err(format!("creating terminal {}", quote(explicit_id)), e))?;
-        let final_cwd = if reply.cwd.is_empty() {
-            cwd.to_owned()
-        } else {
-            reply.cwd
-        };
-        return Ok((reply.id, final_cwd));
-    }
-
-    let taken: BTreeSet<String> = status_of_ns(ns)?
-        .map(|d| d.terminals.into_iter().map(|t| t.id).collect())
-        .unwrap_or_default();
-    let mut next_n = 1u64;
+    let taken: BTreeSet<String> = if explicit_id.is_empty() {
+        status_of_ns(ns)?
+            .map(|d| d.terminals.into_iter().map(|t| t.id).collect())
+            .unwrap_or_default()
+    } else {
+        BTreeSet::new()
+    };
+    let mut minted = (1u64..)
+        .map(|n| format!("{STAGE_ID_PREFIX}{n}"))
+        .filter(|id| !taken.contains(id));
     for _attempt in 0..8 {
-        while taken.contains(&format!("{STAGE_ID_PREFIX}{next_n}")) {
-            next_n += 1;
-        }
-        let cand = format!("{STAGE_ID_PREFIX}{next_n}");
-        next_n += 1;
+        let id = if explicit_id.is_empty() {
+            minted.next().expect("an endless sequence")
+        } else {
+            explicit_id.to_owned()
+        };
         let create = g3d_wire::Create {
-            id: cand.clone(),
+            id: id.clone(),
             cols: DEFAULT_COLS,
             rows: DEFAULT_ROWS,
-            cwd: cwd_opt.clone(),
+            cwd: (!cwd.is_empty()).then(|| cwd.to_owned()),
             env: Some(env.clone()),
             env_base: None,
             if_exists: Some(g3d_wire::IfExists::Error),
             ..Default::default()
         };
         match request::<CreateReplyBody>(&mut c, g3d_wire::Op::Create(create)) {
-            Ok(reply) => {
-                let final_cwd = if reply.cwd.is_empty() {
-                    cwd.to_owned()
-                } else {
-                    reply.cwd
-                };
-                return Ok((reply.id, final_cwd));
-            }
-            Err(err) if is_wire_code(&err, g3d_wire::code::EXISTS) => continue,
-            Err(err) => return Err(wrap_err(format!("creating terminal {}", quote(&cand)), err)),
+            Ok(reply) if reply.cwd.is_empty() => return Ok((reply.id, cwd.to_owned())),
+            Ok(reply) => return Ok((reply.id, reply.cwd)),
+            Err(err) if is_wire_code(&err, g3d_wire::code::EXISTS) && explicit_id.is_empty() => {}
+            Err(err) if is_wire_code(&err, g3d_wire::code::EXISTS) => bail!(
+                "terminal {} already exists in namespace {}; pick another --id (agent stage always opens a new terminal; agent keys --terminal types into an existing one)",
+                quote(&id),
+                quote(ns)
+            ),
+            Err(err) => return Err(wrap_err(format!("creating terminal {}", quote(&id)), err)),
         }
     }
     bail!(
@@ -1041,144 +937,42 @@ fn create_clean_terminal(
     )
 }
 
-fn with_attach_writer(
+/// Types `text` into `id` and, with `run`, presses Enter once it shows on
+/// screen. Returns the screen and whether Enter was pressed.
+fn type_then_run(
     ns: &str,
     id: &str,
-    feature: &str,
-    f: impl FnOnce(&mut g3d::Client, u32) -> Result<()>,
-) -> Result<Option<StageRefusal>> {
-    let mut c = match dial_namespace_as(ns, true, &STAGE_CLIENT) {
-        Ok(c) => c,
-        Err(err) if is_not_running(&err) => {
-            return Ok(Some(StageRefusal::NoTerminal {
-                ns: ns.to_owned(),
-                id: id.to_owned(),
-            }));
-        }
-        Err(err) => return Err(err),
-    };
-
-    if !feature.is_empty() && !c.welcome.features.iter().any(|x| x == feature) {
-        bail!(
-            "termd daemon {} lacks feature {}; upgrade g3d-termd",
-            c.welcome.daemon,
-            quote(feature)
-        );
-    }
-
-    #[derive(Deserialize)]
-    struct SubReply {
-        handle: u32,
-    }
-
-    let sub: SubReply = match request(
-        &mut c,
-        g3d_wire::Op::Subscribe(g3d_wire::Subscribe {
-            id: id.to_owned(),
-            mode: g3d_wire::Mode::None,
-            role: g3d_wire::Role::Attach,
-            history_rows: None,
-            flow: None,
-            cols: None,
-            rows: None,
-            if_vacant: None,
-            transient: None,
-            lease: None,
-            viewport: None,
-            state_events: None,
-            suspended: None,
-            last_created_at: None,
-        }),
-    ) {
-        Ok(s) => s,
-        Err(err) if is_wire_code(&err, g3d_wire::code::NO_TERMINAL) => {
-            return Ok(Some(StageRefusal::NoTerminal {
-                ns: ns.to_owned(),
-                id: id.to_owned(),
-            }));
-        }
-        Err(err) => return Err(err),
-    };
-
-    let op_res = f(&mut c, sub.handle);
-    let _ = request_raw(
-        &mut c,
-        g3d_wire::Op::Unsubscribe(g3d_wire::HandleOnly { handle: sub.handle }),
-    );
-    if let Err(err) = op_res {
-        return map_write_err(ns, id, err);
-    }
-
-    for frame in c.take_backlog() {
-        if frame.ty == g3d_wire::frame::ty::EVENT
-            && frame.stream == sub.handle
-            && let Ok(g3d_wire::Event::Error { code, message }) =
-                serde_json::from_slice(&frame.payload)
-        {
-            return map_write_err(ns, id, anyhow::Error::new(WireError::new(&code, message)));
-        }
-    }
-    Ok(None)
-}
-
-fn map_write_err(ns: &str, id: &str, err: anyhow::Error) -> Result<Option<StageRefusal>> {
-    if is_wire_code(&err, g3d_wire::code::INPUT_FULL) {
-        return Ok(Some(StageRefusal::InputFull {
-            ns: ns.to_owned(),
-            id: id.to_owned(),
-        }));
-    }
-    if is_wire_code(&err, g3d_wire::code::NO_TERMINAL) {
-        return Ok(Some(StageRefusal::NoTerminal {
-            ns: ns.to_owned(),
-            id: id.to_owned(),
-        }));
-    }
-    let still_exists = status_of_ns(ns)?.is_some_and(|d| d.terminals.iter().any(|t| t.id == id));
-    if !still_exists {
-        return Ok(Some(StageRefusal::NoTerminal {
-            ns: ns.to_owned(),
-            id: id.to_owned(),
-        }));
-    }
-    Err(err)
-}
-
-fn send_keys_no_enter(ns: &str, id: &str, text: &str) -> Result<Option<StageRefusal>> {
-    validate_stage_text(text)?;
-    with_attach_writer(ns, id, "", |c, handle| {
-        for chunk in text.as_bytes().chunks(1 << 20) {
-            c.input(handle, chunk)?;
-        }
-        Ok(())
-    })
-}
-
-fn send_ctrl_u(ns: &str, id: &str) -> Result<Option<StageRefusal>> {
-    let ev = parse_special_key("ctrl+u").expect("ctrl+u is a valid chord");
-    with_attach_writer(ns, id, "key", |c, handle| {
-        request_raw(c, g3d_wire::Op::Key(ev.into_wire_key(handle)))?;
-        Ok(())
-    })
-}
-
-/// Clears any unsubmitted draft on `id`'s prompt line with `Ctrl-U` and reports
-/// whether the visible screen changed (meaning a draft was present and erased).
-fn clear_draft_line(ns: &str, id: &str) -> Result<std::result::Result<bool, StageRefusal>> {
-    let before = capture_plain(ns, id).unwrap_or_default();
-    if let Some(refusal) = send_ctrl_u(ns, id)? {
+    text: &str,
+    run: bool,
+) -> Result<std::result::Result<(String, bool), StageRefusal>> {
+    if let Some(refusal) = type_text(ns, id, text, false)? {
         return Ok(Err(refusal));
     }
-    let deadline = Instant::now() + CLEAR_WAIT_TIMEOUT;
-    while Instant::now() < deadline {
-        std::thread::sleep(ECHO_POLL);
-        let cur = capture_plain(ns, id).unwrap_or_default();
-        if cur != before {
-            std::thread::sleep(ECHO_POLL);
-            return Ok(Ok(true));
-        }
+    let (screen, shown) = wait_for_echo(ns, id, text);
+    if !(run && shown) {
+        return Ok(Ok((screen, false)));
     }
-    Ok(Ok(false))
+    Ok(match type_text(ns, id, "", true)? {
+        Some(refusal) => Err(refusal),
+        None => Ok((screen, true)),
+    })
+}
+
+/// Types `text` into `id` (then Enter if `enter`) the way `agent keys
+/// --terminal` does, as an attached writer.
+fn type_text(ns: &str, id: &str, text: &str, enter: bool) -> Result<Option<StageRefusal>> {
+    let ops = Client::for_input(Options {
+        namespace: ns.to_owned(),
+        client: STAGE_CLIENT_NAME.to_owned(),
+        ..Default::default()
+    })?;
+    let (ns, id) = (ns.to_owned(), id.to_owned());
+    Ok(
+        crate::typing::type_into(&ops, &id, text, enter)?.map(|refusal| match refusal {
+            crate::typing::Refusal::InputFull => StageRefusal::InputFull { ns, id },
+            crate::typing::Refusal::NoTerminal => StageRefusal::NoTerminal { ns, id },
+        }),
+    )
 }
 
 fn capture_plain(ns: &str, id: &str) -> Result<String> {
@@ -1204,48 +998,38 @@ fn capture_plain(ns: &str, id: &str) -> Result<String> {
     Ok(text)
 }
 
+/// Waits (bounded) until the new terminal's shell has drawn its prompt: the
+/// screen is non-empty and unchanged across one poll.
 fn wait_for_prompt(ns: &str, id: &str) {
     let deadline = Instant::now() + PROMPT_WAIT_TIMEOUT;
     let mut prev = String::new();
     while Instant::now() < deadline {
-        std::thread::sleep(PROMPT_POLL);
+        std::thread::sleep(POLL);
         let Ok(cur) = capture_plain(ns, id) else {
             return;
         };
-        if !cur.trim().is_empty() {
-            if cur == prev {
-                return;
-            }
-            prev = cur;
+        if !cur.trim().is_empty() && cur == prev {
+            return;
         }
+        prev = cur;
     }
 }
 
-fn wait_for_echo(ns: &str, id: &str, text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let tail_start = chars.len().saturating_sub(24);
-    let want: String = chars[tail_start..].iter().collect();
-
+/// Waits (bounded) until `text` shows at the end of the screen, where a fresh
+/// prompt's line holds it, returning the screen and whether it did.
+fn wait_for_echo(ns: &str, id: &str, text: &str) -> (String, bool) {
+    let want: String = text.chars().filter(|c| !c.is_whitespace()).collect();
     let deadline = Instant::now() + ECHO_WAIT_TIMEOUT;
-    let mut last = String::new();
-    let mut matched_once = false;
+    let mut screen = String::new();
     while Instant::now() < deadline {
-        if let Ok(cur) = capture_plain(ns, id) {
-            let flat: String = cur.chars().filter(|&c| c != '\n').collect();
-            let has_tail = want.is_empty() || flat.contains(&want);
-            if has_tail && matched_once && cur == last {
-                return cur;
-            }
-            matched_once = has_tail;
-            last = cur;
+        screen = capture_plain(ns, id).unwrap_or_default();
+        let shown: String = screen.chars().filter(|c| !c.is_whitespace()).collect();
+        if shown.ends_with(&want) {
+            return (screen, true);
         }
-        std::thread::sleep(ECHO_POLL);
+        std::thread::sleep(POLL);
     }
-    if last.is_empty() {
-        capture_plain(ns, id).unwrap_or_default()
-    } else {
-        last
-    }
+    (screen, false)
 }
 
 fn trim_screen(raw: &str, max_lines: usize) -> String {
@@ -1547,7 +1331,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_finds_a_display_ignores_unviewed_daemons_and_stages_without_enter() {
+    fn discovery_finds_a_display_stages_and_runs_in_new_terminals_only() {
         if !testing::available() {
             return;
         }
@@ -1611,10 +1395,15 @@ mod tests {
         assert!(bg.session_exists("bg-1").unwrap());
 
         // Auto-picks `custom-stage` and stages without Enter.
+        let staged_mark = srv.dir().join("staged.mark");
+        let staged_text = format!(
+            "printf x >> {}; echo staged-$((6*7))",
+            staged_mark.display()
+        );
         let out = stage_command(
             &cfg,
             &StageOptions {
-                text: "echo staged-$((6*7))".into(),
+                text: staged_text.clone(),
                 by: "lead@workstation".into(),
                 ..Default::default()
             },
@@ -1624,8 +1413,7 @@ mod tests {
         assert_eq!(out.staged.ns, "custom-stage");
         assert_eq!(out.staged.id, "stage-1");
         assert_eq!(out.staged.kind, "display");
-        assert!(out.staged.created);
-        assert!(!out.staged.replaced);
+        assert!(!out.staged.ran);
         assert!(out.staged.active);
         assert!(
             out.staged.screen.contains("echo staged-$((6*7))"),
@@ -1651,55 +1439,53 @@ mod tests {
         );
         assert_eq!(stage_client.session_env("stage-1", "LEAKED_CALLER_VAR"), "");
 
-        // Reusing `--id stage-1` while the draft sits on the line clears it with Ctrl-U.
-        let reused = stage_command(
+        // `--id` names a new terminal only: an existing one is refused, never typed into.
+        let taken = stage_command(
             &cfg,
             &StageOptions {
                 id: "stage-1".into(),
-                text: "echo second-$((20+22))".into(),
-                by: "lead@workstation".into(),
+                text: "echo second".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(format!("{taken:#}").contains("already exists"), "{taken:#}");
+
+        // `run` opens the next terminal, types, and presses Enter once: the command runs.
+        let run_mark = srv.dir().join("run.mark");
+        let run = stage_command(
+            &cfg,
+            &StageOptions {
+                text: format!("printf x >> {}; echo ran-$((40+2))", run_mark.display()),
+                run: true,
                 ..Default::default()
             },
         )
         .unwrap()
         .unwrap();
-        assert!(!reused.staged.created);
-        assert!(reused.staged.replaced, "expected draft replacement");
-        assert!(
-            reused.staged.screen.contains("echo second-$((20+22))")
-                && !reused.staged.screen.contains("staged-$((6*7))")
-                && !reused.staged.screen.contains("second-42"),
-            "screen:\n{}",
-            reused.staged.screen
-        );
-
-        // Now a person presses Enter: the second command runs, the first never did.
-        stage_client.send_special_key("stage-1", "Enter").unwrap();
+        assert_eq!((run.staged.id.as_str(), run.staged.ran), ("stage-2", true));
         let waiter = testing::new_test_client("custom-stage");
-        let ran = waiter
-            .wait_screen("stage-1", 20, Duration::from_secs(5), |s| {
-                s.contains("second-42")
+        waiter
+            .wait_screen("stage-2", 20, Duration::from_secs(5), |s| {
+                s.contains("ran-42")
             })
             .unwrap();
-        assert!(!ran.contains("staged-42"), "first draft ran:\n{ran}");
+        assert_eq!(std::fs::read_to_string(&run_mark).unwrap(), "x");
+        // The plain stage before it still waits for a person.
+        assert!(!staged_mark.exists(), "plain stage ran its command");
+        assert_eq!(
+            stage_client
+                .capture("stage-1", 20)
+                .unwrap()
+                .matches("staged-42")
+                .count(),
+            0
+        );
 
-        // Refuses to reuse or close a terminal not created by `agent stage`.
+        // Refuses to close a terminal not created by `agent stage`.
         stage_client
             .create_session("user-shell", &HashMap::new())
             .unwrap();
-        let reuse_unowned = stage_command(
-            &cfg,
-            &StageOptions {
-                ns: "custom-stage".into(),
-                id: "user-shell".into(),
-                text: "echo hijack".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .unwrap_err();
-        assert_eq!(reuse_unowned.reason(), REASON_NOT_STAGED);
-
         let close_unowned = close_staged(&cfg, "", "user-shell").unwrap().unwrap_err();
         assert_eq!(close_unowned.reason(), REASON_NOT_STAGED);
         assert!(stage_client.session_exists("user-shell").unwrap());
@@ -1713,21 +1499,19 @@ mod tests {
     }
 
     #[test]
-    fn refuses_no_display_busy_terminal_and_control_chars() {
-        use std::ffi::CString;
-        use std::io::Read as _;
-        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-        use std::os::unix::ffi::OsStrExt as _;
-
+    fn refuses_no_display_holds_enter_until_shown_and_checks_text() {
         if !testing::available() {
             return;
         }
-        let srv = testing::setup();
-        let cfg = default_cfg();
+        let _srv = testing::setup();
+        let cfg = StageConfig {
+            display_ns: "lab".into(),
+            ..default_cfg()
+        };
 
         // No display client views anything and nothing is attached to `default` -> `no_display`.
         let err = stage_command(
-            &cfg,
+            &default_cfg(),
             &StageOptions {
                 text: "echo hi".into(),
                 ..Default::default()
@@ -1737,162 +1521,73 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.reason(), REASON_NO_DISPLAY);
 
-        // Create a private FIFO inside the test dir so we wait on a kernel
-        // readiness event proving the staged foreground child itself has
-        // started and stayed alive (`exec sleep 30` keeps the child PID live
-        // continuously after writing `"ok"`), avoiding false positives from
-        // transient shell startup / preexec hook children (`processes > 1`).
-        let fifo_path = srv.dir().join("busy.fifo");
-        let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
-        // SAFETY: `c_fifo` is a valid NUL-terminated path inside our private tempdir.
-        assert_eq!(
-            unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) },
-            0,
-            "mkfifo {}: {}",
-            fifo_path.display(),
-            io::Error::last_os_error()
-        );
-        // Open O_RDWR|O_NONBLOCK|O_CLOEXEC so poll(POLLIN) blocks cleanly on
-        // both Linux and macOS with no premature POLLHUP before the writer opens.
-        // SAFETY: `c_fifo` is a valid NUL-terminated path to the FIFO we created.
-        let raw_fd = unsafe {
-            libc::open(
-                c_fifo.as_ptr(),
-                libc::O_RDWR | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        assert!(
-            raw_fd >= 0,
-            "open {}: {}",
-            fifo_path.display(),
-            io::Error::last_os_error()
-        );
-        // SAFETY: `raw_fd` is a freshly opened owned file descriptor.
-        let mut fifo_file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw_fd) });
-
-        // Explicit `--ns default` stages in a detached terminal even with no viewer.
-        let cmd = format!("sh -c 'printf ok > {}; exec sleep 30'", fifo_path.display());
-        let out = stage_command(
+        // A namespace outside the boundary is refused in run mode too.
+        let err = stage_command(
             &cfg,
             &StageOptions {
-                ns: "default".into(),
-                id: "prep".into(),
-                text: cmd,
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .unwrap();
-        assert_eq!(out.staged.ns, "default");
-        assert!(!out.staged.active);
-
-        // Must not have executed before Enter.
-        let mut probe = [0u8; 2];
-        assert_eq!(
-            fifo_file.read(&mut probe).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock,
-            "staged command executed before Enter"
-        );
-
-        // Simulate the person pressing Enter and wait event-driven (zero sleeps)
-        // on the FIFO until the foreground child itself signals it is running.
-        let input = Client::for_input(Options {
-            namespace: "default".into(),
-            ..Default::default()
-        })
-        .unwrap();
-        input.send_special_key("prep", "Enter").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let mut got = Vec::new();
-        while got.len() < 2 {
-            let left = deadline.saturating_duration_since(Instant::now());
-            assert!(
-                !left.is_zero(),
-                "staged foreground child did not signal readiness on {}",
-                fifo_path.display()
-            );
-            let mut pfd = libc::pollfd {
-                fd: fifo_file.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let ms = libc::c_int::try_from(left.as_millis().max(1)).unwrap_or(libc::c_int::MAX);
-            // SAFETY: `pfd.fd` is our open FIFO descriptor.
-            let rc = unsafe { libc::poll(&mut pfd, 1, ms) };
-            if rc < 0 {
-                if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                    continue;
-                }
-                panic!(
-                    "poll {}: {}",
-                    fifo_path.display(),
-                    io::Error::last_os_error()
-                );
-            }
-            if rc > 0 {
-                let mut buf = [0u8; 16];
-                match fifo_file.read(&mut buf) {
-                    Ok(n) => got.extend_from_slice(&buf[..n]),
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                        ) => {}
-                    Err(e) => panic!("read {}: {e}", fifo_path.display()),
-                }
-            }
-        }
-        assert_eq!(&got[..2], b"ok");
-
-        let busy = stage_command(
-            &cfg,
-            &StageOptions {
-                ns: "default".into(),
-                id: "prep".into(),
-                text: "echo second".into(),
+                ns: "elsewhere".into(),
+                text: "echo hi".into(),
+                run: true,
                 ..Default::default()
             },
         )
         .unwrap()
         .unwrap_err();
-        assert_eq!(busy.reason(), REASON_BUSY);
+        assert_eq!(err.reason(), REASON_DISALLOWED_NS);
 
-        close_staged(&cfg, "default", "prep").unwrap().unwrap();
+        // A terminal whose program doesn't echo: typed text never shows, so Enter is held.
+        let mute = stage_command(
+            &cfg,
+            &StageOptions {
+                ns: "lab".into(),
+                id: "mute".into(),
+                text: "exec sh -c 'stty -echo; echo mute-$((6*7)); exec cat'".into(),
+                run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(mute.staged.ran);
+        let lab = testing::new_test_client("lab");
+        lab.wait_screen("mute", 20, Duration::from_secs(5), |s| {
+            s.contains("mute-42")
+        })
+        .unwrap();
+        let (_, ran) = type_then_run("lab", "mute", "echo hidden", true)
+            .unwrap()
+            .unwrap();
+        assert!(!ran, "Enter pressed without the text on screen");
+        // cat prints a line when it ends: had Enter gone in, the sentinel would print alone.
+        assert_eq!(type_text("lab", "mute", "SENTINEL", true).unwrap(), None);
+        let screen = lab
+            .wait_screen("mute", 20, Duration::from_secs(5), |s| {
+                s.contains("SENTINEL")
+            })
+            .unwrap();
+        assert!(screen.contains("echo hiddenSENTINEL"), "screen:\n{screen}");
 
-        // Control characters and oversize text are rejected.
-        for bad in [
-            "",
-            "echo hi\n",
-            "echo hi\r",
-            "echo\thi",
-            "echo \x03",
-            "echo \x1b[2J",
-        ] {
-            assert!(
-                stage_command(
-                    &cfg,
-                    &StageOptions {
-                        ns: "default".into(),
-                        text: bad.into(),
-                        ..Default::default()
-                    },
-                )
-                .is_err(),
-                "accepted {bad:?}"
-            );
-        }
+        // Control characters and oversize text are rejected, in both modes.
         let too_long = "x".repeat(agent_base::config::MAX_STAGE_TEXT_CHARS + 1);
-        assert!(
-            stage_command(
-                &cfg,
-                &StageOptions {
+        for run in [false, true] {
+            for bad in [
+                "",
+                "echo hi\n",
+                "echo hi\r",
+                "echo\thi",
+                "echo \x03",
+                "echo \x1b[2J",
+                too_long.as_str(),
+            ] {
+                let opts = StageOptions {
                     ns: "default".into(),
-                    text: too_long,
+                    text: bad.into(),
+                    run,
                     ..Default::default()
-                },
-            )
-            .is_err()
-        );
+                };
+                assert!(stage_command(&cfg, &opts).is_err(), "accepted {bad:?}");
+            }
+        }
     }
 
     #[test]

@@ -778,50 +778,37 @@ fn e2e_stage_across_two_hosts() {
         "{list_json}"
     );
 
-    // 4. Reusing --id stage-1 clears the unsubmitted draft with Ctrl-U and reports the replacement;
-    //    when a person on laptop then presses Enter, only the replacement runs.
+    // 4. --run opens the next terminal on laptop and presses Enter there: the command runs.
     let o = hub
         .run_with(
             &[
                 "stage",
-                "--id",
-                "stage-1",
+                "--run",
                 "--host",
                 "laptop",
-                "echo replaced-$((20+22))",
+                "echo remote-$((20+22))",
+                "--json",
             ],
             &[("AGENT_NAME", "w")],
             b"",
         )
-        .ok("stage --id stage-1 reuse");
-    assert!(
-        o.stdout
-            .contains("reused, replaced previous draft; waiting for Enter")
-            && o.stdout.contains("echo replaced-$((20+22))")
-            && !o.stdout.contains("replaced-42")
-            && !o.stdout.contains("staged-42"),
-        "{}",
-        o.stdout
-    );
-    laptop
-        .run(&["keys", "--terminal", "stage-1", "--ns", "custom-stage", ""])
-        .ok("person presses Enter");
-    let after_enter = wait_for("replaced-42 after Enter on laptop", || {
+        .ok("stage --run from w@hub");
+    let ran = json(&o.stdout);
+    assert_eq!(ran["staged"]["id"], "stage-2", "{ran}");
+    assert_eq!(ran["staged"]["ran"], true, "{ran}");
+    wait_for("remote-42 on laptop after --run", || {
         let s = agent_termd::testing::capture_terminal_in_dir(
             laptop.termd_dir(),
             "custom-stage",
-            "stage-1",
+            "stage-2",
         )
         .unwrap_or_default();
-        let ok = s.contains("replaced-42");
+        let ok = s.contains("remote-42");
         (s, ok)
     });
-    assert!(
-        !after_enter.contains("staged-42"),
-        "prior draft must have been cleared by Ctrl-U:\n{after_enter}"
-    );
 
-    // 5. Unstaged user-shell is refused by both --id and --close; stage-1 closes cleanly.
+    // 5. An existing id is never typed into, and an unstaged user-shell is never closed;
+    //    stage-1 closes cleanly.
     let o = hub.run(&[
         "stage",
         "--id",
@@ -831,10 +818,9 @@ fn e2e_stage_across_two_hosts() {
         "--host",
         "laptop",
         "echo nope",
-        "--json",
     ]);
     assert_eq!(o.code, 1, "{o:?}");
-    assert_eq!(json(&o.stdout)["reason"], "not_staged", "{}", o.stdout);
+    assert!(o.stderr.contains("already exists"), "{}", o.stderr);
 
     let o = hub.run(&[
         "stage",

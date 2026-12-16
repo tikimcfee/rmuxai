@@ -72,7 +72,7 @@ below them in this list:
 | `crates/agent-discovery` | `agent sessions` (`dirs.rs`, `index.rs`, `sessions.rs`, `resolve.rs`, `continue.rs`, `claude.rs`, `agy.rs`, `kimi.rs`, `lock_*.rs`): harness transcript directories, head/tail metadata scan, workgroup join, `continue` session picker, and `reconcile_native` / `resolve`. |
 | `crates/agent-transcript` | Readers for Claude Code, agy, and Kimi Code session transcripts (`claude.rs`, `claude_rewind.rs`, `agy.rs`, `kimi.rs`, `meta.rs`, `tools.rs`, `final.rs`, `transcript.rs`) into one event stream (`events.rs`, [`docs/EVENTS.md`](EVENTS.md)), and the resumable count of a transcript's token usage (`usage.rs`). |
 | `crates/agent-claudereg` | Reads Claude Code's session registry (`~/.claude/sessions/<pid>.json`; `registry.rs`), proves each entry against running processes (`proof.rs`, `proof_*.rs`), places terminal panes (`running.rs`), and follows `continued-in` chains (`continued.rs`). |
-| `crates/agent-termd` | `Ops` and `Client` (`ops.rs`, `client.rs`, `wire.rs`, `chord.rs`, `paths.rs`, `grid.rs`) over `g3d-termd`'s Unix socket protocol (v1.5), built on the `g3d` and `g3d-wire` crates, in a dedicated namespace (`agents` by default, refusing `default` and `wall`), plus display discovery and staged display terminals (`stage.rs`); `testing.rs` isolates tests in private socket dirs. |
+| `crates/agent-termd` | `Ops` and `Client` (`ops.rs`, `client.rs`, `wire.rs`, `chord.rs`, `paths.rs`, `grid.rs`) over `g3d-termd`'s Unix socket protocol (v1.5), built on the `g3d` and `g3d-wire` crates, in a dedicated namespace (`agents` by default, refusing `default`), plus display discovery and staged display terminals (`stage.rs`); `testing.rs` isolates tests in private socket dirs. |
 | `crates/agent-store` | `Store` over bundled SQLite (`rusqlite`): schema, column migrations, transactions, and queries (`sqlite.rs`, `tree.rs`, `models.rs`, `commands.rs`, `task_items.rs`, `task_outbox.rs`, `store_seq.rs`, `session_reports.rs`, `host_rename.rs`, `jobs.rs`, `host_state.rs`, `manage.rs`, `gotime.rs`, `gojson.rs`). |
 | `crates/agent-base` | Shared bottom layer: `config` (`Config`, defaults, paths, namespace rules), `types` (`Status`, `EndReason`, `STATUSES`, `END_REASONS`, `HookReport`, `PermissionResponse`, `resumable`), `macos` (`Info.plist` detection and disclaimed spawn), `await_` (condition polling), `util` (shell quoting/splitting, ANSI stripping/sanitizing, `terminal_lines`, `similar`, `read_proc_tree`, `proc_ancestors`, `proc_args`, `write_file_atomic`), and `gostd` (path cleaning, OS error wording, `%q` quoting, duration formatting). |
 | `crates/agent-buildinfo` | Leaf crate (`build.rs` + `lib.rs`) recording git revision, dirty flag, commit time, `rustc` version, and platform; depended on only by `crates/agent` so a commit or index change does not recompile the shared library crates or `agent-busd`. |
@@ -1811,9 +1811,10 @@ set/clear and falling back to polling `focus::get` every 1s (`STORE_POLL`) when
 `agent stage` (`crates/agent/src/cli/stage.rs`, `AgentService::stage_local` and
 `stage_remote` in `crates/agent-service/src/service/rpc.rs`, and
 `agent_termd::stage` in `crates/agent-termd/src/stage.rs`) discovers a host's
-display `g3d-termd` namespaces, opens or reuses a clean login shell there, and
-types `<text>` without pressing Enter so a person sees the prompt and command
-before running it. Discovery inspects `g3d::paths::socket_dir()` without
+display `g3d-termd` namespaces, opens a new clean login shell there (never an
+existing terminal), and types `<text>`: without `--run` it waits for a
+person's Enter; with `--run` Enter goes in (through `agent keys`' `type_into`)
+once the text shows at the end of the screen. Discovery inspects `g3d::paths::socket_dir()` without
 spawning any daemon: a `termd-<ns>.sock` namespace is a display (`kind:
 "display"`, active) when a subscriber on one of its terminals has a termd client
 name exactly in the host's `display_clients` (default `["glyph-host-stage"]`);
@@ -1822,14 +1823,14 @@ name exactly in the host's `display_clients` (default `["glyph-host-stage"]`);
 agents namespace is refused. `classify_ns` is that whole boundary. New terminals are created with
 `env_base: None` (a clean login environment, never the bus daemon's) and tagged
 with `RMUXAI_STAGED=1` and `RMUXAI_STAGED_BY=<caller>` (`source == "request"`
-in `Op::Env`), which `--id` reuse and `--close` check so unstaged terminals are
-never cleared or closed. On `--id` reuse, an existing draft is cleared with
-`Ctrl-U` only when `processes <= 1 && !alt` (`busy` otherwise), and `<text>` is
+in `Op::Env`), which `--close` checks so unstaged terminals are never closed,
+and `<text>` is
 validated in both the CLI and the bus op (`validate_stage_text`: 1..=4096
 characters, no control bytes). Over the bus (`stage` op), the serving host sets
 `RMUXAI_STAGED_BY` from the request's validated foreign `name@host` sender, its
 host the verified caller's (with no sender, `person@<verified host>`), and
-never trusts a caller-supplied attribution.
+never trusts a caller-supplied attribution, and refuses `run` unless its
+saved `--remote-ops` include `keys`.
 
 ### Heavy jobs (`agent run`)
 

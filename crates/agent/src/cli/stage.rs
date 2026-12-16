@@ -1,5 +1,6 @@
-//! `agent stage`: open or reuse a display terminal and stage a command for a
-//! person to press Enter (`crates/agent-termd/src/stage.rs`, `OP_STAGE`).
+//! `agent stage`: open a new terminal on a display and type a command into it,
+//! for a person to run or (`--run`) run now (`crates/agent-termd/src/stage.rs`,
+//! `OP_STAGE`).
 
 use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -9,7 +10,7 @@ use agent_base::gostd::filepath;
 use agent_base::gostd::strconv::quote;
 use agent_bus::{
     AgentRef, Context, STAGE_CLOSE, STAGE_ERROR, STAGE_LIST, STAGE_STAGE, STAGE_UNANSWERED,
-    StageDisplay, StageRequest, StageResponse, StagedInfo,
+    StageDisplay, StageRequest, StageResponse,
 };
 use clap::{ArgMatches, FromArgMatches as _};
 
@@ -20,18 +21,26 @@ use super::remote::{call_remote, canonical_host, is_remote_host};
 use super::root::Ctx;
 
 pub const DOC: Doc = Doc {
-    use_line: "stage <text> | --list | --close <id>",
-    short: "Open a display terminal and stage a command for a person (no Enter)",
-    long: r#"Stage opens (or reuses) a terminal on a display namespace, types a command
-without pressing Enter, and prints what the screen shows so a person only
-presses Enter to run it.
+    use_line: "stage <text> [--run] | --list | --close <id>",
+    short: "Open a terminal on a display and type a command there (Enter with --run)",
+    long: r#"Stage opens a new terminal where a person sees it (a display namespace), types
+a command into it, and prints what the screen shows. It never types into an
+existing terminal: "agent keys --terminal" does that.
 
-Staging never presses Enter (there is no --enter flag; "agent keys --terminal"
-types with Enter for bots). The command is one quoted single-line argument of
-at most 4096 characters with no control characters: join multi-step commands
-with && or ;. Characters that would show something other than what runs (bidi
-controls, zero-width characters, line separators) are refused too: the person
-approves what they see.
+Two modes:
+  - Without --run, the command waits at the prompt for a person to read and
+    press Enter. Use it when a person should decide: a command refused by a
+    permission check must be staged this way, never with --run.
+  - With --run, Enter is pressed once the typed command shows on screen, so
+    it runs where people can watch it (a server, a build, a demo). If the text
+    never shows, Enter isn't pressed: the reply says not run and stage exits
+    non-zero. Stage returns once Enter is pressed; it doesn't wait for the
+    command. Heavy jobs belong in "agent run" (a memory-limited scope) instead.
+
+The command is one quoted single-line argument of at most 4096 characters with
+no control characters: join multi-step commands with && or ;. Characters that
+would show something other than what runs (bidi controls, zero-width
+characters, line separators) are refused too: a person approves what they see.
 
 When --ns is omitted, stage discovers the host's display namespaces and picks
 the one a person sees now:
@@ -45,21 +54,20 @@ starting an unseen daemon; pass --ns default (then "g3d attach <id>") or
 --host <peer>. Any other namespace than these and the host's agents namespace
 is refused.
 
-New terminals start cleanly (g3d new --clean: a login shell in the desktop
+The new terminal starts cleanly (g3d new --clean: a login shell in the desktop
 session's environment, never the bus's, in the user's home directory unless
---cwd is given) under stage-1, stage-2, ... or --id <id>, marked with
-RMUXAI_STAGED=1. Reusing --id works only on a terminal stage created: when its
-foreground is its own shell and not on the alternate screen, any prior draft on
-the prompt line is cleared with Ctrl-U first (otherwise refused as busy).
+--cwd is given) as stage-1, stage-2, ... or --id <id> (an id that exists is
+refused), marked with RMUXAI_STAGED=1.
 
 --list shows the host's display namespaces (marking the active one with *) and
 any staged terminals. --close <id> closes a staged terminal, refusing any
 terminal stage didn't create. --host <host> runs on another host over the bus
-(op "stage", served to linked peers by default; --remote-ops narrows it)."#,
+(op "stage", served to linked peers by default; --remote-ops narrows it);
+--run there also needs keys in that host's --remote-ops."#,
     example: r#"  agent stage "make install" --host laptop-2
-  agent stage "git push origin main" --id release --cwd ~/dev/rmuxai
+  agent stage --run "npm run dev" --id dev --cwd ~/src/app
   agent stage --list --host laptop-2
-  agent stage --close stage-1 --host laptop-2"#,
+  agent stage --close dev"#,
     args: ArgRule::Custom(stage_args),
     exclusive: &[&["list", "close"]],
     ..Doc::DEFAULT
@@ -93,11 +101,16 @@ pub struct Args {
         long = "id",
         value_name = "string",
         default_value = "",
-        help = "Terminal id to open or reuse (default: stage-1, stage-2, ...)"
+        help = "Id for the new terminal (default: stage-1, stage-2, ...)"
     )]
     pub id: String,
     #[arg(long = "json", help = "Print the reply as JSON")]
     pub json: bool,
+    #[arg(
+        long = "run",
+        help = "Press Enter once the typed command shows (default: leave it for a person)"
+    )]
+    pub run: bool,
     #[arg(
         long = "list",
         help = "List display namespaces and staged terminals"
@@ -136,6 +149,7 @@ fn check_flags(flags: &Args, args: &[String]) -> anyhow::Result<()> {
         for (set, flag) in [
             (!flags.id.is_empty(), "--id"),
             (!flags.cwd.is_empty(), "--cwd"),
+            (flags.run, "--run"),
         ] {
             if set {
                 anyhow::bail!("{flag} goes with staging a command, not --list");
@@ -152,6 +166,7 @@ fn check_flags(flags: &Args, args: &[String]) -> anyhow::Result<()> {
         for (set, flag) in [
             (!flags.id.is_empty(), "--id"),
             (!flags.cwd.is_empty(), "--cwd"),
+            (flags.run, "--run"),
         ] {
             if set {
                 anyhow::bail!(
@@ -240,6 +255,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         } else {
             String::new()
         },
+        run: args.run,
         cwd,
         from,
     };
@@ -274,6 +290,17 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         }
     };
 
+    let err = match (err, &resp.staged) {
+        (None, Some(s)) if args.run && !s.ran => Some(anyhow::anyhow!(
+            "not run: Enter wasn't pressed in terminal {} in namespace {} on {} (the typed command didn't show on screen, or that host predates agent stage --run); it waits there for a person, and agent stage --close {} closes it",
+            quote(&s.id),
+            quote(&s.ns),
+            resp.host,
+            s.id
+        )),
+        (err, _) => err,
+    };
+
     if args.json {
         if let Some(e) = &err
             && resp.error.is_empty()
@@ -287,15 +314,16 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         };
     }
 
-    if let Some(e) = err {
-        return Err(e);
-    }
-
+    let err = match err {
+        Some(e) if resp.staged.is_none() => return Err(e),
+        other => other,
+    };
     match action {
-        STAGE_LIST => print_list(ctx, &resp),
-        STAGE_CLOSE => print_closed(ctx, &resp, remote),
-        _ => print_staged(ctx, &resp, remote),
+        STAGE_LIST => print_list(ctx, &resp)?,
+        STAGE_CLOSE => print_closed(ctx, &resp, remote)?,
+        _ => print_staged(ctx, &resp, remote, args.run)?,
     }
+    err.map_or(Ok(()), Err)
 }
 
 fn wrap_remote_err(host: &str, err: anyhow::Error) -> (&'static str, anyhow::Error) {
@@ -309,26 +337,32 @@ fn wrap_remote_err(host: &str, err: anyhow::Error) -> (&'static str, anyhow::Err
     }
 }
 
-fn print_staged(ctx: &Ctx, resp: &StageResponse, remote: bool) -> anyhow::Result<()> {
+fn print_staged(ctx: &Ctx, resp: &StageResponse, remote: bool, run: bool) -> anyhow::Result<()> {
     let Some(s) = &resp.staged else {
         return Ok(());
     };
-    if !s.cwd_mismatch.is_empty() {
-        ctx.hint(format!(
-            "terminal {} is already in {} (--cwd {} only applies when opening a new terminal)",
-            quote(&s.id),
-            s.cwd,
-            quote(&s.cwd_mismatch)
-        ));
-    }
     let on_host = if remote {
         format!(" on {}", resp.host)
     } else {
         String::new()
     };
-    let note = staged_paren_note(s);
+    let display = match (s.kind.as_str(), s.active) {
+        ("display", true) => "display, viewed now",
+        ("display", false) => "display, not viewed now",
+        ("desktop", true) => "desktop, viewed now",
+        ("desktop", false) => "desktop, not viewed now",
+        ("agents", true) => "agents namespace, viewed now",
+        ("agents", false) => "agents namespace",
+        (_, true) => "viewed now",
+        (_, false) => "not viewed now",
+    };
+    let (done, after) = match (run, s.ran) {
+        (_, true) => ("Ran", "Enter pressed, not waited for"),
+        (true, false) => ("Typed", "not run, waiting for Enter"),
+        (false, false) => ("Staged", "waiting for Enter"),
+    };
     let mut out = format!(
-        "Staged in terminal {} in namespace {}{on_host} ({note}):\n",
+        "{done} in terminal {} in namespace {}{on_host} ({display}; {after}):\n",
         quote(&s.id),
         quote(&s.ns)
     );
@@ -340,29 +374,6 @@ fn print_staged(ctx: &Ctx, resp: &StageResponse, remote: bool) -> anyhow::Result
         }
     }
     ctx.write_out(&out)
-}
-
-fn staged_paren_note(s: &StagedInfo) -> String {
-    let mut parts = Vec::new();
-    let disp = match (s.kind.as_str(), s.active) {
-        ("display", true) => "display, viewed now",
-        ("display", false) => "display, not viewed now",
-        ("desktop", true) => "desktop, viewed now",
-        ("desktop", false) => "desktop, not viewed now",
-        ("agents", true) => "agents namespace, viewed now",
-        ("agents", false) => "agents namespace",
-        (_, true) => "viewed now",
-        (_, false) => "not viewed now",
-    };
-    parts.push(disp.to_string());
-    if !s.created {
-        if s.replaced {
-            parts.push("reused, replaced previous draft".to_string());
-        } else {
-            parts.push("reused".to_string());
-        }
-    }
-    format!("{}; waiting for Enter", parts.join(", "))
 }
 
 fn print_closed(ctx: &Ctx, resp: &StageResponse, remote: bool) -> anyhow::Result<()> {
@@ -547,6 +558,8 @@ mod tests {
 
         assert!(err(&["--list", "cmd"]).contains("no positional"));
         assert!(err(&["--list", "--id", "x"]).contains("not --list"));
+        assert!(err(&["--list", "--run"]).contains("not --list"));
+        assert!(err(&["--close", "stage-1", "--run"]).contains("not --close"));
         assert!(err(&["--close", "stage-1", "cmd"]).contains("no positional"));
         assert!(err(&["--close", "stage-1", "--cwd", "/tmp"]).contains("not --close"));
         assert!(err(&["cmd", "--host", "bad/host"]).contains("host name"));
@@ -555,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn cli_stage_list_reuse_and_close_over_bus() {
+    fn cli_stage_list_and_close_over_bus() {
         crate::require_termd!();
         let mut env = TestEnv::with_termd();
         let narrow: Vec<&str> = agent_bus::DEFAULT_REMOTE_OPS
@@ -583,10 +596,10 @@ mod tests {
             "out:\n{out}"
         );
 
-        // Reuse `--id stage-1`: replaces the prior draft with Ctrl-U and says so.
-        let (out, res) = env.run(&[
+        // `--id stage-1` names a new terminal only: the existing one is refused, not typed into.
+        let (_, res) = env.run(&[
             "stage",
-            "echo next-$((10+5))",
+            "echo next",
             "--ns",
             "default",
             "--id",
@@ -594,13 +607,8 @@ mod tests {
             "--host",
             "h1",
         ]);
-        res.unwrap();
-        assert!(
-            out.contains("reused, replaced previous draft; waiting for Enter")
-                && out.contains("echo next-$((10+5))")
-                && !out.contains("bus-$((20+22))"),
-            "out:\n{out}"
-        );
+        let err = format!("{:#}", res.unwrap_err());
+        assert!(err.contains("already exists"), "{err}");
 
         // `--list --json` reports the staged terminal and displays.
         let (out, res) = env.run(&["stage", "--list", "--host", "h1", "--json"]);

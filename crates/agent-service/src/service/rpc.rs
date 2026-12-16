@@ -776,7 +776,9 @@ impl AgentService {
         )
     }
 
-    /// Serves a remote `OP_STAGE` request (`stage`, `list`, `close`), setting
+    /// Serves a remote `OP_STAGE` request (`stage`, `list`, `close`), refusing
+    /// `run` unless this host serves `keys` to linked hosts too (pressing Enter
+    /// in its terminals is what `keys` grants), and setting
     /// `RMUXAI_STAGED_BY` strictly from the validated bus sender (`name@host`,
     /// its host the one the bus verified: `caller`), and ignoring any
     /// caller-supplied provenance. With no sender named, a verified bus caller
@@ -786,6 +788,12 @@ impl AgentService {
         req: &StageRequest,
         caller: Option<&agent_bus::Caller>,
     ) -> Result<StageResponse> {
+        if req.run && !self.serves_remote_op(agent_bus::OP_KEYS) {
+            bail!(
+                "{} doesn't serve keys to linked hosts, so agent stage --run can't press Enter there; stage without --run, or add keys to its --remote-ops",
+                self.cfg.host
+            );
+        }
         let by = if !req.from.is_empty() {
             let r = parse_agent_ref(&req.from).map_err(|e| anyhow!("stage request's from: {e}"))?;
             if r.host.is_empty() {
@@ -846,7 +854,6 @@ impl AgentService {
                 Err(refusal) => Ok(refusal_to_response(&host, &refusal)),
             },
             STAGE_STAGE => {
-                let cwd_explicit = !req.cwd.is_empty();
                 let cwd = resolve_stage_cwd(&req.cwd)?;
                 check_cwd(&cwd)?;
                 let clean_by = agent_base::util::sanitize_terminal(by);
@@ -854,8 +861,8 @@ impl AgentService {
                     ns: req.ns.clone(),
                     id: req.id.clone(),
                     text: req.text.clone(),
+                    run: req.run,
                     cwd,
-                    cwd_explicit,
                     by: clean_by,
                 };
                 match agent_termd::stage::stage_command(&scfg, &opts)? {
@@ -864,13 +871,11 @@ impl AgentService {
                         resp.staged = Some(StagedInfo {
                             ns: out.staged.ns,
                             id: out.staged.id,
-                            created: out.staged.created,
-                            replaced: out.staged.replaced,
+                            ran: out.staged.ran,
                             kind: out.staged.kind,
                             viewer: out.staged.viewer,
                             active: out.staged.active,
                             cwd: out.staged.cwd,
-                            cwd_mismatch: out.staged.cwd_mismatch,
                             screen: out.staged.screen,
                         });
                         Ok(resp)

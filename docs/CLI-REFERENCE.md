@@ -186,7 +186,8 @@ which goes by its environment alone:
   fork) leaves the pane's ancestry;
 - a command typed into a terminal of another namespace (`agent stage`,
   `g3d`) runs outside every agent pane, which is what keeps a staged
-  command a person's when a person presses Enter;
+  command a person's when a person presses Enter (and `agent stage --run`'s
+  outside the caller's pane too);
 - agents in a namespace only a shell profile's `RMUXAI_TERMD_NS` names, or
   in a termd started with a custom `G3D_TERMD_DIR`, are seen only by
   callers whose own config or environment names it too.
@@ -577,7 +578,7 @@ focus") has the JSON shape.
 ```bash
 agent stage 'cargo test -p mycrate'                  # active display here: open a clean terminal, type without Enter
 agent stage --host laptop 'git status -sb'           # on another host's active display, over the bus
-agent stage --id stage-1 --host laptop 'git diff'    # reuse stage-1 (clears draft with Ctrl-U when shell is idle)
+agent stage --run --id dev 'npm run dev'             # type it and press Enter, for people to watch
 agent stage --cwd ~/src/app --ns default 'make lint' # explicit cwd and display namespace
 agent stage --list --host laptop                     # displays (active marked *) and staged terminals
 agent stage --close stage-1 --host laptop            # close a terminal agent stage created
@@ -589,16 +590,21 @@ termd client name is exactly one in that host's `display_clients`, plus
 `default` (`desktop`) and the configured `display_namespace`; every other
 namespace but the host's agents namespace is refused), opens a clean login shell (`env_base:
 None`, tagged `RMUXAI_STAGED=1` and `RMUXAI_STAGED_BY=<caller>`), types
-`<text>` without pressing Enter, and prints the screen so the caller sees the
-prompt and command waiting for a person's Enter. `<text>` is one line of at most
-4096 non-control characters (no `--enter`, newlines, tabs, or escapes), with
-no bidi, zero-width or line-separator characters either: a person approves what
-they see, so it must be what runs. With
-`--ns` omitted, `stage` requires an actively viewed display and refuses with
-`no_display` rather than starting an unseen daemon. `--id` and `--close` touch
-only `RMUXAI_STAGED=1` terminals, and `--id` replaces an existing draft with
-`Ctrl-U` only when the terminal's foreground is its own shell and not on the
-alternate screen (`busy` otherwise).
+`<text>`, and prints the screen. It always opens a new terminal (`--id` names
+it; an id that exists is refused) and never types into an existing one: that
+is `agent keys --terminal`. Without `--run` the command waits for a person's
+Enter: a command a permission check refused must be staged this way. With
+`--run`, Enter is pressed once the typed text shows at the end of the screen
+(not waited for after); if it never shows, Enter isn't pressed, the reply's
+`ran` is `false`, and stage exits non-zero. `ran` comes back on every staged
+reply; a host that predates `--run` leaves it out, which reads as not run.
+Remote `--run` also needs `keys` in that host's `--remote-ops`. Heavy jobs go
+to `agent run`. `<text>` is one line of at most 4096 non-control characters
+(no newlines, tabs, or escapes), with no bidi, zero-width or line-separator
+characters either: a person approves what they see, so it must be what runs.
+With `--ns` omitted, `stage` requires an actively viewed display and refuses
+with `no_display` rather than starting an unseen daemon. `--close` closes only
+`RMUXAI_STAGED=1` terminals.
 
 ### Events, for displays
 

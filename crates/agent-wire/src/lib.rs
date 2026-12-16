@@ -25,9 +25,9 @@ pub use actions::{
     OP_REVIVE, OP_STAGE, OP_TASKS, OP_TRANSCRIPT, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS,
     RESPONSE_DELIVER, RESPONSE_DENY, RESPONSE_TEXT, RespondRequest, RespondResponse, ResumeRequest,
     ResumeResponse, ReviveRequest, ReviveResponse, STAGE_ACTIONS, STAGE_AMBIGUOUS_DISPLAY,
-    STAGE_BUSY, STAGE_CLOSE, STAGE_DISALLOWED_NS, STAGE_ERROR, STAGE_INPUT_FULL, STAGE_LIST,
-    STAGE_NO_DISPLAY, STAGE_NO_TERMINAL, STAGE_NOT_STAGED, STAGE_STAGE, STAGE_UNANSWERED,
-    StageDisplay, StageRequest, StageResponse, StagedInfo, StagedTerminalInfo,
+    STAGE_CLOSE, STAGE_DISALLOWED_NS, STAGE_ERROR, STAGE_INPUT_FULL, STAGE_LIST, STAGE_NO_DISPLAY,
+    STAGE_NO_TERMINAL, STAGE_NOT_STAGED, STAGE_STAGE, STAGE_UNANSWERED, StageDisplay, StageRequest,
+    StageResponse, StagedInfo, StagedTerminalInfo,
 };
 pub use control::{
     CAP_ROSTER, CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS, CONTROL_EV_BUS,
@@ -944,7 +944,7 @@ mod tests {
             staged: Some(StagedInfo {
                 ns: "wall".into(),
                 id: "staged-1".into(),
-                created: true,
+                ran: true,
                 active: true,
                 ..Default::default()
             }),
@@ -955,6 +955,21 @@ mod tests {
                 .unwrap(),
             stage_resp
         );
+        // `run` goes on the wire only when asked; `ran` always comes back, and a reply
+        // without it (a host that predates `run`) reads as not run.
+        let run_req = StageRequest {
+            run: true,
+            ..stage_req
+        };
+        assert!(
+            serde_json::to_string(&run_req)
+                .unwrap()
+                .contains(r#""run":true"#)
+        );
+        let not_run = serde_json::to_string(&StagedInfo::default()).unwrap();
+        assert!(not_run.contains(r#""ran":false"#), "{not_run}");
+        let old_peer: StagedInfo = serde_json::from_str(r#"{"ns":"lab","id":"stage-1"}"#).unwrap();
+        assert!(!old_peer.ran);
 
         let task_req = TaskRequest::new(TaskAction::Done(TaskDoneRequest {
             id: "hub-t1".into(),

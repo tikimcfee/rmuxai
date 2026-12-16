@@ -255,8 +255,9 @@ impl AgentService {
         let Some(events) = &self.events else {
             return;
         };
-        if owner.is_empty() && !self.serves_manage() {
-            return; // a person's own session: only as far as manage's data goes
+        // A person's own session goes to linked hosts only as far as manage's data does.
+        if owner.is_empty() && !self.serves_remote_op(agent_bus::OP_MANAGE) {
+            return;
         }
         let _ = events.publish_session(&agent_bus::SessionEvent {
             host: self.cfg.host.clone(),
@@ -269,11 +270,9 @@ impl AgentService {
         });
     }
 
-    /// Whether this host's bus serves `manage` to linked hosts, as its saved settings say
-    /// (bus/settings.json; with none, the default ops, which do). A session no agent owns
-    /// is a person's own: its events go to linked hosts only as far as manage's view of
-    /// sessions does. An unreadable file counts as no.
-    fn serves_manage(&self) -> bool {
+    /// Whether this host's bus serves `op` to linked hosts, as its saved settings say
+    /// (bus/settings.json; with none, the default ops). An unreadable file counts as no.
+    pub(crate) fn serves_remote_op(&self, op: &str) -> bool {
         #[derive(Deserialize)]
         struct Saved {
             #[serde(default)]
@@ -282,7 +281,7 @@ impl AgentService {
         let path = std::path::Path::new(&self.cfg.bus_dir()).join("settings.json");
         let ops = match std::fs::read(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return agent_bus::DEFAULT_REMOTE_OPS.contains(&agent_bus::OP_MANAGE);
+                return agent_bus::DEFAULT_REMOTE_OPS.contains(&op);
             }
             Err(_) => return false,
             Ok(data) => match serde_json::from_slice::<Saved>(&data) {
@@ -290,7 +289,7 @@ impl AgentService {
                 Err(_) => return false,
             },
         };
-        ops.iter().any(|op| op == agent_bus::OP_MANAGE)
+        ops.iter().any(|o| o == op)
     }
 
     /// recordSessionReport stores the report the event makes for the session it

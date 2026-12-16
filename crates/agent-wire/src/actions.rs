@@ -343,7 +343,6 @@ pub const STAGE_AMBIGUOUS_DISPLAY: &str = "ambiguous_display";
 pub const STAGE_DISALLOWED_NS: &str = "disallowed_ns";
 pub const STAGE_NOT_STAGED: &str = "not_staged";
 pub const STAGE_NO_TERMINAL: &str = "no_terminal";
-pub const STAGE_BUSY: &str = "busy";
 pub const STAGE_INPUT_FULL: &str = "input_full";
 pub const STAGE_UNANSWERED: &str = "unanswered";
 pub const STAGE_ERROR: &str = "error";
@@ -374,6 +373,9 @@ pub struct StageRequest {
         skip_serializing_if = "String::is_empty"
     )]
     pub text: String,
+    /// Press Enter once the typed text shows (`agent stage --run`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub run: bool,
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -447,10 +449,10 @@ pub struct StagedInfo {
     pub ns: String,
     #[serde(default, deserialize_with = "null_default")]
     pub id: String,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub created: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub replaced: bool,
+    /// Enter was pressed (`run` asked, and the typed text showed). A host
+    /// that predates `run` leaves it out: not run.
+    #[serde(default)]
+    pub ran: bool,
     #[serde(
         default,
         deserialize_with = "null_default",
@@ -471,12 +473,6 @@ pub struct StagedInfo {
         skip_serializing_if = "String::is_empty"
     )]
     pub cwd: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub cwd_mismatch: String,
     #[serde(
         default,
         deserialize_with = "null_default",

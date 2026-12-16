@@ -331,6 +331,52 @@ fn test_stage_follows_the_hosts_live_display_clients() {
     }
 }
 
+/// A remote `run` presses Enter in this host's terminal, which `keys` grants: a host whose
+/// saved --remote-ops leave keys out refuses it before opening anything.
+#[test]
+fn test_stage_remote_run_needs_keys() {
+    require_termd!();
+    let env = setup_test_env_private();
+    let run = agent_bus::StageRequest {
+        action: agent_bus::STAGE_STAGE.to_string(),
+        ns: "default".to_string(),
+        text: "echo hi".to_string(),
+        run: true,
+        from: "lead@workstation".to_string(),
+        ..Default::default()
+    };
+    let caller = agent_bus::Caller::verified("workstation");
+    let bus_dir = env.service.config().bus_dir();
+    std::fs::create_dir_all(&bus_dir).unwrap();
+    std::fs::write(
+        std::path::Path::new(&bus_dir).join("settings.json"),
+        r#"{"remote_ops":["stage"]}"#,
+    )
+    .unwrap();
+    let err = env
+        .service
+        .stage_remote(&run, Some(&caller))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("doesn't serve keys"), "{err}");
+    let list = agent_bus::StageRequest {
+        action: agent_bus::STAGE_LIST.to_string(),
+        ns: "default".to_string(),
+        ..Default::default()
+    };
+    let resp = env.service.stage_local(&list, "lead").unwrap();
+    assert!(resp.terminals.is_empty(), "opened a terminal: {resp:?}");
+
+    std::fs::write(
+        std::path::Path::new(&bus_dir).join("settings.json"),
+        r#"{"remote_ops":["stage","keys"]}"#,
+    )
+    .unwrap();
+    let resp = env.service.stage_remote(&run, Some(&caller)).unwrap();
+    assert_eq!(resp.reason, "", "{resp:?}");
+    assert!(resp.staged.is_some_and(|s| s.ran));
+}
+
 #[test]
 fn test_historical_unverified_state_and_message_entries_read_cleanly() {
     use agent_store::{Agent, StateEntry, Time};

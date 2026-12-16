@@ -785,6 +785,7 @@ fn check_stage_request(req: &StageRequest) -> anyhow::Result<()> {
         STAGE_STAGE => {
             agent_base::config::validate_stage_text(&req.text)?;
         }
+        _ if req.run => anyhow::bail!("only a stage request takes run"),
         STAGE_LIST => {
             if !req.text.is_empty() || !req.id.is_empty() || !req.cwd.is_empty() {
                 anyhow::bail!("stage list request takes neither text, id nor cwd");
