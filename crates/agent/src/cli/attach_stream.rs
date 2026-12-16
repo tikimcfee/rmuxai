@@ -21,7 +21,10 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use agent_base::gostd::strconv::quote;
-use agent_bus::{AgentRef, Context, FleetRequest, LinkFeedEvent, StreamDialError, StreamErrorCode};
+use agent_bus::{
+    AgentRef, Context, FleetRequest, LinkFeedEvent, StreamDialError, StreamErrorCode,
+    StreamOpenReply, StreamSockReq,
+};
 use agent_service::AGENT_STATUS_ENDED;
 use agent_termd::{
     AttachMode, AttachPlan, AttachProbe, DEFAULT_NAMESPACE, EXIT_RECONNECT,
@@ -29,7 +32,6 @@ use agent_termd::{
     build_attach_plan_for_fd, probe_attach_stream,
 };
 use anyhow::Context as _;
-use serde::{Deserialize, Serialize};
 
 use super::attach::{ATTACH_OWNED_EXIT_CODE, format_owned_error, gone_attach_error};
 use super::bus_dir_watch::BusDirWatcher;
@@ -65,22 +67,6 @@ pub const MAX_IMMEDIATE_REDIALS: u32 = 3;
 /// Maximum byte length of a single JSON line read from `stream.sock` (`dial`
 /// reply or `watch_links` NDJSON event), matching `bus_stream`'s 4 KiB cap.
 const MAX_STREAM_LINE: usize = 4096;
-
-#[derive(Serialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-enum StreamSockClientReq<'a> {
-    Dial { host: &'a str, service: &'a str },
-    WatchLinks,
-}
-
-#[derive(Deserialize)]
-struct DialReply {
-    ok: bool,
-    #[serde(default)]
-    code: String,
-    #[serde(default)]
-    message: String,
-}
 
 #[derive(Debug)]
 pub(crate) enum DialFailure {
@@ -902,7 +888,7 @@ fn dial_stream_sock(
 /// Dials `(host, service)` over `<bus_dir>/stream.sock`, optionally pipelining
 /// `initial_bytes` immediately after the dial JSON line in the same write so
 /// callers (such as `transcript/<agent>` sending `TranscriptStreamStart`) save
-/// a round trip while reading only the exact `DialReply` line from the socket.
+/// a round trip while reading only the exact reply line from the socket.
 ///
 /// When `wake_fd` is `Some(fd)`, both request write and reply read poll
 /// `[sock, fd]` so cancellation (`stop_flag` + `fd` wake) breaks out
@@ -923,8 +909,11 @@ pub(crate) fn dial_stream_sock_with_pipeline(
     sock.set_nonblocking(wake_fd.is_some())
         .map_err(|e| DialFailure::Io(e.into()))?;
 
-    let mut req = serde_json::to_vec(&StreamSockClientReq::Dial { host, service })
-        .map_err(|e| DialFailure::Io(e.into()))?;
+    let mut req = serde_json::to_vec(&StreamSockReq::Dial {
+        host: host.to_owned(),
+        service: service.to_owned(),
+    })
+    .map_err(|e| DialFailure::Io(e.into()))?;
     req.push(b'\n');
     req.extend_from_slice(initial_bytes);
     write_all_nosigpipe_with_stop(&sock, &req, wake_fd, stop_flag).map_err(|e| {
@@ -934,7 +923,7 @@ pub(crate) fn dial_stream_sock_with_pipeline(
     let line = read_reply_line_exact_with_stop(&mut sock, wake_fd, stop_flag).map_err(|e| {
         classify_dial_io_error_with_stop(e, "reading stream dial reply", is_redial, stop_flag)
     })?;
-    let reply: DialReply = serde_json::from_slice(&line)
+    let reply: StreamOpenReply = serde_json::from_slice(&line)
         .map_err(|e| DialFailure::Io(anyhow::anyhow!("parsing stream dial reply: {e}")))?;
     if reply.ok {
         if wake_fd.is_some() {
@@ -1380,8 +1369,8 @@ fn open_watch_links_sock_with_stop(
     let sock = connect_stream_sock_verified_with_stop(sock_path, stop_flag)?;
     sock.set_nonblocking(wake_fd.is_some())
         .map_err(|e| DialFailure::Io(e.into()))?;
-    let mut req = serde_json::to_vec(&StreamSockClientReq::WatchLinks)
-        .map_err(|e| DialFailure::Io(e.into()))?;
+    let mut req =
+        serde_json::to_vec(&StreamSockReq::WatchLinks).map_err(|e| DialFailure::Io(e.into()))?;
     req.push(b'\n');
     write_all_nosigpipe_with_stop(&sock, &req, wake_fd, stop_flag).map_err(|e| {
         classify_dial_io_error_with_stop(e, "sending watch_links request", false, stop_flag)

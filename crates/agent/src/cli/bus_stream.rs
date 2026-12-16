@@ -23,10 +23,10 @@ use std::time::Duration;
 use agent_bus::{
     CancelFn, Conn, Context, DEFAULT_RPC_TIMEOUT, LinkTracker, LinkTryRecv, MAX_STREAMS_PER_CALLER,
     MAX_STREAMS_PER_HOST, ResolvedService, STREAM_WINDOW, ServiceResolver, StreamCounts,
-    StreamDialError, StreamErrorCode, StreamTarget, StreamTargetConfig,
+    StreamDialError, StreamErrorCode, StreamOpenReply, StreamSockReq, StreamTarget,
+    StreamTargetConfig,
 };
 use agent_store::{CommandRecord, Store, Time};
-use serde::{Deserialize, Serialize};
 
 use super::bus_dir_watch::BusDirWatcher;
 use super::bus_sock::{
@@ -80,32 +80,6 @@ pub(crate) struct StreamServerConfig {
     /// `stream.sock`).
     pub resolver: Option<Arc<dyn ServiceResolver>>,
     pub open_timeout: Duration,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-enum StreamSockReq {
-    Dial {
-        host: String,
-        service: String,
-    },
-    WatchLinks,
-    Probe {
-        #[serde(default)]
-        reason: String,
-    },
-}
-
-#[derive(Serialize)]
-struct OkReply {
-    ok: bool,
-}
-
-#[derive(Serialize)]
-struct ErrReply<'a> {
-    ok: bool,
-    code: &'a str,
-    message: &'a str,
 }
 
 struct ActiveTarget {
@@ -676,7 +650,7 @@ fn spawn_conn_handler(
 }
 
 fn write_ok_line(sock: &UnixStream, stop_rd: RawFd, stop: &AtomicBool) -> bool {
-    let mut bytes = serde_json::to_vec(&OkReply { ok: true }).unwrap();
+    let mut bytes = serde_json::to_vec(&StreamOpenReply::ok(0)).unwrap();
     bytes.push(b'\n');
     write_reply_line(sock, &bytes, stop_rd, stop)
 }
@@ -689,12 +663,10 @@ fn write_err_line(
     stop: &AtomicBool,
 ) {
     let clean_msg = agent_base::util::sanitize_terminal(message);
-    let mut bytes = serde_json::to_vec(&ErrReply {
-        ok: false,
-        code: code.as_str(),
-        message: &clean_msg,
-    })
-    .unwrap_or_else(|_| br#"{"ok":false,"code":"bad_request","message":"encode error"}"#.to_vec());
+    let mut bytes = serde_json::to_vec(&StreamOpenReply::err(code.as_str(), clean_msg))
+        .unwrap_or_else(|_| {
+            br#"{"ok":false,"code":"bad_request","message":"encode error"}"#.to_vec()
+        });
     bytes.push(b'\n');
     let _ = write_reply_line(sock, &bytes, stop_rd, stop);
 }

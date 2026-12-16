@@ -1287,7 +1287,25 @@ pub struct StreamOpenRequest {
     pub init_window: u32,
 }
 
-/// Reply payload for `rmux/<target>/stream/open/<caller>`.
+/// The one-line JSON request a local client writes to `<bus_dir>/stream.sock`.
+/// The server answers `dial` and `probe` with one [`StreamOpenReply`] line
+/// (without `init_window`) and `watch_links` with NDJSON [`crate::LinkFeedEvent`]s.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum StreamSockReq {
+    Dial {
+        host: String,
+        service: String,
+    },
+    WatchLinks,
+    Probe {
+        #[serde(default)]
+        reason: String,
+    },
+}
+
+/// Reply payload for `rmux/<target>/stream/open/<caller>`, and the reply line
+/// `<bus_dir>/stream.sock` writes for a `dial` or `probe` [`StreamSockReq`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StreamOpenReply {
     #[serde(default)]
@@ -1760,5 +1778,35 @@ mod task_contract_tests {
                 "expected rpc_caller_of({bad:?}) to fail"
             );
         }
+    }
+
+    #[test]
+    fn stream_sock_wire_shapes() {
+        let dial = StreamSockReq::Dial {
+            host: "hub".into(),
+            service: "termd/agents".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&dial).unwrap(),
+            r#"{"op":"dial","host":"hub","service":"termd/agents"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&StreamSockReq::WatchLinks).unwrap(),
+            r#"{"op":"watch_links"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<StreamSockReq>(r#"{"op":"probe"}"#).unwrap(),
+            StreamSockReq::Probe {
+                reason: String::new()
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&StreamOpenReply::ok(0)).unwrap(),
+            r#"{"ok":true}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&StreamOpenReply::err("not_ready", "down")).unwrap(),
+            r#"{"ok":false,"code":"not_ready","message":"down"}"#
+        );
     }
 }
