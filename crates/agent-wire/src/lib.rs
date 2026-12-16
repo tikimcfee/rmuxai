@@ -943,8 +943,7 @@ mod tests {
                 .unwrap(),
             stage_resp
         );
-        // `run` goes on the wire only when asked; `ran` always comes back, and a reply
-        // without it (a host that predates `run`) reads as not run.
+        // `run` goes on the wire only when asked; `ran` always comes back.
         let run_req = StageRequest {
             run: true,
             ..stage_req
@@ -956,8 +955,6 @@ mod tests {
         );
         let not_run = serde_json::to_string(&StagedInfo::default()).unwrap();
         assert!(not_run.contains(r#""ran":false"#), "{not_run}");
-        let old_peer: StagedInfo = serde_json::from_str(r#"{"ns":"lab","id":"stage-1"}"#).unwrap();
-        assert!(!old_peer.ran);
 
         let task_req = TaskRequest::new(TaskAction::Done(TaskDoneRequest {
             id: "hub-t1".into(),

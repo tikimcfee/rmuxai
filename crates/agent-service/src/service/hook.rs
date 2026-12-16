@@ -270,9 +270,13 @@ impl AgentService {
         });
     }
 
-    /// Whether this host's bus serves `op` to linked hosts, as its saved settings say
+    /// Whether this host's bus serves `op` to linked hosts: what the running bus
+    /// serves ([`Self::set_remote_ops`]), else what its saved settings say
     /// (bus/settings.json; with none, the default ops). An unreadable file counts as no.
     pub(crate) fn serves_remote_op(&self, op: &str) -> bool {
+        if let Some(ops) = self.remote_ops.get() {
+            return ops.iter().any(|o| o == op);
+        }
         #[derive(Deserialize)]
         struct Saved {
             #[serde(default)]

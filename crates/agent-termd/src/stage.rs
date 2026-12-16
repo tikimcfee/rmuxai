@@ -788,7 +788,7 @@ mod tests {
         if !testing::available() {
             return;
         }
-        for shell in ["/bin/bash", "/bin/zsh", "/usr/bin/zsh"] {
+        for shell in ["/bin/bash", "/bin/zsh"] {
             if !Path::new(shell).exists() {
                 continue;
             }

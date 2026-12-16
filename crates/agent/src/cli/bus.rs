@@ -1024,6 +1024,7 @@ pub fn serve_bus_with_log(
         super::bus_gone::stderr_log(),
     );
     let serves_stream = args.remote_ops.iter().any(|o| o == agent_bus::OP_STREAM);
+    ctx.service()?.set_remote_ops(args.remote_ops.clone());
     let handler = Arc::new(
         super::remote_ops::bus_handler_with_restart_version_and_ns(
             ctx,

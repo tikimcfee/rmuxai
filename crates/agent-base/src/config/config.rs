@@ -519,19 +519,22 @@ pub fn validate_termd_namespace(ns: &str) -> anyhow::Result<()> {
 }
 
 /// Characters that make text display differently from what it is: bidi embeddings,
-/// overrides, isolates and marks (which reorder what the screen shows), zero-width spaces and
-/// joiners, the word joiner and BOM (invisible), and the line and paragraph separators (which
-/// some terminals draw as a break). A person approves a staged command by what they see, so
+/// overrides, isolates and marks (which reorder what the screen shows); zero-width spaces and
+/// joiners, the word joiner, invisible operators, deprecated format controls, the soft hyphen,
+/// the Hangul filler, tag characters and the BOM (invisible); and the line and paragraph
+/// separators (which some terminals draw as a break). A person approves a staged command by what they see, so
 /// none may be in it.
 fn is_display_deceptive(c: char) -> bool {
     matches!(
         c,
-        '\u{061C}'
+        '\u{00AD}'
+            | '\u{061C}'
             | '\u{200B}'..='\u{200F}'
             | '\u{2028}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
             | '\u{FEFF}'
+            | '\u{E0000}'..='\u{E007F}'
     )
 }
 
@@ -1470,8 +1473,25 @@ mod stage_text_tests {
         // Bidi controls reorder the screen (a Trojan Source line), zero-width characters
         // and the BOM hide, and the separators can draw as a break.
         for c in [
-            '\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}', '\u{061C}', '\u{200B}', '\u{200F}',
-            '\u{2060}', '\u{FEFF}', '\u{2028}', '\u{2029}',
+            '\u{202A}',
+            '\u{202E}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{061C}',
+            '\u{200B}',
+            '\u{200F}',
+            '\u{2060}',
+            '\u{FEFF}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{2061}',
+            '\u{2064}',
+            '\u{206A}',
+            '\u{206F}',
+            '\u{00AD}',
+            '\u{3164}',
+            '\u{E0001}',
+            '\u{E007F}',
         ] {
             let text = format!("rm -rf ./build{c} # safe");
             let err = validate_stage_text(&text).expect_err(&format!("U+{:04X}", c as u32));

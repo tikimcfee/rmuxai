@@ -1812,9 +1812,10 @@ set/clear and falling back to polling `focus::get` every 1s (`STORE_POLL`) when
 `stage_remote` in `crates/agent-service/src/service/rpc.rs`, and
 `agent_termd::stage` in `crates/agent-termd/src/stage.rs`) opens a new clean
 login shell (`env_base: None`) in `--ns` (default `default`, its daemon started
-if need be), types `<text>` (`validate_stage_text`: one line, 1..=4096
-characters, no control or deceptive characters), and with `--run` presses Enter
-through `agent keys`' `type_into` once the text shows at the end of the screen.
+if need be) and types `<text>` (`validate_stage_text`: one line, 1..=4096
+characters, no control or deceptive characters) through `agent keys`'
+`type_into`; with `--run` it instead starts the terminal as `$SHELL -lic`
+running `<text>` as an argument (`eval "$1"`), then an interactive login shell.
 Namespaces are groups, all visible in Stage, so there is no discovery and no
 namespace allowlist (`agent keys --terminal` already reaches any terminal).
 Terminals carry `RMUXAI_STAGED=1` and `RMUXAI_STAGED_BY=<caller>`

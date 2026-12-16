@@ -586,9 +586,10 @@ agent stage --close dev                          # close one (never a terminal s
 `stage` opens a new terminal in `--ns` (default `default`), types the command,
 and prints the screen; Stage shows every namespace, so it can be watched there.
 Without `--run` the command waits for a person's Enter: a command a permission
-check refused must be staged this way. With `--run`, Enter goes in once the
-typed text shows; the reply's `ran` says whether it did (stage exits non-zero
-if not, and a host that predates `--run` leaves `ran` out). It never types into
+check refused must be staged this way. With `--run`, the terminal starts by
+running the command in the user's login shell (`$SHELL -lic`, the command as
+an argument, then an interactive login shell), and the reply's `ran` is true;
+fish is refused. It never types into
 an existing terminal (`agent keys --terminal` does), `--id` that exists is
 refused, and remote `--run` needs `keys` in that host's `--remote-ops`. Heavy
 jobs go to `agent run`.

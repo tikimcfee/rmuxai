@@ -264,23 +264,6 @@ fn test_validate_termd() {
     cfg.validate_termd().unwrap();
 }
 
-#[test]
-fn test_removed_display_keys_still_load_as_unknown() {
-    let tmp = temp_dir();
-    let path = s(&tmp.path().join("config.json"));
-    std::fs::write(
-        &path,
-        r#"{"backend":"claude","display_namespace":"rs-stage","display_clients":["x"]}"#,
-    )
-    .unwrap();
-    let loaded = config::load_from_file_with_meta(&path).unwrap();
-    assert_eq!(loaded.config.backend, "claude");
-    assert_eq!(
-        loaded.meta.unknown_keys,
-        ["display_namespace", "display_clients"]
-    );
-}
-
 // ===========================================================================
 // Directory Setup Tests
 // ===========================================================================

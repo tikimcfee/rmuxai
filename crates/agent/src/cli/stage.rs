@@ -29,9 +29,9 @@ types into an existing terminal: "agent keys --terminal" does that.
 
 Without --run, the command waits at the prompt for a person to press Enter: a
 command refused by a permission check must be staged this way. With --run,
-Enter is pressed once the typed command shows on screen; stage doesn't wait
-for the command, and if the text never shows it exits non-zero, not run.
-Heavy jobs belong in "agent run" (a memory-limited scope).
+the terminal starts by running it in the user's login shell (as if typed
+there), then stays at that shell's prompt; stage doesn't wait for it. Heavy
+jobs belong in "agent run" (a memory-limited scope).
 
 The command is one line of at most 4096 characters: no control, bidi or
 zero-width characters (a person approves what they see). New terminals start
@@ -266,17 +266,6 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         }
     };
 
-    let err = match (err, &resp.staged) {
-        (None, Some(s)) if args.run && !s.ran => Some(anyhow::anyhow!(
-            "not run: Enter wasn't pressed in terminal {} in namespace {} on {} (the typed command didn't show on screen, or that host predates agent stage --run); it waits there for a person, and agent stage --close {} closes it",
-            quote(&s.id),
-            quote(&s.ns),
-            resp.host,
-            s.id
-        )),
-        (err, _) => err,
-    };
-
     if args.json {
         if let Some(e) = &err
             && resp.error.is_empty()
@@ -297,7 +286,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     match action {
         STAGE_LIST => print_list(ctx, &resp)?,
         STAGE_CLOSE => print_closed(ctx, &resp, remote)?,
-        _ => print_staged(ctx, &resp, remote, args.run)?,
+        _ => print_staged(ctx, &resp, remote)?,
     }
     err.map_or(Ok(()), Err)
 }
@@ -313,7 +302,7 @@ fn wrap_remote_err(host: &str, err: anyhow::Error) -> (&'static str, anyhow::Err
     }
 }
 
-fn print_staged(ctx: &Ctx, resp: &StageResponse, remote: bool, run: bool) -> anyhow::Result<()> {
+fn print_staged(ctx: &Ctx, resp: &StageResponse, remote: bool) -> anyhow::Result<()> {
     let Some(s) = &resp.staged else {
         return Ok(());
     };
@@ -322,10 +311,10 @@ fn print_staged(ctx: &Ctx, resp: &StageResponse, remote: bool, run: bool) -> any
     } else {
         String::new()
     };
-    let (done, after) = match (run, s.ran) {
-        (_, true) => ("Ran", "Enter pressed, not waited for"),
-        (true, false) => ("Typed", "not run, waiting for Enter"),
-        (false, false) => ("Staged", "waiting for Enter"),
+    let (done, after) = if s.ran {
+        ("Ran", "started with the command, not waited for")
+    } else {
+        ("Staged", "waiting for Enter")
     };
     let mut out = format!(
         "{done} in terminal {} in namespace {}{on_host} ({after}):\n",

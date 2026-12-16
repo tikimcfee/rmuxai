@@ -42,11 +42,13 @@ impl TermdNsWatcher {
         let stop = Arc::new(AtomicBool::new(false));
         // Armed before the first read, so a namespace starting in between still wakes it.
         let mut watcher = BusDirWatcher::open_entries(&dir, is_termd_socket_name);
-        let mut known = running();
         let stop_t = Arc::clone(&stop);
         let thread = std::thread::Builder::new()
             .name("termd-ns-watch".into())
             .spawn(move || {
+                // Read on this thread, after the watch is armed: dialing every group
+                // never holds up the bus's start.
+                let mut known = running();
                 loop {
                     watcher.wait_or_wake(wake_rd.as_raw_fd(), &stop_t);
                     if stop_t.load(Ordering::SeqCst) {

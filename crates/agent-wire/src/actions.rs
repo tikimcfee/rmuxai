@@ -423,8 +423,7 @@ pub struct StagedInfo {
     pub ns: String,
     #[serde(default, deserialize_with = "null_default")]
     pub id: String,
-    /// Enter was pressed (`run` asked, and the typed text showed). A host
-    /// that predates `run` leaves it out: not run.
+    /// The terminal started by running the command (`run`).
     #[serde(default)]
     pub ran: bool,
     #[serde(

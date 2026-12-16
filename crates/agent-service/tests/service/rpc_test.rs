@@ -212,7 +212,10 @@ fn test_permission_response_names() {
 #[test]
 fn test_stage_remote_rejects_spoofed_host_and_ignores_caller_by() {
     require_termd!();
-    let mut env = setup_test_env();
+    let mut env = setup_test_env_private();
+    let home = env.dir().to_path_buf();
+    env.set_env("HOME", &home);
+    env.set_env("HISTFILE", home.join("history"));
     env.cfg_mut().host = "laptop-2".to_string();
 
     // Bare agent name without `@host` is rejected.
@@ -277,7 +280,11 @@ fn test_stage_remote_rejects_spoofed_host_and_ignores_caller_by() {
 #[test]
 fn test_stage_remote_run_needs_keys() {
     require_termd!();
-    let env = setup_test_env_private();
+    let mut env = setup_test_env_private();
+    let home = env.dir().to_path_buf();
+    env.set_env("HOME", &home);
+    env.set_env("HISTFILE", home.join("history"));
+    env.set_env("SHELL", "/bin/sh");
     let run = agent_bus::StageRequest {
         action: agent_bus::STAGE_STAGE.to_string(),
         ns: "default".to_string(),
@@ -316,6 +323,15 @@ fn test_stage_remote_run_needs_keys() {
     let resp = env.service.stage_remote(&run, Some(&caller)).unwrap();
     assert_eq!(resp.reason, "", "{resp:?}");
     assert!(resp.staged.is_some_and(|s| s.ran));
+
+    // What the running bus serves wins over the saved file.
+    env.service.set_remote_ops(vec!["stage".to_string()]);
+    let err = env
+        .service
+        .stage_remote(&run, Some(&caller))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("doesn't serve keys"), "{err}");
 }
 
 #[test]

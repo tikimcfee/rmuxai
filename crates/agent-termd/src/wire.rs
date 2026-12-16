@@ -708,16 +708,6 @@ pub(crate) fn with_read_conn<T>(
     with_read_conn_as(ns, false, ClientName::default_client(), f)
 }
 
-/// with_read_conn, dialing as [`dial_namespace_as`] does.
-#[allow(dead_code)]
-pub(crate) fn with_read_conn_for<T>(
-    ns: &str,
-    any: bool,
-    f: impl FnMut(&mut g3d::Client) -> Result<T>,
-) -> Result<T> {
-    with_read_conn_as(ns, any, ClientName::default_client(), f)
-}
-
 /// with_read_conn, dialing with an explicit `HELLO.client` name.
 pub(crate) fn with_read_conn_as<'a, T>(
     ns: &str,
@@ -747,15 +737,8 @@ pub(crate) fn ensure_daemon(ns: &str, daemon_bin: &str) -> Result<g3d::Client> {
     ensure_daemon_as(ns, daemon_bin, false, ClientName::default_client())
 }
 
-/// [`ensure_daemon`], allowing the reserved `"default"` namespace when `any`
-/// is `true` (used by [`crate::stage`] after verifying the
-/// target namespace is a display or agent namespace).
-#[allow(dead_code)]
-pub(crate) fn ensure_daemon_for(ns: &str, daemon_bin: &str, any: bool) -> Result<g3d::Client> {
-    ensure_daemon_as(ns, daemon_bin, any, ClientName::default_client())
-}
-
-/// [`ensure_daemon_for`] with an explicit `HELLO.client` name.
+/// [`ensure_daemon`] with an explicit `HELLO.client` name, allowing the
+/// reserved `"default"` namespace when `any` is `true`.
 pub(crate) fn ensure_daemon_as<'a>(
     ns: &str,
     daemon_bin: &str,

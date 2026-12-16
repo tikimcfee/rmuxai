@@ -144,6 +144,9 @@ pub struct AgentService {
     /// watcher. `None` falls back to `self.cfg`, keeping startup-fixed fields
     /// and existing `config_mut()` tests untouched.
     pub(crate) live_cfg: Arc<std::sync::RwLock<Option<Config>>>,
+    /// The ops this host's running bus serves to linked hosts (`--remote-ops`),
+    /// set by `agent bus run`; unset elsewhere.
+    pub(crate) remote_ops: std::sync::OnceLock<Vec<String>>,
     pub(crate) storage: Arc<Store>,
     pub(crate) tmux: Arc<dyn Ops>,
     /// Cached per-namespace `g3d-termd` clients for agents recorded in a
@@ -301,6 +304,7 @@ impl AgentService {
         AgentService {
             cfg,
             live_cfg: Arc::new(std::sync::RwLock::new(None)),
+            remote_ops: std::sync::OnceLock::new(),
             storage: store,
             tmux: mux_client,
             ns_ops: Mutex::new(HashMap::new()),
@@ -353,6 +357,12 @@ impl AgentService {
 
     /// The live-reloaded config for fields that take effect without restarting
     /// the bus (falls back to startup [`Self::config`] when no reload has run).
+    /// Records the ops the running bus serves to linked hosts, which
+    /// [`Self::serves_remote_op`] then answers from instead of saved settings.
+    pub fn set_remote_ops(&self, ops: Vec<String>) {
+        let _ = self.remote_ops.set(ops);
+    }
+
     pub fn live_config(&self) -> Config {
         if let Some(cfg) = self
             .live_cfg

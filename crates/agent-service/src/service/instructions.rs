@@ -57,7 +57,7 @@ Don't default to your own harness and model: each one sees a problem differently
 ## Fleet commands (`agent help <command>` for details)
 
 - `agent fleet [--host HOST] [--json] [--report]`: tree across hosts, stuck flags, focus, running jobs, stale handoffs, and friction.
-- `agent stage "<command>" [--host HOST] [--ns NS] [--id ID] [--cwd DIR]` (`--list`, `--close ID`): open a display terminal and stage a command for a person to press Enter.
+- `agent stage "<command>" [--run] [--host HOST] [--ns NS] [--id ID] [--cwd DIR]` (`--list`, `--close ID`): open a new terminal (namespace default unless --ns) and type a command for a person to run, or run it now with --run for people to watch. A command a permission check refused is staged without --run.
 - `agent run <script> [args...]` (`--list`, `--show ID`, `--promote FILE`): run heavy scripts in a memory-limited scope so OOM spares your terminal.
 - `agent restart NAME` (`--self`, `--handoff FILE`): restart an agent at its turn boundary with handoff preservation and fresh rules/CLI.
 

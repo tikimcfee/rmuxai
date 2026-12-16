@@ -5,9 +5,9 @@ types into an existing terminal: "agent keys --terminal" does that.
 
 Without --run, the command waits at the prompt for a person to press Enter: a
 command refused by a permission check must be staged this way. With --run,
-Enter is pressed once the typed command shows on screen; stage doesn't wait
-for the command, and if the text never shows it exits non-zero, not run.
-Heavy jobs belong in "agent run" (a memory-limited scope).
+the terminal starts by running it in the user's login shell (as if typed
+there), then stays at that shell's prompt; stage doesn't wait for it. Heavy
+jobs belong in "agent run" (a memory-limited scope).
 
 The command is one line of at most 4096 characters: no control, bidi or
 zero-width characters (a person approves what they see). New terminals start
