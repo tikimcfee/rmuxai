@@ -71,7 +71,7 @@ pub struct Globals {
         long = "termd-ns",
         value_name = "string",
         default_value = "",
-        help = "g3d-termd namespace (default: agents; never default or wall)"
+        help = "g3d-termd namespace (default: agents; never default)"
     )]
     pub termd_ns: String,
 }

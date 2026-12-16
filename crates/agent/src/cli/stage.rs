@@ -1,6 +1,6 @@
-//! `agent stage`: open a new terminal on a display and type a command into it,
-//! for a person to run or (`--run`) run now (`crates/agent-termd/src/stage.rs`,
-//! `OP_STAGE`).
+//! `agent stage`: open a new terminal in a namespace and type a command into it
+//! for a person to run, or (`--run`) start it running the command
+//! (`crates/agent-termd/src/stage.rs`, `OP_STAGE`).
 
 use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -502,7 +502,7 @@ mod tests {
         let err = format!("{:#}", res.unwrap_err());
         assert!(err.contains("already exists"), "{err}");
 
-        // `--list --json` reports the staged terminal and displays.
+        // `--list --json` reports the staged terminal.
         let (out, res) = env.run(&["stage", "--list", "--host", "h1", "--json"]);
         res.unwrap();
         let v: serde_json::Value = serde_json::from_str(&out).unwrap();

@@ -72,7 +72,7 @@ below them in this list:
 | `crates/agent-discovery` | `agent sessions` (`dirs.rs`, `index.rs`, `sessions.rs`, `resolve.rs`, `continue.rs`, `claude.rs`, `agy.rs`, `kimi.rs`, `lock_*.rs`): harness transcript directories, head/tail metadata scan, workgroup join, `continue` session picker, and `reconcile_native` / `resolve`. |
 | `crates/agent-transcript` | Readers for Claude Code, agy, and Kimi Code session transcripts (`claude.rs`, `claude_rewind.rs`, `agy.rs`, `kimi.rs`, `meta.rs`, `tools.rs`, `final.rs`, `transcript.rs`) into one event stream (`events.rs`, [`docs/EVENTS.md`](EVENTS.md)), and the resumable count of a transcript's token usage (`usage.rs`). |
 | `crates/agent-claudereg` | Reads Claude Code's session registry (`~/.claude/sessions/<pid>.json`; `registry.rs`), proves each entry against running processes (`proof.rs`, `proof_*.rs`), places terminal panes (`running.rs`), and follows `continued-in` chains (`continued.rs`). |
-| `crates/agent-termd` | `Ops` and `Client` (`ops.rs`, `client.rs`, `wire.rs`, `chord.rs`, `paths.rs`, `grid.rs`) over `g3d-termd`'s Unix socket protocol (v1.5), built on the `g3d` and `g3d-wire` crates, in a dedicated namespace (`agents` by default, refusing `default`), plus display discovery and staged display terminals (`stage.rs`); `testing.rs` isolates tests in private socket dirs. |
+| `crates/agent-termd` | `Ops` and `Client` (`ops.rs`, `client.rs`, `wire.rs`, `chord.rs`, `paths.rs`, `grid.rs`) over `g3d-termd`'s Unix socket protocol (v1.5), built on the `g3d` and `g3d-wire` crates, in a dedicated namespace (`agents` by default, refusing `default`), plus terminals opened by `agent stage` (`stage.rs`); `testing.rs` isolates tests in private socket dirs. |
 | `crates/agent-store` | `Store` over bundled SQLite (`rusqlite`): schema, column migrations, transactions, and queries (`sqlite.rs`, `tree.rs`, `models.rs`, `commands.rs`, `task_items.rs`, `task_outbox.rs`, `store_seq.rs`, `session_reports.rs`, `host_rename.rs`, `jobs.rs`, `host_state.rs`, `manage.rs`, `gotime.rs`, `gojson.rs`). |
 | `crates/agent-base` | Shared bottom layer: `config` (`Config`, defaults, paths, namespace rules), `types` (`Status`, `EndReason`, `STATUSES`, `END_REASONS`, `HookReport`, `PermissionResponse`, `resumable`), `macos` (`Info.plist` detection and disclaimed spawn), `await_` (condition polling), `util` (shell quoting/splitting, ANSI stripping/sanitizing, `terminal_lines`, `similar`, `read_proc_tree`, `proc_ancestors`, `proc_args`, `write_file_atomic`), and `gostd` (path cleaning, OS error wording, `%q` quoting, duration formatting). |
 | `crates/agent-buildinfo` | Leaf crate (`build.rs` + `lib.rs`) recording git revision, dirty flag, commit time, `rustc` version, and platform; depended on only by `crates/agent` so a commit or index change does not recompile the shared library crates or `agent-busd`. |
@@ -82,8 +82,7 @@ below them in this list:
 Each agent runs in a `g3d-termd` terminal named `agent-<name>`
 (`Config::session_prefix`) inside a dedicated daemon namespace (`agents` by
 default, configured via `--termd-ns` or `RMUXAI_TERMD_NS`, and refusing
-`default` and `wall` so agent sessions never share a daemon with interactive or
-wall terminals). `g3d-termd` gives:
+`default` so agent sessions never share a daemon with interactive terminals). `g3d-termd` gives:
 
 1. **Process isolation.** An agent can crash without taking others down, and
    `kill` terminates the terminal's entire process tree.
@@ -2534,7 +2533,7 @@ to the status readers that read the input line's dim text (`capture_styled`).
 | `fleet` | `FleetRequest` (`report`) → `FleetHost` (agent tree, flags, focus, running jobs, stale handoffs, friction, optional 7d `--report`) | `fleet`, `focus --host H` | yes |
 | `manage` | `agent_manage::Request` (`sessions`, `history`, `untracked`, `stale_days`, `usage_budget_ms`, `only`, `departed`, `fresh`) → `agent_manage::HostView` | `control.sock` (`view`) | yes |
 | `roster` | `RosterRequest` → `RosterView` | `roster`, `spawn --pick` | yes |
-| `stage` | `StageRequest` (`action`: `list`/`stage`/`close`, `ns`, `id`, `text`, `cwd`, `from`) → `StageResponse` (`host`, `active_ns`, `displays`, `terminals`, `staged`, `closed`, `reason`, `error`) | `stage [--list\|--close] [--host H]` | yes |
+| `stage` | `StageRequest` (`action`: `list`/`stage`/`close`, `ns`, `id`, `text`, `run`, `cwd`, `from`) → `StageResponse` (`host`, `terminals`, `staged` with `ran`, `closed`, `reason`, `error`); `run` also needs `keys` served | `stage [--run\|--list\|--close] [--host H]` | yes |
 | `index` | the index's own JSON, `agent_index::remote::Ask` → `Answer` (cut to `MAX_INDEX_REPLY` = 512 KB) | `index search`/`show`/`tree`/`related` | yes |
 | `tasks` | `TaskRequest` (`schema: 3`, `action`) → `TaskResponse` (tasks, reports/friction, outbox apply, artifacts, installs) | `task`, `friction` | yes |
 | `practice` | `PracticeRequest` (`status` / snapshot pull) → `PracticeResponse` | `practice sync`/`status` | yes |

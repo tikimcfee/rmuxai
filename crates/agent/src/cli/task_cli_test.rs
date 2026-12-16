@@ -4883,16 +4883,14 @@ fn test_cli_double_dash_and_flag_equals_protect_free_text() {
     assert_eq!(shown_task["id"], tid);
 
     // `agent stage -- <line>` accepts `--` before a single-line command containing flags:
-    // the line is typed as text (or, without a termd here, fails on that, not on flags).
+    // the line is typed as text, flags and all, or (with no private termd on this thread)
+    // the stage fails reaching termd, never on parsing.
     let line = "agent task note --json -- hub-t1 --resolution=fixed";
     match run_cli(&env, &["stage", "--", line], Some(true), None) {
         Ok(out) => assert!(out.contains(line), "{out}"),
         Err(e) => {
             let msg = format!("{e:#}");
-            assert!(
-                !msg.contains("unknown flag") && !msg.contains("unexpected argument"),
-                "stage -- must parse staged line as positional, not flags: {msg}"
-            );
+            assert!(msg.contains("private socket directory"), "{msg}");
         }
     }
 }

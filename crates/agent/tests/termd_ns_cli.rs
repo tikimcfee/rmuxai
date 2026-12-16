@@ -1050,7 +1050,7 @@ fn e2e_legacy_empty_namespace_row_resolves_to_agents_under_caller_override() {
 
 // 5. B2 regression: when a host runs `--non-agent-namespaces off`, remote
 //    `attach` to a stored non-default `--termd-ns` agent still succeeds, while
-//    `default`, `wall`, and unrecorded non-agent namespaces remain refused.
+//    `default` and unrecorded non-agent namespaces remain refused.
 #[test]
 fn e2e_non_agent_namespaces_off_allows_stored_agent_ns_and_refuses_default_wall() {
     require_termd!();
@@ -1110,7 +1110,7 @@ fn e2e_non_agent_namespaces_off_allows_stored_agent_ns_and_refuses_default_wall(
         exit.output
     );
 
-    // Reserved namespaces (`default`, `wall`) and unrecorded non-agent
+    // The reserved `default` namespace and unrecorded non-agent
     // namespaces remain unconditionally refused over stream.sock.
     dial_stream_sock_expect_refused(&laptop, "hub", "termd/default");
     dial_stream_sock_expect_refused(&laptop, "hub", "termd/wall");

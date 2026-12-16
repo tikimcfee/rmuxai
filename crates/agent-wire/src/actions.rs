@@ -17,7 +17,7 @@ pub const OP_RESUME: &str = "resume";
 pub const OP_FLEET: &str = "fleet";
 /// The manager's view of a host (`OP_MANAGE` / `control.sock` `view`): read-only.
 pub const OP_MANAGE: &str = "manage";
-/// Staging a command for a person in a display terminal (`agent stage`).
+/// Opening a terminal with a command typed in, or run (`agent stage`).
 pub const OP_STAGE: &str = "stage";
 /// Fleet task and report store (`docs/TASKS.md`): served only by hosts with
 /// the task store role enabled (which also advertise `rmux/<host>/serves/tasks`).

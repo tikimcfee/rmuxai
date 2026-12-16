@@ -56,7 +56,7 @@ down, not linked, or doesn't serve that op.
 `agent keys --terminal T [--ns NS] [--host H] "text" [--no-enter] [--json]`
 types into any `g3d-termd` terminal by its id, an agent's or not, on this
 host or (`--host`) another: in namespace `NS` (default: the one that host
-runs its agents in; `wall` and `default` go too). It attaches as a writer
+runs its agents in; `default` goes too). It attaches as a writer
 (termd's `attach` role, never `own`) and presses Enter after the text
 unless `--no-enter`. It prints that it typed, or says why not and exits 1;
 `--json` prints `{"typed":true}` or `{"typed":false,"reason":...,"error":...}`,
