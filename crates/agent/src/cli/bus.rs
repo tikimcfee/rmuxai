@@ -1023,12 +1023,16 @@ pub fn serve_bus_with_log(
         ctx.share()?,
         super::bus_gone::stderr_log(),
     );
+    let serves_stream = args.remote_ops.iter().any(|o| o == agent_bus::OP_STREAM);
     let handler = Arc::new(
         super::remote_ops::bus_handler_with_restart_version_and_ns(
             ctx,
             Some(Arc::clone(&restart_ctrl)),
             Some(Arc::clone(&host_ver)),
-            Some(serve_non_agent_namespaces),
+            Some(super::manage::StreamServing {
+                stream: serves_stream,
+                non_agent_namespaces: serve_non_agent_namespaces,
+            }),
         )?,
     );
     let served_ops: Vec<&str> = agent_bus::ALL_OPS
@@ -1072,7 +1076,7 @@ pub fn serve_bus_with_log(
         own_host: host.clone(),
         bus_dir: std::path::PathBuf::from(cfg.bus_dir()),
         connect: ctx.bus_connector(),
-        serve_target: args.remote_ops.iter().any(|o| o == agent_bus::OP_STREAM),
+        serve_target: serves_stream,
         resolver: Some(stream_resolver),
         open_timeout: super::bus_stream::DEFAULT_STREAM_OPEN_TIMEOUT,
     };

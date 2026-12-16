@@ -507,14 +507,39 @@ pub(crate) fn local_host_with_version(
     local_host_with_version_and_ns(ctx, req, version_stamp, None)
 }
 
-/// Same as [`local_host_with_version`], accepting the running bus's explicit
-/// `--non-agent-namespaces` setting (`None` falls back to `bus/settings.json`,
-/// defaulting to `true`).
+/// What a host's bus serves over `stream.sock`, which bounds
+/// `HostView.termd_namespaces`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamServing {
+    /// `stream` is in `--remote-ops`.
+    pub stream: bool,
+    /// `--non-agent-namespaces`.
+    pub non_agent_namespaces: bool,
+}
+
+impl StreamServing {
+    /// What a bus started with `saved` serves; with nothing saved, the defaults.
+    pub fn from_settings(saved: Option<&super::bus_identity::BusSettings>) -> Self {
+        match saved {
+            Some(s) => Self {
+                stream: s.remote_ops.iter().any(|o| o == agent_bus::OP_STREAM),
+                non_agent_namespaces: s.effective_non_agent_namespaces(),
+            },
+            None => Self {
+                stream: agent_bus::DEFAULT_REMOTE_OPS.contains(&agent_bus::OP_STREAM),
+                non_agent_namespaces: true,
+            },
+        }
+    }
+}
+
+/// Same as [`local_host_with_version`], given what the running bus serves
+/// (`None` reads it from `bus/settings.json`).
 pub(crate) fn local_host_with_version_and_ns(
     ctx: &Ctx,
     req: &Request,
     version_stamp: Option<(String, u64)>,
-    serve_non_agent_namespaces: Option<bool>,
+    serving: Option<StreamServing>,
 ) -> anyhow::Result<HostView> {
     let svc = ctx.service()?;
     let store = ctx.store()?;
@@ -538,11 +563,8 @@ pub(crate) fn local_host_with_version_and_ns(
     let is_explicit_leaf = saved_bus_settings
         .as_ref()
         .is_some_and(|saved| !saved.effective_task_store());
-    let effective_non_agent_ns = serve_non_agent_namespaces.unwrap_or_else(|| {
-        saved_bus_settings
-            .as_ref()
-            .is_none_or(|saved| saved.effective_non_agent_namespaces())
-    });
+    let serving =
+        serving.unwrap_or_else(|| StreamServing::from_settings(saved_bus_settings.as_ref()));
     let snap = build_host_snapshot(
         svc,
         store,
@@ -621,7 +643,7 @@ pub(crate) fn local_host_with_version_and_ns(
     };
     let mut hv = snap.into_host_view(slices, sessions, omitted, usage_pending, data, llm);
     if wants_agents {
-        hv.termd_namespaces = collect_served_termd_namespaces(svc, effective_non_agent_ns);
+        hv.termd_namespaces = collect_served_termd_namespaces(svc, serving);
     }
     if wants_roster {
         hv.roster = match build_local_roster_view(ctx) {
@@ -635,19 +657,23 @@ pub(crate) fn local_host_with_version_and_ns(
     Ok(hv)
 }
 
-/// Filters live `g3d-termd` namespaces by this host's `--non-agent-namespaces`
-/// policy, matching [`super::bus_stream::BusServiceResolver`]'s exact gate.
+/// Filters live `g3d-termd` namespaces to those this host serves over
+/// `stream.sock`, matching [`super::bus_stream::BusServiceResolver`]'s exact gate.
 ///
-/// When `serve_non_agent_namespaces` is `true`, every validated namespace is
-/// kept; when `false`, only namespaces accepted by
+/// Empty when the bus doesn't serve `stream`. Otherwise, with
+/// `non_agent_namespaces` every validated namespace is kept; without it, only
+/// namespaces accepted by
 /// [`agent_service::AgentService::is_allowed_agent_namespace`] are kept.
 /// Returns a sorted, deduplicated list.
 pub(crate) fn filter_served_termd_namespaces(
     svc: &agent_service::AgentService,
-    serve_non_agent_namespaces: bool,
+    serving: StreamServing,
     live_namespaces: impl IntoIterator<Item = String>,
 ) -> Vec<String> {
     let mut out = BTreeSet::new();
+    if !serving.stream {
+        return Vec::new();
+    }
     for ns in live_namespaces {
         if ns.is_empty() || ns == "." || ns == ".." {
             continue;
@@ -655,7 +681,7 @@ pub(crate) fn filter_served_termd_namespaces(
         if agent_base::config::validate_termd_name("termd namespace", &ns).is_err() {
             continue;
         }
-        if !serve_non_agent_namespaces && !svc.is_allowed_agent_namespace(&ns) {
+        if !serving.non_agent_namespaces && !svc.is_allowed_agent_namespace(&ns) {
             continue;
         }
         out.insert(ns);
@@ -665,9 +691,9 @@ pub(crate) fn filter_served_termd_namespaces(
 
 fn collect_served_termd_namespaces(
     svc: &agent_service::AgentService,
-    serve_non_agent_namespaces: bool,
+    serving: StreamServing,
 ) -> Vec<String> {
-    if agent_termd::check_test_server().is_err() {
+    if !serving.stream || agent_termd::check_test_server().is_err() {
         return Vec::new();
     }
     let live = match agent_termd::running_termd_namespaces() {
@@ -677,7 +703,7 @@ fn collect_served_termd_namespaces(
             return Vec::new();
         }
     };
-    filter_served_termd_namespaces(svc, serve_non_agent_namespaces, live)
+    filter_served_termd_namespaces(svc, serving, live)
 }
 
 /// Builds `HostView.roster` for this host (`Slice::Roster`), combining

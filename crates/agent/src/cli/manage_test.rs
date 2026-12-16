@@ -1691,6 +1691,19 @@ fn test_manage_view_hosts_filter_contacts_only_named_hosts() {
     );
 }
 
+const ALL: super::StreamServing = super::StreamServing {
+    stream: true,
+    non_agent_namespaces: true,
+};
+const AGENTS_ONLY: super::StreamServing = super::StreamServing {
+    stream: true,
+    non_agent_namespaces: false,
+};
+const NO_STREAM: super::StreamServing = super::StreamServing {
+    stream: false,
+    non_agent_namespaces: true,
+};
+
 #[test]
 fn filter_served_termd_namespaces_matches_non_agent_policy() {
     let env = TestEnv::new();
@@ -1707,13 +1720,16 @@ fn filter_served_termd_namespaces_matches_non_agent_policy() {
 
     // `--non-agent-namespaces on` (default): advertise all validated namespaces, sorted & deduped.
     assert_eq!(
-        super::filter_served_termd_namespaces(svc, true, candidates.clone()),
+        super::filter_served_termd_namespaces(svc, ALL, candidates.clone()),
         vec!["agents", "default", "rs-stage", "scratch", "team-b", "wall"]
     );
 
+    // `stream` left out of `--remote-ops`: nothing is served, so nothing is advertised.
+    assert!(super::filter_served_termd_namespaces(svc, NO_STREAM, candidates.clone()).is_empty());
+
     // `--non-agent-namespaces off`: advertise ONLY allowed agent namespaces (configured primary + stored agents).
     assert_eq!(
-        super::filter_served_termd_namespaces(svc, false, candidates.clone()),
+        super::filter_served_termd_namespaces(svc, AGENTS_ONLY, candidates.clone()),
         vec!["agents"]
     );
 
@@ -1731,14 +1747,14 @@ fn filter_served_termd_namespaces_matches_non_agent_policy() {
         })
         .unwrap();
     assert_eq!(
-        super::filter_served_termd_namespaces(svc, false, candidates.clone()),
+        super::filter_served_termd_namespaces(svc, AGENTS_ONLY, candidates.clone()),
         vec!["agents", "team-b"]
     );
 
     // Deleting that agent revokes `team-b` immediately.
     env.ctx.store().unwrap().delete_agent("worker-b").unwrap();
     assert_eq!(
-        super::filter_served_termd_namespaces(svc, false, candidates),
+        super::filter_served_termd_namespaces(svc, AGENTS_ONLY, candidates),
         vec!["agents"]
     );
 }
@@ -1776,7 +1792,8 @@ fn local_host_populates_termd_namespaces_respecting_non_agent_flag_and_settings(
 
     // Explicit `Some(false)` (live `agent bus run --non-agent-namespaces off`): agent namespaces only.
     let hv_off =
-        super::local_host_with_version_and_ns(&env.ctx, &agents_req, None, Some(false)).unwrap();
+        super::local_host_with_version_and_ns(&env.ctx, &agents_req, None, Some(AGENTS_ONLY))
+            .unwrap();
     assert_eq!(hv_off.termd_namespaces, vec![agent_ns.clone()]);
 
     // Adding a stored agent in `team-b` exposes `team-b` even with `--non-agent-namespaces off`.
@@ -1793,7 +1810,8 @@ fn local_host_populates_termd_namespaces_respecting_non_agent_flag_and_settings(
         })
         .unwrap();
     let hv_off_with_agent =
-        super::local_host_with_version_and_ns(&env.ctx, &agents_req, None, Some(false)).unwrap();
+        super::local_host_with_version_and_ns(&env.ctx, &agents_req, None, Some(AGENTS_ONLY))
+            .unwrap();
     assert_eq!(hv_off_with_agent.termd_namespaces, agent_plus_team);
 
     // Saved `bus/settings.json` with `non_agent_namespaces: Some(false)` governs `None` fallback,
@@ -1816,8 +1834,32 @@ fn local_host_populates_termd_namespaces_respecting_non_agent_flag_and_settings(
         super::local_host_with_version_and_ns(&env.ctx, &agents_req, None, None).unwrap();
     assert_eq!(hv_from_settings.termd_namespaces, agent_plus_team);
     let hv_override_on =
-        super::local_host_with_version_and_ns(&env.ctx, &agents_req, None, Some(true)).unwrap();
+        super::local_host_with_version_and_ns(&env.ctx, &agents_req, None, Some(ALL)).unwrap();
     assert_eq!(hv_override_on.termd_namespaces, all_ns);
+
+    // A live bus without `stream` in `--remote-ops` advertises nothing, and so does the saved
+    // settings fallback of a bus started that way.
+    let hv_no_stream =
+        super::local_host_with_version_and_ns(&env.ctx, &agents_req, None, Some(NO_STREAM))
+            .unwrap();
+    assert!(hv_no_stream.termd_namespaces.is_empty());
+    crate::cli::bus_identity::save_bus_settings(
+        &env.ctx,
+        &crate::cli::bus_identity::BusSettings {
+            listen: String::new(),
+            remote_ops: agent_bus::DEFAULT_REMOTE_OPS
+                .iter()
+                .filter(|op| **op != agent_bus::OP_STREAM)
+                .map(|s| s.to_string())
+                .collect(),
+            task_store: None,
+            non_agent_namespaces: Some(true),
+        },
+    )
+    .unwrap();
+    let hv_saved_no_stream =
+        super::local_host_with_version_and_ns(&env.ctx, &agents_req, None, None).unwrap();
+    assert!(hv_saved_no_stream.termd_namespaces.is_empty());
 
     // Non-Agents slice omits `termd_namespaces`.
     let friction_req = agent_manage::Request {
@@ -1825,6 +1867,6 @@ fn local_host_populates_termd_namespaces_respecting_non_agent_flag_and_settings(
         ..Default::default()
     };
     let hv_friction =
-        super::local_host_with_version_and_ns(&env.ctx, &friction_req, None, Some(true)).unwrap();
+        super::local_host_with_version_and_ns(&env.ctx, &friction_req, None, Some(ALL)).unwrap();
     assert!(hv_friction.termd_namespaces.is_empty());
 }

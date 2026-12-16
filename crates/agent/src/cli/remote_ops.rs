@@ -11,6 +11,7 @@ use agent_bus::{
 use agent_service::{AgentService, RpcExtras, RpcHandler};
 
 use super::bus_restart::RestartController;
+use super::manage::StreamServing;
 use super::remote::{call_remote, is_no_responders};
 use super::root::{Ctx, CtxShare, SharedBuf};
 
@@ -40,22 +41,16 @@ pub fn bus_handler_with_restart_and_version(
     bus_handler_with_restart_version_and_ns(ctx, restart, host_ver, None)
 }
 
-/// [`bus_handler_with_restart_and_version`] also wiring this bus's live
-/// `--non-agent-namespaces` setting so `HostView.termd_namespaces` matches
+/// [`bus_handler_with_restart_and_version`] also wiring what this bus serves
+/// over `stream.sock`, so `HostView.termd_namespaces` matches
 /// [`super::bus_stream::BusServiceResolver`]'s exact gate.
 pub fn bus_handler_with_restart_version_and_ns(
     ctx: &Ctx,
     restart: Option<Arc<RestartController>>,
     host_ver: Option<Arc<agent_bus::HostVersionState>>,
-    serve_non_agent_namespaces: Option<bool>,
+    serving: Option<StreamServing>,
 ) -> anyhow::Result<RpcHandler> {
-    bus_handler_with_opts(
-        ctx,
-        Arc::clone(ctx.service()?),
-        restart,
-        host_ver,
-        serve_non_agent_namespaces,
-    )
+    bus_handler_with_opts(ctx, Arc::clone(ctx.service()?), restart, host_ver, serving)
 }
 
 /// bus_handler serving svc's ops (tests: a service with a config of its
@@ -69,7 +64,7 @@ fn bus_handler_with_opts(
     svc: Arc<AgentService>,
     restart_ctrl: Option<Arc<RestartController>>,
     host_ver: Option<Arc<agent_bus::HostVersionState>>,
-    serve_non_agent_namespaces: Option<bool>,
+    serving: Option<StreamServing>,
 ) -> anyhow::Result<RpcHandler> {
     let share = ctx.share()?;
     let logs_share = share.clone();
@@ -117,12 +112,7 @@ fn bus_handler_with_opts(
                 // stamped version is never newer than the snapshot contents.
                 let stamp = manage_ver.as_ref().map(|v| v.snapshot());
                 let qctx = manage_share.quiet_ctx();
-                super::manage::local_host_with_version_and_ns(
-                    &qctx,
-                    &req,
-                    stamp,
-                    serve_non_agent_namespaces,
-                )
+                super::manage::local_host_with_version_and_ns(&qctx, &req, stamp, serving)
             })),
             manage_cache_pre: Some(Box::new(move |req| {
                 super::manage::manage_cache_pre(&manage_data_dir, req)
