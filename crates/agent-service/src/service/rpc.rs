@@ -12,15 +12,15 @@ use agent_base::gostd::{filepath, strconv};
 use agent_bus::{
     CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, Context,
     DEFAULT_READ_FILE_BYTES, DeliverResponse, FileWatch, FleetHost, FleetRequest, Handler,
-    KeysRequest, KeysResponse, LogsRequest, LogsResponse, MAX_READ_FILE_BYTES, MAX_STATE_REPLY,
-    OP_CLEANUP, OP_FLEET, OP_LOGS, OP_RESTART, OP_RESUME, OP_REVIVE, OP_TRANSCRIPT,
-    RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY, RESPONSE_TEXT, ReadFileRequest,
-    ReadFileResponse, RespondRequest, RespondResponse, RestartRequest, RestartResponse,
-    ResumeRequest, ResumeResponse, ReviveRequest, ReviveResponse, STAGE_CLOSE, STAGE_LIST,
-    STAGE_STAGE, SendRequest, SendResponse, SpawnRequest, SpawnResponse, SpawnTaskStatus,
-    StageRequest, StageResponse, StagedInfo, StagedTerminalInfo, StateEntryInfo, StateRequest,
-    StateResponse, StatusRequest, StatusResponse, TaskArtifactKind, TaskReply, TaskRequest,
-    TranscriptRequest, TranscriptResponse, parse_agent_ref, validate_task_id,
+    KeysRequest, KeysResponse, LogsRequest, LogsResponse, MAX_READ_FILE_BYTES,
+    MAX_READ_FILE_PATH_BYTES, MAX_STATE_REPLY, OP_CLEANUP, OP_FLEET, OP_LOGS, OP_RESTART,
+    OP_RESUME, OP_REVIVE, OP_TRANSCRIPT, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY,
+    RESPONSE_TEXT, ReadFileRequest, ReadFileResponse, RespondRequest, RespondResponse,
+    RestartRequest, RestartResponse, ResumeRequest, ResumeResponse, ReviveRequest, ReviveResponse,
+    STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, SendRequest, SendResponse, SpawnRequest, SpawnResponse,
+    SpawnTaskStatus, StageRequest, StageResponse, StagedInfo, StagedTerminalInfo, StateEntryInfo,
+    StateRequest, StateResponse, StatusRequest, StatusResponse, TaskArtifactKind, TaskReply,
+    TaskRequest, TranscriptRequest, TranscriptResponse, parse_agent_ref, validate_task_id,
 };
 use agent_store::Agent;
 
@@ -58,26 +58,48 @@ pub fn expand_tilde_cwd(cwd: &str) -> Result<String> {
 }
 
 /// Reads a bounded regular file on this host for `OP_READ_FILE`.
-///
-/// Opens with `O_NONBLOCK | O_NOCTTY` on Unix and checks `fstat` on the opened
-/// descriptor (zero TOCTOU) so FIFOs, sockets, directories, and device nodes
-/// are rejected without blocking. Files larger than the effective byte cap
-/// return a structured `too_large: true` response with their disk size and the
-/// wire ceiling (`MAX_READ_FILE_BYTES`) instead of allocating or failing.
 pub fn read_regular_file(req: ReadFileRequest) -> Result<ReadFileResponse> {
+    read_regular_file_ctx(&Context::background(), req)
+}
+
+/// Reads a bounded regular file on this host for `OP_READ_FILE`, honoring
+/// cancellation on `ctx`.
+///
+/// Pre-stats the target path before opening (avoiding FIFO/device open side
+/// effects), then opens with `O_NONBLOCK | O_NOCTTY` on Unix and re-verifies
+/// `fstat` on the opened descriptor (zero TOCTOU). Files larger than the
+/// effective byte cap return a structured `too_large: true` response with disk
+/// `size` and `ceiling_bytes` (`MAX_READ_FILE_BYTES`) without allocating past
+/// the cap.
+pub fn read_regular_file_ctx(ctx: &Context, req: ReadFileRequest) -> Result<ReadFileResponse> {
+    if let Some(err) = ctx.err() {
+        return Err(err.into());
+    }
     if req.path.is_empty() {
         bail!("read_file: path is empty");
+    }
+    if req.path.len() > MAX_READ_FILE_PATH_BYTES {
+        bail!("read_file: path exceeds {} bytes", MAX_READ_FILE_PATH_BYTES);
     }
     if req.path.as_bytes().contains(&0) {
         bail!("read_file: path contains a NUL byte");
     }
-    if !req.path.starts_with('/') && !req.path.starts_with("~/") {
+    let resolved = if let Some(rest) = req.path.strip_prefix("~/") {
+        let home = user_home_dir().map_err(|e| {
+            anyhow!("read_file: cannot expand \"~/...\": no home directory found: {e:#}")
+        })?;
+        std::path::PathBuf::from(home)
+            .join(rest)
+            .to_string_lossy()
+            .into_owned()
+    } else if req.path.starts_with('/') {
+        req.path
+    } else {
         bail!(
             "read_file: path {} must be an absolute path or start with \"~/\"",
             strconv::quote(&req.path)
         );
-    }
-    let resolved = expand_tilde_cwd(&req.path)?;
+    };
     if !std::path::Path::new(&resolved).is_absolute() {
         bail!(
             "read_file: resolved path {} is not absolute",
@@ -90,6 +112,17 @@ pub fn read_regular_file(req: ReadFileRequest) -> Result<ReadFileResponse> {
         req.max_bytes.min(MAX_READ_FILE_BYTES)
     };
 
+    // Pre-stat before open so FIFOs with waiting writers or device nodes never
+    // experience open() side effects; post-open fstat below still closes TOCTOU.
+    let pre = std::fs::metadata(&resolved)
+        .with_context(|| format!("read_file: stat {}", strconv::quote(&resolved)))?;
+    if !pre.is_file() {
+        bail!(
+            "read_file: {} is not a regular file",
+            strconv::quote(&resolved)
+        );
+    }
+
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -97,7 +130,7 @@ pub fn read_regular_file(req: ReadFileRequest) -> Result<ReadFileResponse> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
     }
-    let file = opts
+    let mut file = opts
         .open(&resolved)
         .with_context(|| format!("read_file: open {}", strconv::quote(&resolved)))?;
     let meta = file
@@ -120,19 +153,49 @@ pub fn read_regular_file(req: ReadFileRequest) -> Result<ReadFileResponse> {
             content_base64: String::new(),
         });
     }
-    let mut buf = Vec::with_capacity(reported_size.min(effective_max) as usize);
-    file.take(effective_max + 1)
-        .read_to_end(&mut buf)
-        .with_context(|| format!("read_file: read {}", strconv::quote(&resolved)))?;
-    if buf.len() as u64 > effective_max {
-        return Ok(ReadFileResponse {
-            path: resolved,
-            size: reported_size.max(buf.len() as u64),
-            max_bytes: effective_max,
-            ceiling_bytes: MAX_READ_FILE_BYTES,
-            too_large: true,
-            content_base64: String::new(),
-        });
+
+    // Read in bounded 64 KiB chunks into an exact-capped Vec so `buf` never
+    // doubles past `effective_max`, probing any overflow byte into a small
+    // stack buffer while checking `ctx` cancellation between chunks.
+    const CHUNK: usize = 64 * 1024;
+    let max_usize = effective_max as usize;
+    let mut buf = Vec::with_capacity((reported_size.min(effective_max)) as usize);
+    let mut scratch = [0u8; CHUNK];
+    loop {
+        if let Some(err) = ctx.err() {
+            return Err(err.into());
+        }
+        let rem = max_usize - buf.len();
+        let to_read = if rem == 0 { 1 } else { rem.min(CHUNK) };
+        let n = match file.read(&mut scratch[..to_read]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(anyhow::Error::new(e)
+                    .context(format!("read_file: read {}", strconv::quote(&resolved))));
+            }
+        };
+        if rem == 0 {
+            // File grew past `effective_max` (or is a 0-st_size pseudo-file > cap).
+            let cur_size = file
+                .metadata()
+                .map(|m| m.len())
+                .unwrap_or(reported_size)
+                .max(effective_max + n as u64);
+            return Ok(ReadFileResponse {
+                path: resolved,
+                size: cur_size,
+                max_bytes: effective_max,
+                ceiling_bytes: MAX_READ_FILE_BYTES,
+                too_large: true,
+                content_base64: String::new(),
+            });
+        }
+        buf.extend_from_slice(&scratch[..n]);
+    }
+    if let Some(err) = ctx.err() {
+        return Err(err.into());
     }
     Ok(ReadFileResponse {
         path: resolved,
@@ -257,8 +320,8 @@ impl Handler for RpcHandler {
         transcript(ctx, req).map_err(remote_err)
     }
 
-    fn read_file(&self, _ctx: &Context, req: ReadFileRequest) -> Result<ReadFileResponse> {
-        read_regular_file(req).map_err(remote_err)
+    fn read_file(&self, ctx: &Context, req: ReadFileRequest) -> Result<ReadFileResponse> {
+        read_regular_file_ctx(ctx, req).map_err(remote_err)
     }
 
     fn resume(&self, ctx: &Context, req: ResumeRequest) -> Result<ResumeResponse> {

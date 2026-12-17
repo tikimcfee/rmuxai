@@ -32,10 +32,10 @@ pub use actions::{
     StageResponse, StagedInfo, StagedTerminalInfo,
 };
 pub use control::{
-    CAP_ROSTER, CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS, CONTROL_EV_BUS,
-    CONTROL_EV_CLOSING, ControlClosingEvent, ControlEvent, ControlHelloData, ControlHostResult,
-    ControlLine, ControlOp, ControlRequest, ControlResponse, LineKind, classify_line,
-    classify_line_bytes, parse_control_line, parse_control_line_bytes,
+    CAP_READ_FILE, CAP_ROSTER, CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS,
+    CONTROL_EV_BUS, CONTROL_EV_CLOSING, ControlClosingEvent, ControlEvent, ControlHelloData,
+    ControlHostResult, ControlLine, ControlOp, ControlRequest, ControlResponse, LineKind,
+    classify_line, classify_line_bytes, parse_control_line, parse_control_line_bytes,
 };
 pub use events::{
     AGENT_CHANGE_REASON_CLEANUP, AGENT_CHANGE_REASON_FAILED_SPAWN, AGENT_CHANGE_REASON_REPLACED,
@@ -1093,6 +1093,19 @@ mod tests {
             ..Default::default()
         };
         assert!(bad_b64.decode_content().is_err());
+
+        // `too_large: true` fails fast rather than returning an empty Vec.
+        assert!(big.decode_content().is_err());
+
+        // Oversized base64 (exact ceiling + 1 byte) is rejected before and after decode.
+        let over_one = ReadFileResponse {
+            content_base64: ReadFileResponse::encode_content(&vec![
+                b'x';
+                MAX_READ_FILE_BYTES as usize + 1
+            ]),
+            ..Default::default()
+        };
+        assert!(over_one.decode_content().is_err());
     }
 
     #[test]

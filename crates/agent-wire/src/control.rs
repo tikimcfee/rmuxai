@@ -174,6 +174,10 @@ pub const CONTROL_EV_BUS: &str = "bus";
 /// supports opt-in `Slice::Roster` reads and the person-only `OP_SPAWN` op.
 pub const CAP_ROSTER: &str = "roster";
 
+/// Capability advertised in [`ControlHelloData::capabilities`] when this host
+/// supports bounded regular-file reads via `OP_READ_FILE`.
+pub const CAP_READ_FILE: &str = "read_file";
+
 /// Event marker for a terminal [`ControlClosingEvent`] frame pushed right
 /// before `control.sock` closes a connection.
 pub const CONTROL_EV_CLOSING: &str = "closing";

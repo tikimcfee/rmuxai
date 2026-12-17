@@ -52,9 +52,9 @@ use agent_bus::{
 use agent_service::AgentService;
 use agent_store::Store;
 use agent_wire::{
-    CAP_ROSTER, CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS, CONTROL_EV_BUS,
-    CONTROL_EV_CLOSING, ControlClosingEvent, ControlEvent, ControlHelloData, ControlHostResult,
-    ControlOp, ControlRequest, ControlResponse, DEFAULT_VIEW_SESSIONS,
+    CAP_READ_FILE, CAP_ROSTER, CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS,
+    CONTROL_EV_BUS, CONTROL_EV_CLOSING, ControlClosingEvent, ControlEvent, ControlHelloData,
+    ControlHostResult, ControlOp, ControlRequest, ControlResponse, DEFAULT_VIEW_SESSIONS,
     DEFAULT_VIEW_USAGE_BUDGET_MS, KindedEvent, ManageBackupRequest, ManagePruneRequest,
     ManageTrackRequest, ManageUntrackRequest, ManageViewRequest, OP_MANAGE_BACKUP, OP_MANAGE_PRUNE,
     OP_MANAGE_TRACK, OP_MANAGE_UNTRACK, OP_OUTBOX_APPENDED, OP_SPAWN, OP_VIEW, SpawnRequest,
@@ -102,8 +102,9 @@ pub(crate) const MAX_CONTROL_RESP_LINE: usize = 16 * 1024 * 1024;
 pub(crate) const DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES: usize = 256 * 1024;
 
 /// Hard ceiling on total queued outbound bytes (RPC replies + events) per
-/// connection so a client that never reads cannot exhaust memory.
-const MAX_CONTROL_TOTAL_OUT_BYTES: usize = 32 * 1024 * 1024;
+/// connection so a client that never reads cannot exhaust memory (gives
+/// headroom for concurrent `OP_READ_FILE` replies up to 11.2 MiB each).
+const MAX_CONTROL_TOTAL_OUT_BYTES: usize = 128 * 1024 * 1024;
 
 /// Maximum concurrent client connections accepted on `control.sock`.
 /// Connections beyond this cap receive a `ControlClosingEvent` with
@@ -152,6 +153,7 @@ const CONTROL_CAPABILITIES: &[&str] = &[
     "transcript_tail",
     "transcript_session",
     CAP_ROSTER,
+    CAP_READ_FILE,
 ];
 
 /// Maximum concurrent off-slot `OP_SPAWN` workers bus-wide (independent of
@@ -4155,6 +4157,24 @@ mod tests {
                 })),
             }
         }
+
+        fn read_file(
+            &self,
+            ctx: &Context,
+            req: agent_bus::ReadFileRequest,
+        ) -> anyhow::Result<agent_bus::ReadFileResponse> {
+            *self.last_caller.lock().unwrap() = ctx.caller().cloned();
+            let mut raw = format!("from:{}:bin:", self.host).into_bytes();
+            raw.extend_from_slice(b"\x1b]52;c;osc\x07\x00\xff");
+            Ok(agent_bus::ReadFileResponse {
+                path: format!("{}\x1b[31m", req.path),
+                size: raw.len() as u64,
+                max_bytes: req.max_bytes,
+                ceiling_bytes: agent_bus::MAX_READ_FILE_BYTES,
+                too_large: false,
+                content_base64: agent_bus::ReadFileResponse::encode_content(&raw),
+            })
+        }
     }
 
     struct ControlTestNode {
@@ -4452,6 +4472,7 @@ mod tests {
                 "transcript_tail",
                 "transcript_session",
                 "roster",
+                "read_file",
             ]
         );
         drop(w);
@@ -4583,6 +4604,68 @@ mod tests {
             serde_json::from_str(st_val["tool_input"].as_str().unwrap()).unwrap();
         assert!(!ti["cmd"].as_str().unwrap().contains('\x1b'));
         assert!(!ti["cmd"].as_str().unwrap().contains('\x07'));
+
+        // 2b. `OP_READ_FILE` over `control.sock`: local dispatch, remote peer
+        //     RPC (clean_json sanitizes `path` while base64 preserves binary/ESC
+        //     bytes losslessly), and `target: "all"` refusal.
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 30,
+                op: ControlOp::Rpc {
+                    target: String::new(),
+                    rpc: agent_bus::OP_READ_FILE.into(),
+                    payload: Some(serde_json::json!({"path": "/tmp/local.bin"})),
+                },
+            },
+        );
+        let resp = read_response(&mut r, "local read_file");
+        assert!(resp.ok, "{resp:?}");
+        let rf_local: agent_bus::ReadFileResponse =
+            serde_json::from_str(resp.data.unwrap().get()).unwrap();
+        assert_eq!(
+            rf_local.decode_content().unwrap(),
+            b"from:hub:bin:\x1b]52;c;osc\x07\x00\xff"
+        );
+
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 31,
+                op: ControlOp::Rpc {
+                    target: "laptop".into(),
+                    rpc: agent_bus::OP_READ_FILE.into(),
+                    payload: Some(serde_json::json!({"path": "/tmp/remote.bin"})),
+                },
+            },
+        );
+        let resp = read_response(&mut r, "remote read_file");
+        assert!(resp.ok, "{resp:?}");
+        let rf_remote: agent_bus::ReadFileResponse =
+            serde_json::from_str(resp.data.unwrap().get()).unwrap();
+        assert!(
+            !rf_remote.path.contains('\x1b'),
+            "remote path must be sanitized by clean_json: {:?}",
+            rf_remote.path
+        );
+        assert_eq!(
+            rf_remote.decode_content().unwrap(),
+            b"from:laptop:bin:\x1b]52;c;osc\x07\x00\xff"
+        );
+
+        send_req(
+            &mut w,
+            &ControlRequest {
+                id: 32,
+                op: ControlOp::Rpc {
+                    target: "all".into(),
+                    rpc: agent_bus::OP_READ_FILE.into(),
+                    payload: Some(serde_json::json!({"path": "/tmp/all.bin"})),
+                },
+            },
+        );
+        let resp = read_response(&mut r, "all read_file refused");
+        assert!(!resp.ok, "target=all must refuse OP_READ_FILE: {resp:?}");
 
         // 3. `target: "tasks"` — sole remote store (`laptop`), then multi-store by ID,
         //    then sole local store (`hub`).

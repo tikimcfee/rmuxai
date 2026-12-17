@@ -2132,3 +2132,132 @@ fn test_task_store_hosts_ctx_honors_cancellation() {
         started.elapsed()
     );
 }
+
+#[test]
+fn test_rpc_read_file_in_flight_budget_isolated_from_status() {
+    use std::sync::mpsc;
+
+    struct BlockingReadFile {
+        entered: mpsc::Sender<()>,
+        release: (std::sync::Mutex<bool>, std::sync::Condvar),
+    }
+
+    impl agent_bus::Handler for BlockingReadFile {
+        fn status(&self, _: &Context, _: StatusRequest) -> anyhow::Result<StatusResponse> {
+            Ok(StatusResponse {
+                status: "idle".into(),
+                ..Default::default()
+            })
+        }
+        fn capture(&self, _: &Context, _: CaptureRequest) -> anyhow::Result<CaptureResponse> {
+            unreachable!()
+        }
+        fn send(&self, _: &Context, _: SendRequest) -> anyhow::Result<agent_bus::SendResponse> {
+            unreachable!()
+        }
+        fn respond(
+            &self,
+            _: &Context,
+            _: RespondRequest,
+        ) -> anyhow::Result<agent_bus::RespondResponse> {
+            unreachable!()
+        }
+        fn deliver(
+            &self,
+            _: &Context,
+            _: RespondRequest,
+        ) -> anyhow::Result<agent_bus::DeliverResponse> {
+            unreachable!()
+        }
+        fn keys(&self, _: &Context, _: KeysRequest) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn spawn(&self, _: &Context, _: SpawnRequest) -> anyhow::Result<SpawnResponse> {
+            unreachable!()
+        }
+        fn logs(&self, _: &Context, _: LogsRequest) -> anyhow::Result<agent_bus::LogsResponse> {
+            unreachable!()
+        }
+        fn resume(&self, _: &Context, _: ResumeRequest) -> anyhow::Result<ResumeResponse> {
+            unreachable!()
+        }
+        fn read_file(
+            &self,
+            _: &Context,
+            req: agent_bus::ReadFileRequest,
+        ) -> anyhow::Result<agent_bus::ReadFileResponse> {
+            let _ = self.entered.send(());
+            let (lock, cv) = &self.release;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+            Ok(agent_bus::ReadFileResponse {
+                path: req.path,
+                max_bytes: req.max_bytes,
+                ceiling_bytes: agent_bus::MAX_READ_FILE_BYTES,
+                ..Default::default()
+            })
+        }
+    }
+
+    let Some(bus) = TestBus::start() else {
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    let h = Arc::new(BlockingReadFile {
+        entered: tx,
+        release: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+    });
+    let _srv = serve_rpc(&bus.conn, "h1", h.clone(), ALL_OPS).unwrap();
+
+    let mut workers = Vec::with_capacity(agent_bus::MAX_READ_FILE_IN_FLIGHT);
+    for _ in 0..agent_bus::MAX_READ_FILE_IN_FLIGHT {
+        let c = RpcClient::new(bus.connect_another(), Duration::from_secs(10));
+        workers.push(std::thread::spawn(move || {
+            c.read_file(
+                &Context::background(),
+                "h1",
+                agent_bus::ReadFileRequest {
+                    path: "/tmp/blocked.txt".into(),
+                    max_bytes: 0,
+                },
+            )
+            .unwrap()
+        }));
+    }
+    for _ in 0..agent_bus::MAX_READ_FILE_IN_FLIGHT {
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("read_file worker did not enter handler");
+    }
+
+    // 9th concurrent read_file fails immediately with "busy: ... read_file ...".
+    let probe = RpcClient::new(bus.connect_another(), Duration::from_secs(5));
+    let busy_err = probe
+        .read_file(
+            &Context::background(),
+            "h1",
+            agent_bus::ReadFileRequest {
+                path: "/tmp/overflow.txt".into(),
+                max_bytes: 0,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        format!("{busy_err:#}").contains("read_file requests already in flight"),
+        "expected read_file busy error, got: {busy_err:#}"
+    );
+
+    // Meanwhile status is isolated and succeeds immediately.
+    let st = probe.status(&Context::background(), &worker()).unwrap();
+    assert_eq!(st.status, "idle");
+
+    {
+        let (lock, cv) = &h.release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    for w in workers {
+        w.join().unwrap();
+    }
+}

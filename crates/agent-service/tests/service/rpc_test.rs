@@ -521,4 +521,60 @@ fn test_read_file_rpc_and_guards() {
         agent_bus::is_no_responders(&err),
         "expected NoRespondersError: {err:#}"
     );
+
+    // 6. Empty 0-byte file succeeds with empty bytes and too_large=false.
+    let empty_path = dir.path().join("empty.txt");
+    std::fs::write(&empty_path, b"").unwrap();
+    let empty = read_regular_file(ReadFileRequest {
+        path: empty_path.to_string_lossy().into_owned(),
+        max_bytes: 0,
+    })
+    .unwrap();
+    assert!(!empty.too_large);
+    assert_eq!(empty.size, 0);
+    assert!(empty.decode_content().unwrap().is_empty());
+
+    // 7. File larger than hard ceiling (8 MiB + 1) reports too_large=true with
+    //    actual disk size > ceiling_bytes (no allocation).
+    let huge_path = dir.path().join("huge.bin");
+    {
+        let f = std::fs::File::create(&huge_path).unwrap();
+        f.set_len(MAX_READ_FILE_BYTES + 17).unwrap();
+    }
+    let huge = read_regular_file(ReadFileRequest {
+        path: huge_path.to_string_lossy().into_owned(),
+        max_bytes: MAX_READ_FILE_BYTES * 2,
+    })
+    .unwrap();
+    assert!(huge.too_large);
+    assert_eq!(huge.size, MAX_READ_FILE_BYTES + 17);
+    assert_eq!(huge.max_bytes, MAX_READ_FILE_BYTES);
+    assert_eq!(huge.ceiling_bytes, MAX_READ_FILE_BYTES);
+    assert!(huge.decode_content().is_err());
+
+    // 8. Canceled Context aborts before opening.
+    let (canceled_ctx, cancel) = agent_bus::Context::with_cancel(&bg());
+    cancel.cancel();
+    let cancel_err = read_regular_file_ctx(
+        &canceled_ctx,
+        ReadFileRequest {
+            path: sample_path.to_string_lossy().into_owned(),
+            max_bytes: 0,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        agent_bus::is_canceled(&cancel_err),
+        "expected canceled error: {cancel_err:#}"
+    );
+
+    // 9. Overlong path rejected by direct read_regular_file too.
+    let overlong = format!("/{}", "a".repeat(agent_bus::MAX_READ_FILE_PATH_BYTES));
+    assert!(
+        read_regular_file(ReadFileRequest {
+            path: overlong,
+            max_bytes: 0,
+        })
+        .is_err()
+    );
 }

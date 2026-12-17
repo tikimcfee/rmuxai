@@ -514,7 +514,9 @@ pub struct ReadFileResponse {
     /// Resolved absolute path read on the serving host (after `~` expansion).
     #[serde(default, deserialize_with = "null_default")]
     pub path: String,
-    /// File size on disk in bytes at read time.
+    /// File size on disk in bytes at read time. For 0-`st_size` pseudo-files
+    /// (such as `/proc/*`) that exceed `max_bytes`, this is a lower bound
+    /// (`max_bytes + 1`).
     #[serde(default)]
     pub size: u64,
     /// Effective byte cap applied for this request.
@@ -544,9 +546,15 @@ impl ReadFileResponse {
         crate::base64::encode(bytes)
     }
 
-    /// Decodes `content_base64`, enforcing [`MAX_READ_FILE_BYTES`] before and
-    /// after decoding.
+    /// Decodes `content_base64`, failing fast when `too_large` is set and
+    /// enforcing [`MAX_READ_FILE_BYTES`] before and after decoding.
     pub fn decode_content(&self) -> Result<Vec<u8>, WireError> {
+        if self.too_large {
+            return Err(WireError(format!(
+                "read_file response is too_large ({} bytes > {} byte cap); no content",
+                self.size, self.max_bytes
+            )));
+        }
         let ceiling = MAX_READ_FILE_BYTES as usize;
         let max_b64 = ceiling.div_ceil(3) * 4;
         if self.content_base64.len() > max_b64 {
