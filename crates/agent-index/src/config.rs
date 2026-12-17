@@ -58,6 +58,10 @@ pub struct Config {
     pub ledger: Ledger,
     /// The query log.
     pub log: Log,
+    /// `[probe]`: the hook's probes of agents' own text searches
+    /// (`crate::probe`; not in the fingerprint: it changes who is told, not
+    /// what an answer is).
+    pub probe: ProbeConfig,
     /// `agent index watch` (not in the fingerprint either: it changes when
     /// an answer is current, not what it is).
     pub watch: Watch,
@@ -178,6 +182,37 @@ impl Default for Log {
         Log {
             enabled: true,
             path: String::new(),
+        }
+    }
+}
+
+/// `[probe]`: on a Claude agent's text search (rg, grep -r, git grep, fd,
+/// find -name), the hook asks the index the same words, logs both sides
+/// (`agent index usage`, `agent index gaps`), and, with `hint`, tells the
+/// agent in a few lines what the index ranks that the search didn't list.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProbeConfig {
+    /// Probe at all (and log).
+    pub enabled: bool,
+    /// Show the agent a hint when the index adds something.
+    pub hint: bool,
+    /// At most this many files in a hint.
+    pub max_files: usize,
+    /// At most this many hints in one session (probes go on being logged).
+    pub max_per_session: usize,
+    /// Milliseconds the hook waits for the index server's answer.
+    pub timeout_ms: u64,
+}
+
+impl Default for ProbeConfig {
+    fn default() -> Self {
+        ProbeConfig {
+            enabled: true,
+            hint: true,
+            max_files: 3,
+            max_per_session: 8,
+            timeout_ms: 2000,
         }
     }
 }
@@ -1011,7 +1046,7 @@ pub struct Loaded {
 }
 
 /// The sections [`Config::fingerprint`] leaves out.
-const NOT_FINGERPRINTED: &[&str] = &["store", "ledger", "log", "watch", "remote"];
+const NOT_FINGERPRINTED: &[&str] = &["store", "ledger", "log", "probe", "watch", "remote"];
 
 /// The default file: `$XDG_CONFIG_HOME/rmuxai/index.toml`, else
 /// `~/.config/rmuxai/index.toml`.

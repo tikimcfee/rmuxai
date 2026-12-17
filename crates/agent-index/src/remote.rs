@@ -1110,6 +1110,7 @@ mod tests {
             blob: String::new(),
             here: String::new(),
             pinned: false,
+            rerank: None,
         }
     }
 

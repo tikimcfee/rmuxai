@@ -126,6 +126,11 @@ pub struct Hit {
     /// (`crate::remote::miss`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pinned: bool,
+    /// The reranker's score for this hit (0 to 1: how likely it answers the
+    /// question), when the reranker read it (the pg store); `score` is the
+    /// fused rank score.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -617,6 +622,7 @@ fn search_files(
                 blob: String::new(),
                 here: String::new(),
                 pinned: false,
+                rerank: None,
             }
         };
         hits.push(Hit {
@@ -1044,6 +1050,7 @@ fn search_entities(
             blob: String::new(),
             here: String::new(),
             pinned: false,
+            rerank: None,
         });
         if hits.len() >= limit {
             break;

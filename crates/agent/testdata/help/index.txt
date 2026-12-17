@@ -51,6 +51,7 @@ Available Commands:
   stale       List what needs a summary, by importance, and doc references that resolve nowhere
   usage       Count the logged searches, shows, trees and relateds, by agent and by day
   misses      List the searches that found nothing useful, with the host that asked
+  gaps        List the text searches that found files the index's answer missed
   eval        Measure the index against rg and fd on graded questions and session episodes
   watch       Keep the pg store current as files change (a file watcher)
   touch       Tell the index watcher that files changed (for edit hooks)

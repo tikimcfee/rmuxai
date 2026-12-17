@@ -189,8 +189,12 @@ whose session runs that CLI, if any.
 Every session's report is recorded (agent sessions shows how each ended).
 An agent's session also gets the agent's report, as agent status reads it,
 and only there does hook print anything: held messages for Claude's Stop,
-and confined dream decisions for PreToolUse. A session no agent owns, such as
-one a person started, never sees output from it.
+confined dream decisions for PreToolUse, and, after a Bash text search (rg,
+grep -r, git grep, fd, find -name), a few lines of what the index ranks for
+the same words when it adds something (a probe: [probe] in the index
+configuration; agent index usage and agent index gaps read what probes log).
+A session no agent owns, such as one a person started, never sees output
+from it.
 
 It always exits 0, so a reporting problem can't disturb a session; what went
 wrong goes to stderr and to logs/hook-errors.log in the data dir, which
@@ -259,7 +263,17 @@ pub(crate) fn handle_hook(ctx: &Ctx, payload: &[u8], at: Time) -> anyhow::Result
             Err(rerr) => anyhow::anyhow!("{err:#}\n{rerr:#}"),
         });
     }
-    let (out, mut res) = svc.handle_claude_hook(&hs, payload, at);
+    let (mut out, mut res) = svc.handle_claude_hook(&hs, payload, at);
+    // An agent's own text search: the index's answer for the same words,
+    // when it adds something (agent_index::probe). Never in a session no
+    // agent owns, never over the service's own output, and not after the
+    // report failed. A probe's failure is recorded like the report's.
+    if out.is_none() && res.is_ok() && !hs.owner.is_empty() && !hs.spawn_hooked {
+        match super::index_probe::post_bash(ctx, payload, &hs.owner) {
+            Ok(o) => out = o,
+            Err(e) => res = Err(e.context("the index probe")),
+        }
+    }
     if let Some(out) = out {
         let mut stdout = ctx.out();
         if let Err(werr) = stdout.write_all(&out).and_then(|()| stdout.flush()) {

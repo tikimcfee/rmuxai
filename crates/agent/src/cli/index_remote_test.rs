@@ -457,6 +457,7 @@ fn test_mark_here_and_header_lines() {
         blob: String::new(),
         here: String::new(),
         pinned: false,
+        rerank: None,
     };
     let mut memory = friction.clone();
     memory.id = "memory:x".into();

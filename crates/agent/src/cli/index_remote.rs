@@ -911,6 +911,7 @@ pub(crate) fn answer_ask(ctx: &Ctx, cfg: &Config, ask: &Ask) -> anyhow::Result<A
             e.miss = ans.miss.clone();
             if let Some(r) = &ans.result {
                 e.top = top_paths(r);
+                e.corpus_top = super::index::corpus_tops(r);
                 e.embed_on = r.embedder.as_ref().map(|x| x.on.clone());
             }
         }

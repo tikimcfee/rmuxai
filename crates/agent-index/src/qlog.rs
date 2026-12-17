@@ -48,6 +48,54 @@ pub struct Entry {
     /// or a weak top score. Absent when it found something, or failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub miss: Option<String>,
+    /// A grouped answer's first hit per side corpus (work, session,
+    /// memory, pasted): what `top` (the flat list) can't show.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub corpus_top: BTreeMap<String, String>,
+    /// The session that asked, when a hook asked for it (`agent hook`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub session: String,
+    /// The subagent that ran the search, when one did (its type, else id).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subagent: String,
+    /// A probe's two sides (command `probe`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe: Option<Probe>,
+}
+
+/// A probe (`crate::probe`): an agent's own text search beside the index's
+/// answer for the same words. `query` holds the words asked.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct Probe {
+    /// rg, grep, git-grep, fd or find.
+    pub tool: String,
+    /// The pattern as the agent gave it.
+    pub pattern: String,
+    /// Where it ran.
+    pub cwd: String,
+    /// What its output said: files, empty, or unreadable (changed by a
+    /// pipe, redirection or option, or text that names no file).
+    #[serde(default)]
+    pub seen: String,
+    /// How many files its output named (up to the probe's cap).
+    pub found: usize,
+    /// The first of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub found_sample: Vec<String>,
+    /// The answer's files that the search named too.
+    pub overlap: usize,
+    /// The answer's first files that the search didn't name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub index_only: Vec<String>,
+    /// The index answered (the comparison means something).
+    #[serde(default)]
+    pub answered: bool,
+    /// The agent was shown a hint.
+    #[serde(default)]
+    pub hinted: bool,
+    /// Why no hint was shown, when none was (`docs/INDEX-V2.md`, "Probes").
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub quiet: String,
 }
 
 impl Entry {
@@ -84,11 +132,11 @@ fn try_append(path: &Path, e: &Entry) -> std::io::Result<()> {
     line.push(b'\n');
     // One write with O_APPEND: lines from processes logging at once don't
     // interleave.
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?
-        .write_all(&line)
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(path)?.write_all(&line)
 }
 
 /// Counts by agent and command, by day, over the log.
@@ -108,6 +156,31 @@ pub struct Usage {
     pub errors: usize,
     /// Calls by the eval (agent `eval`), left out unless asked for.
     pub eval_left_out: usize,
+    /// The probes' tally (agents' own text searches beside the index).
+    pub probes: ProbeStats,
+}
+
+/// How agents' own text searches compared with the index's answers.
+#[derive(Debug, Clone, Serialize, Default, PartialEq)]
+pub struct ProbeStats {
+    /// Probes logged.
+    pub probes: usize,
+    /// Probes the index answered.
+    pub answered: usize,
+    /// Of those, whose search named at least one file.
+    pub found: usize,
+    /// Of those, the index's answer held at least one of its files.
+    pub agreed: usize,
+    /// Of those, the index's answer held none of them (`agent index gaps`).
+    pub gaps: usize,
+    /// The index ranked files the search didn't name.
+    pub index_added: usize,
+    /// Hints shown.
+    pub hinted: usize,
+    /// Quiet probes by why.
+    pub quiet: BTreeMap<String, usize>,
+    /// Probes by tool.
+    pub by_tool: BTreeMap<String, usize>,
 }
 
 /// The agent name an eval's searches go by: its calls aren't anyone's use.
@@ -135,7 +208,10 @@ pub fn misses(
         let Ok(e) = serde_json::from_str::<Entry>(&line) else {
             continue;
         };
+        // A probe's weak answer is no one's question: misses are what
+        // people and agents asked the index.
         if e.miss.is_none()
+            || e.probe.is_some()
             || since.is_some_and(|s| e.time.as_str() < s)
             || host.is_some_and(|h| !e.host.eq_ignore_ascii_case(h))
             || (!with_eval && e.agent.as_deref() == Some(EVAL_AGENT))
@@ -145,6 +221,94 @@ pub fn misses(
         out.push(e);
     }
     Ok(out)
+}
+
+fn tally(t: &mut ProbeStats, p: &Probe) {
+    t.probes += 1;
+    *t.by_tool.entry(p.tool.clone()).or_default() += 1;
+    if p.hinted {
+        t.hinted += 1;
+    } else if !p.quiet.is_empty() {
+        *t.quiet.entry(p.quiet.clone()).or_default() += 1;
+    }
+    if !p.answered {
+        return;
+    }
+    t.answered += 1;
+    if p.found > 0 {
+        t.found += 1;
+        if p.overlap > 0 {
+            t.agreed += 1;
+        } else {
+            t.gaps += 1;
+        }
+    }
+    if !p.index_only.is_empty() {
+        t.index_added += 1;
+    }
+}
+
+/// The probes whose search named files and whose index answer held none of
+/// them: what text search found and the index missed, oldest first, at or
+/// after `since` when given. Only probes the index answered count.
+pub fn gaps(path: &Path, since: Option<&str>) -> std::io::Result<Vec<Entry>> {
+    let f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut out = Vec::new();
+    for line in BufReader::new(f).lines() {
+        let line = line?;
+        let Ok(e) = serde_json::from_str::<Entry>(&line) else {
+            continue;
+        };
+        if since.is_some_and(|s| e.time.as_str() < s) {
+            continue;
+        }
+        if e.probe
+            .as_ref()
+            .is_some_and(|p| p.answered && p.found > 0 && p.overlap == 0)
+        {
+            out.push(e);
+        }
+    }
+    Ok(out)
+}
+
+/// The hints this session was shown, from the log's tail (the last
+/// `window` bytes; the log is the record, no state of its own): how many,
+/// and whether one was for these words.
+pub fn session_hints(path: &Path, session: &str, query: &str, window: u64) -> (usize, bool) {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return (0, false);
+    };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let start = len.saturating_sub(window);
+    if f.seek(SeekFrom::Start(start)).is_err() {
+        return (0, false);
+    }
+    // To the end as it is now (lines appended since the length was read
+    // count too).
+    let mut bytes = Vec::new();
+    if f.read_to_end(&mut bytes).is_err() {
+        return (0, false);
+    }
+    // The window can start inside a line or a character: that line won't
+    // parse and is skipped.
+    let buf = String::from_utf8_lossy(&bytes);
+    let (mut n, mut same) = (0, false);
+    for e in buf
+        .lines()
+        .filter(|l| l.contains(session))
+        .filter_map(|l| serde_json::from_str::<Entry>(l).ok())
+        .filter(|e| e.session == session && e.probe.as_ref().is_some_and(|p| p.hinted))
+    {
+        n += 1;
+        same |= e.query == query;
+    }
+    (n, same)
 }
 
 /// Reads the log (entries at or after `since`, as for [`misses`], when
@@ -191,9 +355,13 @@ pub fn usage(path: &Path, since: Option<&str>, with_eval: bool) -> std::io::Resu
             .or_default()
             .entry(e.command.clone())
             .or_default() += 1;
+        if let Some(p) = &e.probe {
+            tally(&mut u.probes, p);
+        }
         if e.error.is_some() {
             u.errors += 1;
-        } else {
+        } else if e.probe.as_ref().is_none_or(|p| p.answered) {
+            // An unanswered probe's time is no search's.
             ms.entry(e.command).or_default().push(e.ms);
         }
     }
@@ -261,6 +429,112 @@ mod tests {
                 .unwrap()
                 .entries
                 == 0
+        );
+    }
+}
+
+#[cfg(test)]
+mod probe_log_tests {
+    use super::*;
+
+    fn probe(
+        session: &str,
+        query: &str,
+        found: usize,
+        overlap: usize,
+        hinted: bool,
+        quiet: &str,
+    ) -> Entry {
+        let mut e = Entry::new("probe", query);
+        // Not the environment's name: the test's line lengths are its own.
+        e.agent = Some("a".into());
+        e.session = session.into();
+        e.probe = Some(Probe {
+            tool: "rg".into(),
+            pattern: query.into(),
+            found,
+            overlap,
+            index_only: if hinted { vec!["/x".into()] } else { vec![] },
+            answered: quiet != "index server down",
+            hinted,
+            quiet: quiet.into(),
+            ..Default::default()
+        });
+        e
+    }
+
+    #[test]
+    fn probes_tally_gaps_and_dedupe() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("q.jsonl");
+        append(&path, &probe("s1", "held", 3, 1, true, ""));
+        append(&path, &probe("s1", "wall", 2, 0, false, "weak"));
+        append(&path, &probe("s2", "zzz", 0, 0, false, "adds nothing"));
+        // The index didn't answer: no gap, whatever the search found.
+        append(
+            &path,
+            &probe("s2", "down", 4, 0, false, "index server down"),
+        );
+        append(&path, &Entry::new("search", "held"));
+        let u = usage(&path, None, false).unwrap();
+        let p = &u.probes;
+        assert_eq!(
+            (
+                p.probes,
+                p.answered,
+                p.found,
+                p.agreed,
+                p.gaps,
+                p.hinted,
+                p.index_added
+            ),
+            (4, 3, 2, 1, 1, 1, 1)
+        );
+        assert_eq!(p.quiet["weak"], 1);
+        assert_eq!(p.quiet["index server down"], 1);
+        assert_eq!(
+            u.by_agent
+                .values()
+                .map(|m| m.get("probe").copied().unwrap_or(0))
+                .sum::<usize>(),
+            4
+        );
+        // A probe's weak answer isn't a miss.
+        let mut weak = probe("s4", "w", 1, 0, false, "weak");
+        weak.miss = Some("weak: the reranker's best score is 0.1".into());
+        append(&path, &weak);
+        assert!(misses(&path, None, None, false).unwrap().is_empty());
+        let g = gaps(&path, None).unwrap();
+        assert_eq!(g.len(), 2, "wall, and the weak probe appended above");
+        assert_eq!(g[0].query, "wall");
+        assert_eq!(session_hints(&path, "s1", "held", 1 << 20), (1, true));
+        assert_eq!(
+            session_hints(&path, "s1", "wall", 1 << 20),
+            (1, false),
+            "not hinted, so not deduped"
+        );
+        assert_eq!(
+            session_hints(&path, "s2", "held", 1 << 20),
+            (0, false),
+            "another session"
+        );
+        // A window that cuts the first line still finds later ones.
+        append(&path, &probe("s3", "late", 1, 1, true, ""));
+        let last = std::fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap()
+            .len() as u64;
+        assert_eq!(session_hints(&path, "s3", "late", last + 20), (1, true));
+        assert_eq!(
+            session_hints(&path, "s1", "held", last + 20),
+            (0, false),
+            "cut out of the window"
+        );
+        assert_eq!(
+            session_hints(&dir.path().join("none"), "s1", "held", 1 << 20),
+            (0, false)
         );
     }
 }

@@ -1218,6 +1218,7 @@ fn search_files(
                 here: String::new(),
                 // A pinned symbol or section pins its file.
                 pinned: h.pinned,
+                rerank: h.rerank,
             }
         };
         hits.push(Hit {
@@ -2109,7 +2110,8 @@ fn search_entities(
         .iter()
         .filter_map(|(id, (k, _))| part_text.get(k).map(|t| (id.clone(), t.clone())))
         .collect();
-    // The reranker, on each corpus's top candidates.
+    // The reranker, on each corpus's top candidates; each one's score.
+    let mut rerank_of: HashMap<String, f64> = HashMap::new();
     let rerank_info = rerank.map(|rc| {
         let pins: HashSet<&String> = if cfg.reranker.keep_pins {
             exact
@@ -2131,6 +2133,7 @@ fn search_entities(
             &cands,
             &pins,
             &mut explain,
+            &mut rerank_of,
             // The crawled corpora rerank as one pool (a flat answer); the
             // side corpora each their own top.
             corpora
@@ -2197,6 +2200,7 @@ fn search_entities(
             blob: String::new(),
             here: String::new(),
             pinned: pinned_ids.contains(&id),
+            rerank: rerank_of.get(&id).copied(),
         });
     }
     lap(&mut ms, "results");
@@ -2232,6 +2236,7 @@ fn apply_rerank(
     cands: &HashMap<String, Cand>,
     pins: &HashSet<&String>,
     explain: &mut HashMap<String, Vec<String>>,
+    rerank_of: &mut HashMap<String, f64>,
     pool: Option<usize>,
 ) -> RerankInfo {
     let cfg = &pg.cfg.reranker;
@@ -2306,6 +2311,7 @@ fn apply_rerank(
                         .entry(id_score.0.clone())
                         .or_default()
                         .insert(0, format!("rerank #{} ({s:.3})", k + 1));
+                    rerank_of.insert(id_score.0.clone(), *s);
                     order[slot] = id_score;
                 }
             }

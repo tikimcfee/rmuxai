@@ -90,6 +90,8 @@ mod handoff;
 pub mod history;
 // `agent index search` across hosts, and the bus's `index` op.
 mod index_remote;
+// The hook's probe of an agent's own text search (agent_index::probe).
+mod index_probe;
 pub mod manage;
 mod orient;
 mod resume_all;

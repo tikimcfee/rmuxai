@@ -354,6 +354,105 @@ evals reading it):
 | session cards embedded | 438 (part of 1,352 in 22 s) |
 | search, `--corpus session`, 64 dev questions | 79 ms warm, 155 ms cold (median); every question found sessions |
 
+## Probes: agents' own text searches beside the index
+
+Agents search with `rg` and `grep` far more than with the index (about a
+hundred to one over the sessions of 2026-12-13 to 12-16, and never from
+a subagent). A probe sets each such search beside the index's answer for
+the same words, so the agent hears what the index knows at the moment it
+looks, and the index hears what text search finds that it doesn't.
+
+**Where it runs.** `agent hook`, on a PostToolUse of Bash in a session an
+agent owns (its Task subagents' calls fire the same hook, under the same
+session), after the service's own handling, only when that printed
+nothing and recorded its report. A session a person started never sees
+output. It needs the pg store (`[store]`) and the query log (`[log]`):
+without either there is no probe. A panic or a failure in it is caught,
+written to the hook's error log, and changes nothing else.
+
+**What counts as a search.** `agent_index::probe::discovery` reads the
+command line: the first command that runs `rg`, `git grep` (also
+`git -C DIR grep`), `grep` with `-r`/`-R`/`-d recurse`, `fd`, or
+`find` with `-name`/`-iname` (or a `-path` that isn't negated or pruned),
+on its own or at the head of a pipe. Not a filter fed by a pipe
+(`ps | grep x`, `cmd |& rg x`, a pipe continued on the next line), a
+capture (`$(...)`, backticks, `<(...)`), a subshell (`(rg x) > f`), a
+search whose words run on past a `$(`, a background call or a heredoc's
+text or a comment; not `rg` or
+`git grep` whose paths are all files; not a pattern file (`-f`), a
+pattern holding a variable, or an extension-only name (`*.toml`). A
+leading `cd DIR &&` (or `git -C DIR` for that git) moves where it runs;
+a relative one that leads nowhere is taken as already applied (the
+payload's directory may be after the command; `cd ..` can't be told
+apart and is applied), and a subshell's stays in it. A search of stdin
+(`< f`, `<<<`, a heredoc) gives no probe. Short options
+are read left to right, one that takes a value taking the rest of its
+word or the next. The pattern becomes words: a regex's literal runs,
+alternations split, character classes, counts and escapes dropped, code
+keywords (`fn`, `pub`, `struct`, ...) and anything under three characters
+dropped, at most eight words. A pattern the scrub would redact (a key or
+token shape) is never probed or logged.
+
+**What it found** (`probe::seen`): `files` (the names in its stdout,
+`path:line:`, `path:` or a bare path, kept when they exist, canonical; at
+most 2,000 lines and four `:` prefixes a line are read), `empty` (its own
+output was empty), or `unreadable` (a pipe other than head, tail, cat or
+less (`tail +N` aside), stdout sent to a file or onto stderr (`> f`,
+`&> f`, `>&2`), an option that changes the lines (`-c`, `-o`, `-q`, `-h`,
+rg's `-I`, `--json`), another command on the line that prints, an
+interrupted call, or text that names no file). An unreadable probe is
+logged without asking the index.
+
+**Work trees.** The index holds main checkouts. A search of a linked
+work tree (what it searched: its path operands, else its directory; the
+tree's `.git` file names `<main>/.git/worktrees/<name>`; no git run)
+asks with the main checkout's directory and says the work tree's paths in
+its hint; each file it found is compared as its own checkout's main
+copy.
+
+**The ask.** Only the warm server (`agent index serve`) is asked, for the
+`code`, `prose` and `work` corpora, as caller `probe:<agent>`, within
+`[probe].timeout_ms` (2,000; the hook's own limit is 10 s); no server (no
+socket, or a refused connection) is `index server down`, any other
+failure `index error`. The answer's first 8 file hits (files, symbols,
+sections; never a directory or project) are compared with the search's.
+
+**When the agent is told.** A hint is a few lines of `additionalContext`.
+File lines: up to `max_files` of the answer's files the search didn't
+name, each with its summary's first sentence, at most one doc or doc
+section, each pinned or reranked 0.3 or more (`Hit::rerank`); only when
+the search found nothing (`empty`), or the answer holds one of its files
+(when the two disagree entirely the search usually asked for exact text,
+where rg is right: logged, not said). A history line: the first closed
+task or report (`[DONE...`) the reranker scored 0.5 or more, which may
+stand alone. Nothing when the answer is weak (`remote::miss`), the
+session already had a hint for these words (checked before asking), or
+had `max_per_session` hints. Dedupe and the cap read the query log's last
+512 KB: best effort (the log is the host's, so a long session's early
+hints can scroll out, and two searches at once can both hint).
+
+**What is logged.** Every probe, hinted or not, as command `probe`: the
+words (`query`), the session and subagent, the answer's top paths and
+side-corpus tops, and `probe` (tool, pattern, cwd, `seen`, how many files
+the search named and the first five, `answered`, the overlap, the
+answer's files it didn't name, `hinted`, and why it stayed quiet:
+`unreadable output`, `already hinted`, `index server down`, `index error`,
+`hints off`, `weak`, `disagrees`, `adds nothing`, `below the bar`,
+`session cap`). `agent index usage` tallies them (answered; of those that
+named files, how often the answer held one, and gaps; hints; quiet by
+reason); only answered probes count toward agreement, gaps and latency.
+`agent index gaps` lists the answered probes whose search named files the
+answer held none of: what to tune the index against. `agent index
+misses` leaves probes out: it lists what someone asked the index.
+
+**Dry run (2026-12-16).** 11,413 shell calls from 103 sessions held 3,354
+searches the first parser took (rg 2,753, grep -r 446, find 93, git grep
+62). On 34 of them replayed against the warm server: median 0.8 s, p90
+1.7 s per ask (all six corpora; a probe now asks three); with the reranker
+gate, the hints that survived named the defining file for most (a font
+parser for `*.ttf`, the clipboard modules for `ClipboardWrite`,
+`local-sock`'s `flock` for `pub fn acquire`).
+
 ## Summaries and asks, by a local model
 
 `INDEX.md`'s bet (a what, a why and three to five plain asks per entity)
@@ -1429,7 +1528,9 @@ the code:
   fingerprint (and the error, for a call that failed). It is one append
   whose errors are dropped, so it never fails or slows a command.
   `agent index usage` counts it by agent and command and by day, with
-  each command's median and p90 time.
+  each command's median and p90 time. A grouped search also logs each
+  side corpus's first hit (`corpus_top`: work, session, memory), which
+  the top five paths can't show; probes (below) log as command `probe`.
 
 The sections:
 
@@ -1451,6 +1552,7 @@ The sections:
 | `[store]` | the store a command uses when neither `--store` nor `AGENT_INDEX_STORE` says: `kind` ("" is sqlite, or `pg`), and the pg store's `url` and `schema` when `AGENT_INDEX_PG` and `AGENT_INDEX_PG_SCHEMA` aren't set ("" is `idx`); not in the fingerprint |
 | `[ledger]` | `path`: the crawl's ledger ("" is `index.db` beside the binary's `rmuxai.db`, which ties it to one copy of the binary); every sync of a schema should use the ledger the schema was built from; not in the fingerprint |
 | `[log]` | the query log: `enabled` (true) and `path` ("" is `$XDG_DATA_HOME/rmuxai/index-queries.jsonl`); not in the fingerprint |
+| `[probe]` | the hook's probes of agents' own text searches: `enabled` (true), `hint` (true), `max_files` (3), `max_per_session` (8), `timeout_ms` (2,000); not in the fingerprint; see "Probes" |
 | `[watch]` | `agent index watch`: `socket` ("" is `index-watch.sock` beside the ledger), `settle_ms` (1,000), `max_wait_ms` (10,000), `git_lock_ms` (60,000), `tidy_quiet_s` (600), `tidy_every_s` (3,600), `embed_workers` (4: the embedder's threads in the watcher, with bge alone; a bulk `agent index embed` takes half the logical CPUs), `cpu_texts` (2: with the embedder's server down, the cards and windows a flush embeds on the CPU; the rest wait); not in the fingerprint |
 | `[cross]` | answers that span projects, every switch off: `route` (`route_cards` 60, `route_per_project` 3, `route_summary_best` 3, the lists' weights `route_summary` 0, `route_dense` 0, `route_fused` 1, `route_names` 1, `route_fused_depth` 100, `route_projects` 2, `route_ratio` 0.5, `route_caller` false), `split` (`split_depth` 30, `split_raise` 1), `slots` (`slot_min` 5, `slot_cap` 0.6, `slot_projects` 2, `pool_depth` 0: the reranker's `flat_depth`), `top_cap` (0), `own_project` (0: the priors stand), `touched` (`touched_seeds` 10, `touched_max` 10, `touched_weight` 1, `touched_cross` 1); at its defaults the fingerprint is the one from before the section; see "Across projects" |
 | `[remote]` | where another host's answers are on this host: `roots` (each root there by id, `@dev`, to the directory here; `~` is home; a root not named is looked for at its path there) and `projects` (a project named differently here, by its name there, to its directory under its root here, or absolute); not in the fingerprint; see "Across hosts" |

@@ -1,0 +1,29 @@
+Gaps lists the probes where an agent's own text search (rg, grep -r, git
+grep, fd, find -name) named files and the index's answer for the same
+words held none of them: what text search finds that the index doesn't,
+the list to tune the index against. A probe is logged by the hook on a
+Claude agent's search (agent hook; [probe] in the index configuration):
+the words asked, the search's pattern and tool, the first files it named,
+and the files the index ranked instead. Many gaps are right for rg (an
+exact string in a log, a number, a line of output): read them for the ones
+that ask what something is or where it lives. Oldest first.
+
+Usage:
+  agent index gaps [flags]
+
+Examples:
+  agent index gaps
+  agent index gaps --since 1d
+  agent index gaps --json
+
+Flags:
+      --config string   The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)
+  -h, --help            help for gaps
+      --json            Print the gaps as JSON
+      --since string    Only probes in the last while (30m, 2h, 3d, 1w) or since a local date or date and time (2026-12-01, "2026-12-01 09:30")
+
+Global Flags:
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
+      --termd-ns string         g3d-termd namespace (default: agents; never default)

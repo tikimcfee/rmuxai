@@ -75,6 +75,7 @@ pub fn def() -> Def {
             stale_def(),
             usage_def(),
             misses_def(),
+            gaps_def(),
             index_eval::eval_def(),
             watch_def(),
             touch_def(),
@@ -624,7 +625,11 @@ pub const USAGE: Doc = Doc {
 related: when, which agent from AGENT_NAME, the command, query and flags,
 the top five paths, the time taken and the configuration's fingerprint),
 and counts the calls by agent and command and by day, with each
-command's median and 90th percentile time. The log is
+command's median and 90th percentile time. Probes (the hook's check of a
+Claude agent's own rg, grep -r, git grep, fd or find -name beside the
+index's answer for the same words; [probe] in the configuration) are
+tallied too: how often the answer held a file the search named, how
+often it held none (agent index gaps lists those), and hints shown. The log is
 ~/.local/share/rmuxai/index-queries.jsonl ($XDG_DATA_HOME), or [log].path
 in the index configuration; [log].enabled = false stops it."#,
     example: r#"  agent index usage
@@ -716,6 +721,36 @@ fn run_usage(ctx: &Ctx, a: &UsageArgs) -> anyhow::Result<()> {
             .map(|(c, (p50, p90))| format!("{c} {p50:.0} / {p90:.0}"))
             .collect();
         let _ = writeln!(o, "Time, median / 90th percentile ms: {}.", lat.join("; "));
+    }
+    let pr = &u.probes;
+    if pr.probes > 0 {
+        let pct = |n: usize, of: usize| (n * 100 + of / 2).checked_div(of).unwrap_or(0);
+        let _ = writeln!(
+            o,
+            "Probes (agents' own text searches beside the index): {} ({}).",
+            pr.probes,
+            counts(&pr.by_tool)
+        );
+        let _ = writeln!(
+            o,
+            "  The index answered {}; of {} that named files, its answer held one of them for {} ({}%) and none for {} (agent index gaps lists them).",
+            pr.answered,
+            pr.found,
+            pr.agreed,
+            pct(pr.agreed, pr.found),
+            pr.gaps
+        );
+        let _ = writeln!(
+            o,
+            "  The index ranked files the search didn't name {} times; hints shown {}{}.",
+            pr.index_added,
+            pr.hinted,
+            if pr.quiet.is_empty() {
+                String::new()
+            } else {
+                format!("; quiet: {}", counts(&pr.quiet))
+            }
+        );
     }
     if u.unreadable > 0 {
         let _ = writeln!(o, "{} lines weren't entries (skipped).", u.unreadable);
@@ -842,6 +877,106 @@ fn run_misses(ctx: &Ctx, a: &MissesArgs) -> anyhow::Result<()> {
             clean(e.miss.as_deref().unwrap_or("")),
             clean(&e.query)
         );
+    }
+    ctx.write_out(&o)
+}
+
+// `agent index gaps`
+
+pub const GAPS: Doc = Doc {
+    use_line: "gaps",
+    short: "List the text searches that found files the index's answer missed",
+    long: r#"Gaps lists the probes where an agent's own text search (rg, grep -r, git
+grep, fd, find -name) named files and the index's answer for the same
+words held none of them: what text search finds that the index doesn't,
+the list to tune the index against. A probe is logged by the hook on a
+Claude agent's search (agent hook; [probe] in the index configuration):
+the words asked, the search's pattern and tool, the first files it named,
+and the files the index ranked instead. Many gaps are right for rg (an
+exact string in a log, a number, a line of output): read them for the ones
+that ask what something is or where it lives. Oldest first."#,
+    example: r#"  agent index gaps
+  agent index gaps --since 1d
+  agent index gaps --json"#,
+    args: ArgRule::None,
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct GapsArgs {
+    #[arg(
+        long = "since",
+        value_name = "string",
+        default_value = "",
+        help = "Only probes in the last while (30m, 2h, 3d, 1w) or since a local date or date and time (2026-12-01, \"2026-12-01 09:30\")"
+    )]
+    pub since: String,
+    #[arg(
+        long = "config",
+        value_name = "string",
+        default_value = "",
+        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)"
+    )]
+    pub config: String,
+    #[arg(long = "json", help = "Print the gaps as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+fn gaps_def() -> Def {
+    leaf!(GAPS, GapsArgs, run_gaps)
+}
+
+fn run_gaps(ctx: &Ctx, a: &GapsArgs) -> anyhow::Result<()> {
+    let mut cfg = load_config(&a.config)?.config;
+    cfg.log.enabled = true;
+    let Some(path) = cfg.log_path() else {
+        anyhow::bail!("no query log: HOME isn't set and [log].path is empty");
+    };
+    let since = log_since(&a.since)?;
+    let gaps = agent_index::qlog::gaps(&path, since.as_deref())
+        .map_err(|e| anyhow::anyhow!("reading the query log {}: {e}", path.display()))?;
+    if a.json {
+        return ctx.print_json(&serde_json::json!({"log": path, "gaps": gaps}));
+    }
+    let mut o = String::new();
+    if gaps.is_empty() {
+        let _ = writeln!(o, "No gaps logged in {}.", path.display());
+        return ctx.write_out(&o);
+    }
+    let _ = writeln!(o, "{} text searches named files the index's answer missed:", gaps.len());
+    let clean = |s: &str| -> String {
+        s.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect()
+    };
+    let home = std::env::var("HOME").unwrap_or_default();
+    let short = |p: &str| -> String {
+        match p.strip_prefix(&home) {
+            Some(rest) if !home.is_empty() && rest.starts_with('/') => format!("~{rest}"),
+            _ => p.to_string(),
+        }
+    };
+    for e in &gaps {
+        let Some(p) = &e.probe else { continue };
+        let who = e.agent.clone().unwrap_or_else(|| "(someone)".into());
+        let who = if e.subagent.is_empty() { who } else { format!("{who} ({})", e.subagent) };
+        let _ = writeln!(
+            o,
+            "  {}  {}  {} {:?} → \"{}\"",
+            clean(e.time.get(..16).unwrap_or(&e.time)).replace('T', " "),
+            clean(&who),
+            clean(&p.tool),
+            clean(&p.pattern),
+            clean(&e.query)
+        );
+        let found: Vec<String> = p.found_sample.iter().take(3).map(|f| short(f)).collect();
+        let _ = writeln!(o, "      search found {}: {}", p.found, clean(&found.join(", ")));
+        let ranked: Vec<String> = e.top.iter().take(3).map(|f| short(f)).collect();
+        if !ranked.is_empty() {
+            let _ = writeln!(o, "      index ranked: {}", clean(&ranked.join(", ")));
+        }
     }
     ctx.write_out(&o)
 }
@@ -3485,6 +3620,17 @@ pub(crate) fn top_paths(r: &agent_index::SearchResult) -> Vec<String> {
         .collect()
 }
 
+/// A grouped answer's first hit per side corpus (work, session, memory,
+/// pasted): its id, which the flat list's paths can't show.
+pub(crate) fn corpus_tops(r: &agent_index::SearchResult) -> std::collections::BTreeMap<String, String> {
+    r.groups
+        .iter()
+        .flatten()
+        .filter(|g| !matches!(g.corpus.as_str(), "code" | "prose"))
+        .filter_map(|g| g.hits.first().map(|h| (g.corpus.clone(), h.id.clone())))
+        .collect()
+}
+
 /// The flags every read command shares, for the log.
 fn log_common(e: &mut agent_index::qlog::Entry, store: &str, config: &str, json: bool) {
     e.flag("store", store, store.is_empty());
@@ -3494,7 +3640,7 @@ fn log_common(e: &mut agent_index::qlog::Entry, store: &str, config: &str, json:
 
 /// The warm process's socket: [serve].socket, else index.sock in the data
 /// directory.
-fn serve_socket(ctx: &Ctx, cfg: &agent_index::config::Config) -> PathBuf {
+pub(crate) fn serve_socket(ctx: &Ctx, cfg: &agent_index::config::Config) -> PathBuf {
     if cfg.serve.socket.is_empty() {
         agent_index::pg::serve::default_socket(&agent_index::path_beside(&ctx.cfg().database_path))
     } else {
@@ -3512,10 +3658,12 @@ fn run_search(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<()> {
     let pg = cfg.wants_pg(&a.store)?;
     let mut embed_on = None;
     let mut miss = None;
+    let mut corpus_top = Default::default();
     let res = if pg {
-        run_search_pg(ctx, a).map(|(top, on, m)| {
+        run_search_pg(ctx, a).map(|(top, on, m, ct)| {
             embed_on = on;
             miss = m;
+            corpus_top = ct;
             top
         })
     } else {
@@ -3531,6 +3679,7 @@ fn run_search(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<()> {
     e.embed_on = embed_on;
     e.host = ctx.cfg().host.clone();
     e.miss = miss;
+    e.corpus_top = corpus_top;
     e.flag("kind", a.kind.as_str(), a.kind.is_empty());
     e.flag("project", a.project.as_str(), a.project.is_empty());
     e.flag("under", a.under.as_str(), a.under.is_empty());
@@ -3632,7 +3781,9 @@ fn run_search_sqlite(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<(Vec<String>, 
 /// Search on the pg store; the answer's top paths, where its query vector
 /// was made (gpu or cpu) when the embedder has a server, and why it found
 /// nothing useful when it didn't (`agent_index::remote::miss`).
-type PgSearched = (Vec<String>, Option<String>, Option<String>);
+/// A pg search's top paths, where its query was embedded, why it missed,
+/// and its side corpora's first hits (for the log).
+type PgSearched = (Vec<String>, Option<String>, Option<String>, std::collections::BTreeMap<String, String>);
 
 fn run_search_pg(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<PgSearched> {
     use agent_index::pg::serve;
@@ -3670,7 +3821,7 @@ fn run_search_pg(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<PgSearched> {
         anyhow::bail!("the search gave no result");
     };
     let on = r.embedder.as_ref().map(|e| e.on.clone());
-    let top = (top_paths(&r), on, agent_index::remote::miss(&r));
+    let top = (top_paths(&r), on, agent_index::remote::miss(&r), corpus_tops(&r));
     // The ledger names the projects, for the blind-spot notes, read without
     // writing it; there are none to tell without one (a host that only
     // searches).

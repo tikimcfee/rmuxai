@@ -826,6 +826,21 @@ fn rerank_reorders_and_falls_back() {
         "{:#?}",
         r.hits
     );
+    // Each reranked hit carries its score; the explain line says the same.
+    for h in r
+        .hits
+        .iter()
+        .filter(|h| h.explain[0].starts_with("rerank #"))
+    {
+        let s = h
+            .rerank
+            .unwrap_or_else(|| panic!("{} reranked with no score", h.id));
+        assert!(
+            h.explain[0].ends_with(&format!("({s:.3})")),
+            "{:?} {s}",
+            h.explain
+        );
+    }
     // Nothing answers: the fused order, and why.
     cfg.reranker.endpoint = "http://127.0.0.1:9".into();
     cfg.reranker.timeout_ms = 500;
@@ -838,6 +853,10 @@ fn rerank_reorders_and_falls_back() {
         r.hits
             .iter()
             .any(|h| h.explain.iter().any(|e| e.contains("fused order kept")))
+    );
+    assert!(
+        r.hits.iter().all(|h| h.rerank.is_none()),
+        "no score without a reranker"
     );
 }
 
@@ -1796,6 +1815,7 @@ fn hit(id: &str, kind: &str, path: &Path) -> crate::query::Hit {
         blob: String::new(),
         here: String::new(),
         pinned: false,
+        rerank: None,
     }
 }
 

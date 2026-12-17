@@ -173,6 +173,7 @@ index related
 index stale
 index usage
 index misses
+index gaps
 index eval
 index eval run
 index eval compare
