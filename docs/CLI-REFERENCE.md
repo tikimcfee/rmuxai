@@ -844,6 +844,16 @@ agent friction add "<summary>" --practice <file>     # optional practice file ta
   existing files block until `--force` is passed (backing originals up under
   `.rmuxai/practice/backups/` first); pass `--dry-run` to preview without
   modifying disk.
+- A rule's `subagents: [TYPE, ...]` frontmatter sends its body to Claude Code
+  subagents of those types as they start, in every session on the host
+  (`agent hook`, on `SubagentStart`). Name the types that start without
+  CLAUDE.md: the built-in `Explore` and `Plan`, and a custom agent with
+  `omitClaudeMd: true`. A type that loads CLAUDE.md would get the rule twice
+  (your own agent named `Explore` replaces the built-in, and loads it), and
+  the built-in `web-fetch` runs no user hooks, so naming it does nothing. The
+  rules for one type may come to 10,000 characters, past which Claude Code
+  passes on only a preview; `practice check` refuses more. It takes effect
+  once the snapshot is active, without `apply`.
 - `practice status --host HOST` reads another host's status over the bus,
   store host or leaf (`OP_PRACTICE`'s `status` action, read-only): a host
   whose `--remote-ops` allows `practice` shares its store source directory,

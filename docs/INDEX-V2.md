@@ -366,7 +366,7 @@ looks, and the index hears what text search finds that it doesn't.
 agent owns (its Task subagents' calls fire the same hook, under the same
 session), after the service's own handling, only when that printed
 nothing and recorded its report. A session a person started never sees
-output. It needs the pg store (`[store]`) and the query log (`[log]`):
+a probe's output. It needs the pg store (`[store]`) and the query log (`[log]`):
 without either there is no probe. A panic or a failure in it is caught,
 written to the hook's error log, and changes nothing else.
 

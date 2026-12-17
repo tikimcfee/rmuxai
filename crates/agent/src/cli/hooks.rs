@@ -188,13 +188,14 @@ whose session runs that CLI, if any.
 
 Every session's report is recorded (agent sessions shows how each ended).
 An agent's session also gets the agent's report, as agent status reads it,
-and only there does hook print anything: held messages for Claude's Stop,
+and only there does hook print any of these: held messages for Claude's Stop,
 confined dream decisions for PreToolUse, and, after a Bash text search (rg,
 grep -r, git grep, fd, find -name), a few lines of what the index ranks for
 the same words when it adds something (a probe: [probe] in the index
 configuration; agent index usage and agent index gaps read what probes log).
-A session no agent owns, such as one a person started, never sees output
-from it.
+A session no agent owns, such as one a person started, sees output from it
+only when a subagent starts: the practice rules that name the subagent's type
+in "subagents", for the types Claude Code starts without CLAUDE.md.
 
 It always exits 0, so a reporting problem can't disturb a session; what went
 wrong goes to stderr and to logs/hook-errors.log in the data dir, which
@@ -247,10 +248,42 @@ pub fn run_hook(ctx: &Ctx, _args: &HookArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Places the session that fired the hook and records its report (Go:
-/// handleHook, after the payload is read).
+/// Records the report of the session that fired the hook and prints what it
+/// should hear (Go: handleHook, after the payload is read).
 pub(crate) fn handle_hook(ctx: &Ctx, payload: &[u8], at: Time) -> anyhow::Result<()> {
-    let svc = ctx.service()?;
+    let (mut out, mut res) = report_hook(ctx, payload, at);
+    // Whoever owns the session, and whether or not its report went through:
+    // the rules a starting subagent's harness didn't load for it.
+    if out.is_none() {
+        match subagent_rules(ctx, payload) {
+            Ok(o) => out = o,
+            Err(e) => res = and_err(res, e.context("the subagent's rules")),
+        }
+    }
+    if let Some(out) = out {
+        let mut stdout = ctx.out();
+        if let Err(werr) = stdout.write_all(&out).and_then(|()| stdout.flush()) {
+            res = and_err(res, anyhow::Error::new(werr).context("writing the hook's output"));
+        }
+    }
+    res
+}
+
+/// `res`, failed with `err` too.
+fn and_err(res: anyhow::Result<()>, err: anyhow::Error) -> anyhow::Result<()> {
+    Err(match res {
+        Ok(()) => err,
+        Err(e) => anyhow::anyhow!("{e:#}\n{err:#}"),
+    })
+}
+
+/// Places the session and records its report; what to print for it, if
+/// anything.
+fn report_hook(ctx: &Ctx, payload: &[u8], at: Time) -> (Option<Vec<u8>>, anyhow::Result<()>) {
+    let svc = match ctx.service() {
+        Ok(s) => s,
+        Err(e) => return (None, Err(e)),
+    };
     let claude_pid = super::root::getenv("CLAUDE_PID");
     let (hs, placed) = svc.find_hook_session(std::process::id() as i32, &hook_session_id(payload), &claude_pid);
     if let Err(err) = placed {
@@ -258,10 +291,11 @@ pub(crate) fn handle_hook(ctx: &Ctx, payload: &[u8], at: Time) -> anyhow::Result
         // agent got one.
         let (_, rerr) = svc.handle_claude_hook(&hs, payload, at);
         let err = err.context("placing the session");
-        return Err(match rerr {
-            Ok(()) => err,
-            Err(rerr) => anyhow::anyhow!("{err:#}\n{rerr:#}"),
-        });
+        let res = match rerr {
+            Ok(()) => Err(err),
+            Err(rerr) => and_err(Err(err), rerr),
+        };
+        return (None, res);
     }
     let (mut out, mut res) = svc.handle_claude_hook(&hs, payload, at);
     // An agent's own text search: the index's answer for the same words,
@@ -274,17 +308,42 @@ pub(crate) fn handle_hook(ctx: &Ctx, payload: &[u8], at: Time) -> anyhow::Result
             Err(e) => res = Err(e.context("the index probe")),
         }
     }
-    if let Some(out) = out {
-        let mut stdout = ctx.out();
-        if let Err(werr) = stdout.write_all(&out).and_then(|()| stdout.flush()) {
-            let werr = anyhow::Error::new(werr).context("writing the hook's output");
-            res = Err(match res {
-                Ok(()) => werr,
-                Err(e) => anyhow::anyhow!("{e:#}\n{werr:#}"),
-            });
-        }
+    (out, res)
+}
+
+/// The hook's output for a SubagentStart (its additionalContext): the active
+/// practice rules that name the subagent's type in `subagents`, since Claude
+/// Code starts some built-in types without CLAUDE.md. None for every other
+/// event and type, and on a host with no practice snapshot.
+fn subagent_rules(ctx: &Ctx, payload: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
+    #[derive(serde::Deserialize, Default)]
+    #[serde(default)]
+    struct Start {
+        hook_event_name: String,
+        agent_type: String,
     }
-    res
+    let (p, _): (Start, _) = agent_base::gostd::json::from_slice_partial(payload);
+    if p.hook_event_name != "SubagentStart" || p.agent_type.is_empty() {
+        return Ok(None);
+    }
+    let Some(active) = agent_practice::snapshot::load_active(ctx.data_dir())? else {
+        return Ok(None);
+    };
+    let Some(text) = agent_practice::render::render_for_subagent(
+        &active.store,
+        &ctx.cfg().host,
+        "claude",
+        &p.agent_type,
+    ) else {
+        return Ok(None);
+    };
+    let out = serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": "SubagentStart",
+            "additionalContext": text,
+        }
+    });
+    Ok(Some(serde_json::to_vec(&out)?))
 }
 
 /// The payload's session_id, as Go's json.Unmarshal into a struct of that

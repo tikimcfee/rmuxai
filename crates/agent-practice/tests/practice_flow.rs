@@ -6,7 +6,7 @@ use agent_practice::materialize::{
     AppliedManifest, ApplyChange, ApplyOptions, applied_matches_meta, apply,
     inspect_detected_harnesses, is_harness_applied_at,
 };
-use agent_practice::render::{RenderOptions, render_always_on, render_bundle};
+use agent_practice::render::{RenderOptions, render_always_on, render_bundle, render_for_subagent};
 use agent_practice::snapshot::{export_active_bundle, install_bundle, load_active, publish};
 use agent_practice::store::{IssueSeverity, PracticeStore, check_repo};
 use tempfile::TempDir;
@@ -255,6 +255,62 @@ fn validate_rejects_traversal_and_reserved_skill() {
     assert_eq!(rendered_hub.rule_ids, vec!["50-host-hub"]);
     let rendered_other = render_always_on(&ov_store, "other", "claude", None);
     assert_eq!(rendered_other.rule_ids, vec!["10-core"]);
+}
+
+#[test]
+fn a_rule_reaches_the_subagent_types_it_names() {
+    let tmp = TempDir::new().unwrap();
+    let src = tmp.path().join("store");
+    seed_store(&src);
+    let rule = |name: &str, head: &str, body: &str| {
+        write(
+            &src,
+            &format!("rules/{name}.md"),
+            &format!("---\nid: {name}\n{head}\n---\n\n{body}\n"),
+        );
+    };
+    rule(
+        "00-both",
+        "priority: 0\nsubagents: [Explore, Plan]",
+        "# Both",
+    );
+    rule(
+        "20-hub",
+        "scope: host:hub\nsubagents: [Explore]",
+        "# Hub only",
+    );
+    rule(
+        "30-agy",
+        "harnesses: [agy]\nsubagents: [Explore]",
+        "# Not Claude",
+    );
+    let store = PracticeStore::load(&src).unwrap();
+    assert!(store.validate().is_empty());
+
+    let got = |host: &str, t: &str| render_for_subagent(&store, host, "claude", t);
+    assert_eq!(
+        got("hub", "Explore").as_deref(),
+        Some("# Both\n\n# Hub only")
+    );
+    assert_eq!(got("laptop", "Explore").as_deref(), Some("# Both"));
+    assert_eq!(got("hub", "Plan").as_deref(), Some("# Both"));
+    assert_eq!(got("hub", "reader"), None);
+
+    // Over what Claude Code hands over whole, on the one host it is.
+    rule(
+        "20-hub",
+        "scope: host:hub\nsubagents: [Explore]",
+        &format!("{}{}", "é".repeat(100), "x".repeat(9_895)),
+    );
+    let issues = PracticeStore::load(&src).unwrap().validate();
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert_eq!(issues[0].severity, IssueSeverity::Error);
+    assert!(
+        issues[0]
+            .message
+            .starts_with("the rules for Explore subagents on host:hub are 10003 characters"),
+        "{issues:?}"
+    );
 }
 
 #[test]

@@ -66,7 +66,9 @@ Claude Code then runs `agent hook` for every session on the machine. It
 works out from the running processes whether the session is an agent's:
 an agent's gets its status reported, held messages handed over, and dream/act
 confinement enforced when confined; any other session is only recorded, so
-`agent sessions` can say how it ended, and never sees output from the hook.
+`agent sessions` can say how it ended, and hears from the hook only when it
+starts a subagent your practice rules name (`subagents`, in
+`docs/CLI-REFERENCE.md`).
 `install` leaves your other hooks and settings alone, backs the file up to
 `.rmuxai/backups/` first, and does nothing when it's already current;
 `agent hooks remove` takes the entries out. `agent spawn --backend claude`

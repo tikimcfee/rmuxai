@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use crate::is_safe_ident;
 use crate::repo_id::resolve_repo_identity;
 use crate::snapshot::SnapshotMeta;
-use crate::store::PracticeStore;
+use crate::store::{PracticeStore, RuleDoc};
 
 /// Rendered always-on standing rules for one `(host, harness)` pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,24 +50,7 @@ pub fn render_always_on(
     );
     let mut rule_ids = Vec::new();
 
-    // First collect matching rules and honor any explicit `overrides` declared
-    // by active rules for this `(host, harness)`.
-    let matching: Vec<_> = store
-        .rules
-        .iter()
-        .filter(|rule| {
-            rule.trigger == "always" && rule.matches_host(host) && rule.matches_harness(harness)
-        })
-        .collect();
-    let suppressed: BTreeSet<&str> = matching
-        .iter()
-        .flat_map(|r| r.overrides.iter().map(String::as_str))
-        .collect();
-
-    for rule in matching {
-        if suppressed.contains(rule.id.as_str()) {
-            continue;
-        }
+    for rule in always_on(store, host, harness) {
         rule_ids.push(rule.id.clone());
         markdown.push('\n');
         markdown.push_str(rule.body.trim_end());
@@ -82,6 +65,41 @@ pub fn render_always_on(
         practice_ver: ver,
         content_sha256: meta.map_or_else(String::new, |m| m.content_sha256.clone()),
     }
+}
+
+/// The always-on rules for `(host, harness)` in `(priority, id)` order, less
+/// those another of them `overrides`.
+fn always_on<'a>(store: &'a PracticeStore, host: &str, harness: &str) -> Vec<&'a RuleDoc> {
+    let mut rules: Vec<&RuleDoc> = store
+        .rules
+        .iter()
+        .filter(|rule| {
+            rule.trigger == "always" && rule.matches_host(host) && rule.matches_harness(harness)
+        })
+        .collect();
+    let suppressed: BTreeSet<&str> = rules
+        .iter()
+        .flat_map(|r| r.overrides.iter().map(String::as_str))
+        .collect();
+    rules.retain(|r| !suppressed.contains(r.id.as_str()));
+    rules
+}
+
+/// Renders the always-on rules that name `agent_type` in `subagents`, for a
+/// subagent whose harness starts it without the rules file. None when no rule
+/// names it.
+pub fn render_for_subagent(
+    store: &PracticeStore,
+    host: &str,
+    harness: &str,
+    agent_type: &str,
+) -> Option<String> {
+    let bodies: Vec<&str> = always_on(store, host, harness)
+        .into_iter()
+        .filter(|r| r.subagents.iter().any(|t| t == agent_type))
+        .map(|r| r.body.trim())
+        .collect();
+    (!bodies.is_empty()).then(|| bodies.join("\n\n"))
 }
 
 /// Renders a named role overlay (`roles/<name>.md`) if present in the store.

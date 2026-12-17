@@ -1139,7 +1139,7 @@ What the code maps the observed payloads to:
 | `Stop` | idle | sets `_result`; stays processing while background tasks (shells, subagents) are running, since their completion starts a new turn. With messages held, processing, event `delivered`, and the hook prints them (see [Held messages](#held-messages)) |
 | `StopFailure` | error | e.g. API error, rate limit |
 | `SessionEnd` | ended (quit) | detail: Claude's reason (`prompt_input_exit`, `logout`, ...); ends every pending prompt. Ignored for `reason: clear` (a `SessionStart` follows); the session's own report is then `ended (replaced)`, detail `/clear` |
-| `SubagentStart`, `SubagentStop` | — | not an agent report; the global hook records the subagent's session report (`processing`, then `ended (finished)`) |
+| `SubagentStart`, `SubagentStop` | — | not an agent report; the global hook records the subagent's session report (`processing`, then `ended (finished)`), and on `SubagentStart` prints the practice rules that name the subagent's type (see [The global hook](#the-global-hook-agent-hook)) |
 
 **agy** (`AgyBackend::parse_hook_event`,
 `crates/agent-backend/src/namedagents/agy.rs`):
@@ -1253,8 +1253,14 @@ Then `handle_claude_hook`:
   as `report --hook` would (no spawn id). For a main-session event it first
   sets `_hooked_session` to the payload's session id, so the very `Stop`
   that follows can hand over held messages. Only here does the hook print
-  anything (held messages, the `PreToolUse` approval): a session no agent
-  owns never sees output from it.
+  held messages and the `PreToolUse` approval.
+
+Last, for any session, an agent's or not, and whether or not its report went
+through: on `SubagentStart`, `subagent_rules` (`crates/agent/src/cli/hooks.rs`)
+prints as `additionalContext` the active practice snapshot's always-on rules
+whose `subagents` names the payload's `agent_type`. Claude Code starts its
+built-in `Explore` and `Plan` without CLAUDE.md, so the rendered rules don't
+reach them. This is the only output a session no agent owns sees.
 
 It exits 0 whatever goes wrong once it runs (like `report --hook`, it
 exits 1 only if the binary can't start, e.g. the database can't be opened).

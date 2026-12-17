@@ -129,6 +129,10 @@ pub struct HarnessPathsConfig {
     pub plugin_name: String,
 }
 
+/// The most characters of a hook's additionalContext Claude Code hands over
+/// whole; a longer text becomes a file and a preview.
+const MAX_HOOK_CONTEXT_CHARS: usize = 10_000;
+
 /// Scope of a standing rule or skill.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RuleScope {
@@ -176,6 +180,9 @@ pub struct RuleDoc {
     pub harnesses: Vec<String>,
     pub priority: i64,
     pub overrides: Vec<String>,
+    /// Subagent types (as Claude Code's `agent_type` names them) that start
+    /// without the rendered rules file and get this rule from `agent hook`.
+    pub subagents: Vec<String>,
     pub summary: String,
     pub body: String,
     pub raw_bytes: usize,
@@ -508,10 +515,16 @@ impl PracticeStore {
             }
         }
 
-        // Always-on rendered byte budgets for global-only and each declared host.
+        // Always-on rendered byte budgets for global-only and each declared host,
+        // and the size of what each named subagent type gets there.
         let mut hosts = vec![String::new()];
         hosts.extend(self.declared_hosts());
         let max_bytes = self.manifest.budgets.max_always_on_bytes;
+        let subagents: BTreeSet<&str> = self
+            .rules
+            .iter()
+            .flat_map(|r| r.subagents.iter().map(String::as_str))
+            .collect();
         for host in &hosts {
             let scope = if host.is_empty() {
                 "global".to_string()
@@ -527,6 +540,19 @@ impl PracticeStore {
                         message: format!(
                             "rendered always-on rules for {scope}/{harness} are {} B, exceeding max_always_on_bytes ({max_bytes} B)",
                             rendered.byte_len
+                        ),
+                    });
+                }
+            }
+            for agent_type in &subagents {
+                let chars = crate::render::render_for_subagent(self, host, "claude", agent_type)
+                    .map_or(0, |text| text.chars().count());
+                if chars > MAX_HOOK_CONTEXT_CHARS {
+                    issues.push(CheckIssue {
+                        severity: IssueSeverity::Error,
+                        path: self.manifest.defaults.rules_dir.clone(),
+                        message: format!(
+                            "the rules for {agent_type} subagents on {scope} are {chars} characters; over {MAX_HOOK_CONTEXT_CHARS}, Claude Code gives the subagent only a preview: name {agent_type} in fewer rules"
                         ),
                     });
                 }
@@ -745,6 +771,7 @@ fn load_rules(root: &Path, rules_dir: &str) -> Result<Vec<RuleDoc>> {
             .with_context(|| format!("{rel_path}: invalid priority"))?
             .unwrap_or(50);
         let overrides = parsed.get_list("overrides").unwrap_or_default();
+        let subagents = parsed.get_list("subagents").unwrap_or_default();
         let summary = parsed.get_str("summary").unwrap_or("").to_string();
 
         rules.push(RuleDoc {
@@ -756,6 +783,7 @@ fn load_rules(root: &Path, rules_dir: &str) -> Result<Vec<RuleDoc>> {
             harnesses,
             priority,
             overrides,
+            subagents,
             summary,
             body: parsed.body,
             raw_bytes: raw.len(),

@@ -268,6 +268,70 @@ fn hook_records_payloads_go_takes() {
     assert_eq!(got("s3"), ("Stop".into(), "idle".into(), "turn finished".into()));
 }
 
+// A subagent of a type a practice rule names gets that rule as it starts, in
+// a session no agent owns; other types, other events and a host with no
+// snapshot hear nothing.
+#[test]
+fn hook_gives_a_starting_subagent_the_rules_that_name_it() {
+    crate::require_termd!();
+    let mut env = TestEnv::with_termd();
+    let fire = |env: &mut TestEnv, event: &str, agent_type: &str| {
+        let payload = serde_json::json!({
+            "hook_event_name": event, "session_id": "s1", "agent_id": "a1", "agent_type": agent_type,
+        });
+        env.ctx.set_stdin(std::io::Cursor::new(payload.to_string().into_bytes()));
+        let (out, res) = env.run(&["hook"]);
+        res.unwrap();
+        assert_eq!(env.take_err(), "", "{event} {agent_type}");
+        out
+    };
+    assert_eq!(fire(&mut env, "SubagentStart", "Explore"), "", "no snapshot");
+
+    let store = env.dir.path().join("store");
+    std::fs::create_dir_all(store.join("rules")).unwrap();
+    std::fs::write(store.join("practice.toml"), "schema_version = 1\nstore_id = \"test-fleet\"\n").unwrap();
+    std::fs::write(
+        store.join("rules/00-hello.md"),
+        "---\nid: 00-hello\nsubagents: [Explore, Plan]\n---\n\n# Hello\nYou're \"welcome\" here.\n",
+    )
+    .unwrap();
+    std::fs::write(store.join("rules/10-rest.md"), "---\nid: 10-rest\n---\n\n# The rest\n").unwrap();
+    let data_dir = std::path::Path::new(&env.ctx.cfg().database_path).parent().unwrap().to_path_buf();
+    agent_practice::snapshot::publish(&store, &data_dir, false).unwrap();
+
+    for agent_type in ["Explore", "Plan"] {
+        let out: serde_json::Value =
+            serde_json::from_str(&fire(&mut env, "SubagentStart", agent_type)).unwrap();
+        assert_eq!(
+            out,
+            serde_json::json!({"hookSpecificOutput": {
+                "hookEventName": "SubagentStart",
+                "additionalContext": "# Hello\nYou're \"welcome\" here.",
+            }})
+        );
+    }
+    assert_eq!(fire(&mut env, "SubagentStart", "reader"), "", "a type no rule names");
+    assert_eq!(fire(&mut env, "SubagentStop", "Explore"), "", "another event");
+
+    // Printed even when the report fails.
+    let at = agent_store::Time::now();
+    let payload = br#"{"hook_event_name":"SubagentStart","agent_type":"Plan"}"#;
+    let err = format!("{:#}", super::handle_hook(&env.ctx, payload, at).unwrap_err());
+    assert!(err.contains("a SubagentStart payload with no session_id"), "{err}");
+    assert!(env.take_out().contains("# Hello"), "the rules despite the failed report");
+
+    // A snapshot that doesn't load is logged, and the report still recorded.
+    std::fs::write(data_dir.join("practice/current/practice.toml"), "not toml").unwrap();
+    env.ctx.set_stdin(std::io::Cursor::new(
+        br#"{"hook_event_name":"SubagentStart","session_id":"s1","agent_id":"a2","agent_type":"Plan"}"#.to_vec(),
+    ));
+    let (out, res) = env.run(&["hook"]);
+    res.unwrap();
+    assert_eq!(out, "");
+    assert!(env.take_err().contains("the subagent's rules: "), "the failure is logged");
+    assert!(env.service().session_reports().unwrap().contains_key("agent-a2"));
+}
+
 // A confined agent's PreToolUse report that can't decide (here: no such
 // agent) fails, which blocks the tool call; without --confined it stays
 // quiet and succeeds, as hooks must for everyone else.
