@@ -16,17 +16,19 @@ use serde_json::value::RawValue;
 use crate::client::{CallbackSubscription, Conn, Msg};
 use crate::contract::{Caller, is_valid_name, rpc_caller_of, subject_rpc_any_caller};
 use crate::contract::{
-    CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, DeliverResponse, FleetHost,
-    FleetRequest, KeysRequest, KeysResponse, LogsRequest, LogsResponse, MAX_TRANSCRIPT_REPLY,
+    CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, DEFAULT_READ_FILE_BYTES,
+    DeliverResponse, FleetHost, FleetRequest, KeysRequest, KeysResponse, LogsRequest, LogsResponse,
+    MAX_READ_FILE_BYTES, MAX_READ_FILE_PATH_BYTES, MAX_TRANSCRIPT_REPLY,
     MAX_TRANSCRIPT_SESSION_TOKEN, OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_INDEX, OP_KEYS, OP_LOGS,
-    OP_MANAGE, OP_PRACTICE, OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER, OP_SEND,
-    OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_STREAM, OP_TASKS, OP_TRANSCRIPT, PracticeReply,
-    PracticeRequest, RESPONSE_DELIVER, RPCResponse, RespondRequest, RespondResponse,
-    RestartRequest, RestartResponse, ResumeRequest, ResumeResponse, ReviveRequest, ReviveResponse,
-    STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, SendRequest, SendResponse, SpawnRequest,
-    SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest,
-    StatusResponse, TaskReply, TaskRequest, TranscriptRequest, TranscriptResponse, parse_agent_ref,
-    validate_agent, validate_host, validate_transcript_session_id,
+    OP_MANAGE, OP_PRACTICE, OP_READ_FILE, OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER,
+    OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_STREAM, OP_TASKS, OP_TRANSCRIPT,
+    PracticeReply, PracticeRequest, RESPONSE_DELIVER, RPCResponse, ReadFileRequest,
+    ReadFileResponse, RespondRequest, RespondResponse, RestartRequest, RestartResponse,
+    ResumeRequest, ResumeResponse, ReviveRequest, ReviveResponse, STAGE_ACTIONS, STAGE_CLOSE,
+    STAGE_LIST, STAGE_STAGE, SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest,
+    StageResponse, StateRequest, StateResponse, StatusRequest, StatusResponse, TaskReply,
+    TaskRequest, TranscriptRequest, TranscriptResponse, parse_agent_ref, validate_agent,
+    validate_host, validate_transcript_session_id,
 };
 use crate::runtime::{CancelFn, Context};
 
@@ -116,6 +118,11 @@ pub const MAX_INDEX_IN_FLIGHT: usize = 3;
 /// `send`, or `manage`. More get a `"busy"` reply.
 pub const MAX_TRANSCRIPT_IN_FLIGHT: usize = 8;
 
+/// Bounds `read_file` reads a bus serves at once, apart from [`MAX_IN_FLIGHT`]:
+/// reading and base64-encoding up to 8 MiB files must never starve `status`,
+/// `send`, or `manage`. More get a `"busy"` reply.
+pub const MAX_READ_FILE_IN_FLIGHT: usize = 8;
+
 /// Executes RPC ops on the local host, one method per op (`RPCHandler` in Go).
 pub trait Handler: Send + Sync + 'static {
     fn status(&self, ctx: &Context, req: StatusRequest) -> anyhow::Result<StatusResponse>;
@@ -202,6 +209,10 @@ pub trait Handler: Send + Sync + 'static {
     ) -> anyhow::Result<TranscriptResponse> {
         anyhow::bail!("this host's bus doesn't serve {OP_TRANSCRIPT}")
     }
+    /// Reads one bounded regular file on this host (`OP_READ_FILE`).
+    fn read_file(&self, _ctx: &Context, _req: ReadFileRequest) -> anyhow::Result<ReadFileResponse> {
+        anyhow::bail!("this host's bus doesn't serve {OP_READ_FILE}")
+    }
 }
 
 type OpRunner = fn(&Context, &dyn Handler, &[u8]) -> anyhow::Result<Option<Box<RawValue>>>;
@@ -227,6 +238,7 @@ const RPC_OPS: &[(&str, OpRunner)] = &[
     (OP_REVIVE, run_revive),
     (OP_RESTART, run_restart),
     (OP_TRANSCRIPT, run_transcript),
+    (OP_READ_FILE, run_read_file),
 ];
 
 fn find_op(op: &str) -> Option<(&'static str, OpRunner)> {
@@ -597,6 +609,38 @@ fn run_transcript(
     encode_opt(OP_TRANSCRIPT, h.transcript(ctx, req)?)
 }
 
+fn run_read_file(
+    ctx: &Context,
+    h: &dyn Handler,
+    data: &[u8],
+) -> anyhow::Result<Option<Box<RawValue>>> {
+    let mut req: ReadFileRequest = decode(OP_READ_FILE, data)?;
+    if req.path.is_empty() {
+        anyhow::bail!("read_file request's path is empty");
+    }
+    if req.path.len() > MAX_READ_FILE_PATH_BYTES {
+        anyhow::bail!(
+            "read_file request's path exceeds {} bytes",
+            MAX_READ_FILE_PATH_BYTES
+        );
+    }
+    if req.path.as_bytes().contains(&0) {
+        anyhow::bail!("read_file request's path contains a NUL byte");
+    }
+    if !req.path.starts_with('/') && !req.path.starts_with("~/") {
+        anyhow::bail!(
+            "read_file request's path {} must be an absolute path or start with \"~/\"",
+            quote(&req.path)
+        );
+    }
+    req.max_bytes = if req.max_bytes == 0 {
+        DEFAULT_READ_FILE_BYTES
+    } else {
+        req.max_bytes.min(MAX_READ_FILE_BYTES)
+    };
+    encode_opt(OP_READ_FILE, h.read_file(ctx, req)?)
+}
+
 fn run_state(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
     let req: StateRequest = decode(OP_STATE, data)?;
     validate_agent(&req.agent)?;
@@ -831,6 +875,9 @@ struct ServerState {
     /// `transcript` reads in flight, which `in_flight` and `local_in_flight`
     /// don't count.
     transcript_in_flight: usize,
+    /// `read_file` reads in flight, which `in_flight` and `local_in_flight`
+    /// don't count.
+    read_file_in_flight: usize,
     active_workers: usize,
     /// Ensures a counter-underflow clamp is logged at most once per [`RpcServer`].
     clamp_warned: bool,
@@ -842,6 +889,7 @@ impl ServerState {
         match op {
             OP_INDEX => (&mut self.index_in_flight, MAX_INDEX_IN_FLIGHT),
             OP_TRANSCRIPT => (&mut self.transcript_in_flight, MAX_TRANSCRIPT_IN_FLIGHT),
+            OP_READ_FILE => (&mut self.read_file_in_flight, MAX_READ_FILE_IN_FLIGHT),
             _ => (&mut self.in_flight, MAX_IN_FLIGHT),
         }
     }
@@ -852,6 +900,7 @@ impl ServerState {
         match op {
             OP_INDEX => (&mut self.index_in_flight, MAX_INDEX_IN_FLIGHT),
             OP_TRANSCRIPT => (&mut self.transcript_in_flight, MAX_TRANSCRIPT_IN_FLIGHT),
+            OP_READ_FILE => (&mut self.read_file_in_flight, MAX_READ_FILE_IN_FLIGHT),
             _ => (&mut self.local_in_flight, MAX_LOCAL_IN_FLIGHT),
         }
     }
@@ -871,6 +920,7 @@ impl ServerState {
                 let slot_name = match op {
                     OP_INDEX => "index_in_flight",
                     OP_TRANSCRIPT => "transcript_in_flight",
+                    OP_READ_FILE => "read_file_in_flight",
                     _ => "local_in_flight",
                 };
                 let count = self.local_budget(op).0;
@@ -882,6 +932,7 @@ impl ServerState {
                 let slot_name = match op {
                     OP_INDEX => "index_in_flight",
                     OP_TRANSCRIPT => "transcript_in_flight",
+                    OP_READ_FILE => "read_file_in_flight",
                     _ => "in_flight",
                 };
                 let count = self.budget(op).0;
@@ -975,6 +1026,7 @@ const CACHE_KEEPING_OPS: &[&str] = &[
     OP_TASKS,
     OP_PRACTICE,
     OP_TRANSCRIPT,
+    OP_READ_FILE,
 ];
 
 // MAX_CACHED_REPLIES bounds the distinct manage requests kept at once.
@@ -1216,7 +1268,8 @@ impl RpcServer {
         // caller already holds a `LocalSlotGuard` for this request. Construct
         // the guard inside the same branch that increments the counters so a
         // guard can never exist (or drop) without a matching increment.
-        let need_slot = !has_local_slot || matches!(static_op, OP_INDEX | OP_TRANSCRIPT);
+        let need_slot =
+            !has_local_slot || matches!(static_op, OP_INDEX | OP_TRANSCRIPT | OP_READ_FILE);
         let _guard = if need_slot {
             let (lock, _) = &*self.state;
             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1228,6 +1281,7 @@ impl RpcServer {
                 let what = match static_op {
                     OP_INDEX => "index ",
                     OP_TRANSCRIPT => "transcript ",
+                    OP_READ_FILE => "read_file ",
                     _ => "local ",
                 };
                 return Err(format!("busy: {max} {what}requests already in flight"));
@@ -1369,6 +1423,7 @@ pub fn serve_rpc<S: AsRef<str>>(
             local_in_flight: 0,
             index_in_flight: 0,
             transcript_in_flight: 0,
+            read_file_in_flight: 0,
             active_workers: 0,
             clamp_warned: false,
         }),
@@ -1443,6 +1498,7 @@ pub fn serve_rpc<S: AsRef<str>>(
                     let what = match op {
                         OP_INDEX => "index ",
                         OP_TRANSCRIPT => "transcript ",
+                        OP_READ_FILE => "read_file ",
                         _ => "",
                     };
                     reply(
@@ -1730,6 +1786,7 @@ mod tests {
         assert!(CACHE_KEEPING_OPS.contains(&OP_TASKS));
         assert!(CACHE_KEEPING_OPS.contains(&OP_PRACTICE));
         assert!(CACHE_KEEPING_OPS.contains(&OP_TRANSCRIPT));
+        assert!(CACHE_KEEPING_OPS.contains(&OP_READ_FILE));
         assert!(!CACHE_KEEPING_OPS.contains(&OP_SEND));
     }
 
@@ -1935,6 +1992,88 @@ mod tests {
     }
 
     #[test]
+    fn run_read_file_validates_paths_and_clamps_max_bytes() {
+        struct CapReadFile(Mutex<Option<ReadFileRequest>>);
+        impl Handler for CapReadFile {
+            fn status(&self, _: &Context, _: StatusRequest) -> anyhow::Result<StatusResponse> {
+                unreachable!()
+            }
+            fn capture(&self, _: &Context, _: CaptureRequest) -> anyhow::Result<CaptureResponse> {
+                unreachable!()
+            }
+            fn send(&self, _: &Context, _: SendRequest) -> anyhow::Result<SendResponse> {
+                unreachable!()
+            }
+            fn respond(&self, _: &Context, _: RespondRequest) -> anyhow::Result<RespondResponse> {
+                unreachable!()
+            }
+            fn deliver(&self, _: &Context, _: RespondRequest) -> anyhow::Result<DeliverResponse> {
+                unreachable!()
+            }
+            fn keys(&self, _: &Context, _: KeysRequest) -> anyhow::Result<()> {
+                unreachable!()
+            }
+            fn spawn(&self, _: &Context, _: SpawnRequest) -> anyhow::Result<SpawnResponse> {
+                unreachable!()
+            }
+            fn logs(&self, _: &Context, _: LogsRequest) -> anyhow::Result<LogsResponse> {
+                unreachable!()
+            }
+            fn resume(&self, _: &Context, _: ResumeRequest) -> anyhow::Result<ResumeResponse> {
+                unreachable!()
+            }
+            fn read_file(
+                &self,
+                _: &Context,
+                req: ReadFileRequest,
+            ) -> anyhow::Result<ReadFileResponse> {
+                *self.0.lock().unwrap() = Some(req.clone());
+                Ok(ReadFileResponse {
+                    path: req.path,
+                    max_bytes: req.max_bytes,
+                    ceiling_bytes: MAX_READ_FILE_BYTES,
+                    ..Default::default()
+                })
+            }
+        }
+
+        let ctx = Context::background();
+        let h = CapReadFile(Mutex::new(None));
+        let too_long = format!(r#"{{"path":"/{}"}}"#, "a".repeat(MAX_READ_FILE_PATH_BYTES));
+        for bad in [
+            br#"{}"#.as_slice(),
+            br#"{"path":""}"#,
+            br#"{"path":"relative/file.txt"}"#,
+            br#"{"path":"~otheruser/file.txt"}"#,
+            br#"{"path":"~"}"#,
+            br#"{"path":"/tmp/bad\u0000name"}"#,
+            too_long.as_bytes(),
+        ] {
+            assert!(
+                run_read_file(&ctx, &h, bad).is_err(),
+                "accepted bad read_file request: {}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+
+        // Default max_bytes == 0 -> DEFAULT_READ_FILE_BYTES.
+        run_read_file(&ctx, &h, br#"{"path":"/tmp/a.rs"}"#).unwrap();
+        let got = h.0.lock().unwrap().take().unwrap();
+        assert_eq!(got.path, "/tmp/a.rs");
+        assert_eq!(got.max_bytes, DEFAULT_READ_FILE_BYTES);
+
+        // Values above MAX_READ_FILE_BYTES clamp to MAX_READ_FILE_BYTES.
+        let huge = format!(
+            r#"{{"path":"~/notes.md","max_bytes":{}}}"#,
+            MAX_READ_FILE_BYTES * 4
+        );
+        run_read_file(&ctx, &h, huge.as_bytes()).unwrap();
+        let got = h.0.lock().unwrap().take().unwrap();
+        assert_eq!(got.path, "~/notes.md");
+        assert_eq!(got.max_bytes, MAX_READ_FILE_BYTES);
+    }
+
+    #[test]
     fn test_stage_request_validation() {
         let ok: StageRequest = decode(
             OP_STAGE,
@@ -1984,7 +2123,8 @@ mod tests {
             local_in_flight: 1,
             index_in_flight: 1,
             transcript_in_flight: 1,
-            active_workers: 4,
+            read_file_in_flight: 1,
+            active_workers: 5,
             clamp_warned: false,
         };
 
@@ -1999,6 +2139,10 @@ mod tests {
                 .is_none()
         );
         assert!(
+            st.release_slot_locked(SlotKind::RemoteOp(OP_READ_FILE))
+                .is_none()
+        );
+        assert!(
             st.release_slot_locked(SlotKind::RemoteOp(OP_FLEET))
                 .is_none()
         );
@@ -2006,6 +2150,7 @@ mod tests {
         assert_eq!(st.local_in_flight, 0);
         assert_eq!(st.index_in_flight, 0);
         assert_eq!(st.transcript_in_flight, 0);
+        assert_eq!(st.read_file_in_flight, 0);
         assert_eq!(st.active_workers, 0);
         assert!(!st.clamp_warned);
 
@@ -2035,6 +2180,7 @@ mod tests {
             local_in_flight: 0,
             index_in_flight: 0,
             transcript_in_flight: 0,
+            read_file_in_flight: 0,
             active_workers: 1,
             clamp_warned: false,
         };
@@ -2056,6 +2202,7 @@ mod tests {
                 local_in_flight: 0,
                 index_in_flight: 1,
                 transcript_in_flight: 1,
+                read_file_in_flight: 0,
                 active_workers: 3,
                 clamp_warned: false,
             }),
@@ -2107,6 +2254,7 @@ mod tests {
                 local_in_flight: 0,
                 index_in_flight: 0,
                 transcript_in_flight: 0,
+                read_file_in_flight: 0,
                 active_workers: 0,
                 clamp_warned: false,
             }),

@@ -5,6 +5,7 @@
 //! or TLS), mirroring `g3d-wire`.
 
 pub mod actions;
+mod base64;
 pub mod control;
 pub mod events;
 pub mod fleet;
@@ -20,13 +21,15 @@ pub mod transcript;
 pub mod validate;
 
 pub use actions::{
-    CleanupRequest, CleanupResponse, DeliverResponse, LogsRequest, LogsResponse, MAX_LOGS_REPLY,
-    MAX_TRANSCRIPT_REPLY, OP_CLEANUP, OP_FLEET, OP_LOGS, OP_MANAGE, OP_RESPOND, OP_RESUME,
-    OP_REVIVE, OP_STAGE, OP_TASKS, OP_TRANSCRIPT, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS,
-    RESPONSE_DELIVER, RESPONSE_DENY, RESPONSE_TEXT, RespondRequest, RespondResponse, ResumeRequest,
-    ResumeResponse, ReviveRequest, ReviveResponse, STAGE_ACTIONS, STAGE_CLOSE, STAGE_ERROR,
-    STAGE_INPUT_FULL, STAGE_LIST, STAGE_NO_TERMINAL, STAGE_NOT_STAGED, STAGE_STAGE,
-    STAGE_UNANSWERED, StageRequest, StageResponse, StagedInfo, StagedTerminalInfo,
+    CleanupRequest, CleanupResponse, DEFAULT_READ_FILE_BYTES, DeliverResponse, LogsRequest,
+    LogsResponse, MAX_LOGS_REPLY, MAX_READ_FILE_BYTES, MAX_READ_FILE_PATH_BYTES,
+    MAX_TRANSCRIPT_REPLY, OP_CLEANUP, OP_FLEET, OP_LOGS, OP_MANAGE, OP_READ_FILE, OP_RESPOND,
+    OP_RESUME, OP_REVIVE, OP_STAGE, OP_TASKS, OP_TRANSCRIPT, RESPONSE_APPROVE,
+    RESPONSE_APPROVE_ALWAYS, RESPONSE_DELIVER, RESPONSE_DENY, RESPONSE_TEXT, ReadFileRequest,
+    ReadFileResponse, RespondRequest, RespondResponse, ResumeRequest, ResumeResponse,
+    ReviveRequest, ReviveResponse, STAGE_ACTIONS, STAGE_CLOSE, STAGE_ERROR, STAGE_INPUT_FULL,
+    STAGE_LIST, STAGE_NO_TERMINAL, STAGE_NOT_STAGED, STAGE_STAGE, STAGE_UNANSWERED, StageRequest,
+    StageResponse, StagedInfo, StagedTerminalInfo,
 };
 pub use control::{
     CAP_ROSTER, CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS, CONTROL_EV_BUS,
@@ -1036,6 +1039,60 @@ mod tests {
             ..Default::default()
         };
         assert!(oversized.decode_content().is_err());
+    }
+
+    #[test]
+    fn read_file_wire_round_trip_and_limits() {
+        assert_eq!(OP_READ_FILE, "read_file");
+        let req = ReadFileRequest {
+            path: "/tmp/example.rs".into(),
+            max_bytes: 0,
+        };
+        let req_json = serde_json::to_string(&req).unwrap();
+        assert!(
+            !req_json.contains("max_bytes"),
+            "zero max_bytes omitted: {req_json}"
+        );
+        assert_eq!(
+            serde_json::from_str::<ReadFileRequest>(&req_json).unwrap(),
+            req
+        );
+
+        let payload = b"fn main() {\n\t// \x1b]52;c;osc\x07 \x00\xff\n}\n";
+        let resp = ReadFileResponse {
+            path: "/tmp/example.rs".into(),
+            size: payload.len() as u64,
+            max_bytes: DEFAULT_READ_FILE_BYTES,
+            ceiling_bytes: MAX_READ_FILE_BYTES,
+            too_large: false,
+            content_base64: ReadFileResponse::encode_content(payload),
+        };
+        let resp_json = serde_json::to_string(&resp).unwrap();
+        assert!(
+            !resp_json.contains("too_large"),
+            "false too_large omitted: {resp_json}"
+        );
+        let back: ReadFileResponse = serde_json::from_str(&resp_json).unwrap();
+        assert_eq!(back, resp);
+        assert_eq!(back.decode_content().unwrap(), payload);
+
+        let big = ReadFileResponse {
+            path: "/tmp/huge.log".into(),
+            size: DEFAULT_READ_FILE_BYTES + 123,
+            max_bytes: DEFAULT_READ_FILE_BYTES,
+            ceiling_bytes: MAX_READ_FILE_BYTES,
+            too_large: true,
+            content_base64: String::new(),
+        };
+        let big_json = serde_json::to_string(&big).unwrap();
+        assert!(big_json.contains("\"too_large\":true"), "{big_json}");
+        assert!(!big_json.contains("content_base64"), "{big_json}");
+
+        let bad_b64 = ReadFileResponse {
+            content_base64: "not-valid-b64!".into(),
+            ..Default::default()
+        };
+        assert!(bad_b64.decode_content().is_err());
     }
 
     #[test]

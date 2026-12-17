@@ -383,3 +383,142 @@ fn test_historical_unverified_state_and_message_entries_read_cleanly() {
     let info = env.service.status_info("legacy-worker").unwrap();
     assert!(!info.status.is_empty());
 }
+
+#[test]
+fn test_read_file_rpc_and_guards() {
+    use agent_bus::{DEFAULT_READ_FILE_BYTES, MAX_READ_FILE_BYTES, OP_READ_FILE, ReadFileRequest};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sample_path = dir.path().join("sample.bin");
+    let raw_bytes = b"hello \x1b]52;c;osc\x07\x00\xff\nline2\n";
+    std::fs::write(&sample_path, raw_bytes).unwrap();
+
+    // 1. Direct read_regular_file: exact bytes preserved via base64.
+    let resp = read_regular_file(ReadFileRequest {
+        path: sample_path.to_string_lossy().into_owned(),
+        max_bytes: 0,
+    })
+    .unwrap();
+    assert!(!resp.too_large);
+    assert_eq!(resp.size, raw_bytes.len() as u64);
+    assert_eq!(resp.max_bytes, DEFAULT_READ_FILE_BYTES);
+    assert_eq!(resp.ceiling_bytes, MAX_READ_FILE_BYTES);
+    assert_eq!(resp.decode_content().unwrap(), raw_bytes);
+
+    // 2. Oversized relative to requested soft cap returns too_large=true with
+    //    no content, then succeeds when caller explicitly raises max_bytes.
+    let big_path = dir.path().join("big.txt");
+    let big_bytes = vec![b'A'; 4096];
+    std::fs::write(&big_path, &big_bytes).unwrap();
+    let soft = read_regular_file(ReadFileRequest {
+        path: big_path.to_string_lossy().into_owned(),
+        max_bytes: 1024,
+    })
+    .unwrap();
+    assert!(soft.too_large);
+    assert_eq!(soft.size, 4096);
+    assert_eq!(soft.max_bytes, 1024);
+    assert_eq!(soft.ceiling_bytes, MAX_READ_FILE_BYTES);
+    assert!(soft.content_base64.is_empty());
+
+    let retry = read_regular_file(ReadFileRequest {
+        path: big_path.to_string_lossy().into_owned(),
+        max_bytes: soft.size,
+    })
+    .unwrap();
+    assert!(!retry.too_large);
+    assert_eq!(retry.decode_content().unwrap(), big_bytes);
+
+    // 3. Directory is rejected as non-regular file.
+    let dir_err = read_regular_file(ReadFileRequest {
+        path: dir.path().to_string_lossy().into_owned(),
+        max_bytes: 0,
+    })
+    .unwrap_err();
+    assert!(
+        format!("{dir_err:#}").contains("not a regular file"),
+        "expected not a regular file error: {dir_err:#}"
+    );
+
+    // 4. Symlink to regular file works; named pipe (FIFO) and symlink-to-FIFO
+    //    reject immediately without blocking.
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::fs::symlink;
+
+        let link_ok = dir.path().join("link-ok");
+        symlink(&sample_path, &link_ok).unwrap();
+        let linked = read_regular_file(ReadFileRequest {
+            path: link_ok.to_string_lossy().into_owned(),
+            max_bytes: 0,
+        })
+        .unwrap();
+        assert_eq!(linked.decode_content().unwrap(), raw_bytes);
+
+        let fifo_path = dir.path().join("pipe.fifo");
+        let c_fifo = CString::new(fifo_path.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+        let fifo_err = read_regular_file(ReadFileRequest {
+            path: fifo_path.to_string_lossy().into_owned(),
+            max_bytes: 0,
+        })
+        .unwrap_err();
+        assert!(
+            format!("{fifo_err:#}").contains("not a regular file"),
+            "FIFO must fail without blocking: {fifo_err:#}"
+        );
+
+        let link_fifo = dir.path().join("link-fifo");
+        symlink(&fifo_path, &link_fifo).unwrap();
+        let link_fifo_err = read_regular_file(ReadFileRequest {
+            path: link_fifo.to_string_lossy().into_owned(),
+            max_bytes: 0,
+        })
+        .unwrap_err();
+        assert!(
+            format!("{link_fifo_err:#}").contains("not a regular file"),
+            "symlink to FIFO must fail without blocking: {link_fifo_err:#}"
+        );
+    }
+
+    // 5. End-to-end over a real Zenoh bus (including clean_json safety).
+    let env = setup_test_env();
+    let bus = crate::require_bus!();
+    let (_server, client) = serve_service(&env, &bus);
+    let over_bus = client
+        .read_file(
+            &bg(),
+            "h1",
+            ReadFileRequest {
+                path: sample_path.to_string_lossy().into_owned(),
+                max_bytes: 0,
+            },
+        )
+        .unwrap();
+    assert!(!over_bus.too_large);
+    assert_eq!(over_bus.decode_content().unwrap(), raw_bytes);
+
+    // Narrowed server omitting OP_READ_FILE answers NoRespondersError.
+    let without: Vec<&str> = agent_bus::DEFAULT_REMOTE_OPS
+        .iter()
+        .copied()
+        .filter(|&op| op != OP_READ_FILE)
+        .collect();
+    let (_srv2, client2) = serve(&bus, &env.service, "h2", &without);
+    let err = client2
+        .read_file(
+            &bg(),
+            "h2",
+            ReadFileRequest {
+                path: sample_path.to_string_lossy().into_owned(),
+                max_bytes: 0,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        agent_bus::is_no_responders(&err),
+        "expected NoRespondersError: {err:#}"
+    );
+}

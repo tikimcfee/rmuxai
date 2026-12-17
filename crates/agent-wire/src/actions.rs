@@ -7,7 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::serde_helpers::{is_false, is_zero_i64, null_default};
+use crate::serde_helpers::{is_false, is_zero_i64, is_zero_u64, null_default};
+use crate::validate::WireError;
 
 // Canonical bus RPC op names shared between wire types, `agent-bus`, and
 // `agent-manager-core`.
@@ -31,6 +32,8 @@ pub const OP_CLEANUP: &str = "cleanup";
 pub const OP_REVIVE: &str = "revive";
 /// Bounded, serving-host-scrubbed windowed transcript reads for a store-registered agent.
 pub const OP_TRANSCRIPT: &str = "transcript";
+/// Bounded regular-file read on a bus host (`ReadFileRequest` -> `ReadFileResponse`).
+pub const OP_READ_FILE: &str = "read_file";
 
 // ---------------------------------------------------------------------------
 // Respond (`OP_RESPOND`: approve / deny / deliver)
@@ -475,4 +478,92 @@ pub struct StageResponse {
         skip_serializing_if = "String::is_empty"
     )]
     pub error: String,
+}
+
+// ---------------------------------------------------------------------------
+// Bounded regular-file read (`OP_READ_FILE`)
+// ---------------------------------------------------------------------------
+
+/// Default soft byte cap for [`OP_READ_FILE`] when `ReadFileRequest::max_bytes`
+/// is `0` (2 MiB).
+pub const DEFAULT_READ_FILE_BYTES: u64 = 2 << 20;
+
+/// Hard byte ceiling for [`OP_READ_FILE`] (8 MiB; ~10.67 MiB base64-encoded,
+/// well below Zenoh and `control.sock`'s 16 MiB frame limit).
+pub const MAX_READ_FILE_BYTES: u64 = 8 << 20;
+
+/// Maximum byte length of [`ReadFileRequest::path`].
+pub const MAX_READ_FILE_PATH_BYTES: usize = 4096;
+
+/// Request payload for [`OP_READ_FILE`]: reads a bounded regular file from the
+/// serving host.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadFileRequest {
+    /// Absolute path (`/...`) or tilde path (`~/...`) on the serving host.
+    #[serde(default, deserialize_with = "null_default")]
+    pub path: String,
+    /// Soft byte cap for this read. `0` selects [`DEFAULT_READ_FILE_BYTES`]
+    /// (2 MiB); values above [`MAX_READ_FILE_BYTES`] (8 MiB) are clamped.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub max_bytes: u64,
+}
+
+/// Reply payload for [`OP_READ_FILE`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadFileResponse {
+    /// Resolved absolute path read on the serving host (after `~` expansion).
+    #[serde(default, deserialize_with = "null_default")]
+    pub path: String,
+    /// File size on disk in bytes at read time.
+    #[serde(default)]
+    pub size: u64,
+    /// Effective byte cap applied for this request.
+    #[serde(default)]
+    pub max_bytes: u64,
+    /// Serving host's hard wire ceiling ([`MAX_READ_FILE_BYTES`]). When
+    /// `too_large` is true and `size <= ceiling_bytes`, callers may offer an
+    /// explicit confirmation and retry with `max_bytes: size`.
+    #[serde(default)]
+    pub ceiling_bytes: u64,
+    /// True when the file exceeds `max_bytes`; `content_base64` is empty.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub too_large: bool,
+    /// Exact file bytes encoded with standard base64 so bus JSON sanitization
+    /// preserves every byte losslessly.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub content_base64: String,
+}
+
+impl ReadFileResponse {
+    /// Encodes raw file bytes for transport.
+    pub fn encode_content(bytes: &[u8]) -> String {
+        crate::base64::encode(bytes)
+    }
+
+    /// Decodes `content_base64`, enforcing [`MAX_READ_FILE_BYTES`] before and
+    /// after decoding.
+    pub fn decode_content(&self) -> Result<Vec<u8>, WireError> {
+        let ceiling = MAX_READ_FILE_BYTES as usize;
+        let max_b64 = ceiling.div_ceil(3) * 4;
+        if self.content_base64.len() > max_b64 {
+            return Err(WireError(format!(
+                "read_file payload exceeds maximum size of {} bytes",
+                MAX_READ_FILE_BYTES
+            )));
+        }
+        let bytes = crate::base64::decode(&self.content_base64)
+            .map_err(|e| WireError(format!("read_file content is not valid base64: {e}")))?;
+        if bytes.len() > ceiling {
+            return Err(WireError(format!(
+                "read_file payload ({} bytes) exceeds maximum size of {} bytes",
+                bytes.len(),
+                MAX_READ_FILE_BYTES
+            )));
+        }
+        Ok(bytes)
+    }
 }

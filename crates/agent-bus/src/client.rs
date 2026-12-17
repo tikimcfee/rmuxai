@@ -31,13 +31,14 @@ use crate::contract::{
     AgentRef, CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, DeliverResponse,
     ErrNoBus, FleetHost, FleetRequest, KeysRequest, KeysResponse, LOCAL_PROBE, LogsRequest,
     LogsResponse, OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_INDEX, OP_KEYS, OP_LOGS, OP_MANAGE,
-    OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE,
-    OP_STATUS, OP_STREAM, OP_TRANSCRIPT, ProbeRequest, ProbeResponse, RESPONSE_DELIVER,
-    RPCResponse, RespondRequest, RespondResponse, RestartRequest, RestartResponse, ResumeRequest,
-    ResumeResponse, ReviveRequest, ReviveResponse, STAGE_STAGE, SUBJECT_ROOT, SendRequest,
-    SendResponse, SpawnRequest, SpawnResponse, StageRequest, StageResponse, StateRequest,
-    StateResponse, StatusRequest, StatusResponse, TranscriptRequest, TranscriptResponse,
-    TranscriptSession, TranscriptStreamFrame, subject_local, subject_rpc_from, validate_host,
+    OP_READ_FILE, OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER, OP_SEND, OP_SPAWN,
+    OP_STAGE, OP_STATE, OP_STATUS, OP_STREAM, OP_TRANSCRIPT, ProbeRequest, ProbeResponse,
+    RESPONSE_DELIVER, RPCResponse, ReadFileRequest, ReadFileResponse, RespondRequest,
+    RespondResponse, RestartRequest, RestartResponse, ResumeRequest, ResumeResponse, ReviveRequest,
+    ReviveResponse, STAGE_STAGE, SUBJECT_ROOT, SendRequest, SendResponse, SpawnRequest,
+    SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest,
+    StatusResponse, TranscriptRequest, TranscriptResponse, TranscriptSession,
+    TranscriptStreamFrame, subject_local, subject_rpc_from, validate_host,
 };
 use crate::daemon::BUS_URL_FILE;
 use crate::runtime::{Context, ContextError, block_on};
@@ -1619,6 +1620,25 @@ impl RpcClient {
         }
         let mut resp: TranscriptResponse = self.call(ctx, host, OP_TRANSCRIPT, &req)?;
         clean_transcript_response(&mut resp);
+        Ok(resp)
+    }
+
+    /// Reads one bounded regular file from `host` (`OP_READ_FILE`).
+    ///
+    /// `resp.path` is terminal-sanitized; `resp.content_base64` carries standard
+    /// base64 ASCII and is validated strictly by
+    /// [`ReadFileResponse::decode_content`].
+    pub fn read_file(
+        &self,
+        ctx: &Context,
+        host: &str,
+        req: ReadFileRequest,
+    ) -> anyhow::Result<ReadFileResponse> {
+        if host.is_empty() {
+            anyhow::bail!("{OP_READ_FILE}: no host given");
+        }
+        let mut resp: ReadFileResponse = self.call(ctx, host, OP_READ_FILE, &req)?;
+        resp.path = clean(&resp.path);
         Ok(resp)
     }
 

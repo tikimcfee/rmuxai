@@ -130,7 +130,7 @@ fn flag_defaults() {
             "bus start",
             "remote-ops",
             // agent_bus::DEFAULT_REMOTE_OPS: every op.
-            "[status,capture,send,respond,keys,spawn,logs,resume,fleet,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript]",
+            "[status,capture,send,respond,keys,spawn,logs,resume,fleet,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript,read_file]",
         ),
     ];
     for (path, flag, want) in tests {

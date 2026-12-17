@@ -1,6 +1,7 @@
 //! Go `internal/service/rpc.go`: the bus's RPC ops, served through an
 //! AgentService.
 
+use std::io::Read as _;
 use std::sync::Arc;
 
 use anyhow::Context as _;
@@ -9,16 +10,17 @@ use anyhow::{Result, anyhow, bail};
 use agent_backend::PermissionResponse;
 use agent_base::gostd::{filepath, strconv};
 use agent_bus::{
-    CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, Context, DeliverResponse,
-    FileWatch, FleetHost, FleetRequest, Handler, KeysRequest, KeysResponse, LogsRequest,
-    LogsResponse, MAX_STATE_REPLY, OP_CLEANUP, OP_FLEET, OP_LOGS, OP_RESTART, OP_RESUME, OP_REVIVE,
-    OP_TRANSCRIPT, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY, RESPONSE_TEXT,
-    RespondRequest, RespondResponse, RestartRequest, RestartResponse, ResumeRequest,
-    ResumeResponse, ReviveRequest, ReviveResponse, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE,
-    SendRequest, SendResponse, SpawnRequest, SpawnResponse, SpawnTaskStatus, StageRequest,
-    StageResponse, StagedInfo, StagedTerminalInfo, StateEntryInfo, StateRequest, StateResponse,
-    StatusRequest, StatusResponse, TaskArtifactKind, TaskReply, TaskRequest, TranscriptRequest,
-    TranscriptResponse, parse_agent_ref, validate_task_id,
+    CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, Context,
+    DEFAULT_READ_FILE_BYTES, DeliverResponse, FileWatch, FleetHost, FleetRequest, Handler,
+    KeysRequest, KeysResponse, LogsRequest, LogsResponse, MAX_READ_FILE_BYTES, MAX_STATE_REPLY,
+    OP_CLEANUP, OP_FLEET, OP_LOGS, OP_RESTART, OP_RESUME, OP_REVIVE, OP_TRANSCRIPT,
+    RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY, RESPONSE_TEXT, ReadFileRequest,
+    ReadFileResponse, RespondRequest, RespondResponse, RestartRequest, RestartResponse,
+    ResumeRequest, ResumeResponse, ReviveRequest, ReviveResponse, STAGE_CLOSE, STAGE_LIST,
+    STAGE_STAGE, SendRequest, SendResponse, SpawnRequest, SpawnResponse, SpawnTaskStatus,
+    StageRequest, StageResponse, StagedInfo, StagedTerminalInfo, StateEntryInfo, StateRequest,
+    StateResponse, StatusRequest, StatusResponse, TaskArtifactKind, TaskReply, TaskRequest,
+    TranscriptRequest, TranscriptResponse, parse_agent_ref, validate_task_id,
 };
 use agent_store::Agent;
 
@@ -53,6 +55,93 @@ pub fn expand_tilde_cwd(cwd: &str) -> Result<String> {
         );
     }
     Ok(cwd.to_string())
+}
+
+/// Reads a bounded regular file on this host for `OP_READ_FILE`.
+///
+/// Opens with `O_NONBLOCK | O_NOCTTY` on Unix and checks `fstat` on the opened
+/// descriptor (zero TOCTOU) so FIFOs, sockets, directories, and device nodes
+/// are rejected without blocking. Files larger than the effective byte cap
+/// return a structured `too_large: true` response with their disk size and the
+/// wire ceiling (`MAX_READ_FILE_BYTES`) instead of allocating or failing.
+pub fn read_regular_file(req: ReadFileRequest) -> Result<ReadFileResponse> {
+    if req.path.is_empty() {
+        bail!("read_file: path is empty");
+    }
+    if req.path.as_bytes().contains(&0) {
+        bail!("read_file: path contains a NUL byte");
+    }
+    if !req.path.starts_with('/') && !req.path.starts_with("~/") {
+        bail!(
+            "read_file: path {} must be an absolute path or start with \"~/\"",
+            strconv::quote(&req.path)
+        );
+    }
+    let resolved = expand_tilde_cwd(&req.path)?;
+    if !std::path::Path::new(&resolved).is_absolute() {
+        bail!(
+            "read_file: resolved path {} is not absolute",
+            strconv::quote(&resolved)
+        );
+    }
+    let effective_max = if req.max_bytes == 0 {
+        DEFAULT_READ_FILE_BYTES
+    } else {
+        req.max_bytes.min(MAX_READ_FILE_BYTES)
+    };
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = opts
+        .open(&resolved)
+        .with_context(|| format!("read_file: open {}", strconv::quote(&resolved)))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("read_file: stat {}", strconv::quote(&resolved)))?;
+    if !meta.is_file() {
+        bail!(
+            "read_file: {} is not a regular file",
+            strconv::quote(&resolved)
+        );
+    }
+    let reported_size = meta.len();
+    if reported_size > effective_max {
+        return Ok(ReadFileResponse {
+            path: resolved,
+            size: reported_size,
+            max_bytes: effective_max,
+            ceiling_bytes: MAX_READ_FILE_BYTES,
+            too_large: true,
+            content_base64: String::new(),
+        });
+    }
+    let mut buf = Vec::with_capacity(reported_size.min(effective_max) as usize);
+    file.take(effective_max + 1)
+        .read_to_end(&mut buf)
+        .with_context(|| format!("read_file: read {}", strconv::quote(&resolved)))?;
+    if buf.len() as u64 > effective_max {
+        return Ok(ReadFileResponse {
+            path: resolved,
+            size: reported_size.max(buf.len() as u64),
+            max_bytes: effective_max,
+            ceiling_bytes: MAX_READ_FILE_BYTES,
+            too_large: true,
+            content_base64: String::new(),
+        });
+    }
+    Ok(ReadFileResponse {
+        path: resolved,
+        size: buf.len() as u64,
+        max_bytes: effective_max,
+        ceiling_bytes: MAX_READ_FILE_BYTES,
+        too_large: false,
+        content_base64: ReadFileResponse::encode_content(&buf),
+    })
 }
 
 /// The logs op's logic, which lives in the CLI.
@@ -166,6 +255,10 @@ impl Handler for RpcHandler {
             bail!("this host's bus doesn't serve {OP_TRANSCRIPT}");
         };
         transcript(ctx, req).map_err(remote_err)
+    }
+
+    fn read_file(&self, _ctx: &Context, req: ReadFileRequest) -> Result<ReadFileResponse> {
+        read_regular_file(req).map_err(remote_err)
     }
 
     fn resume(&self, ctx: &Context, req: ResumeRequest) -> Result<ResumeResponse> {

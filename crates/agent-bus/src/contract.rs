@@ -96,6 +96,7 @@ pub const ALL_OPS: &[&str] = &[
     OP_RESTART,
     OP_STREAM,
     OP_TRANSCRIPT,
+    OP_READ_FILE,
 ];
 
 /// Ops a bus serves to other hosts unless configured otherwise: every op.

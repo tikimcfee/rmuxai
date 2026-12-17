@@ -2403,7 +2403,7 @@ forgeries crossing when the hub's list is off too.
 
 The bus serves local clients every op (`ALL_OPS`). Peers get `--remote-ops`, default
 `DEFAULT_REMOTE_OPS`, which is `ALL_OPS` too:
-`status,capture,send,respond,keys,spawn,logs,resume,fleet,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript`.
+`status,capture,send,respond,keys,spawn,logs,resume,fleet,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript,read_file`.
 A shorter `--remote-ops` narrows what peers may call, and the access list enforces it.
 A list saved in `bus/settings.json` stays as saved: `agent bus start`
 saves the whole list it ran with, and unknown ops in `bus/settings.json` fail fast
@@ -2424,6 +2424,14 @@ updates the saved list).
   `keys`, and the error says what to run there) and `error` for its `--json` output. A host
   from before `terminal` refuses such a request as one for an agent with no name. Serving
   `keys` lets every linked peer type into a person's own shells too.
+- `read_file` (`OP_READ_FILE`) reads one bounded regular file on the serving host as the bus user
+  (absolute or `~/...` paths, `O_NONBLOCK | O_NOCTTY` open + `fstat` `is_file()` check so FIFOs,
+  devices, sockets, and directories fail cleanly without blocking). Soft cap defaults to 2 MiB
+  (`DEFAULT_READ_FILE_BYTES`), clamped to an 8 MiB hard wire ceiling (`MAX_READ_FILE_BYTES`,
+  ~10.67 MiB base64-encoded so `clean_json` preserves every byte losslessly). Files larger than the
+  requested cap return `too_large: true` with disk `size` and `ceiling_bytes` (no bytes read), so
+  viewers can confirm and retry up to `ceiling_bytes`. Dedicated concurrency budget
+  (`MAX_READ_FILE_IN_FLIGHT = 8`) keeps file reads from starving `status`/`send`/`manage`.
 - `logs`, `transcript`, `fleet`, and `state` only read, like `capture`. `transcript`
   serves bounded, serving-host-scrubbed pages of either a store-registered agent's current
   transcript (fast store-only path via `validate_agent_name` and `svc.transcripts`; consistent with

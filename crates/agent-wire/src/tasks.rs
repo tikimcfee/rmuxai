@@ -1474,96 +1474,10 @@ pub struct TaskCheckScriptReply {
     pub content_base64: String,
 }
 
-const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-fn b64_encode(input: &[u8]) -> String {
-    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 {
-            u32::from(chunk[1])
-        } else {
-            0
-        };
-        let b2 = if chunk.len() > 2 {
-            u32::from(chunk[2])
-        } else {
-            0
-        };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(B64_ALPHABET[((n >> 18) & 0x3f) as usize]);
-        out.push(B64_ALPHABET[((n >> 12) & 0x3f) as usize]);
-        if chunk.len() > 1 {
-            out.push(B64_ALPHABET[((n >> 6) & 0x3f) as usize]);
-        } else {
-            out.push(b'=');
-        }
-        if chunk.len() > 2 {
-            out.push(B64_ALPHABET[(n & 0x3f) as usize]);
-        } else {
-            out.push(b'=');
-        }
-    }
-    String::from_utf8(out).expect("base64 output is ASCII")
-}
-
-fn b64_val(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' => Some(62),
-        b'/' => Some(63),
-        _ => None,
-    }
-}
-
-fn b64_decode(input: &str) -> Result<Vec<u8>, &'static str> {
-    let bytes = input.as_bytes();
-    if !bytes.len().is_multiple_of(4) {
-        return Err("invalid length");
-    }
-    if bytes.is_empty() {
-        return Ok(Vec::new());
-    }
-    let (chunks, _) = bytes.as_chunks::<4>();
-    let mut out = Vec::with_capacity(chunks.len() * 3);
-    let last_chunk = chunks.len() - 1;
-    for (idx, chunk) in chunks.iter().enumerate() {
-        let is_last = idx == last_chunk;
-        let a = b64_val(chunk[0]).ok_or("invalid byte")?;
-        let b = b64_val(chunk[1]).ok_or("invalid byte")?;
-        match (chunk[2], chunk[3]) {
-            (b'=', b'=') if is_last => {
-                if (b & 0x0f) != 0 {
-                    return Err("non-zero trailing bits");
-                }
-                out.push((a << 2) | (b >> 4));
-            }
-            (c_byte, b'=') if is_last => {
-                let c = b64_val(c_byte).ok_or("invalid byte")?;
-                if (c & 0x03) != 0 {
-                    return Err("non-zero trailing bits");
-                }
-                out.push((a << 2) | (b >> 4));
-                out.push((b << 4) | (c >> 2));
-            }
-            (c_byte, d_byte) => {
-                let c = b64_val(c_byte).ok_or("invalid byte")?;
-                let d = b64_val(d_byte).ok_or("invalid byte")?;
-                out.push((a << 2) | (b >> 4));
-                out.push((b << 4) | (c >> 2));
-                out.push((c << 6) | d);
-            }
-        }
-    }
-    Ok(out)
-}
-
 impl TaskCheckScriptReply {
     /// Encodes raw check script bytes for transport.
     pub fn encode_content(bytes: &[u8]) -> String {
-        b64_encode(bytes)
+        crate::base64::encode(bytes)
     }
 
     /// Decodes `content_base64`, enforcing [`MAX_CHECK_SCRIPT_BYTES`] before
@@ -1576,7 +1490,7 @@ impl TaskCheckScriptReply {
                 MAX_CHECK_SCRIPT_BYTES
             )));
         }
-        let bytes = b64_decode(&self.content_base64)
+        let bytes = crate::base64::decode(&self.content_base64)
             .map_err(|e| WireError(format!("check script content is not valid base64: {e}")))?;
         if bytes.len() > MAX_CHECK_SCRIPT_BYTES {
             return Err(WireError(format!(
