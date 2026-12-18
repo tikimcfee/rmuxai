@@ -239,6 +239,16 @@ cargo test -p <crate>
   missing or empty file exits 2 unless `--builtin-only` is passed). Usable from
   any git repository. Run `make test-scripts` to test `wt.sh` and `push-scan.sh`.
 
+- **Fleet deployment (`fleet-deploy`).** Build and install the standalone
+  workspace helper tools (`push-scan`, `disk-sweep`, and `fleet-deploy`) with
+  `make build-tools` or `make install-tools`. `fleet-deploy` reads an explicit
+  TOML inventory (default `~/.config/fleet-deploy/endpoints.toml`; run
+  `fleet-deploy init` or inspect
+  [`docs/fleet-deploy.example.toml`](fleet-deploy.example.toml)), checks live
+  endpoint drift (`fleet-deploy status`), previews deduplicated builds and
+  actions (`fleet-deploy plan` / `fleet-deploy push`, dry-run by default), and
+  applies verified atomic installs (`fleet-deploy push --apply`).
+
 ## Parallel worktree workers
 
 When splitting `rmuxai` work across multiple coding agents in parallel:

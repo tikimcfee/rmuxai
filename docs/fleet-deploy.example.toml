@@ -1,0 +1,149 @@
+# Example endpoint inventory for `fleet-deploy`.
+#
+# Copy to ~/.config/fleet-deploy/endpoints.toml (or run `fleet-deploy init`),
+# replace the placeholder hostnames/paths with your own, and set `enabled = true`
+# on each endpoint you want in default runs.
+# Keep your real inventory outside any public repository.
+#
+# Note: in `remote-build` / `command` templates, only `{rev}`, `{short_rev}`,
+# `{endpoint}`, `{host}`, `{ssh}`, and `{bin_dir}` are substituted; all other
+# braces (`${VAR}`, `awk '{print $1}'`, inline JSON) pass through verbatim.
+# For `push` endpoints, set `bin_dir` to the real install directory (not a symlink).
+
+[defaults]
+# Fallback map of bus host name -> SSH destination when an SSH endpoint omits `ssh`.
+bus_ssh_json = "~/.local/bin/.rmuxai/bus/ssh.json"
+# Controller `agent` binary used when `post_install.install_check = true`.
+agent_bin = "~/.local/bin/agent"
+# SSH ConnectTimeout in seconds.
+ssh_connect_timeout_secs = 15
+
+# --- Packages ---
+
+[packages.agy]
+version_cmd = "agy --version"
+
+[packages.rmuxai]
+repo = "~/dev/rmuxai"
+require_clean = true
+version_cmd = "~/.local/bin/agent version"
+# Upgrade `agy` before checking `rmuxai`'s `agy >= 1.6.0` preflight.
+depends_on = ["agy"]
+
+[packages.rmuxai.builds.linux-x86_64]
+cmd = "make build"
+outputs = [
+  { src = "bin/agent", dst = "agent", mode = "0755" },
+  { src = "bin/agent-busd", dst = "agent-busd", mode = "0755" },
+]
+
+[packages.rmuxai.builds.linux-arm64]
+cmd = "make arm64"
+outputs = [
+  { src = "bin/linux-arm64/agent", dst = "agent", mode = "0755" },
+  { src = "bin/linux-arm64/agent-busd", dst = "agent-busd", mode = "0755" },
+]
+
+[packages.device-app]
+repo = "~/dev/device-app"
+require_clean = true
+version_cmd = "device-app --version"
+
+# --- Endpoints ---
+
+[endpoints.hub]
+transport = "local"
+target = "linux-x86_64"
+bin_dir = "~/.local/bin"
+enabled = false
+
+[endpoints.hub.packages.agy]
+strategy = "command"
+run_on = "endpoint"
+cmd = "agy update"
+
+[endpoints.hub.packages.rmuxai]
+strategy = "push"
+
+[[endpoints.hub.packages.rmuxai.preflight]]
+name = "agy-version"
+cmd = "agy --version"
+min_version = "1.6.0"
+
+[endpoints.hub.packages.rmuxai.post_install]
+verify_cmd = "~/.local/bin/agent config --json -q"
+expect_json_empty_warnings = true
+restart_cmd = "~/.local/bin/agent bus restart"
+health_cmd = "~/.local/bin/agent version"
+install_check = true
+
+[endpoints.laptop]
+# `g3d-aqua` runs `remote-build` commands inside the macOS Aqua `g3d-termd`
+# daemon so Apple `codesign` can access the unlocked login keychain.
+transport = "g3d-aqua"
+g3d_ns = "agents"
+path_prefix = "/opt/homebrew/bin:~/.cargo/bin:~/.local/bin"
+enabled = false
+
+[endpoints.laptop.packages.agy]
+strategy = "command"
+run_on = "endpoint"
+cmd = "agy update"
+
+[endpoints.laptop.packages.rmuxai]
+strategy = "remote-build"
+cwd = "~/dev/rmuxai"
+cmd = "git fetch origin && git checkout {rev} && make macos && make install"
+
+[[endpoints.laptop.packages.rmuxai.preflight]]
+name = "agy-version"
+cmd = "agy --version"
+min_version = "1.6.0"
+
+[endpoints.laptop.packages.rmuxai.post_install]
+verify_cmd = "~/.local/bin/agent config --json -q"
+expect_json_empty_warnings = true
+restart_cmd = "~/.local/bin/agent bus restart"
+health_cmd = "~/.local/bin/agent version"
+install_check = true
+
+[endpoints.phone]
+# Omitting `ssh` falls back to `defaults.bus_ssh_json`, then the endpoint name.
+transport = "ssh"
+target = "linux-arm64"
+bin_dir = "~/.local/bin"
+enabled = false
+
+[endpoints.phone.packages.rmuxai]
+strategy = "push"
+
+[endpoints.phone.packages.rmuxai.post_install]
+verify_cmd = "~/.local/bin/agent config --json -q"
+expect_json_empty_warnings = true
+restart_cmd = "~/.local/bin/agent bus restart"
+health_cmd = "~/.local/bin/agent version"
+install_check = true
+
+[endpoints.phone.packages.device-app]
+# Delegate specialized device sync to a controller-side command.
+strategy = "command"
+run_on = "controller"
+cwd = "~/dev/device-app"
+cmd = "device-sync ship --agent {rev} --to {ssh}"
+
+[endpoints.phone.packages.device-app.post_install]
+health_cmd = "device-app --version"
+
+[endpoints.tablet]
+# Disabled endpoints are skipped in default runs unless explicitly selected via `--endpoint tablet`.
+transport = "ssh"
+ssh = "user@tablet"
+target = "linux-arm64"
+bin_dir = "~/.local/bin"
+enabled = false
+
+[endpoints.tablet.packages.rmuxai]
+strategy = "push"
+
+[endpoints.tablet.packages.rmuxai.post_install]
+health_cmd = "~/.local/bin/agent version"

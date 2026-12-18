@@ -1408,6 +1408,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "fleet-deploy"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "toml 1.2.2+spec-1.1.0",
+]
+
+[[package]]
 name = "float8"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

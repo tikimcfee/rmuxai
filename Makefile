@@ -30,10 +30,11 @@ build:
 
 build-tools:
 	@mkdir -p $(BUILD_DIR)
-	$(CARGO) build --release -p push-scan -p disk-sweep
+	$(CARGO) build --release -p push-scan -p disk-sweep -p fleet-deploy
 	cp $(CARGO_TARGET_DIR)/release/push-scan $(BUILD_DIR)/push-scan
 	cp $(CARGO_TARGET_DIR)/release/disk-sweep $(BUILD_DIR)/disk-sweep
-	@echo "Built $(BUILD_DIR)/push-scan and $(BUILD_DIR)/disk-sweep"
+	cp $(CARGO_TARGET_DIR)/release/fleet-deploy $(BUILD_DIR)/fleet-deploy
+	@echo "Built $(BUILD_DIR)/push-scan, $(BUILD_DIR)/disk-sweep, and $(BUILD_DIR)/fleet-deploy"
 
 # Build agent-busd first so the tests that need a real bus (`agent_bus::installed_busd()`)
 # find the workspace build in `$(CARGO_TARGET_DIR)/debug/agent-busd` (`AGENT_BUSD` overrides).
@@ -92,10 +93,10 @@ install:
 
 install-tools: build-tools
 	@mkdir -p $(BINDIR)
-	@for b in push-scan disk-sweep; do \
+	@for b in push-scan disk-sweep fleet-deploy; do \
 	  cp $(BUILD_DIR)/$$b $(BINDIR)/$$b.new && mv -f $(BINDIR)/$$b.new $(BINDIR)/$$b || exit 1; \
 	done
-	@echo "Installed $(BINDIR)/push-scan and $(BINDIR)/disk-sweep"
+	@echo "Installed $(BINDIR)/push-scan, $(BINDIR)/disk-sweep, and $(BINDIR)/fleet-deploy"
 
 # macOS build of `agent` and `agent-busd` with an embedded Info.plist (__TEXT,__info_plist) and
 # an Apple-issued signature. The process that dials the LAN is agent-busd, and it needs both to
