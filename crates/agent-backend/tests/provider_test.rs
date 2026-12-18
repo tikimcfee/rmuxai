@@ -109,7 +109,7 @@ fn test_registry_create_provider() {
         .unwrap();
     assert_eq!(
         p_agy.launch_command(),
-        r#"env -u SSH_CONNECTION -u SSH_CLIENT -u SSH_TTY agy --settings '{"queuedMessages":"send-immediately","showFeedbackSurvey":false}' --dangerously-skip-permissions"#
+        r#"env -u SSH_CONNECTION -u SSH_CLIENT -u SSH_TTY agy --no-server --settings '{"agentViewOnStart":false,"queuedMessages":"send-immediately","showFeedbackSurvey":false}' --dangerously-skip-permissions"#
     );
 }
 
@@ -356,7 +356,9 @@ fn test_agy_launch_command_trust_workspace_settings() {
         "trust_workspace=false must omit trustedWorkspaces: {cmd}"
     );
     assert!(
-        cmd.contains(r#"{"queuedMessages":"send-immediately","showFeedbackSurvey":false}"#),
+        cmd.contains(
+            r#"--no-server --settings '{"agentViewOnStart":false,"queuedMessages":"send-immediately","showFeedbackSurvey":false}'"#
+        ),
         "default settings must stay exact: {cmd}"
     );
 
@@ -387,6 +389,7 @@ fn test_agy_launch_command_trust_workspace_settings() {
         .replace("'\\''", "'");
     let v: serde_json::Value =
         serde_json::from_str(&quoted).unwrap_or_else(|e| panic!("invalid JSON {quoted}: {e}"));
+    assert_eq!(v["agentViewOnStart"], false);
     assert_eq!(v["queuedMessages"], "send-immediately");
     assert_eq!(v["showFeedbackSurvey"], false);
     let list: Vec<&str> = v["trustedWorkspaces"]

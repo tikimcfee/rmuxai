@@ -1706,8 +1706,8 @@ fn peer_pid_of(sock: &UnixStream) -> Option<i32> {
     }
 }
 
-/// Reads `AGENT_NAME`, `CLAUDECODE`, and `AI_AGENT` from the peer process
-/// environment for a same-UID process.
+/// Reads `AGENT_NAME`, `CLAUDECODE`, `AI_AGENT`, and `ANTIGRAVITY_AGENT` from
+/// the peer process environment for a same-UID process.
 ///
 /// - For an in-process peer (unit tests where client and `ControlServer` share
 ///   a PID), reads `std::env::var` so test `EnvGuard` mutations are respected
@@ -1716,7 +1716,7 @@ fn peer_pid_of(sock: &UnixStream) -> Option<i32> {
 ///   environ file returns `Err` so the caller fails closed to `Unknown` rather
 ///   than falling open as a person.
 /// - On macOS, a non-root process cannot read another process's environment
-///   without special entitlements, so macOS returns `Ok((None, None, None))`
+///   without special entitlements, so macOS returns `Ok(PeerAgentEnv::default())`
 ///   and relies on `LOCAL_PEERPID` + `proc_ancestors` + `AgentService::caller_agent`
 ///   (macOS hosts are leaf hosts, not the practice store host).
 #[derive(Debug, Default)]
@@ -1724,6 +1724,7 @@ struct PeerAgentEnv {
     agent_name: Option<String>,
     claudecode: Option<String>,
     ai_agent: Option<String>,
+    antigravity_agent: Option<String>,
 }
 
 fn read_peer_agent_env(pid: i32) -> Result<PeerAgentEnv, String> {
@@ -1734,6 +1735,7 @@ fn read_peer_agent_env(pid: i32) -> Result<PeerAgentEnv, String> {
             agent_name: parse_non_empty(std::env::var("AGENT_NAME").ok()),
             claudecode: parse_non_empty(std::env::var("CLAUDECODE").ok()),
             ai_agent: parse_non_empty(std::env::var("AI_AGENT").ok()),
+            antigravity_agent: parse_non_empty(std::env::var("ANTIGRAVITY_AGENT").ok()),
         });
     }
     #[cfg(target_os = "linux")]
@@ -1749,6 +1751,9 @@ fn read_peer_agent_env(pid: i32) -> Result<PeerAgentEnv, String> {
                     "AGENT_NAME" => env.agent_name = parse_non_empty(Some(v.to_string())),
                     "CLAUDECODE" => env.claudecode = parse_non_empty(Some(v.to_string())),
                     "AI_AGENT" => env.ai_agent = parse_non_empty(Some(v.to_string())),
+                    "ANTIGRAVITY_AGENT" => {
+                        env.antigravity_agent = parse_non_empty(Some(v.to_string()));
+                    }
                     _ => {}
                 }
             }
@@ -1772,8 +1777,8 @@ pub(crate) enum PeerCaller {
     Person,
     /// Verified local agent name (from pane/cgroup/background walk or `AGENT_NAME`).
     Agent(String),
-    /// Person-started AI CLI session (`CLAUDECODE` / `AI_AGENT` set with no
-    /// recorded agent).
+    /// Person-started AI CLI session (`CLAUDECODE` / `AI_AGENT` /
+    /// `ANTIGRAVITY_AGENT` set with no recorded agent).
     AiSession(String),
     /// Fail-closed: caller identity could not be verified (walk or environ read failed).
     Unknown(String),
@@ -1855,13 +1860,14 @@ fn peer_ancestors_live(pid: i32) -> Result<Vec<i32>, String> {
 
 /// Resolves caller identity for `peer_pid`:
 /// `[peer_pid, ...proc_ancestors(peer_pid)]` -> `AgentService::caller_agent` ->
-/// peer `AGENT_NAME`/`CLAUDECODE`/`AI_AGENT`.
+/// peer `AGENT_NAME`/`CLAUDECODE`/`AI_AGENT`/`ANTIGRAVITY_AGENT`.
 ///
 /// Fails closed (`PeerCaller::Unknown`) if `peer_pid` is missing, the ancestor
 /// walk fails, `peer_pid` is absent from the process tree (macOS dead peer),
 /// `/proc/<pid>/environ` is unreadable (Linux), or the local service check
-/// fails. Person-started AI sessions (`CLAUDECODE` / `AI_AGENT` without
-/// `AGENT_NAME`) resolve to `PeerCaller::AiSession(<label>)`.
+/// fails. Person-started AI sessions (`CLAUDECODE` / `AI_AGENT` /
+/// `ANTIGRAVITY_AGENT` without `AGENT_NAME`) resolve to
+/// `PeerCaller::AiSession(<label>)`.
 fn resolve_peer_caller_for_pid(peer_pid: Option<i32>, shared: &ControlShared) -> PeerCaller {
     let Some(pid) = peer_pid else {
         return PeerCaller::Unknown("peer pid unavailable on control.sock".into());
@@ -1894,6 +1900,7 @@ fn resolve_peer_caller_for_pid(peer_pid: Option<i32>, shared: &ControlShared) ->
     if let Some(label) = super::task_route::ai_session_label_from_env(
         env.ai_agent.as_deref(),
         env.claudecode.as_deref(),
+        env.antigravity_agent.as_deref(),
     ) {
         return PeerCaller::AiSession(label);
     }
@@ -8305,6 +8312,54 @@ mod tests {
 
         // Current process always succeeds (reads live std::env::var).
         assert!(read_peer_agent_env(std::process::id() as i32).is_ok());
+    }
+
+    #[test]
+    fn antigravity_agent_peer_env_resolves_as_ai_session() {
+        let mut vars = agent_termd::testing::EnvGuard::lock();
+        vars.remove("AGENT_NAME");
+        vars.remove("AI_AGENT");
+        vars.remove("CLAUDECODE");
+        vars.set("ANTIGRAVITY_AGENT", "1");
+
+        let env = read_peer_agent_env(std::process::id() as i32).unwrap();
+        assert_eq!(env.antigravity_agent.as_deref(), Some("1"));
+        assert_eq!(
+            crate::cli::task_route::ai_session_label_from_env(
+                env.ai_agent.as_deref(),
+                env.claudecode.as_deref(),
+                env.antigravity_agent.as_deref(),
+            ),
+            Some("agy-session".to_string())
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            // Also verify real /proc/<pid>/environ parsing for an external peer.
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .env_clear()
+                .env("ANTIGRAVITY_AGENT", "1")
+                .spawn()
+                .unwrap();
+            let pid = child.id() as i32;
+            let got = read_peer_agent_env(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            let child_env = got.unwrap();
+            assert_eq!(child_env.agent_name, None);
+            assert_eq!(child_env.claudecode, None);
+            assert_eq!(child_env.ai_agent, None);
+            assert_eq!(child_env.antigravity_agent.as_deref(), Some("1"));
+            assert_eq!(
+                crate::cli::task_route::ai_session_label_from_env(
+                    child_env.ai_agent.as_deref(),
+                    child_env.claudecode.as_deref(),
+                    child_env.antigravity_agent.as_deref(),
+                ),
+                Some("agy-session".to_string())
+            );
+        }
     }
 
     #[test]

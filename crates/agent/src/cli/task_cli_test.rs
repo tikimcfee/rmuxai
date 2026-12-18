@@ -265,6 +265,7 @@ fn source_checked_refs_short_rev_bogus_wrong_line_published_and_landed() {
     vars.set("AGENT_NAME", "worker");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let (_tmp, _bare, work) = init_scratch_repo();
     let cwd = work.to_str().unwrap();
@@ -519,6 +520,7 @@ fn local_direct_and_remote_bus_paths_match_and_no_store_fails_loudly() {
     vars.set("AGENT_NAME", "lead");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let err = run_cli(&leaf_offline, &["task", "list"], Some(false), None).unwrap_err();
     let msg = format!("{err:#}");
@@ -735,6 +737,7 @@ fn task_open_list_artifacts_done_and_mark_cleaned() {
     vars.set("AGENT_NAME", "lead");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     // Create task + attach artifact -> the open list shows it -> claim -> done
     // -> artifacts --landed --uncleaned -> mark-cleaned.
@@ -844,6 +847,7 @@ fn task_update_refresh_refused_for_agents_allowed_for_person() {
     vars.set("AGENT_NAME", "worker");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let created: serde_json::Value = serde_json::from_str(
         &run_cli(
@@ -943,6 +947,32 @@ fn task_update_refresh_refused_for_agents_allowed_for_person() {
     );
     vars.remove("CLAUDECODE");
 
+    // 3a. Unrecorded agy session (`ANTIGRAVITY_AGENT=1`) is refused `--refresh`.
+    vars.set("ANTIGRAVITY_AGENT", "1");
+    let err = run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            id,
+            "--source",
+            "demo-repo",
+            "--revision",
+            &head_sha,
+            "--cwd",
+            cwd,
+            "--refresh",
+        ],
+        Some(true),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("refused for agents"),
+        "antigravity_agent --refresh err = {err:#}"
+    );
+    vars.remove("ANTIGRAVITY_AGENT");
+
     // 3b. Non-TTY caller without agent env is ALSO refused `--refresh` (terminal required).
     let err = run_cli(
         &env,
@@ -1009,6 +1039,7 @@ fn local_host_uses_bus_identity_for_task_ids_and_authors() {
     vars.set("AGENT_NAME", "lead");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     // 1. Spoofing cfg.host (as AGENT_HOST does) is ignored when bus identity exists.
     env.change_cfg(|c| c.host = "spoofed-host".into());
@@ -1096,6 +1127,7 @@ fn display_sanitizes_single_line_indents_multiline_and_truncates_utf8_safely() {
     vars.set("AGENT_NAME", "lead");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     // 1. Store refuses newlines in single-line fields via CLI too.
     let err = run_cli(
@@ -1219,6 +1251,7 @@ fn source_line_rejects_rev_exprs_and_option_flags_and_install_containment_checks
     vars.set("AGENT_NAME", "worker");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let (_tmp, _bare, work) = init_scratch_repo();
     let cwd = work.to_str().unwrap();
@@ -1334,6 +1367,7 @@ fn claudecode_session_records_as_claude_session_not_person() {
     let mut vars = agent_termd::testing::EnvGuard::lock();
     vars.remove("AGENT_NAME");
     vars.remove("AI_AGENT");
+    vars.remove("ANTIGRAVITY_AGENT");
     vars.set("CLAUDECODE", "1");
 
     let task: serde_json::Value = serde_json::from_str(
@@ -1373,6 +1407,52 @@ fn claudecode_session_records_as_claude_session_not_person() {
     );
 }
 
+#[test]
+fn antigravity_agent_session_records_as_agy_session_not_person() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.remove("AGENT_NAME");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+    vars.set("ANTIGRAVITY_AGENT", "1");
+
+    let task: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &["task", "create", "Opened from agy session", "--json"],
+            Some(true),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(task["created_by"], "agy-session@hub");
+    let id = task["id"].as_str().unwrap();
+
+    run_cli(
+        &env,
+        &["task", "note", id, "Noted from agy session"],
+        Some(true),
+        None,
+    )
+    .unwrap();
+    let detail = show_detail(&env, id);
+    assert_eq!(detail.notes.last().unwrap().author, "agy-session@hub");
+
+    // Still not a person: `--refresh` stays refused at a terminal.
+    let err = run_cli(
+        &env,
+        &["task", "land-check", "--source", "demo-repo", "--refresh"],
+        Some(true),
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("refused for agents"),
+        "antigravity_agent --refresh err = {err:#}"
+    );
+}
+
 /// Runs a CLI command line with custom `run_cwd` and plain execution (`run_systemd = ""`),
 /// returning `(stdout, stderr)` or `(Err, stderr)`.
 fn run_cli_with_cwd(env: &TestEnv, cwd: &Path, args: &[&str]) -> (anyhow::Result<String>, String) {
@@ -1407,6 +1487,7 @@ fn run_task_clean_exit0_stamps_the_check_and_show_prints_columns() {
     vars.set("AGENT_NAME", "worker");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let (_tmp, _bare, work) = init_scratch_repo();
     let work_canon = std::fs::canonicalize(&work).unwrap();
@@ -1772,6 +1853,7 @@ fn run_task_non_passing_cases_leave_state_and_record_check_notes() {
     vars.set("AGENT_NAME", "worker");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let (_tmp, _bare, work) = init_scratch_repo();
     let work_canon = std::fs::canonicalize(&work).unwrap();
@@ -2060,6 +2142,7 @@ fn run_task_wrong_source_or_non_source_cwd_without_dir_refused() {
     vars.set("AGENT_NAME", "worker");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let (_tmp_a, _bare_a, repo_a) = init_scratch_repo();
     let (_tmp_b, _bare_b, repo_b) = init_scratch_repo();
@@ -2193,6 +2276,7 @@ fn run_task_remote_bus_verifies_host_and_task_check_resends() {
     vars.set("AGENT_NAME", "worker");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let (_tmp, _bare, work) = init_scratch_repo();
     let work_canon = std::fs::canonicalize(&work).unwrap();
@@ -2462,6 +2546,7 @@ fn run_task_with_dir_runs_while_the_store_is_unreachable() {
     vars.set("AGENT_NAME", "worker");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let (_tmp, _bare, work) = init_scratch_repo();
     let work_canon = std::fs::canonicalize(&work).unwrap();
@@ -2544,6 +2629,7 @@ fn agent_in_its_pane_with_a_terminal_and_no_agent_env_is_no_person() {
     vars.remove("AGENT_NAME");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
     env.store()
         .create_agent(&Agent {
             name: "worker".into(),
@@ -2598,6 +2684,7 @@ fn a_service_outside_every_pane_sends_as_a_person() {
         "AGENT_NAME",
         "AI_AGENT",
         "CLAUDECODE",
+        "ANTIGRAVITY_AGENT",
         "G3D_TERMD_NS",
         "G3D_SESSION",
     ] {
@@ -2636,6 +2723,7 @@ fn a_walk_that_cannot_tell_is_never_a_person() {
     vars.remove("AGENT_NAME");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
     env.store()
         .create_agent(&Agent {
             name: "worker".into(),
@@ -2751,6 +2839,7 @@ fn task_update_refuses_old_states_and_no_job_for_everyone_and_bare_job() {
     vars.set("AGENT_NAME", "worker");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let created: serde_json::Value = serde_json::from_str(
         &run_cli(
@@ -2840,6 +2929,7 @@ fn run_task_refuses_script_arguments_and_check_refuses_job_with_args() {
     vars.set("AGENT_NAME", "worker");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let (_tmp, _bare, work) = init_scratch_repo();
     let work_canon = std::fs::canonicalize(&work).unwrap();
@@ -3039,6 +3129,7 @@ fn run_task_refuses_default_dir_when_ref_has_no_source_url() {
     vars.set("AGENT_NAME", "worker");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     // Create a git checkout with NO `origin` remote, named `demo-repo` (so last path segment matches).
     let tmp = temp_dir("agent-no-origin-");
@@ -3180,6 +3271,7 @@ fn task_config_cli_register_pin_rm_show_and_remote_bus_refusal() {
     vars.set("AGENT_NAME", "lead");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     // 1. Link hub <-> laptop via real TLS identities and agent-busd.
     let hub_id = agent_bus::init_identity(hub_env.ctx.cfg().bus_dir(), "hub").unwrap();
@@ -3452,6 +3544,7 @@ fn legacy_flags_and_artifact_aliases_work_and_emit_v2_neutral_json() {
     vars.set("AGENT_NAME", "worker");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let (_tmp, _bare, work) = init_scratch_repo();
     let cwd = work.to_str().unwrap();
@@ -3594,6 +3687,7 @@ fn task_note_and_a_note_only_update_queue_in_the_outbox_while_the_hub_is_unreach
     vars.set("AGENT_NAME", "worker");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let out = run_cli(
         &env,
@@ -3653,6 +3747,7 @@ fn no_ref_task_cli_lifecycle_moves_cleanly_without_source() {
     vars.set("AGENT_NAME", "worker");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let created: serde_json::Value = serde_json::from_str(
         &run_cli(
@@ -3778,6 +3873,7 @@ fn task_commands_outside_a_checkout_use_the_registered_checkout() {
     vars.remove("AGENT_NAME");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let (_tmp, _bare, work) = init_scratch_repo();
     let rev = run_git(&work, &["rev-parse", "HEAD"]);
@@ -3908,6 +4004,7 @@ fn task_land_check_lands_contained_checked_tasks_leaves_others_and_landed_via_wo
     vars.remove("AGENT_NAME");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let (_tmp, _bare, work) = init_scratch_repo();
     let work_str = work.to_str().unwrap();
@@ -4255,6 +4352,7 @@ fn task_record_install_checks_containment_and_config_sources_manages_checkouts()
     vars.remove("AGENT_NAME");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let (_tmp, _bare, work) = init_scratch_repo();
     let work_str = work.to_str().unwrap();
@@ -4745,6 +4843,7 @@ fn test_cli_double_dash_and_flag_equals_protect_free_text() {
     vars.remove("AGENT_NAME");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let created: agent_bus::TaskItem = serde_json::from_str(
         &run_cli(
@@ -4911,6 +5010,7 @@ fn task_config_promote_pin_and_run_promote_from_store_round_trip_and_tamper() {
     vars.set("AGENT_NAME", "lead");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     // 1. Link hub <-> laptop over a real agent-busd bus serving OP_TASKS.
     let hub_id = agent_bus::init_identity(hub_env.ctx.cfg().bus_dir(), "hub").unwrap();
@@ -5306,6 +5406,7 @@ fn revision_without_source_infers_the_primary_checkout_and_refuses_a_mismatch() 
     vars.set("AGENT_NAME", "worker");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let (tmp, _bare, work) = init_scratch_repo();
     // A linked work tree whose folder names something else than the repo.
@@ -5444,6 +5545,7 @@ fn run_unpromote_removes_a_script_but_not_a_registered_check() {
     vars.set("AGENT_NAME", "worker");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let dir = temp_dir("agent-unpromote-");
     let cwd = std::fs::canonicalize(dir.path()).unwrap();
@@ -5519,6 +5621,7 @@ fn run_unpromote_refuses_without_the_store_unless_forced() {
     vars.set("AGENT_NAME", "worker");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let dir = temp_dir("agent-unpromote-leaf-");
     let cwd = std::fs::canonicalize(dir.path()).unwrap();
@@ -5621,6 +5724,7 @@ fn task_land_check_recognizes_ff_noff_cherry_pick_rebase_and_squash_and_install_
     vars.remove("AGENT_NAME");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let (_tmp, _bare, work) = init_scratch_repo();
     let work_str = work.to_str().unwrap();
@@ -5833,6 +5937,7 @@ fn task_land_check_partial_merges_cap_and_missing_local_rev() {
     vars.remove("AGENT_NAME");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let (_tmp, bare, work) = init_scratch_repo();
     let work_str = work.to_str().unwrap();
@@ -6045,6 +6150,7 @@ fn task_update_landed_via_accepted_and_refused() {
     vars.remove("AGENT_NAME");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let (_tmp, _bare, work) = init_scratch_repo();
     let work_str = work.to_str().unwrap();
@@ -6347,6 +6453,7 @@ fn task_land_check_multiset_multiplicity_duplicate_tasks_and_landed_via_refresh(
     vars.remove("AGENT_NAME");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let (_tmp, bare, work) = init_scratch_repo();
     let work_str = work.to_str().unwrap();
@@ -6484,6 +6591,7 @@ fn task_batch_run_check_stamps_children_land_check_squash_and_record_install() {
     vars.remove("AGENT_NAME");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let (_tmp, _bare, work) = init_scratch_repo();
     let work_str = work.to_str().unwrap();
@@ -6729,6 +6837,7 @@ fn task_batch_standalone_run_dir_basename_proofs_and_single_child_non_ff_squash_
     vars.remove("AGENT_NAME");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
 
     let (tmp, bare, work) = init_scratch_repo();
     let work_str = work.to_str().unwrap();
@@ -6947,6 +7056,7 @@ impl LandEnv {
         vars.remove("AGENT_NAME");
         vars.remove("AI_AGENT");
         vars.remove("CLAUDECODE");
+        vars.remove("ANTIGRAVITY_AGENT");
         let (tmp, bare, work) = init_scratch_repo();
         let le = LandEnv {
             env,
@@ -7329,6 +7439,7 @@ fn short_ids_work_in_show_update_claim_block_and_done_on_the_one_store() {
     vars.set("AGENT_NAME", "worker");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
     let created: TaskItem = serde_json::from_str(
         &run_cli(
             &env,
@@ -7527,6 +7638,7 @@ fn task_list_parent_takes_a_short_id() {
     vars.set("AGENT_NAME", "worker");
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
     run_cli(&env, &["task", "create", "parent"], Some(false), None).unwrap();
     run_cli(
         &env,

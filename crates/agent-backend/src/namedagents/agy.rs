@@ -79,13 +79,16 @@ pub fn new_agy_backend_with_config(cfg: AgyConfig) -> AgyBackend {
 const AGY_ENV: &str = "env -u SSH_CONNECTION -u SSH_CLIENT -u SSH_TTY ";
 
 /// Session-only settings passed via `--settings` (never written to
-/// `settings.json`): disables the feedback survey, delivers mid-turn typed
-/// messages (`send --now` or a person typing) at the next step boundary
-/// instead of agy's turn-end `"queue"` default, and — when opted in via
-/// `--trust-workspace` — trusts the spawn's workspace directory for this
+/// `settings.json`): keeps the session in standalone conversation view even if
+/// the user enabled `agentViewOnStart`, disables the feedback survey, delivers
+/// mid-turn typed messages (`send --now` or a person typing) at the next step
+/// boundary instead of agy's turn-end `"queue"` default, and — when opted in
+/// via `--trust-workspace` — trusts the spawn's workspace directory for this
 /// session only.
 #[derive(Serialize)]
 struct AgySessionSettings {
+    #[serde(rename = "agentViewOnStart")]
+    agent_view_on_start: bool,
     #[serde(rename = "queuedMessages")]
     queued_messages: &'static str,
     #[serde(rename = "showFeedbackSurvey")]
@@ -118,6 +121,7 @@ impl AgyBackend {
             }
         }
         serde_json::to_string(&AgySessionSettings {
+            agent_view_on_start: false,
             queued_messages: "send-immediately",
             show_feedback_survey: false,
             trusted_workspaces,
@@ -127,7 +131,12 @@ impl AgyBackend {
 
     pub fn launch_command(&self) -> String {
         let settings = self.session_settings_json();
-        let mut cmd = format!("{AGY_ENV}agy --settings {}", shell_quote(&settings));
+        // `--no-server` keeps each managed agent isolated in its own g3d-termd
+        // pane even if the user enabled `sharedServer` in `settings.json`.
+        let mut cmd = format!(
+            "{AGY_ENV}agy --no-server --settings {}",
+            shell_quote(&settings)
+        );
         if self.config.skip_permissions {
             cmd.push_str(" --dangerously-skip-permissions");
         }

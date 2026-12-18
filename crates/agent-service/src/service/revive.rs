@@ -877,20 +877,40 @@ const VALUE_OPTIONS: &[&str] = &[
     "--setting-sources",
     "--agent",
     "--agents",
+    "--hub-port",
+    "--input-format",
+    "--json-schema",
+    "--log-file",
+    "--mode",
+    "--output-format",
+    "--print-timeout",
+    "--project",
+    "--prompt-interactive",
+    "-i",
 ];
 
-/// Subcommands of claude's and agy's that run once and exit.
+/// Subcommands of claude's and agy's that are not single-conversation TUI
+/// sessions (one-shot commands, daemons, or multi-conversation views).
 const ONE_SHOT_COMMANDS: &[&str] = &[
+    "acp",
+    "agent",
+    "agents",
+    "agentview",
     "auth",
     "login",
     "logout",
     "changelog",
+    "conversations",
+    "mic-serve",
     "models",
     "mcp",
     "config",
     "doctor",
+    "remote-control",
+    "server",
     "update",
     "upgrade",
+    "usage",
     "install",
     "uninstall",
     "migrate-installer",
@@ -902,8 +922,9 @@ const ONE_SHOT_COMMANDS: &[&str] = &[
     "completion",
 ];
 
-/// Says how args (what the CLI was given) make it a one-shot run, if they
-/// do: a print or help or version flag, or a subcommand as its first word.
+/// Says how args (what the CLI was given) make it a one-shot or non-TUI run,
+/// if they do: a print/hub/help/version flag, or a subcommand as its first
+/// word.
 fn one_shot(args: &[String]) -> Option<String> {
     let mut takes_value = false;
     for a in args {
@@ -916,7 +937,7 @@ fn one_shot(args: &[String]) -> Option<String> {
         }
         if matches!(
             a.as_str(),
-            "-p" | "--print" | "-h" | "--help" | "-v" | "--version"
+            "-p" | "--print" | "--prompt" | "--hub" | "-h" | "--help" | "-v" | "--version"
         ) {
             return Some(a.clone());
         }
@@ -1052,6 +1073,8 @@ mod tests {
             ("--conversation 1234", None),
             ("--add-dir /a/agents/x --model m", None),
             ("--model changelog", None),
+            ("--no-server --mode plan --project changelog", None),
+            ("--no-server -i fix the build", None),
             ("fix the build", None),
             ("--dangerously-skip-permissions", None),
             ("changelog", Some("changelog")),
@@ -1059,8 +1082,21 @@ mod tests {
             ("--model m models", Some("models")),
             ("-p hello", Some("-p")),
             ("--print", Some("--print")),
+            ("--prompt hello", Some("--prompt")),
+            ("--hub", Some("--hub")),
+            ("--hub-port 4400 --hub", Some("--hub")),
             ("--version", Some("--version")),
             ("mcp list", Some("mcp")),
+            ("server run", Some("server")),
+            ("--add-dir /x server start", Some("server")),
+            ("agentview --needs-you", Some("agentview")),
+            ("acp --stdio", Some("acp")),
+            ("conversations list", Some("conversations")),
+            ("remote-control status", Some("remote-control")),
+            ("usage --json", Some("usage")),
+            ("mic-serve", Some("mic-serve")),
+            ("agent", Some("agent")),
+            ("agents", Some("agents")),
             ("-- changelog", None),
         ] {
             assert_eq!(one_shot(&words(args)).as_deref(), want, "{args:?}");

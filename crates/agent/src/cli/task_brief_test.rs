@@ -153,11 +153,13 @@ fn read_instructions(env: &TestEnv, agent_name: &str) -> String {
 }
 
 /// Sets caller identity env vars hermetically on a private `TestEnv` so
-/// inherited `AGENT_NAME`, `AI_AGENT`, or `CLAUDECODE` never leak into a test.
+/// inherited `AGENT_NAME`, `AI_AGENT`, `CLAUDECODE`, or `ANTIGRAVITY_AGENT`
+/// never leak into a test.
 fn set_caller_env(env: &mut TestEnv, agent_name: &str) {
     env.set_env("AGENT_NAME", agent_name);
     env.set_env("AI_AGENT", "");
     env.set_env("CLAUDECODE", "");
+    env.set_env("ANTIGRAVITY_AGENT", "");
 }
 
 /// Acquires the process env lock and sets caller identity env vars hermetically
@@ -171,6 +173,7 @@ fn lock_caller_env(agent_name: &str) -> agent_termd::testing::EnvGuard {
     }
     vars.remove("AI_AGENT");
     vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
     vars
 }
 

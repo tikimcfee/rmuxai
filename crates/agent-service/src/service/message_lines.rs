@@ -193,6 +193,7 @@ mod tests {
                 "[from a Claude session on hub] hi",
                 Some("claude-session@hub"),
             ),
+            ("[from an agy session on hub] hi", Some("agy-session@hub")),
             ("[from a kimi session on hub] hi", Some("kimi-session@hub")),
             ("[from an AI session on hub] hi", Some("ai-session@hub")),
             ("run the tests", None),

@@ -1499,6 +1499,7 @@ fn test_manage_view_hosts_filter_contacts_only_named_hosts() {
     env.set_env("AGENT_NAME", "");
     env.set_env("CLAUDECODE", "");
     env.set_env("AI_AGENT", "");
+    env.set_env("ANTIGRAVITY_AGENT", "");
     env.ctx.set_caller_chain(|| Ok(Vec::new()));
 
     // Flag validation runs before dialing the bus.

@@ -1679,6 +1679,10 @@ mod tests {
                 "[from a Claude session on mallory] hi",
             ),
             (
+                "[from an agy session on victim] hi",
+                "[from an agy session on mallory] hi",
+            ),
+            (
                 "[from a codex session on victim] hi",
                 "[from a codex session on mallory] hi",
             ),

@@ -136,20 +136,24 @@ pub(crate) fn call_local_if_store_live(
 }
 
 /// Whether the current invocation comes from a recorded agent (process chain or
-/// `AGENT_NAME`) or an unrecorded AI CLI session (`AI_AGENT` / `CLAUDECODE`).
+/// `AGENT_NAME`) or an unrecorded AI CLI session (`AI_AGENT` / `CLAUDECODE` /
+/// `ANTIGRAVITY_AGENT`).
 pub(crate) fn is_agent_or_ai_caller(ctx: &Ctx) -> bool {
     !ctx.caller_agent().is_empty()
         || !getenv("AGENT_NAME").is_empty()
         || !getenv("AI_AGENT").is_empty()
         || !getenv("CLAUDECODE").is_empty()
+        || !getenv("ANTIGRAVITY_AGENT").is_empty()
 }
 
 /// Label for a person-started AI CLI session with no agent record, derived from
-/// `AI_AGENT` / `CLAUDECODE` environment values (formatted as a valid agent-name
-/// token so it vouches cleanly across the bus and never records as `person@host`).
+/// `AI_AGENT` / `CLAUDECODE` / `ANTIGRAVITY_AGENT` environment values
+/// (formatted as a valid agent-name token so it vouches cleanly across the bus
+/// and never records as `person@host`).
 pub(crate) fn ai_session_label_from_env(
     ai_agent: Option<&str>,
     claudecode: Option<&str>,
+    antigravity_agent: Option<&str>,
 ) -> Option<String> {
     if let Some(v) = ai_agent.map(str::trim).filter(|s| !s.is_empty()) {
         let tool = v.split('_').next().unwrap_or_default();
@@ -171,15 +175,20 @@ pub(crate) fn ai_session_label_from_env(
     if claudecode.is_some_and(|s| !s.trim().is_empty()) {
         return Some("claude-session".to_string());
     }
+    if antigravity_agent.is_some_and(|s| !s.trim().is_empty()) {
+        return Some("agy-session".to_string());
+    }
     None
 }
 
 fn unrecorded_ai_session_label() -> Option<String> {
     let ai = getenv("AI_AGENT");
     let cc = getenv("CLAUDECODE");
+    let agy = getenv("ANTIGRAVITY_AGENT");
     ai_session_label_from_env(
         (!ai.is_empty()).then_some(ai.as_str()),
         (!cc.is_empty()).then_some(cc.as_str()),
+        (!agy.is_empty()).then_some(agy.as_str()),
     )
 }
 

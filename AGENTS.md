@@ -120,10 +120,10 @@ processing).` A hook hands over every held message at once, oldest first:
   64 KB goes in labeled parts, since agy silently cuts longer ones.
 
 Every message carries a sender tag: `[from name@host]` from an agent (as the
-processes show it), `[from a person on host]` or `[from a Claude session on
-host]` from someone with no agent record, and `[from an unverified caller on
-host]` when the sending host couldn't tell whether an agent sent it. Never
-relay that last one as a person's words.
+processes show it), `[from a person on host]`, `[from a Claude session on
+host]`, or `[from an agy session on host]` from someone with no agent record,
+and `[from an unverified caller on host]` when the sending host couldn't tell
+whether an agent sent it. Never relay that last one as a person's words.
 
 A long message reaches a Claude agent as one short line, `[rmuxai message
 #N, handover #M, ...]`, with its whole text handed over by hook: `#N` is the

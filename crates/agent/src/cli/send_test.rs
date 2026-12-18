@@ -18,29 +18,34 @@ fn test_from_agent() {
     env.set_env("AGENT_NAME", "");
     env.set_env("AI_AGENT", "");
     env.set_env("CLAUDECODE", "");
+    env.set_env("ANTIGRAVITY_AGENT", "");
     assert_eq!(from_agent(&env.ctx, "hi"), "[from a person on h1] hi");
     assert_eq!(from_agent(&env.ctx, "/compact"), "/compact", "person's slash command changed");
 
     // An AI CLI a person started has no agent record either, but isn't a
     // person: its environment says what it is.
-    for ((ai_agent, claudecode), want) in [
-        (("", "1"), "[from a Claude session on h1] hi"),
-        (("claude-code_2-1-310_agent", ""), "[from a Claude session on h1] hi"),
-        (("cursor_1-4_agent", ""), "[from a cursor session on h1] hi"),
+    for ((ai_agent, claudecode, agy_agent), want) in [
+        (("", "1", ""), "[from a Claude session on h1] hi"),
+        (("", "", "1"), "[from an agy session on h1] hi"),
+        (("", "1", "1"), "[from a Claude session on h1] hi"),
+        (("claude-code_2-1-310_agent", "", ""), "[from a Claude session on h1] hi"),
+        (("cursor_1-4_agent", "", ""), "[from a cursor session on h1] hi"),
         // AI_AGENT names the tool
-        (("cursor_1-4_agent", "1"), "[from a cursor session on h1] hi"),
-        (("$(rm -rf ~)_1_agent", ""), "[from an AI session on h1] hi"),
+        (("cursor_1-4_agent", "1", "1"), "[from a cursor session on h1] hi"),
+        (("$(rm -rf ~)_1_agent", "", ""), "[from an AI session on h1] hi"),
     ] {
         env.set_env("AI_AGENT", ai_agent);
         env.set_env("CLAUDECODE", claudecode);
+        env.set_env("ANTIGRAVITY_AGENT", agy_agent);
         assert_eq!(
             from_agent(&env.ctx, "hi"),
             want,
-            "AI_AGENT={ai_agent:?} CLAUDECODE={claudecode:?}"
+            "AI_AGENT={ai_agent:?} CLAUDECODE={claudecode:?} ANTIGRAVITY_AGENT={agy_agent:?}"
         );
     }
     env.set_env("AI_AGENT", "");
     env.set_env("CLAUDECODE", "");
+    env.set_env("ANTIGRAVITY_AGENT", "");
     env.set_env("AGENT_NAME", "lead");
     assert_eq!(from_agent(&env.ctx, "hi"), "[from lead@h1] hi");
     for cmd in ["/model claude-fable-5-1", "/compact", "/plugin:skill some args"] {
@@ -66,9 +71,13 @@ fn test_env_that_isnt_utf8_is_set() {
     stand_under(&env, Some(1));
     env.set_env("AGENT_NAME", "");
     env.set_env("CLAUDECODE", "");
+    env.set_env("ANTIGRAVITY_AGENT", "");
     env.set_env("AI_AGENT", std::ffi::OsStr::from_bytes(b"\xff_1"));
     assert_eq!(from_agent(&env.ctx, "hello"), "[from an AI session on h1] hello");
     env.set_env("AI_AGENT", "");
+    env.set_env("ANTIGRAVITY_AGENT", std::ffi::OsStr::from_bytes(b"\xff"));
+    assert_eq!(from_agent(&env.ctx, "hello"), "[from an agy session on h1] hello");
+    env.set_env("ANTIGRAVITY_AGENT", "");
 
     env.set_env("AGENT_NAME", std::ffi::OsStr::from_bytes(b"w\xff"));
     assert_eq!(crate::cli::root::getenv("AGENT_NAME"), "w\u{fffd}");
@@ -198,7 +207,14 @@ fn test_service_tag_by_what_the_socket_dir_holds() {
     crate::require_termd!();
     let mut env = TestEnv::with_termd_private();
     env.change_cfg(|c| c.host = "h1".into());
-    for v in ["AGENT_NAME", "AI_AGENT", "CLAUDECODE", "G3D_TERMD_NS", "G3D_SESSION"] {
+    for v in [
+        "AGENT_NAME",
+        "AI_AGENT",
+        "CLAUDECODE",
+        "ANTIGRAVITY_AGENT",
+        "G3D_TERMD_NS",
+        "G3D_SESSION",
+    ] {
         env.set_env(v, "");
     }
     env.ctx.attach_terminal = Some(false);

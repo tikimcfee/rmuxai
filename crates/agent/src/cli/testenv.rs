@@ -234,6 +234,7 @@ pub fn isolate() -> &'static Isolation {
             std::env::remove_var("AGENT_HOST");
             std::env::remove_var("AI_AGENT");
             std::env::remove_var("CLAUDECODE");
+            std::env::remove_var("ANTIGRAVITY_AGENT");
             std::env::remove_var("RMUXAI_TERMD_NS");
             std::env::remove_var("G3D_BIN");
             // The index's configuration and query log follow HOME (under

@@ -1366,9 +1366,9 @@ impl Ctx {
     /// only a person may do (`send --force`, `--refresh`). Stdin is a terminal, the walk finished and
     /// found no agent (caller_walk is Silent: not under an agent's pane, by
     /// cgroup or ancestry, nor in a Claude Code background session), and no
-    /// agent or AI CLI environment is set (AGENT_NAME, AI_AGENT, CLAUDECODE:
-    /// a Claude Code session a person started has no record but is no
-    /// person). A walk that failed is never a person.
+    /// agent or AI CLI environment is set (AGENT_NAME, AI_AGENT, CLAUDECODE,
+    /// ANTIGRAVITY_AGENT: a Claude Code or agy session a person started has no
+    /// record but is no person). A walk that failed is never a person.
     ///
     /// A terminal alone proves nothing: agy runs each command on a terminal
     /// of its own (friction #88), and any agent may clear its environment.
@@ -1385,6 +1385,7 @@ impl Ctx {
             && getenv("AGENT_NAME").is_empty()
             && getenv("AI_AGENT").is_empty()
             && getenv("CLAUDECODE").is_empty()
+            && getenv("ANTIGRAVITY_AGENT").is_empty()
     }
 }
 

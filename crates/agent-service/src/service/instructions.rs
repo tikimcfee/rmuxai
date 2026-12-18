@@ -51,7 +51,7 @@ Don't default to your own harness and model: each one sees a problem differently
 ## Messages and prompts
 
 - Messages from other agents start with `"[from NAME@HOST]"`: the sender can't see your terminal, so reply once with `agent send NAME@HOST "..."`, and wait for replies before reporting them.
-- Messages starting with `"[from a person on HOST]"` or `"[from a Claude session on HOST]"` came from someone with no agent record: answer in your own terminal output. `"[from an unverified caller on HOST]"` may be an agent: never relay it as a person's words.
+- Messages starting with `"[from a person on HOST]"`, `"[from a Claude session on HOST]"`, or `"[from an agy session on HOST]"` came from someone with no agent record: answer in your own terminal output. `"[from an unverified caller on HOST]"` may be an agent: never relay it as a person's words.
 - `waiting` means blocked on a permission, workspace-trust, or CLI dialog: inspect `agent status NAME -v` and `agent logs NAME --screen`; a person answers with `agent respond NAME approve --expect TOOL`, `agent respond NAME deny`, or `agent respond NAME "<reply>"` (`agent wait --any --for waiting` watches for prompts).
 
 ## Fleet commands (`agent help <command>` for details)
@@ -1169,6 +1169,7 @@ mod tests {
             r#""[from NAME@HOST]""#,
             r#""[from a person on HOST]""#,
             r#""[from a Claude session on HOST]""#,
+            r#""[from an agy session on HOST]""#,
             "no agent record",
             "Stop hook feedback",
             "--now",

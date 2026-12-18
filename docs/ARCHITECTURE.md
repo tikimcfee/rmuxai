@@ -498,9 +498,10 @@ ran, as with `--resume`.
 types the message and Enter, or holds it (below). A message
 from an agent (see [Who sends](#who-sends)) is prefixed `[from <name>@<host>] `, and
 one from no agent `[from a person on <host>] `, or `[from a Claude
-session on <host>] ` when the environment shows an AI CLI (`AI_AGENT`'s tool
-name, the part before its first `_`, or `CLAUDECODE=1`; `unrecorded_sender` in
-`crates/agent/src/cli/send.rs`). Those name no agent to reply to. A slash
+session on <host>] ` / `[from an agy session on <host>] ` when the
+environment shows an AI CLI (`AI_AGENT`'s tool name, the part before its
+first `_`, `CLAUDECODE=1`, or `ANTIGRAVITY_AGENT=1`; `unrecorded_sender`
+in `crates/agent/src/cli/send.rs`). Those name no agent to reply to. A slash
 command stays unmarked from any sender, or it would no longer be one
 (`mark_sender`): `agent_service::is_slash_command` takes `/name` followed by a
 space or the end (`/model opus`, `/plugin:skill args`), and not a path
@@ -1160,12 +1161,18 @@ agy's exit code as the detail, however agy ends (`/exit`, crash, `kill
 `ended`. Arguments added later (`--add-dir`, `--model`, `-i`) are inserted
 before that suffix.
 
-agy launches with `--settings '{"showFeedbackSurvey":false}'` (settings
-for that session only, never saved): agy 1.5.x shows a feedback survey
-("How's the CLI experience so far?") after a turn now and then, in place of
-its input box, where typed keys would answer it and messages waited while
-status said idle (friction #44). agy refuses a setting it doesn't know, so
-the launch fails loudly if a release drops the key.
+agy launches with `--no-server` and `--settings
+'{"agentViewOnStart":false,"queuedMessages":"send-immediately","showFeedbackSurvey":false}'`
+(plus `trustedWorkspaces` when `--trust-workspace` is set; settings for that
+session only, never saved): `--no-server` keeps each managed agent isolated in
+its own `g3d-termd` pane even if the user enabled `sharedServer` in
+`settings.json`; `agentViewOnStart: false` keeps the pane in standalone
+conversation view even if Agent View on Start is enabled; `queuedMessages:
+"send-immediately"` delivers mid-turn typed messages at the next step instead
+of turn end; and `showFeedbackSurvey: false` prevents agy's feedback survey
+("How's the CLI experience so far?") from covering the input box (friction
+#44). agy refuses a setting it doesn't know, so the launch fails loudly if a
+release drops a key.
 
 agy sorts its workspace folders (the directory it runs in, and each
 `--add-dir`) by path and makes the first its "Command Working Directory",

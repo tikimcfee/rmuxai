@@ -66,9 +66,10 @@ running bus); its host holds or types the message the same way.
 
 A message sent by an agent (AGENT_NAME set) starts with "[from name@host]",
 so the recipient knows where to reply. One sent without AGENT_NAME starts
-with "[from a person on host]", or "[from a Claude session on host]" from an
-AI CLI a person started (AI_AGENT or CLAUDECODE=1 set): neither has an agent
-record to reply to. A slash command ("/compact", "/model claude-fable-5-1")
+with "[from a person on host]", or "[from a Claude session on host]" /
+"[from an agy session on host]" from an AI CLI a person started (AI_AGENT,
+CLAUDECODE=1, or ANTIGRAVITY_AGENT=1 set): neither has an agent record to
+reply to. A slash command ("/compact", "/model claude-fable-5-1")
 is left unmarked whoever sends it, so the CLI runs it (the command log
 still records who sent it), and is never held: a hook can't run it, so it
 is typed in now. A path ("/tmp/out.txt is ready") isn't a slash command.
@@ -672,8 +673,8 @@ fn ai_tool_name(tool: &str) -> bool {
 }
 
 /// Describes a sender without AGENT_NAME: an AI CLI if its environment says so
-/// (AI_AGENT names the tool; Claude Code also sets CLAUDECODE=1), else a
-/// person.
+/// (AI_AGENT names the tool; Claude Code sets CLAUDECODE=1; agy sets
+/// ANTIGRAVITY_AGENT=1), else a person.
 fn unrecorded_sender() -> String {
     let v = env("AI_AGENT");
     if !v.is_empty() {
@@ -688,6 +689,9 @@ fn unrecorded_sender() -> String {
     }
     if env("CLAUDECODE") == "1" {
         return "a Claude session".to_string();
+    }
+    if !env("ANTIGRAVITY_AGENT").trim().is_empty() {
+        return "an agy session".to_string();
     }
     "a person".to_string()
 }

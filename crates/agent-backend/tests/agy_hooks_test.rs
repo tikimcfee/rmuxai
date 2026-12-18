@@ -8,7 +8,7 @@ use agent_backend::*;
 use common::*;
 use serde_json::Value;
 
-const AGY_PREFIX: &str = r#"env -u SSH_CONNECTION -u SSH_CLIENT -u SSH_TTY agy --settings '{"queuedMessages":"send-immediately","showFeedbackSurvey":false}'"#;
+const AGY_PREFIX: &str = r#"env -u SSH_CONNECTION -u SSH_CLIENT -u SSH_TTY agy --no-server --settings '{"agentViewOnStart":false,"queuedMessages":"send-immediately","showFeedbackSurvey":false}'"#;
 
 /// Payloads trimmed from real Antigravity CLI (agy) hook invocations (see
 /// exploration/agy-hooks-findings.md).
@@ -263,8 +263,9 @@ fn test_agy_launch_command_with_hooks() {
     assert_eq!(
         args,
         [
+            "--no-server",
             "--settings",
-            r#"{"queuedMessages":"send-immediately","showFeedbackSurvey":false}"#,
+            r#"{"agentViewOnStart":false,"queuedMessages":"send-immediately","showFeedbackSurvey":false}"#,
             "--add-dir",
             agent_dir.as_str()
         ]

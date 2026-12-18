@@ -159,8 +159,9 @@ where to reply. The name is the agent the sending process runs under, as
 the processes show it (its pane, or the conversation a Claude background
 session carries on), not an inherited `AGENT_NAME`, which only counts
 where they show none. Messages from anyone else start with
-`[from a person on host]`, or `[from a Claude session on host]` from an AI
-CLI a person started (it sets `AI_AGENT` or `CLAUDECODE=1`). Neither has an
+`[from a person on host]`, or `[from a Claude session on host]` / `[from an
+agy session on host]` from an AI CLI a person started (it sets `AI_AGENT`,
+`CLAUDECODE=1`, or `ANTIGRAVITY_AGENT=1`). Neither has an
 agent record, so the recipient answers in its reply. When the processes
 can't be read to say whether an agent sent it (termd's socket there but not
 answering, the process's ancestors unreadable), and `AGENT_NAME` isn't set,
@@ -176,7 +177,7 @@ terminal's processes in a cgroup of their own, which `setsid`, double forks
 and `nohup` don't leave. Elsewhere it follows the process's ancestors. The
 person checks (`send --force`, `--refresh`, `--rescan-from`)
 need a terminal, a walk that finished and found no agent, and no
-`AGENT_NAME`, `AI_AGENT` or `CLAUDECODE`. This keeps agents from being
+`AGENT_NAME`, `AI_AGENT`, `CLAUDECODE` or `ANTIGRAVITY_AGENT`. This keeps agents from being
 taken for a person by accident; it is no sandbox. Known gaps, each of
 which goes by its environment alone:
 - a process `systemd-run --user` starts leaves the pane's cgroup, and so

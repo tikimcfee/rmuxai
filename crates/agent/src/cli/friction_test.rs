@@ -97,13 +97,14 @@ impl Host {
 }
 
 /// Holds the environment lock with AGENT_NAME set to `name` (`""` unsets it)
-/// and clears `CLAUDECODE` / `AI_AGENT` for hermeticity.
+/// and clears `CLAUDECODE` / `AI_AGENT` / `ANTIGRAVITY_AGENT` for hermeticity.
 pub fn agent_name(name: &str) -> EnvGuard {
     crate::cli::testenv::isolate();
     let mut g = EnvGuard::lock();
     g.set("AGENT_NAME", name);
     g.set("CLAUDECODE", "");
     g.set("AI_AGENT", "");
+    g.set("ANTIGRAVITY_AGENT", "");
     g
 }
 
