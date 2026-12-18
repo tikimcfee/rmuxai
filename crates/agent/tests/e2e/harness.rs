@@ -234,6 +234,13 @@ impl Host {
         if let Ok(b) = agent_termd::daemon_binary("") {
             c.env("G3D_TERMD_BIN", b);
         }
+        // A test termd without cgroups leaves its terminals in this run's own
+        // cgroup. Run from a termd terminal (an agent's, say), that leaf would
+        // place every command here in a test's pane, as its agent, so keep the
+        // terminals in leaves of their own.
+        if agent_service::termd_cgroup_leaf(std::process::id() as i32).is_some() {
+            c.env("RMUXAI_TEST_TERMD_CGROUPS", "1");
+        }
         c
     }
 

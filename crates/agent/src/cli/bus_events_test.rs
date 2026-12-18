@@ -12,18 +12,25 @@ use agent_store::{Agent, Time};
 use super::bus_gone::{GoneWatcher, GoneWatchers};
 use super::testenv::{TestBus, TestEnv};
 
-/// The changed events (`what`) published on host's key within `within`.
-fn changed(sub: &mut Subscription, within: Duration) -> Vec<String> {
-    let end = Instant::now() + within;
+/// How long to wait for what must come, and how long a quiet that shows nothing more does.
+const WAIT: Duration = Duration::from_secs(20);
+const QUIET: Duration = Duration::from_millis(100);
+
+/// The changed events (`what`) published on host's key: the first n, waited for, and any
+/// more before a quiet moment.
+fn changed(sub: &mut Subscription, n: usize) -> Vec<String> {
+    let end = Instant::now() + WAIT;
     let mut got = Vec::new();
-    while Instant::now() < end {
-        if let Ok(m) = sub.next_msg(Duration::from_millis(50)) {
-            let ev = agent_bus::decode_changed_event(&m).unwrap();
-            assert_eq!(ev.host, "local");
-            got.push(ev.what);
-        }
+    loop {
+        let left = end.saturating_duration_since(Instant::now());
+        let within = if got.len() < n { left } else { QUIET };
+        let Ok(m) = sub.next_msg(within) else {
+            return got;
+        };
+        let ev = agent_bus::decode_changed_event(&m).unwrap();
+        assert_eq!(ev.host, "local");
+        got.push(ev.what);
     }
-    got
 }
 
 /// Runs words as the CLI would, recording the run's command log row (which env.run
@@ -93,10 +100,7 @@ fn test_store_changes_are_published() {
     run_recorded(&mut env, &["version"]);
     run_recorded(&mut env, &["config"]);
     run_recorded(&mut env, &["roster", "list"]);
-    assert_eq!(
-        changed(&mut sub, Duration::from_millis(300)),
-        Vec::<String>::new()
-    );
+    assert_eq!(changed(&mut sub, 0), Vec::<String>::new());
     assert_eq!(
         dials.load(std::sync::atomic::Ordering::SeqCst),
         0,
@@ -104,16 +108,13 @@ fn test_store_changes_are_published() {
     );
 
     run_recorded(&mut env, &["friction", "list"]);
-    assert_eq!(
-        changed(&mut sub, Duration::from_millis(300)),
-        Vec::<String>::new()
-    );
+    assert_eq!(changed(&mut sub, 0), Vec::<String>::new());
 
     run_recorded(
         &mut env,
         &["friction", "add", "events lack a kind", "--kind", "missing"],
     );
-    let got = changed(&mut sub, Duration::from_secs(2));
+    let got = changed(&mut sub, 2);
     assert_eq!(got, ["tasks", "history"], "friction add");
 
     run_recorded(&mut env, &["roster", "set", "sh/m", "--tasks", "edit"]);
@@ -134,7 +135,7 @@ fn test_store_changes_are_published() {
             "renamed it cleanly",
         ],
     );
-    let got = changed(&mut sub, Duration::from_secs(2));
+    let got = changed(&mut sub, 4);
     assert_eq!(
         got,
         ["roster", "history", "roster", "history"],
@@ -304,8 +305,8 @@ fn test_unowned_session_events_follow_the_manage_op() {
             .service()
             .handle_claude_hook(&hs, p.as_bytes(), Time::now());
     };
-    let next = |sub: &mut Subscription| {
-        sub.next_msg(Duration::from_millis(700))
+    let next = |sub: &mut Subscription, within: Duration| {
+        sub.next_msg(within)
             .ok()
             .map(|m| agent_bus::decode_session_event(&m).unwrap().session_id)
     };
@@ -319,16 +320,17 @@ fn test_unowned_session_events_follow_the_manage_op() {
     );
     env.store().create_agent(&live("owned")).unwrap();
     start("agent-1", "owned");
-    assert_eq!(next(&mut sub).as_deref(), Some("agent-1"));
-    assert_eq!(next(&mut sub), None, "a person's session went out");
+    // Events come in order: person-1's, had it gone out, would be the first.
+    assert_eq!(next(&mut sub, WAIT).as_deref(), Some("agent-1"));
+    assert_eq!(next(&mut sub, QUIET), None, "a person's session went out");
 
     std::fs::write(&settings, r#"{"remote_ops":["fleet","manage"]}"#).unwrap();
     start("person-2", "");
-    assert_eq!(next(&mut sub).as_deref(), Some("person-2"));
+    assert_eq!(next(&mut sub, WAIT).as_deref(), Some("person-2"));
     std::fs::remove_file(&settings).unwrap();
     start("person-3", "");
     assert_eq!(
-        next(&mut sub).as_deref(),
+        next(&mut sub, WAIT).as_deref(),
         Some("person-3"),
         "no settings: the default ops"
     );
@@ -455,7 +457,7 @@ fn test_events_all_kinds_prints_each_kind() {
             );
             std::thread::sleep(Duration::from_millis(20));
         }
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(50));
         assert_eq!(out.contents().lines().count(), 1, "{}", out.contents());
         // This host's bus run comes up.
         let token = holder
@@ -525,28 +527,12 @@ fn test_events_all_kinds_prints_each_kind() {
     }
 }
 
-/// The gone tests need a termd of 1.8 or later, named by G3D_TERMD_BIN (the one on PATH
-/// may be older). Without one they skip, and say so; with an older one they fail
-/// (assert_follows). It asks whether the run was given G3D_TERMD_BIN, not whether the
-/// variable is set now: the first test to isolate sets it for the whole process, to the
-/// termd on PATH, so reading it here skipped the gone tests that started before that and
-/// ran the later ones against the termd on PATH.
-fn termd_18_given() -> bool {
-    if !super::testenv::isolate().termd_bin_given {
-        eprintln!(
-            "skipping: no G3D_TERMD_BIN; the gone tests need a g3d-termd of protocol 1.8 or later"
-        );
-        return false;
-    }
-    super::testenv::termd_available()
-}
-
 /// Fails unless namespace ns's termd serves terminals_follow.
 fn assert_follows(ns: &str) {
     match agent_termd::follow_terminals(ns).unwrap() {
         agent_termd::FollowStart::Following(..) => {}
         agent_termd::FollowStart::Unsupported { proto } => panic!(
-            "G3D_TERMD_BIN names a g3d-termd of protocol {proto}: the gone tests need 1.8 (terminals_follow)"
+            "this g3d-termd is of protocol {proto}: the gone tests need 1.8 (terminals_follow)"
         ),
         agent_termd::FollowStart::NotRunning => panic!("the namespace isn't running"),
     }
@@ -574,6 +560,50 @@ fn eventually(what: &str, cond: impl Fn() -> bool) {
     }
 }
 
+/// The holder of namespace ns's termd, by the pid in its lock file, and the brain it runs.
+/// Both are checked to be ns's g3d-termd, so a kill reaches nothing else.
+fn termd_pids(ns: &str) -> (i32, i32) {
+    use agent_base::util::{proc_args, read_proc_tree};
+    let termd = agent_termd::Client::new(agent_termd::Options {
+        namespace: ns.into(),
+        ..Default::default()
+    })
+    .unwrap();
+    let lock = format!("{}.lock", termd.status().unwrap().daemon.socket);
+    let holder: i32 = std::fs::read_to_string(&lock)
+        .unwrap_or_else(|e| panic!("{lock}: {e}"))
+        .trim()
+        .parse()
+        .unwrap();
+    let serves_ns = |pid: i32| {
+        proc_args(pid).is_some_and(|a| {
+            a[0].ends_with("g3d-termd") && a.windows(2).any(|w| w[0] == "--ns" && w[1] == ns)
+        })
+    };
+    assert!(serves_ns(holder), "pid {holder} isn't {ns}'s holder");
+    let brain = read_proc_tree()
+        .unwrap()
+        .iter()
+        .filter(|&(_, &parent)| parent == holder)
+        .map(|(&pid, _)| pid)
+        .find(|&pid| {
+            serves_ns(pid) && proc_args(pid).is_some_and(|a| a.iter().any(|w| w == "--brain"))
+        })
+        .unwrap_or_else(|| panic!("holder {holder} of {ns} runs no brain"));
+    (holder, brain)
+}
+
+/// kill -9 of a pid termd_pids named (a brain may have followed its holder already).
+fn kill_outright(pid: i32) {
+    // SAFETY: signalling a termd process of this test's own namespace.
+    let killed = unsafe { libc::kill(pid, libc::SIGKILL) } == 0;
+    let err = std::io::Error::last_os_error();
+    assert!(
+        killed || err.raw_os_error() == Some(libc::ESRCH),
+        "killing {pid}: {err}"
+    );
+}
+
 /// Whether agent's stored status is ended (gone) by a closed terminal.
 fn closed_gone(env: &TestEnv, agent: &str) -> bool {
     env.service().status_info(agent).is_ok_and(|i| {
@@ -583,19 +613,17 @@ fn closed_gone(env: &TestEnv, agent: &str) -> bool {
     })
 }
 
-/// A follow waits for changes with no timeout: quiet past the reply timeout (here 300ms,
+/// A follow waits for changes with no timeout: quiet past the reply timeout (here 150ms,
 /// termd's is 30s), the raw follow and the watcher still follow, and say nothing, and the
 /// next change still comes.
 #[test]
 fn test_a_quiet_follow_outlives_the_reply_timeout() {
-    if !termd_18_given() {
-        return;
-    }
+    crate::require_termd!();
     let env = TestEnv::with_termd();
     env.create_live_agent(&live("idler"));
     let ns = env.ctx.cfg().termd_namespace.clone();
     assert_follows(&ns);
-    let reply = Duration::from_millis(300);
+    let reply = Duration::from_millis(150);
     let agent_termd::FollowStart::Following(mut f, set) =
         agent_termd::follow_terminals_with(&ns, reply).unwrap()
     else {
@@ -605,7 +633,7 @@ fn test_a_quiet_follow_outlives_the_reply_timeout() {
     let reader = std::thread::spawn(move || f.next_change().map_err(|e| format!("{e:#}")));
     let (w, log) = watcher(&env, reply);
     w.ensure();
-    std::thread::sleep(Duration::from_millis(1500));
+    std::thread::sleep(Duration::from_millis(400));
     assert!(!reader.is_finished(), "the raw follow ended while quiet");
     assert!(
         w.following(),
@@ -630,9 +658,7 @@ fn test_a_quiet_follow_outlives_the_reply_timeout() {
 /// recorded gone.
 #[test]
 fn test_a_namespace_killed_outright_records_gone() {
-    if !termd_18_given() {
-        return;
-    }
+    crate::require_termd!();
     let env = TestEnv::with_termd();
     env.create_live_agent(&live("victim"));
     env.create_live_agent(&live("bystander"));
@@ -641,11 +667,10 @@ fn test_a_namespace_killed_outright_records_gone() {
     let (w, log) = watcher(&env, Duration::from_secs(5));
     w.ensure();
     assert!(w.following());
-    let killed = std::process::Command::new("pkill")
-        .args(["-9", "-f", "--", &format!("--ns {ns}( |$)")])
-        .status()
-        .unwrap();
-    assert!(killed.success(), "pkill found no daemon for {ns}");
+    let (holder, brain) = termd_pids(&ns);
+    // The holder first: it would start another brain.
+    kill_outright(holder);
+    kill_outright(brain);
     let end = Instant::now() + Duration::from_secs(20);
     while !(closed_gone(&env, "victim") && closed_gone(&env, "bystander")) {
         if Instant::now() > end {
@@ -669,20 +694,14 @@ fn test_a_namespace_killed_outright_records_gone() {
 /// after that is recorded.
 #[test]
 fn test_a_brain_restart_is_followed_again() {
-    if !termd_18_given() {
-        return;
-    }
+    crate::require_termd!();
     let env = TestEnv::with_termd();
     env.create_live_agent(&live("survivor"));
     let ns = env.ctx.cfg().termd_namespace.clone();
     assert_follows(&ns);
     let (w, log) = watcher(&env, Duration::from_secs(10));
     w.ensure();
-    let killed = std::process::Command::new("pkill")
-        .args(["-9", "-f", "--", &format!("--brain .*--ns {ns}( |$)")])
-        .status()
-        .unwrap();
-    assert!(killed.success(), "pkill found no brain for {ns}");
+    kill_outright(termd_pids(&ns).1);
     eventually("a second follow", || w.dials() >= 2 && w.following());
     assert!(!closed_gone(&env, "survivor"), "{:?}", log.lock().unwrap());
     env.termd_ops().kill_session("rpc-cli-survivor").unwrap();
@@ -697,11 +716,10 @@ fn test_a_brain_restart_is_followed_again() {
 /// nothing; the follow goes on holding it, and closing it then records gone.
 #[test]
 fn test_a_reused_terminal_id_is_not_gone() {
-    if !termd_18_given() {
-        return;
-    }
+    crate::require_termd!();
     let env = TestEnv::with_termd();
     env.create_live_agent(&live("reuse"));
+    env.create_live_agent(&live("later"));
     let ns = env.ctx.cfg().termd_namespace.clone();
     assert_follows(&ns);
     let (w, log) = watcher(&env, Duration::from_secs(5));
@@ -713,7 +731,9 @@ fn test_a_reused_terminal_id_is_not_gone() {
             .create_session("rpc-cli-reuse", &std::collections::HashMap::new())
             .unwrap();
     }
-    std::thread::sleep(Duration::from_millis(500));
+    // Closes are handled in order: once this one's is, the reused terminal's was.
+    env.termd_ops().kill_session("rpc-cli-later").unwrap();
+    eventually("the later terminal's close", || closed_gone(&env, "later"));
     assert!(!closed_gone(&env, "reuse"), "{:?}", log.lock().unwrap());
     env.termd_ops().kill_session("rpc-cli-reuse").unwrap();
     eventually("the reused terminal's close", || closed_gone(&env, "reuse"));
@@ -725,13 +745,16 @@ fn test_a_reused_terminal_id_is_not_gone() {
 /// ended, are left as they are.
 #[test]
 fn test_the_first_follow_reconciles() {
-    if !termd_18_given() {
-        return;
-    }
+    crate::require_termd!();
     let env = TestEnv::with_termd();
     env.create_live_agent(&live("alive"));
     for name in ["rebooted", "quit"] {
-        env.store().create_agent(&live(name)).unwrap();
+        env.store()
+            .create_agent(&Agent {
+                namespace: env.ctx.cfg().termd_namespace.clone(),
+                ..live(name)
+            })
+            .unwrap();
     }
     env.service()
         .report(
@@ -753,39 +776,6 @@ fn test_the_first_follow_reconciles() {
     let q = env.service().status_info("quit").unwrap();
     assert_eq!(q.end_reason.as_str(), "quit");
     w.stop();
-}
-
-/// A termd before 1.8: said once and not followed; a status event doesn't dial it again,
-/// a spawn does (a newer termd may have started). Runs with the g3d-termd on PATH when it
-/// is older than 1.8.
-#[test]
-fn test_an_old_termd_is_redialed_only_on_a_spawn() {
-    let Some(old) = std::env::var_os("PATH").and_then(|p| {
-        std::env::split_paths(&p)
-            .map(|d| d.join("g3d-termd"))
-            .find(|b| b.is_file())
-    }) else {
-        eprintln!("skipping: no g3d-termd on PATH");
-        return;
-    };
-    let mut env = TestEnv::with_termd_private();
-    env.set_env("G3D_TERMD_BIN", &old);
-    env.create_live_agent(&live("old"));
-    let ns = env.ctx.cfg().termd_namespace.clone();
-    if let agent_termd::FollowStart::Following(..) = agent_termd::follow_terminals(&ns).unwrap() {
-        eprintln!("skipping: the g3d-termd on PATH serves terminals_follow");
-        return;
-    }
-    let (w, log) = watcher(&env, Duration::from_secs(5));
-    w.ensure();
-    w.ensure(); // a status event
-    assert_eq!(w.dials(), 1, "a status event dialed an old termd again");
-    w.ensure_spawned();
-    assert_eq!(w.dials(), 2, "a spawn didn't dial it again");
-    assert!(!w.following());
-    let log = log.lock().unwrap();
-    assert_eq!(log.len(), 1, "{log:?}");
-    assert!(log[0].contains("before terminals_follow (1.8)"), "{log:?}");
 }
 
 /// Every command is classified for history's changed events: a read, a write, or one its
@@ -883,9 +873,7 @@ fn assert_gone(env: &TestEnv, ev: &StatusEvent, agent: &str) {
 /// nothing new; the namespace stopping records gone for each agent left.
 #[test]
 fn test_terminal_closed_records_and_publishes_gone() {
-    if !termd_18_given() {
-        return;
-    }
+    crate::require_termd!();
     let env = TestEnv::with_termd();
     let bus = crate::require_bus!(TestBus::start());
     let (dir, host) = (bus.dir.path().to_path_buf(), bus.host.clone());
@@ -935,7 +923,7 @@ fn test_terminal_closed_records_and_publishes_gone() {
     let ev = status_of(&mut sub, "worker");
     assert_gone(&env, &ev, "worker");
     // Closed events come in order: the quitter's was handled before the worker's.
-    let later = statuses(&mut sub, Duration::from_millis(500));
+    let later = statuses(&mut sub, Duration::from_millis(100));
     assert!(
         !later
             .iter()

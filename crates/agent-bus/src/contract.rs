@@ -2,10 +2,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::LazyLock;
 
 use agent_base::gostd::strconv::quote;
-use regex::Regex;
 use serde::{Deserialize, Deserializer, Serialize};
 
 pub use agent_wire::actions::*;
@@ -102,9 +100,6 @@ pub const ALL_OPS: &[&str] = &[
 /// Ops a bus serves to other hosts unless configured otherwise: every op.
 /// `--remote-ops` narrows the list.
 pub const DEFAULT_REMOTE_OPS: &[&str] = ALL_OPS;
-
-static BINARY_PATH_PATTERN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^/[A-Za-z0-9._+,@%=/-]*$").unwrap());
 
 pub(crate) fn is_valid_name(s: &str) -> bool {
     agent_wire::is_valid_name(s)
@@ -432,18 +427,6 @@ impl fmt::Display for AgentRef {
             write!(f, "{}@{}", self.name, self.host)
         }
     }
-}
-
-/// Reports whether `path`, from another host's `list` reply, is safe to run
-/// there: an absolute path of plain characters.
-pub fn validate_agent_binary(path: &str) -> anyhow::Result<()> {
-    if !BINARY_PATH_PATTERN.is_match(path) {
-        anyhow::bail!(
-            "its agent binary's path {} isn't an absolute path of letters, digits and ._+,@%=/-",
-            quote(path)
-        );
-    }
-    Ok(())
 }
 
 pub(crate) fn is_false(b: &bool) -> bool {

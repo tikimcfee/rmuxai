@@ -981,55 +981,71 @@ fn test_events_cross_a_busy_link_without_loss() {
     // Traffic both ways on one TLS link. zenoh-link-tls 1.10.2 let a read and a write enter
     // the same rustls connection at once, and the link broke and re-opened under it (losing
     // what was in flight, often a burst's last event) until vendor/ carried upstream's fix
-    // (PR 2910; vendor/README.md). Before the fix this lost an event in about 1 round in 5.
-    for round in 0..5 {
-        let net = Net::new(&["laptop"]);
-        let hub_c = net.hub.client();
-        let leaf_c = net.leaves[0].client();
-        // Each side subscribes to the other's events only: a subscriber's channel holds 256.
-        let hub_sub = hub_c
-            .declare_subscriber("rmux/laptop/agent/*/status")
-            .wait()
-            .unwrap();
-        let leaf_sub = leaf_c
-            .declare_subscriber("rmux/hub/agent/*/status")
-            .wait()
-            .unwrap();
-        for (sub, publ, host) in [(&hub_sub, &leaf_c, "laptop"), (&leaf_sub, &hub_c, "hub")] {
-            let end = std::time::Instant::now() + LINK;
-            loop {
-                publ.put(format!("rmux/{host}/agent/probe/status"), "probe")
+    // (PR 2910; vendor/README.md). Drive both directions concurrently across 3 bursts over
+    // one live TLS link so read+write overlap directly without rebuilding 5 routers.
+    let net = Net::new(&["laptop"]);
+    let hub_c = net.hub.client();
+    let leaf_c = net.leaves[0].client();
+    // Each side subscribes to the other's events only: a subscriber's channel holds 256.
+    let hub_sub = hub_c
+        .declare_subscriber("rmux/laptop/agent/*/status")
+        .wait()
+        .unwrap();
+    let leaf_sub = leaf_c
+        .declare_subscriber("rmux/hub/agent/*/status")
+        .wait()
+        .unwrap();
+    for (sub, publ, host) in [(&hub_sub, &leaf_c, "laptop"), (&leaf_sub, &hub_c, "hub")] {
+        let end = std::time::Instant::now() + LINK;
+        loop {
+            publ.put(format!("rmux/{host}/agent/probe/status"), "probe")
+                .wait()
+                .unwrap();
+            if sub
+                .recv_timeout(Duration::from_millis(20))
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < end, "no interest from {host}");
+        }
+    }
+    for round in 0..3 {
+        let leaf_end = format!("leaf-end-{round}");
+        let hub_end = format!("hub-end-{round}");
+        std::thread::scope(|s| {
+            let leaf_c = &leaf_c;
+            let hub_c = &hub_c;
+            let leaf_end = &leaf_end;
+            let hub_end = &hub_end;
+            s.spawn(move || {
+                for i in 0..200 {
+                    leaf_c
+                        .put("rmux/laptop/agent/a/status", format!("leaf-{round}-{i}"))
+                        .wait()
+                        .unwrap();
+                }
+                leaf_c
+                    .put("rmux/laptop/agent/end/status", leaf_end.as_str())
                     .wait()
                     .unwrap();
-                std::thread::sleep(Duration::from_millis(20));
-                if sub.try_recv().ok().flatten().is_some() {
-                    break;
+            });
+            s.spawn(move || {
+                for i in 0..200 {
+                    hub_c
+                        .put("rmux/hub/agent/b/status", format!("hub-{round}-{i}"))
+                        .wait()
+                        .unwrap();
                 }
-                assert!(
-                    std::time::Instant::now() < end,
-                    "round {round}: no interest from {host}"
-                );
-            }
-        }
-        for i in 0..200 {
-            leaf_c
-                .put("rmux/laptop/agent/a/status", format!("leaf-{i}"))
-                .wait()
-                .unwrap();
-            hub_c
-                .put("rmux/hub/agent/b/status", format!("hub-{i}"))
-                .wait()
-                .unwrap();
-        }
-        leaf_c
-            .put("rmux/laptop/agent/end/status", "leaf-end")
-            .wait()
-            .unwrap();
-        hub_c
-            .put("rmux/hub/agent/end/status", "hub-end")
-            .wait()
-            .unwrap();
-        for (sub, want) in [(&hub_sub, "leaf-end"), (&leaf_sub, "hub-end")] {
+                hub_c
+                    .put("rmux/hub/agent/end/status", hub_end.as_str())
+                    .wait()
+                    .unwrap();
+            });
+        });
+        for (sub, want) in [(&hub_sub, leaf_end.as_str()), (&leaf_sub, hub_end.as_str())] {
             let end = std::time::Instant::now() + Duration::from_secs(5);
             let mut seen = false;
             while !seen && std::time::Instant::now() < end {

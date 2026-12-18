@@ -112,6 +112,8 @@ fn summarize_resume_overlay_and_dead_server() {
 
     let o = Options {
         code: "test".into(),
+        health_interval: Some(std::time::Duration::from_millis(50)),
+        stop_drain_grace: Some(std::time::Duration::from_millis(100)),
         ..Default::default()
     };
     let cands = summ::candidates(pg, &o).unwrap();
@@ -300,6 +302,8 @@ fn hung_server_stops_the_run_quickly() {
     super::sync::sync(&ix.conn, pg, false).unwrap();
     let o = Options {
         code: "test".into(),
+        health_interval: Some(std::time::Duration::from_millis(50)),
+        stop_drain_grace: Some(std::time::Duration::from_millis(100)),
         ..Default::default()
     };
     let cands = summ::candidates(pg, &o).unwrap();
@@ -576,6 +580,8 @@ fn alpha_tree(cfg: Config) -> Option<Tree> {
     super::sync::sync(&ix.conn, pg, false).unwrap();
     let o = Options {
         code: "test".into(),
+        health_interval: Some(std::time::Duration::from_millis(50)),
+        stop_drain_grace: Some(std::time::Duration::from_millis(100)),
         ..Default::default()
     };
     let cands = summ::candidates(pg, &o).unwrap();

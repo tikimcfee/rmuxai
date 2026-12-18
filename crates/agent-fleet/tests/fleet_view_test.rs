@@ -1496,9 +1496,15 @@ fn focus_set_clear_cleanup_and_follow_across_leaf() {
             initial_rx
                 .recv_timeout(Duration::from_secs(5))
                 .expect("follower should emit initial focus from `fleet`");
-            // Give the subscription (`rmux/hub-focus/focus`) a brief moment to
-            // cross the link to the hub before publishing.
-            std::thread::sleep(Duration::from_millis(50));
+            // Wait until the leaf's subscription (`rmux/hub-focus/focus`) has
+            // propagated across the link to the hub before publishing.
+            hub_bus
+                .conn
+                .wait_matching(
+                    &agent_bus::subject_focus("hub-focus"),
+                    Duration::from_secs(5),
+                )
+                .expect("focus subscription interest should reach hub");
 
             focus::set(&hub.store, Some(&publisher), "hub-focus", "beta", "lead").unwrap();
             focus::clear(&hub.store, Some(&publisher), "hub-focus", "lead").unwrap();

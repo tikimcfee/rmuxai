@@ -10,6 +10,7 @@ use agent_transcript::{Claude, KIND_REQUEST};
 use super::*;
 use crate::cli::logs::logs_test::{hook_transcript, run_words, temp_path, write_test_file};
 use crate::cli::sessions::sessions_test::{claude_subagent, claude_transcript, setup_sessions};
+use crate::cli::root::SharedBuf;
 use crate::cli::testenv::{TestEnv, temp_dir};
 
 /// The path of a transcript of the conformance corpus, and its bytes (Go:
@@ -270,12 +271,11 @@ fn test_transcript_from_not_a_line_start() {
 
 /// A buffer a stream writes while a test reads it (Go: syncBuffer).
 #[derive(Clone, Default)]
-struct SyncBuffer(Arc<Mutex<Vec<u8>>>);
+struct SyncBuffer(SharedBuf);
 
 impl Write for SyncBuffer {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
+        self.0.write(buf)
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
@@ -285,31 +285,36 @@ impl Write for SyncBuffer {
 impl SyncBuffer {
     /// The whole lines written so far.
     fn lines(&self) -> Vec<String> {
-        let b = self.0.lock().unwrap();
-        let s = String::from_utf8_lossy(&b);
-        match s.rfind('\n') {
-            Some(i) => s[..i].split('\n').map(str::to_string).collect(),
-            None => Vec::new(),
-        }
+        whole_lines(&self.0.contents())
+    }
+
+    /// Waits (10s at most), woken by each write, until the whole lines
+    /// satisfy cond; whether they did.
+    fn wait_lines(&self, cond: impl Fn(&[String]) -> bool) -> bool {
+        self.0
+            .wait_for(Duration::from_secs(10), |s| cond(&whole_lines(s)))
+            .is_ok()
+    }
+}
+
+/// The whole lines of s.
+fn whole_lines(s: &str) -> Vec<String> {
+    match s.rfind('\n') {
+        Some(i) => s[..i].split('\n').map(str::to_string).collect(),
+        None => Vec::new(),
     }
 }
 
 /// Waits until b holds n event lines, and returns them (Go: waitEvents).
 fn wait_events(b: &SyncBuffer, n: usize) -> Vec<String> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let events = event_lines(&b.lines());
-        if events.len() >= n {
-            assert_eq!(events.len(), n, "stream has {} events, want {n}:\n{}", events.len(), b.lines().join("\n"));
-            return events;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for {n} events on the stream:\n{}",
-            b.lines().join("\n")
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    assert!(
+        b.wait_lines(|l| event_lines(l).len() >= n),
+        "timed out waiting for {n} events on the stream:\n{}",
+        b.lines().join("\n")
+    );
+    let events = event_lines(&b.lines());
+    assert_eq!(events.len(), n, "stream has {} events, want {n}:\n{}", events.len(), b.lines().join("\n"));
+    events
 }
 
 /// A following stream a test runs (Go: follower).
@@ -695,15 +700,12 @@ fn test_transcript_provisional() {
     append_file(&path, &data[second_at..]);
     let events = wait_events(&f.out, whole_stream(&path, &data, false).len() + 2);
     // The Stop's report reaches the session line by the report check.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while session_lines(&f.out.lines()).last().unwrap().status != "idle" {
-        assert!(
-            Instant::now() < deadline,
-            "no session line saying idle after the Stop:\n{}",
-            f.out.lines().join("\n")
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    assert!(
+        f.out
+            .wait_lines(|l| session_lines(l).last().is_some_and(|s| s.status == "idle")),
+        "no session line saying idle after the Stop:\n{}",
+        f.out.lines().join("\n")
+    );
     f.stop().unwrap();
 
     let want = [
@@ -847,31 +849,35 @@ fn test_transcript_follow_unwritten() {
         let (r, w) = pipe();
         let out = SyncBuffer::default();
         let mut copy = out.clone();
-        // The copier reads the pipe until told to close it (Go: r.Close()).
-        let close = Arc::new(AtomicBool::new(false));
-        let closing = Arc::clone(&close);
-        // SAFETY: fcntl on a descriptor this test owns.
-        unsafe {
-            let fl = libc::fcntl(r.as_raw_fd(), libc::F_GETFL);
-            libc::fcntl(r.as_raw_fd(), libc::F_SETFL, fl | libc::O_NONBLOCK);
-        }
+        // The copier reads the pipe until its stop pipe's writer is dropped,
+        // then closes it (Go: r.Close()).
+        let (stop_r, stop_w) = pipe();
         let copier = std::thread::spawn(move || {
             let mut reader = r;
             let mut buf = vec![0u8; 64 << 10];
-            while !closing.load(Ordering::SeqCst) {
+            loop {
+                let mut fds = [reader.as_raw_fd(), stop_r.as_raw_fd()].map(|fd| libc::pollfd {
+                    fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+                // SAFETY: poll on two descriptors this thread owns.
+                let n = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+                if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if n < 0 || fds[1].revents != 0 {
+                    return;
+                }
                 match std::io::Read::read(&mut reader, &mut buf) {
-                    Ok(0) => return,
+                    Ok(0) | Err(_) => return,
                     Ok(n) => {
                         let _ = copy.write_all(&buf[..n]);
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(_) => return,
                 }
             }
         });
-        let copier = (close, copier);
+        let copier = (stop_w, copier);
         let share = env.ctx.share().unwrap();
         let (tx, done) = mpsc::channel();
         let fresh = fresh.clone();
@@ -903,7 +909,7 @@ fn test_transcript_follow_unwritten() {
         "the stream opens with the session line: {sessions:?}"
     );
     // The reader goes: the stream ends, cleanly.
-    copier.0.store(true, Ordering::SeqCst);
+    drop(copier.0);
     let _ = copier.1.join();
     let res = done
         .recv_timeout(Duration::from_secs(5))
@@ -917,7 +923,7 @@ fn test_transcript_follow_unwritten() {
     let res = done2.recv_timeout(Duration::from_secs(5)).expect("the wait ends when its session exits");
     let err = res.expect_err("exited while waiting");
     assert!(format!("{err:#}").contains("has ended"), "exited while waiting: {err:#}");
-    copier2.0.store(true, Ordering::SeqCst);
+    drop(copier2.0);
     let _ = copier2.1.join();
     // and an exited session's missing transcript is an error at once
     let err = resolve_transcript(&env.ctx, &fresh).err().map(|e| format!("{e:#}"));

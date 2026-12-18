@@ -409,7 +409,7 @@ fn flags_are_declared_as_pflag_types() {
 }
 
 #[test]
-fn every_leaf_runs_or_says_it_is_not_ported() {
+fn every_leaf_parses_an_empty_line() {
     // Each command's Def can parse its own Args struct from an empty line: the
     // leaf! wiring of Doc, Args and run agrees.
     fn leaves(d: &'static Def, c: Cmd<'static>, out: &mut Vec<Cmd<'static>>) {

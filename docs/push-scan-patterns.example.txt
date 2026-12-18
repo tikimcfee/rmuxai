@@ -1,4 +1,4 @@
-# Example private patterns file for scripts/push-scan.sh (`make push-scan`).
+# Example private patterns file for `push-scan` (`make push-scan`).
 #
 # Copy this file to ~/.config/push-scan/patterns.txt (outside any public repo),
 # or point PUSH_SCAN_PATTERNS at your private file, and replace the placeholders
@@ -9,7 +9,7 @@
 # - Matching is case-insensitive.
 # - Blank lines and lines starting with '#' are ignored.
 #
-# Built-in patterns in scripts/push-scan.sh already catch:
+# Built-in patterns in `push-scan` already catch:
 # - /home/<name> (other than /home/user) and macOS user home directories
 # - email addresses (other than noreply@...)
 # - -----BEGIN ... PRIVATE KEY----- headers

@@ -1,11 +1,13 @@
 //! Go tests/service/agy_held_test.go.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_backend::PermissionResponse;
 use agent_backend::namedagents::{self, AgyConfig};
 use agent_service::*;
 use agent_store::Time;
+use agent_termd::Ops;
 
 use crate::common::*;
 use crate::require_termd;
@@ -18,6 +20,24 @@ struct ScreenState {
     how: String,
     question: bool,
     input: String,
+    on_transcript_read: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+struct CallbackReader {
+    inner: Box<dyn agent_transcript::Reader>,
+    on_read: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl agent_transcript::Reader for CallbackReader {
+    fn harness(&self) -> &'static str {
+        self.inner.harness()
+    }
+    fn new_parser(&self, opts: agent_transcript::Options) -> agent_transcript::Parser {
+        if let Some(ref f) = self.on_read {
+            f();
+        }
+        self.inner.new_parser(opts)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -34,7 +54,7 @@ impl FakeAgyScreen {
 fn spawn_agy_holding(env: &mut TestEnv, name: &str) -> FakeAgyScreen {
     env.cfg_mut().agent_binary = "/opt/x/agent".into();
     let fake = FakeAgyScreen::default();
-    let (a, b, c) = (fake.clone(), fake.clone(), fake.clone());
+    let (a, b, c, d) = (fake.clone(), fake.clone(), fake.clone(), fake.clone());
     let o = Arc::new(AgyOverrides {
         name: "fakeagyscreen".into(),
         launch_command_with_hooks: Some(Box::new(|_, _| "true".to_string())),
@@ -48,6 +68,13 @@ fn spawn_agy_holding(env: &mut TestEnv, name: &str) -> FakeAgyScreen {
             Some(c.0.lock().unwrap().input.clone())
         })),
         append_prompt_flag: Some(Box::new(|_, (cmd, _)| cmd)),
+        transcript_reader: Some(Box::new(move |inner, _| {
+            let on_read = d.0.lock().unwrap().on_transcript_read.clone();
+            Box::new(CallbackReader {
+                inner: agent_backend::TranscriptProvider::transcript_reader(inner),
+                on_read,
+            })
+        })),
         ..Default::default()
     });
     env.backends.register_factory("fakeagyscreen", move |_| {
@@ -659,7 +686,7 @@ fn test_agy_stop_stores_result_and_clears_on_next_turn() {
 fn test_agy_stop_waits_for_unflushed_transcript() {
     require_termd!();
     let mut env = setup_test_env();
-    spawn_agy_holding(&mut env, "agyf");
+    let fake = spawn_agy_holding(&mut env, "agyf");
 
     let tdir = tempdir();
     let logs = tdir
@@ -672,8 +699,9 @@ fn test_agy_stop_waits_for_unflushed_transcript() {
     let tpath = logs.join("transcript_full.jsonl");
     let tpath_str = tpath.display().to_string();
 
-    // Turn 1 finished earlier; Turn 2's USER_INPUT is on disk, but its closing
-    // PLANNER_RESPONSE flushes 60ms after Stop starts.
+    // Turn 1 finished earlier; Turn 2's USER_INPUT is on disk, and its closing
+    // PLANNER_RESPONSE flushes right after the first Stop read snapshots the
+    // shorter file size so the retry loop deterministically picks it up.
     std::fs::write(
         &tpath,
         concat!(
@@ -687,19 +715,23 @@ fn test_agy_stop_waits_for_unflushed_transcript() {
     )
     .unwrap();
 
-    let writer_path = tpath.clone();
-    let writer = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&writer_path)
-            .unwrap();
-        writeln!(
-            f,
-            r#"{{"step_index":3,"type":"PLANNER_RESPONSE","content":"flushed turn 2 reply"}}"#
-        )
-        .unwrap();
+    let flushed = Arc::new(AtomicBool::new(false));
+    let flush_path = tpath.clone();
+    fake.set(|s| {
+        s.on_transcript_read = Some(Arc::new(move || {
+            if !flushed.swap(true, Ordering::SeqCst) {
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&flush_path)
+                    .unwrap();
+                writeln!(
+                    f,
+                    r#"{{"step_index":3,"type":"PLANNER_RESPONSE","content":"flushed turn 2 reply"}}"#
+                )
+                .unwrap();
+            }
+        }));
     });
 
     let stop = serde_json::json!({
@@ -710,7 +742,7 @@ fn test_agy_stop_waits_for_unflushed_transcript() {
     })
     .to_string();
     agy_hook(&env, "agyf", "Stop", &stop);
-    writer.join().unwrap();
+    fake.set(|s| s.on_transcript_read = None);
     assert_eq!(
         env.state_value("agyf", STATE_KEY_RESULT),
         "flushed turn 2 reply"
@@ -918,11 +950,29 @@ fn typed_lines(env: &TestEnv, name: &str) -> Vec<String> {
             }
             continue;
         }
-        if !t.is_empty() {
+        if !t.is_empty() && !t.starts_with("__FLUSH_") {
             out.push(t.to_string());
         }
     }
     out
+}
+
+/// Flushes `cat` in `name`'s PTY with a unique sentinel so any synchronously
+/// typed line (such as a spurious `/rename`) is guaranteed to be echoed before
+/// reading `typed_lines`, without sleeping.
+fn flushed_typed_lines(env: &TestEnv, name: &str, marker: &str) -> Vec<String> {
+    let sess = env.session_name(name);
+    env.tmux.send_keys(&sess, marker).unwrap();
+    env.tmux.send_special_key(&sess, "Enter").unwrap();
+    wait_for_output(env, name, marker);
+    typed_lines(env, name)
+}
+
+/// Backdates a timestamp state key (e.g. `_sent_at`, `_turn_at`) so the next
+/// hook's `Time::now()` is deterministically strictly later without sleeping.
+fn backdate_state_time(env: &TestEnv, name: &str, key: &str, secs: i64) {
+    let ts = (Time::now() - chrono::TimeDelta::seconds(secs)).format_rfc3339_nano();
+    env.set_state(name, key, &ts);
 }
 
 // After an agy agent's first completed turn (idle Stop), the service types
@@ -954,7 +1004,7 @@ fn test_agy_names_conversation_after_first_turn_once_per_session() {
         .send(&bg(), "agy-namer", "first prompt", SendOptions::default())
         .unwrap();
     wait_for_output(&env, "agy-namer", "first prompt");
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    backdate_state_time(&env, "agy-namer", STATE_KEY_SENT_AT, 1);
     agy_hook(
         &env,
         "agy-namer",
@@ -1021,9 +1071,8 @@ fn test_agy_names_conversation_after_first_turn_once_per_session() {
         "Stop",
         r#"{"conversationId":"c1","fullyIdle":true,"terminationReason":"NO_TOOL_CALL"}"#,
     );
-    std::thread::sleep(std::time::Duration::from_millis(30));
     assert_eq!(
-        typed_lines(&env, "agy-namer"),
+        flushed_typed_lines(&env, "agy-namer", "__FLUSH_1"),
         vec!["first prompt", "/rename agy-namer"]
     );
 
@@ -1186,9 +1235,9 @@ fn test_agy_naming_defers_for_dialogs_nonempty_input_and_held_messages() {
 
 // Conversations whose recorded title (`session_name`) already equals the
 // agent's name skip `/rename` (including after `resume`), while unnamed resumed
-// conversations and adopted agy sessions get named at their first Stop.
+// conversations get named at their first Stop.
 #[test]
-fn test_agy_naming_skips_already_named_and_handles_resume_and_adopt() {
+fn test_agy_naming_skips_already_named_and_handles_resume() {
     require_termd!();
     let mut env = setup_test_env();
     register_agy_cat(&mut env, "agy");
@@ -1248,9 +1297,8 @@ fn test_agy_naming_skips_already_named_and_handles_resume_and_adopt() {
     agy_hook(&env, "agy-skip", "Stop", &stop_c1);
     assert_eq!(env.state_value("agy-skip", STATE_KEY_NAMED), "c1");
     assert_eq!(env.service.cli_session_name("agy-skip"), "agy-skip");
-    std::thread::sleep(std::time::Duration::from_millis(30));
     assert!(
-        typed_lines(&env, "agy-skip").is_empty(),
+        flushed_typed_lines(&env, "agy-skip", "__FLUSH_1").is_empty(),
         "re-typed /rename when title already matched"
     );
 
@@ -1283,9 +1331,8 @@ fn test_agy_naming_skips_already_named_and_handles_resume_and_adopt() {
     );
     agy_hook(&env, "agy-skip", "Stop", &stop_c1);
     assert_eq!(env.state_value("agy-skip", STATE_KEY_NAMED), "c1");
-    std::thread::sleep(std::time::Duration::from_millis(30));
     assert!(
-        typed_lines(&env, "agy-skip").is_empty(),
+        flushed_typed_lines(&env, "agy-skip", "__FLUSH_2").is_empty(),
         "resumed already-named session typed /rename"
     );
 
@@ -1350,7 +1397,8 @@ fn test_agy_send_now_mid_turn_advances_turn_at_for_wait_next() {
             },
         )
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    backdate_state_time(&env, "agynow", STATE_KEY_TURN_AT, 2);
+    backdate_state_time(&env, "agynow", STATE_KEY_SENT_AT, 1);
     agy_hook(
         &env,
         "agynow",
@@ -1383,14 +1431,14 @@ fn test_agy_send_now_mid_turn_advances_turn_at_for_wait_next() {
         )
         .unwrap();
     assert!(!now_res.held && now_res.typed == 2);
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    backdate_state_time(&env, "agynow", STATE_KEY_SENT_AT, 2);
     agy_hook(
         &env,
         "agynow",
         "PreInvocation",
         r#"{"conversationId":"c1","invocationNum":2}"#,
     );
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    backdate_state_time(&env, "agynow", STATE_KEY_TURN_AT, 1);
     agy_hook(
         &env,
         "agynow",

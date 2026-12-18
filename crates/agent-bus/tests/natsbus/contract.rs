@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use agent_bus::{
     AgentRef, OP_STATUS, parse_agent_ref, subject_all_focus, subject_all_status, subject_focus,
-    subject_local, subject_rpc_any_caller, subject_rpc_from, subject_status, validate_agent_binary,
+    subject_local, subject_rpc_any_caller, subject_rpc_from, subject_status,
 };
 
 use crate::common::TestBus;
@@ -63,11 +63,6 @@ fn test_subjects() {
         zenoh::key_expr::KeyExpr::new(k.clone())
             .unwrap_or_else(|e| panic!("{k:?} isn't a key expression: {e}"));
     }
-
-    assert!(validate_agent_binary("/usr/local/bin/agent").is_ok());
-    assert!(validate_agent_binary("relative/agent").is_err());
-    assert!(validate_agent_binary("/tmp/bad space/agent").is_err());
-    assert!(validate_agent_binary("/tmp/'quote'/agent").is_err());
 }
 
 #[test]

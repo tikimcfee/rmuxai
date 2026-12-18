@@ -63,6 +63,9 @@ pub struct LaunchOptions {
     /// Forces the pipe-less (`--no-stdio`, `busd.ready` / `busd.links`, stop by
     /// pid) code path even on non-macOS hosts.
     pub force_pipeless: bool,
+    /// Optional override for how long [`start_daemon_with`] waits for `busd.ready`
+    /// (defaults to [`BUSD_READY_TIMEOUT`]).
+    pub ready_timeout: Option<Duration>,
 }
 
 #[derive(Deserialize)]
@@ -472,6 +475,7 @@ pub fn start_daemon_pipeless(cfg: DaemonConfig) -> anyhow::Result<Daemon> {
         cfg,
         LaunchOptions {
             force_pipeless: true,
+            ..Default::default()
         },
     )
 }
@@ -484,8 +488,9 @@ pub fn start_daemon_with(cfg: DaemonConfig, opts: LaunchOptions) -> anyhow::Resu
         None => find_busd()?,
     };
 
+    let ready_timeout = opts.ready_timeout.unwrap_or(BUSD_READY_TIMEOUT);
     if cfg!(target_os = "macos") || opts.force_pipeless {
-        start_pipeless(cfg, &bin)
+        start_pipeless(cfg, &bin, ready_timeout)
     } else {
         start_piped(cfg, &bin)
     }
@@ -603,7 +608,11 @@ fn safe_bus_log_path(dir: &Path) -> Option<PathBuf> {
     (meta.is_dir() && (mode & 0o077) == 0).then(|| dir.join(BUS_LOG_FILE))
 }
 
-fn start_pipeless(cfg: DaemonConfig, bin: &Path) -> anyhow::Result<Daemon> {
+fn start_pipeless(
+    cfg: DaemonConfig,
+    bin: &Path,
+    ready_timeout: Duration,
+) -> anyhow::Result<Daemon> {
     clean_pipeless_files(&cfg.dir);
     let args = busd_args(&cfg, true);
     let bin_str = bin.to_string_lossy();
@@ -655,7 +664,7 @@ fn start_pipeless(cfg: DaemonConfig, bin: &Path) -> anyhow::Result<Daemon> {
     let expected_pid = monitor.pid().unwrap_or(0);
     let ready_path = cfg.dir.join(BUSD_READY_FILE);
     let err_path = cfg.dir.join(BUSD_ERR_FILE);
-    let deadline = Instant::now() + BUSD_READY_TIMEOUT;
+    let deadline = Instant::now() + ready_timeout;
 
     let ready: ReadyReply = loop {
         if let Ok(bytes) = std::fs::read(&ready_path)
@@ -697,7 +706,7 @@ fn start_pipeless(cfg: DaemonConfig, bin: &Path) -> anyhow::Result<Daemon> {
                 "{} did not write {} within {}s (see {})",
                 bin.display(),
                 BUSD_READY_FILE,
-                BUSD_READY_TIMEOUT.as_secs(),
+                ready_timeout.as_secs(),
                 cfg.dir.join(BUS_LOG_FILE).display()
             );
         }

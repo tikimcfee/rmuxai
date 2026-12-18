@@ -432,7 +432,7 @@ mod tests {
     /// What a_real_environment_reads_back_whole runs: this test binary, holding still so its
     /// environment can be read from outside (an Apple platform binary would hide it).
     #[test]
-    #[ignore]
+    #[ignore = "helper subprocess invoked by a_real_environment_reads_back_whole"]
     fn holds_still_to_be_read() {
         if std::env::var_os("PROCINFO_HOLD").is_some() {
             std::thread::sleep(std::time::Duration::from_secs(30));

@@ -2,7 +2,7 @@
 //! the bus (a change made on the other host) and without one; cleanup
 //! clearing it.
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use agent_bus::FocusEvent;
 use agent_store::{Agent, Time};
@@ -11,6 +11,8 @@ use crate::cli::fleet::fleet_test::TwoHosts;
 use crate::cli::root::{CtxShare, SharedBuf, run_words};
 use crate::cli::testenv::TestEnv;
 use crate::cli::signals::{INTERRUPT_TESTS, interrupt_until};
+
+const WAIT: Duration = Duration::from_secs(20);
 
 /// Runs a command line on another thread, over share, until its notice
 /// ("... Ctrl-C stops.") is out.
@@ -23,27 +25,19 @@ fn start(share: CtxShare, words: &[&str]) -> (SharedBuf, SharedBuf, JoinHandle<a
         let words: Vec<&str> = line.iter().map(String::as_str).collect();
         run_words(&mut ctx, &words)
     });
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !err.contents().contains("Ctrl-C stops.") {
-        assert!(!h.is_finished(), "returned early: {}", err.contents());
-        assert!(Instant::now() < deadline, "no notice: {:?}", err.contents());
-        std::thread::sleep(Duration::from_millis(10));
+    if let Err(s) = err.wait_for(WAIT, |s| s.contains("Ctrl-C stops.\n")) {
+        panic!("no notice (returned early: {}): {s:?}", h.is_finished());
     }
     (out, err, h)
 }
 
 /// Waits until out has n lines, and returns them.
 fn lines(out: &SharedBuf, n: usize) -> Vec<String> {
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let s = out.contents();
-        let l: Vec<String> = s.lines().map(str::to_string).collect();
-        if l.len() >= n {
-            return l;
-        }
-        assert!(Instant::now() < deadline, "want {n} lines, have {s:?}");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // Whole lines only: a write may end mid-line.
+    let s = out
+        .wait_for(WAIT, |s| s.matches('\n').count() >= n)
+        .unwrap_or_else(|s| panic!("want {n} lines, have {s:?}"));
+    s.lines().map(str::to_string).collect()
 }
 
 fn live(name: &str, session: &str) -> Agent {

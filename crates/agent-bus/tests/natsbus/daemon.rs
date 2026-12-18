@@ -481,7 +481,8 @@ fn test_find_busd_beside_exe_and_on_path() {
 
 // The pipe-less launch (macOS's) waits out a slow first launch: on macOS a
 // newly installed, newly signed agent-busd can take seconds of signature
-// checks before it runs. The wait used to give up at 6s.
+// checks before it runs. The wait used to give up at 6s; keep BUSD_READY_TIMEOUT
+// > 7s and verify both waiting out a delayed start and enforcing ready_timeout.
 #[test]
 fn test_daemon_pipeless_waits_out_a_slow_launch() {
     let Some(bin) = require_busd() else {
@@ -489,26 +490,51 @@ fn test_daemon_pipeless_waits_out_a_slow_launch() {
     };
     assert!(
         agent_bus::BUSD_READY_TIMEOUT > Duration::from_secs(7),
-        "the test's launch takes 7s"
+        "production ready timeout must stay generous past 7s"
     );
     let host = BusHost::new("slow");
     let slow = host.dir().join("slow-busd");
     agent_base::util::write_exec_script(
         &slow,
-        &format!("#!/bin/sh\nsleep 7\nexec '{}' \"$@\"\n", bin.display()),
+        &format!("#!/bin/sh\nsleep 0.3\nexec '{}' \"$@\"\n", bin.display()),
         0o755,
     )
     .unwrap();
-    let start = Instant::now();
-    let d = agent_bus::start_daemon_pipeless(agent_bus::DaemonConfig {
+    let cfg = || agent_bus::DaemonConfig {
         dir: host.dir().to_path_buf(),
         host: "slow".to_string(),
         leaf_listen: String::new(),
         remote_ops: None,
-        busd_path: Some(slow),
-    })
+        busd_path: Some(slow.clone()),
+    };
+
+    // Enforces ready_timeout when the daemon exceeds the budget.
+    let err = match agent_bus::start_daemon_with(
+        cfg(),
+        agent_bus::LaunchOptions {
+            force_pipeless: true,
+            ready_timeout: Some(Duration::from_millis(100)),
+        },
+    ) {
+        Ok(_) => panic!("expected timeout when launch exceeds ready_timeout"),
+        Err(e) => format!("{e:#}"),
+    };
+    assert!(
+        err.contains("did not write") || err.contains("timed out"),
+        "unexpected timeout error: {err}"
+    );
+
+    // Waits out the slow launch when within ready_timeout.
+    let start = Instant::now();
+    let d = agent_bus::start_daemon_with(
+        cfg(),
+        agent_bus::LaunchOptions {
+            force_pipeless: true,
+            ready_timeout: Some(Duration::from_secs(5)),
+        },
+    )
     .expect("a slow agent-busd comes up");
-    assert!(start.elapsed() >= Duration::from_secs(7));
+    assert!(start.elapsed() >= Duration::from_millis(250));
     assert!(!d.client_url().is_empty());
     let nc = connect_local(host.dir(), "slow").expect("connecting to the slow bus");
     nc.close();

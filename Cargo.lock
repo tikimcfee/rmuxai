@@ -104,6 +104,7 @@ name = "agent-bus"
 version = "0.2.0"
 dependencies = [
  "agent-base",
+ "agent-bus",
  "agent-roster",
  "agent-wire",
  "anyhow",
@@ -113,7 +114,6 @@ dependencies = [
  "g3d-wire",
  "libc",
  "rcgen",
- "regex",
  "rustix",
  "rustls",
  "rustls-pki-types",

@@ -3500,14 +3500,14 @@ skip when there is none.
   - `agent`: CLI behaviour (`TestEnv` in `src/cli/testenv.rs` gives each
     parallel test its own store, isolated `HOME`/`PATH` with `exec cat`
     stand-ins for `claude`/`agy`, private `g3d-termd` namespace, and optional
-    throwaway bus run by the installed `agent-busd`), subprocess E2E (`tests/binary.rs`, `tests/e2e_*.rs`),
+    throwaway bus run by the installed `agent-busd`), subprocess E2E (`tests/integration/binary.rs`, `tests/integration/e2e_*.rs`),
     and help/usage fixtures (`tests/help_fixtures.rs`).
   - `agent-service`: `AgentService` spawn, resume, revive, send,
     handover, submit checks, held delivery, dialog/trust/permission handling,
-    `allowcmd` confinement (`tests/allowcmd_test.rs`), and RPC ops (`tests/service/`).
+    `allowcmd` confinement (`tests/service/allowcmd_test.rs`), and RPC ops (`tests/service/`).
   - `agent-fleet`: fleet view and thresholds (`tests/fleet_view_test.rs`),
-    handoff staleness (`tests/fleet_lib_test.rs`), and `run` scopes and script
-    promotion (`tests/run_test.rs`).
+    handoff staleness (`tests/integration/fleet_lib_test.rs`), and `run` scopes and script
+    promotion (`tests/integration/run_test.rs`).
   - `agent-bus`: real `agent-busd` hubs and leaves (the workspace build) on
     ephemeral loopback ports, trust and the public-CA refusal, the access-control
     list against a hostile trusted leaf, RPC across links, status and focus
@@ -3529,7 +3529,7 @@ skip when there is none.
   directory. Every `agent-termd` connection checks at run time whether the
   current executable is a Cargo test binary (`is_cargo_test_exe` in
   `crates/agent-termd/src/paths.rs`, matching `<profile>/deps/<crate>-<hash>`
-  and verified by `tests/guard_test.rs`). In a test binary, `check_test_server`
+  and verified by `tests/integration/guard_test.rs`). In a test binary, `check_test_server`
   refuses any socket unless `agent_termd::testing::{require, init, setup}`
   created a private `0700` socket directory under `/var/tmp` (within the Unix
   `sun_path` limit), set `RMUXAI_TEST_TERMD_DIR` equal to `G3D_TERMD_DIR`, and

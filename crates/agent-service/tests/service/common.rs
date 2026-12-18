@@ -69,6 +69,10 @@ pub struct Isolation {
     /// The `agent-busd` binary for tests, found before HOME and PATH moved
     /// (`agent_bus::installed_busd`); None, and the bus tests skip.
     pub busd: Option<PathBuf>,
+    /// Whether `g3d-termd` was found during one-time process init (cached so
+    /// env-mutating tests that set `G3D_TERMD_BIN=/stale/...` under `ENV_LOCK`
+    /// cannot race `require_termd!()` in sibling threads).
+    pub termd_available: bool,
 }
 
 static ISOLATION: OnceLock<Isolation> = OnceLock::new();
@@ -133,6 +137,7 @@ pub fn init() -> &'static Isolation {
             claude_config_dir,
             bin,
             busd,
+            termd_available: termd_bin.is_some(),
         });
     });
     ISOLATION.get().expect("isolated")
@@ -140,8 +145,7 @@ pub fn init() -> &'static Isolation {
 
 /// Reports whether a g3d-termd binary is here to run the termd tests.
 pub fn termd_available() -> bool {
-    init();
-    testing::available()
+    init().termd_available
 }
 
 /// Skips (returns from) a test that needs g3d-termd when there is none, as
@@ -884,6 +888,7 @@ pub struct AgyOverrides {
     pub question_prompt_visible: AgyOver<String, bool>,
     pub permission_prompt_visible: AgyOver<String, bool>,
     pub input_text: AgyOver<String, Option<String>>,
+    pub transcript_reader: AgyOver<(), Box<dyn agent_transcript::Reader>>,
 }
 
 /// An agy backend with the parts its overrides name replaced.
@@ -1114,7 +1119,10 @@ impl PermissionResponder for AgyFake {
 
 impl TranscriptProvider for AgyFake {
     fn transcript_reader(&self) -> Box<dyn agent_transcript::Reader> {
-        self.inner.transcript_reader()
+        match &self.built.transcript_reader {
+            Some(f) => f(&self.inner, ()),
+            None => self.inner.transcript_reader(),
+        }
     }
 }
 
@@ -1815,4 +1823,121 @@ pub fn serve(
     let server = agent_bus::serve_rpc(&bus.conn, host, handler, ops).expect("ServeRPC");
     let client = agent_bus::RpcClient::new(bus.connect(), Duration::from_secs(5));
     (server, client)
+}
+
+/// Shared in-memory [`Ops`] fake for tests that don't need a real `g3d-termd`
+/// PTY. Tracks created sessions and env, typed lines/keys, and a mutable
+/// screen buffer.
+#[derive(Default)]
+pub struct MemoryOps {
+    pub created_env: Mutex<HashMap<String, HashMap<String, String>>>,
+    pub sent_lines: Mutex<Vec<(String, String)>>,
+    pub keys: Mutex<Vec<String>>,
+    pub sessions: Mutex<HashMap<String, bool>>,
+    pub screen: Mutex<String>,
+    forbid_all: bool,
+}
+
+impl MemoryOps {
+    pub fn forbid_all() -> Arc<Self> {
+        Arc::new(Self {
+            forbid_all: true,
+            ..Default::default()
+        })
+    }
+
+    pub fn with_session_and_screen(session: &str, screen: &str) -> Arc<Self> {
+        let ops = Self::default();
+        ops.sessions
+            .lock()
+            .unwrap()
+            .insert(session.to_string(), true);
+        *ops.screen.lock().unwrap() = screen.to_string();
+        Arc::new(ops)
+    }
+}
+
+impl Ops for MemoryOps {
+    fn namespace(&self) -> &str {
+        "agents"
+    }
+    fn create_session(&self, name: &str, env: &HashMap<String, String>) -> Result<()> {
+        assert!(!self.forbid_all, "unexpected create_session({name})");
+        self.create_session_in(name, "", env)
+    }
+    fn create_session_in(
+        &self,
+        name: &str,
+        _dir: &str,
+        env: &HashMap<String, String>,
+    ) -> Result<()> {
+        assert!(!self.forbid_all, "unexpected create_session_in({name})");
+        self.sessions.lock().unwrap().insert(name.to_string(), true);
+        self.created_env
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), env.clone());
+        Ok(())
+    }
+    fn kill_session(&self, name: &str) -> Result<()> {
+        assert!(!self.forbid_all, "unexpected kill_session({name})");
+        self.sessions.lock().unwrap().remove(name);
+        Ok(())
+    }
+    fn respawn_pane(&self, session: &str) -> Result<()> {
+        assert!(!self.forbid_all, "unexpected respawn_pane({session})");
+        Ok(())
+    }
+    fn session_exists(&self, name: &str) -> Result<bool> {
+        assert!(!self.forbid_all, "unexpected session_exists({name})");
+        Ok(self.sessions.lock().unwrap().contains_key(name))
+    }
+    fn list_sessions(&self) -> Result<Vec<agent_termd::Session>> {
+        assert!(!self.forbid_all, "unexpected list_sessions");
+        Ok(self
+            .sessions
+            .lock()
+            .unwrap()
+            .keys()
+            .map(|name| agent_termd::Session {
+                name: name.clone(),
+                ..Default::default()
+            })
+            .collect())
+    }
+    fn send_keys(&self, name: &str, keys: &str) -> Result<()> {
+        assert!(!self.forbid_all, "unexpected send_keys({name})");
+        self.sent_lines
+            .lock()
+            .unwrap()
+            .push((name.to_string(), keys.to_string()));
+        self.keys.lock().unwrap().push(format!("text:{keys}"));
+        Ok(())
+    }
+    fn send_special_key(&self, name: &str, key: &str) -> Result<()> {
+        assert!(!self.forbid_all, "unexpected send_special_key({name})");
+        self.keys.lock().unwrap().push(key.to_string());
+        Ok(())
+    }
+    fn paste_text(&self, name: &str, text: &str) -> Result<()> {
+        assert!(!self.forbid_all, "unexpected paste_text({name})");
+        self.sent_lines
+            .lock()
+            .unwrap()
+            .push((name.to_string(), text.to_string()));
+        self.keys.lock().unwrap().push(format!("paste:{text}"));
+        Ok(())
+    }
+    fn capture(&self, session: &str, _lines: i32) -> Result<String> {
+        assert!(!self.forbid_all, "unexpected capture({session})");
+        Ok(self.screen.lock().unwrap().clone())
+    }
+    fn capture_styled(&self, session: &str, _lines: i32) -> Result<String> {
+        assert!(!self.forbid_all, "unexpected capture_styled({session})");
+        Ok(self.screen.lock().unwrap().clone())
+    }
+    fn pane_pids(&self) -> Result<HashMap<i32, String>> {
+        assert!(!self.forbid_all, "unexpected pane_pids");
+        Ok(HashMap::new())
+    }
 }

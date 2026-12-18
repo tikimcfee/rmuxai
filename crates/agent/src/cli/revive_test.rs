@@ -71,7 +71,7 @@ fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !cond() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -319,7 +319,7 @@ fn test_revive_takes_over_a_cli_started_by_hand() {
             svc.status_info("ag").map(|i| (i.status, i.detail)),
             env.termd_ops().capture("rpc-cli-ag", 0).unwrap_or_default()
         );
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(20));
     }
 
     // A person starts agy again in the agent's pane, by hand: no hooks. This
@@ -622,11 +622,14 @@ stty -echo 2>/dev/null
 # macOS's /bin/bash is 3.2, whose read takes whole seconds only (-t 0.1 fails every time).
 t=1; [ "${{BASH_VERSINFO[0]}}" -ge 4 ] && t=0.1
 shown=
+part=
 while :; do
   s=
   IFS= read -r -d '' s < "$d/screen"
   if [ "$s" != "$shown" ]; then printf '\033[2J\033[H%s' "$s"; shown=$s; fi
-  if IFS= read -r -t "$t" line; then printf '%s\n' "$line" >> "$d/typed"; fi
+  # A read that times out mid-line leaves what it took in line: keep it.
+  line=
+  if IFS= read -r -t "$t" line; then printf '%s\n' "$part$line" >> "$d/typed"; part=; else part=$part$line; fi
 done
 "#
             ),
@@ -752,7 +755,8 @@ fn test_revive_take_over_obeys_send_rules() {
         out.contains("Held for ag1 ") && !out.contains("Sent to ag1"),
         "{out}"
     );
-    std::thread::sleep(Duration::from_millis(500));
+    // A quiet moment, for anything typed to reach the stand-in.
+    std::thread::sleep(Duration::from_millis(100));
     assert_eq!(agy.typed(), "", "typed into the survey");
     let info = env.service().status_info("ag1").unwrap();
     assert_eq!(

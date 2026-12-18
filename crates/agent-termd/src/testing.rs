@@ -253,12 +253,18 @@ pub fn create_terminal_in_dir(dir: &Path, ns: &str, id: &str) -> Result<()> {
                 "[env.set]\nBASH_SILENCE_DEPRECATION_WARNING = \"1\"\n",
             );
             let mut cmd = std::process::Command::new(&bin);
-            cmd.args(["--ns", ns, "--daemon", "--config"])
+            cmd.args(["--ns", ns, "--daemon", "--kill-grace", "0", "--config"])
                 .arg(&cfg)
                 .env("G3D_TERMD_DIR", dir)
                 .env("ZDOTDIR", &zdotdir)
                 .env_remove("G3D_TERMD_SOCKET")
                 .env_remove("G3D_TERMD_ID");
+            if std::env::var_os("RMUXAI_TEST_TERMD_CGROUPS")
+                .filter(|v| !v.is_empty())
+                .is_none()
+            {
+                cmd.args(["--cgroups", "off"]);
+            }
             if let Some(bash) = ["/bin/bash", "/usr/bin/bash"]
                 .iter()
                 .find(|p| Path::new(p).is_file())

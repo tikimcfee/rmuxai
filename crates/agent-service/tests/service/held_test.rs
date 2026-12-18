@@ -370,8 +370,8 @@ fn test_deliver_held() {
         "worker",
         &DeliverOptions {
             wait: true,
-            interval: Duration::from_millis(50),
-            grace: Duration::from_millis(300),
+            interval: Duration::from_millis(10),
+            grace: Duration::from_millis(80),
         },
     );
     assert!(
@@ -379,7 +379,7 @@ fn test_deliver_held() {
         "interrupted turn: typed {n}, err {err:?}; want 1"
     );
     assert!(
-        start.elapsed() >= Duration::from_millis(300),
+        start.elapsed() >= Duration::from_millis(80),
         "typed after {:?}, before the grace",
         start.elapsed()
     );
@@ -398,7 +398,7 @@ fn test_deliver_held() {
         "worker",
         &DeliverOptions {
             wait: true,
-            interval: Duration::from_millis(50),
+            interval: Duration::from_millis(10),
             ..Default::default()
         },
     );
@@ -457,8 +457,8 @@ fn test_held_waits_for_an_empty_input_line() {
         "worker",
         &DeliverOptions {
             wait: true,
-            interval: Duration::from_millis(50),
-            grace: Duration::from_millis(200),
+            interval: Duration::from_millis(10),
+            grace: Duration::from_millis(80),
         },
     );
     assert!(
@@ -466,7 +466,7 @@ fn test_held_waits_for_an_empty_input_line() {
         "input cleared: typed {n}, err {err:?}; want 2"
     );
     assert!(
-        start.elapsed() >= Duration::from_millis(200),
+        start.elapsed() >= Duration::from_millis(80),
         "typed before the grace"
     );
     let screen = wait_for_output(&env, "worker", "second-2");
@@ -513,7 +513,7 @@ fn test_deliver_held_grace_starts_when_input_empties() {
     env.service
         .send(&bg(), "worker", "echo late", SendOptions::default())
         .unwrap();
-    let cleared = Instant::now() + Duration::from_millis(400);
+    let cleared = Instant::now() + Duration::from_millis(80);
     fake.set(|s| {
         s.native = Status::Idle;
         s.input = "typing".into();
@@ -525,14 +525,14 @@ fn test_deliver_held_grace_starts_when_input_empties() {
         "worker",
         &DeliverOptions {
             wait: true,
-            interval: Duration::from_millis(20),
-            grace: Duration::from_millis(300),
+            interval: Duration::from_millis(10),
+            grace: Duration::from_millis(80),
         },
     );
     assert!(n == 1 && err.is_ok(), "typed {n}, err {err:?}; want 1");
     let since = Instant::now().saturating_duration_since(cleared);
     assert!(
-        since >= Duration::from_millis(300),
+        since >= Duration::from_millis(80),
         "typed {since:?} after the input line emptied, before the grace"
     );
 }
@@ -910,7 +910,7 @@ fn test_failed_send_now_and_idle_send_undo_supersedes_and_publish_event_ids() {
     // `insert_pending_message` + `claim_*` have already run!) exercises the real
     // post-insert abort path for both `send_now` and idle `send_held`.
     let term = ClaudeTerminal::new(|_| {});
-    let ce = setup_claude_terminal(&term, SUBMIT_TEST_WAIT);
+    let ce = setup_claude_terminal(&term, Duration::from_millis(60));
     ce.set_state(STATE_KEY_SPAWN_ID, "s1");
     turn_started(&ce.store, "worker");
     ce.svc

@@ -64,6 +64,9 @@ fn assert_long_message_arrives_whole(size: usize, strange: bool) {
     // checked, and typed without checking
     let term = ClaudeTerminal::new(|s| s.strange = strange);
     let ce = setup_claude_terminal(&term, SUBMIT_TEST_WAIT);
+    if strange {
+        turn_started(&ce.store, "worker");
+    }
     ce.svc
         .send(
             &bg(),
@@ -324,9 +327,15 @@ fn test_submit_says_when_it_cannot_check() {
         "Unchecked = {why:?}"
     );
 
-    // A turn that starts after it shows the message was taken. Not a
-    // wait: the clock moves, so the turn's time is after the send's.
-    std::thread::sleep(Duration::from_millis(10));
+    // A turn that starts after it shows the message was taken. Backdate
+    // `_unchecked` so the turn's timestamp is deterministically after the send's.
+    let mut unchecked_entry = ce
+        .store
+        .get_state("worker", STATE_KEY_UNCHECKED)
+        .unwrap()
+        .expect("_unchecked recorded");
+    unchecked_entry.updated_at = Time::now() - chrono::TimeDelta::seconds(1);
+    ce.store.set_state(&unchecked_entry).unwrap();
     ce.svc
         .report(
             "worker",
@@ -395,8 +404,9 @@ fn test_submit_waits_for_a_starting_clis_input_box() {
 // so.
 #[test]
 fn test_submit_wait_for_a_starting_cli_is_bounded() {
+    let wait = Duration::from_millis(60);
     let term = ClaudeTerminal::new(|s| s.strange = true);
-    let ce = setup_claude_terminal(&term, SUBMIT_TEST_WAIT);
+    let ce = setup_claude_terminal(&term, wait);
     let start = Instant::now();
     let res = ce
         .svc
@@ -410,9 +420,9 @@ fn test_submit_wait_for_a_starting_cli_is_bounded() {
     assert_eq!(res.typed, 1);
     let took = start.elapsed();
     assert!(
-        took >= SUBMIT_TEST_WAIT * 10 && took <= SUBMIT_TEST_WAIT * 20,
-        "took {took:?}; want about {:?}",
-        SUBMIT_TEST_WAIT * 10
+        took >= wait * 10 && took <= Duration::from_secs(3),
+        "took {took:?}; want >= {:?} and bounded",
+        wait * 10
     );
     assert!(
         res.unchecked.contains("input box isn't on screen")

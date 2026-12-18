@@ -13,6 +13,8 @@ mod agy_held_test;
 mod agy_spawn_test;
 #[path = "service/allow_test.rs"]
 mod allow_test;
+#[path = "service/allowcmd_test.rs"]
+mod allowcmd_test;
 #[path = "service/caller_test.rs"]
 #[cfg(target_os = "linux")] // proves registry entries by /proc start times
 mod caller_test;
@@ -28,6 +30,8 @@ mod handover_test;
 mod held_test;
 #[path = "service/model_test.rs"]
 mod model_test;
+#[path = "service/practice_integration.rs"]
+mod practice_integration;
 #[path = "service/prompts_test.rs"]
 mod prompts_test;
 #[path = "service/resume_test.rs"]
@@ -42,5 +46,9 @@ mod status_review_test;
 mod status_test;
 #[path = "service/submit_test.rs"]
 mod submit_test;
+#[path = "service/tasks_bus.rs"]
+mod tasks_bus;
+#[path = "service/termd_service.rs"]
+mod termd_service;
 #[path = "service/trust_test.rs"]
 mod trust_test;

@@ -331,6 +331,7 @@ impl BusHost {
             Arc::new(Registry::new()),
             "test-build",
         );
+        svc.set_trust_prompt_timing(1, Duration::ZERO);
         let bus_dir = cfg.bus_dir();
         let h_cl = host.to_string();
         svc.set_event_publisher(Some(Box::new(WarnPublisher(Arc::new(
@@ -956,13 +957,15 @@ fn remote_revive_preserves_launch_spec_vouched_sender_host_and_refuses_skip_perm
     let leaf_conn = agent_bus::connect_local(leaf_cfg.bus_dir(), "leaf").unwrap();
     let leaf_store = Arc::new(Store::open(&leaf_cfg.database_path).unwrap());
     let (leaf_ops, leaf_rx) = EventOps::new();
-    let leaf_svc = Arc::new(AgentService::new(
+    let mut leaf_svc = AgentService::new(
         leaf_cfg.clone(),
         Arc::clone(&leaf_store),
         Arc::clone(&leaf_ops) as Arc<dyn Ops>,
         Arc::new(Registry::new()),
         "test-leaf",
-    ));
+    );
+    leaf_svc.set_trust_prompt_timing(1, Duration::ZERO);
+    let leaf_svc = Arc::new(leaf_svc);
     let mut leaf_ctx = Ctx::new(Box::new(std::io::sink()), Box::new(std::io::sink()));
     wire_ctx(
         &mut leaf_ctx,

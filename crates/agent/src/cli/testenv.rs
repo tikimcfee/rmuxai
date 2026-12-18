@@ -106,6 +106,9 @@ pub struct TestEnv {
     /// Held by an env that reads HOME or PATH (reads_env), so a test
     /// changing them (set_env, which takes the lock for writing) waits.
     env_read: Option<SharedGuard>,
+    /// Held by an env that sets environment variables and needs no termd
+    /// (sets_env).
+    env_write: Option<testing::EnvGuard>,
     pub dir: tempfile::TempDir,
 }
 
@@ -127,6 +130,8 @@ pub fn test_config(dir: &Path) -> Config {
         session_prefix: "rpc-cli-".to_string(),
         termd_namespace: agent_base::config::DEFAULT_TERMD_NAMESPACE.to_string(),
         default_scrollback: 100,
+        // The stand-in CLIs (`exec cat`) are ready at once.
+        startup_delay: std::time::Duration::ZERO,
         host: "local".to_string(),
         ..Default::default()
     }
@@ -171,10 +176,6 @@ pub struct Isolation {
     /// The `agent-busd` binary for tests, found before HOME and PATH moved
     /// (`agent_bus::installed_busd`).
     busd: Option<PathBuf>,
-    /// Whether the test run was given G3D_TERMD_BIN. Isolating sets it for
-    /// the whole process (to the termd found then), so after the first test
-    /// isolates, the variable no longer says whether a person named a termd.
-    pub termd_bin_given: bool,
 }
 
 static ISOLATION: OnceLock<Isolation> = OnceLock::new();
@@ -208,8 +209,6 @@ pub fn isolate() -> &'static Isolation {
             std::fs::write(&p, "#!/bin/sh\nexec cat\n").unwrap();
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        // Read before it is set below for the whole process.
-        let termd_bin_given = std::env::var_os("G3D_TERMD_BIN").is_some_and(|v| !v.is_empty());
         // Found before HOME moves (it may be found under the real home).
         let termd_bin = agent_termd::daemon_binary("").ok();
         let busd = agent_bus::installed_busd();
@@ -254,7 +253,6 @@ pub fn isolate() -> &'static Isolation {
             claude_config_dir,
             bin,
             busd,
-            termd_bin_given,
         });
     });
     ISOLATION.get().expect("isolated")
@@ -462,6 +460,7 @@ impl TestEnv {
             dialed_forbidden: Arc::new(AtomicBool::new(false)),
             termd: None,
             env_read: None,
+            env_write: None,
             dir,
         }
     }
@@ -473,6 +472,16 @@ impl TestEnv {
     pub fn reads_env() -> TestEnv {
         let mut env = TestEnv::new();
         env.env_read = Some(testing::init());
+        env
+    }
+
+    /// new, holding the environment lock for writing until it drops, and with
+    /// no termd (NoTerm): for a test that sets environment variables
+    /// (set_env) and runs no terminal.
+    pub fn sets_env() -> TestEnv {
+        let mut env = TestEnv::new();
+        env.env_write = Some(testing::EnvGuard::lock());
+        env.ctx.set_termd(Arc::new(NoTerm));
         env
     }
 
@@ -505,11 +514,12 @@ impl TestEnv {
     }
 
     /// Sets an environment variable until the env drops (Go: t.Setenv; ""
-    /// unsets it). Only in a with_termd_private env.
+    /// unsets it). Only in a with_termd_private or sets_env env.
     pub fn set_env(&mut self, key: &str, value: impl AsRef<std::ffi::OsStr>) {
-        match &mut self.termd {
-            Some((_, Guard::Private(s))) => s.env().set(key, value),
-            _ => panic!("set_env needs TestEnv::with_termd_private"),
+        match (&mut self.termd, &mut self.env_write) {
+            (Some((_, Guard::Private(s))), _) => s.env().set(key, value),
+            (_, Some(vars)) => vars.set(key, value),
+            _ => panic!("set_env needs TestEnv::with_termd_private or sets_env"),
         }
     }
 

@@ -423,11 +423,6 @@ fn test_cleanup_cleans_messages() {
     );
 }
 
-// TestSpawn_CleanupOnFailure tests that session is cleaned up if storage fails.
-#[test]
-#[ignore = "requires storage error injection - covered by unit tests with mocks (skipped in the Go too)"]
-fn test_spawn_cleanup_on_failure() {}
-
 // TestSpawn_ContextCancellation tests that spawn respects context cancellation.
 #[test]
 fn test_spawn_context_cancellation() {

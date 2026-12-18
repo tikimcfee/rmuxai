@@ -72,6 +72,10 @@ pub struct Options {
     /// stops the run (0 window: no such check).
     pub error_window: usize,
     pub max_error_rate: f64,
+    /// Optional override for the `/health` poll interval (defaults to [`HEALTH_EVERY_MS`]).
+    pub health_interval: Option<Duration>,
+    /// Optional override for post-stop worker drain grace (defaults to 5s).
+    pub stop_drain_grace: Option<Duration>,
 }
 
 /// A file's deadline unless the options say otherwise.
@@ -995,13 +999,18 @@ pub fn run_watched(
     drop(tx);
     // The health watcher: a server that stops answering /health stops the
     // run within seconds, whatever the requests in flight are doing.
+    let health_interval = o
+        .health_interval
+        .unwrap_or(Duration::from_millis(HEALTH_EVERY_MS));
+    let stop_drain_grace = o.stop_drain_grace.unwrap_or(Duration::from_secs(5));
+    let recv_poll = stop_drain_grace.min(Duration::from_millis(500));
     let finished = Arc::new(AtomicBool::new(false));
     {
         let (sh, finished) = (sh.clone(), finished.clone());
         std::thread::spawn(move || {
             let mut bad = 0;
             while !sh.stopped() && !finished.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(HEALTH_EVERY_MS));
+                std::thread::sleep(health_interval);
                 if sh.client.healthy() {
                     bad = 0;
                     continue;
@@ -1022,7 +1031,7 @@ pub fn run_watched(
     // The watchdog's view (`watch`, the pass's): when a file last
     // finished, and the last `error_window` files' outcomes.
     loop {
-        let got = rx.recv_timeout(Duration::from_millis(500));
+        let got = rx.recv_timeout(recv_poll);
         if let Ok(out) = got {
             processed += 1;
             let settled = matches!(out, Outcome::Done { .. } | Outcome::Failed { .. });
@@ -1054,7 +1063,7 @@ pub fn run_watched(
         }
         if sh.stopped() {
             let at = *stopped_at.get_or_insert_with(Instant::now);
-            if at.elapsed() > Duration::from_secs(5) {
+            if at.elapsed() > stop_drain_grace {
                 break;
             }
         }

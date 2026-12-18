@@ -66,18 +66,24 @@ if (cd "$MAIN" && "$WT" start preexist) >/dev/null 2>&1; then
 fi
 rm -rf -- "$TARGET_PRE"
 
-# 3. Start with a warm seed target, invoked from ANOTHER worktree (cold).
+# 3. Start with a warm seed target (+ vendor seed), invoked from ANOTHER worktree (cold).
 SEED="${TMP_ROOT}/seed-target"
-mkdir -p "${SEED}/debug"
+VENDOR_SEED="${SEED}-vendor"
+mkdir -p "${SEED}/debug" "${VENDOR_SEED}/debug"
 printf 'warm-artifact\n' > "${SEED}/debug/marker"
+printf 'warm-vendor\n' > "${VENDOR_SEED}/debug/vendor-marker"
 TARGET_FEAT="/var/tmp/${TAG}-wt-feat-target"
-CLEANUP_TARGETS+=("$TARGET_FEAT")
+VENDOR_TARGET_FEAT="${TARGET_FEAT}-vendor"
+CLEANUP_TARGETS+=("$TARGET_FEAT" "$VENDOR_TARGET_FEAT")
 out="$(cd "${TMP_ROOT}/${TAG}-wt-cold" && RMUXAI_SEED_TARGET="$SEED" "$WT" start feat)"
 assert_contains "$out" "Seeded target dir from ${SEED}" "seeded note"
+assert_contains "$out" "Seeded vendor target dir from ${VENDOR_SEED}" "vendor seeded note"
 assert_contains "$out" "cd ${TMP_ROOT}/${TAG}-wt-feat" "feat cd line"
 assert_contains "$out" "export CARGO_TARGET_DIR=${TARGET_FEAT}" "feat target line"
 [[ -f "${TARGET_FEAT}/debug/marker" ]] || fail "seeded file missing in target dir"
 [[ "$(cat "${TARGET_FEAT}/debug/marker")" == "warm-artifact" ]] || fail "seeded file content mismatch"
+[[ -f "${VENDOR_TARGET_FEAT}/debug/vendor-marker" ]] || fail "seeded file missing in vendor target dir"
+[[ "$(cat "${VENDOR_TARGET_FEAT}/debug/vendor-marker")" == "warm-vendor" ]] || fail "seeded vendor file content mismatch"
 
 # 4. Make a commit on feat and add an uncommitted file; clean must refuse without --force.
 WT_FEAT="${TMP_ROOT}/${TAG}-wt-feat"
@@ -91,20 +97,31 @@ fi
 [[ -d "$WT_FEAT" ]] || fail "dirty worktree should remain after refused clean"
 [[ -d "$TARGET_FEAT" ]] || fail "target dir should remain after refused clean"
 
-# 5. clean --force removes dirty worktree and target, but keeps unmerged branch.
+# 5. clean --force removes dirty worktree, target, and vendor target, but keeps unmerged branch.
 out="$(cd "${TMP_ROOT}/${TAG}-wt-cold" && "$WT" clean feat --force)"
 assert_contains "$out" "Removed worktree: ${WT_FEAT}" "force clean worktree"
 assert_contains "$out" "Kept branch feat (not merged into origin/main)" "unmerged branch kept"
 assert_contains "$out" "Removed target dir: ${TARGET_FEAT}" "force clean target"
+assert_contains "$out" "Removed vendor target dir: ${VENDOR_TARGET_FEAT}" "force clean vendor target"
 [[ ! -e "$WT_FEAT" ]] || fail "feat worktree should be removed"
 [[ ! -e "$TARGET_FEAT" ]] || fail "feat target should be removed"
+[[ ! -e "$VENDOR_TARGET_FEAT" ]] || fail "feat vendor target should be removed"
 git -C "$MAIN" show-ref --verify --quiet "refs/heads/feat" || fail "unmerged branch feat should still exist"
+
+# 5b. clean also removes an orphaned -target-vendor directory when worktree/branch/target are gone.
+ORPHAN_VENDOR="/var/tmp/${TAG}-wt-orphan-vendor-target-vendor"
+CLEANUP_TARGETS+=("$ORPHAN_VENDOR")
+mkdir -p "$ORPHAN_VENDOR"
+out="$(cd "$MAIN" && "$WT" clean orphan-vendor)"
+assert_contains "$out" "Removed vendor target dir: ${ORPHAN_VENDOR}" "orphan vendor target clean"
+[[ ! -e "$ORPHAN_VENDOR" ]] || fail "orphan vendor target should be removed"
 
 # 6. Merge branch into origin/main (and push branch to origin); clean deletes local branch,
 #    prints git push origin --delete, and does not touch remote branch.
 WT_MERGED="${TMP_ROOT}/${TAG}-wt-merged"
 TARGET_MERGED="/var/tmp/${TAG}-wt-merged-target"
-CLEANUP_TARGETS+=("$TARGET_MERGED")
+VENDOR_TARGET_MERGED="${TARGET_MERGED}-vendor"
+CLEANUP_TARGETS+=("$TARGET_MERGED" "$VENDOR_TARGET_MERGED")
 (cd "$MAIN" && RMUXAI_SEED_TARGET="$SEED" "$WT" start merged) >/dev/null
 printf 'merged\n' > "${WT_MERGED}/merged.txt"
 git -C "$WT_MERGED" add merged.txt

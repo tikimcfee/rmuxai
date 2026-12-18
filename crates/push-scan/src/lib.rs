@@ -217,7 +217,7 @@ fn resolve_patterns(cfg: &ScanConfig) -> Result<PatternResolution, ScanError> {
     Ok(PatternResolution::File(default_path))
 }
 
-/// Strips ASCII control characters (except LF; tabs become spaces) matching `push-scan.sh`.
+/// Strips ASCII control characters (except LF; tabs become spaces) for safe diagnostic display.
 pub fn sanitize_display(s: &str) -> String {
     let mut clean = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -489,8 +489,7 @@ fn stream_added_lines(
         if raw.last() == Some(&b'\n') {
             raw.pop();
         }
-        // Replace NUL bytes with spaces (exact parity with `tr '\000' ' '` in push-scan.sh)
-        // so binary files containing embedded NULs are scanned as text.
+        // Replace NUL bytes with spaces so binary files containing embedded NULs are scanned as text.
         for b in &mut raw {
             if *b == 0 {
                 *b = b' ';

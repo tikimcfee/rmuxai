@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::SystemTime;
 
 use agent_backend::Registry;
@@ -406,15 +406,36 @@ pub type Writer = Box<dyn Write + Send>;
 
 /// A buffer to hand a command as its stdout or stderr, and read back after.
 #[derive(Clone, Default)]
-pub struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+pub struct SharedBuf(Arc<(Mutex<Vec<u8>>, Condvar)>);
 
 impl SharedBuf {
     pub fn contents(&self) -> String {
-        String::from_utf8_lossy(&self.0.lock().unwrap_or_else(|e| e.into_inner())).into_owned()
+        String::from_utf8_lossy(&self.lock()).into_owned()
     }
 
     pub fn clear(&self) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.lock().clear();
+    }
+
+    /// Waits, woken by each write, until the contents satisfy cond, and
+    /// returns them: as Err if they still don't after timeout.
+    #[cfg(test)]
+    pub fn wait_for(
+        &self,
+        timeout: std::time::Duration,
+        cond: impl Fn(&str) -> bool,
+    ) -> Result<String, String> {
+        let (b, res) = self
+            .0
+            .1
+            .wait_timeout_while(self.lock(), timeout, |b| !cond(&String::from_utf8_lossy(b)))
+            .unwrap_or_else(|e| e.into_inner());
+        let s = String::from_utf8_lossy(&b).into_owned();
+        if res.timed_out() { Err(s) } else { Ok(s) }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<u8>> {
+        self.0.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn writer(&self) -> Writer {
@@ -424,7 +445,9 @@ impl SharedBuf {
 
 impl Write for SharedBuf {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).write(buf)
+        let n = self.lock().write(buf)?;
+        self.0.1.notify_all();
+        Ok(n)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {

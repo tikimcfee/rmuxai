@@ -59,7 +59,7 @@ fn record_command_test() {
 fn record_command_skips_hooks_and_the_bus_daemon() {
     let env = TestEnv::new();
     // Through whole lines, so report's --hook is parsed as the run sees it.
-    // None of these commands is ported yet: each fails, and is recorded or not.
+    // How each one ends isn't this test's: only whether it is recorded.
     for line in [
         &["report", "--hook", "--as", "x"][..],
         &["bus", "run"],
@@ -202,23 +202,43 @@ fn a_bad_data_dir_fails_every_command() {
 
 #[test]
 fn wait_timeout_returns_exit_code() {
-    crate::require_termd!();
-    let env = super::testenv::TestEnv::setup_cli();
+    let env = TestEnv::new();
     env.no_bus();
-    // Long enough for a first check on a loaded machine: the error names the
-    // last status seen.
+    // No termd to ask: an agent is gone only if termd says its session is.
+    env.ctx
+        .set_termd(std::sync::Arc::new(super::testenv::NoTerm));
+    env.store()
+        .create_agent(&agent_store::Agent {
+            name: "worker".into(),
+            session_name: "rpc-cli-worker".into(),
+            backend: "claude".into(),
+            created_at: agent_store::Time::now(),
+            ..Default::default()
+        })
+        .unwrap();
+    env.service()
+        .report(
+            "worker",
+            agent_service::StatusReport {
+                status: agent_service::AGENT_STATUS_WAITING,
+                detail: "permission: Bash: ls".into(),
+                tool: "Bash".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
     let err = super::wait::run(
         &env.ctx,
         &super::wait::Args {
             any: false,
             follow: false,
             for_: "idle".to_string(),
-            interval: std::time::Duration::from_millis(10),
+            interval: std::time::Duration::from_millis(5),
             json: false,
             next: false,
             store: String::new(),
             task: Vec::new(),
-            timeout: std::time::Duration::from_millis(500),
+            timeout: std::time::Duration::from_millis(100),
             args: words(&["worker"]),
         },
     )
@@ -230,6 +250,6 @@ fn wait_timeout_returns_exit_code() {
     );
     assert_eq!(
         format!("{err:#}"),
-        "timed out after 500ms waiting for worker to be idle (last status: waiting)"
+        "timed out after 100ms waiting for worker to be idle (last status: waiting)"
     );
 }

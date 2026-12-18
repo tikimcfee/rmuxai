@@ -760,13 +760,24 @@ pub(crate) fn ensure_daemon_as<'a>(
 /// shell (zsh, the macOS default, rejects a message's `[from …]` prefix as a bad glob; fish
 /// parses none of it) would make them pass or fail by whose machine they run on. It also reads
 /// a `termd.toml` of the test's own, never the person's, which silences macOS bash's "the
-/// default interactive shell is now zsh" banner. Nothing outside tests changes.
+/// default interactive shell is now zsh" banner, and passes `--kill-grace 0` plus
+/// `--cgroups off` (unless `RMUXAI_TEST_TERMD_CGROUPS` is set non-empty) so test daemons skip
+/// transient systemd unit startup and teardown waits. Nothing outside tests changes.
 fn test_daemon_args() -> Vec<OsString> {
     let Some(dir) = std::env::var_os(crate::client::TEST_SERVER_ENV).filter(|d| !d.is_empty())
     else {
         return Vec::new();
     };
     let mut args = Vec::new();
+    // Skip systemd transient service creation (3s startup budget) and 2s SIGKILL
+    // grace in tests unless a test explicitly opts into cgroups verification.
+    if std::env::var_os("RMUXAI_TEST_TERMD_CGROUPS")
+        .filter(|v| !v.is_empty())
+        .is_none()
+    {
+        args.extend(["--cgroups".into(), OsString::from("off")]);
+    }
+    args.extend(["--kill-grace".into(), OsString::from("0")]);
     if let Some(bash) = ["/bin/bash", "/usr/bin/bash"]
         .iter()
         .find(|p| Path::new(p).is_file())
@@ -787,10 +798,28 @@ fn test_daemon_args() -> Vec<OsString> {
 
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn ensure_daemon_with_bin(ns: &str, bin: &Path) -> Result<g3d::Client> {
-    ensure_daemon_with_bin_clean(ns, bin, CLIENT_NAME)
+    ensure_daemon_with_bin_clean_timeout(ns, bin, CLIENT_NAME, Duration::from_secs(3))
+}
+
+#[cfg(test)]
+pub(crate) fn ensure_daemon_with_bin_timeout(
+    ns: &str,
+    bin: &Path,
+    wait_timeout: Duration,
+) -> Result<g3d::Client> {
+    ensure_daemon_with_bin_clean_timeout(ns, bin, CLIENT_NAME, wait_timeout)
 }
 
 fn ensure_daemon_with_bin_clean(ns: &str, bin: &Path, hello: &str) -> Result<g3d::Client> {
+    ensure_daemon_with_bin_clean_timeout(ns, bin, hello, Duration::from_secs(3))
+}
+
+fn ensure_daemon_with_bin_clean_timeout(
+    ns: &str,
+    bin: &Path,
+    hello: &str,
+    wait_timeout: Duration,
+) -> Result<g3d::Client> {
     match dial_socket_clean(&socket_path(ns), hello) {
         Ok(c) => return Ok(c),
         Err(err) if !is_not_running(&err) => return Err(err),
@@ -807,7 +836,7 @@ fn ensure_daemon_with_bin_clean(ns: &str, bin: &Path, hello: &str) -> Result<g3d
         .envs(daemon_env_os())
         .output();
 
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + wait_timeout;
     let mut wait = Duration::from_millis(20);
     let last_err = loop {
         match dial_socket_clean(&socket_path(ns), hello) {

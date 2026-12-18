@@ -21,10 +21,11 @@ Usage:
 Commands:
   start   Create <parent>/<repo>-wt-<name> on new branch <name> from <base>
           (default: origin/main, after git fetch), seed /var/tmp/<repo>-wt-<name>-target
-          via reflinks if a seed target exists, and print cd/export lines.
+          (and -target-vendor when present) via reflinks if a seed target exists,
+          and print cd/export lines.
   clean   Remove the worktree (refusing uncommitted changes unless --force),
           delete branch <name> only if merged into origin/main, and remove
-          /var/tmp/<repo>-wt-<name>-target.
+          /var/tmp/<repo>-wt-<name>-target (and -target-vendor if present).
 EOF
 }
 
@@ -161,13 +162,14 @@ cmd_start() {
         die "invalid base ref: '$base'"
     fi
 
-    local main_dir repo_name parent_dir wt_folder wt_dir target_dir
+    local main_dir repo_name parent_dir wt_folder wt_dir target_dir vendor_target_dir
     main_dir="$(resolve_main_checkout)"
     repo_name="$(basename "$main_dir")"
     parent_dir="$(dirname "$main_dir")"
     wt_folder="${repo_name}-wt-${name}"
     wt_dir="${parent_dir}/${wt_folder}"
     target_dir="/var/tmp/${wt_folder}-target"
+    vendor_target_dir="${target_dir}-vendor"
 
     if git -C "$main_dir" show-ref --verify --quiet "refs/heads/${name}"; then
         die "branch '${name}' already exists"
@@ -177,6 +179,9 @@ cmd_start() {
     fi
     if [[ -e "$target_dir" ]]; then
         die "target directory already exists: ${target_dir}"
+    fi
+    if [[ -e "$vendor_target_dir" ]]; then
+        die "vendor target directory already exists: ${vendor_target_dir}"
     fi
 
     if [[ $base_given -eq 0 ]]; then
@@ -191,7 +196,8 @@ cmd_start() {
 
     # Seed before worktree add so a failed seed leaves no worktree or branch behind.
     local seed="${RMUXAI_SEED_TARGET:-/var/tmp/${repo_name}-target}"
-    local seeded=0
+    local vendor_seed="${seed}-vendor"
+    local seeded=0 vendor_seeded=0
     if [[ -d "$seed" ]]; then
         local seed_real
         seed_real="$(cd "$seed" && pwd -P)"
@@ -201,10 +207,25 @@ cmd_start() {
         fi
         seeded=1
     fi
+    if [[ -d "$vendor_seed" ]]; then
+        local vendor_seed_real
+        vendor_seed_real="$(cd "$vendor_seed" && pwd -P)"
+        if ! copy_reflink_tree "$vendor_seed_real" "$vendor_target_dir"; then
+            rm -rf -- "$vendor_target_dir"
+            if [[ $seeded -eq 1 && "$target_dir" == /var/tmp/*"-wt-${name}-target" ]]; then
+                rm -rf -- "$target_dir"
+            fi
+            die "failed to seed vendor target directory ${vendor_target_dir} from ${vendor_seed}"
+        fi
+        vendor_seeded=1
+    fi
 
     if ! git -C "$main_dir" worktree add -b "$name" -- "$wt_dir" "$base"; then
         if [[ $seeded -eq 1 && "$target_dir" == /var/tmp/*"-wt-${name}-target" ]]; then
             rm -rf -- "$target_dir"
+        fi
+        if [[ $vendor_seeded -eq 1 && "$vendor_target_dir" == /var/tmp/*"-wt-${name}-target-vendor" ]]; then
+            rm -rf -- "$vendor_target_dir"
         fi
         die "git worktree add failed for ${wt_dir}"
     fi
@@ -219,6 +240,9 @@ cmd_start() {
         printf 'Seeded target dir from %s\n' "$seed"
     else
         printf 'No seed target at %s; worktree will start with a cold build.\n' "$seed"
+    fi
+    if [[ $vendor_seeded -eq 1 ]]; then
+        printf 'Seeded vendor target dir from %s\n' "$vendor_seed"
     fi
 
     printf 'cd %s\n' "$(shell_quote "$wt_dir")"
@@ -257,15 +281,16 @@ cmd_clean() {
     fi
     validate_name "$name"
 
-    local main_dir repo_name parent_dir wt_folder wt_dir target_dir
+    local main_dir repo_name parent_dir wt_folder wt_dir target_dir vendor_target_dir
     main_dir="$(resolve_main_checkout)"
     repo_name="$(basename "$main_dir")"
     parent_dir="$(dirname "$main_dir")"
     wt_folder="${repo_name}-wt-${name}"
     wt_dir="${parent_dir}/${wt_folder}"
     target_dir="/var/tmp/${wt_folder}-target"
+    vendor_target_dir="${target_dir}-vendor"
 
-    local has_wt=0 has_branch=0 has_target=0
+    local has_wt=0 has_branch=0 has_target=0 has_vendor_target=0
     if is_registered_worktree "$main_dir" "$wt_dir"; then
         has_wt=1
     elif [[ -e "$wt_dir" ]]; then
@@ -277,8 +302,11 @@ cmd_clean() {
     if [[ -e "$target_dir" ]]; then
         has_target=1
     fi
-    if [[ $has_wt -eq 0 && $has_branch -eq 0 && $has_target -eq 0 ]]; then
-        die "nothing found to clean for '${name}' (no worktree ${wt_dir}, branch ${name}, or target ${target_dir})"
+    if [[ -e "$vendor_target_dir" ]]; then
+        has_vendor_target=1
+    fi
+    if [[ $has_wt -eq 0 && $has_branch -eq 0 && $has_target -eq 0 && $has_vendor_target -eq 0 ]]; then
+        die "nothing found to clean for '${name}' (no worktree ${wt_dir}, branch ${name}, target ${target_dir}, or vendor target ${vendor_target_dir})"
     fi
 
     local wt_checked_out_branch=""
@@ -335,6 +363,14 @@ cmd_clean() {
         printf 'Removed target dir: %s\n' "$target_dir"
     else
         printf 'Target dir already absent: %s\n' "$target_dir"
+    fi
+
+    if [[ $has_vendor_target -eq 1 ]]; then
+        if [[ "$vendor_target_dir" != /var/tmp/*"-wt-${name}-target-vendor" ]]; then
+            die "refusing to remove unexpected vendor target path: ${vendor_target_dir}"
+        fi
+        rm -rf -- "$vendor_target_dir"
+        printf 'Removed vendor target dir: %s\n' "$vendor_target_dir"
     fi
 }
 

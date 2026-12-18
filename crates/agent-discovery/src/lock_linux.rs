@@ -800,13 +800,21 @@ mod tests {
         let presence_str = presence.to_str().unwrap();
         let target_str = target.to_str().unwrap();
         let idle_str = idle.to_str().unwrap();
-        for iter in 0..100 {
+        // Verify idle.lock reads unlocked, then remove it before the tight churn
+        // loop so the probe doesn't repeat 600 redundant full /proc/locks passes
+        // (multi-chunk /proc/locks unioning is unit-tested deterministically above).
+        {
+            let probe = new_lock_probe(presence_str);
+            assert!(probe(target_str));
+            assert!(!probe(idle_str));
+        }
+        let _ = std::fs::remove_file(&idle);
+        for iter in 0..15 {
             let probe = new_lock_probe(presence_str);
             assert!(
                 probe(target_str),
                 "lock probe missed continuously held flock on iteration {iter}"
             );
-            assert!(!probe(idle_str));
         }
 
         stop.store(true, Ordering::Relaxed);

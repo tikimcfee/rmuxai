@@ -164,6 +164,9 @@ pub struct AgentService {
     pub(crate) build_id: String,
     /// Optional home directory override for tests verifying harness materialization.
     pub(crate) home_override: Option<std::path::PathBuf>,
+    /// Polling attempts and interval for [`AgentService::confirm_trust`] (overridable in tests).
+    pub(crate) trust_prompt_attempts: usize,
+    pub(crate) trust_prompt_poll: Duration,
 }
 
 /// SpawnOptions holds options for spawning an agent.
@@ -313,13 +316,23 @@ impl AgentService {
             deliverer: None,
             build_id: build_id.into(),
             home_override: None,
+            trust_prompt_attempts: TRUST_PROMPT_ATTEMPTS,
+            trust_prompt_poll: TRUST_PROMPT_POLL,
         }
     }
 
     /// Overrides the home directory used when checking harness materialization
-    /// on disk (intended for isolated tests).
+    /// on disk or defaulting RPC spawn cwd (intended for isolated tests).
     pub fn set_home_override(&mut self, home: std::path::PathBuf) {
         self.home_override = Some(home);
+    }
+
+    /// Overrides [`AgentService::confirm_trust`] polling attempts and interval
+    /// (intended for fast isolated tests).
+    #[doc(hidden)]
+    pub fn set_trust_prompt_timing(&mut self, attempts: usize, poll: Duration) {
+        self.trust_prompt_attempts = attempts;
+        self.trust_prompt_poll = poll;
     }
 
     pub(crate) fn effective_home(&self) -> std::path::PathBuf {
@@ -329,6 +342,13 @@ impl AgentService {
         std::env::var_os("HOME")
             .map(std::path::PathBuf::from)
             .unwrap_or_default()
+    }
+
+    pub(crate) fn user_home_dir_or_override(&self) -> Result<String> {
+        if let Some(ref h) = self.home_override {
+            return Ok(h.to_string_lossy().into_owned());
+        }
+        goos::user_home_dir()
     }
 
     pub(crate) fn load_active_practice(&self) -> Option<agent_practice::snapshot::ActivePractice> {
@@ -1273,7 +1293,7 @@ impl AgentService {
         let mut answered: Vec<String> = Vec::new();
         let mut answered_screen = String::new();
         let mut unchanged = 0;
-        let mut polls_left = TRUST_PROMPT_ATTEMPTS;
+        let mut polls_left = self.trust_prompt_attempts;
         while polls_left > 0 {
             polls_left -= 1;
             if let Ok(screen) = ops.capture(session_name, 0)
@@ -1310,7 +1330,13 @@ impl AgentService {
                     polls_left = TRUST_PROMPT_FOLLOW_UP_POLLS;
                 }
             }
-            ctx.sleep(TRUST_PROMPT_POLL)?;
+            if self.trust_prompt_poll.is_zero() {
+                if let Some(err) = ctx.err() {
+                    return Err(anyhow!(err));
+                }
+            } else {
+                ctx.sleep(self.trust_prompt_poll)?;
+            }
         }
         Ok(())
     }

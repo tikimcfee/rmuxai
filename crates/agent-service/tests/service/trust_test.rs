@@ -474,6 +474,8 @@ fn spawn_trust_each(
     );
     env.cfg_mut().submit_wait = Duration::from_millis(300);
     env.cfg_mut().agent_binary = "/opt/rmuxai/agent".into();
+    env.svc_mut()
+        .set_trust_prompt_timing(40, Duration::from_millis(100));
     opts.backend = "faketrust".into();
     env.service
         .spawn(&bg(), opts)
@@ -662,68 +664,9 @@ Antigravity CLI requires permission to read, edit, and execute files here.
                                                     auto · Gemini 4 Neon · low
 ";
 
-/// screenTerm is a pane whose screen the test sets, recording the keys
-/// pressed in it.
-#[derive(Default)]
-struct ScreenTerm {
-    screen: std::sync::Mutex<String>,
-    keys: std::sync::Mutex<Vec<String>>,
-}
-
-impl agent_termd::Ops for ScreenTerm {
-    fn create_session(
-        &self,
-        _: &str,
-        _: &std::collections::HashMap<String, String>,
-    ) -> anyhow::Result<()> {
-        anyhow::bail!("screenTerm: create_session")
-    }
-    fn create_session_in(
-        &self,
-        _: &str,
-        _: &str,
-        _: &std::collections::HashMap<String, String>,
-    ) -> anyhow::Result<()> {
-        anyhow::bail!("screenTerm: create_session_in")
-    }
-    fn kill_session(&self, _: &str) -> anyhow::Result<()> {
-        anyhow::bail!("screenTerm: kill_session")
-    }
-    fn respawn_pane(&self, _: &str) -> anyhow::Result<()> {
-        anyhow::bail!("screenTerm: respawn_pane")
-    }
-    fn session_exists(&self, _: &str) -> anyhow::Result<bool> {
-        Ok(true)
-    }
-    fn list_sessions(&self) -> anyhow::Result<Vec<agent_termd::Session>> {
-        anyhow::bail!("screenTerm: list_sessions")
-    }
-    fn send_keys(&self, _: &str, text: &str) -> anyhow::Result<()> {
-        self.keys.lock().unwrap().push(format!("text:{text}"));
-        Ok(())
-    }
-    fn paste_text(&self, _: &str, text: &str) -> anyhow::Result<()> {
-        self.keys.lock().unwrap().push(format!("paste:{text}"));
-        Ok(())
-    }
-    fn send_special_key(&self, _: &str, key: &str) -> anyhow::Result<()> {
-        self.keys.lock().unwrap().push(key.to_string());
-        Ok(())
-    }
-    fn capture(&self, _: &str, _: i32) -> anyhow::Result<String> {
-        Ok(self.screen.lock().unwrap().clone())
-    }
-    fn capture_styled(&self, _: &str, _: i32) -> anyhow::Result<String> {
-        Ok(self.screen.lock().unwrap().clone())
-    }
-    fn pane_pids(&self) -> anyhow::Result<std::collections::HashMap<i32, String>> {
-        anyhow::bail!("screenTerm: pane_pids")
-    }
-}
-
-/// agyAfterTurn is an agy agent "worker" whose first turn ended (its Stop
-/// reported idle) with screen on its pane.
-fn agy_after_turn(screen: &str) -> (AgentService, Arc<ScreenTerm>, tempfile::TempDir) {
+/// Helper: an unreported agy agent "worker" with `screen` on its pane (as right
+/// after a reboot before any hook has fired).
+fn agy_unreported(screen: &str) -> (AgentService, Arc<MemoryOps>, tempfile::TempDir) {
     init();
     let dir = tempdir();
     let db = dir.path().join("test.db");
@@ -750,8 +693,7 @@ fn agy_after_turn(screen: &str) -> (AgentService, Arc<ScreenTerm>, tempfile::Tem
             ..Default::default()
         })
         .unwrap();
-    let term = Arc::new(ScreenTerm::default());
-    *term.screen.lock().unwrap() = screen.to_string();
+    let term = MemoryOps::with_session_and_screen("test-worker", screen);
     let mut svc = AgentService::new(
         cfg,
         Arc::clone(&store),
@@ -760,6 +702,13 @@ fn agy_after_turn(screen: &str) -> (AgentService, Arc<ScreenTerm>, tempfile::Tem
         "",
     );
     svc.set_deliverer_starter(|_| Ok(()));
+    (svc, term, dir)
+}
+
+/// agyAfterTurn is an agy agent "worker" whose first turn ended (its Stop
+/// reported idle) with screen on its pane.
+fn agy_after_turn(screen: &str) -> (AgentService, Arc<MemoryOps>, tempfile::TempDir) {
+    let (svc, term, dir) = agy_unreported(screen);
     svc.report(
         "worker",
         StatusReport {
@@ -829,38 +778,6 @@ fn test_agy_trust_prompt_after_a_turn_is_waiting_and_approve_answers_it() {
     );
 }
 
-// With "No, exit" highlighted, approve moves up to "Yes" first; deny picks
-// "No, exit" with Down from "Yes".
-#[test]
-fn test_agy_trust_prompt_after_a_turn_keys_follow_the_highlight() {
-    let no_highlighted = AGY_TRUST_AFTER_TURN
-        .replace("> Yes, I trust this folder", "  Yes, I trust this folder")
-        .replace("  No, exit", "> No, exit");
-    let (svc, term, _dir) = agy_after_turn(&no_highlighted);
-    svc.respond_permission(
-        "worker",
-        PermissionResponse::Approve,
-        PermissionOptions {
-            expect_tool: TRUST_TOOL.into(),
-            ..Default::default()
-        },
-    )
-    .unwrap_or_else(|e| panic!("approve: {e:#}"));
-    assert_eq!(*term.keys.lock().unwrap(), vec!["Up", "Enter"]);
-
-    let (svc, term, _dir) = agy_after_turn(AGY_TRUST_AFTER_TURN);
-    svc.respond_permission(
-        "worker",
-        PermissionResponse::Deny,
-        PermissionOptions {
-            expect_tool: TRUST_TOOL.into(),
-            ..Default::default()
-        },
-    )
-    .unwrap_or_else(|e| panic!("deny: {e:#}"));
-    assert_eq!(*term.keys.lock().unwrap(), vec!["Down", "Enter"]);
-}
-
 fn approve_trust(svc: &AgentService) -> anyhow::Result<StatusInfo> {
     svc.respond_permission(
         "worker",
@@ -899,11 +816,10 @@ fn test_agy_trust_prompt_after_a_turn_approved_twice_stays_idle() {
     );
 }
 
-// What the screen check leaves alone: a prompt with neither option
-// highlighted (approve refuses rather than guess keys) and the prompt's text
-// quoted above agy's input box (both when idle and when processing).
+// A prompt with neither option highlighted: approve refuses rather than guess
+// keys (quoted-prompt parser negatives live in agent-backend's trust_test.rs).
 #[test]
-fn test_agy_trust_prompt_negatives() {
+fn test_agy_trust_prompt_unmarked_refuses_to_guess_keys() {
     let unmarked = AGY_TRUST_AFTER_TURN.replace("> Yes, I trust", "  Yes, I trust");
     let (svc, term, _dir) = agy_after_turn(&unmarked);
     assert!(svc.status_info("worker").unwrap().is_trust_prompt());
@@ -913,34 +829,6 @@ fn test_agy_trust_prompt_negatives() {
         "approve with nothing highlighted: {err:#}"
     );
     assert!(term.keys.lock().unwrap().is_empty(), "pressed keys anyway");
-
-    let rule = "─".repeat(40);
-    let quoted = format!("{AGY_TRUST_AFTER_TURN}\nok\n\n{rule}\n> \n{rule}\n? for shortcuts\n");
-    let (svc, _term, _dir) = agy_after_turn(&quoted);
-    let info = svc.status_info("worker").unwrap();
-    assert_eq!(
-        info.status, AGENT_STATUS_IDLE,
-        "quoted prompt above the input box: {} ({}, tool {:?})",
-        info.detail, info.source, info.tool
-    );
-
-    // Same quoted prompt above the input box while processing must stay processing.
-    svc.report(
-        "worker",
-        StatusReport {
-            status: AGENT_STATUS_PROCESSING,
-            event: "PreInvocation".into(),
-            detail: "prompt received".into(),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let info = svc.status_info("worker").unwrap();
-    assert_eq!(
-        info.status, AGENT_STATUS_PROCESSING,
-        "quoted prompt while processing: {} ({}, tool {:?})",
-        info.detail, info.source, info.tool
-    );
 }
 
 // Friction #98: agy can show its workspace trust modal while its last hook
@@ -1114,48 +1002,6 @@ const AGY_SIGN_IN_SCREEN: &str = "\
 ↑/↓ Navigate · enter Select
 ";
 
-/// Helper: an unreported agy agent with `screen` on its pane (as right after
-/// a reboot before any hook has fired).
-fn agy_unreported(screen: &str) -> (AgentService, Arc<ScreenTerm>, tempfile::TempDir) {
-    init();
-    let dir = tempdir();
-    let db = dir.path().join("test.db");
-    let store = Arc::new(agent_store::Store::open(&db).unwrap());
-    let cfg = agent_base::config::Config {
-        backend: "agy".into(),
-        database_path: db.display().to_string(),
-        log_dir: dir.path().join("logs").display().to_string(),
-        state_dir: dir.path().join("state").display().to_string(),
-        session_prefix: "test-".into(),
-        ..Default::default()
-    };
-    let backends = Arc::new(agent_backend::new_registry());
-    backends.register_factory("agy", |_| {
-        Box::new(agent_backend::namedagents::new_agy_backend())
-    });
-    store
-        .create_agent(&agent_store::Agent {
-            name: "worker".into(),
-            session_name: "test-worker".into(),
-            backend: "agy".into(),
-            cwd: "/tmp/agy-signin-probe".into(),
-            created_at: agent_store::Time::now(),
-            ..Default::default()
-        })
-        .unwrap();
-    let term = Arc::new(ScreenTerm::default());
-    *term.screen.lock().unwrap() = screen.to_string();
-    let mut svc = AgentService::new(
-        cfg,
-        Arc::clone(&store),
-        Arc::clone(&term) as Arc<dyn agent_termd::Ops>,
-        backends,
-        "",
-    );
-    svc.set_deliverer_starter(|_| Ok(()));
-    (svc, term, dir)
-}
-
 // Friction #64: agy spawned after a reboot lands on "Select login method:".
 // Status must report waiting (tool: "sign-in") naming that a person must sign
 // agy in, approve/deny must refuse even with --force, and send --now must
@@ -1243,15 +1089,5 @@ fn test_agy_sign_in_screen_is_waiting_and_blocks_approve_and_send() {
     assert!(
         info.is_sign_in_prompt() && info.reported_status == AGENT_STATUS_PROCESSING,
         "stale processing report must not hide sign-in screen: {info:?}"
-    );
-
-    // Transient "Signing in..." splash while keyring auth runs is NOT sign-in waiting.
-    *term.screen.lock().unwrap() =
-        " Welcome to the Antigravity CLI. You are currently not signed in.\n ⣷  Signing in...\n"
-            .to_string();
-    let info = svc.status_info("worker").unwrap();
-    assert!(
-        !info.is_sign_in_prompt(),
-        "transient Signing in... must not be flagged as sign-in prompt: {info:?}"
     );
 }

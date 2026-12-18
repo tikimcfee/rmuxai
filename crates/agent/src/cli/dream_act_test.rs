@@ -69,7 +69,7 @@ fn act_env() -> (
     tempfile::TempDir,
     Arc<Mutex<Vec<agent_service::SpawnOptions>>>,
 ) {
-    let mut env = TestEnv::setup_cli_private();
+    let mut env = TestEnv::sets_env();
     env.forbid_bus();
     let tmp = temp_dir("dream-act-");
     env.set_env("AGENT_ACT_DIR", tmp.path().join("act"));
@@ -86,7 +86,6 @@ fn be(env: &mut TestEnv, agent: &str) {
 
 #[test]
 fn a_run_works_within_its_scope() {
-    crate::require_termd!();
     let (mut env, tmp, spawns) = act_env();
     let app = repo(&tmp.path().join("app"));
     run(&mut env, &["dream", "scope", "add", &app]);
@@ -273,7 +272,6 @@ fn a_run_works_within_its_scope() {
 
 #[test]
 fn an_ask_run_changes_nothing_and_a_branch_run_lands() {
-    crate::require_termd!();
     let (mut env, tmp, _spawns) = act_env();
     let app = repo(&tmp.path().join("app"));
     run(&mut env, &["dream", "scope", "add", &app]);
@@ -338,6 +336,8 @@ fn an_ask_run_changes_nothing_and_a_branch_run_lands() {
     // A person stops a run; its agent can't.
     assert!(run_err(&mut env, &["dream", "act", "stop", "2"]).contains("give-up"));
     env.set_env("AGENT_NAME", "");
+    // Cleaning up the run's agent announces its removal, if a bus runs here.
+    env.no_bus();
     run(&mut env, &["dream", "act", "stop", "2", "--note", "enough"]);
     assert_eq!(
         env.store().get_act_run(2).unwrap().unwrap().status,

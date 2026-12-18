@@ -8,14 +8,11 @@ use agent_base::gostd::strconv::quote;
 use agent_bus::{ClientFocus, Context, FleetRequest};
 use agent_fleet::client_focus;
 
-use super::focus::Args;
+use super::focus::{Args, STORE_POLL};
 use super::logs::go_json;
 use super::remote::{call_remote, canonical_host, is_remote_host, parse_target};
 use super::root::Ctx;
 use super::signals::{INTERRUPT_POLL, Interrupts};
-
-/// How often --follow without a bus reads the store again.
-const STORE_POLL: Duration = Duration::from_secs(1);
 
 /// Flags that only mean something with --client.
 pub(crate) fn needs_client(args: &Args) -> Option<&'static str> {

@@ -52,9 +52,7 @@ test:
 
 # Deterministic unit tests inside excluded vendored crates (own Cargo.lock and target dir).
 test-vendor:
-	CARGO_TARGET_DIR=$(VENDOR_TARGET_DIR) $(CARGO) test --manifest-path vendor/zenoh/Cargo.toml --locked --features test --lib network::tests
-	CARGO_TARGET_DIR=$(VENDOR_TARGET_DIR) $(CARGO) test --manifest-path vendor/zenoh/Cargo.toml --locked --features test --lib net::tests::regions::interest
-	CARGO_TARGET_DIR=$(VENDOR_TARGET_DIR) $(CARGO) test --manifest-path vendor/zenoh/Cargo.toml --locked --features test --lib api::session::tests
+	CARGO_TARGET_DIR=$(VENDOR_TARGET_DIR) $(CARGO) test --manifest-path vendor/zenoh/Cargo.toml --locked --features test --lib -- network::tests net::tests::regions::interest api::session::tests
 
 # Formatting first: it takes a second and needs no build (make fmt fixes it).
 lint:
@@ -180,6 +178,5 @@ disk-sweep:
 	$(CARGO) run --quiet -p disk-sweep -- $(if $(APPLY),--apply)
 
 test-scripts:
-	$(CARGO) test -p push-scan -p disk-sweep
+	$(CARGO) test -p push-scan -p disk-sweep -p fleet-deploy
 	./scripts/test-wt.sh
-	./scripts/test-push-scan.sh

@@ -201,13 +201,16 @@ cargo test -p <crate>
   make wt-clean NAME=my-task            # removes worktree, merged branch, and target dir
   ```
 
-  `wt.sh start` seeds from `$RMUXAI_SEED_TARGET` (default `/var/tmp/<repo>-target`)
-  if present, touches tracked files in the new worktree so workspace crates
-  rebuild (reusing only third-party deps, never stale seed paths), and prints
-  the `cd` and `export CARGO_TARGET_DIR=...` lines to paste.
+  `wt.sh start` seeds `/var/tmp/<repo>-wt-<name>-target` from
+  `$RMUXAI_SEED_TARGET` (default `/var/tmp/<repo>-target`) and
+  `<target>-vendor` from `<seed>-vendor` if present, touches tracked files in
+  the new worktree so workspace crates rebuild (reusing only third-party deps,
+  never stale seed paths), and prints the `cd` and `export CARGO_TARGET_DIR=...`
+  lines to paste.
   `wt.sh clean` refuses dirty worktrees unless `--force` (`FORCE=1`), keeps
-  unmerged branches, and never deletes remote branches (printing the
-  `git push origin --delete` command when merged).
+  unmerged branches, removes both `-target` and `-target-vendor`, and never
+  deletes remote branches (printing the `git push origin --delete` command when
+  merged).
 
 - **Full test suite.** From your worktree, run the promoted check directly:
 
@@ -227,7 +230,7 @@ cargo test -p <crate>
 - **Outgoing push scan.** Before pushing any branch, run:
 
   ```bash
-  make push-scan                        # or: /path/to/rmuxai/scripts/push-scan.sh [--base <ref>] [--builtin-only]
+  make push-scan                        # or: push-scan [--base <ref>] [--builtin-only]
   ```
 
   Scans added diff lines per commit (including binary files), commit messages,
@@ -237,7 +240,7 @@ cargo test -p <crate>
   `~/.config/push-scan/patterns.txt` (see
   [`docs/push-scan-patterns.example.txt`](push-scan-patterns.example.txt);
   missing or empty file exits 2 unless `--builtin-only` is passed). Usable from
-  any git repository. Run `make test-scripts` to test `wt.sh` and `push-scan.sh`.
+  any git repository. Run `make test-scripts` to test `wt.sh` and the standalone helper crates (`push-scan`, `disk-sweep`, `fleet-deploy`).
 
 - **Fleet deployment (`fleet-deploy`).** Build and install the standalone
   workspace helper tools (`push-scan`, `disk-sweep`, and `fleet-deploy`) with

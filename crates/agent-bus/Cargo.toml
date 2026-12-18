@@ -21,7 +21,6 @@ chrono.workspace = true
 data-encoding.workspace = true
 libc.workspace = true
 rcgen.workspace = true
-regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -35,6 +34,7 @@ zenoh.workspace = true
 rustls-pki-types.workspace = true
 
 [dev-dependencies]
+agent-bus = { path = ".", features = ["test-seams"] }
 g3d-wire.workspace = true
 rustix.workspace = true
 rustls.workspace = true

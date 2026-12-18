@@ -25,16 +25,6 @@ fn attach_args(target: &str) -> attach::Args {
     parse_args("attach", &[target])
 }
 
-/// Serves h1 (every op) with a service whose agent binary is bin (Go:
-/// serveAsH1, then cfg.AgentBinary = bin).
-fn serve_h1_with_binary(env: &mut TestEnv, bin: &str) -> bool {
-    let bin = bin.to_string();
-    let svc = env.service_with(move |c| c.agent_binary = bin);
-    let mut ops = vec![agent_bus::OP_KEYS];
-    ops.extend_from_slice(agent_bus::DEFAULT_REMOTE_OPS);
-    env.serve_svc_as("h1", svc, &ops).is_some()
-}
-
 // Remote attach never invokes ssh: an unlinked host returns a clear "not linked
 // on the bus" error, and a missing local stream.sock reports the stream socket
 // rather than falling back to ssh.
@@ -42,7 +32,7 @@ fn serve_h1_with_binary(env: &mut TestEnv, bin: &str) -> bool {
 fn test_attach_remote_unlinked_and_no_ssh_fallback() {
     crate::require_termd!();
     let mut env = TestEnv::setup_cli();
-    if !serve_h1_with_binary(&mut env, "/home/me/.local/bin/agent") {
+    if env.serve_as_h1().is_none() {
         eprintln!("skipping: no agent-busd");
         return;
     }
@@ -90,7 +80,7 @@ fn test_attach_remote_refusals() {
     let mut env = TestEnv::setup_cli();
     let calls = env.stub_exec();
 
-    if !serve_h1_with_binary(&mut env, "/opt/agent") {
+    if env.serve_as_h1().is_none() {
         eprintln!("skipping: no agent-busd");
         return;
     }
@@ -179,8 +169,7 @@ fn test_attach_local_execs_g3d() {
 
 #[test]
 fn test_bus_ssh() {
-    crate::require_termd!();
-    let env = TestEnv::setup_cli();
+    let env = TestEnv::new();
     let show = || {
         ssh::run_bus_ssh(&env.ctx, &parse_args("bus ssh", &["hub"])).unwrap();
         env.take_out()
@@ -213,40 +202,13 @@ fn test_bus_ssh() {
     );
 }
 
-#[test]
-fn test_validate_agent_binary() {
-    for (path, ok) in [
-        ("/home/me/.local/bin/agent", true),
-        ("/Users/me/src/rmuxai/bin/agent", true),
-        ("/opt/rmux-1.2_rc+3/agent", true),
-        ("bin/agent", false),
-        ("", false),
-        ("/opt/my agent", false),
-        ("/opt/agent';rm -rf ~;'", false),
-        ("/opt/$(id)/agent", false),
-        ("/opt/`id`", false),
-        ("/opt/agent\nrm", false),
-        ("/opt/agent\x1b]0;x\x07", false),
-        ("/home/me/agent\"", false),
-        ("/home/é/agent", false),
-        ("/home/me/../me/.local/bin/agent", true), // quoted; the shell doesn't treat .. specially
-        ("/home/me/.local/bin/agent --no-bus", false),
-    ] {
-        assert_eq!(
-            agent_bus::validate_agent_binary(path).is_ok(),
-            ok,
-            "validate_agent_binary({path:?})"
-        );
-    }
-}
-
 // Attach to an agent whose session is gone (a reboot ended it) says so, here
 // or on a remote host, instead of handing g3d a session it can't find.
 #[test]
 fn test_attach_session_gone() {
     crate::require_termd!();
     let mut env = TestEnv::setup_cli();
-    if !serve_h1_with_binary(&mut env, "/opt/agent") {
+    if env.serve_as_h1().is_none() {
         eprintln!("skipping: no agent-busd");
         return;
     }

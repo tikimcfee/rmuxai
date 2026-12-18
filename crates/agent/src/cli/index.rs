@@ -3128,6 +3128,7 @@ fn run_summarize(ctx: &Ctx, a: &SummarizeArgs) -> anyhow::Result<()> {
             .ok()
             .filter(|r| (0.0..=1.0).contains(r))
             .context("--max-error-rate takes a number from 0 to 1")?,
+        ..Default::default()
     };
     let cfg = pg.cfg.llm.summaries.clone();
     let cands = agent_index::pg::summ::candidates(&pg, &o)?;

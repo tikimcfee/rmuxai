@@ -3,7 +3,7 @@
 //! launch.sh (the CLI's command line, with --resume <id>) says it, and the
 //! claude CLI is testenv's stand-in (`exec cat`).
 
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use agent_backend::EndReason;
@@ -238,6 +238,7 @@ fn test_resume_all_order_and_parallel() {
         active: 0,
         peak: 0,
     });
+    let met = Condvar::new();
     let one =
         |_: &Ctx, _: &Context, name: &str, _: bool, _: bool| -> anyhow::Result<ResumeResponse> {
             {
@@ -245,9 +246,16 @@ fn test_resume_all_order_and_parallel() {
                 s.events.push(format!("start {name}"));
                 s.active += 1;
                 s.peak = s.peak.max(s.active);
+                met.notify_all();
+                // The first two each wait for the other to be running.
+                if name == "p1" || name == "p2" {
+                    let _ = met
+                        .wait_timeout_while(s, Duration::from_secs(10), |s| s.peak < 2)
+                        .unwrap();
+                    // A quiet moment, for a resume over the limit to show.
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
-            // Stands in for the CLI's startup, so resumes overlap.
-            std::thread::sleep(Duration::from_millis(20));
             {
                 let mut s = seen.lock().unwrap();
                 s.events.push(format!("end {name}"));

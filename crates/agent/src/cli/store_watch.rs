@@ -2057,11 +2057,20 @@ mod tests {
             Some(backstop),
         )
         .unwrap();
+        let (fleet_tx, fleet_rx) = mpsc::channel();
+        let _guard = funnel.fanout().register(Arc::new(move |ev| {
+            if matches!(
+                ev.event,
+                agent_wire::KindedEvent::Changed(ref c) if c.what == agent_bus::CHANGED_FLEET
+            ) {
+                let _ = fleet_tx.send(());
+            }
+        }));
 
-        // Run concurrent `Store::add_proposal` (SELECT-then-INSERT inside `Store::in_tx`,
-        // now `BEGIN IMMEDIATE`), `Store::update_friction` (`BEGIN IMMEDIATE`),
-        // `Store::log_command`, and `Store::add_friction` across two threads
-        // while the live OS watcher + conditional barrier are active.
+        // Run concurrent `Store::add_proposal` (SELECT-then-INSERT),
+        // `Store::create_task_item`, `Store::record_report_vote` (each in a
+        // `BEGIN IMMEDIATE` transaction), and `Store::log_command` across two
+        // threads while the live OS watcher + conditional barrier are active.
         let dream = store
             .open_dream("local", &[], |_| "dream-conc".into())
             .unwrap();
@@ -2126,27 +2135,30 @@ mod tests {
         t1.join().unwrap();
         t2.join().unwrap();
 
-        // Also confirm a raw external `BEGIN DEFERRED` read-then-write commits
-        // cleanly and is observed by the backstop.
-        let before_ver = host_ver.host_ver();
-        let deferred = rusqlite::Connection::open(&db_path).unwrap();
-        deferred.busy_timeout(Duration::from_secs(5)).unwrap();
-        deferred.execute_batch("BEGIN DEFERRED;").unwrap();
-        let count: i64 = deferred
+        // Also confirm a raw external read-then-write commits cleanly while the
+        // watcher's trailing barriers still run, and is observed by the
+        // backstop. It is `BEGIN IMMEDIATE`, as every writer's must be: a
+        // deferred read-to-write upgrade fails at once with `SQLITE_BUSY`,
+        // whatever its `busy_timeout`, if a barrier holds the write lock.
+        let external = rusqlite::Connection::open(&db_path).unwrap();
+        external.busy_timeout(Duration::from_secs(5)).unwrap();
+        external.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let count: i64 = external
             .query_row("SELECT COUNT(*) FROM dream_proposals", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 25);
-        deferred
+        external
             .execute(
-                "INSERT INTO host_state (key, value, updated_at) VALUES ('deferred-ok', '1', '2026-01-01T00:00:00Z')",
+                "INSERT INTO host_state (key, value, updated_at) VALUES ('external-ok', '1', '2026-01-01T00:00:00Z')",
                 [],
             )
             .unwrap();
-        deferred.execute_batch("COMMIT;").unwrap();
-        assert!(
-            host_ver.wait_ver(before_ver + 1, WAIT) > before_ver,
-            "backstop must observe deferred-upgrade commit"
-        );
+        external.execute_batch("COMMIT;").unwrap();
+        // Only `host_state` is in the fleet slice, so no late wake of the two
+        // threads' writes passes for this commit.
+        fleet_rx
+            .recv_timeout(WAIT)
+            .expect("backstop must observe the external commit");
         assert_eq!(store.proposals(true).unwrap().len(), 25);
         assert_eq!(watcher.status_handle().label(), "running");
 

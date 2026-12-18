@@ -468,6 +468,16 @@ fn bus_start_and_run_reject_overlong_socket_dir_up_front() {
     );
 }
 
+/// Waits (10s at most) until a stopped busd's process has exited: the bus is
+/// down a moment before that.
+fn assert_exits(daemon: &agent_bus::Daemon, how: &str) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while daemon.check_alive().is_ok() {
+        assert!(Instant::now() < end, "agent-busd should have exited {how}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Short timing for wait_for_bus's own tests.
 fn quick_timing() -> BusWaitTiming {
     BusWaitTiming {
@@ -1254,7 +1264,7 @@ fn run_bus_in_tells_exited_from_still_starting() {
         &format!(
             "sh -c {} bus run",
             shell_quote(&format!(
-                "sleep 1; echo agent-busd: opening bus router: address in use >> {}; echo listen tcp 127.0.0.1:7422: address already in use; exit 1",
+                "sleep 0.2; echo agent-busd: opening bus router: address in use >> {}; echo listen tcp 127.0.0.1:7422: address already in use; exit 1",
                 shell_quote(&bus_log)
             ))
         ),
@@ -1287,9 +1297,15 @@ fn run_bus_in_tells_exited_from_still_starting() {
     assert_eq!(env.take_err(), "");
 
     termd.respawn_pane(&bus_session()).unwrap();
+    // The new shell answers first, so the short wait below is all the bus's.
+    termd
+        .send_keys(&bus_session(), "echo shell-$((40+2))")
+        .and_then(|()| termd.send_special_key(&bus_session(), "Enter"))
+        .unwrap();
+    env.wait_screen(&bus_session(), 0, |s| s.contains("shell-42"));
     let timing = BusWaitTiming {
-        timeout: Duration::from_secs(3),
-        note_after: Duration::from_secs(1),
+        timeout: Duration::from_secs(1),
+        note_after: Duration::from_millis(300),
     };
     // (": done" keeps sh from exec'ing sleep, which would drop "bus run".)
     let log = BusLogMark::now(&env.ctx);
@@ -1303,7 +1319,7 @@ fn run_bus_in_tells_exited_from_still_starting() {
     .unwrap_err();
     let err = format!("{err:#}");
     assert!(
-        err.starts_with("the bus hasn't answered within 3s, but it is still starting in session wait-cli-rmux-bus: it may yet come up (agent bus status shows whether it has); session output:\n"),
+        err.starts_with("the bus hasn't answered within 1s, but it is still starting in session wait-cli-rmux-bus: it may yet come up (agent bus status shows whether it has); session output:\n"),
         "{err}"
     );
     assert!(err.contains("\nstarting"), "{err}");
@@ -2686,10 +2702,7 @@ fn watch_bus_processes_verifies_ready_pid_and_escalates_sigterm_on_detached_busd
             && err.contains("the old bus stopped after SIGTERM"),
         "expected SIGTERM step notices on stderr, got:\n{err}"
     );
-    assert!(
-        daemon.check_alive().is_err(),
-        "agent-busd should have exited after direct SIGTERM"
-    );
+    assert_exits(&daemon, "after direct SIGTERM");
     for runtime_file in [
         agent_bus::BUS_SOCKET_FILE,
         agent_bus::BUS_URL_FILE,
@@ -3205,10 +3218,7 @@ fn watch_bus_processes_and_escalation_survive_bus_processes_in_error() {
         },
     )
     .expect("stop_bus_session_with must still escalate and stop busd despite first_pane error");
-    assert!(
-        daemon.check_alive().is_err(),
-        "agent-busd must be stopped by escalation even when bus_processes_in errored"
-    );
+    assert_exits(&daemon, "by escalation, though bus_processes_in errored");
     let err = env.take_err();
     assert!(
         err.contains("still watching bus process")

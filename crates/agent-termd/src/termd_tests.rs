@@ -9,8 +9,9 @@ use crate::paths::{
 use crate::testing::{EnvGuard, create_socket_dir};
 use crate::wire::{
     WireError, check_socket_dir, connect_unix, daemon_env, dial_namespace, ensure_daemon_with_bin,
-    go_exit_text, is_not_running, is_unsafe_socket, is_wire_code, read_owned_regular_file,
-    request_raw, stop_socket, verify_peer_creds, verify_peer_creds_for_uid,
+    ensure_daemon_with_bin_timeout, go_exit_text, is_not_running, is_unsafe_socket, is_wire_code,
+    read_owned_regular_file, request_raw, stop_socket, verify_peer_creds,
+    verify_peer_creds_for_uid,
 };
 use g3d_wire::frame::{self, FrameDecoder, ty};
 use serde_json::{Value, json};
@@ -1530,7 +1531,9 @@ fn test_daemon_start_failure_text() {
     use_private_dir(&mut env, dir.path());
     let fake_bin = dir.path().join("fake-termd");
     write_script(&fake_bin, "echo boom\nexit 3");
-    let err = ensure_daemon_with_bin("quiet", &fake_bin).err().unwrap();
+    let err = ensure_daemon_with_bin_timeout("quiet", &fake_bin, Duration::from_millis(50))
+        .err()
+        .unwrap();
     let text = format!("{err:#}");
     assert!(
         text.starts_with(&format!(

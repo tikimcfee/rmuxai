@@ -96,11 +96,11 @@ fn test_rpc_spawn_starts_agent_where_asked() {
 #[test]
 fn test_rpc_spawn_without_cwd_starts_in_home() {
     require_termd!();
-    let mut env = setup_test_env_private();
+    let mut env = setup_test_env();
     let bus = crate::require_bus!();
     let home = tempdir();
     let homes = home.path().display().to_string();
-    env.set_env("HOME", &homes);
+    env.svc_mut().set_home_override(home.path().to_path_buf());
     let (_server, client) = serve_spawn(&env, &bus);
 
     let resp = client

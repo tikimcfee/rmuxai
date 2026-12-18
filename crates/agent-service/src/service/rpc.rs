@@ -682,7 +682,7 @@ impl Handler for RpcHandler {
         }
         let mut cwd = req.cwd.clone();
         if cwd.is_empty() {
-            cwd = user_home_dir().map_err(|e| {
+            cwd = self.s.user_home_dir_or_override().map_err(|e| {
                 anyhow!("no working directory given, and no home directory to start in: {e:#}")
             })?;
         } else {

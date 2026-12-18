@@ -654,57 +654,74 @@ fn index_helpers_return_err_on_timeout_and_none_only_when_git_says_so() {
     run_git(&work, &["remote", "remove", "origin"]);
     assert_eq!(git.remote_url().unwrap(), None);
 
-    // A timeout is Err: each case stalls the git call it names.
-    type Case<'a> = (&'a str, Box<dyn Fn() -> bool + 'a>);
+    // A timeout is Err: stall only the named git subcommand on `top` and run
+    // all helpers sharing the same subcommand concurrently in each group.
+    let timeout_src = open(&work)
+        .unwrap()
+        .with_timeout(Duration::from_millis(200));
+    let tgit = timeout_src.as_git().unwrap();
+    type Case<'a> = (&'a str, Box<dyn Fn() -> bool + Send + Sync + 'a>);
     let cases: Vec<Case> = vec![
-        ("rev-parse", Box::new(|| timed_out(git.head()))),
-        ("log", Box::new(|| timed_out(git.head_timestamp()))),
-        ("rev-list", Box::new(|| timed_out(git.root_revision()))),
-        ("diff", Box::new(|| timed_out(git.changed_vs_head()))),
-        ("diff", Box::new(|| timed_out(git.worktree_renames()))),
+        ("rev-parse", Box::new(|| timed_out(tgit.head()))),
+        ("log", Box::new(|| timed_out(tgit.head_timestamp()))),
+        ("rev-list", Box::new(|| timed_out(tgit.root_revision()))),
+        ("diff", Box::new(|| timed_out(tgit.changed_vs_head()))),
+        ("diff", Box::new(|| timed_out(tgit.worktree_renames()))),
         (
             "diff",
-            Box::new(|| timed_out(git.renames_between(&head, &head))),
+            Box::new(|| timed_out(tgit.renames_between(&head, &head))),
         ),
-        ("ls-tree", Box::new(|| timed_out(git.tree_ids()))),
+        ("ls-tree", Box::new(|| timed_out(tgit.tree_ids()))),
         (
             "rev-list",
-            Box::new(|| timed_out(git.revisions_between(&head, &head))),
+            Box::new(|| timed_out(tgit.revisions_between(&head, &head))),
         ),
-        ("log", Box::new(|| timed_out(git.recent_touched_files(5)))),
+        ("log", Box::new(|| timed_out(tgit.recent_touched_files(5)))),
         (
             "hash-object",
-            Box::new(|| timed_out(git.hash_paths_no_filters(&["README.md".to_string()]))),
+            Box::new(|| timed_out(tgit.hash_paths_no_filters(&["README.md".to_string()]))),
         ),
-        ("config", Box::new(|| timed_out(git.remote_url()))),
-        ("ls-files", Box::new(|| timed_out(git.list_files()))),
-        ("--verify", Box::new(|| timed_out(git.has_revision(&head)))),
+        ("config", Box::new(|| timed_out(tgit.remote_url()))),
+        ("ls-files", Box::new(|| timed_out(tgit.list_files()))),
+        ("--verify", Box::new(|| timed_out(tgit.has_revision(&head)))),
         (
             "check-ignore",
-            Box::new(|| timed_out(git.is_ignored(Path::new("README.md")))),
+            Box::new(|| timed_out(tgit.is_ignored(Path::new("README.md")))),
         ),
         (
             "check-ignore",
-            Box::new(|| timed_out(git.check_ignored_batch(&[PathBuf::from("README.md")]))),
+            Box::new(|| timed_out(tgit.check_ignored_batch(&[PathBuf::from("README.md")]))),
         ),
         (
             "hash-object",
-            Box::new(|| timed_out(git.hash_file_with_filters(Path::new("README.md")))),
+            Box::new(|| timed_out(tgit.hash_file_with_filters(Path::new("README.md")))),
         ),
         (
             "log",
-            Box::new(|| timed_out(git.recent_revisions_since("2020-01-01T00:00:00Z", 5))),
+            Box::new(|| timed_out(tgit.recent_revisions_since("2020-01-01T00:00:00Z", 5))),
         ),
         (
             "log",
-            Box::new(|| timed_out(git.last_revisions_for_paths(&["README.md".to_string()], 5))),
+            Box::new(|| timed_out(tgit.last_revisions_for_paths(&["README.md".to_string()], 5))),
         ),
     ];
+    let mut by_arg: std::collections::BTreeMap<&str, Vec<&(dyn Fn() -> bool + Send + Sync)>> =
+        std::collections::BTreeMap::new();
     for (arg, case) in &cases {
-        assert!(
-            with_git_shim(&top, arg, "slow", case),
-            "a slow `git {arg}` didn't read as a timeout"
-        );
+        by_arg.entry(*arg).or_default().push(case.as_ref());
+    }
+    for (arg, group) in by_arg {
+        with_git_shim(&top, arg, "slow", || {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = group.into_iter().map(|case| s.spawn(case)).collect();
+                for h in handles {
+                    assert!(
+                        h.join().unwrap(),
+                        "a slow `git {arg}` didn't read as a timeout"
+                    );
+                }
+            });
+        });
     }
 }
 

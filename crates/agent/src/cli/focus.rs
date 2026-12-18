@@ -130,7 +130,11 @@ pub fn def() -> Def {
 }
 
 /// How often --follow without a bus reads the store again.
-const STORE_POLL: Duration = Duration::from_secs(1);
+pub(super) const STORE_POLL: Duration = if cfg!(test) {
+    Duration::from_millis(10)
+} else {
+    Duration::from_secs(1)
+};
 
 pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     if !args.client.is_empty() {

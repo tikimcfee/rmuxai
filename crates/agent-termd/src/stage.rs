@@ -898,26 +898,109 @@ mod tests {
 
     #[test]
     fn running_termd_namespaces_lists_live_sorted_and_skips_stale_and_invalid() {
+        use std::io::{Read as _, Write as _};
         use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
 
-        if !testing::available() {
-            return;
+        use g3d_wire::frame::{self, FrameDecoder, ty};
+        use serde_json::{Value, json};
+
+        fn start_mock_status_server(sock_path: &Path, ns: &str, exiting: bool) -> UnixListener {
+            let ln = UnixListener::bind(sock_path).expect("bind mock status socket");
+            let ln_clone = ln.try_clone().expect("clone listener");
+            let ns = ns.to_owned();
+            std::thread::spawn(move || {
+                let Ok((mut conn, _)) = ln_clone.accept() else {
+                    return;
+                };
+                let mut dec = FrameDecoder::new(frame::DEFAULT_MAX_FRAME);
+                let mut buf = [0u8; 4096];
+                let mut read_frame = |conn: &mut std::os::unix::net::UnixStream| {
+                    loop {
+                        if let Ok(Some(f)) = dec.next_frame() {
+                            return Some(f);
+                        }
+                        let n = conn.read(&mut buf).ok()?;
+                        if n == 0 {
+                            return None;
+                        }
+                        dec.feed(&buf[..n]);
+                    }
+                };
+                let Some(hello) = read_frame(&mut conn) else {
+                    return;
+                };
+                if hello.ty != ty::HELLO {
+                    return;
+                }
+                let welcome = json!({
+                    "proto": [1, 5],
+                    "daemon": "g3d-termd/test",
+                    "engine": "mock",
+                    "ns": ns,
+                    "pid": std::process::id(),
+                    "features": ["status"],
+                    "max_frame": frame::DEFAULT_MAX_FRAME,
+                });
+                if conn
+                    .write_all(&frame::encode_json(ty::WELCOME, 0, &welcome))
+                    .is_err()
+                {
+                    return;
+                }
+                while let Some(req_frame) = read_frame(&mut conn) {
+                    if req_frame.ty != ty::REQUEST {
+                        continue;
+                    }
+                    let Ok(req) = serde_json::from_slice::<Value>(&req_frame.payload) else {
+                        continue;
+                    };
+                    let op = req.get("op").and_then(Value::as_str).unwrap_or("");
+                    let reply = json!({
+                        "req": req["req"],
+                        "ok": true,
+                        "op": op,
+                        "status": { "daemon": { "exiting": exiting } },
+                    });
+                    if conn
+                        .write_all(&frame::encode_json(ty::REPLY, 0, &reply))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            ln
         }
-        let srv = testing::setup();
-        testing::create_terminal_in_dir(srv.dir(), "rs-stage", "t1").unwrap();
-        testing::create_terminal_in_dir(srv.dir(), "default", "t1").unwrap();
-        testing::create_terminal_in_dir(srv.dir(), "agents", "t1").unwrap();
+
+        let mut env = testing::EnvGuard::lock();
+        let dir = tempfile::Builder::new()
+            .prefix("rmux-ns-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let dir_str = dir.path().to_string_lossy().into_owned();
+        env.set("G3D_TERMD_DIR", &dir_str);
+        env.set(crate::client::TEST_SERVER_ENV, &dir_str);
+        env.remove("G3D_TERMD_SOCKET");
+
+        let _l1 =
+            start_mock_status_server(&dir.path().join("termd-rs-stage.sock"), "rs-stage", false);
+        let _l2 =
+            start_mock_status_server(&dir.path().join("termd-default.sock"), "default", false);
+        let _l3 = start_mock_status_server(&dir.path().join("termd-agents.sock"), "agents", false);
+        let _l4 =
+            start_mock_status_server(&dir.path().join("termd-draining.sock"), "draining", true);
 
         // Stale non-socket, stale unclosed Unix socket, invalid filename, and symlink entries must be omitted.
-        std::fs::write(srv.dir().join("termd-stale.sock"), b"").unwrap();
-        let dead_sock =
-            std::os::unix::net::UnixListener::bind(srv.dir().join("termd-dead.sock")).unwrap();
+        std::fs::write(dir.path().join("termd-stale.sock"), b"").unwrap();
+        let dead_sock = UnixListener::bind(dir.path().join("termd-dead.sock")).unwrap();
         drop(dead_sock);
-        std::fs::write(srv.dir().join("termd-bad name.sock"), b"").unwrap();
+        std::fs::write(dir.path().join("termd-bad name.sock"), b"").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(
-            srv.dir().join("termd-agents.sock"),
-            srv.dir().join("termd-link.sock"),
+            dir.path().join("termd-agents.sock"),
+            dir.path().join("termd-link.sock"),
         )
         .unwrap();
 
@@ -925,9 +1008,9 @@ mod tests {
         assert_eq!(got, vec!["agents", "default", "rs-stage"]);
 
         // Unsafe socket dir permissions fail closed.
-        std::fs::set_permissions(srv.dir(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
         let err = running_termd_namespaces();
-        std::fs::set_permissions(srv.dir(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(
             err.is_err(),
             "unsafe 0755 socket dir must fail closed, got {err:?}"

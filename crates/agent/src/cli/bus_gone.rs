@@ -527,3 +527,112 @@ impl GoneWatchers {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::net::UnixListener;
+
+    use agent_backend::Registry;
+    use agent_base::config::Config;
+    use agent_store::Store;
+    use agent_termd::testing::EnvGuard;
+    use g3d_wire::frame::{self, FrameDecoder, ty};
+    use serde_json::json;
+
+    #[test]
+    fn unsupported_protocol_logs_once_and_redials_only_on_spawn() {
+        let mut env = EnvGuard::lock();
+        let dir = tempfile::Builder::new()
+            .prefix("rmux-g17-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let dir_str = dir.path().to_string_lossy().into_owned();
+        env.set("G3D_TERMD_DIR", &dir_str);
+        env.set(agent_termd::TEST_SERVER_ENV, &dir_str);
+        env.remove("G3D_TERMD_SOCKET");
+
+        let ns = "old17";
+        let sock = dir.path().join(format!("termd-{ns}.sock"));
+        let ln = UnixListener::bind(&sock).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = std::thread::spawn(move || {
+            for conn in ln.incoming() {
+                if stop_srv.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok(mut conn) = conn else {
+                    break;
+                };
+                let mut dec = FrameDecoder::new(frame::DEFAULT_MAX_FRAME);
+                let mut buf = [0u8; 4096];
+                let got_hello = loop {
+                    if let Ok(Some(f)) = dec.next_frame() {
+                        break f.ty == ty::HELLO;
+                    }
+                    match conn.read(&mut buf) {
+                        Ok(0) | Err(_) => break false,
+                        Ok(n) => dec.feed(&buf[..n]),
+                    }
+                };
+                if !got_hello {
+                    continue;
+                }
+                let welcome = json!({
+                    "proto": [1, 7],
+                    "daemon": "g3d-termd/old",
+                    "engine": "mock",
+                    "ns": ns,
+                    "pid": std::process::id(),
+                    "features": ["status"],
+                    "max_frame": frame::DEFAULT_MAX_FRAME,
+                });
+                let _ = conn.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome));
+            }
+        });
+
+        let store = Arc::new(Store::open(dir.path().join("rmuxai.db")).unwrap());
+        let ops = Arc::new(agent_termd::Client::new(agent_termd::Options::default()).unwrap());
+        let svc = Arc::new(AgentService::new(
+            Config {
+                termd_namespace: ns.to_string(),
+                ..Default::default()
+            },
+            store,
+            ops,
+            Arc::new(Registry::new()),
+            "test",
+        ));
+        let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+        let logs_cb = Arc::clone(&logs);
+        let log: Log = Arc::new(move |msg: &str| logs_cb.lock().unwrap().push(msg.to_string()));
+        let watcher = GoneWatcher::with_reply_timeout(ns, svc, log, Duration::from_secs(2));
+
+        // First dial sees proto 1.7 (before 1.8 terminals_follow): logs once and stays unfollowed.
+        watcher.ensure();
+        assert_eq!(watcher.dials(), 1);
+        assert!(!watcher.following());
+        assert_eq!(logs.lock().unwrap().len(), 1);
+        assert!(logs.lock().unwrap()[0].contains("before terminals_follow (1.8)"));
+
+        // Non-spawn ensure does not re-dial an unsupported daemon.
+        watcher.ensure();
+        assert_eq!(watcher.dials(), 1);
+        assert_eq!(logs.lock().unwrap().len(), 1);
+
+        // Spawn event re-dials once (a newer termd may have started) without duplicating the log.
+        watcher.ensure_spawned();
+        assert_eq!(watcher.dials(), 2);
+        assert!(!watcher.following());
+        assert_eq!(logs.lock().unwrap().len(), 1);
+
+        watcher.stop();
+        stop.store(true, Ordering::Release);
+        let _ = std::os::unix::net::UnixStream::connect(&sock);
+        let _ = srv.join();
+    }
+}
