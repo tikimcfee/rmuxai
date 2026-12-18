@@ -1565,3 +1565,171 @@ health_cmd = "agent --version"
     assert_eq!(entry(&r3, "mac", "rmuxai").outcome, DeployOutcome::UpToDate);
     assert_eq!(r.count("agent bus restart"), 2);
 }
+
+#[test]
+fn push_dry_run_with_stale_local_outputs_plans_push_even_with_no_restart() {
+    let o = Outputs::new();
+    let cfg = load(
+        r#"
+[defaults]
+bus_ssh_json = "/nonexistent/ssh.json"
+
+[packages.rmuxai]
+repo = "/src/rmuxai"
+version_cmd = "agent --version"
+
+[packages.rmuxai.builds.linux-x86_64]
+cmd = "make build"
+outputs = [
+  { src = "@OUT@/agent", dst = "agent" },
+  { src = "@OUT@/agent-busd", dst = "agent-busd" },
+]
+
+[endpoints.hub]
+transport = "local"
+target = "linux-x86_64"
+bin_dir = "~/.local/bin"
+
+[endpoints.hub.packages.rmuxai]
+strategy = "push"
+
+[endpoints.hub.packages.rmuxai.post_install]
+restart_cmd = "agent bus restart"
+health_cmd = "agent --version"
+"#,
+        &o,
+    );
+
+    // Local build outputs currently match remote, but both are from an older rev (deadbee).
+    let r = MockRunner::with(|_place, cmd, _| match cmd {
+        "agent --version" => Some(out(0, "agent 0.2.0 deadbee linux/amd64\n", "")),
+        _ => None,
+    });
+    r.put_file("hub", "~/.local/bin/agent", &o.sha("agent"));
+    r.put_file("hub", "~/.local/bin/agent-busd", &o.sha("agent-busd"));
+
+    // 1) Default dry-run (!skip_build): plans rebuild & push with both push steps.
+    let dry = engine::deploy(
+        &cfg,
+        &r,
+        &DeployOptions {
+            filter: filter(&["hub"], &["rmuxai"]),
+            ..DeployOptions::default()
+        },
+    )
+    .unwrap();
+    let e = entry(&dry, "hub", "rmuxai");
+    assert_eq!(e.outcome, DeployOutcome::DryRun);
+    assert!(
+        e.actions_taken
+            .iter()
+            .any(|s| s.contains("-> ~/.local/bin/agent")),
+        "expected agent push step, got {:?}",
+        e.actions_taken
+    );
+    assert!(
+        e.actions_taken
+            .iter()
+            .any(|s| s.contains("-> ~/.local/bin/agent-busd")),
+        "expected agent-busd push step, got {:?}",
+        e.actions_taken
+    );
+    assert!(
+        e.error
+            .as_deref()
+            .is_some_and(|s| s.contains("rebuild & push")),
+        "unexpected note: {:?}",
+        e.error
+    );
+
+    // 2) --no-restart dry-run (!skip_build): MUST still plan push (not SkipUpToDate).
+    let dry_no_restart = engine::deploy(
+        &cfg,
+        &r,
+        &DeployOptions {
+            filter: filter(&["hub"], &["rmuxai"]),
+            no_restart: true,
+            ..DeployOptions::default()
+        },
+    )
+    .unwrap();
+    let e_nr = entry(&dry_no_restart, "hub", "rmuxai");
+    assert_eq!(e_nr.outcome, DeployOutcome::DryRun);
+    assert!(
+        e_nr.actions_taken
+            .iter()
+            .any(|s| s.contains("-> ~/.local/bin/agent")),
+        "expected push step under --no-restart, got {:?}",
+        e_nr.actions_taken
+    );
+
+    // 3) --skip-build dry-run: no rebuild, so restart-only without push steps.
+    let dry_skip_build = engine::deploy(
+        &cfg,
+        &r,
+        &DeployOptions {
+            filter: filter(&["hub"], &["rmuxai"]),
+            skip_build: true,
+            ..DeployOptions::default()
+        },
+    )
+    .unwrap();
+    let e_sb = entry(&dry_skip_build, "hub", "rmuxai");
+    assert_eq!(e_sb.outcome, DeployOutcome::DryRun);
+    assert!(
+        !e_sb.actions_taken.iter().any(|s| s.starts_with("push ")),
+        "must not list push steps under --skip-build when hashes match: {:?}",
+        e_sb.actions_taken
+    );
+    assert!(
+        e_sb.error
+            .as_deref()
+            .is_some_and(|s| s.contains("post-install/restart needed")),
+        "unexpected note: {:?}",
+        e_sb.error
+    );
+
+    // 4) --skip-build --no-restart dry-run: apply won't rebuild or restart -> UpToDate.
+    let dry_skip_both = engine::deploy(
+        &cfg,
+        &r,
+        &DeployOptions {
+            filter: filter(&["hub"], &["rmuxai"]),
+            skip_build: true,
+            no_restart: true,
+            ..DeployOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        entry(&dry_skip_both, "hub", "rmuxai").outcome,
+        DeployOutcome::UpToDate
+    );
+
+    // 5) Pending marker from an earlier interrupted deploy takes precedence:
+    //    keep restart-only recovery plan without falsely claiming rebuild & push.
+    r.put_file("hub", "~/.cache/fleet-deploy/pending-rmuxai", "marker");
+    let dry_pending = engine::deploy(
+        &cfg,
+        &r,
+        &DeployOptions {
+            filter: filter(&["hub"], &["rmuxai"]),
+            ..DeployOptions::default()
+        },
+    )
+    .unwrap();
+    let e_p = entry(&dry_pending, "hub", "rmuxai");
+    assert_eq!(e_p.outcome, DeployOutcome::DryRun);
+    assert!(
+        !e_p.actions_taken.iter().any(|s| s.starts_with("push ")),
+        "pending marker recovery should not list push steps: {:?}",
+        e_p.actions_taken
+    );
+    assert!(
+        e_p.error
+            .as_deref()
+            .is_some_and(|s| s.contains("pending from an earlier deploy")),
+        "unexpected note: {:?}",
+        e_p.error
+    );
+}

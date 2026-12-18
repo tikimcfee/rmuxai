@@ -202,7 +202,15 @@ pub fn format_deploy(report: &DeployReport) -> String {
                 let _ = writeln!(out, "    - {action}");
             }
             if let Some(err) = &entry.error {
-                let _ = writeln!(out, "    error: {err}");
+                let label = match entry.outcome {
+                    DeployOutcome::DryRun | DeployOutcome::UpToDate | DeployOutcome::Deployed => {
+                        "note"
+                    }
+                    DeployOutcome::Unreachable
+                    | DeployOutcome::PreflightFailed
+                    | DeployOutcome::Failed => "error",
+                };
+                let _ = writeln!(out, "    {label}: {err}");
             }
         }
     }
@@ -655,7 +663,10 @@ mod tests {
                     version_after: None,
                     preflights: vec![],
                     actions_taken: vec!["would push agent -> ~/.local/bin/agent".to_string()],
-                    error: None,
+                    error: Some(
+                        "local build outputs match remote, but installed version lacks abc1234; rebuild & push"
+                            .to_string(),
+                    ),
                     duration_ms: 42,
                 },
                 DeployEntryReport {
@@ -679,7 +690,12 @@ mod tests {
         assert!(dry_text.contains("PLAN tool [linux-x86_64] (planned)  cargo build"));
         assert!(!dry_text.contains("OK   tool"));
         assert!(dry_text.contains("hub/rmuxai [push]  dry-run (42ms) rev=abc1234"));
+        assert!(dry_text.contains(
+            "    note: local build outputs match remote, but installed version lacks abc1234; rebuild & push"
+        ));
+        assert!(!dry_text.contains("    error: local build outputs match remote"));
         assert!(dry_text.contains("phone/rmuxai [push]  unreachable (1.50s)"));
+        assert!(dry_text.contains("    error: ssh timed out"));
         assert!(dry_text.contains(
             "Summary: 1 dry-run, 0 up-to-date, 1 unreachable, 0 preflight-failed, 0 failed"
         ));

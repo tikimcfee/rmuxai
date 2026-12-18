@@ -638,7 +638,7 @@ pub fn status(cfg: &DeployConfig, runner: &dyn Runner, filter: &Filter) -> Resul
                             (
                                 DriftState::Outdated,
                                 Some(format!(
-                                    "files match, but installed version lacks {}",
+                                    "local build matches remote, but installed version lacks {}",
                                     rev.short
                                 )),
                             )
@@ -795,27 +795,40 @@ fn plan_with(
                             Ok(d) if d.is_empty() && !force => {
                                 let can_restart =
                                     pair.binding.post_install.restart_cmd.is_some() && !no_restart;
-                                let version_stale = can_restart
-                                    && sel.rev(pair.pkg_name).is_some_and(|rev| {
-                                        installed_version(runner, target, pair.pkg).is_some_and(
-                                            |v| running_version_shows_other_rev(&v, rev),
-                                        )
-                                    });
-                                if !pending_post && !version_stale && item.reason.is_none() {
-                                    item.action = ActionKind::SkipUpToDate;
-                                    items.push(item);
-                                    continue;
-                                }
+                                let version_lacks_rev = sel.rev(pair.pkg_name).and_then(|rev| {
+                                    installed_version(runner, target, pair.pkg)
+                                        .filter(|v| running_version_shows_other_rev(v, rev))
+                                        .map(|_| rev)
+                                });
                                 if pending_post {
                                     item.reason.get_or_insert_with(|| {
                                         "post-install/restart pending from an earlier deploy"
                                             .to_string()
                                     });
-                                } else if version_stale {
-                                    item.reason.get_or_insert_with(|| {
-                                        "files match, but installed version lacks desired rev (post-install/restart needed)"
-                                            .to_string()
-                                    });
+                                } else if let Some(rev) = version_lacks_rev {
+                                    if !skip_build {
+                                        push_lines =
+                                            outputs.iter().map(|o| push_line(o, bin)).collect();
+                                        item.reason.get_or_insert_with(|| {
+                                            format!(
+                                                "local build outputs match remote, but installed version lacks {}; rebuild & push",
+                                                rev.short
+                                            )
+                                        });
+                                    } else if can_restart {
+                                        item.reason.get_or_insert_with(|| {
+                                            "files match, but installed version lacks desired rev (post-install/restart needed)"
+                                                .to_string()
+                                        });
+                                    } else if item.reason.is_none() {
+                                        item.action = ActionKind::SkipUpToDate;
+                                        items.push(item);
+                                        continue;
+                                    }
+                                } else if item.reason.is_none() {
+                                    item.action = ActionKind::SkipUpToDate;
+                                    items.push(item);
+                                    continue;
                                 }
                             }
                             Ok(d) => {
