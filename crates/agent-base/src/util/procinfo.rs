@@ -29,6 +29,19 @@ pub fn proc_env(pid: i32, key: &str) -> Option<String> {
     env_value(data.split(|&b| b == 0), key)
 }
 
+/// All `NAME=value` environment entries `pid` was exec'd with, decoding
+/// non-UTF-8 values lossily (matching `OsStr::to_string_lossy`) so invalid
+/// bytes in a variable's value never make the variable look unset.
+///
+/// Returns `Err` when `/proc/<pid>/environ` cannot be read (exited process or
+/// permission denied), distinguishing unreadable from unset.
+#[cfg(target_os = "linux")]
+pub fn proc_environ(pid: i32) -> Result<Vec<(String, String)>, String> {
+    let data = std::fs::read(format!("/proc/{pid}/environ"))
+        .map_err(|e| format!("reading /proc/{pid}/environ: {e}"))?;
+    Ok(parse_environ_entries(data.split(|&b| b == 0)))
+}
+
 /// `pid`'s parent and its start time, a number that differs between two processes that held
 /// the same pid (Linux: clock ticks after boot, from `/proc/<pid>/stat`).
 #[cfg(target_os = "linux")]
@@ -99,6 +112,21 @@ pub fn proc_cwd(pid: i32) -> Option<PathBuf> {
 pub fn proc_env(pid: i32, key: &str) -> Option<String> {
     let (_, env) = procargs(pid)?;
     env_value(env.iter().map(|s| s.as_bytes()), key)
+}
+
+/// All `NAME=value` environment entries `pid` was exec'd with, read via
+/// `sysctl(KERN_PROCARGS2)` (non-UTF-8 bytes decoded lossily).
+///
+/// Returns `Err` when `KERN_PROCARGS2` fails (exited process or permission
+/// denied), distinguishing unreadable from unset. Note that macOS withholds
+/// the environment of Apple platform binaries even when `KERN_PROCARGS2`
+/// succeeds; non-Apple binaries (`agent`, `g3d`, `agy`, `claude`) expose
+/// their full environment.
+#[cfg(target_os = "macos")]
+pub fn proc_environ(pid: i32) -> Result<Vec<(String, String)>, String> {
+    let (_, env) = procargs(pid)
+        .ok_or_else(|| format!("reading process {pid} environment via KERN_PROCARGS2"))?;
+    Ok(parse_environ_entries(env.iter().map(|s| s.as_bytes())))
 }
 
 /// macOS: command-line arguments via `sysctl(KERN_PROCARGS2)` (zero `ps`
@@ -323,6 +351,21 @@ fn env_value<'a>(entries: impl Iterator<Item = &'a [u8]>, key: &str) -> Option<S
         })
 }
 
+/// Splits raw `NAME=value` byte slices on the first `=`, keeping valid UTF-8
+/// keys and decoding values lossily so non-UTF-8 bytes never drop a set
+/// variable.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn parse_environ_entries<'a>(entries: impl Iterator<Item = &'a [u8]>) -> Vec<(String, String)> {
+    entries
+        .filter_map(|entry| {
+            let eq = entry.iter().position(|&b| b == b'=')?;
+            let key = std::str::from_utf8(&entry[..eq]).ok()?;
+            let val = String::from_utf8_lossy(&entry[eq + 1..]).into_owned();
+            Some((key.to_string(), val))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,6 +394,14 @@ mod tests {
         assert!(proc_uids(me).expect("uids").contains(&euid));
         assert_eq!(proc_env(me, "PATH"), std::env::var("PATH").ok());
         assert_eq!(proc_env(me, "NO_SUCH_VARIABLE_HERE"), None);
+        let env_entries = proc_environ(me).expect("proc_environ(me)");
+        assert!(
+            env_entries
+                .iter()
+                .any(|(k, v)| k == "PATH" && Some(v) == std::env::var("PATH").ok().as_ref()),
+            "PATH missing from proc_environ(me)"
+        );
+        assert!(proc_environ(i32::MAX).is_err());
         let want_args: Vec<String> = std::env::args().collect();
         assert_eq!(super::super::proc_args(me), Some(want_args.clone()));
         assert_eq!(
@@ -448,6 +499,28 @@ mod tests {
                 "{k} read back as {g:?}; all: {got:?}"
             );
         }
+    }
+
+    #[test]
+    fn parse_environ_entries_preserves_non_utf8_and_whitespace() {
+        let raw: &[&[u8]] = &[
+            b"ANTIGRAVITY_AGENT=\xff",
+            b"CLAUDECODE=   ",
+            b"FOO=a=b",
+            b"EMPTY=",
+            b"MALFORMED_NO_EQUALS",
+            b"\xff=badkey",
+        ];
+        let parsed = parse_environ_entries(raw.iter().copied());
+        assert_eq!(
+            parsed,
+            vec![
+                ("ANTIGRAVITY_AGENT".into(), "\u{fffd}".into()),
+                ("CLAUDECODE".into(), "   ".into()),
+                ("FOO".into(), "a=b".into()),
+                ("EMPTY".into(), "".into()),
+            ]
+        );
     }
 
     #[test]

@@ -291,6 +291,7 @@ fn test_caller_env() {
         OsStr::new("CLAUDE_CODE_SESSION_ATTENDED=1"),
         OsStr::new("CLAUDE_CODE_MESSAGING_TOKEN=secret-msg-token"),
         OsStr::new("CLAUDE_CODE_MESSAGING_SOCKET=/tmp/msg.sock"),
+        OsStr::new("ANTIGRAVITY_AGENT=1"),
         OsStr::new("ANTIGRAVITY_CSRF_TOKEN=tok"),
         OsStr::new("ANTIGRAVITY_FUTURE_SESSION=future"),
         OsStr::new("AGY_SESSION_ID=agy-1"),
@@ -375,6 +376,7 @@ fn test_caller_env() {
         "CLAUDE_CODE_SESSION_ATTENDED",
         "CLAUDE_CODE_MESSAGING_TOKEN",
         "CLAUDE_CODE_MESSAGING_SOCKET",
+        "ANTIGRAVITY_AGENT",
         "ANTIGRAVITY_CSRF_TOKEN",
         "ANTIGRAVITY_FUTURE_SESSION",
         "AGY_SESSION_ID",
@@ -465,6 +467,7 @@ fn test_create_session_scrubs_relay_and_termd_vars_from_wire() {
     env.set("AI_AGENT", "claude");
     env.set("CLAUDECODE", "1");
     env.set("CLAUDE_CODE_SESSION_ID", "parent-claude-sess");
+    env.set("ANTIGRAVITY_AGENT", "1");
     env.set("ANTIGRAVITY_CSRF_TOKEN", "parent-secret");
     env.set("ANTIGRAVITY_CONVERSATION_ID", "parent-conv");
     env.set("AGY_SESSION_ID", "parent-agy-sess");
@@ -518,6 +521,7 @@ fn test_create_session_scrubs_relay_and_termd_vars_from_wire() {
         "AI_AGENT",
         "CLAUDECODE",
         "CLAUDE_CODE_SESSION_ID",
+        "ANTIGRAVITY_AGENT",
         "ANTIGRAVITY_CSRF_TOKEN",
         "ANTIGRAVITY_CONVERSATION_ID",
         "AGY_SESSION_ID",

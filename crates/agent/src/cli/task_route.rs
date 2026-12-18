@@ -14,7 +14,7 @@ use agent_service::TaskCaller;
 use super::bus::query_bus;
 use super::bus_identity::load_bus_settings;
 use super::remote::canonical_host;
-use super::root::{Ctx, getenv};
+use super::root::{AiSession, Ctx, getenv};
 
 /// RPC timeout for task store calls across the bus.
 const TASK_RPC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -141,9 +141,7 @@ pub(crate) fn call_local_if_store_live(
 pub(crate) fn is_agent_or_ai_caller(ctx: &Ctx) -> bool {
     !ctx.caller_agent().is_empty()
         || !getenv("AGENT_NAME").is_empty()
-        || !getenv("AI_AGENT").is_empty()
-        || !getenv("CLAUDECODE").is_empty()
-        || !getenv("ANTIGRAVITY_AGENT").is_empty()
+        || AiSession::from_current_env().is_some()
 }
 
 /// Label for a person-started AI CLI session with no agent record, derived from
@@ -155,41 +153,11 @@ pub(crate) fn ai_session_label_from_env(
     claudecode: Option<&str>,
     antigravity_agent: Option<&str>,
 ) -> Option<String> {
-    if let Some(v) = ai_agent.map(str::trim).filter(|s| !s.is_empty()) {
-        let tool = v.split('_').next().unwrap_or_default();
-        if tool.to_ascii_lowercase().starts_with("claude") {
-            return Some("claude-session".to_string());
-        }
-        let b = tool.as_bytes();
-        if !b.is_empty()
-            && b.len() <= 24
-            && b[0].is_ascii_alphabetic()
-            && b[1..]
-                .iter()
-                .all(|c| c.is_ascii_alphanumeric() || *c == b'-')
-        {
-            return Some(format!("{tool}-session"));
-        }
-        return Some("ai-session".to_string());
-    }
-    if claudecode.is_some_and(|s| !s.trim().is_empty()) {
-        return Some("claude-session".to_string());
-    }
-    if antigravity_agent.is_some_and(|s| !s.trim().is_empty()) {
-        return Some("agy-session".to_string());
-    }
-    None
+    AiSession::from_env_values(ai_agent, claudecode, antigravity_agent).map(|s| s.label())
 }
 
 fn unrecorded_ai_session_label() -> Option<String> {
-    let ai = getenv("AI_AGENT");
-    let cc = getenv("CLAUDECODE");
-    let agy = getenv("ANTIGRAVITY_AGENT");
-    ai_session_label_from_env(
-        (!ai.is_empty()).then_some(ai.as_str()),
-        (!cc.is_empty()).then_some(cc.as_str()),
-        (!agy.is_empty()).then_some(agy.as_str()),
-    )
+    AiSession::from_current_env().map(|s| s.label())
 }
 
 /// Resolves the claimed actor name for general task operations:

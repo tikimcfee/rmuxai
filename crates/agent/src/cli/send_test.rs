@@ -90,6 +90,53 @@ fn test_env_that_isnt_utf8_is_set() {
     env.set_env("AGENT_NAME", "");
 }
 
+// `Ctx::is_person()` and `send --force` refuse unrecorded AI CLI sessions
+// (`ANTIGRAVITY_AGENT`, `CLAUDECODE`, `AI_AGENT`), including whitespace-only
+// and non-UTF-8 values, even when stdin is a terminal outside any agent pane.
+#[test]
+fn test_is_person_and_send_force_refuse_ai_session_env() {
+    use std::os::unix::ffi::OsStrExt;
+    crate::require_termd!();
+    let mut env = TestEnv::with_termd_private();
+    stand_under(&env, Some(1));
+    env.ctx.attach_terminal = Some(true);
+    env.set_env("AGENT_NAME", "");
+    env.set_env("AI_AGENT", "");
+    env.set_env("CLAUDECODE", "");
+    env.set_env("ANTIGRAVITY_AGENT", "");
+    assert!(
+        env.ctx.is_person(),
+        "baseline outside agent panes with clean env and tty should be a person"
+    );
+
+    for (key, val) in [
+        ("ANTIGRAVITY_AGENT", std::ffi::OsStr::new("1")),
+        ("ANTIGRAVITY_AGENT", std::ffi::OsStr::new("   ")),
+        ("ANTIGRAVITY_AGENT", std::ffi::OsStr::from_bytes(b"\xff")),
+        ("CLAUDECODE", std::ffi::OsStr::new("1")),
+        ("CLAUDECODE", std::ffi::OsStr::new("   ")),
+        ("AI_AGENT", std::ffi::OsStr::new("   ")),
+    ] {
+        env.set_env("AI_AGENT", "");
+        env.set_env("CLAUDECODE", "");
+        env.set_env("ANTIGRAVITY_AGENT", "");
+        env.set_env(key, val);
+        assert!(
+            !env.ctx.is_person(),
+            "is_person() must be false when {key}={val:?}"
+        );
+        let (_, res) = env.run(&["send", "--force", "worker", "forced"]);
+        assert_eq!(
+            format!("{:#}", res.expect_err("send --force must be refused")),
+            "--force needs a person at a terminal; agents answer dialogs through a person (agent respond)",
+            "send --force refusal for {key}={val:?}"
+        );
+    }
+    env.set_env("AI_AGENT", "");
+    env.set_env("CLAUDECODE", "");
+    env.set_env("ANTIGRAVITY_AGENT", "");
+}
+
 // AGENT_NAME is inherited by whatever an agent starts, so a process under
 // one agent's pane can carry another's (friction #48: a background session
 // Claude Code ran under another agent's pane signed its messages with that

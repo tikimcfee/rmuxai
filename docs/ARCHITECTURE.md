@@ -1172,7 +1172,8 @@ conversation view even if Agent View on Start is enabled; `queuedMessages:
 of turn end; and `showFeedbackSurvey: false` prevents agy's feedback survey
 ("How's the CLI experience so far?") from covering the input box (friction
 #44). agy refuses a setting it doesn't know, so the launch fails loudly if a
-release drops a key.
+release drops a key or on `agy < 1.6.0` (which predates `--no-server` and
+`agentViewOnStart`; hosts spawning `agy` require `agy >= 1.6.0`).
 
 agy sorts its workspace folders (the directory it runs in, and each
 `--add-dir`) by path and makes the first its "Command Working Directory",

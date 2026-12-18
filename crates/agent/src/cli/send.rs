@@ -456,12 +456,6 @@ fn resolve_urgency(args: &Args) -> anyhow::Result<String> {
     }
 }
 
-/// An environment variable, "" if unset (Go: os.Getenv): one that isn't UTF-8
-/// is still set.
-fn env(key: &str) -> String {
-    super::root::getenv(key)
-}
-
 #[derive(serde::Serialize)]
 struct SendJsonOut<'a> {
     agent: &'a str,
@@ -661,39 +655,12 @@ pub(crate) fn mark_sender(ctx: &Ctx, sender: &str, message: &str) -> String {
     format!("[from {sender}@{host}] {message}")
 }
 
-/// Whether tool is a usable tool name: the part of AI_AGENT before its first
-/// "_" (e.g. "claude-code" in "claude-code_2-1-310_agent"); Go's regexp
-/// ^[A-Za-z][A-Za-z0-9-]{0,23}$.
-fn ai_tool_name(tool: &str) -> bool {
-    let b = tool.as_bytes();
-    !b.is_empty()
-        && b.len() <= 24
-        && b[0].is_ascii_alphabetic()
-        && b[1..].iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
-}
-
 /// Describes a sender without AGENT_NAME: an AI CLI if its environment says so
-/// (AI_AGENT names the tool; Claude Code sets CLAUDECODE=1; agy sets
-/// ANTIGRAVITY_AGENT=1), else a person.
+/// (`AI_AGENT`, `CLAUDECODE`, or `ANTIGRAVITY_AGENT`), else a person.
 fn unrecorded_sender() -> String {
-    let v = env("AI_AGENT");
-    if !v.is_empty() {
-        let tool = v.split('_').next().unwrap_or_default();
-        if tool.to_lowercase().starts_with("claude") {
-            return "a Claude session".to_string();
-        }
-        if ai_tool_name(tool) {
-            return format!("a {tool} session");
-        }
-        return "an AI session".to_string();
-    }
-    if env("CLAUDECODE") == "1" {
-        return "a Claude session".to_string();
-    }
-    if !env("ANTIGRAVITY_AGENT").trim().is_empty() {
-        return "an agy session".to_string();
-    }
-    "a person".to_string()
+    super::root::AiSession::from_current_env()
+        .map(|s| s.sender_phrase())
+        .unwrap_or_else(|| "a person".to_string())
 }
 
 #[cfg(test)]

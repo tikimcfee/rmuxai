@@ -735,19 +735,24 @@ fn check_process(
         None => return Err("its owner can't be read".to_string()),
     }
     let args = util::proc_args(pid).unwrap_or_default();
-    let one_shot = match cli {
+    let non_session = match cli {
         Some((name, cli_args)) => one_shot(cli_args).map(|w| format!("{name} {w}")),
         // Claude, proven by its registry: a print-mode run is no session to
         // take over either.
         None => args
             .iter()
             .skip(1)
-            .find(|a| matches!(a.as_str(), "-p" | "--print"))
+            .find(|a| {
+                matches!(
+                    a.split_once('=').map_or(a.as_str(), |(k, _)| k),
+                    "-p" | "--print"
+                )
+            })
             .map(|w| format!("claude {w}")),
     };
-    if let Some(cmd) = one_shot {
+    if let Some(cmd) = non_session {
         return Err(format!(
-            "runs a one-shot command ({cmd} ...), not an interactive session"
+            "runs {cmd} ..., not a standalone interactive session"
         ));
     }
     Ok(Checked { args, start })
@@ -922,9 +927,11 @@ const ONE_SHOT_COMMANDS: &[&str] = &[
     "completion",
 ];
 
-/// Says how args (what the CLI was given) make it a one-shot or non-TUI run,
-/// if they do: a print/hub/help/version flag, or a subcommand as its first
-/// word.
+/// Says how args (what the CLI was given) make it a one-shot, daemon,
+/// shared-server, or multi-conversation run rather than a standalone
+/// interactive session: a print/prompt/hub/server/help/version flag (accepting
+/// agy's single-dash long-flag spellings and `--flag=value` forms), or a
+/// non-session subcommand as its first positional word.
 fn one_shot(args: &[String]) -> Option<String> {
     let mut takes_value = false;
     for a in args {
@@ -935,14 +942,32 @@ fn one_shot(args: &[String]) -> Option<String> {
         if a == "--" {
             return None;
         }
-        if matches!(
-            a.as_str(),
-            "-p" | "--print" | "--prompt" | "--hub" | "-h" | "--help" | "-v" | "--version"
-        ) {
-            return Some(a.clone());
-        }
         if a.starts_with('-') {
-            takes_value = !a.contains('=') && VALUE_OPTIONS.contains(&a.as_str());
+            let (flag_name, has_eq) = match a.split_once('=') {
+                Some((name, _)) => (name, true),
+                None => (a.as_str(), false),
+            };
+            // agy accepts Go-style single-dash long flags (`-hub`, `-print`,
+            // `-server`, `-mode`, `-project`, ...); normalize multi-char
+            // `-foo` to `--foo` when checking long option lists.
+            let long_owned =
+                (flag_name.starts_with('-') && !flag_name.starts_with("--") && flag_name.len() > 2)
+                    .then(|| format!("-{flag_name}"));
+            let canonical = long_owned.as_deref().unwrap_or(flag_name);
+            if matches!(
+                canonical,
+                "-p" | "--print"
+                    | "--prompt"
+                    | "--hub"
+                    | "--server"
+                    | "-h"
+                    | "--help"
+                    | "-v"
+                    | "--version"
+            ) {
+                return Some(a.clone());
+            }
+            takes_value = !has_eq && VALUE_OPTIONS.contains(&canonical);
             continue;
         }
         // The first word that isn't an option: a subcommand, or a prompt.
@@ -1074,6 +1099,7 @@ mod tests {
             ("--add-dir /a/agents/x --model m", None),
             ("--model changelog", None),
             ("--no-server --mode plan --project changelog", None),
+            ("-no-server -mode plan -project changelog", None),
             ("--no-server -i fix the build", None),
             ("fix the build", None),
             ("--dangerously-skip-permissions", None),
@@ -1082,13 +1108,23 @@ mod tests {
             ("--model m models", Some("models")),
             ("-p hello", Some("-p")),
             ("--print", Some("--print")),
+            ("-print hello", Some("-print")),
             ("--prompt hello", Some("--prompt")),
+            ("-prompt hello", Some("-prompt")),
+            ("--prompt=hello", Some("--prompt=hello")),
             ("--hub", Some("--hub")),
+            ("-hub", Some("-hub")),
             ("--hub-port 4400 --hub", Some("--hub")),
+            ("-hub-port 4400 -hub", Some("-hub")),
+            ("--server", Some("--server")),
+            ("-server", Some("-server")),
             ("--version", Some("--version")),
+            ("-version", Some("-version")),
+            ("-help", Some("-help")),
             ("mcp list", Some("mcp")),
             ("server run", Some("server")),
             ("--add-dir /x server start", Some("server")),
+            ("-mode plan server run", Some("server")),
             ("agentview --needs-you", Some("agentview")),
             ("acp --stdio", Some("acp")),
             ("conversations list", Some("conversations")),

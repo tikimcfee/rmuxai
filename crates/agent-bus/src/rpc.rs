@@ -321,7 +321,7 @@ fn sender_tag(who: &str) -> Option<(String, &str)> {
 }
 
 /// A tool's name as a `[from a <tool> session on host]` tag carries it
-/// (`send`'s `ai_tool_name`: `^[A-Za-z][A-Za-z0-9-]{0,23}$`).
+/// (`root`'s `is_ai_tool_name`: `^[A-Za-z][A-Za-z0-9-]{0,23}$`).
 fn is_tool_name(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty()

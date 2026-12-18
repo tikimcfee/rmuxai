@@ -1383,10 +1383,103 @@ impl Ctx {
             && self.cfg.get().is_some()
             && self.caller_walk() == Walk::Silent
             && getenv("AGENT_NAME").is_empty()
-            && getenv("AI_AGENT").is_empty()
-            && getenv("CLAUDECODE").is_empty()
-            && getenv("ANTIGRAVITY_AGENT").is_empty()
+            && AiSession::from_current_env().is_none()
     }
+}
+
+/// Unrecorded AI CLI session kind derived from `AI_AGENT`, `CLAUDECODE`, and
+/// `ANTIGRAVITY_AGENT`.
+///
+/// Any non-empty raw value (including whitespace or lossily decoded non-UTF-8
+/// bytes) counts as set so every identity boundary (`Ctx::is_person`,
+/// `is_agent_or_ai_caller`, `unrecorded_sender`, `caller_actor`, and
+/// `control.sock` peer caller resolution) agrees and never falls open to
+/// "person".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AiSession {
+    /// Claude Code (`CLAUDECODE` or `AI_AGENT=claude...`).
+    Claude,
+    /// Antigravity CLI (`ANTIGRAVITY_AGENT`).
+    Agy,
+    /// Another validated tool from `AI_AGENT` (`^[A-Za-z][A-Za-z0-9-]{0,23}$`).
+    Named(String),
+    /// `AI_AGENT` set to a non-empty value without a valid tool token.
+    Generic,
+}
+
+impl AiSession {
+    /// Classifies an unrecorded AI CLI session from raw environment values.
+    /// Precedence: `AI_AGENT` > `CLAUDECODE` > `ANTIGRAVITY_AGENT`.
+    pub(crate) fn from_env_values(
+        ai_agent: Option<&str>,
+        claudecode: Option<&str>,
+        antigravity_agent: Option<&str>,
+    ) -> Option<Self> {
+        if let Some(raw) = ai_agent.filter(|s| !s.is_empty()) {
+            let tool = raw.trim().split('_').next().unwrap_or_default();
+            if tool.to_ascii_lowercase().starts_with("claude") {
+                return Some(Self::Claude);
+            }
+            if is_ai_tool_name(tool) {
+                return Some(Self::Named(tool.to_string()));
+            }
+            return Some(Self::Generic);
+        }
+        if claudecode.is_some_and(|s| !s.is_empty()) {
+            return Some(Self::Claude);
+        }
+        if antigravity_agent.is_some_and(|s| !s.is_empty()) {
+            return Some(Self::Agy);
+        }
+        None
+    }
+
+    /// Classifies the current process's environment.
+    pub(crate) fn from_current_env() -> Option<Self> {
+        let ai = getenv("AI_AGENT");
+        let cc = getenv("CLAUDECODE");
+        let agy = getenv("ANTIGRAVITY_AGENT");
+        Self::from_env_values(
+            (!ai.is_empty()).then_some(ai.as_str()),
+            (!cc.is_empty()).then_some(cc.as_str()),
+            (!agy.is_empty()).then_some(agy.as_str()),
+        )
+    }
+
+    /// Valid agent-name token for task attribution and `control.sock` peer
+    /// caller identity (`claude-session`, `agy-session`, `<tool>-session`,
+    /// `ai-session`).
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::Claude => "claude-session".to_string(),
+            Self::Agy => "agy-session".to_string(),
+            Self::Named(tool) => format!("{tool}-session"),
+            Self::Generic => "ai-session".to_string(),
+        }
+    }
+
+    /// Prose phrase used in `[from <phrase> on <host>]` message tags.
+    pub(crate) fn sender_phrase(&self) -> String {
+        match self {
+            Self::Claude => "a Claude session".to_string(),
+            Self::Agy => "an agy session".to_string(),
+            Self::Named(tool) => format!("a {tool} session"),
+            Self::Generic => "an AI session".to_string(),
+        }
+    }
+}
+
+/// Whether `tool` is a usable tool name: the part of `AI_AGENT` before its
+/// first `_` (e.g. `"claude-code"` in `"claude-code_2-1-310_agent"`), matching
+/// Go's `^[A-Za-z][A-Za-z0-9-]{0,23}$`.
+fn is_ai_tool_name(tool: &str) -> bool {
+    let b = tool.as_bytes();
+    !b.is_empty()
+        && b.len() <= 24
+        && b[0].is_ascii_alphabetic()
+        && b[1..]
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || *c == b'-')
 }
 
 /// Best-effort `ChangedEvent` publish directly on an already-connected bus

@@ -46,7 +46,9 @@ pub use procargs_other::{proc_args, proc_args_state};
 #[cfg(target_os = "macos")]
 pub use procinfo::{proc_args, proc_args_state};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use procinfo::{proc_cwd, proc_env, proc_exe, proc_open_files, proc_stat, proc_uids};
+pub use procinfo::{
+    proc_cwd, proc_env, proc_environ, proc_exe, proc_open_files, proc_stat, proc_uids,
+};
 pub use proctree::{ProcTree, parse_proc_tree, read_proc_tree};
 pub use shell::{shell_join, shell_quote, split_shell_words};
 pub use suggest::{or_list, similar};

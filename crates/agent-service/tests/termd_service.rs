@@ -342,6 +342,7 @@ fn test_spawn_and_resume_scrub_tool_namespace_env_from_caller() {
     srv.env()
         .set("CLAUDE_CODE_MESSAGING_SOCKET", "/tmp/stale-msg.sock");
     srv.env().set("CLAUDE_CODE_CHILD_SESSION", "1");
+    srv.env().set("ANTIGRAVITY_AGENT", "1");
     srv.env().set("ANTIGRAVITY_CSRF_TOKEN", "stale-csrf");
     srv.env().set("ANTIGRAVITY_FUTURE_VAR", "stale-future");
     srv.env().set("AGY_SESSION_ID", "stale-agy-sess");
@@ -411,6 +412,7 @@ fn test_spawn_and_resume_scrub_tool_namespace_env_from_caller() {
             "CLAUDE_CODE_MESSAGING_TOKEN",
             "CLAUDE_CODE_MESSAGING_SOCKET",
             "CLAUDE_CODE_CHILD_SESSION",
+            "ANTIGRAVITY_AGENT",
             "ANTIGRAVITY_CSRF_TOKEN",
             "ANTIGRAVITY_FUTURE_VAR",
             "AGY_SESSION_ID",
