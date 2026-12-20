@@ -728,6 +728,12 @@ pub struct FleetAgent {
         deserialize_with = "null_default",
         skip_serializing_if = "String::is_empty"
     )]
+    pub oldest_held_from: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub session_id: String,
     #[serde(
         default,
@@ -843,6 +849,7 @@ impl Default for FleetAgent {
             ended_at: Time::default(),
             held: 0,
             oldest_held: Time::default(),
+            oldest_held_from: String::new(),
             session_id: String::new(),
             session_name: String::new(),
             transcript: String::new(),

@@ -203,7 +203,7 @@ impl<'a> AgentIndex<'a> {
             live_targets: HashMap::new(),
         };
         for h in hosts {
-            if !h.reachable {
+            if !h.reachable || !h.error.is_empty() {
                 continue;
             }
             let h_low = h.host.to_ascii_lowercase();
@@ -262,7 +262,9 @@ impl<'a> AgentIndex<'a> {
 
 fn task_alert_recipient(item: &TaskItem, idx: &AgentIndex<'_>) -> Option<String> {
     // Prefer the lead who assigned the task (when distinct from the owner),
-    // then creator if it is a live agent, then the owner itself if live.
+    // then creator (when distinct from the owner), then the owner's live
+    // spawner parent, and finally the live owner itself as a self check-in
+    // on owner-only tasks.
     if !item.assigned_by.is_empty()
         && !item.assigned_by.eq_ignore_ascii_case(&item.owner)
         && let Some(r) = idx.resolve_live_recipient(&item.assigned_by, &item.claim_host)
@@ -272,6 +274,15 @@ fn task_alert_recipient(item: &TaskItem, idx: &AgentIndex<'_>) -> Option<String>
     if !item.created_by.is_empty()
         && !item.created_by.eq_ignore_ascii_case(&item.owner)
         && let Some(r) = idx.resolve_live_recipient(&item.created_by, &item.claim_host)
+    {
+        return Some(r);
+    }
+    if !item.claim_host.is_empty()
+        && !item.claim_agent.is_empty()
+        && let Some(owner_agent) = idx.get(&item.claim_host, &item.claim_agent)
+        && !owner_agent.spawned_by.is_empty()
+        && let Some(r) = idx.resolve_live_recipient(&owner_agent.spawned_by, &item.claim_host)
+        && !r.eq_ignore_ascii_case(&item.owner)
     {
         return Some(r);
     }
@@ -295,12 +306,22 @@ fn collect_agent_stalls(
         {
             let ts = a.oldest_held.0.timestamp();
             let age_s = format_duration_short(age);
-            let recipient = idx.resolve_live_recipient(&a.spawned_by, host);
+            // Notify the waiting sender of the oldest held message first (covers
+            // person-started agents on other hosts whose `spawned_by` is empty),
+            // falling back to the agent's live spawner.
+            let recipient = idx
+                .resolve_live_recipient(&a.oldest_held_from, host)
+                .or_else(|| idx.resolve_live_recipient(&a.spawned_by, host));
+            let from_part = if a.oldest_held_from.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" from {}", a.oldest_held_from.trim())
+            };
             out.push(ReconcileFinding {
                 key: format!("idle_held:{}:{}:{ts}", host.to_ascii_lowercase(), a.name),
                 kind: ReconcileKind::IdleHeld,
                 summary: format!(
-                    "stuck delivery: {}@{host} is idle with {} held message(s) (oldest {age_s}; check `agent status {}@{host} -v`)",
+                    "stuck delivery: {}@{host} is idle with {} held message(s) (oldest {age_s}{from_part}; check `agent status {}@{host} -v`)",
                     a.name, a.held, a.name
                 ),
                 recipient,
@@ -316,7 +337,13 @@ fn collect_agent_stalls(
         {
             let ts = a.since.0.timestamp();
             let age_s = format_duration_short(age);
-            let recipient = idx.resolve_live_recipient(&a.spawned_by, host);
+            // Notify the live spawner first; if person-started with a waiting
+            // sender's held message, notify that sender.
+            let recipient = idx.resolve_live_recipient(&a.spawned_by, host).or_else(|| {
+                (a.held > 0)
+                    .then(|| idx.resolve_live_recipient(&a.oldest_held_from, host))
+                    .flatten()
+            });
             let detail_part = if a.detail.trim().is_empty() {
                 String::new()
             } else {
@@ -397,24 +424,32 @@ pub fn reconcile_plan(
             }
         }
 
-        // 1b. Non-renewing total check-in threshold (`--budget`).
+        // 1b. Non-renewing total check-in threshold (`--budget`):
+        // tier 1 at 1x budget, and one final tier-2 check-in at 2x budget.
         if item.budget_secs > 0
             && let Some(elapsed) = elapsed_secs(&item.claimed_at, &now)
             && elapsed >= item.budget_secs as u64
         {
+            let budget_u = item.budget_secs as u64;
+            let tier = if elapsed >= budget_u.saturating_mul(2) {
+                2
+            } else {
+                1
+            };
             let elapsed_s = format_duration_short(elapsed);
-            let budget_s = format_duration_short(item.budget_secs as u64);
+            let budget_s = format_duration_short(budget_u);
+            let label = if tier == 2 { "2x check-in" } else { "check-in" };
             let recipient = task_alert_recipient(item, &idx);
             findings.push(ReconcileFinding {
                 key: format!(
-                    "budget:{}:{}:{}",
+                    "budget:{}:{}:{}:t{tier}",
                     item.id,
                     item.claimed_at.0.timestamp(),
                     item.budget_secs
                 ),
                 kind: ReconcileKind::OverBudget,
                 summary: format!(
-                    "check-in: {short_id} ({}) has been active {elapsed_s} (check-in at {budget_s}; {} check(s), owner {}). Adjust with `agent task update {short_id} --budget <dur>` or wrap up.",
+                    "{label}: {short_id} ({}) has been active {elapsed_s} (check-in at {budget_s}; {} check(s), owner {}). Adjust with `agent task update {short_id} --budget <dur>` or wrap up.",
                     item.title,
                     item.check_runs.max(0),
                     item.owner
@@ -426,9 +461,15 @@ pub fn reconcile_plan(
             });
         }
 
-        // 1c. Stale silence window (suppressed if owner is already flagged dead).
+        // 1c. Stale silence window (suppressed if owner is already flagged dead
+        // or is actively `processing` — ordinary editing/commits without task updates).
+        let owner_is_processing = !item.claim_host.is_empty()
+            && !item.claim_agent.is_empty()
+            && idx
+                .get(&item.claim_host, &item.claim_agent)
+                .is_some_and(|a| a.live && a.status == "processing");
         let stale_secs = cfg.tasks.stale_secs_for(item.budget_secs);
-        if !owner_is_dead && stale_secs > 0 {
+        if !owner_is_dead && !owner_is_processing && stale_secs > 0 {
             let ev = if !item.last_evidence_at.is_zero() {
                 &item.last_evidence_at
             } else {
@@ -456,9 +497,9 @@ pub fn reconcile_plan(
         }
     }
 
-    // 2. Fleet-level silent stall predicates across all reachable hosts.
+    // 2. Fleet-level silent stall predicates across all reachable, error-free hosts.
     for h in hosts {
-        if !h.reachable {
+        if !h.reachable || !h.error.is_empty() {
             continue;
         }
         collect_agent_stalls(&h.host, &h.agents, &now, cfg, &idx, &mut findings);
@@ -587,6 +628,13 @@ mod tests {
         assert_eq!(p2.findings.len(), 1);
         assert!(p2.new_alerts.is_empty());
 
+        // Crossing 2x budget triggers one final tier-2 check-in alert.
+        let at_2x = t(20_000 + 7_300);
+        let p2x = reconcile_plan(&[item.clone()], &hosts, &p1.active_keys, at_2x, &cfg);
+        assert_eq!(p2x.new_alerts.len(), 1);
+        assert_eq!(p2x.new_alerts[0].key, "budget:hub-t1:12700:7200:t2");
+        assert!(p2x.new_alerts[0].summary.starts_with("2x check-in:"));
+
         // Raising budget to 4h clears the finding; crossing 4h later re-arms with a new key.
         item.budget_secs = 14_400;
         let p3 = reconcile_plan(&[item.clone()], &hosts, &p1.active_keys, now, &cfg);
@@ -597,28 +645,44 @@ mod tests {
         item.last_evidence_at = t(20_000 + 7_950);
         let p4 = reconcile_plan(&[item], &hosts, &p1.active_keys, later, &cfg);
         assert_eq!(p4.new_alerts.len(), 1);
-        assert_eq!(p4.new_alerts[0].key, "budget:hub-t1:12700:14400");
+        assert_eq!(p4.new_alerts[0].key, "budget:hub-t1:12700:14400:t1");
     }
 
     #[test]
-    fn stale_resets_on_new_evidence_and_is_suppressed_by_dead_owner() {
+    fn stale_is_suppressed_while_processing_and_dead_owner_skips_error_host() {
         let now = t(20_000);
         let mut item = active_task("hub-t2", "worker", "hub", 20_000 - 2400, 7200);
-        let hosts_alive = vec![host(
+        let cfg = ReconcileConfig::default();
+
+        // Actively processing builder must NOT fire StaleTask even 40m since last task note.
+        let hosts_busy = vec![host(
+            "hub",
+            true,
+            vec![
+                live_agent("lead", "idle"),
+                live_agent("worker", "processing"),
+            ],
+        )];
+        let p_busy = reconcile_plan(&[item.clone()], &hosts_busy, &BTreeSet::new(), now, &cfg);
+        assert!(
+            p_busy.findings.is_empty(),
+            "processing builder must not be flagged stale: {:?}",
+            p_busy.findings
+        );
+
+        // Once idle past the 30m stale cap without evidence, StaleTask fires.
+        let hosts_idle = vec![host(
             "hub",
             true,
             vec![live_agent("lead", "idle"), live_agent("worker", "idle")],
         )];
-        let cfg = ReconcileConfig::default();
-
-        // 40m since last_evidence_at (> 30m default stale cap for 2h budget).
-        let p1 = reconcile_plan(&[item.clone()], &hosts_alive, &BTreeSet::new(), now, &cfg);
+        let p1 = reconcile_plan(&[item.clone()], &hosts_idle, &BTreeSet::new(), now, &cfg);
         assert_eq!(p1.findings.len(), 1);
         assert_eq!(p1.findings[0].kind, ReconcileKind::StaleTask);
 
         // Fresh evidence clears stale.
         item.last_evidence_at = t(20_000 - 300);
-        let p2 = reconcile_plan(&[item.clone()], &hosts_alive, &p1.active_keys, now, &cfg);
+        let p2 = reconcile_plan(&[item.clone()], &hosts_idle, &p1.active_keys, now, &cfg);
         assert!(p2.findings.is_empty());
 
         // Ended worker on reachable host fires DeadOwner (and suppresses redundant StaleTask).
@@ -632,23 +696,35 @@ mod tests {
         assert_eq!(p3.findings.len(), 1);
         assert_eq!(p3.findings[0].kind, ReconcileKind::DeadOwner);
 
-        // Unreachable host must NOT falsely flag DeadOwner.
+        // Unreachable host OR reachable host carrying a partial-read error must NOT falsely flag DeadOwner.
         let hosts_down = vec![host("hub", false, vec![])];
-        let p4 = reconcile_plan(&[item], &hosts_down, &BTreeSet::new(), now, &cfg);
+        let p4 = reconcile_plan(&[item.clone()], &hosts_down, &BTreeSet::new(), now, &cfg);
         assert!(
             p4.findings
+                .iter()
+                .all(|f| f.kind != ReconcileKind::DeadOwner)
+        );
+
+        let mut partial = host("hub", true, vec![]);
+        partial.error = "partial snapshot read".to_string();
+        let p5 = reconcile_plan(&[item], &[partial], &BTreeSet::new(), now, &cfg);
+        assert!(
+            p5.findings
                 .iter()
                 .all(|f| f.kind != ReconcileKind::DeadOwner)
         );
     }
 
     #[test]
-    fn detects_idle_held_wedge_and_aged_waiting_dialog() {
+    fn detects_idle_held_wedge_notifies_waiting_sender_even_for_person_started_agent() {
         let now = t(30_000);
+        // Person-started agent on m2 (spawned_by = "") with a held message from caller@hub:
+        // alert must reach caller@hub, NOT be dropped!
         let mut wedged = live_agent("general-m2", "idle");
         wedged.held = 1;
         wedged.oldest_held = t(30_000 - 180); // 3m >= 2m
-        wedged.spawned_by = "lead@hub".to_string();
+        wedged.oldest_held_from = "caller@hub".to_string();
+        wedged.spawned_by = String::new();
 
         let mut waiting = live_agent("helper", "waiting");
         waiting.since = t(30_000 - 360); // 6m >= 5m
@@ -656,17 +732,33 @@ mod tests {
         waiting.spawned_by = "lead".to_string();
 
         let hosts = vec![
-            host("hub", true, vec![live_agent("lead", "idle"), waiting]),
+            host(
+                "hub",
+                true,
+                vec![
+                    live_agent("lead", "idle"),
+                    live_agent("caller", "idle"),
+                    waiting,
+                ],
+            ),
             host("m2", true, vec![wedged]),
         ];
         let cfg = ReconcileConfig::default();
         let plan = reconcile_plan(&[], &hosts, &BTreeSet::new(), now, &cfg);
         assert_eq!(plan.findings.len(), 2);
-        let kinds: BTreeSet<&str> = plan.findings.iter().map(|f| f.kind.as_str()).collect();
-        assert!(kinds.contains("idle_held"));
-        assert!(kinds.contains("waiting_dialog"));
-        for f in &plan.findings {
-            assert_eq!(f.recipient.as_deref(), Some("lead@hub"));
-        }
+        let idle_held = plan
+            .findings
+            .iter()
+            .find(|f| f.kind == ReconcileKind::IdleHeld)
+            .unwrap();
+        assert_eq!(idle_held.recipient.as_deref(), Some("caller@hub"));
+        assert!(idle_held.summary.contains("from caller@hub"));
+
+        let waiting_f = plan
+            .findings
+            .iter()
+            .find(|f| f.kind == ReconcileKind::WaitingDialog)
+            .unwrap();
+        assert_eq!(waiting_f.recipient.as_deref(), Some("lead@hub"));
     }
 }

@@ -2746,6 +2746,7 @@ fn clean_fleet_agent(a: &mut agent_wire::FleetAgent) {
         ended_at,
         held,
         oldest_held,
+        oldest_held_from,
         session_id,
         session_name,
         transcript,
@@ -2785,6 +2786,7 @@ fn clean_fleet_agent(a: &mut agent_wire::FleetAgent) {
     assert_clean_scalar(ended_at);
     assert_clean_scalar(held);
     assert_clean_scalar(oldest_held);
+    sanitize_terminal_in_place(oldest_held_from);
     sanitize_terminal_in_place(session_id);
     sanitize_terminal_in_place(session_name);
     sanitize_terminal_in_place(transcript);
@@ -3736,6 +3738,7 @@ mod tests {
                 ended_at: now,
                 held: 1,
                 oldest_held: now,
+                oldest_held_from: dirty("sender@hub"),
                 session_id: dirty("sid"),
                 session_name: dirty("sname"),
                 transcript: dirty("/t.jsonl"),

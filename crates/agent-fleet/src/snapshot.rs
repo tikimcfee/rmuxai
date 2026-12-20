@@ -567,6 +567,10 @@ fn build_live_fleet_agent(
         .first()
         .map(|m| bus_time(&m.created_at))
         .unwrap_or_default();
+    let oldest_held_from = pending
+        .first()
+        .map(|m| m.sender_id.clone())
+        .unwrap_or_default();
 
     let session_id = service.last_session_id(&a.name);
     let transcript = store
@@ -613,6 +617,7 @@ fn build_live_fleet_agent(
         ended_at: Time::zero(),
         held,
         oldest_held,
+        oldest_held_from,
         session_id,
         session_name,
         transcript,

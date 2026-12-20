@@ -1,7 +1,9 @@
 Reconcile checks active tasks and live fleet state against five deterministic
-predicates — check-in threshold (--budget), stale silence window, dead/missing
-owner, idle agent with held messages, and aged waiting prompt — and on the task
-store host delivers any new one-shot alerts to live agent leads/parents while
+predicates — check-in threshold (--budget, at 1x and 2x), stale silence window
+(suppressed while the claimant is actively processing), dead/missing owner,
+idle agent with held messages, and aged waiting prompt — and on the task store
+host delivers new one-shot alerts to the waiting sender or live lead/parent
+(or the live owner itself as a self check-in on owner-only tasks) while
 auto-clearing resolved alert keys.
 
 Pass `--dry-run` to inspect findings from any host without sending alerts or
