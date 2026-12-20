@@ -2497,6 +2497,7 @@ impl StopEscalationTermd {
                 base_env: BTreeMap::new(),
                 req_env,
                 argv: None,
+                label: None,
             })),
             recreated_from_spec: Mutex::new(None),
         }

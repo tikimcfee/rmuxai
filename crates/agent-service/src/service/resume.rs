@@ -92,6 +92,7 @@ pub(crate) const KEPT_ON_RESUME: &[&str] = &[
     STATE_KEY_ROLE,
     STATE_KEY_LAUNCH_SPEC,
     STATE_KEY_RESTART_GEN,
+    super::STATE_KEY_TERM_LABEL,
 ];
 
 impl AgentService {

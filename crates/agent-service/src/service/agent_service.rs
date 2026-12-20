@@ -1153,8 +1153,7 @@ impl AgentService {
             }
             self.publish_changed_id(agent_bus::CHANGED_STATE, &opts.name);
         }
-        if internal.replacing.is_none()
-            && !opts.name.is_empty()
+        if !opts.name.is_empty()
             && !opts
                 .state
                 .iter()
