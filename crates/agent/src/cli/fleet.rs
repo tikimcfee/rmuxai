@@ -120,7 +120,54 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     if args.report {
         return ctx.write_out(&fleet::render_report(&view));
     }
-    ctx.write_out(&fleet::render(&view))
+    let mut rendered = fleet::render(&view);
+    if args.host.is_empty() {
+        let active_tasks = load_local_active_tasks(ctx);
+        let plan = agent_fleet::reconcile::reconcile_plan(
+            &active_tasks,
+            &view.hosts,
+            &std::collections::BTreeSet::new(),
+            view.at,
+            &agent_fleet::reconcile::ReconcileConfig {
+                tasks: ctx.cfg().tasks.clone(),
+                ..Default::default()
+            },
+        );
+        if !plan.findings.is_empty() {
+            rendered.push_str("\nreconcile:\n");
+            for f in &plan.findings {
+                rendered.push_str(&format!(
+                    "  [{}] {}\n",
+                    f.kind.as_str(),
+                    super::task_route::clean_line(&f.summary)
+                ));
+            }
+        }
+    }
+    ctx.write_out(&rendered)
+}
+
+/// Best-effort local read of active tasks on a task-store host for `agent fleet`
+/// reconcile surfacing (never touches the network or fails `agent fleet`).
+fn load_local_active_tasks(ctx: &Ctx) -> Vec<agent_bus::TaskItem> {
+    if !super::task_route::local_holds_task_store(ctx) {
+        return Vec::new();
+    }
+    let Ok(svc) = ctx.service() else {
+        return Vec::new();
+    };
+    let host = super::task_route::local_verified_host(ctx);
+    let caller = agent_service::TaskCaller::local(&host, "fleet", None);
+    match svc.tasks(
+        &caller,
+        agent_bus::TaskRequest::new(agent_bus::TaskAction::List(agent_bus::TaskListRequest {
+            state: Some(agent_bus::TaskState::Active),
+            ..Default::default()
+        })),
+    ) {
+        Ok(agent_bus::TaskReply::Items(items)) => items,
+        _ => Vec::new(),
+    }
 }
 
 #[derive(Serialize)]
@@ -182,7 +229,7 @@ fn write_flat_jsonl(ctx: &Ctx, view: &FleetView) -> anyhow::Result<()> {
 
 /// This host and every trusted peer, each peer asked through the bus. With no
 /// bus running, this host alone, said in a hint.
-fn gather_view(ctx: &Ctx, report: bool) -> anyhow::Result<FleetView> {
+pub(crate) fn gather_view(ctx: &Ctx, report: bool) -> anyhow::Result<FleetView> {
     let local = local_host(ctx.service()?, report)?;
     let opts = fleet::Options {
         report,

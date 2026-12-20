@@ -49,6 +49,8 @@ mod bus_dir_watch;
 mod bus_identity;
 // bus run's watch on the termd socket dir: a namespace starting or stopping publishes changed{agents}.
 pub mod bus_installs;
+// bus run's model-free task & fleet reconciler (runs only while serving tasks).
+pub mod bus_reconcile;
 mod bus_termd_ns;
 // bus run's event-driven practice store sync watcher (runs on leaf hosts).
 pub mod bus_practice;

@@ -184,7 +184,10 @@ pub(crate) const TASK_ITEMS_SCHEMA: &str = r#"
 		error_signature     TEXT NOT NULL DEFAULT '',
 		origin_host         TEXT NOT NULL DEFAULT '',
 		check_rev           TEXT NOT NULL DEFAULT '',
-		landed_rev          TEXT NOT NULL DEFAULT ''
+		landed_rev          TEXT NOT NULL DEFAULT '',
+		budget_secs         INTEGER NOT NULL DEFAULT 0,
+		last_evidence_at    TEXT NOT NULL DEFAULT '',
+		check_runs          INTEGER NOT NULL DEFAULT 0
 	);
 	CREATE INDEX IF NOT EXISTS idx_task_items_state   ON task_items(state);
 	CREATE INDEX IF NOT EXISTS idx_task_items_claim   ON task_items(claim_host, claim_agent);
@@ -268,6 +271,17 @@ pub(crate) const TASK_ITEMS_SCHEMA: &str = r#"
 
 	INSERT OR IGNORE INTO task_meta (key, value) VALUES ('schema_version', '3');
 "#;
+
+/// Additive columns added to `task_items` after schema v3 shipped (auto-migrated
+/// via `add_column` on open, matching `JOBS_ADDED_COLUMNS` / `DREAMS_ADDED_COLUMNS`).
+pub(crate) const TASK_ITEMS_ADDED_COLUMNS: &[(&str, &str, &str)] = &[
+    ("task_items", "budget_secs", "INTEGER NOT NULL DEFAULT 0"),
+    ("task_items", "last_evidence_at", "TEXT NOT NULL DEFAULT ''"),
+    ("task_items", "check_runs", "INTEGER NOT NULL DEFAULT 0"),
+];
+
+/// `task_meta` key prefix for persisted hub reconciler alert dedupe entries.
+const RECONCILE_ALERT_KEY_PREFIX: &str = "reconcile_alert:";
 
 /// Shortens a revision for display (12 characters, as elsewhere in the store).
 fn short12(rev: &str) -> String {
@@ -363,6 +377,12 @@ pub struct TaskItemRow {
     pub origin_host: String,
     pub check_rev: String,
     pub landed_rev: String,
+    /// Optional check-in threshold in seconds from `claimed_at` (`0` = unset).
+    pub budget_secs: i64,
+    /// Last timestamp when evidence arrived on this task (claim, ref, check, note, budget).
+    pub last_evidence_at: Time,
+    /// Count of recorded check runs (`agent run --task` / `agent task check`).
+    pub check_runs: i64,
     /// Links naming this item, either end (`task_links`, schema v3).
     pub links: Vec<TaskLinkRow>,
 }
@@ -503,6 +523,8 @@ pub struct NewTaskItem {
     pub claim: bool,
     /// Reports this task resolves (`--resolves`, schema v3).
     pub resolves: Vec<String>,
+    /// Optional check-in threshold in seconds (`0` = unset).
+    pub budget_secs: i64,
 }
 
 /// Input for attaching a verified revision ref inside an update transaction.
@@ -680,7 +702,7 @@ impl TaskMutateContext<'_> {
     }
 }
 
-const TASK_ITEM_COLUMNS: &str = "id, title, body, state, prev_state, blocked_reason, parent_id, source, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, kind, resolution, outcome, error_signature, origin_host, check_rev, landed_rev";
+const TASK_ITEM_COLUMNS: &str = "id, title, body, state, prev_state, blocked_reason, parent_id, source, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, kind, resolution, outcome, error_signature, origin_host, check_rev, landed_rev, budget_secs, last_evidence_at, check_runs";
 
 const TASK_REF_COLUMNS: &str = "id, item_id, source, line, revision, subject, verified_on, verified_at, published, source_url, is_head";
 
@@ -742,6 +764,9 @@ fn scan_task_item(row: &Row<'_>) -> rusqlite::Result<TaskItemRow> {
         origin_host: text(row, 24)?,
         check_rev: text(row, 25)?,
         landed_rev: text(row, 26)?,
+        budget_secs: int(row, 27)?,
+        last_evidence_at: opt_time(&text(row, 28)?),
+        check_runs: int(row, 29)?,
         links: Vec::new(),
     })
 }
@@ -2006,8 +2031,8 @@ impl Store {
                     id, title, body, state, prev_state, blocked_reason,
                     parent_id, source, target_hosts, owner, claim_host, claim_agent, assigned_by,
                     claimed_at, priority, created_by, created_at, updated_at, closed_at, version,
-                    kind, error_signature, origin_host
-                ) VALUES (?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 1, ?, ?, ?)",
+                    kind, error_signature, origin_host, budget_secs, last_evidence_at
+                ) VALUES (?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 1, ?, ?, ?, ?, ?)",
                 params![
                     id,
                     new.title,
@@ -2028,6 +2053,8 @@ impl Store {
                     if new.kind.is_empty() { "task" } else { new.kind.as_str() },
                     new.error_signature,
                     new.origin_host,
+                    new.budget_secs.max(0),
+                    claimed_at,
                 ],
             )
             .with_context(|| format!("creating task {id}"))?;
@@ -2075,6 +2102,30 @@ impl Store {
         expected_version: Option<i64>,
         author: &str,
     ) -> Result<TaskItemRow> {
+        self.claim_task_item_with_budget(
+            id,
+            owner,
+            claim_host,
+            claim_agent,
+            assigned_by,
+            expected_version,
+            None,
+            author,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_task_item_with_budget(
+        &self,
+        id: &str,
+        owner: &str,
+        claim_host: &str,
+        claim_agent: &str,
+        assigned_by: &str,
+        expected_version: Option<i64>,
+        budget_secs: Option<i64>,
+        author: &str,
+    ) -> Result<TaskItemRow> {
         self.in_write_tx(|tx| {
             check_schema_version_tx(tx)?;
             let item = require_item_tx(tx, id)?;
@@ -2109,13 +2160,18 @@ impl Store {
             } else {
                 item.assigned_by.as_str()
             };
+            let effective_budget = match budget_secs {
+                Some(b) => b.max(0),
+                None => item.budget_secs.max(0),
+            };
             let now = Time::now();
             let now_str = time_nanos(&now);
             let n = tx
                 .execute(
                     "UPDATE task_items
                      SET state = 'active', owner = ?, claim_host = ?, claim_agent = ?,
-                         assigned_by = ?, claimed_at = ?, updated_at = ?, version = version + 1
+                         assigned_by = ?, claimed_at = ?, updated_at = ?,
+                         budget_secs = ?, last_evidence_at = ?, version = version + 1
                      WHERE id = ? AND state = 'open' AND (owner = '' OR owner = ?) AND version = ?",
                     params![
                         owner,
@@ -2123,6 +2179,8 @@ impl Store {
                         claim_agent,
                         effective_assigned_by,
                         now_str,
+                        now_str,
+                        effective_budget,
                         now_str,
                         id,
                         owner,
@@ -2218,8 +2276,14 @@ impl Store {
             {
                 return Err(conflict_error(tx, &item, v).into());
             }
-            add_note_tx(tx, &item.id, note, Time::now())?;
-            Ok(item)
+            let now = Time::now();
+            add_note_tx(tx, &item.id, note, now)?;
+            tx.execute(
+                "UPDATE task_items SET last_evidence_at = ? WHERE id = ?",
+                params![time_nanos(&now), item.id],
+            )
+            .with_context(|| format!("updating last_evidence_at on {}", item.id))?;
+            require_item_tx(tx, &item.id)
         })
     }
 
@@ -2287,6 +2351,7 @@ impl Store {
                          claimed_at = ?, priority = ?, updated_at = ?, closed_at = ?,
                          kind = ?, resolution = ?, outcome = ?, error_signature = ?,
                          origin_host = ?, check_rev = ?, landed_rev = ?,
+                         budget_secs = ?, last_evidence_at = ?, check_runs = ?,
                          version = version + 1
                      WHERE id = ? AND version = ?",
                     params![
@@ -2317,6 +2382,9 @@ impl Store {
                         item.origin_host,
                         item.check_rev,
                         item.landed_rev,
+                        item.budget_secs.max(0),
+                        time_or_empty(&item.last_evidence_at),
+                        item.check_runs.max(0),
                         id,
                         old_version,
                     ],
@@ -2861,8 +2929,8 @@ impl Store {
                     .unwrap_or(input.revision.as_str());
                 let n = tx
                     .execute(
-                        "UPDATE task_items SET check_rev = ?, updated_at = ?, version = version + 1 WHERE id = ? AND version = ?",
-                        params![checked_revision, now_str, item.id, item.version],
+                        "UPDATE task_items SET check_rev = ?, updated_at = ?, last_evidence_at = ?, check_runs = check_runs + 1, version = version + 1 WHERE id = ? AND version = ?",
+                        params![checked_revision, now_str, now_str, item.id, item.version],
                     )
                     .with_context(|| format!("stamping the check badge on {}", item.id))?;
                 if n != 1 {
@@ -2874,6 +2942,11 @@ impl Store {
                     "check passed (job {job_ref}, {script_desc}, revision {short_rev}, no local changes)"
                 )
             } else {
+                tx.execute(
+                    "UPDATE task_items SET last_evidence_at = ?, check_runs = check_runs + 1 WHERE id = ?",
+                    params![now_str, item.id],
+                )
+                .with_context(|| format!("counting check run on {}", item.id))?;
                 meta.insert("reason".into(), serde_json::json!(reason));
                 format!("check did not pass (job {job_ref}, {script_desc}): {reason}")
             };
@@ -2959,8 +3032,8 @@ impl Store {
             let now_str = time_nanos(&now);
             let changed = tx
                 .execute(
-                    "UPDATE task_items SET check_rev = ?, updated_at = ?, version = version + 1 WHERE id = ? AND version = ?",
-                    params![head.revision, now_str, item.id, item.version],
+                    "UPDATE task_items SET check_rev = ?, updated_at = ?, last_evidence_at = ?, check_runs = check_runs + 1, version = version + 1 WHERE id = ? AND version = ?",
+                    params![head.revision, now_str, now_str, item.id, item.version],
                 )
                 .with_context(|| format!("stamping the check badge on batch child {}", item.id))?;
             if changed == 0 {
@@ -3571,8 +3644,8 @@ impl Store {
                         parent_id, source, target_hosts, owner, claim_host, claim_agent, assigned_by,
                         claimed_at, priority, created_by, created_at, updated_at, closed_at, version,
                         kind, resolution, outcome, error_signature, origin_host,
-                        check_rev, landed_rev
-                    ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        check_rev, landed_rev, budget_secs, last_evidence_at, check_runs
+                    ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     params![
                         item.id,
                         item.title,
@@ -3604,6 +3677,9 @@ impl Store {
                         item.origin_host,
                         item.check_rev,
                         item.landed_rev,
+                        item.budget_secs.max(0),
+                        time_or_empty(&item.last_evidence_at),
+                        item.check_runs.max(0),
                     ],
                 )
                 .with_context(|| format!("importing task item {}", item.id))?;
@@ -3748,6 +3824,63 @@ impl Store {
             set_meta_key(tx, "next_task_seq", &next_task_seq.to_string())?;
             counts.prefixes_added = added;
             Ok(counts)
+        })
+    }
+
+    /// Lists active hub reconciler alert dedupe keys (`alert_key -> RFC3339 timestamp`)
+    /// persisted in `task_meta` under `reconcile_alert:*`.
+    pub fn list_reconcile_alerts(&self) -> Result<BTreeMap<String, String>> {
+        let conn = self.conn();
+        if !has_table(self, &conn, "task_meta")? {
+            return Ok(BTreeMap::new());
+        }
+        let like = format!("{RECONCILE_ALERT_KEY_PREFIX}%");
+        let rows = query_all(
+            &conn,
+            "SELECT key, value FROM task_meta WHERE key LIKE ? ORDER BY key ASC",
+            [like],
+            |r| Ok((text(r, 0)?, text(r, 1)?)),
+        )
+        .context("reading reconcile alerts from task_meta")?;
+        let mut out = BTreeMap::new();
+        for (k, v) in rows {
+            if let Some(alert_key) = k.strip_prefix(RECONCILE_ALERT_KEY_PREFIX) {
+                out.insert(alert_key.to_string(), v);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reconciles persisted `reconcile_alert:*` entries in `task_meta`: removes
+    /// any previously persisted key no longer in `active_keys`, and records
+    /// each `newly_alerted` key at `now`.
+    pub fn sync_reconcile_alerts(
+        &self,
+        active_keys: &BTreeSet<String>,
+        newly_alerted: &[String],
+        now: Time,
+    ) -> Result<()> {
+        let existing = self.list_reconcile_alerts()?;
+        let stale_keys: Vec<String> = existing
+            .keys()
+            .filter(|k| !active_keys.contains(k.as_str()))
+            .cloned()
+            .collect();
+        if stale_keys.is_empty() && newly_alerted.is_empty() {
+            return Ok(());
+        }
+        let now_str = time_nanos(&now);
+        self.in_write_tx(|tx| {
+            for k in &stale_keys {
+                let full = format!("{RECONCILE_ALERT_KEY_PREFIX}{k}");
+                tx.execute("DELETE FROM task_meta WHERE key = ?", [&full])
+                    .with_context(|| format!("clearing reconcile alert {k}"))?;
+            }
+            for k in newly_alerted {
+                let full = format!("{RECONCILE_ALERT_KEY_PREFIX}{k}");
+                set_meta_key(tx, &full, &now_str)?;
+            }
+            Ok(())
         })
     }
 }

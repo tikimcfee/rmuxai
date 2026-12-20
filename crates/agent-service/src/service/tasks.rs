@@ -253,6 +253,9 @@ fn to_wire_item(r: TaskItemRow) -> Result<TaskItem> {
         origin_host: r.origin_host,
         check_rev: r.check_rev,
         landed_rev: r.landed_rev,
+        budget_secs: r.budget_secs,
+        last_evidence_at: bus_time(&r.last_evidence_at),
+        check_runs: r.check_runs,
         links: r
             .links
             .into_iter()
@@ -305,6 +308,9 @@ fn from_wire_item(w: TaskItem) -> TaskItemRow {
         origin_host: w.origin_host,
         check_rev: w.check_rev,
         landed_rev: w.landed_rev,
+        budget_secs: w.budget_secs,
+        last_evidence_at: store_time(&w.last_evidence_at),
+        check_runs: w.check_runs,
         links: w
             .links
             .into_iter()
@@ -671,6 +677,23 @@ impl AgentService {
         Ok(())
     }
 
+    /// Lists persisted hub reconciler alert keys (`alert_key -> timestamp`).
+    pub fn list_reconcile_alerts(&self) -> Result<BTreeMap<String, String>> {
+        self.storage.list_reconcile_alerts()
+    }
+
+    /// Updates persisted hub reconciler alert keys (clears resolved keys,
+    /// records newly alerted keys).
+    pub fn sync_reconcile_alerts(
+        &self,
+        active_keys: &BTreeSet<String>,
+        newly_alerted: &[String],
+        now: agent_store::Time,
+    ) -> Result<()> {
+        self.storage
+            .sync_reconcile_alerts(active_keys, newly_alerted, now)
+    }
+
     fn tasks_config_show(&self) -> Result<TaskReply> {
         Ok(TaskReply::Config(self.current_config_reply()?))
     }
@@ -905,6 +928,14 @@ impl AgentService {
             let (ag, h) = self.canonicalize_owner_spec(&store_host, &req.owner)?;
             (format!("{ag}@{h}"), h, ag, created_by.clone())
         };
+        let budget_secs = match req.budget_secs {
+            Some(b) if b < 0 => bail!("task budget cannot be negative (got {b}s)"),
+            Some(b) => b,
+            None if req.claim && req.kind == TaskKind::Task => {
+                self.live_config().tasks.default_budget_secs()
+            }
+            None => 0,
+        };
         let resolves = req.resolves.clone();
         let item = self.storage.create_task_item(
             &store_host,
@@ -926,6 +957,7 @@ impl AgentService {
                 origin_host,
                 claim: req.claim,
                 resolves: req.resolves,
+                budget_secs,
             },
         )?;
         self.publish_changed_id(CHANGED_TASKS, &item.id);
@@ -969,13 +1001,31 @@ impl AgentService {
             let (ag, h) = self.caller_owner(&store_host, caller)?;
             (format!("{ag}@{h}"), h, ag, String::new())
         };
-        let item = self.storage.claim_task_item(
+        if let Some(b) = req.budget_secs
+            && b < 0
+        {
+            bail!("task budget cannot be negative (got {b}s)");
+        }
+        let effective_budget = match req.budget_secs {
+            Some(b) => Some(b),
+            None => {
+                let existing = self.storage.get_task_item(&req.id)?;
+                match existing {
+                    Some(it) if it.budget_secs == 0 && !it.is_report() => {
+                        Some(self.live_config().tasks.default_budget_secs())
+                    }
+                    _ => None,
+                }
+            }
+        };
+        let item = self.storage.claim_task_item_with_budget(
             &req.id,
             &owner,
             &claim_host,
             &claim_agent,
             &assigned_by,
             req.expected_version,
+            effective_budget,
             &author,
         )?;
         self.publish_changed_id(CHANGED_TASKS, &item.id);
@@ -1017,6 +1067,7 @@ impl AgentService {
             || !req.add_artifacts.is_empty()
             || !req.add_resolves.is_empty()
             || !req.rm_resolves.is_empty()
+            || req.budget_secs.is_some()
             || !req.note.trim().is_empty();
         if !has_mutation {
             bail!(
@@ -1209,6 +1260,30 @@ impl AgentService {
                 if let Some(p) = req.priority {
                     ctx.item.priority = p;
                 }
+                if let Some(b) = req.budget_secs {
+                    if b < 0 {
+                        bail!("task budget cannot be negative (got {b}s)");
+                    }
+                    let old_b = ctx.item.budget_secs;
+                    ctx.item.budget_secs = b;
+                    ctx.item.last_evidence_at = ctx.now;
+                    if old_b != b {
+                        let desc = if b == 0 {
+                            "check-in threshold cleared (none)".to_string()
+                        } else {
+                            format!(
+                                "check-in threshold set to {}",
+                                agent_base::config::format_duration_short(b as u64)
+                            )
+                        };
+                        ctx.add_note(&NewTaskNote {
+                            kind: TaskNoteKind::Note.as_str().into(),
+                            author: author.clone(),
+                            body: desc,
+                            meta: BTreeMap::from([("budget_secs".to_string(), serde_json::json!(b))]),
+                        })?;
+                    }
+                }
                 if let Some(hosts) = &req.target_hosts {
                     if old_state == TaskState::Done && !ctx.item.landed_rev.is_empty() {
                         note_consumed |= note_landed_target_change(ctx, caller, &author, &req, hosts)?;
@@ -1255,6 +1330,7 @@ impl AgentService {
                         );
                     }
                     ctx.attach_ref(new_ref)?;
+                    ctx.item.last_evidence_at = ctx.now;
                     let mut meta = BTreeMap::new();
                     meta.insert("source".into(), serde_json::json!(new_ref.source));
                     meta.insert("line".into(), serde_json::json!(new_ref.line));
@@ -1451,6 +1527,7 @@ impl AgentService {
                         body,
                         meta: transition_meta,
                     })?;
+                    ctx.item.last_evidence_at = ctx.now;
                 } else {
                     if verified_land.is_some() {
                         bail!("{short} is already {}: land-check lands open, active or blocked tasks", old_state.as_str());
@@ -1501,6 +1578,7 @@ impl AgentService {
                     ctx.item.claim_agent = ag.clone();
                     ctx.item.assigned_by = author.clone();
                     ctx.item.claimed_at = ctx.now;
+                    ctx.item.last_evidence_at = ctx.now;
                 } else if matches!(&req.owner, Some(o) if o.is_empty()) {
                     clear_owner(ctx.item);
                     if ctx.item.state == TaskState::Blocked.as_str()
@@ -1517,6 +1595,7 @@ impl AgentService {
                         body: req.note.clone(),
                         meta: BTreeMap::new(),
                     })?;
+                    ctx.item.last_evidence_at = ctx.now;
                 }
 
                 Ok(())

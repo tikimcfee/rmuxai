@@ -2383,6 +2383,7 @@ fn config_sources_install_skips_and_installed_hosts_on_list() {
                 id: created.id.clone(),
                 as_owner: "lead@hub".into(),
                 expected_version: None,
+                ..Default::default()
             }),
         )
         .unwrap();
@@ -2578,6 +2579,7 @@ fn landed_and_installed_refuse_ref_attach_reopen_clears_landing_and_installs() {
             id: created.id.clone(),
             as_owner: "lead@hub".into(),
             expected_version: None,
+            ..Default::default()
         }),
     )
     .unwrap();
@@ -2749,6 +2751,7 @@ fn land_check_requires_matching_non_empty_source_url() {
                 id: created.id.clone(),
                 as_owner: "lead@hub".into(),
                 expected_version: None,
+                ..Default::default()
             }),
         )
         .unwrap();
@@ -2862,6 +2865,7 @@ fn record_install_enforces_source_caller_host_and_store_checkout_containment() {
             id: created.id.clone(),
             as_owner: "lead@hub".into(),
             expected_version: None,
+            ..Default::default()
         }),
     )
     .unwrap();
@@ -3034,6 +3038,7 @@ fn landed_target_hosts_edit_agent_removes_with_note_person_without_and_notes_bot
             id: created.id.clone(),
             as_owner: "lead@hub".into(),
             expected_version: None,
+            ..Default::default()
         }),
     )
     .unwrap();

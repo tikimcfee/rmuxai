@@ -21,7 +21,7 @@ use crate::models::*;
 use crate::roster::ROSTER_SCHEMA;
 use crate::session_reports::SESSION_REPORTS_SCHEMA;
 use crate::store_seq::install_write_seq;
-use crate::task_items::{TASK_ITEMS_SCHEMA, check_pre_v3_task_store};
+use crate::task_items::{TASK_ITEMS_ADDED_COLUMNS, TASK_ITEMS_SCHEMA, check_pre_v3_task_store};
 use crate::task_outbox::TASK_OUTBOX_SCHEMA;
 use crate::tree::{
     AgentEvent, MESSAGE_EVENT_COLUMNS, Schema, TREE_SCHEMA, create_agent_tx, delete_agent_tx,
@@ -196,6 +196,7 @@ impl Store {
         .chain(MESSAGE_EVENT_COLUMNS)
         .chain(JOBS_ADDED_COLUMNS)
         .chain(DREAMS_ADDED_COLUMNS)
+        .chain(TASK_ITEMS_ADDED_COLUMNS)
         {
             add_column(&conn, table, column, def)?;
         }

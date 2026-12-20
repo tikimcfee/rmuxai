@@ -23,6 +23,7 @@ Examples:
 
 Flags:
       --body string        Longer description for the task
+      --budget string      Check-in reminder threshold (e.g. 2h, 90m, or none to disable; default: 2h on claim)
       --claim              Create it active and owned by you
       --depends strings    Comma-separated task IDs this item depends on
   -h, --help               help for create

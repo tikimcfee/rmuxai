@@ -28,6 +28,7 @@ task note
 task check
 task land-check
 task install-check
+task reconcile
 task record-install
 task block
 task done

@@ -221,6 +221,7 @@ impl StoreHost {
                     id: created.id.clone(),
                     as_owner: format!("lead@{}", self.host),
                     expected_version: None,
+                    ..Default::default()
                 })),
             )
             .unwrap();

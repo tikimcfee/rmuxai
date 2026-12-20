@@ -7695,3 +7695,87 @@ fn task_outbox_cli_ignores_historical_applied_import_legacy_rows() {
     let rows: Vec<serde_json::Value> = serde_json::from_str(&json_out).unwrap();
     assert!(rows.is_empty(), "{json_out}");
 }
+
+#[test]
+fn task_budget_meter_and_reconcile_cli() {
+    let env = store_env("hub");
+
+    let run_both = |args: &[&str]| -> (String, String) {
+        let (out, err) = (SharedBuf::default(), SharedBuf::default());
+        let mut ctx = Ctx::new(out.writer(), err.writer());
+        ctx.base_cfg = Some(env.ctx.cfg().clone());
+        ctx.set_termd(Arc::new(NoTerm));
+        ctx.set_caller_chain(|| Ok(Vec::new()));
+        ctx.attach_terminal = Some(false);
+        ctx.set_bus_connect(|| Err(agent_bus::ErrNoBus.into()));
+        execute_ctx(&mut ctx, &words(args)).unwrap();
+        (out.contents(), err.contents())
+    };
+
+    // Create + claim with default 2h check-in threshold prints meter on stderr.
+    let (out, err) = run_both(&["task", "create", "Metered task", "--claim"]);
+    assert!(out.contains("Created task hub-t1 (active"), "{out}");
+    assert!(
+        err.contains("meter: t1 · elapsed") && err.contains("(check-in at 2h)"),
+        "expected 2h meter on stderr, got: {err}"
+    );
+
+    // Update --budget to 30m and verify meter reflects it.
+    let (out, err) = run_both(&[
+        "task", "update", "t1", "--budget", "30m", "--note", "progress",
+    ]);
+    assert!(out.contains("Updated task hub-t1"), "{out}");
+    assert!(
+        err.contains("meter: t1 ·") && err.contains("(check-in at 30m)"),
+        "expected 30m meter on stderr, got: {err}"
+    );
+
+    // `task show` displays the live meter line.
+    let (show_out, _) = run_both(&["task", "show", "t1"]);
+    assert!(show_out.contains("meter: t1 ·"), "{show_out}");
+
+    // Backdate claimed_at & last_evidence_at directly in SQLite (zero sleeps) to
+    // trigger both over-budget and stale deterministically.
+    {
+        let conn = rusqlite::Connection::open(&env.ctx.cfg().database_path).unwrap();
+        conn.execute(
+            "UPDATE task_items SET claimed_at = '2020-01-01T00:00:00Z', last_evidence_at = '2020-01-01T00:00:00Z' WHERE id = 'hub-t1'",
+            [],
+        )
+        .unwrap();
+    }
+
+    let (list_out, _) = run_both(&["task", "list"]);
+    assert!(
+        list_out.contains("over-budget") && list_out.contains("stale"),
+        "expected over-budget and stale badges in task list:\n{list_out}"
+    );
+
+    // `agent task reconcile --dry-run --json` detects both over_budget and stale_task without mutating meta.
+    let (rec_json, _) = run_both(&["task", "reconcile", "--dry-run", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&rec_json).unwrap();
+    assert_eq!(v["dry_run"], true);
+    let kinds: Vec<&str> = v["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"over_budget"), "{rec_json}");
+    assert!(kinds.contains(&"stale_task"), "{rec_json}");
+    assert!(
+        env.ctx
+            .store()
+            .unwrap()
+            .list_reconcile_alerts()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Disabling check-in with `--budget none` omits check-in clause in meter and clears over-budget badge.
+    let (_, err_none) = run_both(&["task", "update", "t1", "--budget", "none"]);
+    assert!(
+        err_none.contains("meter: t1 ·") && !err_none.contains("check-in"),
+        "expected unlimited meter without check-in clause, got: {err_none}"
+    );
+}

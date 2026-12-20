@@ -286,6 +286,24 @@ fn build_report(ctx: &Ctx) -> ConfigReport {
     );
 
     // tasks.*
+    let default_budget_str = config::format_duration_short(config::DEFAULT_TASK_BUDGET.as_secs());
+    let eff_default_budget = if cfg.tasks.default_budget.is_empty() {
+        default_budget_str.as_str()
+    } else {
+        cfg.tasks.default_budget.as_str()
+    };
+    push(
+        "tasks.default_budget",
+        json!(eff_default_budget),
+        json!(default_budget_str),
+        false,
+    );
+    push(
+        "tasks.stale_after",
+        json!(cfg.tasks.stale_after),
+        json!(defaults.tasks.stale_after),
+        false,
+    );
     for (src, chk) in &cfg.tasks.checks {
         let key = format!("tasks.checks.{src}");
         push(

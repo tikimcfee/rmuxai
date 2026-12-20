@@ -4,7 +4,10 @@ use std::fmt::Write as _;
 use std::str::FromStr as _;
 use std::sync::Arc;
 
-use agent_base::config::{TaskCheckConfig, validate_task_check_entry};
+use agent_base::config::{
+    TaskCheckConfig, TasksConfig, format_duration_short, parse_task_budget,
+    validate_task_check_entry,
+};
 use agent_base::gostd::os;
 use agent_base::gostd::strconv::quote;
 use agent_bus::{
@@ -75,6 +78,7 @@ pub fn def() -> Def {
             check_def(),
             land_check_def(),
             install_check_def(),
+            reconcile_def(),
             record_install_def(),
             block_def(),
             done_def(),
@@ -159,6 +163,13 @@ pub struct CreateArgs {
     #[arg(long = "claim", help = "Create it active and owned by you")]
     pub claim: bool,
     #[arg(
+        long = "budget",
+        value_name = "string",
+        default_value = "",
+        help = "Check-in reminder threshold (e.g. 2h, 90m, or none to disable; default: 2h on claim)"
+    )]
+    pub budget: String,
+    #[arg(
         long = "resolves",
         value_name = "strings",
         value_delimiter = ',',
@@ -208,6 +219,7 @@ pub fn run_create(ctx: &Ctx, args: &CreateArgs) -> anyhow::Result<()> {
     } else {
         None
     };
+    let budget_secs = parse_cli_budget(ctx, "budget", &args.budget)?;
     let req = TaskCreateRequest {
         title: args.args[0].clone(),
         body: args.body.clone(),
@@ -219,6 +231,7 @@ pub fn run_create(ctx: &Ctx, args: &CreateArgs) -> anyhow::Result<()> {
         priority,
         claim: args.claim,
         resolves: non_empty(&args.resolves),
+        budget_secs,
         ..Default::default()
     };
     let reply = call_task_op(ctx, &args.store, None, TaskAction::Create(req), None)?;
@@ -240,6 +253,7 @@ pub fn run_create(ctx: &Ctx, args: &CreateArgs) -> anyhow::Result<()> {
         item.priority,
         clean_line(&item.title),
     ))?;
+    emit_task_meter(ctx, &item);
     super::index::print_seen_before(ctx, &item.title, &item.error_signature, &item.id);
     Ok(())
 }
@@ -270,6 +284,13 @@ pub struct ClaimArgs {
     )]
     pub as_owner: String,
     #[arg(
+        long = "budget",
+        value_name = "string",
+        default_value = "",
+        help = "Check-in reminder threshold (e.g. 2h, 90m, or none to disable; default: 2h)"
+    )]
+    pub budget: String,
+    #[arg(
         long = "if-version",
         alias = "version",
         value_name = "int",
@@ -297,10 +318,12 @@ pub fn claim_def() -> Def {
 
 pub fn run_claim(ctx: &Ctx, args: &ClaimArgs) -> anyhow::Result<()> {
     let id = args.args[0].trim();
+    let budget_secs = parse_cli_budget(ctx, "budget", &args.budget)?;
     let req = TaskClaimRequest {
         id: id.to_string(),
         as_owner: args.as_owner.clone(),
         expected_version: if_version(ctx, args.if_version),
+        budget_secs,
     };
     let reply = call_task_op(ctx, &args.store, Some(id), TaskAction::Claim(req), None)?;
     let TaskReply::Item(item) = reply else {
@@ -315,7 +338,9 @@ pub fn run_claim(ctx: &Ctx, args: &ClaimArgs) -> anyhow::Result<()> {
         clean_line(&item.owner),
         item.state.as_str(),
         item.version,
-    ))
+    ))?;
+    emit_task_meter(ctx, &item);
+    Ok(())
 }
 
 // `agent task update`
@@ -497,6 +522,13 @@ pub struct UpdateArgs {
     #[arg(long = "release", help = "Release ownership (moves active -> open)")]
     pub release: bool,
     #[arg(
+        long = "budget",
+        value_name = "string",
+        default_value = "",
+        help = "Update check-in reminder threshold (e.g. 4h, 30m, or none to disable)"
+    )]
+    pub budget: String,
+    #[arg(
         long = "add-dep",
         value_name = "strings",
         value_delimiter = ',',
@@ -624,6 +656,28 @@ fn parse_cli_outcome(raw: &str) -> anyhow::Result<Option<TaskOutcome>> {
         return Ok(None);
     }
     Ok(Some(TaskOutcome::from_str(raw)?))
+}
+
+/// Parses `--budget <dur|none>` (empty: omit and keep default/existing value).
+fn parse_cli_budget(ctx: &Ctx, flag: &str, raw: &str) -> anyhow::Result<Option<i64>> {
+    let trimmed = raw.trim();
+    if !ctx.changed(flag) && trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.is_empty() {
+        anyhow::bail!("--{flag} cannot be empty (use \"none\" to disable)");
+    }
+    Ok(Some(parse_task_budget(trimmed)?))
+}
+
+/// Emits the factual 1-line live task meter to stderr when `!ctx.quiet()`.
+fn emit_task_meter(ctx: &Ctx, item: &TaskItem) {
+    if ctx.quiet() {
+        return;
+    }
+    if let Some(meter) = agent_fleet::reconcile::format_task_meter(item, agent_bus::time_now()) {
+        ctx.write_err_best_effort(&format!("{meter}\n"));
+    }
 }
 
 pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
@@ -756,6 +810,7 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
         add_artifacts.push(parse_artifact_input(raw, &ctx.cfg().host)?);
     }
 
+    let budget_secs = parse_cli_budget(ctx, "budget", &args.budget)?;
     let req = TaskUpdateRequest {
         id: id.to_string(),
         title: (ctx.changed("title") || !args.title.is_empty()).then(|| args.title.clone()),
@@ -790,6 +845,7 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
         outcome,
         add_resolves: non_empty(&args.resolves),
         rm_resolves: non_empty(&args.unresolve),
+        budget_secs,
         ..Default::default()
     };
 
@@ -855,7 +911,9 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
         clean_line(&item.id),
         item.state.as_str(),
         item.version,
-    ))
+    ))?;
+    emit_task_meter(ctx, &item);
+    Ok(())
 }
 
 /// Refuses a source name `--revision` inferred (no `--source`) when the task
@@ -1061,7 +1119,7 @@ pub fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
             job_id,
             short_sha(&rep.item.check_rev, 12),
             rep.item.version,
-        ))
+        ))?;
     } else {
         ctx.write_out(&format!(
             "Recorded check note on task {} (job {}, stayed {}: {}).\n",
@@ -1069,8 +1127,10 @@ pub fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
             job_id,
             rep.item.state.as_str(),
             clean_line(&rep.reason),
-        ))
+        ))?;
     }
+    emit_task_meter(ctx, &rep.item);
+    Ok(())
 }
 
 /// Scans the open, active and blocked direct children of `parent_id` and
@@ -3313,7 +3373,157 @@ pub fn run_list(ctx: &Ctx, args: &ListArgs) -> anyhow::Result<()> {
         return ctx.write_out("No tasks match.\n");
     }
     let show_waiting = items.iter().any(|it| waiting_target_count(it) > 0);
-    ctx.write_out(&format_task_table_with(&items, show_waiting))
+    ctx.write_out(&format_task_table_with_cfg(
+        &items,
+        show_waiting,
+        agent_bus::time_now(),
+        &ctx.cfg().tasks,
+    ))
+}
+
+// `agent task reconcile`
+
+pub const RECONCILE: Doc = Doc {
+    use_line: "reconcile",
+    short: "Run one model-free task and fleet check-in/stall reconciliation pass",
+    long: r#"Reconcile checks active tasks and live fleet state against five deterministic
+predicates — check-in threshold (--budget), stale silence window, dead/missing
+owner, idle agent with held messages, and aged waiting prompt — and on the task
+store host delivers any new one-shot alerts to live agent leads/parents while
+auto-clearing resolved alert keys.
+
+Pass `--dry-run` to inspect findings from any host without sending alerts or
+updating persisted dedupe keys."#,
+    example: r#"  agent task reconcile --dry-run
+  agent task reconcile --dry-run --json
+  agent task reconcile"#,
+    args: ArgRule::None,
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct ReconcileArgs {
+    #[arg(
+        long = "dry-run",
+        help = "Inspect findings without sending alerts or updating dedupe keys"
+    )]
+    pub dry_run: bool,
+    #[arg(
+        long = "store",
+        value_name = "string",
+        default_value = "",
+        help = "Target task store host (default: local store or active stores)"
+    )]
+    pub store: String,
+    #[arg(long = "json", help = "Print findings and alert deliveries as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn reconcile_def() -> Def {
+    leaf!(RECONCILE, ReconcileArgs, run_reconcile)
+}
+
+pub fn run_reconcile(ctx: &Ctx, args: &ReconcileArgs) -> anyhow::Result<()> {
+    let now = agent_bus::time_now();
+    let local_host = local_verified_host(ctx);
+    let target_is_local = args.store.trim().is_empty()
+        || args.store.trim().eq_ignore_ascii_case(&local_host)
+        || args.store.trim().eq_ignore_ascii_case(&ctx.cfg().host);
+
+    let res = if local_holds_task_store(ctx) && target_is_local {
+        let svc = ctx.service()?;
+        let peers = super::remote::trusted_hosts(ctx);
+        let build = super::fleet::host_build();
+        match ctx.bus_connect() {
+            Ok(nc) => {
+                let rpc = RpcClient::new(nc.clone(), DEFAULT_RPC_TIMEOUT);
+                let out = super::bus_reconcile::run_reconcile_pass(
+                    &local_host,
+                    svc,
+                    Some(&rpc),
+                    &peers,
+                    &build,
+                    now,
+                    args.dry_run,
+                    None,
+                );
+                nc.close();
+                out?
+            }
+            Err(e) if agent_bus::is_no_bus(&e) => super::bus_reconcile::run_reconcile_pass(
+                &local_host,
+                svc,
+                None,
+                &[],
+                &build,
+                now,
+                args.dry_run,
+                None,
+            )?,
+            Err(e) => return Err(e.context("connecting to the agent bus")),
+        }
+    } else {
+        if !args.dry_run {
+            anyhow::bail!(
+                "alert delivery and dedupe persistence run on the task-store host; pass --dry-run to inspect findings from this host"
+            );
+        }
+        let tasks = call_task_list(
+            ctx,
+            &args.store,
+            TaskListRequest {
+                state: Some(TaskState::Active),
+                ..Default::default()
+            },
+        )?;
+        let view = super::fleet::gather_view(ctx, false)?;
+        let plan = agent_fleet::reconcile::reconcile_plan(
+            &tasks,
+            &view.hosts,
+            &std::collections::BTreeSet::new(),
+            now,
+            &agent_fleet::reconcile::ReconcileConfig {
+                tasks: ctx.cfg().tasks.clone(),
+                ..Default::default()
+            },
+        );
+        super::bus_reconcile::ReconcileRunResult {
+            dry_run: true,
+            findings: plan.findings,
+            delivered: Vec::new(),
+            errors: Vec::new(),
+        }
+    };
+
+    if args.json {
+        return ctx.print_json(&res);
+    }
+    if res.findings.is_empty() {
+        return ctx.write_out("No overdue tasks or fleet stalls.\n");
+    }
+    let mut out = String::new();
+    for f in &res.findings {
+        let target = f
+            .recipient
+            .as_deref()
+            .map(|r| format!(" -> {r}"))
+            .unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "[{}] {}{target}",
+            f.kind.as_str(),
+            clean_line(&f.summary)
+        );
+    }
+    if !res.delivered.is_empty() {
+        let _ = writeln!(out, "Delivered {} alert(s).", res.delivered.len());
+    }
+    for e in &res.errors {
+        let _ = writeln!(out, "error: {}", clean_line(e));
+    }
+    ctx.write_out(&out)
 }
 
 // `agent task note`
@@ -3376,7 +3586,9 @@ pub fn run_note(ctx: &Ctx, args: &NoteArgs) -> anyhow::Result<()> {
         "Noted on task {} (v{}).\n",
         clean_line(&item.id),
         item.version
-    ))
+    ))?;
+    emit_task_meter(ctx, &item);
+    Ok(())
 }
 
 // `agent task show`
@@ -4272,8 +4484,14 @@ pub(crate) fn format_task_table(items: &[TaskItem]) -> String {
 
 /// An item's badges for one table cell (design S0 §8): a report says so; the
 /// check and landing name their revisions; installs show how many are still
-/// waiting when `show_waiting`.
-fn item_badges(it: &TaskItem, show_waiting: bool) -> String {
+/// waiting when `show_waiting`; active items append meter badges (`over-budget`,
+/// `stale`).
+fn item_badges(
+    it: &TaskItem,
+    show_waiting: bool,
+    now: agent_bus::Time,
+    tasks_cfg: &TasksConfig,
+) -> String {
     let mut badges = Vec::new();
     if it.kind == TaskKind::Report {
         badges.push("report".to_string());
@@ -4295,6 +4513,9 @@ fn item_badges(it: &TaskItem, show_waiting: bool) -> String {
             it.target_hosts.len()
         ));
     }
+    for mb in agent_fleet::reconcile::task_meter_badges(it, now, tasks_cfg) {
+        badges.push(mb.to_string());
+    }
     if badges.is_empty() {
         "-".to_string()
     } else {
@@ -4302,7 +4523,22 @@ fn item_badges(it: &TaskItem, show_waiting: bool) -> String {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn format_task_table_with(items: &[TaskItem], show_waiting: bool) -> String {
+    format_task_table_with_cfg(
+        items,
+        show_waiting,
+        agent_bus::time_now(),
+        &TasksConfig::default(),
+    )
+}
+
+pub(crate) fn format_task_table_with_cfg(
+    items: &[TaskItem],
+    show_waiting: bool,
+    now: agent_bus::Time,
+    tasks_cfg: &TasksConfig,
+) -> String {
     let mut out = format!(
         "{:<12} {:<9} {:<3} {:<18} {:<14} {:<30} {}\n",
         "ID", "STATE", "PRI", "OWNER", "SOURCE", "BADGES", "TITLE"
@@ -4326,7 +4562,7 @@ pub(crate) fn format_task_table_with(items: &[TaskItem], show_waiting: bool) -> 
             it.priority,
             owner,
             source,
-            item_badges(it, show_waiting),
+            item_badges(it, show_waiting, now, tasks_cfg),
             clean_line(&it.title),
         );
     }
@@ -4480,6 +4716,15 @@ pub(crate) fn format_task_detail(d: &TaskDetail) -> String {
             format!(" (assigned by {})", clean_line(&it.assigned_by))
         };
         let _ = writeln!(out, "  owner: {}{assigned}", clean_line(&it.owner));
+    }
+    if let Some(meter) = agent_fleet::reconcile::format_task_meter(it, agent_bus::time_now()) {
+        let _ = writeln!(out, "  {meter}");
+    } else if it.budget_secs > 0 {
+        let _ = writeln!(
+            out,
+            "  budget: {}",
+            format_duration_short(it.budget_secs as u64)
+        );
     }
     if !it.target_hosts.is_empty() {
         let targets: Vec<String> = it.target_hosts.iter().map(|h| clean_line(h)).collect();

@@ -1365,3 +1365,157 @@ fn task_report_links_round_trip() {
     assert_eq!(rr.links.len(), 1);
     assert_eq!(s.open_children_count(&t.id).unwrap(), 0);
 }
+
+#[test]
+fn task_budget_evidence_check_runs_and_reconcile_alerts_roundtrip() {
+    let (s, _, _dir) = new_test_store();
+    let t = s
+        .create_task_item(
+            "hub",
+            &NewTaskItem {
+                title: "Meter test".into(),
+                source: "rmuxai".into(),
+                created_by: "lead@hub".into(),
+                budget_secs: 3600,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(t.budget_secs, 3600);
+    assert_eq!(t.check_runs, 0);
+    assert!(t.last_evidence_at.is_zero());
+
+    let claimed = s
+        .claim_task_item_with_budget(
+            &t.id,
+            "worker@hub",
+            "hub",
+            "worker",
+            "lead@hub",
+            None,
+            Some(5400),
+            "lead@hub",
+        )
+        .unwrap();
+    assert_eq!(claimed.budget_secs, 5400);
+    assert!(!claimed.last_evidence_at.is_zero());
+    let v_after_claim = claimed.version;
+
+    // Adding a note updates last_evidence_at without bumping version.
+    let noted = s
+        .add_task_note(
+            &t.id,
+            None,
+            &NewTaskNote {
+                kind: "note".into(),
+                author: "worker@hub".into(),
+                body: "progress update".into(),
+                meta: Default::default(),
+            },
+        )
+        .unwrap();
+    assert_eq!(noted.version, v_after_claim);
+    assert!(!noted.last_evidence_at.is_zero());
+
+    // Attach head ref so check can pass on second run.
+    let rev = "0123456789abcdef0123456789abcdef01234567";
+    let _ = s
+        .mutate_task_item(&t.id, None, |ctx| {
+            attach_ref_tx(
+                ctx.tx,
+                &t.id,
+                &NewTaskRef {
+                    source: "rmuxai".into(),
+                    line: "main".into(),
+                    revision: rev.into(),
+                    subject: "head".into(),
+                    verified_on: "hub".into(),
+                    published: false,
+                    source_url: "github.com/example/rmuxai".into(),
+                },
+                ctx.now,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let v_after_ref = s.get_task_item(&t.id).unwrap().unwrap().version;
+
+    // Record a failing check: increments check_runs without bumping version.
+    let (after_fail, passed_fail, _) = s
+        .record_task_check(
+            &TaskCheckInput {
+                item_id: t.id.clone(),
+                job_id: 1,
+                job_host: "hub".into(),
+                script: "rmuxai-check".into(),
+                promoted_script: "rmuxai-check".into(),
+                sha256: "abc".into(),
+                cwd: "/srv/rmuxai".into(),
+                source_dir: "/srv/rmuxai".into(),
+                source: "rmuxai".into(),
+                revision: rev.into(),
+                local_changes: 0,
+                exit_code: Some(1),
+                not_run: false,
+                author: "worker@hub".into(),
+                expected_version: None,
+            },
+            |_| {
+                Some(RegisteredCheck {
+                    name: "rmuxai-check",
+                    sha256: "",
+                })
+            },
+        )
+        .unwrap();
+    assert!(!passed_fail);
+    assert_eq!(after_fail.check_runs, 1);
+    assert_eq!(after_fail.version, v_after_ref);
+
+    // Record a passing check: increments check_runs to 2 and stamps check_rev.
+    let (after_pass, passed_ok, _) = s
+        .record_task_check(
+            &TaskCheckInput {
+                item_id: t.id.clone(),
+                job_id: 2,
+                job_host: "hub".into(),
+                script: "rmuxai-check".into(),
+                promoted_script: "rmuxai-check".into(),
+                sha256: "abc".into(),
+                cwd: "/srv/rmuxai".into(),
+                source_dir: "/srv/rmuxai".into(),
+                source: "rmuxai".into(),
+                revision: rev.into(),
+                local_changes: 0,
+                exit_code: Some(0),
+                not_run: false,
+                author: "worker@hub".into(),
+                expected_version: None,
+            },
+            |_| {
+                Some(RegisteredCheck {
+                    name: "rmuxai-check",
+                    sha256: "",
+                })
+            },
+        )
+        .unwrap();
+    assert!(passed_ok);
+    assert_eq!(after_pass.check_runs, 2);
+
+    // Reconcile alert keys persist, deduplicate, and auto-clear when no longer active.
+    assert!(s.list_reconcile_alerts().unwrap().is_empty());
+    let mut active = std::collections::BTreeSet::new();
+    active.insert("budget:hub-t1:1:5400".to_string());
+    active.insert("stale:hub-t1:100".to_string());
+    s.sync_reconcile_alerts(&active, &["budget:hub-t1:1:5400".to_string()], Time::now())
+        .unwrap();
+    let got = s.list_reconcile_alerts().unwrap();
+    assert_eq!(got.len(), 1);
+    assert!(got.contains_key("budget:hub-t1:1:5400"));
+
+    // When active drops the budget key, sync removes it cleanly.
+    let active2 = std::collections::BTreeSet::new();
+    s.sync_reconcile_alerts(&active2, &[], Time::now()).unwrap();
+    assert!(s.list_reconcile_alerts().unwrap().is_empty());
+}

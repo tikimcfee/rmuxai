@@ -13,6 +13,7 @@ Examples:
 
 Flags:
       --as string        Claim on behalf of this owner (name@host)
+      --budget string    Check-in reminder threshold (e.g. 2h, 90m, or none to disable; default: 2h)
   -h, --help             help for claim
       --if-version int   Claim only while the task is at this version (from agent task show)
       --json             Print the claimed task as JSON

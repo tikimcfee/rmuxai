@@ -268,6 +268,7 @@ pub const DEPENDS: &[&str] = &[
     "bus service",
     "bus ssh",
     "task artifacts",
+    "task reconcile",
     "dream schedule",
     "dream config",
     "practice apply",
@@ -321,6 +322,7 @@ pub fn run_reads(ctx: &Ctx, path: &str) -> bool {
                 // A host alone shows where ssh goes; a destination sets it.
                 "bus ssh" => args.len() < 2,
                 "task artifacts" => !ctx.changed("mark-cleaned"),
+                "task reconcile" => ctx.bool_flag("dry-run"),
                 "dream config" => args.is_empty() || first == Some("get"),
                 "practice apply" => ctx.bool_flag("dry-run"),
                 _ => false,

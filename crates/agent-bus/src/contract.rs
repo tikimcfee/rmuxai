@@ -1461,6 +1461,7 @@ mod task_contract_tests {
                     id: "hub-t13".into(),
                     as_owner: "worker@laptop".into(),
                     expected_version: Some(1),
+                    ..Default::default()
                 }))
                 .with_from("lead"),
             ),

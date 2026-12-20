@@ -35,6 +35,7 @@ Available Commands:
   check          Record a finished local `agent run` job as check evidence on a task
   land-check     Move tasks whose work is published on the default line to done
   install-check  Re-check landed tasks against target hosts' running builds on the store host
+  reconcile      Run one model-free task and fleet check-in/stall reconciliation pass
   record-install Record a verified host install for a landed task
   block          Move a task to blocked, with the reason
   done           Mark a task done, saying how

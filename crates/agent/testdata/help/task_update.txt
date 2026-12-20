@@ -40,6 +40,7 @@ Flags:
       --add-artifact stringArray   Attach a cleanup artifact as KIND:VALUE (checkout, line, agent, job, friction); repeatable
       --add-dep strings            Add dependency task ID(s) (comma-separated)
       --body string                New task body
+      --budget string              Update check-in reminder threshold (e.g. 4h, 30m, or none to disable)
       --cwd string                 Local source checkout directory for --revision or --landed-via (default: current directory, else --source's checkout registered on the store host)
   -h, --help                       help for update
       --if-version int             Apply only while the task is at this version (from agent task show)

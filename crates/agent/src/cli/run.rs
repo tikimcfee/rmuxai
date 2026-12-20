@@ -891,6 +891,11 @@ fn report_task_check(ctx: &Ctx, task_id: &str, store_flag: &str, j: &Job) {
                         clean_line(&rep.reason),
                     ));
                 }
+                if let Some(meter) =
+                    agent_fleet::reconcile::format_task_meter(&rep.item, agent_bus::time_now())
+                {
+                    ctx.write_err_best_effort(&format!("{meter}\n"));
+                }
             }
         }
         Ok(other) => {

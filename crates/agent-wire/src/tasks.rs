@@ -11,7 +11,9 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::serde_helpers::{default_task_priority, default_task_version, is_false, null_default};
+use crate::serde_helpers::{
+    default_task_priority, default_task_version, is_false, is_zero_i64, null_default,
+};
 use crate::time::Time;
 use crate::validate::{WireError, quote_wire};
 
@@ -659,6 +661,17 @@ pub struct TaskItem {
     /// of the parent's children are still open (the S1 router's seam).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_open_children: Option<u32>,
+    /// Optional check-in threshold in seconds from `claimed_at` (`0` = unset).
+    /// Not a quota to fill or a hard stop; drives the live meter and hub check-in.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub budget_secs: i64,
+    /// Last timestamp when evidence arrived on this item (claim, commit ref,
+    /// recorded check, note, or budget change).
+    #[serde(default, skip_serializing_if = "Time::is_zero")]
+    pub last_evidence_at: Time,
+    /// Count of recorded `agent run --task` / `agent task check` runs on this item.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub check_runs: i64,
 }
 
 impl Default for TaskItem {
@@ -695,6 +708,9 @@ impl Default for TaskItem {
             head_rev: String::new(),
             links: Vec::new(),
             parent_open_children: None,
+            budget_secs: 0,
+            last_evidence_at: Time::zero(),
+            check_runs: 0,
         }
     }
 }
@@ -1059,6 +1075,9 @@ pub struct TaskCreateRequest {
     /// Create it `active`, owned by the caller (`--claim`, schema v3).
     #[serde(default, skip_serializing_if = "is_false")]
     pub claim: bool,
+    /// Optional explicit check-in threshold in seconds (`Some(0)` = none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_secs: Option<i64>,
 }
 
 /// Request payload for `task claim`.
@@ -1074,6 +1093,9 @@ pub struct TaskClaimRequest {
     pub as_owner: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_version: Option<i64>,
+    /// Optional check-in threshold in seconds (`Some(0)` = none; `None` = store default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_secs: Option<i64>,
 }
 
 /// Request payload for `task update`.
@@ -1161,6 +1183,9 @@ pub struct TaskUpdateRequest {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub rm_resolves: Vec<String>,
+    /// Optional updated check-in threshold in seconds (`Some(0)` = none).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_secs: Option<i64>,
 }
 
 /// A task store's typed refusal: the request can never succeed as sent (a

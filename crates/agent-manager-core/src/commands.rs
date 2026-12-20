@@ -516,6 +516,7 @@ impl Action {
                         id: id.clone(),
                         as_owner: as_owner.clone().unwrap_or_default(),
                         expected_version: None,
+                        ..Default::default()
                     })),
                 )?,
             }),
@@ -2552,6 +2553,7 @@ mod tests {
                             id: id.clone(),
                             as_owner: as_owner.clone().unwrap_or_default(),
                             expected_version: None,
+                            ..Default::default()
                         }))
                     );
                 }

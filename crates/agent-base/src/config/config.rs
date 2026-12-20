@@ -406,21 +406,137 @@ impl TaskCheckConfig {
     }
 }
 
+/// Default check-in threshold for newly claimed tasks (`2h`).
+/// Not a target to fill or a hard stop: prompts a factual check-in if still open.
+pub const DEFAULT_TASK_BUDGET: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// Default cap on the per-task staleness silence window (`30m`).
+pub const DEFAULT_TASK_STALE_MAX: Duration = Duration::from_secs(30 * 60);
+
+/// Upper bound on an explicit task check-in duration (`30d`).
+pub const MAX_TASK_BUDGET_SECS: i64 = 30 * 24 * 60 * 60;
+
+/// Parses a task `--budget` / `tasks.default_budget` / `tasks.stale_after` string.
+///
+/// Accepts `"none"`, `"off"`, or `"0"` (disables the threshold -> `0`), or a
+/// Go-style duration (`30m`, `2h`, `1h30m`, `90s`, etc.) in `1s..=30d`.
+pub fn parse_task_budget(raw: &str) -> anyhow::Result<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed == "0"
+    {
+        return Ok(0);
+    }
+    if trimmed.starts_with('-') {
+        anyhow::bail!(
+            "duration {} must not be negative (use e.g. 30m, 2h, 1h30m, or none)",
+            crate::gostd::strconv::quote(raw)
+        );
+    }
+    let dur = crate::gostd::time::parse_duration(trimmed).map_err(|e| {
+        anyhow::anyhow!(
+            "invalid duration {}: {e} (use e.g. 30m, 2h, 1h30m, or none)",
+            crate::gostd::strconv::quote(raw)
+        )
+    })?;
+    let secs = dur.as_secs() as i64;
+    if dur.is_zero() {
+        return Ok(0);
+    }
+    if secs < 1 {
+        anyhow::bail!(
+            "duration {} must be at least 1s (or none)",
+            crate::gostd::strconv::quote(raw)
+        );
+    }
+    if secs > MAX_TASK_BUDGET_SECS {
+        anyhow::bail!(
+            "duration {} exceeds maximum 30d",
+            crate::gostd::strconv::quote(raw)
+        );
+    }
+    Ok(secs)
+}
+
+/// Formats a duration in seconds as a short human string (`45s`, `18m`, `2h`, `1h12m`, `2d3h`).
+pub fn format_duration_short(secs: u64) -> String {
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    if days > 0 {
+        if hours > 0 {
+            format!("{days}d{hours}h")
+        } else {
+            format!("{days}d")
+        }
+    } else if hours > 0 {
+        if mins > 0 {
+            format!("{hours}h{mins}m")
+        } else {
+            format!("{hours}h")
+        }
+    } else {
+        format!("{mins}m")
+    }
+}
+
 /// Fleet task store configuration (`Config.tasks`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TasksConfig {
     /// Registered promoted check script per source (`source -> name or {name, sha256}`).
     /// Defaults to empty; a source with no entry cannot stamp `check_rev` from `agent run --task`.
     pub checks: std::collections::BTreeMap<String, TaskCheckConfig>,
+    /// Default check-in duration applied when a task is claimed without `--budget`
+    /// (`""` -> `2h`; `"none"`/`"0"` disables the default check-in threshold).
+    pub default_budget: String,
+    /// Optional explicit staleness silence threshold (`""` -> `min(budget/2, 30m)` when
+    /// `budget > 0`; `"none"`/`"0"` disables staleness alerts).
+    pub stale_after: String,
 }
 
 impl TasksConfig {
-    /// Validates `checks`.
+    /// Validates `checks`, `default_budget`, and `stale_after`.
     pub fn validate(&self) -> anyhow::Result<()> {
         for (source, check) in &self.checks {
             validate_task_check_entry(source, check)?;
         }
+        if !self.default_budget.trim().is_empty() {
+            parse_task_budget(&self.default_budget).with_context(|| "tasks.default_budget")?;
+        }
+        if !self.stale_after.trim().is_empty() {
+            parse_task_budget(&self.stale_after).with_context(|| "tasks.stale_after")?;
+        }
         Ok(())
+    }
+
+    /// Effective default check-in threshold in seconds (`0` = disabled).
+    pub fn default_budget_secs(&self) -> i64 {
+        let trimmed = self.default_budget.trim();
+        if trimmed.is_empty() {
+            DEFAULT_TASK_BUDGET.as_secs() as i64
+        } else {
+            parse_task_budget(trimmed).unwrap_or(DEFAULT_TASK_BUDGET.as_secs() as i64)
+        }
+    }
+
+    /// Effective staleness silence threshold in seconds for a task with `budget_secs`
+    /// (`0` = disabled).
+    pub fn stale_secs_for(&self, budget_secs: i64) -> i64 {
+        let trimmed = self.stale_after.trim();
+        if !trimmed.is_empty() {
+            return parse_task_budget(trimmed).unwrap_or(0);
+        }
+        if budget_secs <= 0 {
+            return 0;
+        }
+        (budget_secs / 2)
+            .max(60)
+            .min(DEFAULT_TASK_STALE_MAX.as_secs() as i64)
     }
 
     /// Returns the registered promoted check config for `source`, if any.
@@ -1053,6 +1169,40 @@ impl Config {
                             json_kind(script_val)
                         ),
                     }
+                }
+                continue;
+            }
+            if equal_fold(k, "default_budget") {
+                match v {
+                    Value::Null => self.tasks.default_budget.clear(),
+                    Value::String(s) => {
+                        parse_task_budget(s).with_context(|| "tasks.default_budget")?;
+                        self.tasks.default_budget = s.trim().to_string();
+                        if let Some(m) = meta.as_deref_mut() {
+                            m.set_keys.insert("tasks.default_budget".to_string());
+                        }
+                    }
+                    _ => anyhow::bail!(
+                        "json: cannot unmarshal {} into Go struct field TasksConfig.default_budget of type string",
+                        json_kind(v)
+                    ),
+                }
+                continue;
+            }
+            if equal_fold(k, "stale_after") {
+                match v {
+                    Value::Null => self.tasks.stale_after.clear(),
+                    Value::String(s) => {
+                        parse_task_budget(s).with_context(|| "tasks.stale_after")?;
+                        self.tasks.stale_after = s.trim().to_string();
+                        if let Some(m) = meta.as_deref_mut() {
+                            m.set_keys.insert("tasks.stale_after".to_string());
+                        }
+                    }
+                    _ => anyhow::bail!(
+                        "json: cannot unmarshal {} into Go struct field TasksConfig.stale_after of type string",
+                        json_kind(v)
+                    ),
                 }
                 continue;
             }
@@ -1784,5 +1934,52 @@ mod stage_text_tests {
         let mut quiet_only = merged.clone();
         quiet_only.quiet = !merged.quiet;
         assert!(!merged.manage_cache_affected(&quiet_only));
+    }
+
+    #[test]
+    fn tasks_budget_and_stale_config_parsing_and_formatting() {
+        assert_eq!(super::parse_task_budget("2h").unwrap(), 7200);
+        assert_eq!(super::parse_task_budget("90m").unwrap(), 5400);
+        assert_eq!(super::parse_task_budget("1h30m").unwrap(), 5400);
+        assert_eq!(super::parse_task_budget("none").unwrap(), 0);
+        assert_eq!(super::parse_task_budget("off").unwrap(), 0);
+        assert_eq!(super::parse_task_budget("0").unwrap(), 0);
+        assert!(super::parse_task_budget("-5m").is_err());
+        assert!(super::parse_task_budget("bogus").is_err());
+        assert!(super::parse_task_budget("999h").is_err());
+
+        assert_eq!(super::format_duration_short(0), "0s");
+        assert_eq!(super::format_duration_short(45), "45s");
+        assert_eq!(super::format_duration_short(240), "4m");
+        assert_eq!(super::format_duration_short(7200), "2h");
+        assert_eq!(super::format_duration_short(2 * 3600 + 14 * 60), "2h14m");
+
+        let mut cfg = super::static_default_config();
+        assert_eq!(cfg.tasks.default_budget_secs(), 7200);
+        assert_eq!(cfg.tasks.stale_secs_for(7200), 1800); // min(1h, 30m) = 30m
+        assert_eq!(cfg.tasks.stale_secs_for(1200), 600); // min(10m, 30m) = 10m
+        assert_eq!(cfg.tasks.stale_secs_for(0), 0); // --budget none disables default stale window unless tasks.stale_after is set
+
+        let mut meta = super::ConfigMeta::default();
+        cfg.unmarshal_json_with_meta(
+            br#"{"tasks":{"default_budget":"90m","stale_after":"20m"}}"#,
+            Some(&mut meta),
+        )
+        .unwrap();
+        assert_eq!(cfg.tasks.default_budget_secs(), 5400);
+        assert_eq!(cfg.tasks.stale_secs_for(5400), 1200);
+        assert!(meta.set_keys.contains("tasks.default_budget"));
+        assert!(meta.set_keys.contains("tasks.stale_after"));
+
+        cfg.unmarshal_json(br#"{"tasks":{"default_budget":"none","stale_after":"none"}}"#)
+            .unwrap();
+        assert_eq!(cfg.tasks.default_budget_secs(), 0);
+        assert_eq!(cfg.tasks.stale_secs_for(7200), 0);
+
+        let mut bad = super::static_default_config();
+        let err = bad
+            .unmarshal_json(br#"{"tasks":{"default_budget":"invalid"}}"#)
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("tasks.default_budget"));
     }
 }

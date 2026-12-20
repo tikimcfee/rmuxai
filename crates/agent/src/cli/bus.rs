@@ -446,6 +446,9 @@ pub struct BusInfo {
     /// Live install watcher health when `task_store` is on: `"running"` or `"stopped: <reason>"`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub install_watcher_status: String,
+    /// Live hub reconciler health when `task_store` is on: `"running"` or `"stopped: <reason>"`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reconciler_status: String,
     /// Live host-version funnel health: `"running"` or `"stopped: <reason>"`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub version_funnel_status: String,
@@ -494,6 +497,7 @@ impl Default for BusInfo {
             non_agent_namespaces: true,
             non_agent_namespaces_setting: None,
             install_watcher_status: String::new(),
+            reconciler_status: String::new(),
             version_funnel_status: String::new(),
             store_backstop_status: String::new(),
             config_watcher_status: String::new(),
@@ -1235,6 +1239,19 @@ pub fn serve_bus_with_log(
     } else {
         (None, None)
     };
+    // Model-free task & fleet reconciler: runs only while this host serves
+    // the fleet task store (`serve_tasks`), delivering one-shot check-in and
+    // stall alerts over normal `send` and auto-clearing resolved keys.
+    let (reconciler, reconciler_err) = if serve_tasks {
+        let (r, err) = super::bus_reconcile::HubReconciler::start_or_log(
+            nc.clone(),
+            Arc::clone(ctx.service()?),
+            super::bus_gone::stderr_log(),
+        );
+        (r.map(Arc::new), err)
+    } else {
+        (None, None)
+    };
     // Event-driven practice cache watcher: runs on hosts that do not have a
     // local practice source configured, syncing snapshots from `serves/practice`
     // on liveliness and `CHANGED_PRACTICE` events (zero timers, zero disk writes
@@ -1372,6 +1389,8 @@ pub fn serve_bus_with_log(
         let config_watcher_info = config_watcher_status.clone();
         let installs_ref = installs.as_ref().map(Arc::clone);
         let install_err = install_watcher_err.clone();
+        let reconciler_ref = reconciler.as_ref().map(Arc::clone);
+        let rec_err = reconciler_err.clone();
         let stream_handle = stream_status.clone();
         let stream_sock = stream_socket_str.clone();
         let control_handle = control_status.clone();
@@ -1383,6 +1402,11 @@ pub fn serve_bus_with_log(
             let config_watcher_status = config_watcher_info.label();
             let install_watcher_status = match (&installs_ref, &install_err) {
                 (Some(w), _) => w.status_label(),
+                (None, Some(err)) => format!("stopped: {err}"),
+                (None, None) => String::new(),
+            };
+            let reconciler_status = match (&reconciler_ref, &rec_err) {
+                (Some(r), _) => r.status_label(),
                 (None, Some(err)) => format!("stopped: {err}"),
                 (None, None) => String::new(),
             };
@@ -1409,6 +1433,7 @@ pub fn serve_bus_with_log(
                 non_agent_namespaces: serve_non_agent_namespaces,
                 non_agent_namespaces_setting,
                 install_watcher_status,
+                reconciler_status,
                 version_funnel_status,
                 store_backstop_status,
                 config_watcher_status,
@@ -1462,6 +1487,9 @@ pub fn serve_bus_with_log(
             restart_ctrl.stop();
             if let Some(installs) = installs {
                 installs.stop();
+            }
+            if let Some(reconciler) = reconciler {
+                reconciler.stop();
             }
             gone.stop();
             if let Some(t) = serves_index.as_mut() {
@@ -1544,6 +1572,9 @@ pub fn serve_bus_with_log(
     gone.stop();
     if let Some(installs) = installs {
         installs.stop();
+    }
+    if let Some(reconciler) = reconciler {
+        reconciler.stop();
     }
     if let Some(cw) = config_watcher {
         cw.stop();
@@ -3541,6 +3572,9 @@ struct BusStatusOut {
     /// Install watcher status when task_store is on ("running" or "stopped: ...").
     #[serde(skip_serializing_if = "String::is_empty")]
     install_watcher: String,
+    /// Hub reconciler status when task_store is on ("running" or "stopped: ...").
+    #[serde(skip_serializing_if = "String::is_empty")]
+    reconciler: String,
     /// Host-version funnel status ("running" or "stopped: ...").
     #[serde(skip_serializing_if = "String::is_empty")]
     version_funnel: String,
@@ -3703,6 +3737,7 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         }
         .to_string();
         out.install_watcher = info.install_watcher_status;
+        out.reconciler = info.reconciler_status;
         out.version_funnel = info.version_funnel_status;
         out.store_backstop = info.store_backstop_status;
         out.config_watcher = info.config_watcher_status;
@@ -3818,6 +3853,9 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
     out += &format!("  control: {control_label} ({control_sock})\n");
     if !info.install_watcher_status.is_empty() {
         out += &format!("  install watcher: {}\n", info.install_watcher_status);
+    }
+    if !info.reconciler_status.is_empty() {
+        out += &format!("  reconciler: {}\n", info.reconciler_status);
     }
     if !info.version_funnel_status.is_empty() {
         out += &format!("  version funnel: {}\n", info.version_funnel_status);
