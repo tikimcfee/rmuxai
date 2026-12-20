@@ -72,6 +72,11 @@ pub const STATE_KEY_EFFORT: &str = "_effort";
 /// named via `/rename <agent.name>` (or confirmed already carries that title),
 /// so an agy session is named at most once per conversation.
 pub const STATE_KEY_NAMED: &str = "_named";
+/// Last terminal display label (`g3d-termd` protocol 1.13 `set_label`) written
+/// automatically by rmuxai. If the terminal's live label is non-empty and
+/// differs from this value, the user renamed it manually and rmuxai leaves it
+/// alone.
+pub const STATE_KEY_TERM_LABEL: &str = "_term_label";
 /// Practice snapshot revision (`vN` as integer string) active when this run started.
 pub const STATE_KEY_PRACTICE_VER: &str = "_practice_ver";
 /// Short SHA-256 prefix of the practice snapshot active when this run started.
@@ -753,6 +758,9 @@ impl AgentService {
         };
         if res.is_ok() && is_agy_idle_stop && out.is_none() {
             self.maybe_name_agy_session(&agent, &hr);
+        }
+        if res.is_ok() && matches!(hr.event.as_str(), "Stop" | "SessionStart") {
+            self.sync_terminal_label(&agent, &hr);
         }
         (out, res)
     }
@@ -1951,6 +1959,61 @@ impl AgentService {
             && why.is_empty()
         {
             let _ = self.set_state(&agent.name, STATE_KEY_NAMED, &session_id);
+        }
+    }
+
+    /// Keeps `agent`'s persistent `g3d-termd` terminal label (protocol 1.13) in
+    /// sync with the harness's session title (falling back to `agent.name`),
+    /// while respecting any manual user override via `g3d rename`.
+    pub(crate) fn sync_terminal_label(&self, agent: &Agent, hr: &HookReport) {
+        let Ok(ops) = self.ops_for(agent) else {
+            return;
+        };
+        let Ok(Some(current)) = ops.session_label(&agent.session_name) else {
+            // Daemon predates feature `label`, or fake Ops without labels.
+            return;
+        };
+        let session_id = if !hr.session_id.is_empty() {
+            hr.session_id.clone()
+        } else {
+            self.state_value(&agent.name, STATE_KEY_SESSION_ID)
+        };
+        let transcript = if !hr.transcript.is_empty() {
+            hr.transcript.clone()
+        } else {
+            self.state_value(&agent.name, STATE_KEY_TRANSCRIPT)
+        };
+        let backend = self
+            .provider(agent)
+            .ok()
+            .and_then(|p| {
+                p.as_transcript_provider()
+                    .map(|tp| tp.transcript_reader().harness().to_string())
+            })
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| agent.backend.clone());
+        let cli_title = session_name(&backend, &session_id, &transcript);
+        let raw_desired = if !cli_title.is_empty() {
+            cli_title
+        } else {
+            agent.name.clone()
+        };
+        let desired = g3d_wire::sanitize_label(&raw_desired);
+        if desired.is_empty() {
+            return;
+        }
+        let last_auto = self.state_value(&agent.name, STATE_KEY_TERM_LABEL);
+        // Respect a manual `g3d rename` / Stage rename: if the live label is
+        // non-empty and differs from what rmuxai last wrote, leave it alone.
+        if !current.is_empty() && current != last_auto && current != desired {
+            return;
+        }
+        if current != desired {
+            if let Ok(true) = ops.set_label(&agent.session_name, &desired) {
+                let _ = self.set_state(&agent.name, STATE_KEY_TERM_LABEL, &desired);
+            }
+        } else if last_auto != desired {
+            let _ = self.set_state(&agent.name, STATE_KEY_TERM_LABEL, &desired);
         }
     }
 

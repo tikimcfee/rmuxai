@@ -1067,6 +1067,12 @@ impl AgentService {
         let session_name = self.cfg.session_name(name);
         ops.create_session_in(&session_name, dir, &env)
             .context("creating session")?;
+        // Label immediately with the agent name as a human-readable default;
+        // once the harness records a session title, `sync_terminal_label`
+        // promotes the label (unless the user manually ran `g3d rename`).
+        if !name.is_empty() {
+            let _ = ops.set_label(&session_name, name);
+        }
         // Clear any snapshot log from an earlier cleaned-up run of the same name
         // so `agent logs --terminal` reads live scrollback while this session runs.
         let _ = std::fs::remove_file(self.cfg.log_path(name));
@@ -1146,6 +1152,15 @@ impl AgentService {
                 return rollback(e.context("storing its state"));
             }
             self.publish_changed_id(agent_bus::CHANGED_STATE, &opts.name);
+        }
+        if internal.replacing.is_none()
+            && !opts.name.is_empty()
+            && !opts
+                .state
+                .iter()
+                .any(|(k, _)| k == super::STATE_KEY_TERM_LABEL)
+        {
+            let _ = self.set_state(&opts.name, super::STATE_KEY_TERM_LABEL, &opts.name);
         }
         if internal.replacing.is_some() {
             self.publish_run_replaced(&agent);

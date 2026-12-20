@@ -30,6 +30,9 @@ pub struct SessionRespawnSpec {
     /// Optional explicit argv for `g3d_wire::Create.argv` (`None` runs the
     /// account's default login shell).
     pub argv: Option<Vec<String>>,
+    /// Optional persistent display label (`set_label`, protocol 1.13) captured
+    /// before killing the terminal and restored when recreated.
+    pub label: Option<String>,
 }
 
 /// How `agent attach` (or `spawn`/`resume --attach`) opens a local terminal.
@@ -191,6 +194,20 @@ pub trait Ops: Send + Sync {
         _lines: i32,
     ) -> Result<Option<g3d_wire::CaptureGridReply>> {
         Ok(None)
+    }
+
+    /// Returns `session`'s persistent display label (`set_label`, protocol 1.13),
+    /// `Ok(Some(""))` when supported and unset, or `Ok(None)` when the daemon
+    /// predates feature `label` (or the multiplexer does not support labels).
+    fn session_label(&self, _session: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Sets `session`'s persistent display label (`set_label`, protocol 1.13).
+    /// Returns `Ok(true)` when written, `Ok(false)` when unsupported (daemon
+    /// predates feature `label` or fake multiplexer).
+    fn set_label(&self, _session: &str, _label: &str) -> Result<bool> {
+        Ok(false)
     }
 
     /// Maps the root process PID of each live terminal to its terminal id.
@@ -382,6 +399,14 @@ impl<T: Ops + ?Sized> Ops for &T {
         (**self).session_env(session, name)
     }
 
+    fn session_label(&self, session: &str) -> Result<Option<String>> {
+        (**self).session_label(session)
+    }
+
+    fn set_label(&self, session: &str, label: &str) -> Result<bool> {
+        (**self).set_label(session, label)
+    }
+
     fn first_pane(&self, session: &str) -> Result<PaneInfo> {
         (**self).first_pane(session)
     }
@@ -516,6 +541,14 @@ impl<T: Ops + ?Sized> Ops for Box<T> {
         (**self).session_env(session, name)
     }
 
+    fn session_label(&self, session: &str) -> Result<Option<String>> {
+        (**self).session_label(session)
+    }
+
+    fn set_label(&self, session: &str, label: &str) -> Result<bool> {
+        (**self).set_label(session, label)
+    }
+
     fn first_pane(&self, session: &str) -> Result<PaneInfo> {
         (**self).first_pane(session)
     }
@@ -648,6 +681,14 @@ impl<T: Ops + ?Sized> Ops for Arc<T> {
 
     fn session_env(&self, session: &str, name: &str) -> String {
         (**self).session_env(session, name)
+    }
+
+    fn session_label(&self, session: &str) -> Result<Option<String>> {
+        (**self).session_label(session)
+    }
+
+    fn set_label(&self, session: &str, label: &str) -> Result<bool> {
+        (**self).set_label(session, label)
     }
 
     fn first_pane(&self, session: &str) -> Result<PaneInfo> {

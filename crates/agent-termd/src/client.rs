@@ -91,6 +91,8 @@ pub struct TerminalStatus {
     #[serde(default)]
     pub title: String,
     #[serde(default)]
+    pub label: String,
+    #[serde(default)]
     pub cols: u16,
     #[serde(default)]
     pub rows: u16,
@@ -1148,11 +1150,13 @@ impl Client {
             None => (caller_env_os(), HashMap::new()),
         };
         let cwd = resolve_terminal_cwd(&found.pwd, &found.cwd);
+        let label = (!found.label.is_empty()).then(|| found.label.clone());
         Ok(Some(SessionRespawnSpec {
             cwd,
             base_env,
             req_env,
             argv: None,
+            label,
         }))
     }
 
@@ -1175,7 +1179,11 @@ impl Client {
             spec.base_env.clone(),
             &req_env,
             spec.argv.as_deref(),
-        )
+        )?;
+        if let Some(label) = spec.label.as_deref().filter(|l| !l.is_empty()) {
+            let _ = self.set_label(session, label);
+        }
+        Ok(())
     }
 
     /// Like [`Self::respawn_pane`], overlaying `extra_env` onto the session's
@@ -1297,6 +1305,50 @@ impl Client {
     pub fn session_names(&self) -> Result<Vec<String>> {
         let st = self.status()?;
         Ok(st.terminals.into_iter().map(|t| t.id).collect())
+    }
+
+    /// Returns `session`'s persistent display label (`set_label`, protocol 1.13),
+    /// `Ok(Some(""))` when supported and unset, or `Ok(None)` when the daemon
+    /// predates feature `label`.
+    pub fn session_label(&self, session: &str) -> Result<Option<String>> {
+        let mut supported = false;
+        let label = with_read_conn_as(&self.ns, false, &self.client, |c| {
+            if !c.welcome.features.iter().any(|f| f == "label") {
+                return Ok(String::new());
+            }
+            supported = true;
+            let st = status_on(c, &self.ns)?;
+            Ok(st
+                .terminals
+                .into_iter()
+                .find(|t| t.id == session)
+                .map(|t| t.label)
+                .unwrap_or_default())
+        })?;
+        Ok(supported.then_some(label))
+    }
+
+    /// Sets `session`'s persistent display label (`set_label`, protocol 1.13).
+    /// Returns `Ok(true)` when accepted, `Ok(false)` when the daemon predates
+    /// feature `label`.
+    pub fn set_label(&self, session: &str, label: &str) -> Result<bool> {
+        let clean = g3d_wire::sanitize_label(label);
+        let mut supported = false;
+        with_read_conn_as(&self.ns, false, &self.client, |c| {
+            if !c.welcome.features.iter().any(|f| f == "label") {
+                return Ok(());
+            }
+            supported = true;
+            let _: g3d_wire::SetLabelReply = request(
+                c,
+                g3d_wire::Op::SetLabel(g3d_wire::SetLabel {
+                    id: session.to_owned(),
+                    label: clean.clone(),
+                }),
+            )?;
+            Ok(())
+        })?;
+        Ok(supported)
     }
 
     /// Returns a variable from `session`'s environment (preferring the create
@@ -1718,6 +1770,14 @@ impl Ops for Client {
 
     fn session_env(&self, session: &str, name: &str) -> String {
         Client::session_env(self, session, name)
+    }
+
+    fn session_label(&self, session: &str) -> Result<Option<String>> {
+        Client::session_label(self, session)
+    }
+
+    fn set_label(&self, session: &str, label: &str) -> Result<bool> {
+        Client::set_label(self, session, label)
     }
 
     fn first_pane(&self, session: &str) -> Result<PaneInfo> {

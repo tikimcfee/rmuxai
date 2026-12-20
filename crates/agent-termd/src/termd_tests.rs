@@ -902,6 +902,95 @@ fn test_respawn_pane_preserves_base_and_request_env() {
     drop(ln);
 }
 
+#[test]
+fn test_session_label_and_respawn_preserves_label() {
+    let mut env = EnvGuard::lock();
+    let dir = ShortDir::new("gmxt-lbl-");
+    let ns = "agents";
+    let sock_path = dir.path().join(format!("termd-{ns}.sock"));
+    let ln = UnixListener::bind(&sock_path).unwrap();
+    let ln_clone = ln.try_clone().unwrap();
+
+    let work_dir = ShortDir::new("gmxt-lwork-");
+    let work_dir_str = work_dir.path().to_string_lossy().into_owned();
+    let (tx, rx) = mpsc::sync_channel(4);
+
+    std::thread::spawn(move || {
+        let mut current_label = "general-os-agy".to_owned();
+        for _ in 0..8 {
+            let Ok((mut conn, _)) = ln_clone.accept() else {
+                return;
+            };
+            if read_one_frame(&mut conn).is_none() {
+                continue;
+            }
+            let welcome = json!({
+                "proto": [1, 13],
+                "daemon": "g3d-termd/mock",
+                "engine": "mock",
+                "ns": ns,
+                "pid": std::process::id(),
+                "features": ["status", "env", "label"],
+                "max_frame": frame::DEFAULT_MAX_FRAME,
+                "instance": "inst-mock",
+            });
+            let _ = conn.write_all(&frame::encode_json(ty::WELCOME, 0, &welcome));
+            let Some(req_frame) = read_one_frame(&mut conn) else {
+                continue;
+            };
+            let req: Value = serde_json::from_slice(&req_frame.payload).unwrap();
+            let reply = match req["op"].as_str() {
+                Some("status") => json!({
+                    "req": req["req"],
+                    "ok": true,
+                    "status": {
+                        "daemon": {"ns": ns},
+                        "terminals": [
+                            {"id": "agent-w", "handle": 1, "pid": 4321, "cwd": work_dir_str, "label": current_label},
+                        ],
+                    },
+                }),
+                Some("env") => json!({"req": req["req"], "ok": true, "env": []}),
+                Some("kill") => json!({"req": req["req"], "ok": true}),
+                Some("create") => json!({"req": req["req"], "ok": true}),
+                Some("set_label") => {
+                    let lbl = req["label"].as_str().unwrap_or_default().to_owned();
+                    current_label = lbl.clone();
+                    let _ = tx.send(lbl.clone());
+                    json!({"req": req["req"], "ok": true, "id": req["id"], "label": lbl})
+                }
+                _ => json!({"req": req["req"], "ok": true}),
+            };
+            let _ = conn.write_all(&frame::encode_json(ty::REPLY, 0, &reply));
+        }
+    });
+
+    env.set("G3D_TERMD_DIR", dir.path());
+    env.set(TEST_SERVER_ENV, dir.path());
+    env.remove("G3D_TERMD_SOCKET");
+
+    let c = Client::new(Options {
+        namespace: ns.to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        c.session_label("agent-w").unwrap().as_deref(),
+        Some("general-os-agy")
+    );
+    c.respawn_pane("agent-w").unwrap();
+    let restored = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(restored, "general-os-agy");
+
+    assert!(
+        c.set_label("agent-w", "  Fix\x1b[31m Scroll Feel\n ")
+            .unwrap()
+    );
+    let sanitized = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(sanitized, "Fix[31m Scroll Feel");
+    drop(ln);
+}
+
 // --- Ported tests from internal/termdwire/termdwire_test.go ---
 
 #[test]

@@ -189,6 +189,7 @@ fn op_name(op: &g3d_wire::Op) -> &'static str {
         Op::Viewport(_) => "viewport",
         Op::Sync(_) => "sync",
         Op::Suspend(_) => "suspend",
+        Op::SetLabel(_) => "set_label",
     }
 }
 
