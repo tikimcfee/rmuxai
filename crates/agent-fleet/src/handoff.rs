@@ -10,7 +10,7 @@ use agent_bus::FleetHandoff;
 use agent_source::Source as _;
 use agent_store::Time;
 use anyhow::{Context as _, Result, anyhow};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 /// State key under which an agent's explicit handoff document path is stored.
 pub const STATE_KEY_HANDOFF: &str = "handoff";
@@ -35,8 +35,14 @@ impl Stale {
         FleetHandoff {
             agent: agent.into(),
             path: path.as_ref().to_string_lossy().into_owned(),
-            doc_at: self.doc_at.0.into(),
-            commit_at: self.commit_at.0.into(),
+            doc_at: agent_bus::Time::from_timestamp_offset(
+                self.doc_at.timestamp(),
+                self.doc_at.offset(),
+            ),
+            commit_at: agent_bus::Time::from_timestamp_offset(
+                self.commit_at.timestamp(),
+                self.commit_at.offset(),
+            ),
             error: String::new(),
         }
     }
@@ -196,7 +202,9 @@ pub fn stale(path: impl AsRef<Path>) -> Result<Option<Stale>> {
     let modified = meta
         .modified()
         .with_context(|| format!("reading mtime of {}", path.display()))?;
-    let doc_at = Time::from(DateTime::<Utc>::from(modified)).utc();
+    let doc_ts = Timestamp::try_from(modified)
+        .with_context(|| format!("converting mtime of {}", path.display()))?;
+    let doc_at = Time::from_utc(doc_ts);
 
     let dir = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -240,9 +248,9 @@ fn latest_revision_at(dir: &Path) -> Result<Option<Time>> {
     let Some(secs) = src.head_timestamp()? else {
         return Ok(None);
     };
-    let dt = DateTime::<Utc>::from_timestamp(secs, 0)
-        .ok_or_else(|| anyhow!("HEAD timestamp {secs} out of range in {}", dir.display()))?;
-    Ok(Some(Time::from(dt).utc()))
+    let ts = Timestamp::from_second(secs)
+        .map_err(|_| anyhow!("HEAD timestamp {secs} out of range in {}", dir.display()))?;
+    Ok(Some(Time::from_utc(ts)))
 }
 
 /// Tells revived agents not to send a noisy "back and ready" reply (which

@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use regex::Regex;
 use serde::Serialize;
 
@@ -56,7 +56,7 @@ pub struct FailedCommand {
     pub args: Vec<String>,
     pub exit_code: i64,
     pub error: String,
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
 }
 
 /// A failed tool call in a transcript.
@@ -69,7 +69,7 @@ pub struct FailedTool {
     pub command: String,
     /// The tool's result.
     pub error: String,
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
 }
 
 /// A message into a session from a person or a peer.
@@ -77,7 +77,7 @@ pub struct FailedTool {
 pub struct Prompt {
     pub session: String,
     pub text: String,
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
 }
 
 /// One recurring failure.
@@ -90,8 +90,8 @@ pub struct Group {
     pub count: usize,
     /// The distinct sessions (`harness:id`) or agents it was seen from.
     pub sources: Vec<String>,
-    pub first: DateTime<Utc>,
-    pub last: DateTime<Utc>,
+    pub first: Timestamp,
+    pub last: Timestamp,
     /// The scoped projects it was seen in, when the evidence pools several
     /// (the global dream's); empty otherwise.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -109,7 +109,7 @@ impl Group {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Correction {
     pub session: String,
-    pub at: DateTime<Utc>,
+    pub at: Timestamp,
     pub excerpt: String,
 }
 
@@ -117,7 +117,7 @@ pub struct Correction {
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Evidence {
     /// Counted from here on.
-    pub since: Option<DateTime<Utc>>,
+    pub since: Option<Timestamp>,
     /// Failed `agent` commands counted (noise left out), and their groups.
     pub commands_failed: usize,
     pub commands: Vec<Group>,
@@ -477,7 +477,7 @@ pub fn bursts(cmds: &[FailedCommand]) -> Vec<bool> {
     for end in 0..idx.len() {
         let e = &cmds[idx[end]];
         while cmds[idx[start]].agent != e.agent
-            || (e.at - cmds[idx[start]].at).num_milliseconds() > BURST_WINDOW_MS
+            || e.at.duration_since(cmds[idx[start]].at).as_millis() > i128::from(BURST_WINDOW_MS)
         {
             start += 1;
         }
@@ -496,12 +496,12 @@ pub fn bursts(cmds: &[FailedCommand]) -> Vec<bool> {
 struct Acc {
     count: usize,
     sources: BTreeSet<String>,
-    first: Option<DateTime<Utc>>,
-    last: Option<DateTime<Utc>>,
+    first: Option<Timestamp>,
+    last: Option<Timestamp>,
 }
 
 impl Acc {
-    fn add(&mut self, source: &str, at: DateTime<Utc>) {
+    fn add(&mut self, source: &str, at: Timestamp) {
         self.count += 1;
         self.sources.insert(source.to_string());
         self.first = Some(self.first.map_or(at, |f| f.min(at)));
@@ -724,8 +724,8 @@ pub fn corrections(prompts: &[Prompt]) -> Vec<Correction> {
 
 // The digest's section.
 
-fn day(t: DateTime<Utc>) -> String {
-    t.format("%m-%d").to_string()
+fn day(t: Timestamp) -> String {
+    t.strftime("%m-%d").to_string()
 }
 
 fn group_line(g: &Group, noun: &str) -> String {
@@ -802,7 +802,7 @@ pub fn format(e: &Evidence) -> String {
     let mut b = String::from("\n## evidence\n\n");
     let since = e
         .since
-        .map(|t| format!(" since {}", t.format("%Y-%m-%d %H:%M UTC")))
+        .map(|t| format!(" since {}", t.strftime("%Y-%m-%d %H:%M UTC")))
         .unwrap_or_default();
     let _ = writeln!(
         b,
@@ -856,7 +856,7 @@ pub fn format(e: &Evidence) -> String {
             format!(
                 "- `{}` {}: {}\n",
                 c.session,
-                c.at.format("%m-%d %H:%M"),
+                c.at.strftime("%m-%d %H:%M"),
                 c.excerpt
             )
         })

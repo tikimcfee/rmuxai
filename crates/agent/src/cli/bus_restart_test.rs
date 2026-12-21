@@ -487,7 +487,9 @@ fn turn_boundary_restart_survives_waiting_prompt_re_verifies_idle_and_upgrades_p
     assert!(host.svc.agent_staleness(&agent, false).practice_stale);
 
     // Put worker mid-turn (`processing`).
-    let stale_prev_turn_at = BusTime(Time::now().0 - chrono::Duration::seconds(5));
+    let stale_prev_turn_at =
+        BusTime::from_timestamp_offset(Time::now().timestamp(), Time::now().offset())
+            - jiff::SignedDuration::from_secs(5);
     set_state(
         &host.store,
         "worker",

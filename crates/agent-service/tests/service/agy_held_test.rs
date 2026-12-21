@@ -119,7 +119,12 @@ fn reported_long_ago(env: &TestEnv, name: &str) {
         .get_state(name, STATE_KEY_STATUS)
         .unwrap()
         .expect("a reported status");
-    e.updated_at = Time(chrono::Local::now().fixed_offset() - chrono::Duration::seconds(10));
+    let z = jiff::ZonedDateTime::now();
+    let ts = z
+        .timestamp()
+        .checked_sub(jiff::SignedDuration::from_secs(10))
+        .unwrap();
+    e.updated_at = Time::from_timestamp_offset(ts, jiff::tz::TimeZone::system().to_offset(ts));
     env.store.set_state(&e).unwrap();
 }
 
@@ -971,7 +976,7 @@ fn flushed_typed_lines(env: &TestEnv, name: &str, marker: &str) -> Vec<String> {
 /// Backdates a timestamp state key (e.g. `_sent_at`, `_turn_at`) so the next
 /// hook's `Time::now()` is deterministically strictly later without sleeping.
 fn backdate_state_time(env: &TestEnv, name: &str, key: &str, secs: i64) {
-    let ts = (Time::now() - chrono::TimeDelta::seconds(secs)).format_rfc3339_nano();
+    let ts = (Time::now() - jiff::SignedDuration::from_secs(secs)).format_rfc3339_nano();
     env.set_state(name, key, &ts);
 }
 
@@ -1450,9 +1455,9 @@ fn test_agy_send_now_mid_turn_advances_turn_at_for_wait_next() {
     assert!(
         info.sent_at.before(&info.turn_at) && info.turn_at.before(&info.reported_at),
         "want sent < turn < reported after mid-turn --now, got {:?}, {:?}, {:?}",
-        info.sent_at.0,
-        info.turn_at.0,
-        info.reported_at.0
+        info.sent_at,
+        info.turn_at,
+        info.reported_at
     );
 
     let (wait_ctx, _cancel) =
@@ -1473,9 +1478,18 @@ fn test_agy_send_now_mid_turn_advances_turn_at_for_wait_next() {
                     status: i.status.to_string(),
                     detail: i.detail,
                     reported_status: i.reported_status.to_string(),
-                    reported_at: agent_bus::Time(i.reported_at.0),
-                    sent_at: agent_bus::Time(i.sent_at.0),
-                    turn_at: agent_bus::Time(i.turn_at.0),
+                    reported_at: agent_bus::Time::from_timestamp_offset(
+                        i.reported_at.timestamp(),
+                        i.reported_at.offset(),
+                    ),
+                    sent_at: agent_bus::Time::from_timestamp_offset(
+                        i.sent_at.timestamp(),
+                        i.sent_at.offset(),
+                    ),
+                    turn_at: agent_bus::Time::from_timestamp_offset(
+                        i.turn_at.timestamp(),
+                        i.turn_at.offset(),
+                    ),
                 })
             })),
             interval: std::time::Duration::from_millis(20),

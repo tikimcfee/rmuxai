@@ -166,7 +166,7 @@ fn the_next_step_follows_the_workers() {
 #[test]
 fn a_worker_idle_or_running_too_long_is_given_up() {
     let now = Time::now();
-    let mins = |m: i64| Time(now.0 - chrono::Duration::minutes(m));
+    let mins = |m: i64| now - jiff::SignedDuration::from_mins(m);
     let w = |started: i64| DreamWorker {
         started_at: mins(started),
         ..worker("g", ROLE_GENERATOR, WORKER_RUNNING)
@@ -201,10 +201,7 @@ fn a_worker_idle_or_running_too_long_is_given_up() {
     let why = given_up(&w(95), &here("waiting", None), &now).expect("waiting counts as running");
     assert!(why.starts_with("ran for 95"), "{why}");
     assert_eq!(
-        (
-            WORKER_IDLE_LIMIT.num_minutes(),
-            WORKER_RUN_LIMIT.num_minutes()
-        ),
+        (WORKER_IDLE_LIMIT.as_mins(), WORKER_RUN_LIMIT.as_mins()),
         (30, 90)
     );
     // A worker given up is abandoned like a gone one.
@@ -233,7 +230,7 @@ fn run_gives_up_a_worker_idle_too_long() {
         .termd_ops()
         .create_session(&format!("rpc-cli-{synth}"), &Default::default())
         .unwrap();
-    let long_ago = Time(Time::now().0 - chrono::Duration::minutes(40));
+    let long_ago = Time::now() - jiff::SignedDuration::from_mins(40);
     g.env
         .store()
         .set_state(&agent_store::StateEntry {
@@ -245,7 +242,7 @@ fn run_gives_up_a_worker_idle_too_long() {
         .unwrap();
     let p = presence_of(&g.env, &synth);
     assert!(
-        matches!(&p, Presence::Here { status, idle_since: Some(t) } if status == "idle" && t.0 == long_ago.0),
+        matches!(&p, Presence::Here { status, idle_since: Some(t) } if status == "idle" && t.timestamp() == long_ago.timestamp()),
         "{p:?}"
     );
     g.env.set_env("AGENT_NAME", "");

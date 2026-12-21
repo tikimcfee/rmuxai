@@ -264,7 +264,7 @@ pub fn run_reconcile_pass(
         ..Default::default()
     };
     let plan = reconcile_plan(&tasks, &view.hosts, &alerted, now, &rec_cfg);
-    let store_now = agent_store::Time(now.0);
+    let store_now = agent_store::Time::from_timestamp_offset(now.timestamp(), now.offset());
 
     let result = deliver_and_sync_with(
         local_host,

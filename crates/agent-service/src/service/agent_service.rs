@@ -1006,7 +1006,11 @@ impl AgentService {
             bail!(
                 "agent {name} already exists (session {}, created {}): pick another name, or agent cleanup {name} first.{hint}",
                 existing.session_name,
-                existing.created_at.0.format("%Y-%m-%d %H:%M")
+                existing
+                    .created_at
+                    .timestamp()
+                    .to_zoned_datetime(jiff::tz::TimeZone::fixed(existing.created_at.offset()))
+                    .strftime("%Y-%m-%d %H:%M")
             );
         }
         Ok(())

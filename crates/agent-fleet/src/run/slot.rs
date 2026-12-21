@@ -28,7 +28,6 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
-use chrono::SecondsFormat;
 use serde::{Deserialize, Serialize};
 
 use agent_base::config::{run_slots_dir, validate_run_slot_entry};
@@ -329,7 +328,12 @@ fn read_holder(file: &mut File) -> Option<SlotHolder> {
 }
 
 fn now_utc_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true)
+    let ts = jiff::Timestamp::now();
+    format!(
+        "{}.{:09}Z",
+        ts.strftime("%Y-%m-%dT%H:%M:%S"),
+        ts.subsec_nanosecond()
+    )
 }
 
 fn sanitize_inline(s: &str) -> String {

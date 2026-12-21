@@ -654,8 +654,9 @@ impl Encode for Served {
                         note_server(
                             |s| {
                                 if s.up || s.down_since.is_empty() {
-                                    s.down_since = chrono::Utc::now()
-                                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+                                    s.down_since = jiff::Timestamp::now()
+                                        .strftime("%Y-%m-%dT%H:%M:%SZ")
+                                        .to_string();
                                 }
                                 s.up = false;
                                 s.error = err.clone();

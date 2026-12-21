@@ -1410,15 +1410,15 @@ fn land_scan_start(
         let oldest = items
             .iter()
             .filter(|it| !it.created_at.is_zero())
-            .min_by_key(|it| it.created_at.0);
+            .min_by_key(|it| it.created_at.timestamp());
         match oldest {
             Some(it) => {
-                let secs = it.created_at.0.timestamp();
+                let secs = it.created_at.timestamp().as_second();
                 let line = format!(
                     "{}scanning commits newer than the oldest open item {} ({})",
                     why.map(|w| format!("{w}; ")).unwrap_or_default(),
                     it.id,
-                    it.created_at.0.format("%Y-%m-%dT%H:%M:%SZ"),
+                    it.created_at.timestamp().strftime("%Y-%m-%dT%H:%M:%SZ"),
                 );
                 (ScanStart::Since(secs), Some(line))
             }

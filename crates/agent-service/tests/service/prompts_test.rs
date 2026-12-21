@@ -232,7 +232,12 @@ fn test_send_right_after_deny() {
     );
 
     // A deny long ago doesn't outweigh native.
-    let old = Time(chrono::Local::now().fixed_offset() - chrono::Duration::minutes(1));
+    let z = jiff::ZonedDateTime::now();
+    let ts = z
+        .timestamp()
+        .checked_sub(jiff::SignedDuration::from_mins(1))
+        .unwrap();
+    let old = Time::from_timestamp_offset(ts, jiff::tz::TimeZone::system().to_offset(ts));
     env.store
         .set_states(&[
             StateEntry {

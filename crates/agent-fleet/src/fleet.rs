@@ -26,7 +26,7 @@ use agent_store::task_items::TaskItemFilter;
 use agent_store::{Agent, AgentEvent, Store, Time as StoreTime};
 use agent_transcript::{KIND_SYSTEM, read_file as read_transcript_file};
 use anyhow::Result;
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OpenFlags};
 
 use crate::snapshot::{HostReadOptions, build_host_snapshot, collect_canonical_agents};
@@ -594,11 +594,7 @@ pub fn render_report(view: &FleetView) -> String {
                 let started = if ls.started_at.is_zero() {
                     "-".to_string()
                 } else {
-                    ls.started_at
-                        .0
-                        .with_timezone(&Utc)
-                        .format("%Y-%m-%d")
-                        .to_string()
+                    ls.started_at.timestamp().strftime("%Y-%m-%d").to_string()
                 };
                 let backend = if ls.backend.is_empty() {
                     "-"
@@ -869,7 +865,7 @@ pub(crate) fn build_report(
             host: cfg.host.clone(),
             backend: raw.backend.clone(),
             live: true,
-            created_at: Some(raw.created_at.0.with_timezone(&Utc)),
+            created_at: Some(raw.created_at.timestamp()),
             status: fa.status.clone(),
             end_reason: fa.end_reason.clone(),
             session_id: fa.session_id.clone(),
@@ -884,12 +880,12 @@ pub(crate) fn build_report(
     let index = new_index(&dirs, &disc_agents);
     let sessions = index.sessions();
 
-    let now_utc: DateTime<Utc> = if now.is_zero() {
-        Utc::now()
+    let now_utc: Timestamp = if now.is_zero() {
+        Timestamp::now()
     } else {
-        now.0.with_timezone(&Utc)
+        now.timestamp()
     };
-    let cutoff_7d = now_utc - TimeDelta::days(REPORT_WINDOW_DAYS);
+    let cutoff_7d = now_utc - SignedDuration::from_hours(REPORT_WINDOW_DAYS * 24);
 
     let mut sessions_7d_by_harness: BTreeMap<String, i64> = BTreeMap::new();
     for s in &sessions {
@@ -938,7 +934,7 @@ pub(crate) fn build_report(
     }
 }
 
-fn query_messages_per_day_7d(db_path: &str, cutoff: DateTime<Utc>) -> BTreeMap<String, i64> {
+fn query_messages_per_day_7d(db_path: &str, cutoff: Timestamp) -> BTreeMap<String, i64> {
     let mut per_day: BTreeMap<String, i64> = BTreeMap::new();
     if db_path.is_empty() || !Path::new(db_path).exists() {
         return per_day;
@@ -957,9 +953,9 @@ fn query_messages_per_day_7d(db_path: &str, cutoff: DateTime<Utc>) -> BTreeMap<S
     for raw in rows.flatten() {
         let ts = StoreTime::parse_or_zero(&raw);
         if !ts.is_zero() {
-            let utc = ts.0.with_timezone(&Utc);
+            let utc = ts.timestamp();
             if utc >= cutoff {
-                let day = utc.format("%Y-%m-%d").to_string();
+                let day = utc.strftime("%Y-%m-%d").to_string();
                 *per_day.entry(day).or_insert(0) += 1;
             }
         }
@@ -971,7 +967,7 @@ pub(crate) fn bus_time(t: &StoreTime) -> Time {
     if t.is_zero() {
         Time::default()
     } else {
-        Time::from(t.0)
+        Time::from_timestamp_offset(t.timestamp(), t.offset())
     }
 }
 
@@ -1030,12 +1026,11 @@ fn count_compactions(path: &str) -> i64 {
 }
 
 fn elapsed_between(now: Time, then: Time) -> Duration {
-    let nanos =
-        now.0.timestamp_nanos_opt().unwrap_or(0) - then.0.timestamp_nanos_opt().unwrap_or(0);
-    if nanos <= 0 {
+    let d = now.timestamp().duration_since(then.timestamp());
+    if d.is_negative() {
         Duration::ZERO
     } else {
-        Duration::from_nanos(nanos as u64)
+        d.unsigned_abs()
     }
 }
 

@@ -19,7 +19,7 @@ use agent_base::types::{END_CLOSED, Status};
 use agent_store::{Run, SQLiteStorage};
 use agent_transcript::session_id_from_path;
 use agent_wire::Time;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 /// One normalized ended run (departed agent or historical run for session
 /// discovery).
@@ -81,11 +81,9 @@ pub fn stat_transcript(path: &str) -> (i64, Time) {
     }
     if let Ok(info) = fs::metadata(path)
         && let Ok(modified) = info.modified()
+        && let Ok(ts) = Timestamp::try_from(modified)
     {
-        return (
-            info.len() as i64,
-            Time::from(DateTime::<Utc>::from(modified)).utc(),
-        );
+        return (info.len() as i64, Time::from_utc(ts));
     }
     (0, Time::zero())
 }
@@ -225,8 +223,8 @@ fn departed_from_run(
         namespace: namespace.to_string(),
         store: store_dir.to_string(),
         cwd: run.cwd.clone(),
-        created_at: Time(run.created_at.utc().0),
-        ended_at: Time(run.ended_at.utc().0),
+        created_at: Time::from_utc(run.created_at.timestamp()),
+        ended_at: Time::from_utc(run.ended_at.timestamp()),
         status,
         end_reason,
         detail: String::new(),

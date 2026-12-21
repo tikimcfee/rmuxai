@@ -10,7 +10,7 @@ use agent_base::util;
 use agent_bus::{Context, LogsRequest, LogsResponse, MAX_LOGS_REPLY};
 use agent_service::AgentService;
 use agent_transcript::{self as transcript, ErrUnparseable, Event, PromptEvent, SystemEvent, ToolEvent};
-use chrono::Local;
+use jiff::{Timestamp, tz::TimeZone};
 use serde::Serialize;
 
 use super::command::{ArgRule, Def, Doc};
@@ -230,7 +230,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         since: if args.since.is_empty() {
             None
         } else {
-            Some(super::sessions::parse_since(&args.since, Local::now())?)
+            Some(super::sessions::parse_since(&args.since, jiff::ZonedDateTime::now())?)
         },
         sessions: true,
         scrub: args.scrub || in_confined_run(ctx),
@@ -255,7 +255,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
             // Resolved here: a duration or local time means this host's now and zone.
             since: opts
                 .since
-                .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+                .map(|t| t.strftime("%Y-%m-%dT%H:%M:%S%.9fZ").to_string())
                 .unwrap_or_default(),
         };
         return super::remote_ops::run_remote_logs(ctx, &r#ref, req, opts.scrub);
@@ -286,7 +286,7 @@ pub struct LogsOptions {
     pub start: i64,
     /// Only events written at or after this (an event with no time of its
     /// own goes with the last one before it that has one).
-    pub since: Option<chrono::DateTime<chrono::Utc>>,
+    pub since: Option<Timestamp>,
     /// The argument may be a session id or a transcript's path, not only an
     /// agent's name: this host's own agent logs, never the bus's logs op.
     pub sessions: bool,
@@ -1181,10 +1181,10 @@ fn part_of<'a>(sessions: &'a [LogsSession], o: &LogsOptions) -> Part<'a> {
     for (i, s) in sessions.iter().enumerate() {
         // The time of the last event that had one: an event without its own
         // goes with it.
-        let mut when: Option<chrono::DateTime<chrono::Utc>> = None;
+        let mut when: Option<Timestamp> = None;
         for (k, e) in s.events.iter().enumerate() {
-            if let Ok(t) = chrono::DateTime::parse_from_rfc3339(&e.ts) {
-                when = Some(t.with_timezone(&chrono::Utc));
+            if let Ok(t) = e.ts.parse::<Timestamp>() {
+                when = Some(t);
             }
             if let Some(since) = o.since
                 && when.is_none_or(|t| t < since)
@@ -1493,7 +1493,7 @@ const TOOL_TEXT_WIDTH: usize = 80;
 /// output, continuation lines indented under the text (Go: formatEvent).
 pub fn format_event(e: &Event, full: bool) -> String {
     let ts = match e.time() {
-        Some(t) => t.with_timezone(&Local).format("%H:%M:%S").to_string(),
+        Some(t) => t.to_zoned_datetime(TimeZone::system()).strftime("%H:%M:%S").to_string(),
         None => "--:--:--".to_string(),
     };
     let mut head = format!("{ts} {:<6} ", e.kind);
@@ -1900,9 +1900,9 @@ pub fn serve_logs(ctx: &Ctx, _c: &Context, req: LogsRequest) -> anyhow::Result<L
         None
     } else {
         Some(
-            chrono::DateTime::parse_from_rfc3339(&req.since)
-                .map_err(|e| anyhow::anyhow!("--since {}: not an RFC 3339 time: {e}", strconv::quote(&req.since)))?
-                .with_timezone(&chrono::Utc),
+            req.since
+                .parse::<Timestamp>()
+                .map_err(|e| anyhow::anyhow!("--since {}: not an RFC 3339 time: {e}", strconv::quote(&req.since)))?,
         )
     };
     let opts = LogsOptions {

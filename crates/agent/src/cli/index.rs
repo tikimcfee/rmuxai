@@ -520,7 +520,7 @@ fn run_watch(ctx: &Ctx, a: &WatchArgs) -> anyhow::Result<()> {
     watch::run_with_feed(&mut keep, &cfg.watch, &socket, feed, |line| {
         eprintln!(
             "{} {line}",
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f")
+            jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.3f")
         );
     })
 }
@@ -828,8 +828,8 @@ pub(crate) fn log_since(v: &str) -> anyhow::Result<Option<String>> {
     if v.trim().is_empty() {
         return Ok(None);
     }
-    let t = super::sessions::parse_since(v, chrono::Local::now())?;
-    Ok(Some(t.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)))
+    let t = super::sessions::parse_since(v, jiff::ZonedDateTime::now())?;
+    Ok(Some(t.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()))
 }
 
 fn misses_def() -> Def {
@@ -1144,7 +1144,7 @@ fn side_notes(
                 cwd: s.cwd,
                 title: s.title,
                 size: s.size,
-                mtime: s.mtime.map(|t| t.to_rfc3339()).unwrap_or_default(),
+                mtime: s.mtime.map(|t| t.to_string()).unwrap_or_default(),
                 parent: s.parent_session.map(|p| p.session_id).unwrap_or_default(),
             })
             .collect();
@@ -1290,7 +1290,7 @@ fn work_item_from_wire(item: agent_bus::TaskItem) -> agent_index::pg::side::Work
             .collect(),
         state: item.state.as_str().to_string(),
         outcome: item.outcome.map(|o| o.as_str().to_string()).unwrap_or_default(),
-        created_at: agent_store::Time(item.created_at.0).to_string(),
+        created_at: agent_store::Time::from_timestamp_offset(item.created_at.timestamp(), item.created_at.offset()).to_string(),
         id: item.id,
         kind,
         source: item.source,

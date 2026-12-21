@@ -244,8 +244,8 @@ fn dream_gather_run_list_and_show() {
         .get_host_state("dream.floor")
         .unwrap()
         .expect("the floor");
-    let floor = chrono::DateTime::parse_from_rfc3339(&floor).unwrap();
-    let back = chrono::Utc::now().signed_duration_since(floor).num_hours();
+    let floor: jiff::Timestamp = floor.parse().unwrap();
+    let back = jiff::Timestamp::now().duration_since(floor).as_hours();
     assert!(
         (7 * 24 - 1..=7 * 24).contains(&back),
         "floor {floor}, {back}h back"
@@ -580,8 +580,9 @@ fn dream_gather_carries_evidence() {
     let shop = shop.to_string_lossy().into_owned();
     // A finished session that failed a shell call twice and was corrected.
     let path = claude_transcript(&home, "work", &shop, "Work", Duration::from_secs(3600));
-    let ts = (chrono::Utc::now() - chrono::TimeDelta::hours(2))
-        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+    let ts = (jiff::Timestamp::now() - jiff::SignedDuration::from_hours(2))
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
     let mut body = std::fs::read_to_string(&path).unwrap();
     for (n, cmd) in ["pkill -f srv", "grep -q x f"].iter().enumerate() {
         body += &format!(

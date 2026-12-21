@@ -20,7 +20,7 @@ use agent_dream::state::{
 };
 use agent_source::{GitSource, Source as _};
 use anyhow::Context as _;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use super::command::{ArgRule, Def, Doc};
 use super::dream::{read_scope, scope_holds};
@@ -710,12 +710,12 @@ fn survey_worktrees(dir: &str, git: &Git, notes: &mut Vec<String>) -> Vec<Worktr
         .collect()
 }
 
-fn fetch_head_time(common_git_dir: &Path) -> Option<DateTime<Utc>> {
+fn fetch_head_time(common_git_dir: &Path) -> Option<Timestamp> {
     let mtime = std::fs::metadata(common_git_dir.join("FETCH_HEAD"))
         .ok()?
         .modified()
         .ok()?;
-    Some(DateTime::<Utc>::from(mtime))
+    Timestamp::try_from(mtime).ok()
 }
 
 // 2. Installed binaries vs scoped repos.

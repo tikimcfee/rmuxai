@@ -943,7 +943,7 @@ fn run_list(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
             out,
             "{:<6} {:<14} {:<10} {:<4} {:<by_width$} {}",
             j.id,
-            j.started_at.local().0.format("%m-%d %H:%M:%S"),
+            j.started_at.local().offset().to_datetime(j.started_at.local().timestamp()).strftime("%m-%d %H:%M:%S"),
             took(j),
             exit_text(j),
             j.by,
@@ -1013,7 +1013,7 @@ fn run_show(ctx: &Ctx, args: &Args, id: i64) -> anyhow::Result<()> {
     } else if let Some(found) = &j.found_gone_at {
         format!(
             "ended, when and with what exit code unknown (its runner was killed; found no longer running at {})",
-            found.local().0.format("%Y-%m-%d %H:%M:%S")
+            found.local().offset().to_datetime(found.local().timestamp()).strftime("%Y-%m-%d %H:%M:%S")
         )
     } else {
         match j.exit_code {
@@ -1028,7 +1028,7 @@ fn run_show(ctx: &Ctx, args: &Args, id: i64) -> anyhow::Result<()> {
     let _ = writeln!(
         out,
         "Started:  {} by {} on {}, in {}",
-        j.started_at.local().0.format("%Y-%m-%d %H:%M:%S"),
+        j.started_at.local().offset().to_datetime(j.started_at.local().timestamp()).strftime("%Y-%m-%d %H:%M:%S"),
         j.by,
         j.host,
         j.cwd
@@ -1345,7 +1345,7 @@ fn took(j: &Job) -> String {
     let Some(ended) = j.ended_at else {
         return "?".to_string();
     };
-    let secs = (ended - j.started_at).num_seconds().max(0) as u64;
+    let secs = (ended - j.started_at).as_secs().max(0) as u64;
     time::format_duration(Duration::from_secs(secs))
 }
 

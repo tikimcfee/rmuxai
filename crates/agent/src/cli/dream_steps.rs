@@ -155,9 +155,9 @@ pub(crate) enum Step {
 }
 
 /// How long a worker may sit idle, its turn over, without saying done.
-pub(crate) const WORKER_IDLE_LIMIT: chrono::Duration = chrono::Duration::minutes(30);
+pub(crate) const WORKER_IDLE_LIMIT: jiff::SignedDuration = jiff::SignedDuration::from_mins(30);
 /// How long a worker may run, alive, before its step is given up.
-pub(crate) const WORKER_RUN_LIMIT: chrono::Duration = chrono::Duration::minutes(90);
+pub(crate) const WORKER_RUN_LIMIT: jiff::SignedDuration = jiff::SignedDuration::from_mins(90);
 
 /// A running worker's agent, as advance finds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -175,13 +175,13 @@ pub(crate) enum Presence {
 /// Why running worker w should be given up at `now`, or None: gone, idle
 /// past WORKER_IDLE_LIMIT, or alive past WORKER_RUN_LIMIT.
 pub(crate) fn given_up(w: &DreamWorker, p: &Presence, now: &Time) -> Option<String> {
-    let mins = |d: chrono::Duration| d.num_minutes();
+    let mins = |d: jiff::SignedDuration| d.as_mins();
     match p {
         Presence::Gone => Some("is gone".to_string()),
         Presence::Here { status, idle_since } => {
             if status == "idle" {
                 let since = idle_since.as_ref().unwrap_or(&w.started_at);
-                let idle = now.0.signed_duration_since(since.0);
+                let idle = now.timestamp().duration_since(since.timestamp());
                 if idle > WORKER_IDLE_LIMIT {
                     return Some(format!(
                         "sat idle for {} minutes without saying done (the limit is {})",
@@ -190,7 +190,7 @@ pub(crate) fn given_up(w: &DreamWorker, p: &Presence, now: &Time) -> Option<Stri
                     ));
                 }
             }
-            let ran = now.0.signed_duration_since(w.started_at.0);
+            let ran = now.timestamp().duration_since(w.started_at.timestamp());
             if ran > WORKER_RUN_LIMIT {
                 return Some(format!(
                     "ran for {} minutes, past the limit of {}",

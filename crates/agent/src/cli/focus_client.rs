@@ -244,9 +244,9 @@ pub(crate) fn line(rec: &ClientFocus) -> String {
         format!(
             " at {}",
             rec.at
-                .0
-                .with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M:%S")
+                .timestamp()
+                .to_zoned_datetime(jiff::tz::TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M:%S")
         )
     };
     let head = format!("{} {}", rec.host, rec.client);

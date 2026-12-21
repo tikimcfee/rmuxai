@@ -12,6 +12,6 @@ publish.workspace = true
 [dependencies]
 agent-manage.workspace = true
 agent-wire.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1453,7 +1453,7 @@ fn test_manage_view_departed_cap_and_omitted_count() {
                 name: name.clone(),
                 session_name: format!("agent-{name}"),
                 backend: "claude".into(),
-                created_at: base + chrono::TimeDelta::seconds(i as i64),
+                created_at: base + jiff::SignedDuration::from_secs(i as i64),
                 ..Default::default()
             })
             .unwrap();

@@ -3,7 +3,7 @@ use std::os::unix::fs::FileExt;
 
 use agent_base::gostd::filepath;
 use agent_base::gostd::os::PathError;
-use chrono::{DateTime, FixedOffset};
+use jiff::Timestamp;
 
 use crate::agy::{Agy, agy_conversation_dir, agy_file_options};
 use crate::claude::{Claude, claude_subagent_turns};
@@ -12,11 +12,11 @@ use crate::kimi::{Kimi, kimi_file_options};
 use crate::meta::read_claude_subagent_meta;
 
 /// Reads an RFC 3339 timestamp, or returns `None`.
-pub(crate) fn parse_time(s: &str) -> Option<DateTime<FixedOffset>> {
+pub(crate) fn parse_time(s: &str) -> Option<Timestamp> {
     if s.is_empty() {
         return None;
     }
-    DateTime::parse_from_rfc3339(s).ok()
+    s.parse().ok()
 }
 
 fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {

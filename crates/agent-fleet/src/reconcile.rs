@@ -113,8 +113,8 @@ fn elapsed_secs(earlier: &Time, now: &Time) -> Option<u64> {
     if earlier.is_zero() || now.is_zero() {
         return None;
     }
-    let delta = now.0.signed_duration_since(earlier.0);
-    Some(delta.num_seconds().max(0) as u64)
+    let delta = now.timestamp().duration_since(earlier.timestamp());
+    Some(delta.as_secs().max(0) as u64)
 }
 
 /// Formats the FreeHand-style 1-line live meter for an active task item.
@@ -304,7 +304,7 @@ fn collect_agent_stalls(
             && let Some(age) = elapsed_secs(&a.oldest_held, now)
             && age >= cfg.idle_held_after.as_secs()
         {
-            let ts = a.oldest_held.0.timestamp();
+            let ts = a.oldest_held.timestamp().as_second();
             let age_s = format_duration_short(age);
             // Notify the waiting sender of the oldest held message first (covers
             // person-started agents on other hosts whose `spawned_by` is empty),
@@ -335,7 +335,7 @@ fn collect_agent_stalls(
             && let Some(age) = elapsed_secs(&a.since, now)
             && age >= cfg.waiting_after.as_secs()
         {
-            let ts = a.since.0.timestamp();
+            let ts = a.since.timestamp().as_second();
             let age_s = format_duration_short(age);
             // Notify the live spawner first; if person-started with a waiting
             // sender's held message, notify that sender.
@@ -444,7 +444,7 @@ pub fn reconcile_plan(
                 key: format!(
                     "budget:{}:{}:{}:t{tier}",
                     item.id,
-                    item.claimed_at.0.timestamp(),
+                    item.claimed_at.timestamp().as_second(),
                     item.budget_secs
                 ),
                 kind: ReconcileKind::OverBudget,
@@ -478,7 +478,7 @@ pub fn reconcile_plan(
             if let Some(age) = elapsed_secs(ev, &now)
                 && age >= stale_secs as u64
             {
-                let ts = ev.0.timestamp();
+                let ts = ev.timestamp().as_second();
                 let age_s = format_duration_short(age);
                 let recipient = task_alert_recipient(item, &idx);
                 findings.push(ReconcileFinding {
@@ -523,12 +523,10 @@ pub fn reconcile_plan(
 
 #[cfg(test)]
 mod tests {
-    use chrono::{TimeZone, Utc};
-
     use super::*;
 
     fn t(unix_secs: i64) -> Time {
-        Time::from(Utc.timestamp_opt(unix_secs, 0).single().unwrap())
+        Time::from_utc(jiff::Timestamp::from_second(unix_secs).unwrap())
     }
 
     fn live_agent(name: &str, status: &str) -> FleetAgent {

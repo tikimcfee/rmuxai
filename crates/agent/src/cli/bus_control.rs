@@ -7408,8 +7408,8 @@ mod tests {
         let node = ControlTestNode::start_single("hub", busd);
 
         // Seed one old command_log record (>60d ago) so prune has real rows to delete.
-        let old_dt = chrono::Utc::now() - chrono::Duration::days(60);
-        let old_ts = agent_store::Time::parse_rfc3339(&old_dt.to_rfc3339()).unwrap();
+        let old_dt = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(60 * 24);
+        let old_ts = agent_store::Time::from_utc(old_dt);
         let mut old_cmd = agent_store::CommandRecord {
             id: 0,
             started_at: old_ts,

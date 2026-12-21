@@ -199,13 +199,8 @@ fn handoff_stale_against_git_commits() {
     run_git(&repo, &["commit", "-m", "first"], Some(1_762_000_600));
     set_mtime(&doc, 1_762_000_000, 250_000_000);
 
-    let want_doc = Time::from(
-        chrono::DateTime::<chrono::Utc>::from_timestamp(1_762_000_000, 250_000_000).unwrap(),
-    )
-    .utc();
-    let want_commit =
-        Time::from(chrono::DateTime::<chrono::Utc>::from_timestamp(1_762_000_600, 0).unwrap())
-            .utc();
+    let want_doc = Time::from_utc(jiff::Timestamp::new(1_762_000_000, 250_000_000).unwrap());
+    let want_commit = Time::from_utc(jiff::Timestamp::from_second(1_762_000_600).unwrap());
     let st = handoff::stale(&doc).unwrap();
     assert_eq!(
         st,
@@ -234,8 +229,7 @@ fn handoff_stale_against_git_commits() {
     let st2 = handoff::stale(&doc).unwrap().unwrap();
     assert_eq!(
         st2.commit_at,
-        Time::from(chrono::DateTime::<chrono::Utc>::from_timestamp(1_762_002_000, 0).unwrap())
-            .utc()
+        Time::from_utc(jiff::Timestamp::from_second(1_762_002_000).unwrap())
     );
 
     // 7. Missing file and directory -> Ok(None).

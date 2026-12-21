@@ -93,11 +93,12 @@ fn test_report_publishes_status_event() {
     let mut got = ev.clone();
     got.at = BusTime::default();
     assert_eq!(got, want);
-    let at = ev.at.0.timestamp_nanos_opt().unwrap();
+    let at = ev.at.timestamp().as_nanosecond();
     assert!(
-        at >= before.unix_nano() - 1_000_000_000 && at <= Time::now().unix_nano(),
+        at >= i128::from(before.unix_nano() - 1_000_000_000)
+            && at <= i128::from(Time::now().unix_nano()),
         "event time {:?} not around the report",
-        ev.at.0
+        ev.at.timestamp()
     );
 }
 
@@ -400,9 +401,9 @@ fn test_wait_next_catches_turn_that_ended_before_wait() {
     assert!(
         info.sent_at.before(&info.turn_at) && info.turn_at.before(&info.reported_at),
         "want sent < turn < reported, got {:?}, {:?}, {:?}",
-        info.sent_at.0,
-        info.turn_at.0,
-        info.reported_at.0
+        info.sent_at,
+        info.turn_at,
+        info.reported_at
     );
 
     let (wait_ctx, _cancel) = Context::with_timeout(&bg(), Duration::from_secs(2));
@@ -437,7 +438,7 @@ fn test_wait_next_catches_turn_that_ended_before_wait() {
     assert!(
         again.turn_at.equal(&info.turn_at),
         "TurnAt moved on a report that starts no turn: {:?} -> {:?}",
-        info.turn_at.0,
-        again.turn_at.0
+        info.turn_at,
+        again.turn_at
     );
 }

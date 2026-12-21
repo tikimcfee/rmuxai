@@ -10,7 +10,7 @@ use std::fmt;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
-use chrono::{DateTime, FixedOffset};
+use jiff::Timestamp;
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde::ser::{SerializeStruct, Serializer};
 use serde::{Deserialize, Serialize};
@@ -278,7 +278,7 @@ pub struct Event {
 
 impl Event {
     /// Returns the event's timestamp, or `None` if it has none or cannot be parsed.
-    pub fn time(&self) -> Option<DateTime<FixedOffset>> {
+    pub fn time(&self) -> Option<Timestamp> {
         parse_time(&self.ts)
     }
 }

@@ -12,7 +12,7 @@ agent-discovery.workspace = true
 agent-store.workspace = true
 agent-wire.workspace = true
 anyhow.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 serde.workspace = true
 
 [dev-dependencies]

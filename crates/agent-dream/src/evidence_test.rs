@@ -1,10 +1,13 @@
-use chrono::TimeZone;
+use jiff::civil::date;
+use jiff::tz::Offset;
 
 use super::*;
 use crate::stale::AgentCommand;
 
-fn at(day: u32, hour: u32) -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2030, 3, day, hour, 0, 0).unwrap()
+fn at(day: i8, hour: i8) -> Timestamp {
+    Offset::UTC
+        .to_timestamp(date(2030, 3, day).at(hour, 0, 0, 0))
+        .unwrap()
 }
 
 fn args(s: &[&str]) -> Vec<String> {
@@ -217,7 +220,7 @@ fn tool_keys_and_noise() {
 #[test]
 fn groups_commands_rank_multi_source_first_and_drop_noise() {
     let t = tree();
-    let fail = |agent: &str, a: &[&str], code: i64, err: &str, day: u32| FailedCommand {
+    let fail = |agent: &str, a: &[&str], code: i64, err: &str, day: i8| FailedCommand {
         agent: agent.into(),
         args: args(a),
         exit_code: code,
@@ -293,7 +296,7 @@ fn bursts_are_a_scripts_not_an_agents() {
         args: args(&["list", "--bogus"]),
         exit_code: 1,
         error: "unknown flag: --bogus".into(),
-        at: at(1, 1) + chrono::TimeDelta::milliseconds(ms),
+        at: at(1, 1) + jiff::SignedDuration::from_millis(ms),
     };
     // Three by one agent within a second are a burst; two aren't, nor are
     // three spread out, nor three by different agents.
@@ -392,7 +395,7 @@ fn finds_corrections() {
 #[test]
 fn corrections_are_capped_per_session_and_scrubbed() {
     let mut prompts = Vec::new();
-    for h in 0..5 {
+    for h in 0..5i8 {
         prompts.push(Prompt {
             session: "claude:one".into(),
             text: format!("no, attempt {h} was wrong"),

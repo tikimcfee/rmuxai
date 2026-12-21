@@ -6,7 +6,7 @@
 //! session classification and formatting rules ([`classify`], [`is_stale`],
 //! [`human_tokens`], [`human_bytes`], [`human_age`]).
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 pub use agent_base::config::{MAX_STAGE_TEXT_CHARS, validate_stage_text};
 pub use agent_base::util::{
@@ -63,14 +63,14 @@ pub fn classify(f: &Facts<'_>) -> SessionState {
 /// and untouched for `stale_days` days or more (0 days: never).
 pub fn is_stale(
     state: SessionState,
-    mtime: Option<DateTime<Utc>>,
-    now: DateTime<Utc>,
+    mtime: Option<Timestamp>,
+    now: Timestamp,
     stale_days: i64,
 ) -> bool {
     if stale_days <= 0 || state == SessionState::Running {
         return false;
     }
-    mtime.is_some_and(|m| now.signed_duration_since(m).num_days() >= stale_days)
+    mtime.is_some_and(|m| now.duration_since(m).as_hours() / 24 >= stale_days)
 }
 
 /// A token count for a person: `812`, `45.2k`, `3.1M`, `2.4B`.
@@ -98,11 +98,11 @@ fn human(n: i64, base: f64, units: &[&str]) -> String {
 }
 
 /// How long ago `then` was at `now`, for a person: `now`, `5m`, `3h`, `12d`.
-pub fn human_age(then: &str, now: DateTime<Utc>) -> String {
-    let Ok(t) = DateTime::parse_from_rfc3339(then) else {
+pub fn human_age(then: &str, now: Timestamp) -> String {
+    let Ok(t) = then.parse::<Timestamp>() else {
         return String::new();
     };
-    let secs = now.signed_duration_since(t).num_seconds().max(0);
+    let secs = now.duration_since(t).as_secs().max(0);
     match secs {
         0..60 => "now".to_string(),
         60..3600 => format!("{}m", secs / 60),
@@ -114,6 +114,7 @@ pub fn human_age(then: &str, now: DateTime<Utc>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use jiff::SignedDuration;
 
     fn f<'a>(status: &'a str, end_reason: &'a str) -> Facts<'a> {
         Facts {
@@ -160,16 +161,14 @@ mod tests {
 
     #[test]
     fn stale_needs_age_and_not_running() {
-        let now = DateTime::parse_from_rfc3339("2026-11-20T00:00:00Z")
-            .unwrap()
-            .to_utc();
-        let old = Some(now - chrono::Duration::days(20));
+        let now: Timestamp = "2026-11-20T00:00:00Z".parse().unwrap();
+        let old = Some(now - SignedDuration::from_hours(20 * 24));
         assert!(is_stale(SessionState::Dormant, old, now, 14));
         assert!(!is_stale(SessionState::Running, old, now, 14));
         assert!(!is_stale(SessionState::Dormant, old, now, 0));
         assert!(!is_stale(
             SessionState::Ended,
-            Some(now - chrono::Duration::days(3)),
+            Some(now - SignedDuration::from_hours(3 * 24)),
             now,
             14
         ));
@@ -401,9 +400,7 @@ mod tests {
         assert_eq!(human_tokens(3_100_000), "3.1M");
         assert_eq!(human_bytes(512), "512 B");
         assert_eq!(human_bytes(1536), "1.5 KB");
-        let now = DateTime::parse_from_rfc3339("2026-11-20T12:00:00Z")
-            .unwrap()
-            .to_utc();
+        let now: Timestamp = "2026-11-20T12:00:00Z".parse().unwrap();
         assert_eq!(human_age("2026-11-20T11:55:00Z", now), "5m");
         assert_eq!(human_age("2026-11-08T12:00:00Z", now), "12d");
         assert_eq!(human_age("", now), "");

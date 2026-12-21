@@ -1,6 +1,6 @@
 use crate::common::{setup_test_db, temp_dir};
 use agent_store::*;
-use chrono::TimeDelta;
+use jiff::SignedDuration;
 
 fn job(script: &str) -> Job {
     Job {
@@ -42,7 +42,7 @@ fn job_lifecycle() {
     s.update_job_launch(&j).unwrap();
     assert_eq!(s.get_job(1).unwrap().unwrap(), j);
 
-    let end = j.started_at + TimeDelta::seconds(90);
+    let end = j.started_at + SignedDuration::from_secs(90);
     s.finish_job(1, &end, Some(137)).unwrap();
     let got = s.get_job(1).unwrap().unwrap();
     assert!(!got.running());
@@ -73,7 +73,7 @@ fn job_found_gone_has_no_end_time() {
     let s = setup_test_db();
     let mut j = job("gone.sh");
     s.create_job(&mut j).unwrap();
-    let found = j.started_at + TimeDelta::hours(3);
+    let found = j.started_at + SignedDuration::from_hours(3);
     assert!(s.found_job_gone(j.id, &found, "found gone").unwrap());
     let got = s.get_job(j.id).unwrap().unwrap();
     assert!(!got.running());
@@ -83,12 +83,12 @@ fn job_found_gone_has_no_end_time() {
     assert!(s.list_jobs(false).unwrap().is_empty());
     // Found again: nothing changes.
     assert!(
-        !s.found_job_gone(j.id, &(found + TimeDelta::hours(1)), "again")
+        !s.found_job_gone(j.id, &(found + SignedDuration::from_hours(1)), "again")
             .unwrap()
     );
     assert_eq!(s.get_job(j.id).unwrap().unwrap().note, "found gone");
     // Its runner records the real end after all: that wins.
-    let end = j.started_at + TimeDelta::seconds(4);
+    let end = j.started_at + SignedDuration::from_secs(4);
     let mut ended = got.clone();
     ended.ended_at = Some(end);
     ended.exit_code = Some(143);
@@ -283,7 +283,7 @@ fn job_source_and_task_columns_round_trip() {
 
     j.local_changes = 1;
     j.exit_code = Some(0);
-    j.ended_at = Some(j.started_at + TimeDelta::seconds(5));
+    j.ended_at = Some(j.started_at + SignedDuration::from_secs(5));
     j.note = "local changes appeared during run".into();
     s.record_job_end(&j).unwrap();
     let got = s.get_job(j.id).unwrap().unwrap();

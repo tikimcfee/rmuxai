@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 
 use agent_manage::{HostView, View, human_age, human_bytes};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 /// One line of the data page.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,7 +38,7 @@ pub enum DataLine {
 
 /// The page's lines, one section per host; the hosts named in `folded` show only their
 /// header.
-pub fn lines(view: &View, now: DateTime<Utc>, folded: &BTreeSet<String>) -> Vec<DataLine> {
+pub fn lines(view: &View, now: Timestamp, folded: &BTreeSet<String>) -> Vec<DataLine> {
     let mut out = Vec::new();
     let local = crate::local_index(view);
     let read = match human_age(&view.at, now).as_str() {
@@ -136,7 +136,7 @@ fn plural(n: i64, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-fn host_lines(h: &HostView, now: DateTime<Utc>, out: &mut Vec<DataLine>) {
+fn host_lines(h: &HostView, now: Timestamp, out: &mut Vec<DataLine>) {
     let d = &h.data;
 
     // The store: the database, then its rows per table.
@@ -249,7 +249,7 @@ fn host_lines(h: &HostView, now: DateTime<Utc>, out: &mut Vec<DataLine>) {
         },
     ));
     let mut backups: Vec<_> = d.backups.iter().collect();
-    backups.sort_by_key(|b| std::cmp::Reverse(DateTime::parse_from_rfc3339(&b.at).ok()));
+    backups.sort_by_key(|b| std::cmp::Reverse(b.at.parse::<Timestamp>().ok()));
     group(
         backups
             .iter()

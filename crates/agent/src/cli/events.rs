@@ -358,8 +358,9 @@ fn kind_json(ev: &BusEvent) -> anyhow::Result<String> {
 /// agent worker@hub spawned". Text from other hosts is printable() or quoted.
 fn format_bus_event(ev: &BusEvent) -> String {
     let clock = |t: &agent_bus::Time| {
-        t.0.with_timezone(&chrono::Local)
-            .format("%H:%M:%S%.3f")
+        t.timestamp()
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
+            .strftime("%H:%M:%S%.3f")
             .to_string()
     };
     match ev {
@@ -448,10 +449,10 @@ fn go_json<T: Serialize>(v: &T) -> anyhow::Result<String> {
 /// (validated) host and agent are quoted if they hold anything but printable
 /// text, so an event can't write escape sequences to the terminal.
 fn format_status_event(ev: &StatusEvent) -> String {
-    let at = ev.at.0.with_timezone(&chrono::Local);
+    let at = ev.at.timestamp().to_zoned_datetime(jiff::tz::TimeZone::system());
     let mut line = format!(
         "{} {}@{} {}",
-        at.format("%H:%M:%S%.3f"),
+        at.strftime("%H:%M:%S%.3f"),
         ev.agent,
         ev.host,
         printable(&ev.status)

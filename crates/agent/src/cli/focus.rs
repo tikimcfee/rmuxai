@@ -266,7 +266,7 @@ pub(crate) fn focus_line(ev: &FocusEvent) -> String {
     } else {
         format!(
             " at {}",
-            ev.at.0.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S")
+            ev.at.timestamp().to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d %H:%M:%S")
         )
     };
     match (ev.by.is_empty(), at.is_empty()) {

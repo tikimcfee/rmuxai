@@ -42,10 +42,10 @@ dependencies = [
  "agent-transcript",
  "agent-wire",
  "anyhow",
- "chrono",
  "clap",
  "g3d",
  "g3d-wire",
+ "jiff 1.0.3",
  "libc",
  "mimalloc",
  "regex",
@@ -68,7 +68,7 @@ dependencies = [
  "agent-claudereg",
  "agent-transcript",
  "anyhow",
- "chrono",
+ "jiff 1.0.3",
  "libc",
  "regex",
  "serde",
@@ -109,9 +109,9 @@ dependencies = [
  "agent-wire",
  "anyhow",
  "base64 0.23.1",
- "chrono",
  "data-encoding",
  "g3d-wire",
+ "jiff 1.0.3",
  "libc",
  "rcgen",
  "rustix",
@@ -159,7 +159,7 @@ name = "agent-claudereg"
 version = "0.2.0"
 dependencies = [
  "anyhow",
- "chrono",
+ "jiff 1.0.3",
  "libc",
  "serde",
  "serde_json",
@@ -173,7 +173,7 @@ dependencies = [
  "agent-base",
  "agent-transcript",
  "anyhow",
- "chrono",
+ "jiff 1.0.3",
  "libc",
  "memchr",
  "serde",
@@ -187,7 +187,7 @@ version = "0.2.0"
 dependencies = [
  "agent-source",
  "anyhow",
- "chrono",
+ "jiff 1.0.3",
  "memchr",
  "regex",
  "serde",
@@ -213,7 +213,7 @@ dependencies = [
  "agent-transcript",
  "agent-wire",
  "anyhow",
- "chrono",
+ "jiff 1.0.3",
  "libc",
  "rusqlite",
  "serde",
@@ -233,8 +233,8 @@ dependencies = [
  "candle-core",
  "candle-nn",
  "candle-transformers",
- "chrono",
  "half",
+ "jiff 1.0.3",
  "postgres",
  "regex",
  "rusqlite",
@@ -255,7 +255,7 @@ version = "0.2.0"
 dependencies = [
  "agent-base",
  "agent-wire",
- "chrono",
+ "jiff 1.0.3",
  "serde_json",
 ]
 
@@ -265,7 +265,7 @@ version = "0.2.0"
 dependencies = [
  "agent-manage",
  "agent-wire",
- "chrono",
+ "jiff 1.0.3",
  "serde",
  "serde_json",
 ]
@@ -276,7 +276,7 @@ version = "0.2.0"
 dependencies = [
  "agent-source",
  "anyhow",
- "chrono",
+ "jiff 1.0.3",
  "libc",
  "serde",
  "serde_json",
@@ -294,7 +294,7 @@ dependencies = [
  "agent-store",
  "agent-wire",
  "anyhow",
- "chrono",
+ "jiff 1.0.3",
  "serde",
  "serde_json",
  "tempfile",
@@ -319,8 +319,8 @@ dependencies = [
  "agent-wire",
  "anyhow",
  "base64 0.23.1",
- "chrono",
  "g3d-wire",
+ "jiff 1.0.3",
  "libc",
  "regex",
  "rusqlite",
@@ -348,7 +348,7 @@ name = "agent-store"
 version = "0.2.0"
 dependencies = [
  "anyhow",
- "chrono",
+ "jiff 1.0.3",
  "rusqlite",
  "serde",
  "serde_json",
@@ -379,7 +379,7 @@ dependencies = [
  "agent-base",
  "agent-wire",
  "anyhow",
- "chrono",
+ "jiff 1.0.3",
  "memchr",
  "regex",
  "serde",
@@ -392,7 +392,7 @@ dependencies = [
 name = "agent-wire"
 version = "0.2.0"
 dependencies = [
- "chrono",
+ "jiff 1.0.3",
  "serde",
  "serde_json",
 ]
@@ -807,10 +807,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
- "js-sys",
  "num-traits",
  "serde",
- "wasm-bindgen",
  "windows-link",
 ]
 

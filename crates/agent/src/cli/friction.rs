@@ -16,7 +16,7 @@ use agent_bus::{
     TaskVoteRequest, validate_host,
 };
 use agent_store::{AttachedCommand, CommandFilter, Time};
-use chrono::TimeDelta;
+use jiff::SignedDuration;
 
 use super::command::{ArgRule, Def, Doc};
 use super::exit::ExitError;
@@ -54,7 +54,7 @@ pub const FRICTION_FILTER_STATUSES: &[&str] = &[
 pub const FRICTION_SIMILAR_EXIT_CODE: i32 = 3;
 
 /// How far back add and +1 look for the caller's failed command.
-const FRICTION_ATTACH_WINDOW: TimeDelta = TimeDelta::minutes(15);
+const FRICTION_ATTACH_WINDOW: SignedDuration = SignedDuration::from_mins(15);
 
 // `agent friction`
 
@@ -830,8 +830,8 @@ fn query_reports(ctx: &Ctx, filter: &ReportFilter) -> anyhow::Result<Vec<TaskIte
     // Newest first.
     items.sort_by(|a, b| {
         b.created_at
-            .0
-            .cmp(&a.created_at.0)
+            .timestamp()
+            .cmp(&a.created_at.timestamp())
             .then_with(|| b.id.cmp(&a.id))
     });
     Ok(items)
@@ -995,7 +995,7 @@ pub fn format_report_list(entries: &[TaskItem], now: &Time) -> String {
             &clean_line(&f.id),
             &st,
             &host,
-            &age(*now - Time(f.created_at.0)),
+            &age(*now - Time::from_timestamp_offset(f.created_at.timestamp(), f.created_at.offset())),
             &by,
             &title,
         );
@@ -1004,15 +1004,15 @@ pub fn format_report_list(entries: &[TaskItem], now: &Time) -> String {
 }
 
 /// Renders a duration as a short age: "now", "5m", "3h", "12d".
-pub fn age(d: TimeDelta) -> String {
-    if d < TimeDelta::minutes(1) {
+pub fn age(d: SignedDuration) -> String {
+    if d < SignedDuration::from_mins(1) {
         "now".to_string()
-    } else if d < TimeDelta::hours(1) {
-        format!("{}m", d.num_minutes())
-    } else if d < TimeDelta::hours(48) {
-        format!("{}h", d.num_hours())
+    } else if d < SignedDuration::from_hours(1) {
+        format!("{}m", d.as_mins())
+    } else if d < SignedDuration::from_hours(48) {
+        format!("{}h", d.as_hours())
     } else {
-        format!("{}d", d.num_hours() / 24)
+        format!("{}d", d.as_hours() / 24)
     }
 }
 
@@ -1102,7 +1102,7 @@ pub fn format_report_show(d: &TaskDetail) -> String {
         b,
         "Filed by {}{host_part}, {}{source_part}",
         clean_line(&item.created_by),
-        stamp(&Time(item.created_at.0)),
+        stamp(&Time::from_timestamp_offset(item.created_at.timestamp(), item.created_at.offset())),
     );
     if !item.owner.is_empty() {
         let _ = writeln!(b, "Owner: {}", clean_line(&item.owner));
@@ -1128,7 +1128,7 @@ pub fn format_report_show(d: &TaskDetail) -> String {
         let closed_at = if item.closed_at.is_zero() {
             String::new()
         } else {
-            format!(", {}", stamp(&Time(item.closed_at.0)))
+            format!(", {}", stamp(&Time::from_timestamp_offset(item.closed_at.timestamp(), item.closed_at.offset())))
         };
         let res = clean_inline_multiline(&item.resolution, "  ");
         match item.outcome {
@@ -1189,7 +1189,7 @@ pub fn format_report_show(d: &TaskDetail) -> String {
             let _ = writeln!(
                 b,
                 "  {} {}{}",
-                stamp(&Time(v.created_at.0)),
+                stamp(&Time::from_timestamp_offset(v.created_at.timestamp(), v.created_at.offset())),
                 clean_line(&v.author),
                 note_part(&clean_inline_multiline(&v.body, "    "))
             );
@@ -1214,7 +1214,7 @@ pub fn format_report_show(d: &TaskDetail) -> String {
             let _ = writeln!(
                 b,
                 "  {} [{}] {}: {}",
-                stamp(&Time(n.created_at.0)),
+                stamp(&Time::from_timestamp_offset(n.created_at.timestamp(), n.created_at.offset())),
                 n.kind.as_str(),
                 clean_line(&n.author),
                 clean_inline_multiline(&n.body, "    ")
@@ -1233,7 +1233,8 @@ pub fn note_part(note: &str) -> String {
 
 /// A time as friction prints it, in local time: "2026-10-24 14:02".
 pub fn stamp(t: &Time) -> String {
-    t.local().0.format("%Y-%m-%d %H:%M").to_string()
+    let l = t.local();
+    l.offset().to_datetime(l.timestamp()).strftime("%Y-%m-%d %H:%M").to_string()
 }
 
 /// Renders an attached command, e.g. "agent wait x --for idel (exit 1,
@@ -1520,13 +1521,13 @@ pub fn format_report_export(entries: &[TaskItem], scope: &str) -> String {
                 b,
                 "{kind}. Filed by {}{host_part}, {}.",
                 f.created_by,
-                stamp(&Time(f.created_at.0))
+                stamp(&Time::from_timestamp_offset(f.created_at.timestamp(), f.created_at.offset()))
             );
             if !f.resolution.is_empty() {
                 let closed = if f.closed_at.is_zero() {
                     String::new()
                 } else {
-                    format!(" ({})", stamp(&Time(f.closed_at.0)))
+                    format!(" ({})", stamp(&Time::from_timestamp_offset(f.closed_at.timestamp(), f.closed_at.offset())))
                 };
                 match f.outcome {
                     Some(TaskOutcome::Wontfix) => {

@@ -4,7 +4,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use agent_manage::{SessionRow, SessionState, View, human_age, human_bytes, human_tokens};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::sort::{self, Natural, SortOrder, Value};
 
@@ -313,7 +313,7 @@ pub struct SessionCells {
     pub title: String,
 }
 
-pub fn cells(view: &View, line: &SessionLine, now: DateTime<Utc>) -> SessionCells {
+pub fn cells(view: &View, line: &SessionLine, now: Timestamp) -> SessionCells {
     let h = &view.hosts[line.host];
     let s = line.row(view);
     let mut state = s.state.as_str().to_string();

@@ -43,7 +43,7 @@ use agent_store::{
 };
 use agent_termd::{Ops, PaneInfo, Session as MuxSession};
 use anyhow::bail;
-use chrono::{TimeDelta, TimeZone, Utc};
+use jiff::SignedDuration;
 
 const HARD_TEST_DEADLINE: Duration = Duration::from_secs(20);
 
@@ -430,23 +430,26 @@ fn wait_until_peer_reachable(conn: &agent_bus::Conn, caller: &str, host: &str, o
 }
 
 fn fixed_time(year: i32, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> Time {
-    let dt = Utc
-        .with_ymd_and_hms(year, month, day, hour, min, sec)
-        .single()
-        .unwrap();
-    Time::from(dt)
+    Time::from_utc(
+        jiff::civil::Date::new(year as i16, month as i8, day as i8)
+            .unwrap()
+            .at(hour as i8, min as i8, sec as i8, 0)
+            .in_tz("UTC")
+            .unwrap()
+            .timestamp(),
+    )
 }
 
 fn store_time(t: Time) -> StoreTime {
-    StoreTime(t.0)
+    StoreTime::from_timestamp_offset(t.timestamp(), t.offset())
 }
 
 fn bus_time_of(t: StoreTime) -> Time {
-    Time::from(t.0)
+    Time::from_timestamp_offset(t.timestamp(), t.offset())
 }
 
 fn set_mtime(path: &Path, t: Time) {
-    let secs = t.0.timestamp() as u64;
+    let secs = t.timestamp().as_second() as u64;
     let when = UNIX_EPOCH + Duration::from_secs(secs);
     let f = fs::OpenOptions::new().write(true).open(path).unwrap();
     f.set_modified(when).unwrap();
@@ -468,7 +471,7 @@ fn run_git(repo: &Path, args: &[&str], commit_time: Option<Time>) {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1");
     if let Some(ts) = commit_time {
-        let date = format!("@{} +0000", ts.0.timestamp());
+        let date = format!("@{} +0000", ts.timestamp().as_second());
         cmd.env("GIT_AUTHOR_DATE", &date)
             .env("GIT_COMMITTER_DATE", &date);
     }
@@ -497,7 +500,7 @@ fn flags_at_every_threshold_and_session_name_todo() {
             let waiting_exact_10m = FleetAgent {
                 name: "w1".into(),
                 status: "waiting".into(),
-                since: Time::from(now.0 - TimeDelta::seconds(600)),
+                since: Time::from(now.timestamp() - SignedDuration::from_secs(600)),
                 ..Default::default()
             };
             assert!(
@@ -506,7 +509,7 @@ fn flags_at_every_threshold_and_session_name_todo() {
             );
 
             let waiting_over_10m = FleetAgent {
-                since: Time::from(now.0 - TimeDelta::seconds(14 * 60)),
+                since: Time::from(now.timestamp() - SignedDuration::from_secs(14 * 60)),
                 ..waiting_exact_10m
             };
             assert_eq!(
@@ -518,7 +521,7 @@ fn flags_at_every_threshold_and_session_name_todo() {
                 name: "h1".into(),
                 status: "processing".into(),
                 held: 2,
-                oldest_held: Time::from(now.0 - TimeDelta::seconds(600)),
+                oldest_held: Time::from(now.timestamp() - SignedDuration::from_secs(600)),
                 ..Default::default()
             };
             assert!(
@@ -527,7 +530,7 @@ fn flags_at_every_threshold_and_session_name_todo() {
             );
 
             let held_age_over = FleetAgent {
-                oldest_held: Time::from(now.0 - TimeDelta::seconds(12 * 60)),
+                oldest_held: Time::from(now.timestamp() - SignedDuration::from_secs(12 * 60)),
                 ..held_below.clone()
             };
             assert_eq!(
@@ -537,7 +540,7 @@ fn flags_at_every_threshold_and_session_name_todo() {
 
             let held_count_3 = FleetAgent {
                 held: 3,
-                oldest_held: Time::from(now.0 - TimeDelta::seconds(25)),
+                oldest_held: Time::from(now.timestamp() - SignedDuration::from_secs(25)),
                 ..held_below
             };
             assert_eq!(
@@ -640,12 +643,13 @@ fn flags_at_every_threshold_and_session_name_todo() {
                 name: "waiter".into(),
                 session_name: waiter_session,
                 backend: "agy".into(),
-                created_at: store_time(Time::from(now.0 - TimeDelta::minutes(30))),
+                created_at: store_time(Time::from(now.timestamp() - SignedDuration::from_mins(30))),
                 cwd: waiter_cwd,
                 ..Default::default()
             };
             th.store.create_agent(&a).unwrap();
-            let waited_since = store_time(Time::from(now.0 - TimeDelta::minutes(15)));
+            let waited_since =
+                store_time(Time::from(now.timestamp() - SignedDuration::from_mins(15)));
             th.store
                 .record_report(
                     &[
@@ -687,7 +691,9 @@ fn flags_at_every_threshold_and_session_name_todo() {
                     receiver_id: "waiter".into(),
                     content: format!("msg-{idx}"),
                     status: MESSAGE_STATUS_PENDING,
-                    created_at: store_time(Time::from(now.0 - TimeDelta::minutes(12 - idx))),
+                    created_at: store_time(Time::from(
+                        now.timestamp() - SignedDuration::from_mins(12 - idx),
+                    )),
                     ..Default::default()
                 };
                 th.store.create_message(&mut msg).unwrap();
@@ -764,10 +770,16 @@ fn local_tree_sections_render_and_baseline_report() {
             fs::write(&helper_doc, "# Helper handoff\n").unwrap();
             run_git(&repo, &["init"], None);
             run_git(&repo, &["add", "."], None);
-            let commit_at = Time::from(now.0 - TimeDelta::hours(2));
+            let commit_at = Time::from(now.timestamp() - SignedDuration::from_hours(2));
             run_git(&repo, &["commit", "-m", "init"], Some(commit_at));
-            set_mtime(&lead_doc, Time::from(now.0 - TimeDelta::hours(5)));
-            set_mtime(&helper_doc, Time::from(now.0 - TimeDelta::minutes(30)));
+            set_mtime(
+                &lead_doc,
+                Time::from(now.timestamp() - SignedDuration::from_hours(5)),
+            );
+            set_mtime(
+                &helper_doc,
+                Time::from(now.timestamp() - SignedDuration::from_mins(30)),
+            );
 
             let repo_s = repo.to_string_lossy().into_owned();
 
@@ -785,7 +797,10 @@ fn local_tree_sections_render_and_baseline_report() {
                 r#"{"type":"system","subtype":"compact_boundary","sessionId":"11111111-1111-4111-8111-111111111111","timestamp":"2026-11-19T10:00:00Z","uuid":"c2","content":"Conversation compacted"}"#,
             ];
             fs::write(&lead_tr, format!("{}\n", claude_lines.join("\n"))).unwrap();
-            set_mtime(&lead_tr, Time::from(now.0 - TimeDelta::hours(3)));
+            set_mtime(
+                &lead_tr,
+                Time::from(now.timestamp() - SignedDuration::from_hours(3)),
+            );
 
             let old_sid = "22222222-2222-4222-8222-222222222222";
             let old_tr = claude_proj.join(format!("{old_sid}.jsonl"));
@@ -794,7 +809,10 @@ fn local_tree_sections_render_and_baseline_report() {
                 r#"{"type":"user","sessionId":"22222222-2222-4222-8222-222222222222","cwd":"/srv/project","timestamp":"2026-11-01T10:00:00Z","uuid":"u0","message":{"role":"user","content":"old"}}"#,
             )
             .unwrap();
-            set_mtime(&old_tr, Time::from(now.0 - TimeDelta::days(10)));
+            set_mtime(
+                &old_tr,
+                Time::from(now.timestamp() - SignedDuration::from_hours(24 * 10)),
+            );
 
             let agy_conv = PathBuf::from(th.cfg.agy_brain_dir.as_deref().unwrap())
                 .join("33333333-3333-4333-8333-333333333333/.system_generated/logs");
@@ -805,14 +823,17 @@ fn local_tree_sections_render_and_baseline_report() {
                 r#"{"step_index":0,"type":"USER_INPUT","status":"DONE","created_at":"2026-11-19T12:00:00Z","content":"hello"}"#,
             )
             .unwrap();
-            set_mtime(&agy_tr, Time::from(now.0 - TimeDelta::days(1)));
+            set_mtime(
+                &agy_tr,
+                Time::from(now.timestamp() - SignedDuration::from_hours(24)),
+            );
 
             let specs = [
                 (
                     "lead",
                     "",
                     "claude",
-                    Time::from(now.0 - TimeDelta::days(4)),
+                    Time::from(now.timestamp() - SignedDuration::from_hours(24 * 4)),
                     "idle",
                     "",
                     "claude-opus-4-6",
@@ -822,7 +843,7 @@ fn local_tree_sections_render_and_baseline_report() {
                     "helper-a",
                     "lead",
                     "agy",
-                    Time::from(now.0 - TimeDelta::hours(2)),
+                    Time::from(now.timestamp() - SignedDuration::from_hours(2)),
                     "processing",
                     "",
                     "gemini-2.5-pro",
@@ -832,7 +853,7 @@ fn local_tree_sections_render_and_baseline_report() {
                     "sub-a",
                     "helper-a",
                     "claude",
-                    Time::from(now.0 - TimeDelta::minutes(50)),
+                    Time::from(now.timestamp() - SignedDuration::from_mins(50)),
                     "idle",
                     "",
                     "",
@@ -842,7 +863,7 @@ fn local_tree_sections_render_and_baseline_report() {
                     "helper-b",
                     "lead",
                     "claude",
-                    Time::from(now.0 - TimeDelta::minutes(40)),
+                    Time::from(now.timestamp() - SignedDuration::from_mins(40)),
                     "ended",
                     "quit",
                     "",
@@ -852,7 +873,7 @@ fn local_tree_sections_render_and_baseline_report() {
                     "remote-worker",
                     "coord@peer-one",
                     "claude",
-                    Time::from(now.0 - TimeDelta::minutes(20)),
+                    Time::from(now.timestamp() - SignedDuration::from_mins(20)),
                     "idle",
                     "",
                     "",
@@ -876,7 +897,8 @@ fn local_tree_sections_render_and_baseline_report() {
                 };
                 th.store.create_agent(&agent).unwrap();
 
-                let status_at = store_time(Time::from(now.0 - TimeDelta::minutes(5)));
+                let status_at =
+                    store_time(Time::from(now.timestamp() - SignedDuration::from_mins(5)));
                 let mut entries = vec![StateEntry {
                     agent_name: name.into(),
                     key: "_status".into(),
@@ -960,7 +982,7 @@ fn local_tree_sections_render_and_baseline_report() {
                 by: "lead".into(),
                 host: "hub-main".into(),
                 cwd: repo_s,
-                started_at: store_time(Time::from(now.0 - TimeDelta::minutes(2))),
+                started_at: store_time(Time::from(now.timestamp() - SignedDuration::from_mins(2))),
                 ..Default::default()
             };
             th.store.create_job(&mut job).unwrap();
@@ -1695,7 +1717,7 @@ fn claude_and_agy_without_spawn_model_use_transcript_model() {
         || {
             let th = TestHost::new("hub");
             let now = fixed_time(2026, 11, 20, 12, 0, 0);
-            let created = store_time(Time::from(now.0 - TimeDelta::minutes(10)));
+            let created = store_time(Time::from(now.timestamp() - SignedDuration::from_mins(10)));
 
             let claude_projects = PathBuf::from(th.cfg.claude_projects_dir.as_ref().unwrap());
             let proj_dir = claude_projects.join("-srv-app");

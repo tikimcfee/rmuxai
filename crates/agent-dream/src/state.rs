@@ -9,7 +9,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 /// Cap on tracked dirty porcelain lines stored/shown per repo.
@@ -75,7 +75,7 @@ pub struct RepoState {
     pub worktrees: Vec<WorktreeState>,
     /// Modification time of `.git/FETCH_HEAD`, when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_fetch: Option<DateTime<Utc>>,
+    pub last_fetch: Option<Timestamp>,
 }
 
 impl RepoState {
@@ -547,7 +547,7 @@ fn format_repos(b: &mut String, repos: &[RepoState]) {
             r.branch.as_str()
         };
         let fetch = match r.last_fetch {
-            Some(t) => format!("last fetch {}", t.format("%Y-%m-%d %H:%M UTC")),
+            Some(t) => format!("last fetch {}", t.strftime("%Y-%m-%d %H:%M UTC")),
             None => "never fetched".to_string(),
         };
         let _ = writeln!(b, "- `{}` ({branch} @ {head}; {fetch}):", r.dir);

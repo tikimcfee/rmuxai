@@ -2,7 +2,7 @@
 //! sortable, with rich detail when `agent task show <id> --json` has loaded.
 
 use agent_manage::{TaskDetail, TaskRow, View, human_age};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::sort::{self, Natural, SortOrder, Value};
 use crate::text::{MAX_TEXT_BYTES, clean_block, clean_line, short_rev};
@@ -243,7 +243,7 @@ pub fn detail(
     index: usize,
     full: Option<&TaskDetail>,
     detail_error: Option<&str>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> String {
     let t = &view.tasks[index];
     let mut out = format!(

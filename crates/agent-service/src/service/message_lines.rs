@@ -79,7 +79,7 @@ pub fn message_line(host: &str, ev: &AgentEvent) -> MessageLine {
         origin: ev.origin.clone(),
         from: ev.sender.clone(),
         to: format!("{}@{host}", ev.agent),
-        at: agent_wire::Time(ev.at.utc().0),
+        at: agent_wire::Time::from_utc(ev.at.timestamp()),
         state: ev.status.clone(),
         via: ev.via.clone(),
         preview: ev.detail.clone(),

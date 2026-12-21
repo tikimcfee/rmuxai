@@ -490,9 +490,9 @@ fn helpers_left(t: &Teams, name: &str, cleared: &HashSet<String>) -> Vec<String>
 fn ended_why(info: &StatusInfo) -> String {
     let mut why = status_words(info);
     if !info.updated_at.is_zero() {
-        let ago = chrono::Utc::now().signed_duration_since(info.updated_at.0);
+        let ago = jiff::Timestamp::now().duration_since(info.updated_at.timestamp());
         // Go: time.Since(..).Round(time.Second).
-        let ms = ago.num_milliseconds();
+        let ms = i64::try_from(ago.as_millis()).unwrap_or(if ago.is_negative() { i64::MIN } else { i64::MAX });
         let secs = (ms + if ms >= 0 { 500 } else { -500 }) / 1000;
         why += &format!(
             " {} ago",

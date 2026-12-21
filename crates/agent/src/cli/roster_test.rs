@@ -390,8 +390,8 @@ fn roster_plan_limits() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    let now = chrono::Utc::now();
-    let reset = (now + chrono::TimeDelta::hours(30)).to_rfc3339();
+    let now = jiff::Timestamp::now();
+    let reset = (now + jiff::SignedDuration::from_hours(30)).to_string();
     std::fs::write(
         home.join(".cache/llm-exp/usage-snapshot.json"),
         format!(
@@ -399,7 +399,7 @@ fn roster_plan_limits() {
                 "claude": {{"session": {{"pct": 10}}, "week_all": {{"pct": 50, "reset_at": "{reset}"}},
                            "week_model": {{"pct": 93, "reset_at": "{reset}"}}, "model_name": "Fable"}},
                 "agy": {{"bars": [{{"label": "gemini week", "pct": 100, "reset_at": "{reset}"}}]}}}}"#,
-            now.to_rfc3339()
+            now
         ),
     )
     .unwrap();

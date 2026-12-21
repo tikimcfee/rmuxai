@@ -1,4 +1,4 @@
-use chrono::TimeDelta;
+use jiff::SignedDuration;
 
 use crate::tree_test::new_test_store;
 use crate::*;
@@ -60,7 +60,7 @@ fn roster_entries() {
     // Putting it again replaces it.
     e.avoid = "deep debugging".into();
     e.tasks = vec![];
-    e.updated_at = now + TimeDelta::minutes(1);
+    e.updated_at = now + SignedDuration::from_mins(1);
     s.put_roster_entry(&e).unwrap();
     let got = s
         .get_roster_entry("claude", "claude-haiku-5-5", "")

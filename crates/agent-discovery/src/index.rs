@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use agent_base::gostd::filepath;
 use agent_transcript::project_of;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::r#continue::{r#continue as continue_from_slice, within};
 use crate::dirs::{Dir, HARNESS_AGY, HARNESS_CLAUDE, HARNESSES};
@@ -280,7 +280,7 @@ impl Index {
 #[derive(Debug, Clone, Default)]
 pub struct Query {
     pub harness: String,
-    pub since: Option<DateTime<Utc>>,
+    pub since: Option<Timestamp>,
     pub project: String,
     pub workgroup: bool,
     pub local: bool,

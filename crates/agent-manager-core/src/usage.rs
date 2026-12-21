@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use agent_manage::llm_usage::{Limit, QuotaBar, QuotaBars};
 use agent_manage::{HostView, LlmUsage, Tokens, View, human_tokens};
-use chrono::{DateTime, Datelike, TimeZone, Utc};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 
 /// A snapshot older than this is flagged: llm-exp's widget refreshes it every minute and
 /// its cache lives 5 minutes, so an older one means nothing is refreshing it.
@@ -79,10 +80,10 @@ pub enum UsageLine {
 
 /// The page's lines, one section per host; the hosts named in `folded` show only their
 /// header. Reset times are shown in `tz`.
-pub fn lines<Tz: TimeZone>(
+pub fn lines(
     view: &View,
-    now: DateTime<Utc>,
-    tz: &Tz,
+    now: Timestamp,
+    tz: &TimeZone,
     folded: &BTreeSet<String>,
 ) -> Vec<UsageLine> {
     let mut out = Vec::new();
@@ -130,7 +131,7 @@ fn heading(title: &str, summary: String) -> UsageLine {
 }
 
 /// The header's note: when llm-exp fetched the figures, or why there are none.
-fn host_note<Tz: TimeZone>(h: &HostView, now: DateTime<Utc>, tz: &Tz) -> (String, bool) {
+fn host_note(h: &HostView, now: Timestamp, tz: &TimeZone) -> (String, bool) {
     if !h.reachable {
         let why = if h.error.is_empty() {
             "didn't answer"
@@ -145,33 +146,33 @@ fn host_note<Tz: TimeZone>(h: &HostView, now: DateTime<Utc>, tz: &Tz) -> (String
     let Some(at) = parse(&u.captured_at) else {
         return (String::new(), false);
     };
-    let age = now.signed_duration_since(at);
-    let ago = if age.num_seconds() < 60 {
+    let age = now.duration_since(at);
+    let ago = if age.as_secs() < 60 {
         "just now".to_string()
     } else {
-        format!("{} ago", span(age.num_seconds()))
+        format!("{} ago", span(age.as_secs()))
     };
     (
         format!("llm-exp fetched {} ({ago})", clock(at, now, tz)),
-        age.num_minutes() >= STALE_MINUTES,
+        age.as_mins() >= STALE_MINUTES,
     )
 }
 
-fn parse(t: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(t).ok().map(|t| t.to_utc())
+fn parse(t: &str) -> Option<Timestamp> {
+    t.parse().ok()
 }
 
 /// A local time for a person: "4:13pm" today, "Sun Nov 22, 10:00pm" another day.
-fn clock<Tz: TimeZone>(t: DateTime<Utc>, now: DateTime<Utc>, tz: &Tz) -> String {
-    let t = t.with_timezone(tz).naive_local();
-    let today = now.with_timezone(tz).naive_local();
-    let time = t.format("%-I:%M%P").to_string();
+fn clock(t: Timestamp, now: Timestamp, tz: &TimeZone) -> String {
+    let t = t.to_zoned_datetime(tz.clone()).datetime();
+    let today = now.to_zoned_datetime(tz.clone()).datetime();
+    let time = t.strftime("%-I:%M%P").to_string();
     if t.date() == today.date() {
         time
     } else if t.year() == today.year() {
-        format!("{}, {time}", t.format("%a %b %-d"))
+        format!("{}, {time}", t.strftime("%a %b %-d"))
     } else {
-        format!("{}, {time}", t.format("%a %b %-d %Y"))
+        format!("{}, {time}", t.strftime("%a %b %-d %Y"))
     }
 }
 
@@ -189,11 +190,11 @@ fn span(secs: i64) -> String {
 }
 
 /// "in 2h 13m", or "now" once it has passed; "" when unknown.
-fn countdown(reset_at: &str, now: DateTime<Utc>) -> String {
+fn countdown(reset_at: &str, now: Timestamp) -> String {
     let Some(t) = parse(reset_at) else {
         return String::new();
     };
-    let secs = t.signed_duration_since(now).num_seconds();
+    let secs = t.duration_since(now).as_secs();
     if secs <= 0 {
         "now".to_string()
     } else {
@@ -201,13 +202,13 @@ fn countdown(reset_at: &str, now: DateTime<Utc>) -> String {
     }
 }
 
-fn limit_line<Tz: TimeZone>(
+fn limit_line(
     label: &str,
     pct: i64,
     amounts: Option<(i64, i64)>,
     reset_at: &str,
-    now: DateTime<Utc>,
-    tz: &Tz,
+    now: Timestamp,
+    tz: &TimeZone,
 ) -> UsageLine {
     let value = match amounts {
         Some((used, limit)) => format!("{} / {} · {pct}%", grouped(used), grouped(limit)),
@@ -257,7 +258,7 @@ fn titled(name: &str, plan: &str) -> String {
 
 /// The providers in the widget's order: Claude, GLM, Kimi Code, agy, OpenRouter, then the
 /// ones llm-exp couldn't ask.
-fn limit_lines<Tz: TimeZone>(u: &LlmUsage, now: DateTime<Utc>, tz: &Tz, out: &mut Vec<UsageLine>) {
+fn limit_lines(u: &LlmUsage, now: Timestamp, tz: &TimeZone, out: &mut Vec<UsageLine>) {
     if let Some(c) = &u.claude {
         let model = if c.model_name.is_empty() {
             "model".to_string()
@@ -348,7 +349,7 @@ fn limit_lines<Tz: TimeZone>(u: &LlmUsage, now: DateTime<Utc>, tz: &Tz, out: &mu
     }
 }
 
-fn quota_line<Tz: TimeZone>(b: &QuotaBar, now: DateTime<Utc>, tz: &Tz) -> UsageLine {
+fn quota_line(b: &QuotaBar, now: Timestamp, tz: &TimeZone) -> UsageLine {
     let amounts = (b.limit > 0).then_some((b.used, b.limit));
     limit_line(&b.label, b.pct, amounts, &b.reset_at, now, tz)
 }
@@ -405,10 +406,11 @@ fn token_lines(h: &HostView, out: &mut Vec<UsageLine>) {
 mod tests {
     use super::*;
     use crate::fixture;
-    use chrono::{Duration, FixedOffset};
+    use jiff::SignedDuration;
+    use jiff::tz::Offset;
 
-    fn utc() -> FixedOffset {
-        FixedOffset::east_opt(0).unwrap()
+    fn utc() -> TimeZone {
+        TimeZone::UTC
     }
 
     fn texts(lines: &[UsageLine]) -> Vec<String> {
@@ -535,7 +537,7 @@ mod tests {
         let now = fixture::default_now();
         let mut v = fixture::view(now);
         let u = v.hosts[0].llm_usage.as_mut().unwrap();
-        u.captured_at = (now - Duration::hours(3)).to_rfc3339();
+        u.captured_at = (now - SignedDuration::from_hours(3)).to_string();
         let l = lines(&v, now, &utc(), &BTreeSet::new());
         assert_eq!(
             l[0],
@@ -557,7 +559,7 @@ mod tests {
     fn times_read_in_the_given_zone() {
         let now = fixture::default_now();
         let v = fixture::view(now);
-        let cst = FixedOffset::west_opt(6 * 3600).unwrap();
+        let cst = TimeZone::fixed(Offset::from_hours(-6).unwrap());
         let t = texts(&lines(&v, now, &cst, &BTreeSet::new()));
         assert!(
             t.contains(&"session | 37% | 8:13am | in 2h 13m".to_string()),
@@ -572,7 +574,7 @@ mod tests {
         assert_eq!(span(4 * 86400 + 6 * 3600 + 59), "4d 6h");
         let now = fixture::default_now();
         assert_eq!(
-            countdown(&(now - Duration::minutes(1)).to_rfc3339(), now),
+            countdown(&(now - SignedDuration::from_mins(1)).to_string(), now),
             "now"
         );
         assert_eq!(countdown("", now), "");

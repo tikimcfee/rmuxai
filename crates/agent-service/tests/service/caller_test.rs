@@ -21,7 +21,7 @@ fn register_cli(dir: &Path, pid: i32, session_id: &str, kind: &str) {
         serde_json::to_string(session_id).unwrap(),
         serde_json::to_string(&start).unwrap(),
         serde_json::to_string(kind).unwrap(),
-        chrono::Utc::now().timestamp_millis()
+        jiff::Timestamp::now().as_millisecond()
     );
     std::fs::write(dir.join("sessions").join(format!("{pid}.json")), entry).unwrap();
 }

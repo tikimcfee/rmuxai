@@ -628,7 +628,10 @@ fn decode_pending_rows(
                 entries.push(OutboxEntry {
                     idem_key: row.idem_key.clone(),
                     created_by: row.created_by.clone(),
-                    created_at: BusTime(row.created_at.0),
+                    created_at: BusTime::from_timestamp_offset(
+                        row.created_at.timestamp(),
+                        row.created_at.offset(),
+                    ),
                     action,
                 });
                 valid_rows.push(row);

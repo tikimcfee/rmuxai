@@ -1,4 +1,4 @@
-use chrono::TimeDelta;
+use jiff::SignedDuration;
 
 use crate::tree_test::new_test_store;
 use crate::*;
@@ -32,7 +32,7 @@ fn command_log() {
     let mut logged = vec![
         rec(start, "", "/w", &["list"], 0, ""),
         rec(
-            start + TimeDelta::minutes(1),
+            start + SignedDuration::from_mins(1),
             "lead-review",
             "/w",
             &["wait", "x", "--for", "idel"],
@@ -40,14 +40,21 @@ fn command_log() {
             r#"invalid status "idel""#,
         ),
         rec(
-            start + TimeDelta::minutes(2),
+            start + SignedDuration::from_mins(2),
             "lead",
             "/w",
             &["send", "lead-review", "hi"],
             0,
             "",
         ),
-        rec(start + TimeDelta::minutes(3), "", "/v", &[], 2, "timed out"),
+        rec(
+            start + SignedDuration::from_mins(3),
+            "",
+            "/v",
+            &[],
+            2,
+            "timed out",
+        ),
     ];
     for r in &mut logged {
         s.log_command(r).unwrap();
@@ -115,7 +122,7 @@ fn command_log() {
         (
             "since",
             CommandFilter {
-                since: start + TimeDelta::seconds(90),
+                since: start + SignedDuration::from_secs(90),
                 ..Default::default()
             },
             vec![4, 3],

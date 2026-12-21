@@ -1695,7 +1695,12 @@ pub const SUBMIT_TEST_WAIT: Duration = Duration::from_millis(600);
 /// turnStarted records that a turn of name's CLI has started, as the hook
 /// reporting it does.
 pub fn turn_started(store: &Store, name: &str) {
-    let t = Time(chrono::Local::now().fixed_offset() - chrono::Duration::minutes(1));
+    let z = jiff::ZonedDateTime::now();
+    let ts = z
+        .timestamp()
+        .checked_sub(jiff::SignedDuration::from_mins(1))
+        .unwrap();
+    let t = Time::from_timestamp_offset(ts, jiff::tz::TimeZone::system().to_offset(ts));
     store
         .set_state(&StateEntry {
             agent_name: name.into(),

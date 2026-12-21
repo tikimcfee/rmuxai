@@ -22,7 +22,7 @@ use agent_discovery::{self as discovery, Agent as DiscoveryAgent, Index, Live, R
 use agent_service::{STATE_KEY_EVENT, STATE_KEY_RESULT, STATE_KEY_SESSION_ID, STATE_KEY_STATUS, STATE_KEY_TRANSCRIPT};
 use agent_store::{Store, Time};
 use agent_transcript::{self as transcript, Event, Finals, Parser, Reader, TurnRef};
-use chrono::{DateTime, FixedOffset, Utc};
+use jiff::Timestamp;
 
 use super::command::{ArgRule, Def, Doc};
 use super::flags;
@@ -604,7 +604,7 @@ fn sessions_above(sessions: &[Session], s: &Session) -> Vec<String> {
 /// unlistedSession).
 fn unlisted_session(path: &str) -> anyhow::Result<Session> {
     let info = std::fs::metadata(path).map_err(|e| transcript_gone(path, e))?;
-    let mtime = info.modified().ok().map(DateTime::<Utc>::from);
+    let mtime = info.modified().ok().and_then(|t| Timestamp::try_from(t).ok());
     Ok(Session {
         session_id: transcript::session_id_from_path(path),
         harness: discovery::harness_of(path).to_string(),
@@ -690,7 +690,7 @@ pub(crate) fn live_for(ctx: &Ctx, harness: &str) -> Live {
         return live_now(ctx).0;
     }
     Live {
-        now: Some(Utc::now()),
+        now: Some(Timestamp::now()),
         ..Live::default()
     }
 }
@@ -704,7 +704,7 @@ fn resolve_sessions(ctx: &Ctx, sessions: Vec<Session>) -> anyhow::Result<Vec<Ses
         live_now(ctx).0
     } else {
         Live {
-            now: Some(Utc::now()),
+            now: Some(Timestamp::now()),
             ..Live::default()
         }
     };
@@ -715,7 +715,7 @@ fn resolve_sessions(ctx: &Ctx, sessions: Vec<Session>) -> anyhow::Result<Vec<Ses
 /// Claude's sessions are missing from it (Go: liveNow).
 pub(crate) fn live_now(ctx: &Ctx) -> (Live, Option<anyhow::Error>) {
     let mut live = Live {
-        now: Some(Utc::now()),
+        now: Some(Timestamp::now()),
         reports: HashMap::new(),
         claude: None,
     };
@@ -743,11 +743,11 @@ pub(crate) fn live_now(ctx: &Ctx) -> (Live, Option<anyhow::Error>) {
 }
 
 /// t in UTC, or None for Go's zero time.
-pub(crate) fn utc_or_none(t: &Time) -> Option<DateTime<Utc>> {
+pub(crate) fn utc_or_none(t: &Time) -> Option<Timestamp> {
     if t.is_zero() {
         None
     } else {
-        Some(t.0.with_timezone(&Utc))
+        Some(t.timestamp())
     }
 }
 
@@ -896,7 +896,7 @@ struct TranscriptStream<'a, 'w> {
     /// The turn of the latest event, and turn_at when its first event
     /// happened.
     turn: Option<TurnRef>,
-    turn_at: Option<DateTime<FixedOffset>>,
+    turn_at: Option<Timestamp>,
     /// The workgroup agent of this store that owns the session, or "". For a
     /// Claude agent, its Stop replies are sent provisionally; stop_at is when
     /// the latest one looked at was stored.
@@ -1146,7 +1146,7 @@ impl TranscriptStream<'_, '_> {
         }
         self.stop_at = result.updated_at;
         if let Some(turn_at) = self.turn_at
-            && result.updated_at.0 < turn_at
+            && result.updated_at.timestamp() < turn_at
         {
             return Ok(()); // an earlier turn's
         }
@@ -1177,7 +1177,7 @@ impl TranscriptStream<'_, '_> {
         let now = Instant::now();
         let (mut wait, mut full_due, mut report_due) = (iv.status, now + iv.status, now + iv.session);
         // The owner's last report the session's status reflects.
-        let mut reported: Option<DateTime<Utc>> = None;
+        let mut reported: Option<Timestamp> = None;
         if !self.owner.is_empty()
             && let Ok(store) = self.ctx.store()
             && let Some(a) = own_agent(store, self.ctx, &self.owner, self.own_history())
@@ -1281,7 +1281,7 @@ impl TranscriptStream<'_, '_> {
             );
         }
         self.read(info.len() as i64)?;
-        self.session.mtime = info.modified().ok().map(DateTime::<Utc>::from);
+        self.session.mtime = info.modified().ok().and_then(|t| Timestamp::try_from(t).ok());
         self.take_meta();
         self.provisional()
     }
@@ -1324,7 +1324,7 @@ impl TranscriptStream<'_, '_> {
 }
 
 /// a after b, where None is Go's zero time.
-fn after(a: Option<DateTime<Utc>>, b: Option<DateTime<Utc>>) -> bool {
+fn after(a: Option<Timestamp>, b: Option<Timestamp>) -> bool {
     match (a, b) {
         (Some(a), Some(b)) => a > b,
         (Some(_), None) => true,
@@ -1341,8 +1341,8 @@ struct StatusCheck {
     wait: Duration,
     ok: bool,
     status: String,
-    status_at: Option<DateTime<Utc>>,
-    reported: Option<DateTime<Utc>>,
+    status_at: Option<Timestamp>,
+    reported: Option<Timestamp>,
 }
 
 /// The body of start_check's thread.
@@ -1386,7 +1386,7 @@ fn status_check(
             probed,
             agents,
             Live {
-                now: Some(Utc::now()),
+                now: Some(Timestamp::now()),
                 ..Live::default()
             },
         )
@@ -1911,7 +1911,7 @@ struct TranscriptCheckpoint {
     parser: Parser,
     finals: Finals,
     turn: Option<TurnRef>,
-    turn_at: Option<DateTime<FixedOffset>>,
+    turn_at: Option<Timestamp>,
     stop_at: Time,
     active_pending: Option<(String, String, PendingProvisional)>,
     /// Complete source line that triggered page overflow on the previous page,
@@ -1954,7 +1954,7 @@ pub(crate) struct FollowCheckpoint {
     pub(crate) parser: Parser,
     pub(crate) finals: Finals,
     pub(crate) turn: Option<TurnRef>,
-    pub(crate) turn_at: Option<DateTime<FixedOffset>>,
+    pub(crate) turn_at: Option<Timestamp>,
     pub(crate) stop_at: Time,
     pub(crate) active_pending: Option<(String, String, PendingProvisional)>,
     pub(crate) origin_at: i64,
@@ -2096,7 +2096,7 @@ pub(crate) fn time_to_unix_nanos(t: Time) -> i64 {
     if t.is_zero() {
         0
     } else {
-        t.0.timestamp_nanos_opt().unwrap_or(0)
+        i64::try_from(t.timestamp().as_nanosecond()).unwrap_or(0)
     }
 }
 
@@ -2104,7 +2104,7 @@ pub(crate) fn time_from_unix_nanos(ns: i64) -> Time {
     if ns == 0 {
         Time::zero()
     } else {
-        Time(DateTime::<Utc>::from_timestamp_nanos(ns).fixed_offset())
+        Time::from_utc(Timestamp::from_nanosecond(i128::from(ns)).unwrap_or(Timestamp::UNIX_EPOCH))
     }
 }
 
@@ -2325,7 +2325,7 @@ pub(crate) fn store_agent_status(
             let status_at = if st.updated_at.is_zero() {
                 agent_bus::Time::zero()
             } else {
-                agent_bus::Time(st.updated_at.0)
+                agent_bus::Time::from_timestamp_offset(st.updated_at.timestamp(), st.updated_at.offset())
             };
             (
                 status_str,
@@ -3061,7 +3061,7 @@ fn lookup_continued_in_cache(canon_key: &str, stub: &Session) -> Option<String> 
     if canon_key.is_empty() || stub.size <= 0 {
         return None;
     }
-    let mtime_nanos = stub.mtime.and_then(|t| t.timestamp_nanos_opt())?;
+    let mtime_nanos = stub.mtime.and_then(|t| i64::try_from(t.as_nanosecond()).ok())?;
     let mut guard = CONTINUED_IN_CACHE.lock().ok()?;
     let entry = guard.get_mut(canon_key)?;
     if entry.size == stub.size && entry.mtime_nanos == mtime_nanos {
@@ -3092,7 +3092,7 @@ fn resolve_and_cache_continued_in(
     let cid = cur.continued_in;
     if !canon_key.is_empty()
         && stub.size > 0
-        && let Some(mtime_nanos) = stub.mtime.and_then(|t| t.timestamp_nanos_opt())
+        && let Some(mtime_nanos) = stub.mtime.and_then(|t| i64::try_from(t.as_nanosecond()).ok())
         && let Ok(mut guard) = CONTINUED_IN_CACHE.lock()
     {
         insert_continued_in_cache(
@@ -3875,8 +3875,8 @@ fn serve_transcript_inner(
     let mtime = info
         .modified()
         .ok()
-        .map(DateTime::<Utc>::from)
-        .map(|dt| agent_bus::Time(dt.fixed_offset()))
+        .and_then(|t| Timestamp::try_from(t).ok())
+        .map(agent_bus::Time::from_utc)
         .unwrap_or_else(agent_bus::Time::zero);
 
     let boxed_reader = svc.transcript_reader(&target.backend);
@@ -3902,7 +3902,7 @@ fn serve_transcript_inner(
         if let Some(ref idx_sess) = target.indexed_session {
             let st_at = idx_sess
                 .status_at
-                .map(|dt| agent_bus::Time(dt.fixed_offset()))
+                .map(agent_bus::Time::from_utc)
                 .unwrap_or_else(agent_bus::Time::zero);
             (
                 idx_sess.status.clone(),
@@ -4810,7 +4810,7 @@ pub(crate) struct TailWindowResult {
     pub(crate) parser: Parser,
     pub(crate) finals: Finals,
     pub(crate) turn: Option<TurnRef>,
-    pub(crate) turn_at: Option<DateTime<FixedOffset>>,
+    pub(crate) turn_at: Option<Timestamp>,
     pub(crate) origin_at: i64,
     pub(crate) first_at: i64,
     pub(crate) has_earlier: bool,
@@ -5238,7 +5238,7 @@ pub(crate) fn read_tail_window(
         let mut p = reader.new_parser(popts);
         let mut finals = Finals::new();
         let mut turn: Option<TurnRef> = None;
-        let mut turn_at: Option<DateTime<FixedOffset>> = None;
+        let mut turn_at: Option<Timestamp> = None;
         let mut scanner = BoundedLineScanner::new(max_line_bytes);
         let mut deque = TailPageDeque::new(event_budget);
         let mut non_blank_lines: usize = 0;
@@ -5510,7 +5510,7 @@ pub(crate) fn merge_and_track_turn(
     finals: &mut Finals,
     raw: Event,
     turn: &mut Option<TurnRef>,
-    turn_at: &mut Option<DateTime<FixedOffset>>,
+    turn_at: &mut Option<Timestamp>,
 ) -> Event {
     let e = finals.merge(raw);
     if e.kind != transcript::KIND_REQUEST
@@ -6418,7 +6418,7 @@ fn provisional_event_for_agent(
     finals: &mut Finals,
     p: &Parser,
     turn: Option<&TurnRef>,
-    turn_at: Option<DateTime<FixedOffset>>,
+    turn_at: Option<Timestamp>,
     stop_at: &mut Time,
 ) -> Option<(Event, String, String, Time)> {
     let store = ctx.store().ok()?;
@@ -6433,7 +6433,7 @@ pub(crate) fn provisional_event_for_store(
     finals: &mut Finals,
     p: &Parser,
     turn: Option<&TurnRef>,
-    turn_at: Option<DateTime<FixedOffset>>,
+    turn_at: Option<Timestamp>,
     stop_at: &mut Time,
 ) -> Option<(Event, String, String, Time)> {
     let turn = turn?;
@@ -6453,7 +6453,7 @@ pub(crate) fn provisional_event_for_store(
     }
     *stop_at = result.updated_at;
     if let Some(turn_at) = turn_at
-        && result.updated_at.0 < turn_at
+        && result.updated_at.timestamp() < turn_at
     {
         return None;
     }

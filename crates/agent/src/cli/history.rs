@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 use agent_base::gostd::os;
 use agent_buildinfo as buildinfo;
 use agent_store::{CommandRecord, Store, Time};
-use chrono::{DateTime, Local};
+use jiff::{Timestamp, tz::TimeZone};
 
 use super::exit;
 use super::root::Ctx;
@@ -339,8 +339,10 @@ fn new_command_record(
     duration: Duration,
     run_err: Option<&anyhow::Error>,
 ) -> CommandRecord {
+    let start_ts = Timestamp::try_from(start).unwrap_or(Timestamp::UNIX_EPOCH);
+    let start_offset = start_ts.to_zoned_datetime(TimeZone::system()).offset();
     let mut rec = CommandRecord {
-        started_at: Time(DateTime::<Local>::from(start).fixed_offset()),
+        started_at: Time::from_timestamp_offset(start_ts, start_offset),
         duration_ms: duration.as_millis() as i64,
         host: host.to_string(),
         agent: ctx.caller_agent(),

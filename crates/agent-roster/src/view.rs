@@ -9,7 +9,7 @@ use agent_store::{RosterEntry, RosterNote, Store};
 use serde::{Deserialize, Serialize};
 
 use agent_wire::LlmUsage;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::key::Key;
 use crate::limits::{LimitView, entry_limit, fresh};
@@ -189,7 +189,7 @@ pub struct EntryShow {
 pub struct Checks<'a> {
     pub on_path: &'a dyn Fn(&str) -> bool,
     pub usage: Option<&'a LlmUsage>,
-    pub now: DateTime<Utc>,
+    pub now: Timestamp,
 }
 
 impl<'a> Checks<'a> {
@@ -198,7 +198,7 @@ impl<'a> Checks<'a> {
         Checks {
             on_path: &on_path,
             usage,
-            now: Utc::now(),
+            now: Timestamp::now(),
         }
     }
 }

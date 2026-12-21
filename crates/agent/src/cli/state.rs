@@ -180,7 +180,7 @@ fn remote_entries(r: &AgentRef, resp: StateResponse) -> Vec<StateEntry> {
             agent_name: r.name.clone(),
             key: e.key,
             value: e.value,
-            updated_at: Time(e.updated_at.0),
+            updated_at: Time::from_timestamp_offset(e.updated_at.timestamp(), e.updated_at.offset()),
         })
         .collect()
 }

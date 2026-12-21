@@ -107,7 +107,7 @@ impl TaskCaller {
 const MAX_ERROR_SIGNATURE_LEN: usize = 16 * 1024;
 
 fn store_time(t: &BusTime) -> StoreTime {
-    StoreTime(t.0)
+    StoreTime::from_timestamp_offset(t.timestamp(), t.offset())
 }
 
 const MAX_IDENTITY_LEN: usize = 128;

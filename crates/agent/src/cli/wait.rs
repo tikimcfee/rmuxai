@@ -424,9 +424,9 @@ impl Waiter<'_> {
                 status: info.status.to_string(),
                 detail: info.detail,
                 reported_status: info.reported_status.to_string(),
-                reported_at: BusTime(info.reported_at.0),
-                sent_at: BusTime(info.sent_at.0),
-                turn_at: BusTime(info.turn_at.0),
+                reported_at: BusTime::from_timestamp_offset(info.reported_at.timestamp(), info.reported_at.offset()),
+                sent_at: BusTime::from_timestamp_offset(info.sent_at.timestamp(), info.sent_at.offset()),
+                turn_at: BusTime::from_timestamp_offset(info.turn_at.timestamp(), info.turn_at.offset()),
             })
         };
         if self.statuses.iter().any(|s| s == AGENT_STATUS_WAITING.as_str()) {

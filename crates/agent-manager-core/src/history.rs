@@ -1,7 +1,7 @@
 //! The history page: recent `agent` commands of every host, newest first.
 
 use agent_manage::{HistoryRow, View, human_age};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::sort::{self, Natural, SortOrder, Value};
 
@@ -149,7 +149,7 @@ pub struct HistoryCells {
     pub error: String,
 }
 
-pub fn cells(view: &View, l: &HistoryLine, now: DateTime<Utc>) -> HistoryCells {
+pub fn cells(view: &View, l: &HistoryLine, now: Timestamp) -> HistoryCells {
     let h = &view.hosts[l.host];
     let r = &h.history[l.index];
     HistoryCells {
@@ -197,7 +197,7 @@ pub fn find(view: &View, k: &HistoryKey) -> Option<HistoryLine> {
 
 /// The detail of one command, as lines of text: the whole command line and error, which
 /// the list cuts short.
-pub fn detail(view: &View, l: &HistoryLine, now: DateTime<Utc>) -> String {
+pub fn detail(view: &View, l: &HistoryLine, now: Timestamp) -> String {
     let c = cells(view, l, now);
     let r = &view.hosts[l.host].history[l.index];
     let mut out = format!("{}\n\n", c.command);

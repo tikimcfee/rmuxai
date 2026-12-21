@@ -10,7 +10,8 @@ use agent_manage::{
     AgentRow, HostView, MessageLine, SessionState, Slice, TaskDetail, View, canonical_slices,
     host_slices, is_all_host_slices, is_all_slices,
 };
-use chrono::{DateTime, Local, Utc};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 
 use crate::agents::{self, AgentKey, AgentLine};
 use crate::commands::{self, Command, Confirm, Offer, Output};
@@ -168,7 +169,7 @@ pub enum Dialog {
 pub struct Model {
     pub view: View,
     /// When the view was last read (by this app's clock).
-    pub read_at: Option<DateTime<Utc>>,
+    pub read_at: Option<Timestamp>,
     /// Why the last read failed; the last good view stays.
     pub load_error: Option<String>,
     /// The host's switch: follow the bus, reading a host again when it changes.
@@ -608,7 +609,7 @@ impl Model {
     // --- the view --------------------------------------------------------------------
 
     /// A whole view, as is (a fixture, a test): every host shows it.
-    pub fn set_view(&mut self, view: View, now: DateTime<Utc>) {
+    pub fn set_view(&mut self, view: View, now: Timestamp) {
         self.has_view = true;
         self.loaded_slices.clear();
         for hv in &view.hosts {
@@ -670,7 +671,7 @@ impl Model {
         &mut self,
         read: &ViewRead,
         answer: Result<View, String>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Effect {
         if self.reads.full.as_ref().is_some_and(|f| f.seq == read.seq) {
             self.reads.full = None;
@@ -1151,7 +1152,7 @@ impl Model {
         &mut self,
         read: &HostRead,
         answer: Result<View, String>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Effect {
         if self.reads.hosts.get(&read.host) == Some(&read.seq) {
             self.reads.hosts.remove(&read.host);
@@ -1614,7 +1615,7 @@ impl Model {
         &mut self,
         read: &ItemRead,
         answer: Result<ItemAnswer, String>,
-        now: DateTime<Utc>,
+        now: Timestamp,
     ) -> Effect {
         let key = (read.kind, read.id.clone());
         if self.reads.items_in_flight.get(&key) == Some(&read.seq) {
@@ -2733,7 +2734,7 @@ impl Model {
         match self.read_at {
             Some(t) => parts.push(format!(
                 "read {}",
-                t.with_timezone(&Local).format("%H:%M:%S")
+                t.to_zoned_datetime(TimeZone::system()).strftime("%H:%M:%S")
             )),
             None if self.load_error.is_none() => parts.push("reading…".to_string()),
             None => {}
@@ -2818,7 +2819,7 @@ mod tests {
         }
     }
 
-    fn now() -> DateTime<Utc> {
+    fn now() -> Timestamp {
         fixture::default_now()
     }
 

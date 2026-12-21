@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use chrono::TimeDelta;
+use jiff::SignedDuration;
 use rusqlite::Connection;
 
 use crate::commands::COMMAND_LOG_SCHEMA;
@@ -28,8 +28,8 @@ fn event_kinds(s: &Store, after: i64) -> Vec<String> {
         .collect()
 }
 
-fn secs(n: i64) -> TimeDelta {
-    TimeDelta::seconds(n)
+fn secs(n: i64) -> SignedDuration {
+    SignedDuration::from_secs(n)
 }
 
 #[test]
@@ -342,7 +342,7 @@ fn tree_replace_agent() {
     ])
     .unwrap();
 
-    let resumed = created + TimeDelta::hours(1);
+    let resumed = created + SignedDuration::from_hours(1);
     s.replace_agent(&lead(resumed)).unwrap();
 
     let tree = s.read_tree(true).unwrap();
@@ -434,7 +434,7 @@ fn tree_replace_agent_with() {
         "a failed take-over changed ag"
     );
 
-    let revived = created + TimeDelta::hours(1);
+    let revived = created + SignedDuration::from_hours(1);
     s.replace_agent_with(&ag("ag", revived), &before, &after)
         .unwrap();
     let tree = s.read_tree(true).unwrap();
@@ -480,12 +480,8 @@ fn replace_agent_unknown() {
 #[test]
 fn stored_time_formats() {
     let (s, _, _dir) = new_test_store();
-    let west = chrono::FixedOffset::west_opt(6 * 3600).unwrap();
-    let t = Time(
-        Time::date_utc(2026, 10, 24, 14, 0, 5, 120_000_900)
-            .0
-            .with_timezone(&west),
-    );
+    let west = jiff::tz::Offset::from_seconds(-6 * 3600).unwrap();
+    let t = Time::date_utc(2026, 10, 24, 14, 0, 5, 120_000_900).with_offset(west);
     s.create_agent(&Agent {
         name: "a".into(),
         session_name: "agent-a".into(),

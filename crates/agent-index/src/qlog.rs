@@ -102,7 +102,9 @@ impl Entry {
     /// An entry for a command now, from the environment's agent name.
     pub fn new(command: &str, query: &str) -> Entry {
         Entry {
-            time: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            time: jiff::Timestamp::now()
+                .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+                .to_string(),
             agent: std::env::var("AGENT_NAME").ok().filter(|a| !a.is_empty()),
             command: command.to_string(),
             query: query.to_string(),

@@ -38,8 +38,8 @@ fn kernel_start(pid: i32) -> Option<String> {
 
 /// `secs` since the epoch as `ps -o lstart=` prints it in the C locale and UTC.
 fn lstart(secs: i64) -> Option<String> {
-    let t = chrono::DateTime::from_timestamp(secs, 0)?;
-    Some(t.format("%a %b %e %H:%M:%S %Y").to_string())
+    let t = jiff::Timestamp::from_second(secs).ok()?;
+    Some(t.strftime("%a %b %e %H:%M:%S %Y").to_string())
 }
 
 /// Runs `ps -o lstart=` in the C locale and UTC, which is how Claude Code reads a process's

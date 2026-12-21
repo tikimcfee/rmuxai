@@ -1,4 +1,5 @@
-use chrono::TimeZone;
+use jiff::civil::date;
+use jiff::tz::Offset;
 
 use super::*;
 
@@ -36,7 +37,11 @@ fn clean_repos_collapse_and_actionable_order_leads_with_dirty_unpushed_stray() {
     dirty.dirty_total = 1;
     dirty.untracked = vec!["tmp.txt".into()];
     dirty.untracked_count = 1;
-    dirty.last_fetch = Some(Utc.with_ymd_and_hms(2026, 12, 1, 14, 0, 0).unwrap());
+    dirty.last_fetch = Some(
+        Offset::UTC
+            .to_timestamp(date(2026, 12, 1).at(14, 0, 0, 0))
+            .unwrap(),
+    );
 
     let mut unpushed = clean_repo("/home/user/dev/a-unpushed");
     unpushed.branches = vec![

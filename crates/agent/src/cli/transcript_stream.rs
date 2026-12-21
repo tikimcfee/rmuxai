@@ -44,7 +44,7 @@ use agent_discovery as discovery;
 use agent_service::AgentService;
 use agent_store::Time;
 use agent_transcript::{self as transcript, Finals, Reader};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use super::bus_sock::{
     HeaderRead, configure_nosigpipe, drain_fd, is_peer_write_closed, read_header_line,
@@ -1487,8 +1487,8 @@ impl TranscriptFileWatcher {
 fn file_mtime(info: &std::fs::Metadata) -> agent_bus::Time {
     info.modified()
         .ok()
-        .map(DateTime::<Utc>::from)
-        .map(|dt| agent_bus::Time(dt.fixed_offset()))
+        .and_then(|t| Timestamp::try_from(t).ok())
+        .map(agent_bus::Time::from_utc)
         .unwrap_or_else(agent_bus::Time::zero)
 }
 
@@ -1628,7 +1628,7 @@ fn quick_switch_frame(
     } else if let Some(s) = indexed {
         let st_at = s
             .status_at
-            .map(|dt| agent_bus::Time(dt.fixed_offset()))
+            .map(agent_bus::Time::from_utc)
             .unwrap_or_else(agent_bus::Time::zero);
         (
             s.status.clone(),
@@ -1869,7 +1869,7 @@ fn resolve_live_status(
         Some(s) => {
             let st_at = s
                 .status_at
-                .map(|dt| agent_bus::Time(dt.fixed_offset()))
+                .map(agent_bus::Time::from_utc)
                 .unwrap_or_else(agent_bus::Time::zero);
             (
                 if s.status.is_empty() {

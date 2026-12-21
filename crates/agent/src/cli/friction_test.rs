@@ -9,7 +9,7 @@ use agent_bus::{
 use agent_store::task_items::{NewTaskItem, TaskItemFilter};
 use agent_store::{CommandRecord, Time};
 use agent_termd::testing::EnvGuard;
-use chrono::TimeDelta;
+use jiff::SignedDuration;
 
 use super::friction_similar::{SIMILAR_MIN_SCORE, summary_similarity, summary_words};
 use super::*;
@@ -787,7 +787,7 @@ fn format_report_list_columns() {
             state: TaskState::Open,
             origin_host: "hub".into(),
             created_by: "lead@hub".into(),
-            created_at: agent_wire::Time((now - TimeDelta::hours(2)).0),
+            created_at: agent_wire::Time::from_timestamp_offset((now - SignedDuration::from_hours(2)).timestamp(), (now - SignedDuration::from_hours(2)).offset()),
             kind: TaskKind::Report,
             ..Default::default()
         },
@@ -797,7 +797,7 @@ fn format_report_list_columns() {
             state: TaskState::Open,
             origin_host: "laptop-2".into(),
             created_by: "person@laptop-2".into(),
-            created_at: agent_wire::Time((now - TimeDelta::hours(72)).0),
+            created_at: agent_wire::Time::from_timestamp_offset((now - SignedDuration::from_hours(72)).timestamp(), (now - SignedDuration::from_hours(72)).offset()),
             kind: TaskKind::Report,
             ..Default::default()
         },
@@ -831,11 +831,11 @@ fn markdown_code_fences() {
 
 #[test]
 fn ages() {
-    assert_eq!(age(TimeDelta::seconds(59)), "now");
-    assert_eq!(age(TimeDelta::seconds(-5)), "now");
-    assert_eq!(age(TimeDelta::minutes(5)), "5m");
-    assert_eq!(age(TimeDelta::hours(47)), "47h");
-    assert_eq!(age(TimeDelta::hours(49)), "2d");
+    assert_eq!(age(SignedDuration::from_secs(59)), "now");
+    assert_eq!(age(SignedDuration::from_secs(-5)), "now");
+    assert_eq!(age(SignedDuration::from_mins(5)), "5m");
+    assert_eq!(age(SignedDuration::from_hours(47)), "47h");
+    assert_eq!(age(SignedDuration::from_hours(49)), "2d");
 }
 
 /// F1 (friction side), F3 (hub resolve legacy not-found), F5 (legacy dup vote

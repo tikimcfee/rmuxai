@@ -871,7 +871,10 @@ impl RestartController {
                 let guard_at = if current.updated_at.is_zero() {
                     agent_bus::time_now()
                 } else {
-                    BusTime(current.updated_at.0)
+                    BusTime::from_timestamp_offset(
+                        current.updated_at.timestamp(),
+                        current.updated_at.offset(),
+                    )
                 };
                 if wait_for_turn_end(sub, turn_wait_ctx, name, &guard_at, &self.log)? {
                     already_ended = true;
@@ -913,7 +916,10 @@ impl RestartController {
                     let guard_at = if current.updated_at.is_zero() {
                         agent_bus::time_now()
                     } else {
-                        BusTime(current.updated_at.0)
+                        BusTime::from_timestamp_offset(
+                            current.updated_at.timestamp(),
+                            current.updated_at.offset(),
+                        )
                     };
                     if wait_for_background_clear(
                         sub,
@@ -1396,7 +1402,10 @@ fn wait_for_turn_end(
                 match ev.status.as_str() {
                     "processing" => seen_processing = true,
                     "idle" => {
-                        if seen_processing || ev.at.is_zero() || ev.at.0 > guard_at.0 {
+                        if seen_processing
+                            || ev.at.is_zero()
+                            || ev.at.timestamp() > guard_at.timestamp()
+                        {
                             return Ok(false);
                         }
                     }
@@ -1526,7 +1535,9 @@ fn wait_for_background_events(
                         }
                         return Ok(false);
                     }
-                    "idle" if ev.at.is_zero() || ev.at.0 > guard_at.0 => return Ok(false),
+                    "idle" if ev.at.is_zero() || ev.at.timestamp() > guard_at.timestamp() => {
+                        return Ok(false);
+                    }
                     _ => {}
                 }
             }
@@ -1562,7 +1573,10 @@ pub(crate) fn wait_for_sent_turn_end(
                 match ev.status.as_str() {
                     "processing" => seen_processing = true,
                     "idle" => {
-                        if seen_processing || ev.at.is_zero() || ev.at.0 >= sent_at.0 {
+                        if seen_processing
+                            || ev.at.is_zero()
+                            || ev.at.timestamp() >= sent_at.timestamp()
+                        {
                             return Ok(false);
                         }
                     }

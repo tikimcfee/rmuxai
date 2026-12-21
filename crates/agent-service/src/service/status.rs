@@ -383,7 +383,7 @@ pub fn prompt_id(info: &StatusInfo) -> String {
     if info.updated_at.is_zero() {
         return String::new();
     }
-    agent_bus::Time::from(info.updated_at.0)
+    agent_bus::Time::from_timestamp_offset(info.updated_at.timestamp(), info.updated_at.offset())
         .utc()
         .format_or_empty()
 }

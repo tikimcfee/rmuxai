@@ -14,7 +14,7 @@ use agent_transcript::{
     Event, KIND_PROMPT, KIND_TOOL, OP_UPDATE, ORIGIN_DELIVERED, ORIGIN_HUMAN, ORIGIN_QUEUED,
     STATUS_ERROR,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use super::dream::read_worktrees;
 use super::root::Ctx;
@@ -56,7 +56,9 @@ pub(crate) fn evidence(
     scope: &[String],
     pooled: bool,
 ) -> anyhow::Result<Evidence> {
-    let since = g.since.unwrap_or_else(|| Utc::now() - gather::DUE_AFTER);
+    let since = g
+        .since
+        .unwrap_or_else(|| Timestamp::now() - gather::DUE_AFTER);
     let worktrees = read_worktrees(ctx)?;
     let rows = ctx.store()?.list_commands(&CommandFilter {
         failed: true,
@@ -81,7 +83,7 @@ pub(crate) fn evidence(
             args: r.args,
             exit_code: r.exit_code,
             error: r.error,
-            at: r.started_at.0.with_timezone(&Utc),
+            at: r.started_at.timestamp(),
         });
     }
     let tree = super::dream_memory::agent_commands(super::root::tree());
@@ -137,7 +139,7 @@ fn shell_command(e: &Event) -> String {
 /// person or a peer at or after since.
 fn read_transcript(
     t: &Transcript,
-    since: DateTime<Utc>,
+    since: Timestamp,
     tools: &mut Vec<FailedTool>,
     prompts: &mut Vec<Prompt>,
 ) -> anyhow::Result<()> {
@@ -168,11 +170,11 @@ fn read_transcript(
 fn keep(
     e: &Event,
     t: &Transcript,
-    since: DateTime<Utc>,
+    since: Timestamp,
     tools: &mut Vec<FailedTool>,
     prompts: &mut Vec<Prompt>,
 ) {
-    let Some(at) = e.time().map(|t| t.with_timezone(&Utc)) else {
+    let Some(at) = e.time() else {
         return;
     };
     if at < since {

@@ -131,9 +131,18 @@ pub fn observe(env: &TestEnv, name: &str) -> anyhow::Result<agent_bus::Observati
     Ok(agent_bus::Observation {
         status: info.status.to_string(),
         reported_status: info.reported_status.to_string(),
-        reported_at: agent_bus::Time(info.reported_at.0),
-        sent_at: agent_bus::Time(info.sent_at.0),
-        turn_at: agent_bus::Time(info.turn_at.0),
+        reported_at: agent_bus::Time::from_timestamp_offset(
+            info.reported_at.timestamp(),
+            info.reported_at.offset(),
+        ),
+        sent_at: agent_bus::Time::from_timestamp_offset(
+            info.sent_at.timestamp(),
+            info.sent_at.offset(),
+        ),
+        turn_at: agent_bus::Time::from_timestamp_offset(
+            info.turn_at.timestamp(),
+            info.turn_at.offset(),
+        ),
         ..Default::default()
     })
 }

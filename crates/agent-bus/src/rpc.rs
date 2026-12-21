@@ -54,7 +54,11 @@ impl FileStamp {
         match std::fs::metadata(path) {
             Ok(info) => match info.modified() {
                 Ok(modified) => {
-                    let dt: chrono::DateTime<chrono::Utc> = modified.into();
+                    let ts = match jiff::Timestamp::try_from(modified) {
+                        Ok(ts) => ts,
+                        Err(_) => return Self::Missing,
+                    };
+                    let total_ns = ts.as_nanosecond();
                     #[cfg(unix)]
                     let ino = {
                         use std::os::unix::fs::MetadataExt;
@@ -64,8 +68,8 @@ impl FileStamp {
                         #[cfg(unix)]
                         ino,
                         len: info.len(),
-                        mtime_secs: dt.timestamp(),
-                        mtime_nanos: dt.timestamp_subsec_nanos(),
+                        mtime_secs: total_ns.div_euclid(1_000_000_000) as i64,
+                        mtime_nanos: total_ns.rem_euclid(1_000_000_000) as u32,
                     }
                 }
                 Err(_) => Self::Missing,

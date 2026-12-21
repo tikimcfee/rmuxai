@@ -821,7 +821,7 @@ fn two_stores_job_ids_dont_collide() {
         cwd: "/w".into(),
         pid: dead,
         pid_start: dead_start,
-        started_at: Time::now() - chrono::TimeDelta::minutes(5),
+        started_at: Time::now() - jiff::SignedDuration::from_mins(5),
         ..Default::default()
     };
     b.store.create_job(&mut stale).unwrap();
@@ -1152,7 +1152,11 @@ fn starting_job_liveness_tracks_runner_pid_past_30s_and_settles_dead_runner() {
     };
 
     // Live runner, started 5 minutes ago (past the legacy 30s window): still running.
-    let slow_live = insert(me, &my_start, Time::now() - chrono::TimeDelta::minutes(5));
+    let slow_live = insert(
+        me,
+        &my_start,
+        Time::now() - jiff::SignedDuration::from_mins(5),
+    );
     // Dead runner, started just now (inside the legacy 30s window): settled as gone.
     let dead_now = insert(dead, &dead_start, Time::now());
     // Reused runner PID (start time mismatch), started just now: settled as gone.
@@ -1330,7 +1334,7 @@ fn list_settles_jobs_whose_runner_died() {
             unit: unit.into(),
             pid,
             pid_start: pid_start.into(),
-            started_at: Time::now() - chrono::TimeDelta::minutes(5),
+            started_at: Time::now() - jiff::SignedDuration::from_mins(5),
             ..Default::default()
         };
         e.store.create_job(&mut j).unwrap();

@@ -1145,9 +1145,11 @@ pub fn continue_choice(s: &Session, dir: &str) -> String {
         // Go: sessionWhen(s.Mtime, "2006-01-02 15:04").
         b += &format!(
             ", last active {}",
-            mtime.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")
+            mtime
+                .to_zoned_datetime(jiff::tz::TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M")
         );
-        let a = age(chrono::Utc::now().signed_duration_since(mtime));
+        let a = age(jiff::Timestamp::now().duration_since(mtime));
         if a != "now" {
             b += &format!(" ({a} ago)");
         }

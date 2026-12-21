@@ -3,7 +3,8 @@ use std::fs::Metadata;
 
 use agent_base::gostd::filepath;
 use agent_transcript::{agy_conversation_dir, claude_subagent_session, session_id_from_path};
-use chrono::{DateTime, Datelike, Timelike, Utc};
+use jiff::Timestamp;
+use jiff::tz::Offset;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::agy::{fill_agy, list_agy, new_agy_index, probe_agy};
@@ -33,7 +34,7 @@ pub struct Session {
         deserialize_with = "deserialize_opt_time",
         skip_serializing_if = "Option::is_none"
     )]
-    pub mtime: Option<DateTime<Utc>>,
+    pub mtime: Option<Timestamp>,
     /// The working directory the session recorded; `project` is its last
     /// component, never the storage folder's name.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -65,7 +66,7 @@ pub struct Session {
         deserialize_with = "deserialize_opt_time",
         skip_serializing_if = "Option::is_none"
     )]
-    pub status_at: Option<DateTime<Utc>>,
+    pub status_at: Option<Timestamp>,
     /// Set on a subagent's session: the session that started it, and the tool
     /// call that did, where the harness records it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,7 +123,7 @@ impl Eq for Session {}
 /// Formats `Some(dt)` as Go's `time.Time.MarshalJSON` in UTC (`RFC3339Nano`:
 /// fractional nanoseconds with trailing zeros omitted, ending in `Z`).
 fn serialize_opt_time<S: Serializer>(
-    dt: &Option<DateTime<Utc>>,
+    dt: &Option<Timestamp>,
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     match dt {
@@ -131,16 +132,17 @@ fn serialize_opt_time<S: Serializer>(
     }
 }
 
-pub(crate) fn format_rfc3339_nano_utc(t: &DateTime<Utc>) -> String {
-    let nanos = t.nanosecond() % 1_000_000_000;
+pub(crate) fn format_rfc3339_nano_utc(t: &Timestamp) -> String {
+    let dt = Offset::UTC.to_datetime(*t);
+    let nanos = dt.subsec_nanosecond().unsigned_abs() % 1_000_000_000;
     let base = format!(
         "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-        t.year(),
-        t.month(),
-        t.day(),
-        t.hour(),
-        t.minute(),
-        t.second()
+        dt.year(),
+        dt.month(),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second()
     );
     if nanos == 0 {
         format!("{base}Z")
@@ -155,7 +157,7 @@ pub(crate) fn format_rfc3339_nano_utc(t: &DateTime<Utc>) -> String {
 
 fn deserialize_opt_time<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<DateTime<Utc>>, D::Error> {
+) -> Result<Option<Timestamp>, D::Error> {
     let opt: Option<String> = Option::deserialize(deserializer)?;
     let Some(s) = opt else {
         return Ok(None);
@@ -163,8 +165,8 @@ fn deserialize_opt_time<'de, D: Deserializer<'de>>(
     if s.is_empty() || s == "0001-01-01T00:00:00Z" {
         return Ok(None);
     }
-    let dt = DateTime::parse_from_rfc3339(&s).map_err(serde::de::Error::custom)?;
-    Ok(Some(dt.with_timezone(&Utc)))
+    let dt: Timestamp = s.parse().map_err(serde::de::Error::custom)?;
+    Ok(Some(dt))
 }
 
 /// The rmuxai agent that owns a session.
@@ -198,12 +200,15 @@ pub enum SubState {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FileStat {
     pub(crate) size: i64,
-    pub(crate) mtime: Option<DateTime<Utc>>,
+    pub(crate) mtime: Option<Timestamp>,
 }
 
 impl FileStat {
     pub(crate) fn from_metadata(info: &Metadata) -> Self {
-        let mtime = info.modified().ok().map(DateTime::<Utc>::from);
+        let mtime = info
+            .modified()
+            .ok()
+            .and_then(|t| Timestamp::try_from(t).ok());
         Self {
             size: info.len() as i64,
             mtime,

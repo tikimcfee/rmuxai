@@ -1,7 +1,7 @@
 //! The friction page: per host, open entries first.
 
 use agent_manage::{FrictionRow, View, human_age};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use crate::sort::{self, Natural, SortOrder, Value};
 
@@ -149,7 +149,7 @@ pub fn cells(f: &FrictionRow) -> FrictionCells {
     }
 }
 
-pub fn detail(view: &View, host: usize, index: usize, now: DateTime<Utc>) -> String {
+pub fn detail(view: &View, host: usize, index: usize, now: Timestamp) -> String {
     let h = &view.hosts[host];
     let f = &h.friction[index];
     let mut out = format!(

@@ -4,7 +4,8 @@
 //! in. The snapshot is per plan window, not per model, except Claude's one
 //! named model.
 use agent_wire::LlmUsage;
-use chrono::{DateTime, Local, TimeDelta, Utc};
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 
 /// From this share of a window, an entry reads "near limit" and pick ranks
@@ -15,7 +16,7 @@ pub const NEAR_LIMIT_PCT: i64 = 90;
 pub const AT_LIMIT_PCT: i64 = 100;
 
 /// A snapshot older than this says nothing: the limits aren't known.
-pub const STALE_AFTER: TimeDelta = TimeDelta::minutes(10);
+pub const STALE_AFTER: SignedDuration = SignedDuration::from_mins(10);
 
 /// How much pick takes away from an entry near its limit.
 pub const NEAR_LIMIT_PENALTY: i64 = 2;
@@ -46,7 +47,7 @@ impl LimitView {
 
     /// In words, for an entry: "week 22%, resets Fri 04:00", "near limit:
     /// week 93%, resets Fri 04:00", "at limit until Fri 04:00".
-    pub fn describe(&self, now: DateTime<Utc>) -> String {
+    pub fn describe(&self, now: Timestamp) -> String {
         let when = when(&self.reset_at, now);
         if self.at() {
             return format!("at limit until {when}");
@@ -62,28 +63,27 @@ impl LimitView {
 
 /// when says a reset time for a person: "Fri 04:00" within a week, else
 /// its date; "an unknown time" when there is none.
-pub fn when(reset_at: &str, now: DateTime<Utc>) -> String {
-    let Ok(t) = DateTime::parse_from_rfc3339(reset_at) else {
+pub fn when(reset_at: &str, now: Timestamp) -> String {
+    let Ok(t) = reset_at.parse::<Timestamp>() else {
         return "an unknown time".to_string();
     };
-    let t = t.with_timezone(&Utc);
-    let local = t.with_timezone(&Local);
-    if t > now && t - now < TimeDelta::days(6) {
-        local.format("%a %H:%M").to_string()
+    let local = t.to_zoned_datetime(TimeZone::system());
+    if t > now && t.duration_since(now) < SignedDuration::from_hours(6 * 24) {
+        local.strftime("%a %H:%M").to_string()
     } else {
-        local.format("%Y-%m-%d %H:%M").to_string()
+        local.strftime("%Y-%m-%d %H:%M").to_string()
     }
 }
 
 /// fresh returns the snapshot if it can be trusted at now: read without
 /// error, and captured within STALE_AFTER.
-pub fn fresh(usage: Option<&LlmUsage>, now: DateTime<Utc>) -> Option<&LlmUsage> {
+pub fn fresh(usage: Option<&LlmUsage>, now: Timestamp) -> Option<&LlmUsage> {
     let u = usage?;
     if !u.error.is_empty() {
         return None;
     }
-    let at = DateTime::parse_from_rfc3339(&u.captured_at).ok()?;
-    let age = now - at.with_timezone(&Utc);
+    let at = u.captured_at.parse::<Timestamp>().ok()?;
+    let age = now.duration_since(at);
     if age > STALE_AFTER || age < -STALE_AFTER {
         return None;
     }
@@ -99,7 +99,7 @@ pub fn entry_limit(
     harness: &str,
     model: &str,
     usage: Option<&LlmUsage>,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> Option<LimitView> {
     let u = fresh(usage, now)?;
     if u.errors.contains_key(harness) {

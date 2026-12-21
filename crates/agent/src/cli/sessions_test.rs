@@ -281,8 +281,8 @@ fn test_sessions_filters() {
     claude_subagent(&notes, "/home/user/notes", Duration::from_secs(3 * 3600 + 60));
     claude_transcript(&home, "deep", "/home/user/shop/web", "", Duration::from_secs(4 * 3600));
 
-    let date = (Local::now() - chrono::Duration::minutes(200))
-        .format("%Y-%m-%dT%H:%M:%S")
+    let date = (ZonedDateTime::now() - SignedDuration::from_mins(200))
+        .strftime("%Y-%m-%dT%H:%M:%S")
         .to_string();
     let cases: Vec<(&str, Vec<&str>, Vec<&str>)> = vec![
         ("since 2h", vec!["--since", "2h"], vec!["sess-w", "sess-l"]),
@@ -339,7 +339,7 @@ fn test_sessions_project_dir() {
             workgroup: false,
             args: Vec::new(),
         };
-        let q = sessions_query(&env.ctx, &args, Local::now());
+        let q = sessions_query(&env.ctx, &args, ZonedDateTime::now());
         assert!(
             q.as_ref().is_ok_and(|q| q.project == want),
             "--project {arg} = {:?}, want {want:?}",
@@ -366,28 +366,30 @@ fn test_sessions_limit_errors() {
 #[test]
 fn test_parse_since() {
     crate::cli::testenv::isolate(); // TZ=UTC
-    let now = Local.with_ymd_and_hms(2026, 11, 8, 15, 0, 0).unwrap();
-    let local = |y, mo, d, h, mi, s| Local.with_ymd_and_hms(y, mo, d, h, mi, s).unwrap().with_timezone(&Utc);
-    let nowu = now.with_timezone(&Utc);
+    let now = civil::date(2026, 11, 8).at(15, 0, 0, 0).to_zoned_datetime(TimeZone::system()).unwrap();
+    let local = |y, mo, d, h, mi, s| {
+        civil::date(y, mo, d).at(h, mi, s, 0).to_zoned_datetime(TimeZone::system()).unwrap().timestamp()
+    };
+    let nowu = now.timestamp();
     for (input, want) in [
-        ("90m", nowu - chrono::Duration::minutes(90)),
-        ("2h", nowu - chrono::Duration::hours(2)),
-        ("1h30m", nowu - chrono::Duration::minutes(90)),
-        ("3d", add_days(now, -3).with_timezone(&Utc)),
-        ("1w", add_days(now, -7).with_timezone(&Utc)),
+        ("90m", nowu - SignedDuration::from_mins(90)),
+        ("2h", nowu - SignedDuration::from_hours(2)),
+        ("1h30m", nowu - SignedDuration::from_mins(90)),
+        ("3d", add_days(&now, -3).timestamp()),
+        ("1w", add_days(&now, -7).timestamp()),
         ("2026-11-01", local(2026, 11, 1, 0, 0, 0)),
         ("2026-11-01 13:30", local(2026, 11, 1, 13, 30, 0)),
         ("2026-11-01T13:30:05", local(2026, 11, 1, 13, 30, 5)),
-        ("2026-11-01T13:30:00Z", Utc.with_ymd_and_hms(2026, 11, 1, 13, 30, 0).unwrap()),
+        ("2026-11-01T13:30:00Z", "2026-11-01T13:30:00Z".parse::<Timestamp>().unwrap()),
     ] {
-        let got = parse_since(input, now);
+        let got = parse_since(input, now.clone());
         assert!(
             got.as_ref().is_ok_and(|g| *g == want),
             "parse_since({input:?}) = {got:?}, want {want}"
         );
     }
     for input in ["", "d", "3x", "-2h", "3dw", "11/01/2026"] {
-        assert!(parse_since(input, now).is_err(), "parse_since({input:?}) took it");
+        assert!(parse_since(input, now.clone()).is_err(), "parse_since({input:?}) took it");
     }
 }
 

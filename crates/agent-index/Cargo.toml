@@ -14,7 +14,7 @@ agent-dream.workspace = true
 # Version control (git is its one backend): file lists, keys, history.
 agent-source.workspace = true
 anyhow.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 regex.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

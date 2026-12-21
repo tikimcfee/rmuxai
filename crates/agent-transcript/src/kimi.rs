@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use agent_base::gostd::{filepath, json};
-use chrono::DateTime;
+use jiff::Timestamp;
 use regex::Regex;
 use serde_json::{Map, Value};
 
@@ -161,8 +161,8 @@ impl LineReader for KimiLines {
         let ts = r
             .get("time")
             .and_then(|raw| json::from_str::<f64>(raw.as_str()).ok())
-            .and_then(|ms| DateTime::from_timestamp_millis(ms as i64))
-            .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
+            .and_then(|ms| Timestamp::from_millisecond(ms as i64).ok())
+            .map(|dt| dt.strftime("%Y-%m-%dT%H:%M:%S%.3fZ").to_string())
             .unwrap_or_default();
 
         let typ = r.str("type");

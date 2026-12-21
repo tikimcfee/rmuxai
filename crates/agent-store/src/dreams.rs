@@ -375,7 +375,7 @@ impl Store {
         .context("listing committed project dreams")?;
         Ok(all
             .into_iter()
-            .filter(|d| d.finished_at.0 >= since.0)
+            .filter(|d| d.finished_at >= *since)
             .collect())
     }
 

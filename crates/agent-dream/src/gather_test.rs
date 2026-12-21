@@ -2,10 +2,13 @@
 #![allow(clippy::field_reassign_with_default)]
 
 use super::*;
-use chrono::TimeZone;
+use jiff::civil::date;
+use jiff::tz::Offset;
 
-fn at(day: u32) -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 11, day, 12, 0, 0).unwrap()
+fn at(day: i8) -> Timestamp {
+    Offset::UTC
+        .to_timestamp(date(2026, 11, day).at(12, 0, 0, 0))
+        .unwrap()
 }
 
 #[derive(Default)]
@@ -32,12 +35,12 @@ impl Sources for Fake {
     fn memory_dir(&self, s: &SessionIn) -> Option<MemoryIn> {
         self.memory.get(&s.cwd).cloned()
     }
-    fn commits(&self, cwd: &str, _since: DateTime<Utc>) -> Vec<CommitIn> {
+    fn commits(&self, cwd: &str, _since: Timestamp) -> Vec<CommitIn> {
         self.commits.get(cwd).cloned().unwrap_or_default()
     }
 }
 
-fn session(id: &str, day: u32, cwd: &str) -> SessionIn {
+fn session(id: &str, day: i8, cwd: &str) -> SessionIn {
     SessionIn {
         harness: "claude".into(),
         session_id: id.into(),
@@ -52,11 +55,11 @@ fn session(id: &str, day: u32, cwd: &str) -> SessionIn {
 
 /// A cursor at now with everything in scope and a floor before every
 /// fixture session (the scope and floor have tests of their own).
-fn cursor(now: DateTime<Utc>) -> Cursor {
+fn cursor(now: Timestamp) -> Cursor {
     Cursor {
         now,
         scope: vec!["/".into()],
-        floor: Some(at(1) - TimeDelta::days(1)),
+        floor: Some(at(1) - SignedDuration::from_hours(24)),
         ..Default::default()
     }
 }
@@ -69,7 +72,7 @@ fn keys(g: &Gathered) -> Vec<String> {
 }
 
 /// Commits the items as a dream would: the cursor now has them reviewed.
-fn commit(cur: &mut Cursor, g: &Gathered, when: DateTime<Utc>) {
+fn commit(cur: &mut Cursor, g: &Gathered, when: Timestamp) {
     for i in &g.items {
         cur.reviewed
             .insert((i.kind.clone(), i.key.clone()), i.fingerprint.clone());
@@ -221,7 +224,7 @@ impl Sources for DocFake {
     fn memory_dir(&self, s: &SessionIn) -> Option<MemoryIn> {
         self.base.memory_dir(s)
     }
-    fn commits(&self, cwd: &str, since: DateTime<Utc>) -> Vec<CommitIn> {
+    fn commits(&self, cwd: &str, since: Timestamp) -> Vec<CommitIn> {
         self.base.commits(cwd, since)
     }
     fn project_memory(&self, dir: &str) -> Option<MemoryIn> {
@@ -345,16 +348,16 @@ fn a_running_session_is_news_again_after_real_growth() {
     commit(&mut cur, &g, at(2));
     // A little more, an hour on: not yet.
     f.sessions[0].size = 1000 + SESSION_GROWTH - 1;
-    f.sessions[0].mtime = Some(at(2) + TimeDelta::hours(1));
+    f.sessions[0].mtime = Some(at(2) + SignedDuration::from_hours(1));
     let mut later = cursor_after(&cur, 2);
-    later.now = at(2) + TimeDelta::hours(2);
+    later.now = at(2) + SignedDuration::from_hours(2);
     assert!(gather(&f, &later).unwrap().quiet);
     // Six hours after the read: news.
     later.now = at(2) + SESSION_REREAD_AFTER;
     assert!(!gather(&f, &later).unwrap().quiet);
     // Or grown enough, at once.
     f.sessions[0].size = 1000 + SESSION_GROWTH;
-    later.now = at(2) + TimeDelta::hours(2);
+    later.now = at(2) + SignedDuration::from_hours(2);
     assert!(!gather(&f, &later).unwrap().quiet);
     // An ended one written to again is news whatever it grew.
     f.sessions[0].running = false;
@@ -427,7 +430,7 @@ fn cap_leaves_the_newest() {
     let mut f = Fake::default();
     for i in 0..(MAX_SESSIONS + 3) {
         let mut s = session(&format!("s{i:03}"), 1, "/a");
-        s.mtime = Some(at(1) + TimeDelta::minutes(i as i64));
+        s.mtime = Some(at(1) + SignedDuration::from_mins(i as i64));
         f.sessions.push(s);
     }
     let g = gather(&f, &cursor(at(10))).unwrap();
@@ -575,10 +578,10 @@ impl Sources for GlobalFake {
     fn memory_dir(&self, s: &SessionIn) -> Option<MemoryIn> {
         self.base.memory_dir(s)
     }
-    fn commits(&self, cwd: &str, since: DateTime<Utc>) -> Vec<CommitIn> {
+    fn commits(&self, cwd: &str, since: Timestamp) -> Vec<CommitIn> {
         self.base.commits(cwd, since)
     }
-    fn project_dreams(&self, since: DateTime<Utc>) -> Result<Vec<DreamIn>> {
+    fn project_dreams(&self, since: Timestamp) -> Result<Vec<DreamIn>> {
         Ok(self
             .dreams
             .iter()
@@ -699,7 +702,7 @@ fn the_global_dream_takes_project_dreams_memory_and_pooled_evidence() {
     assert!(gather_global(&f, &none).unwrap().no_scope);
 }
 
-fn cursor_after(cur: &Cursor, day: u32) -> Cursor {
+fn cursor_after(cur: &Cursor, day: i8) -> Cursor {
     Cursor {
         now: at(day),
         ..cur.clone()

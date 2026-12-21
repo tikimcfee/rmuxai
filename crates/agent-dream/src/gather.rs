@@ -52,7 +52,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::Result;
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 use serde::Serialize;
 
 /// The most sessions one dream takes.
@@ -60,7 +60,7 @@ pub const MAX_SESSIONS: usize = 200;
 
 /// How old the last committed dream may get before a dream runs with nothing
 /// new.
-pub const DUE_AFTER: TimeDelta = TimeDelta::days(7);
+pub const DUE_AFTER: SignedDuration = SignedDuration::from_hours(7 * 24);
 
 pub const KIND_SESSION: &str = "session";
 pub const KIND_FRICTION: &str = "friction";
@@ -97,7 +97,7 @@ pub struct SessionIn {
     /// The transcript; "" when it isn't on disk.
     pub path: String,
     pub size: i64,
-    pub mtime: Option<DateTime<Utc>>,
+    pub mtime: Option<Timestamp>,
     pub cwd: String,
     /// The main checkout of the git repo cwd is in, when cwd is one of its
     /// worktrees (or the checkout itself); "" when it can't be told (cwd
@@ -213,7 +213,7 @@ pub struct DreamIn {
     pub id: i64,
     /// The scope dir it covered; "" for one from before projects.
     pub project: String,
-    pub finished_at: Option<DateTime<Utc>>,
+    pub finished_at: Option<Timestamp>,
     pub items: i64,
     /// Its diary's first line.
     pub diary: String,
@@ -225,7 +225,7 @@ impl DreamIn {
     pub fn fingerprint(&self) -> String {
         let at = self
             .finished_at
-            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+            .map(|t| t.strftime("%Y-%m-%dT%H:%M:%S%.9fZ").to_string())
             .unwrap_or_default();
         format!("committed@{at}")
     }
@@ -243,10 +243,10 @@ pub trait Sources {
     fn memory_dir(&self, session: &SessionIn) -> Option<MemoryIn>;
     /// The commits since `since` in the repo `cwd` is in; none if it isn't
     /// in one, or is gone.
-    fn commits(&self, cwd: &str, since: DateTime<Utc>) -> Vec<CommitIn>;
+    fn commits(&self, cwd: &str, since: Timestamp) -> Vec<CommitIn>;
     /// The project dreams committed since `since`, oldest first (the global
     /// dream's).
-    fn project_dreams(&self, _since: DateTime<Utc>) -> Result<Vec<DreamIn>> {
+    fn project_dreams(&self, _since: Timestamp) -> Result<Vec<DreamIn>> {
         Ok(Vec::new())
     }
     /// The memory directory of the project at scope dir `dir`, if it has
@@ -273,8 +273,8 @@ pub struct Cursor {
     /// Agents that have dreamt: their sessions are never evidence.
     pub dream_agents: HashSet<String>,
     /// When the last committed dream started.
-    pub last_committed: Option<DateTime<Utc>>,
-    pub now: DateTime<Utc>,
+    pub last_committed: Option<Timestamp>,
+    pub now: Timestamp,
     /// The directories this dream covers (absolute): only sessions run in
     /// one of them or below are evidence, and their memory and commits with
     /// them. Empty: nothing is in scope. A project dream's is its one
@@ -283,7 +283,7 @@ pub struct Cursor {
     /// Sessions last written before this are never evidence: the first
     /// dream's look back ([`DUE_AFTER`] before it), kept for later dreams.
     /// None: [`DUE_AFTER`] before now.
-    pub floor: Option<DateTime<Utc>>,
+    pub floor: Option<Timestamp>,
     /// The scope's roots (the global dream's): a root itself is the
     /// machine's own project, so sessions run in it are evidence and its
     /// memory is reviewed, though the scope lists only the folders below it.
@@ -298,7 +298,7 @@ impl Cursor {
     }
 
     /// The floor in effect: the recorded one, else [`DUE_AFTER`] before now.
-    pub fn floor(&self) -> DateTime<Utc> {
+    pub fn floor(&self) -> Timestamp {
         self.floor.unwrap_or(self.now - DUE_AFTER)
     }
 
@@ -315,7 +315,7 @@ impl Cursor {
     /// Whether a dream is due with nothing new.
     pub fn due(&self) -> bool {
         self.last_committed
-            .is_none_or(|t| self.now.signed_duration_since(t) >= DUE_AFTER)
+            .is_none_or(|t| self.now.duration_since(t) >= DUE_AFTER)
     }
 }
 
@@ -343,7 +343,7 @@ pub struct Gathered {
     /// Changed docs left out of the global dream's list by its cap.
     pub docs_left: usize,
     /// Commits are taken from here on.
-    pub since: Option<DateTime<Utc>>,
+    pub since: Option<Timestamp>,
     /// Nothing new, and not due: no agent is started.
     pub quiet: bool,
     /// The scope is empty: nothing was gathered, and no dream is recorded.
@@ -392,9 +392,9 @@ fn session_fingerprint(s: &SessionIn) -> String {
 
 /// A session's fingerprint from its transcript's size and last write: what
 /// gather records, and what a wander pick records, so the two agree.
-pub fn session_fingerprint_of(size: i64, mtime: Option<DateTime<Utc>>) -> String {
+pub fn session_fingerprint_of(size: i64, mtime: Option<Timestamp>) -> String {
     let at = mtime
-        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true))
+        .map(|t| t.strftime("%Y-%m-%dT%H:%M:%S%.9fZ").to_string())
         .unwrap_or_default();
     format!("{size}@{at}")
 }
@@ -404,7 +404,7 @@ pub fn session_fingerprint_of(size: i64, mtime: Option<DateTime<Utc>>) -> String
 /// changes every minute, and a dream per live project per tick would read
 /// a few minutes each.
 pub const SESSION_GROWTH: i64 = 64 * 1024;
-pub const SESSION_REREAD_AFTER: TimeDelta = TimeDelta::hours(6);
+pub const SESSION_REREAD_AFTER: SignedDuration = SignedDuration::from_hours(6);
 
 /// Whether session s is news to a dream: never read; ended and written to
 /// since it was; or running and grown by SESSION_GROWTH since it was read,
@@ -427,7 +427,7 @@ fn session_is_new(s: &SessionIn, cur: &Cursor) -> bool {
     if s.size - old_size >= SESSION_GROWTH {
         return true;
     }
-    fingerprint_time(old).is_none_or(|t| cur.now.signed_duration_since(t) >= SESSION_REREAD_AFTER)
+    fingerprint_time(old).is_none_or(|t| cur.now.duration_since(t) >= SESSION_REREAD_AFTER)
 }
 
 /// Sessions that can be evidence at all: tracked, not a dream's, not a
@@ -459,11 +459,9 @@ fn same_dir(a: &str, b: &str) -> bool {
 }
 
 /// The time a session fingerprint says its transcript was last written.
-fn fingerprint_time(fp: &str) -> Option<DateTime<Utc>> {
+fn fingerprint_time(fp: &str) -> Option<Timestamp> {
     let (_, at) = fp.split_once('@')?;
-    DateTime::parse_from_rfc3339(at)
-        .ok()
-        .map(|t| t.with_timezone(&Utc))
+    at.parse().ok()
 }
 
 /// Whether path is one of dirs or inside one (by path components, so
@@ -499,7 +497,7 @@ fn session_item(s: &SessionIn, cur: &Cursor) -> Item {
     if let Some(t) = read_from {
         summary += &format!(
             " (a dream read it up to {}: read what it added since)",
-            t.format("%Y-%m-%d %H:%M UTC")
+            t.strftime("%Y-%m-%d %H:%M UTC")
         );
     }
     if !s.title.is_empty() {
@@ -507,10 +505,7 @@ fn session_item(s: &SessionIn, cur: &Cursor) -> Item {
     }
     let mut read = format!("agent logs {}:{} --talk", s.harness, s.session_id);
     if let Some(t) = read_from {
-        read += &format!(
-            " --since {}",
-            t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
-        );
+        read += &format!(" --since {}", t.strftime("%Y-%m-%dT%H:%M:%SZ"));
     }
     Item {
         kind: KIND_SESSION.into(),
@@ -820,7 +815,7 @@ pub fn gather_global(src: &dyn Sources, cur: &Cursor) -> Result<Gathered> {
                 }
                 Some(t) => format!(
                     "no new project dream or friction, but the last committed global dream is {} days old",
-                    cur.now.signed_duration_since(t).num_days()
+                    cur.now.duration_since(t).as_secs() / 86_400
                 ),
             };
         } else {
@@ -958,7 +953,7 @@ pub fn gather(src: &dyn Sources, cur: &Cursor) -> Result<Gathered> {
                 None => "nothing new, but no dream has committed yet".into(),
                 Some(t) => format!(
                     "nothing new, but the last committed dream is {} days old",
-                    cur.now.signed_duration_since(t).num_days()
+                    cur.now.duration_since(t).as_secs() / 86_400
                 ),
             };
         } else {

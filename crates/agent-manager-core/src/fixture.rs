@@ -12,13 +12,15 @@ use agent_manage::{
     MessageLine, RosterPickDefault, RosterView, RosterViewEntry, SessionRow, SessionState, Slice,
     SpawnDefault, TaskRow, Time, Tokens, Usage, View,
 };
-use chrono::{DateTime, Duration, SecondsFormat, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 /// The fixture's clock: the view says it was read at this time.
-pub fn default_now() -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339("2026-11-20T12:00:00Z")
-        .unwrap()
-        .to_utc()
+pub fn default_now() -> Timestamp {
+    "2026-11-20T12:00:00Z".parse().unwrap()
+}
+
+fn days(n: i64) -> SignedDuration {
+    SignedDuration::from_hours(n * 24)
 }
 
 struct Rng(u64);
@@ -39,8 +41,8 @@ impl Rng {
     }
 }
 
-fn ts(t: DateTime<Utc>) -> String {
-    t.to_rfc3339_opts(SecondsFormat::Secs, true)
+fn ts(t: Timestamp) -> String {
+    t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string()
 }
 
 const PROJECTS: &[(&str, &str)] = &[
@@ -97,12 +99,12 @@ fn usage(rng: &mut Rng, scale: i64) -> Usage {
 struct SessionSpec<'a> {
     harness: &'a str,
     state: SessionState,
-    age: Duration,
+    age: SignedDuration,
     agent: &'a str,
     id: String,
 }
 
-fn session(rng: &mut Rng, now: DateTime<Utc>, s: SessionSpec<'_>, counted: bool) -> SessionRow {
+fn session(rng: &mut Rng, now: Timestamp, s: SessionSpec<'_>, counted: bool) -> SessionRow {
     let (cwd, project) = PROJECTS[rng.below(PROJECTS.len() as u64) as usize];
     let mtime = now - s.age;
     let (status, end_reason) = match s.state {
@@ -154,7 +156,7 @@ fn session(rng: &mut Rng, now: DateTime<Utc>, s: SessionSpec<'_>, counted: bool)
         status: status.to_string(),
         end_reason: end_reason.to_string(),
         state: s.state,
-        stale: s.state != SessionState::Running && s.age >= Duration::days(14),
+        stale: s.state != SessionState::Running && s.age >= days(14),
         untracked: false,
         usage: (counted && !missing).then(|| usage(rng, 1)),
         usage_with_subagents: None,
@@ -182,7 +184,7 @@ fn session_id(rng: &mut Rng, harness: &str) -> String {
 /// `agents` names the sessions the host's agents own: (agent, session id, harness, state).
 fn sessions(
     rng: &mut Rng,
-    now: DateTime<Utc>,
+    now: Timestamp,
     count: usize,
     agents: &[(&str, &str, &str, SessionState)],
     pending: usize,
@@ -190,8 +192,8 @@ fn sessions(
     let mut tops: Vec<SessionRow> = Vec::new();
     for (agent, id, harness, state) in agents {
         let age = match state {
-            SessionState::Running => Duration::seconds(rng.below(900) as i64),
-            _ => Duration::minutes(30 + rng.below(60 * 48) as i64),
+            SessionState::Running => SignedDuration::from_secs(rng.below(900) as i64),
+            _ => SignedDuration::from_mins(30 + rng.below(60 * 48) as i64),
         };
         let spec = SessionSpec {
             harness,
@@ -216,8 +218,8 @@ fn sessions(
             _ => SessionState::Unknown,
         };
         let age = match state {
-            SessionState::Running => Duration::seconds(rng.below(3_600) as i64),
-            _ => Duration::minutes(rng.below(60 * 24 * 60) as i64),
+            SessionState::Running => SignedDuration::from_secs(rng.below(3_600) as i64),
+            _ => SignedDuration::from_mins(rng.below(60 * 24 * 60) as i64),
         };
         let id = session_id(rng, harness);
         let spec = SessionSpec {
@@ -311,13 +313,13 @@ fn agent(name: &str, parent: &str, backend: &str, status: &str) -> AgentRow {
     }
 }
 
-fn fill_agent_transcripts(agents: &mut [AgentRow], sessions: &[SessionRow], now: DateTime<Utc>) {
+fn fill_agent_transcripts(agents: &mut [AgentRow], sessions: &[SessionRow], now: Timestamp) {
     for (i, a) in agents.iter_mut().enumerate() {
         if a.status_at.is_empty() {
             a.status_at = a.since.clone();
         }
         if a.created_at.is_empty() {
-            a.created_at = ts(now - Duration::hours(12 + i as i64));
+            a.created_at = ts(now - SignedDuration::from_hours(12 + i as i64));
         }
         if !a.session_id.is_empty()
             && let Some(s) = sessions.iter().find(|s| s.session_id == a.session_id)
@@ -332,7 +334,7 @@ fn fill_agent_transcripts(agents: &mut [AgentRow], sessions: &[SessionRow], now:
     }
 }
 
-fn history(rng: &mut Rng, now: DateTime<Utc>, agents: &[&str], n: usize) -> Vec<HistoryRow> {
+fn history(rng: &mut Rng, now: Timestamp, agents: &[&str], n: usize) -> Vec<HistoryRow> {
     let cmds: &[&[&str]] = &[
         &["list"],
         &["status", "{a}", "-v"],
@@ -356,7 +358,7 @@ fn history(rng: &mut Rng, now: DateTime<Utc>, agents: &[&str], n: usize) -> Vec<
         &["manage", "--json", "--untracked", "--usage-budget", "2s"],
     ];
     let mut out = Vec::new();
-    let mut t = now - Duration::seconds(20);
+    let mut t = now - SignedDuration::from_secs(20);
     for _ in 0..n {
         let a = rng.pick(agents);
         let cmd = cmds[rng.below(cmds.len() as u64) as usize];
@@ -390,12 +392,12 @@ fn history(rng: &mut Rng, now: DateTime<Utc>, agents: &[&str], n: usize) -> Vec<
             },
             args,
         });
-        t -= Duration::seconds(30 + rng.below(1_800) as i64);
+        t -= SignedDuration::from_secs(30 + rng.below(1_800) as i64);
     }
     out
 }
 
-fn data(rng: &mut Rng, now: DateTime<Utc>, sessions: &[SessionRow], dir: &str) -> DataReport {
+fn data(rng: &mut Rng, now: Timestamp, sessions: &[SessionRow], dir: &str) -> DataReport {
     let mut transcripts: BTreeMap<String, Footprint> = BTreeMap::new();
     for s in sessions.iter().filter(|s| !s.path.is_empty()) {
         let f = transcripts.entry(s.harness.clone()).or_default();
@@ -434,19 +436,19 @@ fn data(rng: &mut Rng, now: DateTime<Utc>, sessions: &[SessionRow], dir: &str) -
             Backup {
                 path: format!("{dir}/backups/rmuxai-2026-11-13T09-00-00Z.db"),
                 bytes: 58_400_000,
-                at: ts(now - Duration::days(7) - Duration::hours(3)),
+                at: ts(now - days(7) - SignedDuration::from_hours(3)),
             },
             Backup {
                 path: format!("{dir}/backups/rmuxai-2026-11-19T22-14-05Z.db"),
                 bytes: 60_900_000,
-                at: ts(now - Duration::hours(13)),
+                at: ts(now - SignedDuration::from_hours(13)),
             },
         ],
         untracked,
     }
 }
 
-fn friction(now: DateTime<Utc>) -> Vec<FrictionRow> {
+fn friction(now: Timestamp) -> Vec<FrictionRow> {
     let f = |id: i64, kind: &str, status: &str, votes: i64, summary: &str, days: i64| FrictionRow {
         id,
         item_id: format!("hub-t{}", 100 + id),
@@ -455,7 +457,7 @@ fn friction(now: DateTime<Utc>) -> Vec<FrictionRow> {
         summary: summary.to_string(),
         detail: String::new(),
         filed_by: "lead".to_string(),
-        created_at: ts(now - Duration::days(days)),
+        created_at: ts(now - self::days(days)),
         votes,
         links: Vec::new(),
         resolution: String::new(),
@@ -497,8 +499,8 @@ fn friction(now: DateTime<Utc>) -> Vec<FrictionRow> {
 /// hub's plan limits, as llm-exp's snapshot has them: Claude near its weekly limit with
 /// its extra-usage credits off, GLM over one window, agy idle, OpenRouter spend, and Kimi
 /// failing.
-fn llm_usage(now: DateTime<Utc>) -> LlmUsage {
-    let at = |d: Duration| ts(now + d);
+fn llm_usage(now: Timestamp) -> LlmUsage {
+    let at = |d: SignedDuration| ts(now + d);
     let limit = |pct, d| Limit {
         pct,
         reset_at: at(d),
@@ -513,12 +515,12 @@ fn llm_usage(now: DateTime<Utc>) -> LlmUsage {
     LlmUsage {
         path: "/home/user/.cache/llm-exp/usage-snapshot.json".to_string(),
         error: String::new(),
-        captured_at: at(-Duration::minutes(2)),
+        captured_at: at(-SignedDuration::from_mins(2)),
         claude: Some(ClaudeLimits {
             plan: "max".to_string(),
-            session: limit(37, Duration::minutes(133)),
-            week_all: limit(94, Duration::hours(58)),
-            week_model: limit(61, Duration::hours(58)),
+            session: limit(37, SignedDuration::from_mins(133)),
+            week_all: limit(94, SignedDuration::from_hours(58)),
+            week_model: limit(61, SignedDuration::from_hours(58)),
             model_name: "Opus".to_string(),
             extra_usage: Some(ExtraUsage {
                 enabled: false,
@@ -531,16 +533,16 @@ fn llm_usage(now: DateTime<Utc>) -> LlmUsage {
         glm: Some(QuotaBars {
             plan: "pro".to_string(),
             bars: vec![
-                bar("5-hour", 42, Duration::minutes(71), 0, 0),
-                bar("weekly", 103, Duration::days(4), 2060, 2000),
+                bar("5-hour", 42, SignedDuration::from_mins(71), 0, 0),
+                bar("weekly", 103, days(4), 2060, 2000),
             ],
         }),
         kimi: None,
         agy: Some(QuotaBars {
             plan: String::new(),
             bars: vec![
-                bar("gemini 5h", 0, Duration::hours(5), 0, 0),
-                bar("gemini week", 8, Duration::days(6), 0, 0),
+                bar("gemini 5h", 0, SignedDuration::from_hours(5), 0, 0),
+                bar("gemini week", 8, days(6), 0, 0),
             ],
         }),
         openrouter: Some(MoneyUsage {
@@ -557,7 +559,7 @@ fn llm_usage(now: DateTime<Utc>) -> LlmUsage {
     }
 }
 
-pub fn view(now: DateTime<Utc>) -> View {
+pub fn view(now: Timestamp) -> View {
     let mut rng = Rng(0x5eed_1234_abcd);
 
     // hub: the lead's tree, a resumable ended helper, an agy agent with held messages.
@@ -569,13 +571,13 @@ pub fn view(now: DateTime<Utc>) -> View {
     let old_sid = session_id(&mut rng, "claude");
     let mut m_agents = vec![
         AgentRow {
-            since: ts(now - Duration::minutes(3)),
+            since: ts(now - SignedDuration::from_mins(3)),
             event: "Stop".to_string(),
             session_id: lead_sid.clone(),
             ..agent("lead", "", "claude", "idle")
         },
         AgentRow {
-            since: ts(now - Duration::seconds(40)),
+            since: ts(now - SignedDuration::from_secs(40)),
             event: "PreToolUse".to_string(),
             tool: "Bash".to_string(),
             detail: "Bash: cargo build".to_string(),
@@ -584,7 +586,7 @@ pub fn view(now: DateTime<Utc>) -> View {
             ..agent("lead-gui", "lead", "claude", "processing")
         },
         AgentRow {
-            since: ts(now - Duration::minutes(14)),
+            since: ts(now - SignedDuration::from_mins(14)),
             event: "PermissionRequest".to_string(),
             tool: "Bash".to_string(),
             tool_input: "rm -rf /var/tmp/agent-manager-target".to_string(),
@@ -596,14 +598,14 @@ pub fn view(now: DateTime<Utc>) -> View {
         },
         AgentRow {
             end_reason: "quit".to_string(),
-            since: ts(now - Duration::hours(5)),
+            since: ts(now - SignedDuration::from_hours(5)),
             session_id: docs_sid.clone(),
             resumable: true,
             ..agent("lead-docs", "lead", "claude", "ended")
         },
         AgentRow {
             end_reason: "gone".to_string(),
-            since: ts(now - Duration::hours(26)),
+            since: ts(now - SignedDuration::from_hours(26)),
             session_id: builder_sid.clone(),
             held: 3,
             resumable: true,
@@ -616,17 +618,17 @@ pub fn view(now: DateTime<Utc>) -> View {
         },
         AgentRow {
             end_reason: "gone".to_string(),
-            since: ts(now - Duration::days(9)),
+            since: ts(now - days(9)),
             session_id: old_sid.clone(),
             resumable: false,
             ..agent("old-helper", "lead-docs", "claude", "ended")
         },
         AgentRow {
-            since: ts(now - Duration::hours(2)),
+            since: ts(now - SignedDuration::from_hours(2)),
             ..agent("notes-pane", "", "claude", "idle")
         },
         AgentRow {
-            since: ts(now - Duration::minutes(50)),
+            since: ts(now - SignedDuration::from_mins(50)),
             ..agent("watcher", "", "shell", "unknown")
         },
     ];
@@ -660,7 +662,7 @@ pub fn view(now: DateTime<Utc>) -> View {
             origin: "hub".to_string(),
             from: "lead@hub".to_string(),
             to: "lead-gui@hub".to_string(),
-            at: Time::from(now - Duration::minutes(5)),
+            at: Time::from(now - SignedDuration::from_mins(5)),
             state: "delivered".to_string(),
             via: "local".to_string(),
             preview: "run the build and check screenshots".to_string(),
@@ -672,7 +674,7 @@ pub fn view(now: DateTime<Utc>) -> View {
             origin: "phone".to_string(),
             from: "phone-shell@phone".to_string(),
             to: "lead@hub".to_string(),
-            at: Time::from(now - Duration::minutes(2)),
+            at: Time::from(now - SignedDuration::from_mins(2)),
             state: "typed".to_string(),
             via: "bus".to_string(),
             preview: "keyboard layout looks clean".to_string(),
@@ -710,7 +712,7 @@ pub fn view(now: DateTime<Utc>) -> View {
     let ui_sid = session_id(&mut rng, "kimi");
     let mut t_agents = vec![
         AgentRow {
-            since: ts(now - Duration::minutes(8)),
+            since: ts(now - SignedDuration::from_mins(8)),
             event: "Stop".to_string(),
             session_id: shell_sid.clone(),
             cwd: "/home/user/dev/garden".to_string(),
@@ -718,7 +720,7 @@ pub fn view(now: DateTime<Utc>) -> View {
         },
         AgentRow {
             end_reason: "gone".to_string(),
-            since: ts(now - Duration::hours(3)),
+            since: ts(now - SignedDuration::from_hours(3)),
             session_id: ui_sid.clone(),
             resumable: false,
             model: "kimi-k2".to_string(),
@@ -744,7 +746,7 @@ pub fn view(now: DateTime<Utc>) -> View {
         origin: "hub".to_string(),
         from: "lead@hub".to_string(),
         to: "phone-shell@phone".to_string(),
-        at: Time::from(now - Duration::minutes(9)),
+        at: Time::from(now - SignedDuration::from_mins(9)),
         state: "delivered".to_string(),
         via: "bus".to_string(),
         preview: "check the phone layout".to_string(),
@@ -769,7 +771,7 @@ pub fn view(now: DateTime<Utc>) -> View {
             status: "open".to_string(),
             summary: "wait --next returns the previous turn when the send was held".to_string(),
             filed_by: "phone-shell".to_string(),
-            created_at: ts(now - Duration::days(3)),
+            created_at: ts(now - days(3)),
             votes: 2,
             ..FrictionRow::default()
         }],
@@ -790,8 +792,8 @@ pub fn view(now: DateTime<Utc>) -> View {
             owner: "lead@hub".to_string(),
             priority: 1,
             created_by: "person@hub".to_string(),
-            created_at: ts(now - Duration::days(3)),
-            updated_at: ts(now - Duration::minutes(20)),
+            created_at: ts(now - days(3)),
+            updated_at: ts(now - SignedDuration::from_mins(20)),
             version: 4,
             ..TaskRow::default()
         },
@@ -806,8 +808,8 @@ pub fn view(now: DateTime<Utc>) -> View {
             assigned_by: "lead@hub".to_string(),
             priority: 1,
             created_by: "lead@hub".to_string(),
-            created_at: ts(now - Duration::days(1)),
-            updated_at: ts(now - Duration::minutes(12)),
+            created_at: ts(now - days(1)),
+            updated_at: ts(now - SignedDuration::from_mins(12)),
             version: 2,
             ..TaskRow::default()
         },
@@ -820,8 +822,8 @@ pub fn view(now: DateTime<Utc>) -> View {
             target_hosts: vec!["laptop".to_string()],
             priority: 2,
             created_by: "lead@hub".to_string(),
-            created_at: ts(now - Duration::hours(18)),
-            updated_at: ts(now - Duration::hours(18)),
+            created_at: ts(now - SignedDuration::from_hours(18)),
+            updated_at: ts(now - SignedDuration::from_hours(18)),
             version: 1,
             ..TaskRow::default()
         },
@@ -836,8 +838,8 @@ pub fn view(now: DateTime<Utc>) -> View {
             owner: "lead-gui@hub".to_string(),
             priority: 1,
             created_by: "lead@hub".to_string(),
-            created_at: ts(now - Duration::hours(10)),
-            updated_at: ts(now - Duration::hours(2)),
+            created_at: ts(now - SignedDuration::from_hours(10)),
+            updated_at: ts(now - SignedDuration::from_hours(2)),
             version: 3,
             ..TaskRow::default()
         },
@@ -854,9 +856,9 @@ pub fn view(now: DateTime<Utc>) -> View {
             outcome: "commit".to_string(),
             priority: 2,
             created_by: "lead@hub".to_string(),
-            created_at: ts(now - Duration::days(2)),
-            updated_at: ts(now - Duration::hours(6)),
-            closed_at: ts(now - Duration::hours(6)),
+            created_at: ts(now - days(2)),
+            updated_at: ts(now - SignedDuration::from_hours(6)),
+            closed_at: ts(now - SignedDuration::from_hours(6)),
             version: 5,
             ..TaskRow::default()
         },

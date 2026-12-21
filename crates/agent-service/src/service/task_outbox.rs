@@ -29,7 +29,7 @@ const MAX_ERROR_SIGNATURE_LEN: usize = 16 * 1024;
 const MAX_IDENTITY_LEN: usize = 128;
 
 fn store_time(t: &BusTime) -> StoreTime {
-    StoreTime(t.0)
+    StoreTime::from_timestamp_offset(t.timestamp(), t.offset())
 }
 
 fn is_outbox_refusal_err(err: &anyhow::Error) -> bool {

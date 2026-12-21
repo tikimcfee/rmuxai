@@ -22,7 +22,7 @@ use agent_wire::{
     ManageTrackRequest, ManageTrackResponse, ManageUntrackRequest, ManageUntrackResponse,
 };
 use anyhow::Context as _;
-use chrono::{DateTime, Local, Utc};
+use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 
 use super::output::plural;
 use super::remote::{call_remote, canonical_host, trusted_hosts};
@@ -240,7 +240,7 @@ pub(crate) fn assemble_view(
     };
 
     Ok(View {
-        at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        at: Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
         host: own_host.to_string(),
         hosts,
         tasks_host,
@@ -543,7 +543,7 @@ pub(crate) fn local_host_with_version_and_ns(
 ) -> anyhow::Result<HostView> {
     let svc = ctx.service()?;
     let store = ctx.store()?;
-    let now = Utc::now();
+    let now = Timestamp::now();
 
     let wants_agents = req.wants(Slice::Agents);
     let wants_sessions = req.wants(Slice::Sessions);
@@ -876,8 +876,8 @@ fn local_transcript_footprint(ctx: &Ctx) -> anyhow::Result<BTreeMap<String, Foot
     Ok(footprint_of(&index))
 }
 
-fn rfc3339(t: Option<DateTime<Utc>>) -> String {
-    t.map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+fn rfc3339(t: Option<Timestamp>) -> String {
+    t.map(|t| t.strftime("%Y-%m-%dT%H:%M:%SZ").to_string())
         .unwrap_or_default()
 }
 
@@ -886,7 +886,7 @@ fn rfc3339(t: Option<DateTime<Utc>>) -> String {
 fn local_sessions(
     ctx: &Ctx,
     req: &Request,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> anyhow::Result<(Vec<SessionRow>, usize, BTreeMap<String, Footprint>)> {
     let dirs = session_dirs(ctx);
     let agents = workgroup_agents(ctx)?;
@@ -906,7 +906,7 @@ fn local_sessions(
     Ok((rows, left, footprint))
 }
 
-fn session_row(s: &Session, now: DateTime<Utc>, stale_days: i64) -> SessionRow {
+fn session_row(s: &Session, now: Timestamp, stale_days: i64) -> SessionRow {
     // A listed transcript is on disk; one only an agent's record names may
     // not be.
     let transcript = !s.path.is_empty() && (s.workgroup.is_none() || Path::new(&s.path).exists());
@@ -1097,7 +1097,11 @@ fn list_backups(ctx: &Ctx) -> Vec<Backup> {
         out.push(Backup {
             path: path.to_string_lossy().into_owned(),
             bytes: meta.len() as i64,
-            at: rfc3339(meta.modified().ok().map(DateTime::<Utc>::from)),
+            at: rfc3339(
+                meta.modified()
+                    .ok()
+                    .and_then(|t| Timestamp::try_from(t).ok()),
+            ),
         });
     }
     out.sort_by(|a, b| b.at.cmp(&a.at).then(b.path.cmp(&a.path)));
@@ -1134,7 +1138,7 @@ fn data_report(
 /// Every session of this host as a row, untracked ones marked.
 pub(crate) fn all_rows(ctx: &Ctx) -> anyhow::Result<Vec<SessionRow>> {
     let req = Request::default();
-    let (mut rows, _, _) = local_sessions(ctx, &req, Utc::now())?;
+    let (mut rows, _, _) = local_sessions(ctx, &req, Timestamp::now())?;
     let hidden: HashSet<String> = ctx
         .store()?
         .untracked_sessions()?
@@ -1235,7 +1239,7 @@ fn exec_untrack_with_sink(
         None
     } else {
         Some(
-            parse_since(&req.older_than, Local::now())
+            parse_since(&req.older_than, ZonedDateTime::now())
                 .with_context(|| format!("--older-than {}", req.older_than))?,
         )
     };
@@ -1256,9 +1260,7 @@ fn exec_untrack_with_sink(
             (states.is_empty() || states.contains(&r.state))
                 && (req.harness.is_empty() || r.harness == req.harness)
                 && (!req.stale || r.stale)
-                && before.is_none_or(|b| {
-                    DateTime::parse_from_rfc3339(&r.mtime).is_ok_and(|m| m.with_timezone(&Utc) < b)
-                })
+                && before.is_none_or(|b| r.mtime.parse::<Timestamp>().is_ok_and(|m| m < b))
         };
         // A subagent goes with the session that started it, never alone.
         let tops: HashSet<String> = rows
@@ -1487,7 +1489,7 @@ fn backup_now_on(ctx: &Ctx, store: &agent_store::Store) -> anyhow::Result<Backup
 
     let dir = backups_dir(ctx);
     std::fs::create_dir_all(&dir).with_context(|| format!("creating {dir}"))?;
-    let stamp = Local::now().format("%Y%m%d-%H%M%S");
+    let stamp = ZonedDateTime::now().strftime("%Y%m%d-%H%M%S");
     let mut n = 1usize;
     let path = loop {
         let candidate = if n == 1 {
@@ -1524,7 +1526,7 @@ fn backup_now_on(ctx: &Ctx, store: &agent_store::Store) -> anyhow::Result<Backup
 
     Ok(Backup {
         bytes: file_size(Path::new(&path)),
-        at: rfc3339(Some(Utc::now())),
+        at: rfc3339(Some(Timestamp::now())),
         path,
     })
 }
@@ -1643,9 +1645,9 @@ fn exec_prune_with_sink(
     if req.older_than.is_empty() {
         anyhow::bail!("say what counts as old: --older-than 30d (or 2w, or a date)");
     }
-    let before = parse_since(&req.older_than, Local::now())
+    let before = parse_since(&req.older_than, ZonedDateTime::now())
         .with_context(|| format!("--older-than {}", req.older_than))?;
-    let cutoff = Time::parse_rfc3339(&before.to_rfc3339()).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let cutoff = Time::from_utc(before);
 
     let mut old_logs = Vec::new();
     if req.logs {
@@ -1654,7 +1656,7 @@ fn exec_prune_with_sink(
             let written = std::fs::metadata(&path)
                 .and_then(|m| m.modified())
                 .ok()
-                .map(DateTime::<Utc>::from);
+                .and_then(|t| Timestamp::try_from(t).ok());
             if written.is_some_and(|w| w < before) {
                 old_logs.push((path, size));
             }
@@ -1666,7 +1668,9 @@ fn exec_prune_with_sink(
     if would.total() == 0 && old_logs.is_empty() {
         emit(&format!(
             "Nothing older than {} to prune.\n",
-            before.with_timezone(&Local).format("%Y-%m-%d %H:%M")
+            before
+                .to_zoned_datetime(TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M")
         ))?;
         return Ok(ManagePruneResponse {
             dry_run: req.dry_run,

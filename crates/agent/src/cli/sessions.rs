@@ -8,7 +8,7 @@ use agent_base::gostd::{filepath, os as goos, time as gotime};
 use agent_base::types::Status;
 use agent_discovery::{self as discovery, Dir, Query, Session};
 use agent_fleet::fleet;
-use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use jiff::{SignedDuration, Span, Timestamp, ZonedDateTime, civil, tz::TimeZone};
 use serde::Serialize;
 
 use super::command::{ArgRule, Def, Doc};
@@ -246,7 +246,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     if args.workgroup && args.local {
         anyhow::bail!("--workgroup and --local each leave out what the other keeps: use one (or neither, for all)");
     }
-    let q = sessions_query(ctx, args, Local::now())?;
+    let q = sessions_query(ctx, args, ZonedDateTime::now())?;
     let dirs = session_dirs(ctx);
     if args.dirs {
         return print_dirs(ctx, args.json, &dirs);
@@ -288,7 +288,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
 }
 
 /// What agent sessions' flags pick, at now (Go: sessionsQuery).
-pub(crate) fn sessions_query(ctx: &Ctx, args: &Args, now: DateTime<Local>) -> anyhow::Result<Query> {
+pub(crate) fn sessions_query(ctx: &Ctx, args: &Args, now: ZonedDateTime) -> anyhow::Result<Query> {
     let mut q = Query {
         harness: args.harness.clone(),
         workgroup: args.workgroup,
@@ -336,7 +336,7 @@ fn looks_like_dir(p: &str) -> bool {
 /// Reads --since: a duration back from now (a Go duration, or a whole number
 /// of days or weeks: 3d, 1w), or a local date, or date and time (Go:
 /// parseSince).
-pub(crate) fn parse_since(v: &str, now: DateTime<Local>) -> anyhow::Result<DateTime<Utc>> {
+pub(crate) fn parse_since(v: &str, now: ZonedDateTime) -> anyhow::Result<Timestamp> {
     let v = v.trim();
     let n = v.trim_end_matches(['d', 'w']);
     let unit = v.trim_start_matches(|c: char| c.is_ascii_digit());
@@ -346,19 +346,19 @@ pub(crate) fn parse_since(v: &str, now: DateTime<Local>) -> anyhow::Result<DateT
         && let Ok(days) = go_atoi(n)
     {
         let days = if unit == "w" { days * 7 } else { days };
-        return Ok(add_days(now, -days).with_timezone(&Utc));
+        return Ok(add_days(&now, -days).timestamp());
     }
     if let Ok(d) = gotime::parse_duration_nanos(v) {
         if d < 0 {
             anyhow::bail!("--since {v}: give how long ago without a minus sign (2h, 3d)");
         }
-        return Ok(now.with_timezone(&Utc) - chrono::Duration::nanoseconds(d));
+        return Ok(now.timestamp() - SignedDuration::from_nanos(d));
     }
-    if let Ok(d) = NaiveDate::parse_from_str(v, "%Y-%m-%d")
-        && go_digits(v, "2006-01-02")
-        && let Some(t) = Local.from_local_datetime(&d.and_hms_opt(0, 0, 0).unwrap_or_default()).earliest()
+    if go_digits(v, "2006-01-02")
+        && let Ok(d) = v.parse::<civil::Date>()
+        && let Ok(t) = d.at(0, 0, 0, 0).to_zoned_datetime(now.time_zone().clone())
     {
-        return Ok(t.with_timezone(&Utc));
+        return Ok(t.timestamp());
     }
     for (layout, go) in [
         ("%Y-%m-%d %H:%M", "2006-01-02 15:04"),
@@ -367,14 +367,14 @@ pub(crate) fn parse_since(v: &str, now: DateTime<Local>) -> anyhow::Result<DateT
         ("%Y-%m-%dT%H:%M:%S", "2006-01-02T15:04:05"),
     ] {
         if go_digits(v, go)
-            && let Ok(t) = NaiveDateTime::parse_from_str(v, layout)
-            && let Some(t) = Local.from_local_datetime(&t).earliest()
+            && let Ok(dt) = civil::DateTime::strptime(layout, v)
+            && let Ok(t) = dt.to_zoned_datetime(now.time_zone().clone())
         {
-            return Ok(t.with_timezone(&Utc));
+            return Ok(t.timestamp());
         }
     }
-    if let Ok(t) = DateTime::parse_from_rfc3339(v) {
-        return Ok(t.with_timezone(&Utc));
+    if let Ok(t) = v.parse::<Timestamp>() {
+        return Ok(t);
     }
     anyhow::bail!(
         "--since {v}: give a duration back from now (30m, 2h, 3d, 1w) or a local date and time (2026-11-01, \"2026-11-01 13:30\")"
@@ -383,7 +383,7 @@ pub(crate) fn parse_since(v: &str, now: DateTime<Local>) -> anyhow::Result<DateT
 
 /// Whether v has the shape of Go's layout: a digit wherever the layout has one,
 /// and the same other characters (Go's fixed-width fields take no more or
-/// fewer digits, as chrono's do).
+/// fewer digits, as jiff's strptime may allow).
 fn go_digits(v: &str, layout: &str) -> bool {
     v.len() == layout.len()
         && v
@@ -402,20 +402,23 @@ fn go_atoi(s: &str) -> Result<i64, ()> {
 }
 
 /// Go's t.AddDate(0, 0, days): the same wall clock time, days later.
-fn add_days(t: DateTime<Local>, days: i64) -> DateTime<Local> {
-    let naive = t.naive_local() + chrono::Duration::days(days);
-    Local
-        .from_local_datetime(&naive)
-        .earliest()
-        .unwrap_or_else(|| t + chrono::Duration::days(days))
+fn add_days(t: &ZonedDateTime, days: i64) -> ZonedDateTime {
+    t.datetime()
+        .checked_add(Span::new().days(days))
+        .ok()
+        .and_then(|d| d.to_zoned_datetime(t.time_zone().clone()).ok())
+        .unwrap_or_else(|| {
+            t.checked_add(SignedDuration::from_hours(days * 24))
+                .unwrap_or_else(|_| t.clone())
+        })
 }
 
-fn wire_utc_or_none(t: agent_bus::Time) -> Option<DateTime<Utc>> {
-    (!t.is_zero()).then(|| t.0.with_timezone(&Utc))
+fn wire_utc_or_none(t: agent_bus::Time) -> Option<Timestamp> {
+    (!t.is_zero()).then(|| t.timestamp())
 }
 
-fn store_utc_or_none(t: &agent_store::Time) -> Option<DateTime<Utc>> {
-    (!t.is_zero()).then(|| t.0.with_timezone(&Utc))
+fn store_utc_or_none(t: &agent_store::Time) -> Option<Timestamp> {
+    (!t.is_zero()).then(|| t.timestamp())
 }
 
 /// Reads every live agent (resolved status via `AgentService::status_info`) and
@@ -753,10 +756,10 @@ pub(crate) fn tab_align(rows: &[Vec<String>], pad: usize) -> String {
     out
 }
 
-fn session_when(t: Option<DateTime<Utc>>, layout: &str) -> String {
+fn session_when(t: Option<Timestamp>, layout: &str) -> String {
     match t {
         None => "-".to_string(),
-        Some(t) => t.with_timezone(&Local).format(layout).to_string(),
+        Some(t) => t.to_zoned_datetime(TimeZone::system()).strftime(layout).to_string(),
     }
 }
 

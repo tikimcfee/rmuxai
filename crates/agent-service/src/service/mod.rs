@@ -96,8 +96,9 @@ pub(crate) fn since(t: &Time) -> Duration {
 
 /// Go's `time.Unix(0, nanos)`: that instant, in the local zone.
 pub(crate) fn time_from_unix_nano(nanos: i64) -> Time {
-    use chrono::TimeZone;
-    Time(chrono::Local.timestamp_nanos(nanos).fixed_offset())
+    let ts = jiff::Timestamp::from_nanosecond(i128::from(nanos)).expect("valid unix nanos");
+    let offset = jiff::tz::TimeZone::system().to_offset(ts);
+    Time::from_timestamp_offset(ts, offset)
 }
 
 /// Go's `os.RemoveAll`: a path that doesn't exist is no error.

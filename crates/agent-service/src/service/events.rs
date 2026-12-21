@@ -58,7 +58,7 @@ impl EventPublisher for agent_bus::Publisher {
 
 /// A store time as the bus carries it.
 pub(crate) fn bus_time(t: &Time) -> agent_bus::Time {
-    agent_bus::Time(t.0)
+    agent_bus::Time::from_timestamp_offset(t.timestamp(), t.offset())
 }
 
 impl AgentService {

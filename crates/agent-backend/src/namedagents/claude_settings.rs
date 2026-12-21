@@ -338,7 +338,7 @@ fn backup(path: &str, dir: &str) -> anyhow::Result<String> {
         Err(e) => return Err(e.into()),
     };
     os::mkdir_all(dir, 0o700).context("making the backup dir")?;
-    let stamp = chrono::Utc::now().format("%Y%m%dT%H%M%S%.9fZ");
+    let stamp = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%S%.9fZ");
     let dst = filepath::join(&[dir.to_string(), format!("{}.{stamp}", filepath::base(path))]);
     os::write_file(&dst, &data, 0o600).with_context(|| format!("backing up {path}"))?;
     Ok(dst)

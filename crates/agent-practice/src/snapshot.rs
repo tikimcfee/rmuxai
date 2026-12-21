@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -327,7 +327,7 @@ pub fn publish(
         practice_ver: next_ver,
         content_sha256,
         git_rev,
-        published_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        published_at: Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
         file_count: files.len(),
         total_bytes,
     };

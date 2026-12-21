@@ -172,7 +172,7 @@ impl Health {
             while !s.load(Ordering::Relaxed) {
                 let code = health_code(&endpoint);
                 if let Ok(mut v) = p.lock() {
-                    v.push((chrono::Utc::now().to_rfc3339(), code));
+                    v.push((jiff::Timestamp::now().to_string(), code));
                 }
                 for _ in 0..50 {
                     if s.load(Ordering::Relaxed) {
@@ -201,7 +201,7 @@ fn store_state(pg: &Pg) -> serde_json::Value {
         &[],
     ) {
         Ok(rows) if !rows.is_empty() => json!({
-            "at": chrono::Utc::now().to_rfc3339(),
+            "at": jiff::Timestamp::now().to_string(),
             "entities": rows[0].get::<_, i64>(0),
             "newest_write": rows[0].get::<_, String>(1),
         }),
@@ -346,14 +346,14 @@ fn run_run(ctx: &Ctx, a: &RunArgs) -> anyhow::Result<()> {
         max_queries: flag(a.max_queries, "max-queries")?,
         ..Default::default()
     };
-    let started = chrono::Utc::now();
+    let started = jiff::Timestamp::now();
     let label = if a.label.is_empty() {
         sets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join("+")
     } else {
         a.label.clone()
     };
     let out = if a.out.is_empty() {
-        data_dir().join("runs").join(format!("{}-{label}", started.format("%Y%m%dT%H%M%SZ")))
+        data_dir().join("runs").join(format!("{}-{label}", started.strftime("%Y%m%dT%H%M%SZ")))
     } else {
         expand(&a.out)
     };
@@ -395,7 +395,7 @@ fn run_run(ctx: &Ctx, a: &RunArgs) -> anyhow::Result<()> {
     f.flush()?;
     let mut summary = format!(
         "# Eval {label}\n\nRun {} ({:.0} s); configurations {}; dev root {}; tree skips {:?}.\n",
-        started.to_rfc3339(),
+        started,
         t0.elapsed().as_secs_f64(),
         cfg_records.iter().map(|c| format!("{} ({})", c["name"].as_str().unwrap_or(""), c["fingerprint"].as_str().unwrap_or(""))).collect::<Vec<_>>().join(", "),
         dev.display(),
@@ -413,8 +413,8 @@ fn run_run(ctx: &Ctx, a: &RunArgs) -> anyhow::Result<()> {
     std::fs::write(out.join("summary.md"), &summary)?;
     let exe = std::env::current_exe().ok();
     let record = json!({
-        "started": started.to_rfc3339(),
-        "finished": chrono::Utc::now().to_rfc3339(),
+        "started": started.to_string(),
+        "finished": jiff::Timestamp::now().to_string(),
         "seconds": t0.elapsed().as_secs_f64(),
         "build": agent_index::pg::serve::build_id(),
         "binary_sha256": exe.as_deref().and_then(|p| sha256_file(p).ok()),
@@ -441,7 +441,7 @@ fn run_run(ctx: &Ctx, a: &RunArgs) -> anyhow::Result<()> {
         std::fs::create_dir_all(data_dir())?;
         let mut l = std::fs::OpenOptions::new().create(true).append(true).open(&ledger)?;
         for sha in spent_now {
-            writeln!(l, "{}", json!({"sha256": sha, "run": out, "at": started.to_rfc3339()}))?;
+            writeln!(l, "{}", json!({"sha256": sha, "run": out, "at": started.to_string()}))?;
         }
     }
     ctx.write_out(&summary)?;

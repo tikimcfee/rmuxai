@@ -725,7 +725,7 @@ fn collect_friction_rows(store: &Store) -> Result<Vec<FrictionRow>> {
     entries.sort_by(|a, b| {
         is_open(&b.state, &b.outcome)
             .cmp(&is_open(&a.state, &a.outcome))
-            .then(b.created_at.0.cmp(&a.created_at.0))
+            .then(b.created_at.cmp(&a.created_at))
     });
     let mut closed = 0;
     Ok(entries

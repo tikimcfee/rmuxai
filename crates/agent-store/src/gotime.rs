@@ -14,31 +14,59 @@
 //!   of fractional digits.
 //!
 //! `Time::default()` is Go's zero time (0001-01-01T00:00:00Z), which the store
-//! uses for "not set" (a run's end, a friction entry's acceptance); chrono's own
-//! default is the Unix epoch, which is why this is a type and not an alias.
+//! uses for "not set" (a run's end, a friction entry's acceptance); jiff's own
+//! `Timestamp` has no Go zero-time default, which is why this is a wrapper type.
 
+use std::cmp::Ordering;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::ops::{Add, Sub};
+use std::time::Duration;
 
-use chrono::{
-    DateTime, Datelike, FixedOffset, Local, NaiveDate, NaiveDateTime, TimeDelta, TimeZone,
-    Timelike, Utc,
-};
+use jiff::civil::Date;
+use jiff::tz::{Offset, TimeZone};
+use jiff::{SignedDuration, Timestamp, ZonedDateTime};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// A Go `time.Time`: an instant with the offset it is shown in. Equality and
-/// ordering compare instants, like Go's `Equal`, `Before` and `After`.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Time(pub DateTime<FixedOffset>);
-
-fn zero_naive() -> NaiveDateTime {
-    NaiveDate::from_ymd_opt(1, 1, 1)
-        .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .expect("year 1 is a valid date")
+/// A Go `time.Time`: an instant with the offset it is shown in. Equality,
+/// ordering, and hashing compare instants, like Go's `Equal`, `Before` and
+/// `After`.
+#[derive(Clone, Copy)]
+pub struct Time {
+    ts: Timestamp,
+    offset: Offset,
 }
 
-fn utc_offset() -> FixedOffset {
-    FixedOffset::east_opt(0).expect("zero offset")
+fn zero_timestamp() -> Timestamp {
+    Offset::UTC
+        .to_timestamp(Date::constant(1, 1, 1).at(0, 0, 0, 0))
+        .expect("year 1 is a valid UTC timestamp")
+}
+
+impl PartialEq for Time {
+    fn eq(&self, other: &Self) -> bool {
+        self.ts == other.ts
+    }
+}
+
+impl Eq for Time {}
+
+impl PartialOrd for Time {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Time {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.ts.cmp(&other.ts)
+    }
+}
+
+impl Hash for Time {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.ts.hash(state);
+    }
 }
 
 impl Default for Time {
@@ -50,12 +78,55 @@ impl Default for Time {
 impl Time {
     /// Go's zero time, 0001-01-01T00:00:00Z.
     pub fn zero() -> Time {
-        Time(utc_offset().from_utc_datetime(&zero_naive()))
+        Time {
+            ts: zero_timestamp(),
+            offset: Offset::UTC,
+        }
     }
 
     /// `time.Now()`: now, in the local zone's offset.
     pub fn now() -> Time {
-        Time(Local::now().fixed_offset())
+        let z = ZonedDateTime::now();
+        Time {
+            ts: z.timestamp(),
+            offset: z.offset(),
+        }
+    }
+
+    /// Current UTC instant.
+    pub fn now_utc() -> Time {
+        Time::from_utc(Timestamp::now())
+    }
+
+    /// Construct from a `jiff::Timestamp` in UTC.
+    pub fn from_utc(ts: Timestamp) -> Time {
+        Time {
+            ts,
+            offset: Offset::UTC,
+        }
+    }
+
+    /// Construct from a `jiff::Timestamp` and display offset.
+    pub fn from_timestamp_offset(ts: Timestamp, offset: Offset) -> Time {
+        Time { ts, offset }
+    }
+
+    /// Underlying UTC instant.
+    pub fn timestamp(&self) -> Timestamp {
+        self.ts
+    }
+
+    /// Offset this time formats in.
+    pub fn offset(&self) -> Offset {
+        self.offset
+    }
+
+    /// Return the same instant formatted in `offset`.
+    pub fn with_offset(self, offset: Offset) -> Time {
+        Time {
+            ts: self.ts,
+            offset,
+        }
     }
 
     /// `time.Date(year, month, day, hour, min, sec, nsec, time.UTC)`. Panics on an
@@ -69,25 +140,36 @@ impl Time {
         sec: u32,
         nsec: u32,
     ) -> Time {
-        let naive = NaiveDate::from_ymd_opt(year, month, day)
-            .and_then(|d| d.and_hms_nano_opt(hour, min, sec, nsec))
-            .expect("a valid date");
-        Time(utc_offset().from_utc_datetime(&naive))
+        let dt = Date::new(year as i16, month as i8, day as i8)
+            .expect("a valid date")
+            .at(hour as i8, min as i8, sec as i8, nsec as i32);
+        let ts = Offset::UTC.to_timestamp(dt).expect("valid UTC timestamp");
+        Time {
+            ts,
+            offset: Offset::UTC,
+        }
     }
 
     /// `t.IsZero()`.
     pub fn is_zero(&self) -> bool {
-        self.0.naive_utc() == zero_naive()
+        self.ts == zero_timestamp()
     }
 
     /// `t.UTC()`.
     pub fn utc(&self) -> Time {
-        Time(self.0.with_timezone(&utc_offset()))
+        Time {
+            ts: self.ts,
+            offset: Offset::UTC,
+        }
     }
 
     /// `t.Local()`.
     pub fn local(&self) -> Time {
-        Time(self.0.with_timezone(&Local).fixed_offset())
+        let z = self.ts.to_zoned_datetime(TimeZone::system());
+        Time {
+            ts: self.ts,
+            offset: z.offset(),
+        }
     }
 
     /// `t.Equal(u)`.
@@ -108,7 +190,11 @@ impl Time {
     /// `t.Truncate(time.Second)` for the common case (Go truncates on absolute
     /// time since year 1, which for whole seconds is the same).
     pub fn truncate_seconds(&self) -> Time {
-        Time(self.0.with_nanosecond(0).unwrap_or(self.0))
+        let secs = self.ts.as_nanosecond().div_euclid(1_000_000_000) as i64;
+        Time {
+            ts: Timestamp::from_second(secs).unwrap_or(self.ts),
+            offset: self.offset,
+        }
     }
 
     /// `t.Format(time.RFC3339)`.
@@ -127,25 +213,24 @@ impl Time {
     }
 
     fn format(&self, frac: Frac) -> String {
-        let t = &self.0;
+        let dt = self.offset.to_datetime(self.ts);
         let mut s = String::with_capacity(35);
-        let year = t.year();
+        let year = dt.year();
         if year < 0 {
             s.push('-');
         }
         push_padded(&mut s, year.unsigned_abs() as u64, 4);
         s.push('-');
-        push_padded(&mut s, t.month() as u64, 2);
+        push_padded(&mut s, dt.month() as u64, 2);
         s.push('-');
-        push_padded(&mut s, t.day() as u64, 2);
+        push_padded(&mut s, dt.day() as u64, 2);
         s.push('T');
-        push_padded(&mut s, t.hour() as u64, 2);
+        push_padded(&mut s, dt.hour() as u64, 2);
         s.push(':');
-        push_padded(&mut s, t.minute() as u64, 2);
+        push_padded(&mut s, dt.minute() as u64, 2);
         s.push(':');
-        push_padded(&mut s, t.second() as u64, 2);
-        // A leap second shows as nanoseconds >= 1e9 in chrono; Go has none.
-        let nanos = (t.nanosecond() % 1_000_000_000) as u64;
+        push_padded(&mut s, dt.second() as u64, 2);
+        let nanos = (dt.subsec_nanosecond().unsigned_abs() % 1_000_000_000) as u64;
         match frac {
             Frac::None => {}
             Frac::Millis => {
@@ -163,7 +248,7 @@ impl Time {
                 }
             }
         }
-        let offset = t.offset().local_minus_utc();
+        let offset = self.offset.seconds();
         if offset == 0 {
             s.push('Z');
         } else {
@@ -195,7 +280,7 @@ impl Time {
 
     /// Nanoseconds since the Unix epoch (`t.UnixNano()`).
     pub fn unix_nano(&self) -> i64 {
-        self.0.timestamp_nanos_opt().unwrap_or(i64::MIN)
+        i64::try_from(self.ts.as_nanosecond()).unwrap_or(i64::MIN)
     }
 }
 
@@ -295,13 +380,13 @@ fn parse_rfc3339(s: &[u8]) -> Option<Time> {
         s = &s[n..];
     }
 
-    let naive = NaiveDate::from_ymd_opt(year as i32, month as u32, day as u32)?.and_hms_nano_opt(
-        hour as u32,
-        min as u32,
-        sec as u32,
-        nsec,
-    )?;
-    let mut offset = 0i32;
+    let dt = Date::new(year as i16, month as i8, day as i8).ok()?.at(
+        hour as i8,
+        min as i8,
+        sec as i8,
+        nsec as i32,
+    );
+    let mut offset_secs = 0i32;
     if !(s.len() == 1 && s[0] == b'Z') {
         if s.len() != "-07:00".len() {
             return None;
@@ -311,53 +396,83 @@ fn parse_rfc3339(s: &[u8]) -> Option<Time> {
         if !ok.get() || !((s[0] == b'-' || s[0] == b'+') && s[3] == b':') {
             return None;
         }
-        offset = ((hr * 60 + mm) * 60) as i32;
+        offset_secs = ((hr * 60 + mm) * 60) as i32;
         if s[0] == b'-' {
-            offset = -offset;
+            offset_secs = -offset_secs;
         }
     }
-    let tz = FixedOffset::east_opt(offset)?;
-    // The text is local time in that offset.
-    let t = tz.from_local_datetime(&naive).single()?;
-    Some(Time(t))
+    let offset = Offset::from_seconds(offset_secs).ok()?;
+    let ts = offset.to_timestamp(dt).ok()?;
+    Some(Time { ts, offset })
 }
 
-impl From<DateTime<FixedOffset>> for Time {
-    fn from(t: DateTime<FixedOffset>) -> Self {
-        Time(t)
+impl From<Timestamp> for Time {
+    fn from(ts: Timestamp) -> Self {
+        Time::from_utc(ts)
     }
 }
 
-impl From<DateTime<Utc>> for Time {
-    fn from(t: DateTime<Utc>) -> Self {
-        Time(t.fixed_offset())
+impl From<Time> for Timestamp {
+    fn from(t: Time) -> Self {
+        t.ts
     }
 }
 
-impl From<DateTime<Local>> for Time {
-    fn from(t: DateTime<Local>) -> Self {
-        Time(t.fixed_offset())
+impl From<ZonedDateTime> for Time {
+    fn from(z: ZonedDateTime) -> Self {
+        Time {
+            ts: z.timestamp(),
+            offset: z.offset(),
+        }
     }
 }
 
-impl Add<TimeDelta> for Time {
+impl Add<SignedDuration> for Time {
     type Output = Time;
-    fn add(self, d: TimeDelta) -> Time {
-        Time(self.0 + d)
+    fn add(self, d: SignedDuration) -> Time {
+        Time {
+            ts: self.ts.checked_add(d).unwrap_or(self.ts),
+            offset: self.offset,
+        }
     }
 }
 
-impl Sub<TimeDelta> for Time {
+impl Sub<SignedDuration> for Time {
     type Output = Time;
-    fn sub(self, d: TimeDelta) -> Time {
-        Time(self.0 - d)
+    fn sub(self, d: SignedDuration) -> Time {
+        Time {
+            ts: self.ts.checked_sub(d).unwrap_or(self.ts),
+            offset: self.offset,
+        }
+    }
+}
+
+impl Add<Duration> for Time {
+    type Output = Time;
+    fn add(self, d: Duration) -> Time {
+        let sd = SignedDuration::try_from(d).unwrap_or(SignedDuration::MAX);
+        Time {
+            ts: self.ts.checked_add(sd).unwrap_or(self.ts),
+            offset: self.offset,
+        }
+    }
+}
+
+impl Sub<Duration> for Time {
+    type Output = Time;
+    fn sub(self, d: Duration) -> Time {
+        let sd = SignedDuration::try_from(d).unwrap_or(SignedDuration::MAX);
+        Time {
+            ts: self.ts.checked_sub(sd).unwrap_or(self.ts),
+            offset: self.offset,
+        }
     }
 }
 
 impl Sub<Time> for Time {
-    type Output = TimeDelta;
-    fn sub(self, other: Time) -> TimeDelta {
-        self.0 - other.0
+    type Output = SignedDuration;
+    fn sub(self, other: Time) -> SignedDuration {
+        self.ts.duration_since(other.ts)
     }
 }
 
@@ -412,9 +527,9 @@ mod tests {
         assert_eq!(t.format_millis(), "2026-10-24T14:00:05.120Z");
         let t = Time::date_utc(2026, 10, 24, 14, 0, 5, 999_999_999);
         assert_eq!(t.format_millis(), "2026-10-24T14:00:05.999Z");
-        let west = Time(t.0.with_timezone(&FixedOffset::west_opt(6 * 3600).unwrap()));
+        let west = t.with_offset(Offset::from_seconds(-6 * 3600).unwrap());
         assert_eq!(west.format_rfc3339(), "2026-10-24T08:00:05-06:00");
-        let east = Time(t.0.with_timezone(&FixedOffset::east_opt(5 * 3600 + 1800).unwrap()));
+        let east = t.with_offset(Offset::from_seconds(5 * 3600 + 1800).unwrap());
         assert_eq!(
             east.format_rfc3339_nano(),
             "2026-10-24T19:30:05.999999999+05:30"
@@ -429,7 +544,7 @@ mod tests {
         assert_eq!(t, Time::date_utc(2026, 10, 24, 14, 0, 5, 500_000_000));
         assert_eq!(t.format_rfc3339_nano(), "2026-10-24T08:00:05.5-06:00");
         let t = Time::parse_rfc3339("2026-10-24T14:00:05.1234567891234Z").unwrap();
-        assert_eq!(t.0.nanosecond(), 123_456_789);
+        assert_eq!(t.timestamp().subsec_nanosecond(), 123_456_789);
         for bad in [
             "",
             "x",

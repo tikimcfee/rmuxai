@@ -334,7 +334,7 @@ fn test_submit_says_when_it_cannot_check() {
         .get_state("worker", STATE_KEY_UNCHECKED)
         .unwrap()
         .expect("_unchecked recorded");
-    unchecked_entry.updated_at = Time::now() - chrono::TimeDelta::seconds(1);
+    unchecked_entry.updated_at = Time::now() - jiff::SignedDuration::from_secs(1);
     ce.store.set_state(&unchecked_entry).unwrap();
     ce.svc
         .report(

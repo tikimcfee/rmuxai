@@ -268,7 +268,7 @@ pub fn parse_sources(text: &str) -> Result<Vec<Source>> {
     let mut out = Vec::new();
     for c in SOURCE_RE.captures_iter(text) {
         let added = c[2].to_string();
-        if chrono::NaiveDate::parse_from_str(&added, "%Y-%m-%d").is_err() {
+        if jiff::civil::Date::strptime("%Y-%m-%d", &added).is_err() {
             bail!("source line's added date {added:?} isn't a date");
         }
         let mut refs = Vec::new();

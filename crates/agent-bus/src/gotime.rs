@@ -6,5 +6,6 @@ pub use agent_wire::time::Time;
 
 /// Current local wall-clock instant as a wire [`Time`] (`time.Now()`).
 pub fn now() -> Time {
-    Time::from(chrono::Local::now().fixed_offset())
+    let z = jiff::ZonedDateTime::now();
+    Time::from_timestamp_offset(z.timestamp(), z.offset())
 }

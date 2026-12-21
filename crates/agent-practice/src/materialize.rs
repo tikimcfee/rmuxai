@@ -17,7 +17,7 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use chrono::Utc;
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 
 use crate::render::{agy_plugin_name, render_agy_plugin_json, render_always_on};
@@ -315,7 +315,7 @@ pub fn apply(
             store_id: active.meta.store_id.clone(),
             practice_ver: active.meta.practice_ver,
             content_sha256: active.meta.content_sha256.clone(),
-            applied_at: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            applied_at: Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
             harnesses: harnesses
                 .iter()
                 .map(|h| (h.clone(), active.meta.practice_ver))
@@ -935,7 +935,7 @@ fn ensure_backup_root(data_dir: &Path, slot: &mut Option<PathBuf>) -> Result<Pat
     if let Some(root) = slot.as_ref() {
         return Ok(root.clone());
     }
-    let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
+    let stamp = jiff::Timestamp::now().strftime("%Y%m%dT%H%M%SZ");
     let root =
         backups_dir(data_dir).join(format!("{stamp}-{}", crate::snapshot::next_tmp_suffix()));
     fs::create_dir_all(&root).with_context(|| format!("creating {}", root.display()))?;

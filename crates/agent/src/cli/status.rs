@@ -248,13 +248,13 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         let key_target = if remote { name } else { session.as_str() };
         out += &format!(
             "  unsent: a message typed into its input box at {} wasn't submitted; it sits there: agent keys {key_target} --key Enter submits it\n",
-            at.0.format("%H:%M:%S")
+            at.offset().to_datetime(at.timestamp()).strftime("%H:%M:%S")
         );
     }
     if let Some((why, at)) = &unchecked {
         out += &format!(
             "  unchecked: a message typed in at {} wasn't checked for submission ({why}), and no turn has started since: agent logs {name} --screen shows whether it sits in its input box\n",
-            at.0.format("%H:%M:%S")
+            at.offset().to_datetime(at.timestamp()).strftime("%H:%M:%S")
         );
     }
     ctx.write_out(&out)?;
@@ -297,9 +297,9 @@ const SEC: i64 = 1_000_000_000;
 /// a Duration as Time.Sub saturates (a zero time, from a peer that sent none,
 /// is about 2562047h ago).
 fn since(t: &Time) -> i64 {
-    let d = Time::now().0.signed_duration_since(t.0);
-    d.num_nanoseconds()
-        .unwrap_or(if d > chrono::TimeDelta::zero() { i64::MAX } else { i64::MIN })
+    let d = Time::now().timestamp().duration_since(t.timestamp());
+    i64::try_from(d.as_nanos())
+        .unwrap_or(if d > jiff::SignedDuration::ZERO { i64::MAX } else { i64::MIN })
 }
 
 /// Go's Duration.Round(m): to the nearest multiple of m, halfway values away
@@ -525,7 +525,7 @@ fn remote_status(ctx: &Ctx, r: &AgentRef) -> anyhow::Result<StatusInfo> {
     info.detail = resp.detail;
     info.tool = resp.tool;
     info.tool_input = resp.tool_input;
-    info.updated_at = Time(resp.updated_at.0);
+    info.updated_at = Time::from_timestamp_offset(resp.updated_at.timestamp(), resp.updated_at.offset());
     info.held = usize::try_from(resp.held).unwrap_or(0);
     info.model = resp.model;
     info.effort = resp.effort;

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use agent_base::gostd::filepath;
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 use crate::discovery_test::{lines, temp_dir, touch, write};
 use crate::index::{ProjectMatch, is_alnum};
@@ -10,7 +10,7 @@ use crate::{
     STATUS_IDLE, STATUS_UNKNOWN, Session, r#continue, new_index, scan,
 };
 
-fn claude_session(projects: &str, id: &str, cwd: &str, at: DateTime<Utc>, subs: usize) -> String {
+fn claude_session(projects: &str, id: &str, cwd: &str, at: Timestamp, subs: usize) -> String {
     let folder: String = cwd
         .chars()
         .map(|r| if is_alnum(r) { r } else { '-' })
@@ -42,7 +42,7 @@ fn claude_session(projects: &str, id: &str, cwd: &str, at: DateTime<Utc>, subs: 
                 r#"{{"type":"user","isSidechain":true,"agentId":"x","sessionId":"{id}","cwd":"{cwd}","message":{{"role":"user","content":"sub"}}}}"#
             )]),
         );
-        touch(&sub, at - TimeDelta::minutes(1));
+        touch(&sub, at - SignedDuration::from_mins(1));
     }
     path
 }
@@ -66,14 +66,14 @@ fn probed_ids(x: &Index) -> Vec<String> {
 fn test_index_select_limit() {
     let tmp = temp_dir();
     let projects = filepath::join(&[tmp.path().to_str().unwrap(), "projects"]);
-    let now = Utc::now();
+    let now = Timestamp::now();
     for i in 0..5 {
         let subs = if i == 1 { 2 } else { 0 };
         claude_session(
             &projects,
             &format!("s{i}"),
             "/home/u/app",
-            now - TimeDelta::hours(i as i64),
+            now - SignedDuration::from_hours(i as i64),
             subs,
         );
     }
@@ -115,7 +115,7 @@ fn test_index_select_limit() {
     assert_eq!(left_all, 0);
 
     let (picked_since, left_since) = x.select(&Query {
-        since: Some(now - TimeDelta::minutes(90)),
+        since: Some(now - SignedDuration::from_mins(90)),
         limit: 1,
         ..Query::default()
     });
@@ -133,27 +133,27 @@ fn test_index_select_limit() {
 fn test_index_select_project() {
     let tmp = temp_dir();
     let projects = filepath::join(&[tmp.path().to_str().unwrap(), "projects"]);
-    let now = Utc::now();
+    let now = Timestamp::now();
     claude_session(&projects, "shop", "/home/u/src/Shop", now, 1);
     claude_session(
         &projects,
         "shop-wt",
         "/home/u/src/Shop/.claude/worktrees/fix",
-        now - TimeDelta::minutes(1),
+        now - SignedDuration::from_mins(1),
         0,
     );
     claude_session(
         &projects,
         "notes",
         "/home/u/notes",
-        now - TimeDelta::minutes(2),
+        now - SignedDuration::from_mins(2),
         0,
     );
     claude_session(
         &projects,
         "shopping",
         "/srv/shopping",
-        now - TimeDelta::minutes(3),
+        now - SignedDuration::from_mins(3),
         0,
     );
     let odd = filepath::join(&[&projects, "odd folder", "odd.jsonl"]);
@@ -163,7 +163,7 @@ fn test_index_select_project() {
             r#"{"type":"user","sessionId":"odd","cwd":"/home/u/src/Shop","message":{"role":"user","content":"hi"}}"#,
         ]),
     );
-    touch(&odd, now - TimeDelta::minutes(4));
+    touch(&odd, now - SignedDuration::from_mins(4));
     let dirs = [Dir {
         harness: HARNESS_CLAUDE.to_string(),
         path: projects,
@@ -219,9 +219,15 @@ fn test_index_select_project() {
 fn test_index_select_workgroup() {
     let tmp = temp_dir();
     let projects = filepath::join(&[tmp.path().to_str().unwrap(), "projects"]);
-    let now = Utc::now();
+    let now = Timestamp::now();
     let owned = claude_session(&projects, "owned", "/w", now, 1);
-    claude_session(&projects, "mine", "/w", now - TimeDelta::minutes(1), 0);
+    claude_session(
+        &projects,
+        "mine",
+        "/w",
+        now - SignedDuration::from_mins(1),
+        0,
+    );
     let agents = vec![
         Agent {
             name: "worker".to_string(),
@@ -229,7 +235,7 @@ fn test_index_select_workgroup() {
             host: "h".to_string(),
             backend: "claude".to_string(),
             live: true,
-            created_at: Some(now - TimeDelta::hours(1)),
+            created_at: Some(now - SignedDuration::from_hours(1)),
             status: STATUS_IDLE.to_string(),
             session_id: "owned".to_string(),
             transcript: owned.clone(),
@@ -242,7 +248,7 @@ fn test_index_select_workgroup() {
             host: "h".to_string(),
             backend: "shell".to_string(),
             live: true,
-            created_at: Some(now - TimeDelta::hours(48)),
+            created_at: Some(now - SignedDuration::from_hours(48)),
             ..Agent::default()
         },
     ];
@@ -268,7 +274,7 @@ fn test_index_select_workgroup() {
     assert_eq!(ids(&local_picked), vec!["mine"]);
 
     let (future_picked, _) = x.select(&Query {
-        since: Some(now + TimeDelta::hours(1)),
+        since: Some(now + SignedDuration::from_hours(1)),
         ..Query::default()
     });
     assert_eq!(ids(&future_picked), vec![""]);
@@ -292,9 +298,15 @@ fn test_index_lookup() {
     let tmp = temp_dir();
     let root = tmp.path().to_str().unwrap();
     let projects = filepath::join(&[root, "projects"]);
-    let now = Utc::now();
+    let now = Timestamp::now();
     let parent = claude_session(&projects, "p", "/w", now, 1);
-    claude_session(&projects, "other", "/w", now - TimeDelta::minutes(1), 0);
+    claude_session(
+        &projects,
+        "other",
+        "/w",
+        now - SignedDuration::from_mins(1),
+        0,
+    );
     let sub = filepath::join(&[
         parent.strip_suffix(".jsonl").unwrap(),
         "subagents",
@@ -350,21 +362,22 @@ fn test_index_lookup() {
 fn test_index_continue() {
     let tmp = temp_dir();
     let projects = filepath::join(&[tmp.path().to_str().unwrap(), "projects"]);
-    let now = Utc::now();
+    let now = Timestamp::now();
     claude_session(&projects, "a-new", "/home/u/a", now, 0);
     claude_session(
         &projects,
         "a-old",
         "/home/u/a",
-        now - TimeDelta::hours(1),
+        now - SignedDuration::from_hours(1),
         0,
     );
-    claude_session(&projects, "b", "/home/u/b", now + TimeDelta::minutes(1), 0);
+    let b_at = now + SignedDuration::from_mins(1);
+    claude_session(&projects, "b", "/work/b", b_at, 0);
     claude_session(
         &projects,
         "a-sub",
         "/home/u/a/sub",
-        now + TimeDelta::minutes(2),
+        now + SignedDuration::from_mins(2),
         0,
     );
     let dirs = [Dir {
@@ -422,7 +435,7 @@ fn test_index_agy_lazy_model() {
     let home = tmp.path().to_str().unwrap();
     let agy = filepath::join(&[home, ".gemini", "antigravity-cli"]);
     let brain = filepath::join(&[&agy, "brain"]);
-    let now = Utc::now();
+    let now = Timestamp::now();
     for (i, (id, ws, model)) in [
         ("c-new", "/home/u/shop", "gemini-4-carbon-high"),
         ("c-other", "/home/u/notes", "gemini-3.8-flash"),
@@ -443,7 +456,7 @@ fn test_index_agy_lazy_model() {
                 r#"{{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","model":"{model}","content":"ok"}}"#
             )]),
         );
-        touch(&p, now - TimeDelta::minutes(i as i64));
+        touch(&p, now - SignedDuration::from_mins(i as i64));
         let _ = ws;
     }
     write(

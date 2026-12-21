@@ -589,7 +589,9 @@ fn take_feed_ends(
 }
 
 fn now_rfc3339() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    jiff::Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
 }
 
 /// Runs the watcher until the process ends: the tidy first (catching up),
@@ -1048,7 +1050,7 @@ pub fn run_with_feed(
                     st.texts_waiting = keeper.texts_waiting();
                     st.last_flush = format!("{} ({events} events): {line}", names.join(", "));
                     st.last_flush_at = now_rfc3339();
-                    st.last_commit_ms = chrono::Utc::now().timestamp_millis();
+                    st.last_commit_ms = jiff::Timestamp::now().as_millisecond();
                     log(&format!(
                         "flushed {} ({events} events) in {ms} ms: {line}",
                         names.join(", ")

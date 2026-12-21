@@ -24,7 +24,7 @@ use agent_store::{
     DREAM_COMMITTED, DREAM_KIND_GLOBAL, DREAM_OPEN, Dream, DreamItem, DreamOf, DreamWorker,
     ROLE_CRITIC, ROLE_DREAMER, ROLE_GENERATOR, ROLE_SWEEPER, StateEntry, Time, gojson,
 };
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::Serialize;
 
 use super::command::{ArgRule, Def, Doc};
@@ -417,9 +417,9 @@ fn row_to_task_item(r: TaskItemRow) -> TaskItem {
         source: r.source,
         owner: r.owner,
         created_by: r.created_by,
-        created_at: agent_wire::Time(r.created_at.0),
-        updated_at: agent_wire::Time(r.updated_at.0),
-        closed_at: agent_wire::Time(r.closed_at.0),
+        created_at: agent_wire::Time::from_timestamp_offset(r.created_at.timestamp(), r.created_at.offset()),
+        updated_at: agent_wire::Time::from_timestamp_offset(r.updated_at.timestamp(), r.updated_at.offset()),
+        closed_at: agent_wire::Time::from_timestamp_offset(r.closed_at.timestamp(), r.closed_at.offset()),
         version: r.version,
         kind: TaskKind::Report,
         resolution: r.resolution,
@@ -514,7 +514,7 @@ pub(crate) fn lookup_report_for_dream(ctx: &Ctx, raw: &str) -> anyhow::Result<Op
 
 /// A report as gather sees it.
 fn report_in(ctx: &Ctx, f: &TaskItem, votes: i64) -> FrictionIn {
-    let updated_at = Time(f.updated_at.0).utc().format_rfc3339_nano();
+    let updated_at = Time::from_timestamp_offset(f.updated_at.timestamp(), f.updated_at.offset()).utc().format_rfc3339_nano();
     FrictionIn {
         id: f.id.clone(),
         display_id: super::friction::display_report_id(ctx, &f.id),
@@ -537,9 +537,7 @@ impl Sources for HostSources<'_> {
             .into_iter()
             .map(|r| SessionIn {
                 running: matches!(r.state, SessionState::Running | SessionState::Unknown),
-                mtime: DateTime::parse_from_rfc3339(&r.mtime)
-                    .ok()
-                    .map(|t| t.with_timezone(&Utc)),
+                mtime: r.mtime.parse::<Timestamp>().ok(),
                 harness: r.harness,
                 session_id: r.session_id,
                 path: r.path,
@@ -557,18 +555,18 @@ impl Sources for HostSources<'_> {
         Ok(sessions)
     }
 
-    fn project_dreams(&self, since: DateTime<Utc>) -> anyhow::Result<Vec<DreamIn>> {
+    fn project_dreams(&self, since: Timestamp) -> anyhow::Result<Vec<DreamIn>> {
         let dreams = self
             .ctx
             .store()?
-            .committed_project_dreams_since(&Time(since.fixed_offset()))?;
+            .committed_project_dreams_since(&Time::from_utc(since))?;
         Ok(dreams
             .into_iter()
             .map(|d| DreamIn {
                 id: d.id,
                 project: d.project,
                 finished_at: (!d.finished_at.is_zero())
-                    .then(|| d.finished_at.0.with_timezone(&Utc)),
+                    .then(|| d.finished_at.timestamp()),
                 items: d.items,
                 diary: d.diary.lines().next().unwrap_or_default().to_string(),
             })
@@ -701,7 +699,7 @@ impl Sources for HostSources<'_> {
     /// Commits on any local branch of the repo, keyed by its main checkout,
     /// so worktrees of one repo share one list (and a worktree since
     /// removed still has its branch's commits counted).
-    fn commits(&self, cwd: &str, since: DateTime<Utc>) -> Vec<CommitIn> {
+    fn commits(&self, cwd: &str, since: Timestamp) -> Vec<CommitIn> {
         let Some(top) = self.root_of(cwd).or_else(|| self.repo_of(cwd)) else {
             return Vec::new();
         };
@@ -710,7 +708,7 @@ impl Sources for HostSources<'_> {
         }
         // History git couldn't give (a timeout) lists no commits here.
         let commits: Vec<CommitIn> = source_at(&top)
-            .and_then(|src| src.recent_revisions_since(&since.to_rfc3339(), 200).ok())
+            .and_then(|src| src.recent_revisions_since(&since.to_string(), 200).ok())
             .unwrap_or_default()
             .into_iter()
             .map(|r| CommitIn {
@@ -805,8 +803,8 @@ fn cursor(ctx: &Ctx, target: &Target) -> anyhow::Result<Cursor> {
         dream_agents: store.dream_agents()?,
         last_committed: store
             .last_committed_dream_of(&target.of())?
-            .map(|d| d.started_at.0.with_timezone(&Utc)),
-        now: Utc::now(),
+            .map(|d| d.started_at.timestamp()),
+        now: Timestamp::now(),
         scope,
         floor: read_floor(ctx)?,
         roots,
@@ -926,13 +924,14 @@ fn write_scope(ctx: &Ctx, scope: &[String]) -> anyhow::Result<()> {
         .set_host_state(HOST_KEY_SCOPE, &serde_json::to_string(scope)?)
 }
 
-pub(crate) fn read_floor(ctx: &Ctx) -> anyhow::Result<Option<DateTime<Utc>>> {
+pub(crate) fn read_floor(ctx: &Ctx) -> anyhow::Result<Option<Timestamp>> {
     let Some(v) = ctx.store()?.get_host_state(HOST_KEY_FLOOR)? else {
         return Ok(None);
     };
-    let t = DateTime::parse_from_rfc3339(&v)
+    let t: Timestamp = v
+        .parse()
         .with_context(|| format!("reading the dream floor (host state {HOST_KEY_FLOOR}: {v:?})"))?;
-    Ok(Some(t.with_timezone(&Utc)))
+    Ok(Some(t))
 }
 
 /// What gather and run say when the scope is empty.
@@ -1708,10 +1707,10 @@ pub fn run_run(ctx: &Ctx, args: &RunArgs) -> anyhow::Result<()> {
     // The first run fixes the floor: nothing last written before it is ever
     // evidence, for this dream or a later one.
     if !args.dry_run && read_floor(ctx)?.is_none() {
-        let floor = Utc::now() - gather::DUE_AFTER;
+        let floor = Timestamp::now() - gather::DUE_AFTER;
         store.set_host_state(
             HOST_KEY_FLOOR,
-            &floor.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            &floor.strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
         )?;
     }
 

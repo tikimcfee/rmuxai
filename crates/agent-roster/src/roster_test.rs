@@ -12,7 +12,7 @@ fn paths(f: &dyn Fn(&str) -> bool) -> Checks<'_> {
     Checks {
         on_path: f,
         usage: None,
-        now: chrono::Utc::now(),
+        now: jiff::Timestamp::now(),
     }
 }
 
@@ -533,9 +533,9 @@ fn pick_spawns_at_the_entrys_effort() {
 }
 
 /// A usage snapshot captured `age` before now, as llm-exp writes one.
-fn usage(now: chrono::DateTime<chrono::Utc>, age: chrono::TimeDelta) -> agent_wire::LlmUsage {
-    let at = (now - age).to_rfc3339();
-    let reset = (now + chrono::TimeDelta::hours(30)).to_rfc3339();
+fn usage(now: jiff::Timestamp, age: jiff::SignedDuration) -> agent_wire::LlmUsage {
+    let at = (now - age).to_string();
+    let reset = (now + jiff::SignedDuration::from_hours(30)).to_string();
     let json = format!(
         r#"{{"captured_at": "{at}",
             "claude": {{"plan": "max",
@@ -556,10 +556,13 @@ fn plan_limits() {
     set(&v.store, "claude/claude-opus-5-5", "edit", "slow", "high");
     set(&v.store, "agy/gemini", "edit", "fast", "low");
     set(&v.store, "sh/x", "review", "", "");
-    let now = chrono::Utc::now();
-    let reset = limits::when(&(now + chrono::TimeDelta::hours(30)).to_rfc3339(), now);
+    let now = jiff::Timestamp::now();
+    let reset = limits::when(
+        &(now + jiff::SignedDuration::from_hours(30)).to_string(),
+        now,
+    );
     let all = |_: &str| true;
-    let u = usage(now, chrono::TimeDelta::minutes(2));
+    let u = usage(now, jiff::SignedDuration::from_mins(2));
     let checks = Checks {
         on_path: &all,
         usage: Some(&u),
@@ -619,7 +622,7 @@ fn plan_limits() {
     assert_eq!(back, h);
 
     // A stale snapshot, or a provider that failed in it, says nothing.
-    let stale = usage(now, chrono::TimeDelta::minutes(11));
+    let stale = usage(now, jiff::SignedDuration::from_mins(11));
     let h = host_view_with(
         &v.store,
         "here",
@@ -636,7 +639,7 @@ fn plan_limits() {
             .iter()
             .all(|e| e.limits == "limits not known" && e.available)
     );
-    let mut failed = usage(now, chrono::TimeDelta::minutes(1));
+    let mut failed = usage(now, jiff::SignedDuration::from_mins(1));
     failed
         .errors
         .insert("claude".into(), "token rejected".into());

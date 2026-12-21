@@ -1219,8 +1219,12 @@ fn crawl_project(
         let due = rebuild
             || p.cochange_commit.is_empty()
             || read("history", src.revisions_between(&p.cochange_commit, &head))? >= 100
-            || chrono::DateTime::parse_from_rfc3339(&p.cochange_at)
-                .map(|t| chrono::Utc::now().signed_duration_since(t) > chrono::Duration::days(7))
+            || p.cochange_at
+                .parse::<jiff::Timestamp>()
+                .map(|t| {
+                    jiff::Timestamp::now().duration_since(t)
+                        > jiff::SignedDuration::from_hours(7 * 24)
+                })
                 .unwrap_or(true);
         // Read first: the old edges go only once the history is in hand. A
         // partial clone may not hold old history (a treeless one), and reads

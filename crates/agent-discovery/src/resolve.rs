@@ -4,7 +4,7 @@ use std::time::Duration;
 use agent_base::gostd::filepath;
 use agent_base::types::{END_CLOSED, END_FINISHED, END_GONE, END_PARENT, END_REPLACED, EndReason};
 use agent_transcript::session_id_from_path;
-use chrono::{DateTime, TimeDelta, Utc};
+use jiff::{SignedDuration, Timestamp};
 
 use crate::dirs::HARNESS_CLAUDE;
 use crate::sessions::{Liveness, Session, SubState, Workgroup, sort_sessions, stub_at};
@@ -72,12 +72,12 @@ pub struct Agent {
     pub host: String,
     pub backend: String,
     pub live: bool, // it has a record (not cleaned up)
-    pub created_at: Option<DateTime<Utc>>,
-    pub ended_at: Option<DateTime<Utc>>,
+    pub created_at: Option<Timestamp>,
+    pub ended_at: Option<Timestamp>,
     pub status: String,
     pub end_reason: String,
     pub event: String,
-    pub status_at: Option<DateTime<Utc>>,
+    pub status_at: Option<Timestamp>,
     pub session_id: String,
     pub transcript: String,
     pub history: Vec<String>,
@@ -93,7 +93,7 @@ pub struct Live {
     /// Maps a session id to its last report from the global hook (`agent hook`),
     /// which hears every Claude Code session on the host.
     pub reports: HashMap<String, Report>,
-    pub now: Option<DateTime<Utc>>,
+    pub now: Option<Timestamp>,
 }
 
 /// A session's last report from the global hook.
@@ -101,7 +101,7 @@ pub struct Live {
 pub struct Report {
     pub status: String,
     pub end_reason: String,
-    pub at: Option<DateTime<Utc>>,
+    pub at: Option<Timestamp>,
 }
 
 /// Joins `sessions` to the workgroup `agents` whose transcripts they are, adds
@@ -197,7 +197,7 @@ pub(crate) fn join(mut sessions: Vec<Session>, mut agents: Vec<Agent>) -> Joined
 
 impl Joined {
     pub(crate) fn status(&self, sessions: &mut [Session], live: &Live) {
-        let now = live.now.unwrap_or_else(Utc::now);
+        let now = live.now.unwrap_or_else(Timestamp::now);
         let mut by_id: HashMap<String, usize> = HashMap::new();
         let mut done = vec![false; sessions.len()];
         for (i, s) in sessions.iter_mut().enumerate() {
@@ -287,10 +287,7 @@ pub(crate) fn canonical(path: &str) -> String {
     filepath::eval_symlinks(path).unwrap_or_else(|_| filepath::clean(path))
 }
 
-fn owners<F: Fn(&str) -> Option<DateTime<Utc>>>(
-    agents: &[Agent],
-    mtime: F,
-) -> HashMap<String, usize> {
+fn owners<F: Fn(&str) -> Option<Timestamp>>(agents: &[Agent], mtime: F) -> HashMap<String, usize> {
     let mut owner: HashMap<String, usize> = HashMap::new();
     let mut runs: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, a) in agents.iter().enumerate() {
@@ -339,7 +336,7 @@ fn reported(a: &Agent) -> String {
     first_non_empty(&[&a.status, STATUS_UNKNOWN])
 }
 
-fn owned_status(s: &mut Session, a: &Agent, live: &Live, now: DateTime<Utc>) {
+fn owned_status(s: &mut Session, a: &Agent, live: &Live, now: Timestamp) {
     let current = canonical(&a.transcript) == canonical(&s.path);
     if !a.live && current {
         ended(s, &END_CLOSED, s.mtime);
@@ -392,13 +389,13 @@ fn owned_status(s: &mut Session, a: &Agent, live: &Live, now: DateTime<Utc>) {
     }
 }
 
-fn ended(s: &mut Session, reason: &EndReason, at: Option<DateTime<Utc>>) {
+fn ended(s: &mut Session, reason: &EndReason, at: Option<Timestamp>) {
     s.status = STATUS_ENDED.to_string();
     s.end_reason = reason.as_str().to_string();
     s.status_at = at;
 }
 
-fn local_status(s: &mut Session, live: &Live, now: DateTime<Utc>) {
+fn local_status(s: &mut Session, live: &Live, now: Timestamp) {
     s.status_at = s.mtime;
     if s.harness == HARNESS_CLAUDE {
         let Some(ref claude_map) = live.claude else {
@@ -424,7 +421,7 @@ fn local_status(s: &mut Session, live: &Live, now: DateTime<Utc>) {
     }
 }
 
-fn subagent_status(s: &mut Session, parent_status: Option<&str>, live: &Live, now: DateTime<Utc>) {
+fn subagent_status(s: &mut Session, parent_status: Option<&str>, live: &Live, now: Timestamp) {
     s.status_at = s.mtime;
     let r = live.reports.get(&s.session_id);
     if s.state == SubState::Finished
@@ -447,7 +444,7 @@ fn subagent_status(s: &mut Session, parent_status: Option<&str>, live: &Live, no
     }
 }
 
-fn recent(s: &mut Session, now: DateTime<Utc>) {
+fn recent(s: &mut Session, now: Timestamp) {
     if within_duration(now, s.mtime, RECENT_WINDOW) {
         s.status = STATUS_UNKNOWN.to_string();
     } else {
@@ -455,12 +452,12 @@ fn recent(s: &mut Session, now: DateTime<Utc>) {
     }
 }
 
-fn within_duration(now: DateTime<Utc>, then: Option<DateTime<Utc>>, window: Duration) -> bool {
+fn within_duration(now: Timestamp, then: Option<Timestamp>, window: Duration) -> bool {
     let Some(then) = then else {
         return false;
     };
-    let delta = TimeDelta::from_std(window).unwrap_or(TimeDelta::MAX);
-    now.signed_duration_since(then) < delta
+    let delta = SignedDuration::try_from(window).unwrap_or(SignedDuration::MAX);
+    now.duration_since(then) < delta
 }
 
 fn first_non_empty(values: &[&str]) -> String {

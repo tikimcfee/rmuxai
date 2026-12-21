@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::{DateTime, TimeZone, Utc};
+use jiff::Timestamp;
 use serde::Deserialize;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -51,8 +51,8 @@ pub struct Entry {
     pub name: String,
     /// `"derived"`, `"user"`, `"peer"`, ...
     pub name_source: String,
-    pub started_at: Option<DateTime<Utc>>,
-    pub updated_at: Option<DateTime<Utc>>,
+    pub started_at: Option<Timestamp>,
+    pub updated_at: Option<Timestamp>,
     /// The process's start time as the OS gives it (Linux: the `starttime`
     /// field of `/proc/<pid>/stat`; macOS: `ps -o lstart=` in UTC), which
     /// [`crate::proof`] compares with the running process's.
@@ -309,11 +309,11 @@ pub fn parse_entry(data: &[u8]) -> Result<Entry> {
     })
 }
 
-fn millis(ms: i64) -> Option<DateTime<Utc>> {
+fn millis(ms: i64) -> Option<Timestamp> {
     if ms <= 0 {
         None
     } else {
-        Utc.timestamp_millis_opt(ms).single()
+        Timestamp::from_millisecond(ms).ok()
     }
 }
 
@@ -330,7 +330,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::proof::{Host, Verdict, proof, stat_start_time};
     use crate::running::{Proven, Snapshot, Tree, read};
-    use chrono::Duration;
+    use jiff::SignedDuration;
     use std::collections::HashMap;
 
     // A registry file in the shape Claude Code 2.1.316 writes on Linux (values
@@ -360,7 +360,7 @@ pub(crate) mod tests {
         assert_eq!(e.tmux_hint, "agent-x:@9241.%9241");
         assert_eq!(
             e.updated_at,
-            Utc.timestamp_millis_opt(1793464592054).single()
+            Timestamp::from_millisecond(1793464592054).ok()
         );
     }
 
@@ -599,7 +599,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_sessions_prefers_the_later_update() {
-        let at = Utc.timestamp_opt(1000, 0).single().unwrap();
+        let at = Timestamp::from_second(1000).unwrap();
         let s = Snapshot {
             entries: vec![
                 Proven {
@@ -616,7 +616,7 @@ pub(crate) mod tests {
                     entry: Entry {
                         pid: 2,
                         session_id: "a".into(),
-                        updated_at: Some(at + Duration::minutes(1)),
+                        updated_at: Some(at + SignedDuration::from_mins(1)),
                         ..Default::default()
                     },
                     verdict: Verdict::Live,
@@ -679,7 +679,7 @@ pub(crate) mod tests {
                         pid: 104,
                         session_id: "nested".into(),
                         tmux_hint: "agent-x:@1.%1".into(),
-                        updated_at: Utc.timestamp_opt(2000, 0).single(),
+                        updated_at: Timestamp::from_second(2000).ok(),
                         ..Default::default()
                     },
                     verdict: Verdict::Live,
@@ -689,7 +689,7 @@ pub(crate) mod tests {
                         pid: 102,
                         session_id: "agent".into(),
                         tmux_hint: "agent-x:@1.%1".into(),
-                        updated_at: Utc.timestamp_opt(1000, 0).single(),
+                        updated_at: Timestamp::from_second(1000).ok(),
                         ..Default::default()
                     },
                     verdict: Verdict::Live,

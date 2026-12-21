@@ -1,5 +1,6 @@
 use agent_base::gostd::filepath;
-use chrono::{TimeZone, Utc};
+use jiff::civil::date;
+use jiff::tz::Offset;
 
 use crate::{
     HARNESS_AGY, HARNESS_CLAUDE, HARNESS_KIMI, ParentSession, STATUS_ENDED, Session, r#continue,
@@ -18,8 +19,14 @@ fn test_continue() {
     ] {
         std::fs::create_dir_all(&d).unwrap();
     }
-    let at = |min: u32| Some(Utc.with_ymd_and_hms(2026, 11, 8, 12, min, 0).unwrap());
-    let sess = |id: &str, harness: &str, cwd: &str, min: u32| Session {
+    let at = |min: i8| {
+        Some(
+            Offset::UTC
+                .to_timestamp(date(2026, 11, 8).at(12, min, 0, 0))
+                .unwrap(),
+        )
+    };
+    let sess = |id: &str, harness: &str, cwd: &str, min: i8| Session {
         session_id: id.to_string(),
         harness: harness.to_string(),
         path: format!("/t/{id}.jsonl"),

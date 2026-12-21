@@ -1,7 +1,7 @@
 //! Zero-I/O fleet wire contract shared across `agent-bus`, `agent-manage`,
 //! `agent-manager-core`, `agent-fleet`, and display clients.
 //!
-//! Strictly `serde` + `serde_json` + `chrono` only (zero Zenoh, Tokio, SQLite,
+//! Strictly `serde` + `serde_json` + `jiff` only (zero Zenoh, Tokio, SQLite,
 //! or TLS), mirroring `g3d-wire`.
 
 pub mod actions;

@@ -5,7 +5,9 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use agent_base::gostd::filepath;
-use chrono::{DateTime, TimeDelta, TimeZone, Utc};
+use jiff::civil::date;
+use jiff::tz::Offset;
+use jiff::{SignedDuration, Timestamp};
 
 use crate::claude::{
     CLAUDE_HEAD, CLAUDE_TAIL, CLAUDE_TAIL_CHUNK, CLAUDE_TITLE_SLACK, ReaderAt, each_line_backward,
@@ -29,11 +31,11 @@ pub(crate) fn write(path: &str, content: &str) {
     std::fs::write(path, content).unwrap();
 }
 
-pub(crate) fn touch(path: &str, at: DateTime<Utc>) {
+pub(crate) fn touch(path: &str, at: Timestamp) {
     let c_path = CString::new(path).unwrap();
     let ts = libc::timespec {
-        tv_sec: at.timestamp(),
-        tv_nsec: i64::from(at.timestamp_subsec_nanos()),
+        tv_sec: at.as_second(),
+        tv_nsec: i64::from(at.subsec_nanosecond()),
     };
     let times = [ts, ts];
     // SAFETY: `c_path` is a valid NUL-terminated path and `times` is a 2-element timespec array.
@@ -828,7 +830,7 @@ fn test_resolve_local() {
     let projects = claude_fixture(home);
     let (brain, lock) = agy_fixture(home);
     let _held = hold_lock(&lock);
-    let now = Utc::now();
+    let now = Timestamp::now();
     let k = filepath::join(&[home, ".kimi-code", "sessions", "wd_a_1"]);
     write(
         &filepath::join(&[&k, "session_fresh", "agents", "main", "wire.jsonl"]),
@@ -836,7 +838,7 @@ fn test_resolve_local() {
     );
     let stale_wire = filepath::join(&[&k, "session_stale", "agents", "main", "wire.jsonl"]);
     write(&stale_wire, &lines(&[r#"{"type":"turn.prompt"}"#]));
-    touch(&stale_wire, now - TimeDelta::hours(1));
+    touch(&stale_wire, now - SignedDuration::from_hours(1));
 
     let dirs = [
         Dir {
@@ -923,12 +925,12 @@ fn test_resolve_workgroup() {
     let old = filepath::join(&[&projects, "-other", "s-ai.jsonl"]);
     let current = filepath::join(&[&projects, "-slug-not-the-project", "s-main.jsonl"]);
     let top = filepath::join(&[&projects, "s-top.jsonl"]);
-    let now = Utc.timestamp_opt(1_790_000_000, 0).unwrap();
-    touch(&old, now - TimeDelta::hours(2));
-    touch(&top, now - TimeDelta::minutes(30));
+    let now = Timestamp::from_second(1_790_000_000).unwrap();
+    touch(&old, now - SignedDuration::from_hours(2));
+    touch(&top, now - SignedDuration::from_mins(30));
     touch(&current, now);
     touch(&outside, now);
-    let ended = now - TimeDelta::minutes(10);
+    let ended = now - SignedDuration::from_mins(10);
 
     let agents = vec![
         Agent {
@@ -936,7 +938,7 @@ fn test_resolve_workgroup() {
             store: store.clone(),
             host: "box".to_string(),
             backend: "claude".to_string(),
-            created_at: Some(now - TimeDelta::hours(3)),
+            created_at: Some(now - SignedDuration::from_hours(3)),
             ended_at: Some(ended),
             status: "idle".to_string(),
             transcript: top.clone(),
@@ -949,9 +951,9 @@ fn test_resolve_workgroup() {
             host: "box".to_string(),
             backend: "claude".to_string(),
             live: true,
-            created_at: Some(now - TimeDelta::hours(1)),
+            created_at: Some(now - SignedDuration::from_hours(1)),
             status: "waiting".to_string(),
-            status_at: Some(now - TimeDelta::minutes(1)),
+            status_at: Some(now - SignedDuration::from_mins(1)),
             session_id: "s-main".to_string(),
             transcript: current.clone(),
             history: vec![old, top, current],
@@ -1010,7 +1012,7 @@ fn test_resolve_workgroup() {
         })
     );
     assert_eq!(m.status, "waiting");
-    assert_eq!(m.status_at, Some(now - TimeDelta::minutes(1)));
+    assert_eq!(m.status_at, Some(now - SignedDuration::from_mins(1)));
 
     let x2 = &got["agent-x2"];
     assert_eq!(x2.workgroup.as_ref().unwrap().name, "lead");
@@ -1100,7 +1102,7 @@ fn test_reconcile_native() {
 fn test_resolve_native_rule() {
     let tmp = temp_dir();
     let projects = claude_fixture(tmp.path().to_str().unwrap());
-    let now = Utc::now();
+    let now = Timestamp::now();
     let current = filepath::join(&[&projects, "-slug-not-the-project", "s-main.jsonl"]);
     let mut agent = Agent {
         name: "lead".to_string(),
@@ -1108,10 +1110,10 @@ fn test_resolve_native_rule() {
         host: "box".to_string(),
         backend: "claude".to_string(),
         live: true,
-        created_at: Some(now - TimeDelta::hours(1)),
+        created_at: Some(now - SignedDuration::from_hours(1)),
         status: "idle".to_string(),
         event: "denied".to_string(),
-        status_at: Some(now - TimeDelta::seconds(1)),
+        status_at: Some(now - SignedDuration::from_secs(1)),
         session_id: "s-main".to_string(),
         transcript: current,
         ..Agent::default()
@@ -1135,7 +1137,7 @@ fn test_resolve_native_rule() {
         got["s-main"].status.clone()
     };
     assert_eq!(check_status(&agent, "waiting"), "idle");
-    agent.status_at = Some(now - TimeDelta::minutes(1));
+    agent.status_at = Some(now - SignedDuration::from_mins(1));
     assert_eq!(check_status(&agent, "waiting"), "waiting");
     assert_eq!(check_status(&agent, "unknown"), "idle");
 }
@@ -1144,7 +1146,7 @@ fn test_resolve_native_rule() {
 fn test_resolve_history_outside_dirs() {
     let tmp = temp_dir();
     let home = tmp.path().to_str().unwrap();
-    let now = Utc::now();
+    let now = Timestamp::now();
     let old = filepath::join(&[home, "elsewhere", "-x", "s-old.jsonl"]);
     write(
         &old,
@@ -1152,7 +1154,7 @@ fn test_resolve_history_outside_dirs() {
             r#"{"type":"user","sessionId":"s-old","cwd":"/home/user/x","message":{"role":"user","content":"x"}}"#,
         ]),
     );
-    touch(&old, now - TimeDelta::hours(2));
+    touch(&old, now - SignedDuration::from_hours(2));
     let agents = vec![
         Agent {
             name: "lead".to_string(),
@@ -1160,8 +1162,8 @@ fn test_resolve_history_outside_dirs() {
             store: "/s".to_string(),
             host: "box".to_string(),
             backend: "claude".to_string(),
-            created_at: Some(now - TimeDelta::hours(3)),
-            ended_at: Some(now - TimeDelta::minutes(90)),
+            created_at: Some(now - SignedDuration::from_hours(3)),
+            ended_at: Some(now - SignedDuration::from_mins(90)),
             history: vec![old.clone()],
             ..Agent::default()
         },
@@ -1172,7 +1174,7 @@ fn test_resolve_history_outside_dirs() {
             host: "box".to_string(),
             backend: "claude".to_string(),
             live: true,
-            created_at: Some(now - TimeDelta::hours(1)),
+            created_at: Some(now - SignedDuration::from_hours(1)),
             history: vec![old],
             ..Agent::default()
         },
@@ -1200,7 +1202,7 @@ fn test_resolve_symlinks() {
     let store_link = filepath::join(&[home, "store-link"]);
     std::os::unix::fs::symlink(home, &store_link).unwrap();
 
-    let now = Utc::now();
+    let now = Timestamp::now();
     let current = filepath::join(&[&real, "-slug-not-the-project", "s-main.jsonl"]);
     let agents = vec![
         Agent {
@@ -1248,7 +1250,7 @@ fn test_resolve_symlinks() {
 
 #[test]
 fn test_resolve_nested_subagents() {
-    let now = Utc::now();
+    let now = Timestamp::now();
     let sessions = vec![
         Session {
             session_id: "c".to_string(),
@@ -1311,14 +1313,14 @@ fn test_resolve_nested_subagents() {
 fn test_resolve_adopted_session_joins_by_id() {
     let tmp = temp_dir();
     let projects = claude_fixture(tmp.path().to_str().unwrap());
-    let now = Utc::now();
+    let now = Timestamp::now();
     let agent = Agent {
         name: "lead".to_string(),
         store: "/s".to_string(),
         host: "box".to_string(),
         backend: "claude".to_string(),
         live: true,
-        created_at: Some(now - TimeDelta::hours(1)),
+        created_at: Some(now - SignedDuration::from_hours(1)),
         status: "idle".to_string(),
         event: "adopted".to_string(),
         status_at: Some(now),
@@ -1349,7 +1351,7 @@ fn test_resolve_adopted_session_joins_by_id() {
 fn test_resolve_hook_reports() {
     let tmp = temp_dir();
     let projects = claude_fixture(tmp.path().to_str().unwrap());
-    let now = Utc::now();
+    let now = Timestamp::now();
     let mut reports = HashMap::new();
     reports.insert(
         "s-main".to_string(),
@@ -1508,7 +1510,10 @@ fn test_session_json_format() {
         path: "/p/s1.jsonl".to_string(),
         size: 123,
         mtime: Some(
-            Utc.with_ymd_and_hms(2026, 11, 8, 12, 20, 0).unwrap() + TimeDelta::milliseconds(500),
+            Offset::UTC
+                .to_timestamp(date(2026, 11, 8).at(12, 20, 0, 0))
+                .unwrap()
+                + SignedDuration::from_millis(500),
         ),
         cwd: "/p".to_string(),
         project: "p".to_string(),

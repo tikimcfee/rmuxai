@@ -238,7 +238,8 @@ pub(crate) fn plural(n: usize, noun: &str) -> String {
 pub(crate) fn to_coalesced(msgs: &[Message], now: &Time) -> Vec<CoalescedMessage> {
     msgs.iter()
         .map(|m| {
-            let age_secs = (now.0.timestamp() - m.created_at.0.timestamp()).max(0);
+            let age_secs =
+                (now.timestamp().as_second() - m.created_at.timestamp().as_second()).max(0);
             CoalescedMessage {
                 id: m.id,
                 sender: m.sender_id.clone(),

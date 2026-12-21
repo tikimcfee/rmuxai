@@ -1134,7 +1134,9 @@ fn rates(stats: &mut Stats, t0: Instant, sh: &Shared) {
     } else {
         0.0
     };
-    stats.updated = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    stats.updated = jiff::Timestamp::now()
+        .strftime("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
 }
 
 /// One outcome into the store and the stats.

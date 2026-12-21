@@ -12,7 +12,7 @@ use std::path::Path;
 
 use agent_bus::{TaskOutcome, TaskState};
 use agent_store::{DREAM_KIND_GLOBAL, Dream};
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 
 use agent_dream::gather::{self, Gathered};
 
@@ -148,7 +148,7 @@ pub(crate) fn format(ctx: &Ctx, d: &Dream, g: &Gathered, projects: &[String]) ->
 
     // Sessions older than the dream's window.
     if let Ok(rows) = super::manage::all_rows(ctx) {
-        let since = g.since.unwrap_or_else(Utc::now);
+        let since = g.since.unwrap_or_else(Timestamp::now);
         // As gather takes evidence: tracked, no dream's own, in scope (or a
         // scope root itself, for the global dream).
         let dream_agents = ctx
@@ -181,9 +181,7 @@ pub(crate) fn format(ctx: &Ctx, d: &Dream, g: &Gathered, projects: &[String]) ->
                         .any(|root| root.trim_end_matches('/') == r.cwd.trim_end_matches('/'))
             })
             .filter_map(|r| {
-                let at = DateTime::parse_from_rfc3339(&r.mtime)
-                    .ok()?
-                    .with_timezone(&Utc);
+                let at: Timestamp = r.mtime.parse().ok()?;
                 if at >= since {
                     return None;
                 }
