@@ -60,7 +60,9 @@ From permissive (MIT / Apache-2.0) session managers in the space (`herdr`,
   workers sharing a repository without separate worktrees.
 
 *(License note: several TUI session managers in the ecosystem use AGPL, GPL,
-BSL, or ELv2—only permissive MIT/Apache designs are suitable for code porting.)*
+BSL, or ELv2. This repository is AGPL-3.0-or-later: code can be ported from
+permissive (MIT/Apache) projects and from ones under a licence the AGPL-3.0 can
+take in; BSL, ELv2 and GPL-2.0-only code cannot.)*
 
 ### Protocol fit
 

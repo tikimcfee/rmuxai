@@ -43,6 +43,12 @@ The bus between machines needs one more program, `agent-busd` (the server
 build` and `make install` build and install both. Everything on one machine
 works without the bus.
 
+A binary built here names no path into the machine that built it: every release
+build (`make build`, `build-tools`, `macos`, `arm64`) remaps the home
+directory, cargo's home and the checkout out of it, then reads each binary back
+and stops before copying one that still names where a source file sat on that
+machine (the `Makefile` says how; `make read-back` checks any file).
+
 All data lives next to the binary, in `.rmuxai/` (the database, promoted
 scripts, practice snapshots, logs, per-agent files, bus keys). Here that's
 `~/.local/bin/.rmuxai/`, with `agent-busd` beside `agent`. Each copy of the
@@ -405,3 +411,21 @@ add` found a similar entry (`agent run` exits with its script's exit code).
 Known gaps are listed in [`docs/CLI-REFERENCE.md`](docs/CLI-REFERENCE.md) ("Warts"); open requests are in
 `agent friction list`. If the tool gets in your way, `agent friction add
 "..."`. Duplicate reports are closed with `agent friction resolve ID --dup OTHER_ID`.
+
+## Licence
+
+Copyright (C) 2026 tikimcfee.
+
+This program is free software: you can redistribute it and modify it under the terms of the GNU
+Affero General Public License as published by the Free Software Foundation, either version 3 of
+the License, or (at your option) any later version. It comes with no warranty. `LICENSE` is the
+full text. Everything before the commit that added `LICENSE` declared the MIT licence in
+`Cargo.toml`, and stays under it.
+
+In plain words (a summary; the licence text is what binds): make what you want from it, and what
+you make from it stays open. Pass a build on, or run a changed version for other people over a
+network, and they are owed your source under these same terms. No closed binaries. The licence
+does not reach what you make by using it (what your agents write).
+
+Code from other projects keeps its own licence. The crates under `vendor/` are Zenoh's, patched
+(`vendor/README.md`), and remain under theirs (EPL-2.0 OR Apache-2.0).

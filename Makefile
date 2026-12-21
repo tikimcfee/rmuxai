@@ -1,4 +1,4 @@
-.PHONY: all build build-tools test test-vendor install install-tools macos arm64 clean lint fmt lint-embed test-embed wt-start wt-clean push-scan disk-sweep test-scripts
+.PHONY: all build build-tools release-env read-back test-read-back test test-vendor install install-tools macos arm64 clean lint fmt lint-embed test-embed wt-start wt-clean push-scan disk-sweep test-scripts
 
 # `agent` (the CLI) and `agent-busd` (the Zenoh bus server it starts) live in one Cargo
 # workspace at the repository root (`crates/`).
@@ -19,18 +19,92 @@ empty :=
 space := $(empty) $(empty)
 AGENT_FEATURE_FLAGS = $(if $(AGENT_FEATURES),--features $(subst $(space),$(comma),$(addprefix agent/,$(subst $(comma),$(space),$(AGENT_FEATURES)))))
 
+# A release binary names no path into the machine that built it. The panic locations of
+# registry and git dependencies are absolute paths, so one installed `agent` held the build
+# user's home directory 1143 times and one `agent-busd` 803 (measured 2026-12-21; none of them
+# a path this code reads, all of them where a dependency's source file was). Every release
+# build here (build, build-tools, macos, arm64) remaps the home directory, cargo's home, this
+# checkout and the target directory with --remap-path-prefix, and the toolchain's own sources
+# to the name its prebuilt standard library already gives them (/rustc/<commit hash>; the
+# release, for a toolchain built without one). The flags go in as a --config: cargo joins
+# `target.*.rustflags` with a host's own (a `build.rustflags` beside one is dropped whole),
+# while RUSTFLAGS in the environment would replace them, so it is unset for these builds
+# (release-env says so when it was set). Debug and test builds are left alone.
+#
+# Then each binary is read back, and the target stops before copying one it cannot read or one
+# that still names where a source file sits on this machine: cargo's registry/ and git/, this
+# checkout's crates/ and vendor/, the target directory, the toolchain's library/. It looks for
+# those and not for the bare home directory, because a short one is in every binary: built as
+# root, `agent` holds "/root" in its own `cli/root.rs` (five lines of it, measured 2026-12-21).
+#
+# rustc is the one on PATH, as cargo finds it. These are read when a release target runs, not
+# when the Makefile is parsed.
+CARGO_HOME_DIR := $(or $(CARGO_HOME),$(HOME)/.cargo)
+RUST_SRC = $(wildcard $(shell rustc --print sysroot 2>/dev/null)/lib/rustlib/src/rust)
+RUST_ID = $(shell rustc -vV 2>/dev/null | sed -n -e 's/^commit-hash: //p' -e 's/^release: //p' | grep -v '^unknown$$' | head -1)
+# rustc applies the last prefix that matches, so the widest path comes first.
+REMAP_FLAGS = "--remap-path-prefix=$(HOME)=~", "--remap-path-prefix=$(CARGO_HOME_DIR)=~/.cargo", $(if $(and $(RUST_SRC),$(RUST_ID)),"--remap-path-prefix=$(RUST_SRC)=/rustc/$(RUST_ID)"$(comma) )"--remap-path-prefix=$(CARGO_TARGET_DIR)=target", "--remap-path-prefix=$(CURDIR)=."
+RELEASE_CARGO = env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS $(CARGO)
+RELEASE_CONFIG = --config 'target."cfg(all())".rustflags=[$(REMAP_FLAGS)]'
+MACHINE_PATHS = -e '$(CARGO_HOME_DIR)/registry/' -e '$(CARGO_HOME_DIR)/git/' -e '$(CURDIR)/crates/' -e '$(CURDIR)/vendor/' $(if $(filter /%,$(CARGO_TARGET_DIR)),-e '$(CARGO_TARGET_DIR)/') $(if $(RUST_SRC),-e '$(RUST_SRC)/library/')
+# $(call no-machine-paths,DIR,NAMES): stop unless each DIR/NAME is readable and names none of them.
+define no-machine-paths
+	@for bin in $(2); do \
+	  [ -r $(1)/$$bin ] || { echo "rmuxai: cannot read $(1)/$$bin to check it" >&2; exit 1; }; \
+	  if LC_ALL=C grep -a -q -F $(MACHINE_PATHS) $(1)/$$bin; then \
+	    echo "rmuxai: $(1)/$$bin names where a source file sits on this machine: not copied. It names:" >&2; \
+	    LC_ALL=C grep -a -o -F $(MACHINE_PATHS) $(1)/$$bin | sort -u | head -6 >&2; exit 1; \
+	  fi; \
+	done
+endef
+
 all: build
 
-build:
+# Every release build depends on this. With no home directory there is nothing to remap; without
+# rustc the toolchain's sources cannot be named, and a toolchain that keeps them outside the home
+# directory (Homebrew's) would go into the binary unremapped and unchecked.
+release-env:
+	@[ -n "$(filter-out /,$(HOME))" ] || { echo "rmuxai: HOME is unset or /, so a release build has no home directory to keep out of its binaries" >&2; exit 1; }
+	@[ -n "$(RUST_ID)" ] || { echo "rmuxai: cannot run rustc (it has to be on PATH), so a release build cannot name its toolchain's sources" >&2; exit 1; }
+	@[ -z "$$RUSTFLAGS$$CARGO_ENCODED_RUSTFLAGS" ] || echo "rmuxai: RUSTFLAGS is set in the environment and is not applied to a release build (the Makefile says why)" >&2
+
+# make read-back DIR=<dir> NAMES="<file> ...": the same check on any files. install runs it on
+# $(BUILD_DIR), which may hold an older build; test-read-back proves it can fail.
+read-back:
+	@[ -n "$(DIR)" ] && [ -n "$(NAMES)" ] || { echo 'usage: make read-back DIR=<dir> NAMES="<file> ..."' >&2; exit 2; }
+	$(call no-machine-paths,$(DIR),$(NAMES))
+
+# A file holding one source path of each kind is refused; the same paths remapped pass.
+READ_BACK_CASES = registry git crates vendor $(if $(filter /%,$(CARGO_TARGET_DIR)),target) $(if $(RUST_SRC),toolchain)
+test-read-back:
+	@d=$$(mktemp -d) || exit 1; \
+	printf '%s\n' '~/.cargo/registry/src/x/lib.rs' './crates/agent/src/main.rs' 'target/release/build/x/out/gen.rs' '/rustc/0000/library/core/src/lib.rs' > "$$d/clean"; \
+	printf '%s\n' '$(CARGO_HOME_DIR)/registry/src/x/lib.rs' > "$$d/registry"; \
+	printf '%s\n' '$(CARGO_HOME_DIR)/git/checkouts/x/lib.rs' > "$$d/git"; \
+	printf '%s\n' '$(CURDIR)/crates/agent/src/main.rs' > "$$d/crates"; \
+	printf '%s\n' '$(CURDIR)/vendor/zenoh/src/lib.rs' > "$$d/vendor"; \
+	printf '%s\n' '$(CARGO_TARGET_DIR)/release/build/x/out/gen.rs' > "$$d/target"; \
+	printf '%s\n' '$(RUST_SRC)/library/core/src/lib.rs' > "$$d/toolchain"; \
+	rc=0; \
+	$(MAKE) --no-print-directory read-back DIR="$$d" NAMES=clean || { echo "test-read-back: a file with only remapped paths was refused" >&2; rc=1; }; \
+	for f in $(READ_BACK_CASES); do \
+	  if $(MAKE) --no-print-directory read-back DIR="$$d" NAMES=$$f 2>/dev/null; then echo "test-read-back: $$f was not refused" >&2; rc=1; fi; \
+	done; \
+	for f in clean registry git crates vendor target toolchain; do rm -f "$$d/$$f"; done; rmdir "$$d"; \
+	[ $$rc -eq 0 ] && echo "test-read-back: ok (1 remapped file passed; $(words $(READ_BACK_CASES)) refused: $(strip $(READ_BACK_CASES)))" || exit 1
+
+build: release-env
 	@mkdir -p $(BUILD_DIR)
-	$(CARGO) build --release -p agent -p agent-busd $(AGENT_FEATURE_FLAGS)
+	$(RELEASE_CARGO) build --release -p agent -p agent-busd $(AGENT_FEATURE_FLAGS) $(RELEASE_CONFIG)
+	$(call no-machine-paths,$(CARGO_TARGET_DIR)/release,agent agent-busd)
 	cp $(CARGO_TARGET_DIR)/release/agent $(BUILD_DIR)/agent
 	cp $(CARGO_TARGET_DIR)/release/agent-busd $(BUILD_DIR)/agent-busd
 	@echo "Built $(BUILD_DIR)/agent and $(BUILD_DIR)/agent-busd"
 
-build-tools:
+build-tools: release-env
 	@mkdir -p $(BUILD_DIR)
-	$(CARGO) build --release -p push-scan -p disk-sweep -p fleet-deploy
+	$(RELEASE_CARGO) build --release -p push-scan -p disk-sweep -p fleet-deploy $(RELEASE_CONFIG)
+	$(call no-machine-paths,$(CARGO_TARGET_DIR)/release,push-scan disk-sweep fleet-deploy)
 	cp $(CARGO_TARGET_DIR)/release/push-scan $(BUILD_DIR)/push-scan
 	cp $(CARGO_TARGET_DIR)/release/disk-sweep $(BUILD_DIR)/disk-sweep
 	cp $(CARGO_TARGET_DIR)/release/fleet-deploy $(BUILD_DIR)/fleet-deploy
@@ -81,6 +155,7 @@ BINDIR ?= $(patsubst %/,%,$(or $(dir $(realpath $(shell command -v agent 2>/dev/
 install:
 	@[ "$$(uname)" != Darwin ] || { [ -x $(BUILD_DIR)/agent ] && [ -x $(BUILD_DIR)/agent-busd ]; } || { echo "on a Mac, run make macos first: it builds and signs $(BUILD_DIR)/agent and $(BUILD_DIR)/agent-busd"; exit 1; }
 	@[ "$$(uname)" = Darwin ] || $(MAKE) --no-print-directory build
+	$(call no-machine-paths,$(BUILD_DIR),agent agent-busd)
 	@mkdir -p $(BINDIR)
 	@for b in agent agent-busd; do \
 	  if [ -f $(BINDIR)/$$b ] && ! cmp -s $(BUILD_DIR)/$$b $(BINDIR)/$$b; then \
@@ -106,11 +181,12 @@ MACOS_INFO_PLIST = $(CURDIR)/packaging/macos/Info.plist
 MACOS_IDENTIFIER = io.github.tikimcfee.rmuxai
 CODESIGN_IDENTITY ?=
 
-macos:
+macos: release-env
 	@[ "$$(uname)" = Darwin ] || { echo "make macos runs on a Mac (it needs the system linker and codesign)"; exit 1; }
 	@mkdir -p $(BUILD_DIR)
-	$(CARGO) rustc --release -p agent --bin agent -- -C link-arg=-Wl,-sectcreate,__TEXT,__info_plist,$(MACOS_INFO_PLIST)
-	$(CARGO) rustc --release -p agent-busd --bin agent-busd -- -C link-arg=-Wl,-sectcreate,__TEXT,__info_plist,$(MACOS_INFO_PLIST)
+	$(RELEASE_CARGO) rustc --release -p agent --bin agent $(RELEASE_CONFIG) -- -C link-arg=-Wl,-sectcreate,__TEXT,__info_plist,$(MACOS_INFO_PLIST)
+	$(RELEASE_CARGO) rustc --release -p agent-busd --bin agent-busd $(RELEASE_CONFIG) -- -C link-arg=-Wl,-sectcreate,__TEXT,__info_plist,$(MACOS_INFO_PLIST)
+	$(call no-machine-paths,$(CARGO_TARGET_DIR)/release,agent agent-busd)
 	cp $(CARGO_TARGET_DIR)/release/agent $(BUILD_DIR)/agent
 	cp $(CARGO_TARGET_DIR)/release/agent-busd $(BUILD_DIR)/agent-busd
 	@# Only numbered lines are identities: with none valid, find-identity -v prints
@@ -151,9 +227,10 @@ macos:
 ARM64_DIR = $(BUILD_DIR)/linux-arm64
 # uv puts zig inside the tool's own environment, where cargo-zigbuild doesn't look.
 export CARGO_ZIGBUILD_ZIG_PATH ?= $(shell command -v zig 2>/dev/null || find $(HOME)/.local/share/uv/tools/cargo-zigbuild -type f -name zig 2>/dev/null | head -1)
-arm64:
+arm64: release-env
 	@mkdir -p $(ARM64_DIR)
-	$(CARGO) zigbuild --release -p agent -p agent-busd --target aarch64-unknown-linux-musl
+	$(RELEASE_CARGO) zigbuild --release -p agent -p agent-busd --target aarch64-unknown-linux-musl $(RELEASE_CONFIG)
+	$(call no-machine-paths,$(CARGO_TARGET_DIR)/aarch64-unknown-linux-musl/release,agent agent-busd)
 	cp $(CARGO_TARGET_DIR)/aarch64-unknown-linux-musl/release/agent $(ARM64_DIR)/agent
 	cp $(CARGO_TARGET_DIR)/aarch64-unknown-linux-musl/release/agent-busd $(ARM64_DIR)/agent-busd
 	@file $(ARM64_DIR)/agent $(ARM64_DIR)/agent-busd
@@ -180,3 +257,4 @@ disk-sweep:
 test-scripts:
 	$(CARGO) test -p push-scan -p disk-sweep -p fleet-deploy
 	./scripts/test-wt.sh
+	@$(MAKE) --no-print-directory test-read-back

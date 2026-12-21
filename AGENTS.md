@@ -45,6 +45,12 @@ If `agent` isn't on your PATH, run it by full path. A spawned agent's
 briefing gives that path. In this repo, `make build` builds `bin/agent` and
 `bin/agent-busd`, the bus server.
 
+Release builds go through the `Makefile` (`make build`, `build-tools`, `macos`,
+`arm64`), not a bare `cargo build --release`: the Makefile remaps the home
+directory, cargo's home and the checkout out of the binaries, reads each one
+back, and copies none that still names them. A binary built around it carries
+the build machine's paths (1143 in one `agent`, measured 2026-12-21).
+
 Results go to stdout; at most one hint about what to do next goes to stderr
 (`-q` drops it). Exit codes: `0` done, `1` failed, `2` `wait` timed out, `3`
 `friction add` found a similar entry and didn't file (`agent run` exits with
