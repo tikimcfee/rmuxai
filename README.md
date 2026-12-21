@@ -47,7 +47,7 @@ A binary built here names no path into the machine that built it: every release
 build (`make build`, `build-tools`, `macos`, `arm64`) remaps the home
 directory, cargo's home and the checkout out of it, then reads each binary back
 and stops before copying one that still names where a source file sat on that
-machine (the `Makefile` says how; `make read-back` checks any file).
+machine (`crates/xtask/src/release.rs` says how; `make read-back` checks any file).
 
 All data lives next to the binary, in `.rmuxai/` (the database, promoted
 scripts, practice snapshots, logs, per-agent files, bus keys). Here that's

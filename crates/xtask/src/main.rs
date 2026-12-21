@@ -1,0 +1,75 @@
+//! `xtask`: what this repository's `make` targets run.
+//!
+//! `make` names the targets and their variables; everything past calling cargo is here, typed and
+//! tested: release builds that name no machine path ([`release`]), the install ([`install`]),
+//! macOS signing ([`signing`]) and seeded worktrees ([`wt`]).
+
+mod install;
+mod release;
+mod run;
+mod signing;
+mod wt;
+
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+#[derive(Parser)]
+#[command(name = "xtask", about, max_term_width = 100)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Build release binaries that name no path into this machine, and copy them to `--out`.
+    Build(release::BuildArgs),
+    /// Check that files name no source path on this machine; exit 1 when one does.
+    ReadBack {
+        /// The files to check.
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Copy built binaries over the installed ones, each by a rename.
+    Install(install::InstallArgs),
+    /// macOS: whether this shell can sign with the login keychain (signs a scratch file only).
+    SigningSession {
+        /// Codesign identity (default: the keychain's first valid one).
+        #[arg(long, value_name = "IDENTITY")]
+        identity: Option<String>,
+    },
+    /// Create or remove a worktree with its own seeded cargo target directory.
+    #[command(subcommand)]
+    Wt(wt::WtCmd),
+}
+
+fn main() -> ExitCode {
+    let done = match Cli::parse().cmd {
+        Cmd::Build(args) => release::build(&args),
+        Cmd::ReadBack { files } => {
+            release::Machine::discover().and_then(|machine| machine.read_back(&files))
+        }
+        Cmd::Install(args) => install::install(&args),
+        Cmd::SigningSession { identity } => signing::probe_session(identity.as_deref()),
+        Cmd::Wt(cmd) => wt::run(cmd),
+    };
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("xtask: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory as _;
+
+    #[test]
+    fn the_command_line_is_well_formed() {
+        Cli::command().debug_assert();
+    }
+}

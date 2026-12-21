@@ -46,9 +46,10 @@ briefing gives that path. In this repo, `make build` builds `bin/agent` and
 `bin/agent-busd`, the bus server.
 
 Release builds go through the `Makefile` (`make build`, `build-tools`, `macos`,
-`arm64`), not a bare `cargo build --release`: the Makefile remaps the home
+`arm64`), not a bare `cargo build --release`: `crates/xtask` remaps the home
 directory, cargo's home and the checkout out of the binaries, reads each one
-back, and copies none that still names them. A binary built around it carries
+back, and copies none that still names them. This repository's own tooling is
+Rust, in `xtask` and the tool crates: no shell scripts. A binary built around it carries
 the build machine's paths (1143 in one `agent`, measured 2026-12-21).
 
 Results go to stdout; at most one hint about what to do next goes to stderr

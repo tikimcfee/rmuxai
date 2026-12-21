@@ -197,17 +197,17 @@ cargo test -p <crate>
   and `rmuxai-check` (`/var/tmp/<repo>-wt-<name>-target`):
 
   ```bash
-  make wt-start NAME=my-task            # or: scripts/wt.sh start my-task [origin/main]
+  make wt-start NAME=my-task            # [BASE=origin/main] [SEED=<target dir>]
   make wt-clean NAME=my-task            # removes worktree, merged branch, and target dir
   ```
 
-  `wt.sh start` seeds `/var/tmp/<repo>-wt-<name>-target` from
-  `$RMUXAI_SEED_TARGET` (default `/var/tmp/<repo>-target`) and
-  `<target>-vendor` from `<seed>-vendor` if present, touches tracked files in
-  the new worktree so workspace crates rebuild (reusing only third-party deps,
+  `wt-start` seeds `/var/tmp/<repo>-wt-<name>-target` from
+  `SEED` (default `/var/tmp/<repo>-target`) and
+  `<target>-vendor` from `<seed>-vendor` if present (before git writes the
+  worktree, so workspace crates rebuild and only third-party deps are reused,
   never stale seed paths), and prints the `cd` and `export CARGO_TARGET_DIR=...`
   lines to paste.
-  `wt.sh clean` refuses dirty worktrees unless `--force` (`FORCE=1`), keeps
+  `wt-clean` refuses dirty worktrees unless `--force` (`FORCE=1`), keeps
   unmerged branches, removes both `-target` and `-target-vendor`, and never
   deletes remote branches (printing the `git push origin --delete` command when
   merged).
@@ -240,7 +240,7 @@ cargo test -p <crate>
   `~/.config/push-scan/patterns.txt` (see
   [`docs/push-scan-patterns.example.txt`](push-scan-patterns.example.txt);
   missing or empty file exits 2 unless `--builtin-only` is passed). Usable from
-  any git repository. Run `make test-scripts` to test `wt.sh` and the standalone helper crates (`push-scan`, `disk-sweep`, `fleet-deploy`).
+  any git repository. Run `make test-scripts` to test the repository's own tools (`xtask`, `push-scan`, `disk-sweep`, `fleet-deploy`).
 
 - **Fleet deployment (`fleet-deploy`).** Build and install the standalone
   workspace helper tools (`push-scan`, `disk-sweep`, and `fleet-deploy`) with

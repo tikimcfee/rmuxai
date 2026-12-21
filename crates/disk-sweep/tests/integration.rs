@@ -3,12 +3,20 @@
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use disk_sweep::{SweepConfig, format_report, sweep};
 use tempfile::TempDir;
+
+/// A temporary directory and its resolved path, which is how git, and so the sweeper, name what
+/// is in it: macOS's is behind a link.
+fn scratch() -> (TempDir, PathBuf) {
+    let tmp = TempDir::new().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    (tmp, root)
+}
 
 fn git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
@@ -73,16 +81,16 @@ fn utimens(path: &Path, times: &[libc::timespec; 2]) {
 
 #[test]
 fn guards_worktrees_build_dirs_collisions_and_scratch() {
-    let tmp = TempDir::new().unwrap();
-    let dev = tmp.path().join("dev");
-    let vt = tmp.path().join("vt");
-    let origin = tmp.path().join("origin.git");
+    let (_tmp, root) = scratch();
+    let dev = root.join("dev");
+    let vt = root.join("vt");
+    let origin = root.join("origin.git");
     let repo = dev.join("demo");
     fs::create_dir_all(&dev).unwrap();
     fs::create_dir_all(&vt).unwrap();
 
     git(
-        tmp.path(),
+        &root,
         &[
             "init",
             "-q",
@@ -92,10 +100,7 @@ fn guards_worktrees_build_dirs_collisions_and_scratch() {
             origin.to_str().unwrap(),
         ],
     );
-    git(
-        tmp.path(),
-        &["init", "-q", "-b", "main", repo.to_str().unwrap()],
-    );
+    git(&root, &["init", "-q", "-b", "main", repo.to_str().unwrap()]);
     git(
         &repo,
         &["remote", "add", "origin", origin.to_str().unwrap()],
@@ -222,7 +227,7 @@ fn guards_worktrees_build_dirs_collisions_and_scratch() {
 
     // Worktree 7: cross-repo collision guard (a kept worktree lives outside `dev`, e.g. under
     // `tmp/other/shared-name`, while `vt/shared-name-target` exists — kept_wt_names protects it!).
-    let external_parent = tmp.path().join("ext");
+    let external_parent = root.join("ext");
     fs::create_dir_all(&external_parent).unwrap();
     let wt_ext_kept = external_parent.join("shared-name");
     git(
@@ -371,9 +376,9 @@ fn guards_worktrees_build_dirs_collisions_and_scratch() {
 
 #[test]
 fn cli_binary_dry_run_and_json_work() {
-    let tmp = TempDir::new().unwrap();
-    let dev = tmp.path().join("dev");
-    let vt = tmp.path().join("vt");
+    let (_tmp, root) = scratch();
+    let dev = root.join("dev");
+    let vt = root.join("vt");
     fs::create_dir_all(&dev).unwrap();
     fs::create_dir_all(&vt).unwrap();
 
@@ -437,18 +442,18 @@ fn cli_binary_dry_run_and_json_work() {
 fn symlinked_repo_under_dev_protects_worktrees_and_failed_remove_reports_zero_freed() {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    let tmp = TempDir::new().unwrap();
-    let dev = tmp.path().join("dev");
-    let vt = tmp.path().join("vt");
-    let real_parent = tmp.path().join("real");
-    let origin = tmp.path().join("origin.git");
+    let (_tmp, root) = scratch();
+    let dev = root.join("dev");
+    let vt = root.join("vt");
+    let real_parent = root.join("real");
+    let origin = root.join("origin.git");
     let real_repo = real_parent.join("symdemo");
     fs::create_dir_all(&dev).unwrap();
     fs::create_dir_all(&vt).unwrap();
     fs::create_dir_all(&real_parent).unwrap();
 
     git(
-        tmp.path(),
+        &root,
         &[
             "init",
             "-q",
@@ -459,7 +464,7 @@ fn symlinked_repo_under_dev_protects_worktrees_and_failed_remove_reports_zero_fr
         ],
     );
     git(
-        tmp.path(),
+        &root,
         &["init", "-q", "-b", "main", real_repo.to_str().unwrap()],
     );
     git(

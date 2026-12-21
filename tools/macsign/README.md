@@ -45,7 +45,7 @@ Run the read-only probe in the shell or `g3d-termd` terminal where you plan to
 build:
 
 ```bash
-sh tools/macsign/check-signing-session.sh
+make signing-session
 ```
 
 It prints `launchctl managername` (`Aqua` vs `Background`), checks whether the
