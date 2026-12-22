@@ -20,7 +20,9 @@ base64.workspace = true
 jiff.workspace = true
 data-encoding.workspace = true
 libc.workspace = true
+quinn.workspace = true
 rcgen.workspace = true
+rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -37,7 +39,6 @@ rustls-pki-types.workspace = true
 agent-bus = { path = ".", features = ["test-seams"] }
 g3d-wire.workspace = true
 rustix.workspace = true
-rustls.workspace = true
 tempfile.workspace = true
 webpki-roots.workspace = true
 zenoh-link-tls.workspace = true

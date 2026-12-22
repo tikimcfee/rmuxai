@@ -12,6 +12,7 @@ pub mod client;
 pub mod client_focus;
 pub mod contract;
 pub mod daemon;
+pub mod dp;
 pub mod events;
 pub mod gotime;
 pub mod identity;

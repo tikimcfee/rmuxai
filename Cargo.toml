@@ -65,6 +65,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # public-CA trust that vendor/README.md patches out of TLS.
 zenoh = { version = "=1.10.2", default-features = false, features = ["transport_tls", "transport_unixsock-stream"] }
 zenoh-link-tls = "=1.10.2"
+# Fleet Data Plane (crates/agent-bus::dp, agent-busd): raw QUIC over pinned fleet mTLS.
+# `default-features = false` omits `platform-verifier` (zero OS/public CAs at compile time)
+# and `bloom` (`fastbloom`).
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 # The allocator of the static musl builds (the phone): musl's own kept a long-running
 # `agent bus run` at hundreds of MB that a glibc build serves in 50. Pinned exactly: it
 # compiles C into the binary.

@@ -1,0 +1,1529 @@
+//! QUIC Data Plane endpoint (`B1`, `B3`, `I6`, `J2`, `J8`, `J9`, `M7`).
+//!
+//! Runs on Tokio inside `agent-busd`:
+//! - Manages one `quinn::Endpoint` and per-peer connections (`PeerConn`).
+//! - Supports symmetric bidirectional streams over a single leaf-dialed QUIC
+//!   connection (`leaf -> hub` AND `hub -> leaf`).
+//! - Event-driven hub->leaf inbound connection waiters (`oneshot`, zero polling)
+//!   paired with a pluggable [`NudgeSender`] hook for `rmux/<leaf>/rpc/dp_nudge/<hub>`.
+//! - Event-driven idle close (`J9`): tracks pending opens + active streams
+//!   (holding stream count until `SendStream::stopped()` resolves) and closes
+//!   the QUIC connection immediately when idle (zero linger timers).
+//! - Single automatic retry on `ConnectionLost` (`I6`).
+//! - Bounded connect timeout with per-peer `udp_failed` cache + `DpStats`,
+//!   cleared strictly by `on_probe_event()` / `on_peer_link_up(host)` (never a timer).
+//! - Leaf-only `rebind_on_network_change()` (`M7`: strict no-op when `is_hub = true`).
+
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::io;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::os::fd::AsRawFd;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use quinn::VarInt;
+use serde::{Deserialize, Serialize};
+use tokio::io::Interest;
+use tokio::net::UnixStream;
+use tokio::sync::{Notify, oneshot, watch};
+
+use crate::contract::{
+    PROBE_REASON_NETWORK, PROBE_REASON_WAKE, STREAM_ERR_BAD_REQUEST, STREAM_ERR_REFUSED,
+    STREAM_ERR_TOO_MANY, StreamOpenReply,
+};
+use crate::dp::close::{
+    BridgeExitReason, BridgeOutcome, BridgeRole, ERR_BRIDGE_ERROR, ERR_CLIENT_CLOSED,
+    ERR_CONN_IDLE, ERR_PREAMBLE_REJECTED, ERR_SHUTDOWN, bridge_stream,
+};
+use crate::dp::config::{DpConfig, priority_for_service};
+use crate::dp::preamble::{
+    PreambleError, read_open_reply, read_open_req, write_open_reply, write_open_req,
+};
+use crate::dp::tls::{PeerTrustTable, sni_for_host, verified_peer_host};
+use crate::identity::Identity;
+use crate::stream::{StreamDialError, StreamErrorCode};
+
+/// Close audit callback invoked once when an inbound target stream finishes.
+pub type TargetCloseHook = Box<dyn FnOnce(&str, Duration) + Send + 'static>;
+
+/// Connected local service socket returned by [`TargetResolver::resolve`].
+pub struct ResolvedTarget {
+    pub stream: UnixStream,
+    /// Optional audit hook invoked once when the bridged stream ends (reason
+    /// and open duration; never receives stream payload bytes).
+    pub on_close: Option<TargetCloseHook>,
+}
+
+/// Pluggable async target resolver for inbound QUIC bi-streams (`I3`).
+///
+/// Slice 1B plugs in an IPC-backed resolver that delegates to `agent bus run`'s
+/// `ServiceResolver::connect(verified_caller, service)` over `<bus_dir>/dp.sock`.
+pub trait TargetResolver: Send + Sync + 'static {
+    fn resolve(
+        &self,
+        verified_caller: String,
+        service: String,
+    ) -> Pin<Box<dyn Future<Output = Result<ResolvedTarget, StreamDialError>> + Send + '_>>;
+}
+
+/// Pluggable async hook for triggering a one-shot hub -> leaf Control Plane
+/// wakeup (`rmux/<leaf>/rpc/dp_nudge/<hub>`) when the hub needs to open a
+/// stream to an outbound-only leaf with no open QUIC connection (`I6`, `J2`).
+pub trait NudgeSender: Send + Sync + 'static {
+    fn send_nudge(
+        &self,
+        leaf_host: String,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>>;
+}
+
+/// Snapshot of live Data Plane state and fallback counters for `agent bus status` (`B3`, `J8`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DpStats {
+    pub listening: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub listen_addr: String,
+    pub active_connections: usize,
+    pub active_streams_in: usize,
+    pub active_streams_out: usize,
+    pub streams_opened_total: u64,
+    pub fallback_zenoh_total: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub udp_failed_peers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_host: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_caller: BTreeMap<String, usize>,
+}
+
+/// Parameters for dialing and bridging a remote service over [`DpEndpoint::dial_and_bridge`]
+/// or [`crate::dp::ipc::DpIpcClient::dial`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DpDialParams {
+    pub host: String,
+    pub service: String,
+    pub peer_addr: Option<String>,
+    pub priority: Option<i32>,
+    /// When `true` (default for `stream.sock`), `busd` writes `{"ok":true}\n`
+    /// to the viewer socket before spawning [`bridge_stream`].
+    pub write_ok_reply: bool,
+    /// Optional pipelined bytes already read from the viewer after its initial line.
+    pub initial_bytes: Vec<u8>,
+}
+
+impl DpDialParams {
+    pub fn new(host: impl Into<String>, service: impl Into<String>) -> Self {
+        Self {
+            host: host.into(),
+            service: service.into(),
+            peer_addr: None,
+            priority: None,
+            write_ok_reply: true,
+            initial_bytes: Vec::new(),
+        }
+    }
+
+    pub fn with_peer_addr(mut self, addr: impl Into<String>) -> Self {
+        self.peer_addr = Some(addr.into());
+        self
+    }
+
+    pub fn with_priority(mut self, priority: i32) -> Self {
+        self.priority = Some(priority);
+        self
+    }
+
+    pub fn with_write_ok_reply(mut self, write_ok_reply: bool) -> Self {
+        self.write_ok_reply = write_ok_reply;
+        self
+    }
+
+    pub fn with_initial_bytes(mut self, bytes: Vec<u8>) -> Self {
+        self.initial_bytes = bytes;
+        self
+    }
+}
+
+/// Outcome of dialing a remote service over the Data Plane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DpDialOutcome {
+    /// QUIC bi-stream opened and accepted by target; local socket is now being
+    /// bridged asynchronously.
+    Connected,
+    /// Target explicitly rejected the stream open over QUIC (`refused`,
+    /// `not_found`, `too_many`, `bad_request`, etc.) — do NOT fall back to Zenoh.
+    RemoteRejected(StreamOpenReply),
+    /// QUIC path failed or is cached UDP-failed; caller should fall back to
+    /// legacy Zenoh `BusStream` (viewer socket was left untouched).
+    FallbackZenoh { reason: String },
+}
+
+/// Result of opening a raw QUIC bi-stream (preamble completed, ready for data).
+pub struct OpenedDpBiStream {
+    pub send: quinn::SendStream,
+    pub recv: quinn::RecvStream,
+    pub initial_from_peer: Vec<u8>,
+    pub guard: ActiveStreamGuard,
+}
+
+/// Errors returned by [`DpEndpoint::open_bi_stream`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DpOpenError {
+    RemoteRejected(StreamOpenReply),
+    FallbackZenoh { reason: String },
+    BadRequest(String),
+}
+
+struct PeerConnCounters {
+    pending_opens: usize,
+    active_streams: usize,
+    awaiting_first_stream: bool,
+    closing: bool,
+}
+
+struct PeerConn {
+    host: String,
+    host_key: String,
+    conn: quinn::Connection,
+    counters: Mutex<PeerConnCounters>,
+    endpoint: Arc<DpEndpointInner>,
+}
+
+impl PeerConn {
+    fn new(
+        host: String,
+        conn: quinn::Connection,
+        pending_opens: usize,
+        awaiting_first_stream: bool,
+        endpoint: Arc<DpEndpointInner>,
+    ) -> Arc<Self> {
+        let host_key = host.to_ascii_lowercase();
+        Arc::new(Self {
+            host,
+            host_key,
+            conn,
+            counters: Mutex::new(PeerConnCounters {
+                pending_opens,
+                active_streams: 0,
+                awaiting_first_stream,
+                closing: false,
+            }),
+            endpoint,
+        })
+    }
+
+    fn try_begin_open(self: &Arc<Self>) -> Option<PendingOpenGuard> {
+        let mut st = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closing || self.conn.close_reason().is_some() {
+            return None;
+        }
+        st.pending_opens += 1;
+        drop(st);
+        Some(PendingOpenGuard {
+            peer: Arc::clone(self),
+            active: true,
+        })
+    }
+
+    fn mark_awaiting_inbound(&self) -> bool {
+        let mut st = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closing || self.conn.close_reason().is_some() {
+            return false;
+        }
+        st.awaiting_first_stream = true;
+        true
+    }
+
+    fn accept_inbound_stream(self: &Arc<Self>) -> Option<ActiveStreamGuard> {
+        let mut st = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+        if st.closing {
+            return None;
+        }
+        st.awaiting_first_stream = false;
+        st.active_streams += 1;
+        drop(st);
+        self.endpoint.record_stream_started(true, &self.host);
+        Some(ActiveStreamGuard {
+            peer: Arc::clone(self),
+            inbound: true,
+        })
+    }
+
+    fn maybe_close_idle(&self) {
+        let should_close = {
+            let mut st = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.closing
+                && st.pending_opens == 0
+                && st.active_streams == 0
+                && !st.awaiting_first_stream
+            {
+                st.closing = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_close {
+            self.endpoint
+                .evict_peer_conn(&self.host_key, self.conn.stable_id());
+            self.conn.close(VarInt::from_u32(ERR_CONN_IDLE), b"idle");
+            self.endpoint.conn_change_notify.notify_waiters();
+        }
+    }
+
+    fn force_close(&self, code: u32, reason: &[u8]) {
+        {
+            let mut st = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+            st.closing = true;
+            st.awaiting_first_stream = false;
+        }
+        self.endpoint
+            .evict_peer_conn(&self.host_key, self.conn.stable_id());
+        self.conn.close(VarInt::from_u32(code), reason);
+        self.endpoint.conn_change_notify.notify_waiters();
+    }
+}
+
+struct PendingOpenGuard {
+    peer: Arc<PeerConn>,
+    active: bool,
+}
+
+impl PendingOpenGuard {
+    fn promote_to_outbound_stream(mut self) -> ActiveStreamGuard {
+        self.active = false;
+        {
+            let mut st = self.peer.counters.lock().unwrap_or_else(|e| e.into_inner());
+            st.pending_opens = st.pending_opens.saturating_sub(1);
+            st.active_streams += 1;
+        }
+        self.peer
+            .endpoint
+            .record_stream_started(false, &self.peer.host);
+        ActiveStreamGuard {
+            peer: Arc::clone(&self.peer),
+            inbound: false,
+        }
+    }
+}
+
+impl Drop for PendingOpenGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        {
+            let mut st = self.peer.counters.lock().unwrap_or_else(|e| e.into_inner());
+            st.pending_opens = st.pending_opens.saturating_sub(1);
+        }
+        self.peer.maybe_close_idle();
+    }
+}
+
+/// RAII guard holding one active QUIC stream against event-driven idle close (`J9`).
+///
+/// Must stay alive until `bridge_stream` returns (after `SendStream::stopped()`
+/// resolves) so `Connection::close()` can never race ahead of unacknowledged `FIN` bytes.
+pub struct ActiveStreamGuard {
+    peer: Arc<PeerConn>,
+    inbound: bool,
+}
+
+impl Drop for ActiveStreamGuard {
+    fn drop(&mut self) {
+        self.peer
+            .endpoint
+            .record_stream_ended(self.inbound, &self.peer.host);
+        {
+            let mut st = self.peer.counters.lock().unwrap_or_else(|e| e.into_inner());
+            st.active_streams = st.active_streams.saturating_sub(1);
+        }
+        self.peer.maybe_close_idle();
+    }
+}
+
+struct StreamAccounting {
+    active_in: usize,
+    active_out: usize,
+    by_host: BTreeMap<String, usize>,
+    by_caller: BTreeMap<String, usize>,
+}
+
+impl StreamAccounting {
+    fn new() -> Self {
+        Self {
+            active_in: 0,
+            active_out: 0,
+            by_host: BTreeMap::new(),
+            by_caller: BTreeMap::new(),
+        }
+    }
+}
+
+type InboundWaiter = oneshot::Sender<(Arc<PeerConn>, PendingOpenGuard)>;
+
+struct DpEndpointInner {
+    own_host: String,
+    config: DpConfig,
+    trust: PeerTrustTable,
+    endpoint: quinn::Endpoint,
+    listen_addr: Option<SocketAddr>,
+    peers: Mutex<HashMap<String, Arc<PeerConn>>>,
+    inbound_waiters: Mutex<HashMap<String, Vec<InboundWaiter>>>,
+    udp_failed: RwLock<HashMap<String, String>>,
+    resolver: RwLock<Option<Arc<dyn TargetResolver>>>,
+    nudge: RwLock<Option<Arc<dyn NudgeSender>>>,
+    accounting: Mutex<StreamAccounting>,
+    streams_opened_total: AtomicU64,
+    fallback_zenoh_total: AtomicU64,
+    shutdown_tx: watch::Sender<bool>,
+    conn_change_notify: Notify,
+}
+
+impl DpEndpointInner {
+    fn record_stream_started(&self, inbound: bool, peer_host: &str) {
+        self.streams_opened_total.fetch_add(1, Ordering::Relaxed);
+        let mut acc = self.accounting.lock().unwrap_or_else(|e| e.into_inner());
+        if inbound {
+            acc.active_in += 1;
+            *acc.by_caller.entry(peer_host.to_string()).or_insert(0) += 1;
+        } else {
+            acc.active_out += 1;
+            *acc.by_host.entry(peer_host.to_string()).or_insert(0) += 1;
+        }
+    }
+
+    fn record_stream_ended(&self, inbound: bool, peer_host: &str) {
+        let mut acc = self.accounting.lock().unwrap_or_else(|e| e.into_inner());
+        if inbound {
+            acc.active_in = acc.active_in.saturating_sub(1);
+            if let Some(c) = acc.by_caller.get_mut(peer_host) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    acc.by_caller.remove(peer_host);
+                }
+            }
+        } else {
+            acc.active_out = acc.active_out.saturating_sub(1);
+            if let Some(c) = acc.by_host.get_mut(peer_host) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    acc.by_host.remove(peer_host);
+                }
+            }
+        }
+    }
+
+    fn check_inbound_caps(&self, verified_caller: &str) -> Result<(), StreamDialError> {
+        let acc = self.accounting.lock().unwrap_or_else(|e| e.into_inner());
+        // Note: `record_stream_started` already incremented `active_in` and `by_caller`
+        // for this stream, so check strictly `>`.
+        if acc.active_in > self.config.max_streams_per_host {
+            return Err(StreamDialError::new(
+                StreamErrorCode::TooMany,
+                format!(
+                    "data plane incoming stream limit ({}) reached on {}",
+                    self.config.max_streams_per_host, self.own_host
+                ),
+            ));
+        }
+        let caller_count = acc.by_caller.get(verified_caller).copied().unwrap_or(0);
+        if caller_count > self.config.max_streams_per_caller {
+            return Err(StreamDialError::new(
+                StreamErrorCode::TooMany,
+                format!(
+                    "data plane per-caller stream limit ({}) reached for {verified_caller}",
+                    self.config.max_streams_per_caller
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn evict_peer_conn(&self, host_key: &str, stable_id: usize) {
+        let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
+        if peers
+            .get(host_key)
+            .is_some_and(|p| p.conn.stable_id() == stable_id)
+        {
+            peers.remove(host_key);
+        }
+    }
+
+    fn record_udp_failure(&self, host: &str, reason: &str) {
+        let canon = self
+            .trust
+            .canonical_host(host)
+            .unwrap_or_else(|| host.to_string());
+        let key = canon.to_ascii_lowercase();
+        let mut failed = self.udp_failed.write().unwrap_or_else(|e| e.into_inner());
+        failed.insert(key, reason.to_string());
+        self.fallback_zenoh_total.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            peer = %canon,
+            reason = %reason,
+            "data plane UDP dial failed; falling back to Zenoh BusStream until probe/link-up event"
+        );
+    }
+
+    fn clear_udp_failure(&self, host: &str) {
+        let key = host.to_ascii_lowercase();
+        self.udp_failed
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    }
+
+    fn get_udp_failure(&self, host: &str) -> Option<String> {
+        let key = host.to_ascii_lowercase();
+        self.udp_failed
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+    }
+}
+
+/// Handle to a running QUIC Data Plane endpoint (cheaply `Clone`).
+#[derive(Clone)]
+pub struct DpEndpoint {
+    inner: Arc<DpEndpointInner>,
+}
+
+impl DpEndpoint {
+    /// Creates and starts a Data Plane QUIC endpoint on the current Tokio runtime.
+    ///
+    /// When `config.listen_addr` is `Some(addr)`, binds that UDP address and
+    /// spawns the inbound connection accept loop. When `None`, binds an
+    /// ephemeral outbound-only UDP socket (`[::]:0` dual-stack with fallback to
+    /// `0.0.0.0:0`).
+    pub fn bind(id: &Identity, trust: PeerTrustTable, config: DpConfig) -> anyhow::Result<Self> {
+        let client_cfg = config.build_client_config(id, trust.clone())?;
+        let endpoint_cfg = config.build_endpoint_config();
+
+        let (udp_sock, server_cfg, listening) = match config.listen_addr {
+            Some(addr) => {
+                let server_cfg = config.build_server_config(id, trust.clone())?;
+                let sock = bind_udp_socket(addr)?;
+                (sock, Some(server_cfg), true)
+            }
+            None => {
+                let sock = bind_ephemeral_udp_socket()?;
+                (sock, None, false)
+            }
+        };
+
+        let bound_addr = udp_sock.local_addr()?;
+        let mut endpoint = quinn::Endpoint::new(
+            endpoint_cfg,
+            server_cfg,
+            udp_sock,
+            Arc::new(quinn::TokioRuntime),
+        )?;
+        endpoint.set_default_client_config(client_cfg);
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let inner = Arc::new(DpEndpointInner {
+            own_host: id.host.clone(),
+            config,
+            trust,
+            endpoint,
+            listen_addr: listening.then_some(bound_addr),
+            peers: Mutex::new(HashMap::new()),
+            inbound_waiters: Mutex::new(HashMap::new()),
+            udp_failed: RwLock::new(HashMap::new()),
+            resolver: RwLock::new(None),
+            nudge: RwLock::new(None),
+            accounting: Mutex::new(StreamAccounting::new()),
+            streams_opened_total: AtomicU64::new(0),
+            fallback_zenoh_total: AtomicU64::new(0),
+            shutdown_tx,
+            conn_change_notify: Notify::new(),
+        });
+
+        if listening {
+            spawn_accept_loop(Arc::clone(&inner), shutdown_rx);
+        }
+
+        Ok(Self { inner })
+    }
+
+    /// Returns the local UDP socket address bound by this endpoint.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.endpoint.local_addr()
+    }
+
+    /// Returns the shared [`PeerTrustTable`] backing this endpoint's mTLS verifiers.
+    pub fn trust_table(&self) -> &PeerTrustTable {
+        &self.inner.trust
+    }
+
+    /// Returns this endpoint's configuration.
+    pub fn config(&self) -> &DpConfig {
+        &self.inner.config
+    }
+
+    /// Installs or clears the inbound stream [`TargetResolver`].
+    pub fn set_resolver(&self, resolver: Option<Arc<dyn TargetResolver>>) {
+        *self
+            .inner
+            .resolver
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = resolver;
+    }
+
+    /// Installs or clears the hub->leaf [`NudgeSender`] hook (`I6`).
+    pub fn set_nudge_sender(&self, nudge: Option<Arc<dyn NudgeSender>>) {
+        *self.inner.nudge.write().unwrap_or_else(|e| e.into_inner()) = nudge;
+    }
+
+    /// Returns whether `host` is currently marked UDP-failed (along with the
+    /// recorded failure reason).
+    pub fn is_udp_failed(&self, host: &str) -> Option<String> {
+        self.inner.get_udp_failure(host)
+    }
+
+    /// Returns a point-in-time stats snapshot for `agent bus status` (`B3`, `J8`).
+    pub fn stats(&self) -> DpStats {
+        let acc = self
+            .inner
+            .accounting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let active_connections = self
+            .inner
+            .peers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        let udp_failed_peers = self
+            .inner
+            .udp_failed
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(k, v)| {
+                let name = self
+                    .inner
+                    .trust
+                    .canonical_host(k)
+                    .unwrap_or_else(|| k.clone());
+                (name, v.clone())
+            })
+            .collect();
+        DpStats {
+            listening: self.inner.listen_addr.is_some(),
+            listen_addr: self
+                .inner
+                .listen_addr
+                .map(|a| a.to_string())
+                .unwrap_or_default(),
+            active_connections,
+            active_streams_in: acc.active_in,
+            active_streams_out: acc.active_out,
+            streams_opened_total: self.inner.streams_opened_total.load(Ordering::Relaxed),
+            fallback_zenoh_total: self.inner.fallback_zenoh_total.load(Ordering::Relaxed),
+            udp_failed_peers,
+            by_host: acc.by_host.clone(),
+            by_caller: acc.by_caller.clone(),
+        }
+    }
+
+    /// Event-driven probe handler wired to `agent-busd`'s OS wake / network
+    /// change probes (`B3`, `M7`):
+    /// - Clears the per-peer UDP-failed cache (never timer-cleared).
+    /// - On `"wake"`, closes existing connections immediately so the next open
+    ///   re-dials in 1 RTT.
+    /// - On `"network"`, calls [`Self::rebind_on_network_change`] (leaf-only).
+    pub fn on_probe_event(&self, reason: &str) {
+        self.inner
+            .udp_failed
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+
+        if reason == PROBE_REASON_WAKE {
+            let conns: Vec<Arc<PeerConn>> = {
+                let mut peers = self.inner.peers.lock().unwrap_or_else(|e| e.into_inner());
+                peers.drain().map(|(_, p)| p).collect()
+            };
+            for peer in conns {
+                peer.force_close(ERR_SHUTDOWN, b"wake_reset");
+            }
+        } else if reason == PROBE_REASON_NETWORK
+            && let Err(err) = self.rebind_on_network_change()
+        {
+            tracing::warn!(error = %err, "data plane leaf UDP rebind failed");
+        }
+    }
+
+    /// Event-driven handler invoked when a peer's Control Plane link comes up (`B3`).
+    pub fn on_peer_link_up(&self, host: &str) {
+        self.inner.clear_udp_failure(host);
+    }
+
+    /// Leaf-only UDP socket rebind on network/interface churn (`M7`).
+    ///
+    /// Strictly a no-op returning `Ok(false)` when `config.is_hub == true` so
+    /// the hub never shifts source address and breaks outbound-only edges'
+    /// conntrack entries.
+    pub fn rebind_on_network_change(&self) -> anyhow::Result<bool> {
+        if self.inner.config.is_hub {
+            return Ok(false);
+        }
+        let sock = bind_ephemeral_udp_socket()?;
+        self.inner.endpoint.rebind(sock)?;
+        Ok(true)
+    }
+
+    /// Dials a peer QUIC connection proactively without opening an outbound
+    /// stream yet (used on a leaf when it receives `rmux/<leaf>/rpc/dp_nudge/<hub>`
+    /// so the hub can open bi-streams back to the leaf, `I6`).
+    pub async fn dial_peer(&self, host: &str, peer_addr: &str) -> anyhow::Result<()> {
+        let canon = self
+            .inner
+            .trust
+            .canonical_host(host)
+            .ok_or_else(|| anyhow::anyhow!("untrusted peer host {host:?}"))?;
+        let host_key = canon.to_ascii_lowercase();
+
+        // Reuse live connection if one already exists and mark it as awaiting
+        // an inbound stream so it doesn't idle-close before the hub opens.
+        if let Some(existing) = {
+            self.inner
+                .peers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&host_key)
+                .cloned()
+        } && existing.mark_awaiting_inbound()
+        {
+            return Ok(());
+        }
+
+        let conn = connect_with_timeout(
+            &self.inner,
+            &canon,
+            peer_addr,
+            self.inner.config.connect_timeout,
+        )
+        .await?;
+
+        self.inner.clear_udp_failure(&canon);
+        let peer = PeerConn::new(canon, conn, 0, true, Arc::clone(&self.inner));
+        install_peer_conn(&self.inner, Arc::clone(&peer));
+        spawn_peer_stream_acceptor(peer);
+        Ok(())
+    }
+
+    /// Opens an authenticated bidirectional stream to `host` for `service`,
+    /// completing the `rmux-dp/1` 1-line JSON preamble exchange.
+    ///
+    /// - If `peer_addr` is `Some(addr)`, dials `addr` directly if no connection
+    ///   is open (leaf -> hub).
+    /// - If `peer_addr` is `None`, registers an event-driven inbound waiter and
+    ///   invokes [`NudgeSender::send_nudge`] (hub -> leaf, `I6`).
+    /// - Retries once on `ConnectionLost` (`I6`).
+    pub async fn open_bi_stream(
+        &self,
+        host: &str,
+        service: &str,
+        peer_addr: Option<&str>,
+        priority: Option<i32>,
+    ) -> Result<OpenedDpBiStream, DpOpenError> {
+        if let Err(e) = crate::contract::validate_stream_service(service) {
+            return Err(DpOpenError::BadRequest(e.to_string()));
+        }
+        let Some(canon) = self.inner.trust.canonical_host(host) else {
+            return Err(DpOpenError::RemoteRejected(StreamOpenReply::err(
+                crate::contract::STREAM_ERR_NO_HOST,
+                format!("unknown or untrusted peer {host}"),
+            )));
+        };
+
+        if let Some(reason) = self.inner.get_udp_failure(&canon) {
+            self.inner
+                .fallback_zenoh_total
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(DpOpenError::FallbackZenoh { reason });
+        }
+
+        let prio = priority.unwrap_or_else(|| priority_for_service(service));
+        let host_key = canon.to_ascii_lowercase();
+
+        for attempt in 0..2 {
+            let (peer, pending_guard) =
+                match self.acquire_or_connect(&canon, &host_key, peer_addr).await {
+                    Ok(pair) => pair,
+                    Err(reason) => {
+                        self.inner.record_udp_failure(&canon, &reason);
+                        return Err(DpOpenError::FallbackZenoh { reason });
+                    }
+                };
+
+            match open_stream_on_peer(&peer, pending_guard, service, prio).await {
+                Ok(opened) => return Ok(opened),
+                Err(OpenOnPeerErr::ConnectionLost(msg)) if attempt == 0 => {
+                    tracing::debug!(
+                        peer = %canon,
+                        error = %msg,
+                        "data plane stream open hit ConnectionLost; retrying once"
+                    );
+                    self.inner.evict_peer_conn(&host_key, peer.conn.stable_id());
+                    continue;
+                }
+                Err(OpenOnPeerErr::ConnectionLost(msg)) => {
+                    self.inner.record_udp_failure(&canon, &msg);
+                    return Err(DpOpenError::FallbackZenoh { reason: msg });
+                }
+                Err(OpenOnPeerErr::RemoteRejected(reply)) => {
+                    return Err(DpOpenError::RemoteRejected(reply));
+                }
+                Err(OpenOnPeerErr::Protocol(msg)) => {
+                    self.inner.record_udp_failure(&canon, &msg);
+                    return Err(DpOpenError::FallbackZenoh { reason: msg });
+                }
+            }
+        }
+
+        unreachable!("open_bi_stream retry loop always returns on attempt 1")
+    }
+
+    /// High-level caller dial used by `<bus_dir>/dp.sock` (`B1`):
+    /// opens the QUIC bi-stream, optionally writes `{"ok":true}\n` to
+    /// `viewer_sock` BEFORE spawning [`bridge_stream`], and returns immediately
+    /// without touching `viewer_sock` on fallback or remote rejection.
+    pub async fn dial_and_bridge(
+        &self,
+        params: DpDialParams,
+        viewer_sock: UnixStream,
+    ) -> DpDialOutcome {
+        let opened = match self
+            .open_bi_stream(
+                &params.host,
+                &params.service,
+                params.peer_addr.as_deref(),
+                params.priority,
+            )
+            .await
+        {
+            Ok(opened) => opened,
+            Err(DpOpenError::RemoteRejected(reply)) => return DpDialOutcome::RemoteRejected(reply),
+            Err(DpOpenError::FallbackZenoh { reason }) => {
+                return DpDialOutcome::FallbackZenoh { reason };
+            }
+            Err(DpOpenError::BadRequest(msg)) => {
+                return DpDialOutcome::RemoteRejected(StreamOpenReply::err(
+                    STREAM_ERR_BAD_REQUEST,
+                    msg,
+                ));
+            }
+        };
+
+        let OpenedDpBiStream {
+            mut send,
+            mut recv,
+            initial_from_peer,
+            guard,
+        } = opened;
+
+        if params.write_ok_reply
+            && write_all_unix(&viewer_sock, b"{\"ok\":true}\n")
+                .await
+                .is_err()
+        {
+            let _ = send.reset(VarInt::from_u32(ERR_CLIENT_CLOSED));
+            let _ = recv.stop(VarInt::from_u32(ERR_CLIENT_CLOSED));
+            drop(guard);
+            return DpDialOutcome::Connected;
+        }
+
+        let cancel = self.inner.shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            let _guard = guard;
+            let _outcome: BridgeOutcome = bridge_stream(
+                BridgeRole::Caller,
+                viewer_sock,
+                send,
+                recv,
+                params.initial_bytes,
+                initial_from_peer,
+                Some(cancel),
+            )
+            .await;
+        });
+
+        DpDialOutcome::Connected
+    }
+
+    /// Event-driven waiter that resolves once all peer connections on this
+    /// endpoint have been closed and drained by `quinn` (zero polling, zero sleeps).
+    pub async fn wait_all_connections_closed(&self) {
+        loop {
+            let notified = self.inner.conn_change_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let live = self
+                .inner
+                .peers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len();
+            if live == 0 {
+                break;
+            }
+            notified.await;
+        }
+        self.inner.endpoint.wait_idle().await;
+    }
+
+    /// Gracefully shuts down the Data Plane endpoint, cancelling active stream
+    /// bridges and closing all QUIC connections.
+    pub async fn shutdown(&self) {
+        let _ = self.inner.shutdown_tx.send(true);
+        let conns: Vec<Arc<PeerConn>> = {
+            let mut peers = self.inner.peers.lock().unwrap_or_else(|e| e.into_inner());
+            peers.drain().map(|(_, p)| p).collect()
+        };
+        for peer in conns {
+            peer.force_close(ERR_SHUTDOWN, b"shutdown");
+        }
+        {
+            let mut waiters = self
+                .inner
+                .inbound_waiters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            waiters.clear();
+        }
+        self.inner
+            .endpoint
+            .close(VarInt::from_u32(ERR_SHUTDOWN), b"shutdown");
+        self.inner.conn_change_notify.notify_waiters();
+        self.inner.endpoint.wait_idle().await;
+    }
+
+    async fn acquire_or_connect(
+        &self,
+        canon_host: &str,
+        host_key: &str,
+        peer_addr: Option<&str>,
+    ) -> Result<(Arc<PeerConn>, PendingOpenGuard), String> {
+        // 1. Reuse existing live PeerConn if available.
+        if let Some(existing) = {
+            self.inner
+                .peers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(host_key)
+                .cloned()
+        } && let Some(guard) = existing.try_begin_open()
+        {
+            return Ok((existing, guard));
+        }
+
+        // 2. Direct outbound dial when `peer_addr` is supplied (leaf -> hub).
+        if let Some(addr) = peer_addr {
+            let conn = connect_with_timeout(
+                &self.inner,
+                canon_host,
+                addr,
+                self.inner.config.connect_timeout,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let peer = PeerConn::new(
+                canon_host.to_string(),
+                conn,
+                1,
+                false,
+                Arc::clone(&self.inner),
+            );
+            let guard = PendingOpenGuard {
+                peer: Arc::clone(&peer),
+                active: true,
+            };
+            install_peer_conn(&self.inner, Arc::clone(&peer));
+            spawn_peer_stream_acceptor(Arc::clone(&peer));
+            return Ok((peer, guard));
+        }
+
+        // 3. Hub -> leaf outbound-only wakeup via event-driven inbound waiter + nudge (`I6`).
+        let (tx, rx) = oneshot::channel();
+        {
+            let peers = self.inner.peers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = peers.get(host_key).cloned()
+                && let Some(guard) = existing.try_begin_open()
+            {
+                return Ok((existing, guard));
+            }
+            drop(peers);
+            let mut waiters = self
+                .inner
+                .inbound_waiters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            waiters.entry(host_key.to_string()).or_default().push(tx);
+        }
+
+        let nudge = self
+            .inner
+            .nudge
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(nudge) = nudge else {
+            remove_closed_waiters(&self.inner, host_key);
+            return Err(format!(
+                "no active data plane connection to {canon_host} and no nudge sender configured"
+            ));
+        };
+
+        let deadline = tokio::time::Instant::now() + self.inner.config.connect_timeout;
+        match tokio::time::timeout_at(deadline, nudge.send_nudge(canon_host.to_string())).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                remove_closed_waiters(&self.inner, host_key);
+                return Err(format!("dp_nudge to {canon_host} failed: {e}"));
+            }
+            Err(_) => {
+                remove_closed_waiters(&self.inner, host_key);
+                return Err(format!(
+                    "dp_nudge to {canon_host} timed out after {:?}",
+                    self.inner.config.connect_timeout
+                ));
+            }
+        }
+
+        match tokio::time::timeout_at(deadline, rx).await {
+            Ok(Ok(pair)) => Ok(pair),
+            Ok(Err(_)) => Err(format!("inbound waiter for {canon_host} cancelled")),
+            Err(_) => {
+                remove_closed_waiters(&self.inner, host_key);
+                Err(format!(
+                    "timed out waiting {:?} for {canon_host} to dial data plane after dp_nudge",
+                    self.inner.config.connect_timeout
+                ))
+            }
+        }
+    }
+}
+
+enum OpenOnPeerErr {
+    ConnectionLost(String),
+    RemoteRejected(StreamOpenReply),
+    Protocol(String),
+}
+
+async fn open_stream_on_peer(
+    peer: &Arc<PeerConn>,
+    pending_guard: PendingOpenGuard,
+    service: &str,
+    priority: i32,
+) -> Result<OpenedDpBiStream, OpenOnPeerErr> {
+    let (mut send, mut recv) = peer
+        .conn
+        .open_bi()
+        .await
+        .map_err(|e| OpenOnPeerErr::ConnectionLost(e.to_string()))?;
+
+    let _ = send.set_priority(priority);
+    let active_guard = pending_guard.promote_to_outbound_stream();
+
+    let preamble_timeout = peer.endpoint.config.connect_timeout;
+    let res = tokio::time::timeout(preamble_timeout, async {
+        write_open_req(&mut send, service).await?;
+        read_open_reply(&mut recv).await
+    })
+    .await;
+
+    let (reply, leftover) = match res {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => {
+            let _ = send.reset(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
+            let _ = recv.stop(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
+            drop(active_guard);
+            if e.is_connection_lost() {
+                return Err(OpenOnPeerErr::ConnectionLost(e.to_string()));
+            }
+            return Err(OpenOnPeerErr::Protocol(e.to_string()));
+        }
+        Err(_) => {
+            let _ = send.reset(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
+            let _ = recv.stop(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
+            drop(active_guard);
+            return Err(OpenOnPeerErr::Protocol(format!(
+                "stream preamble timed out after {:?}",
+                preamble_timeout
+            )));
+        }
+    };
+
+    if !reply.ok {
+        let _ = send.reset(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
+        let _ = recv.stop(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
+        drop(active_guard);
+        return Err(OpenOnPeerErr::RemoteRejected(reply));
+    }
+
+    Ok(OpenedDpBiStream {
+        send,
+        recv,
+        initial_from_peer: leftover,
+        guard: active_guard,
+    })
+}
+
+async fn connect_with_timeout(
+    inner: &DpEndpointInner,
+    canon_host: &str,
+    peer_addr: &str,
+    timeout: Duration,
+) -> anyhow::Result<quinn::Connection> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let addr = resolve_peer_addr(peer_addr, deadline).await?;
+    let sni = sni_for_host(canon_host);
+    let connecting = inner
+        .endpoint
+        .connect(addr, &sni)
+        .map_err(|e| anyhow::anyhow!("QUIC connect setup to {canon_host} ({addr}): {e}"))?;
+    let conn = tokio::time::timeout_at(deadline, connecting)
+        .await
+        .map_err(|_| {
+            anyhow::anyhow!("QUIC handshake to {canon_host} ({addr}) timed out after {timeout:?}")
+        })?
+        .map_err(|e| anyhow::anyhow!("QUIC handshake to {canon_host} ({addr}) failed: {e}"))?;
+
+    // Defense-in-depth post-handshake verification matching `I2`: verify peer
+    // certificate SPKI maps to the exact intended peer host.
+    let verified = verified_peer_host(&conn, &inner.trust);
+    if verified
+        .as_deref()
+        .is_none_or(|h| !h.eq_ignore_ascii_case(canon_host))
+    {
+        conn.close(VarInt::from_u32(ERR_BRIDGE_ERROR), b"peer_mismatch");
+        anyhow::bail!(
+            "QUIC peer identity mismatch: expected {canon_host}, got {:?}",
+            verified
+        );
+    }
+
+    Ok(conn)
+}
+
+async fn resolve_peer_addr(
+    peer_addr: &str,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<SocketAddr> {
+    if let Ok(sock_addr) = peer_addr.parse::<SocketAddr>() {
+        return Ok(sock_addr);
+    }
+    let mut addrs = tokio::time::timeout_at(deadline, tokio::net::lookup_host(peer_addr))
+        .await
+        .map_err(|_| anyhow::anyhow!("DNS lookup for {peer_addr} timed out"))?
+        .map_err(|e| anyhow::anyhow!("resolving {peer_addr}: {e}"))?;
+    addrs
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("no socket addresses resolved for {peer_addr}"))
+}
+
+fn install_peer_conn(inner: &DpEndpointInner, peer: Arc<PeerConn>) {
+    let old = {
+        let mut peers = inner.peers.lock().unwrap_or_else(|e| e.into_inner());
+        peers.insert(peer.host_key.clone(), peer)
+    };
+    if let Some(prev) = old {
+        prev.conn
+            .close(VarInt::from_u32(ERR_CONN_IDLE), b"replaced");
+    }
+    inner.conn_change_notify.notify_waiters();
+}
+
+fn remove_closed_waiters(inner: &DpEndpointInner, host_key: &str) {
+    let mut waiters = inner
+        .inbound_waiters
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(list) = waiters.get_mut(host_key) {
+        list.retain(|tx| !tx.is_closed());
+        if list.is_empty() {
+            waiters.remove(host_key);
+        }
+    }
+}
+
+fn spawn_accept_loop(inner: Arc<DpEndpointInner>, mut shutdown_rx: watch::Receiver<bool>) {
+    tokio::spawn(async move {
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let incoming = tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => break,
+                inc = inner.endpoint.accept() => match inc {
+                    Some(inc) => inc,
+                    None => break,
+                }
+            };
+
+            let inner_conn = Arc::clone(&inner);
+            tokio::spawn(async move {
+                let conn = match incoming.await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::debug!(error = %e, "data plane inbound handshake failed");
+                        return;
+                    }
+                };
+
+                let Some(verified_host) = verified_peer_host(&conn, &inner_conn.trust) else {
+                    tracing::warn!("closing inbound DP connection with unverified client cert");
+                    conn.close(VarInt::from_u32(ERR_BRIDGE_ERROR), b"unverified");
+                    return;
+                };
+
+                inner_conn.clear_udp_failure(&verified_host);
+                let host_key = verified_host.to_ascii_lowercase();
+
+                // Pull any waiting hub -> leaf nudge callers atomically so every
+                // waiter's pending slot is registered before the PeerConn can idle-close.
+                let waiters: Vec<InboundWaiter> = {
+                    let mut map = inner_conn
+                        .inbound_waiters
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    map.remove(&host_key).unwrap_or_default()
+                };
+                let live_waiters: Vec<InboundWaiter> =
+                    waiters.into_iter().filter(|tx| !tx.is_closed()).collect();
+
+                let awaiting_first = live_waiters.is_empty();
+                let peer = PeerConn::new(
+                    verified_host,
+                    conn,
+                    live_waiters.len(),
+                    awaiting_first,
+                    Arc::clone(&inner_conn),
+                );
+                install_peer_conn(&inner_conn, Arc::clone(&peer));
+                spawn_peer_stream_acceptor(Arc::clone(&peer));
+
+                for tx in live_waiters {
+                    let guard = PendingOpenGuard {
+                        peer: Arc::clone(&peer),
+                        active: true,
+                    };
+                    let _ = tx.send((Arc::clone(&peer), guard));
+                }
+            });
+        }
+    });
+}
+
+fn spawn_peer_stream_acceptor(peer: Arc<PeerConn>) {
+    tokio::spawn(async move {
+        let mut shutdown_rx = peer.endpoint.shutdown_tx.subscribe();
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let accepted = tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => break,
+                res = peer.conn.accept_bi() => res,
+            };
+            match accepted {
+                Ok((send, recv)) => {
+                    let Some(guard) = peer.accept_inbound_stream() else {
+                        let mut send = send;
+                        let mut recv = recv;
+                        let _ = send.reset(VarInt::from_u32(ERR_SHUTDOWN));
+                        let _ = recv.stop(VarInt::from_u32(ERR_SHUTDOWN));
+                        break;
+                    };
+                    let peer_stream = Arc::clone(&peer);
+                    tokio::spawn(async move {
+                        handle_inbound_bi_stream(peer_stream, send, recv, guard).await;
+                    });
+                }
+                Err(_) => break,
+            }
+        }
+        peer.endpoint
+            .evict_peer_conn(&peer.host_key, peer.conn.stable_id());
+        peer.endpoint.conn_change_notify.notify_waiters();
+    });
+}
+
+async fn handle_inbound_bi_stream(
+    peer: Arc<PeerConn>,
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    guard: ActiveStreamGuard,
+) {
+    let opened_at = Instant::now();
+    let verified_caller = peer.host.clone();
+
+    let preamble_timeout = peer.endpoint.config.connect_timeout;
+    let read_res = tokio::time::timeout(preamble_timeout, read_open_req(&mut recv)).await;
+    let (req, leftover) = match read_res {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(
+            PreambleError::TooLong
+            | PreambleError::InvalidService(_)
+            | PreambleError::InvalidJson(_)
+            | PreambleError::InvalidUtf8,
+        )) => {
+            let reply =
+                StreamOpenReply::err(STREAM_ERR_BAD_REQUEST, "invalid stream open preamble");
+            let _ = write_open_reply(&mut send, &reply).await;
+            let _ = send.finish();
+            let _ = send.stopped().await;
+            let _ = recv.stop(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
+            drop(guard);
+            return;
+        }
+        Ok(Err(_)) | Err(_) => {
+            let _ = send.reset(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
+            let _ = recv.stop(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
+            drop(guard);
+            return;
+        }
+    };
+
+    if let Err(err) = peer.endpoint.check_inbound_caps(&verified_caller) {
+        let reply = err.to_open_reply();
+        let _ = write_open_reply(&mut send, &reply).await;
+        let _ = send.finish();
+        let _ = send.stopped().await;
+        let _ = recv.stop(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
+        drop(guard);
+        return;
+    }
+
+    let resolver = peer
+        .endpoint
+        .resolver
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(resolver) = resolver else {
+        let reply = StreamOpenReply::err(
+            STREAM_ERR_REFUSED,
+            format!(
+                "data plane target not serving on {}",
+                peer.endpoint.own_host
+            ),
+        );
+        let _ = write_open_reply(&mut send, &reply).await;
+        let _ = send.finish();
+        let _ = send.stopped().await;
+        let _ = recv.stop(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
+        drop(guard);
+        return;
+    };
+
+    let resolved = match resolver.resolve(verified_caller, req.service.clone()).await {
+        Ok(r) => r,
+        Err(err) => {
+            let reply = err.to_open_reply();
+            let _ = write_open_reply(&mut send, &reply).await;
+            let _ = send.finish();
+            let _ = send.stopped().await;
+            let _ = recv.stop(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
+            drop(guard);
+            return;
+        }
+    };
+
+    let _ = send.set_priority(priority_for_service(&req.service));
+
+    let ResolvedTarget { stream, on_close } = resolved;
+    if write_open_reply(&mut send, &StreamOpenReply::ok(0))
+        .await
+        .is_err()
+    {
+        let _ = send.reset(VarInt::from_u32(ERR_BRIDGE_ERROR));
+        let _ = recv.stop(VarInt::from_u32(ERR_BRIDGE_ERROR));
+        if let Some(hook) = on_close {
+            hook(BridgeExitReason::BridgeError.as_str(), opened_at.elapsed());
+        }
+        drop(guard);
+        return;
+    }
+
+    let cancel = peer.endpoint.shutdown_tx.subscribe();
+    let outcome = bridge_stream(
+        BridgeRole::Target,
+        stream,
+        send,
+        recv,
+        Vec::new(),
+        leftover,
+        Some(cancel),
+    )
+    .await;
+
+    if let Some(hook) = on_close {
+        hook(outcome.reason.as_str(), opened_at.elapsed());
+    }
+    drop(guard);
+}
+
+fn bind_udp_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
+    if addr.is_ipv6()
+        && addr.ip().is_unspecified()
+        && let Ok(sock) = bind_dual_stack_ipv6(addr)
+    {
+        return Ok(sock);
+    }
+    UdpSocket::bind(addr)
+}
+
+fn bind_ephemeral_udp_socket() -> io::Result<UdpSocket> {
+    let v6_any = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
+    if let Ok(sock) = bind_dual_stack_ipv6(v6_any) {
+        return Ok(sock);
+    }
+    UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
+}
+
+fn bind_dual_stack_ipv6(addr: SocketAddr) -> io::Result<UdpSocket> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: creating an AF_INET6/SOCK_DGRAM UDP socket with FD_CLOEXEC.
+    let raw = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: freshly created valid socket fd.
+    let sock = unsafe { UdpSocket::from_raw_fd(raw) };
+    unsafe {
+        let flags = libc::fcntl(sock.as_raw_fd(), libc::F_GETFD);
+        if flags >= 0 {
+            let _ = libc::fcntl(sock.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+        let off: libc::c_int = 0;
+        let _ = libc::setsockopt(
+            sock.as_raw_fd(),
+            libc::IPPROTO_IPV6,
+            libc::IPV6_V6ONLY,
+            (&raw const off).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+    let SocketAddr::V6(v6) = addr else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected IPv6 address",
+        ));
+    };
+    let mut sin6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+    sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+    sin6.sin6_port = v6.port().to_be();
+    sin6.sin6_addr.s6_addr = v6.ip().octets();
+    // SAFETY: valid sockaddr_in6 struct bound on our owned socket fd.
+    let rc = unsafe {
+        libc::bind(
+            sock.as_raw_fd(),
+            (&raw const sin6).cast(),
+            std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(sock)
+}
+
+async fn write_all_unix(sock: &UnixStream, buf: &[u8]) -> io::Result<()> {
+    let mut off = 0usize;
+    while off < buf.len() {
+        sock.writable().await?;
+        match sock.try_io(Interest::WRITABLE, || {
+            #[cfg(target_os = "linux")]
+            let flags = libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT;
+            #[cfg(not(target_os = "linux"))]
+            let flags = libc::MSG_DONTWAIT;
+            // SAFETY: open connected socket fd and valid buffer slice.
+            let n = unsafe {
+                libc::send(
+                    sock.as_raw_fd(),
+                    buf[off..].as_ptr().cast(),
+                    buf.len() - off,
+                    flags,
+                )
+            };
+            if n < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        }) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "viewer closed before ok reply",
+                ));
+            }
+            Ok(n) => off += n,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Convenience helper for testing or simple target resolvers built from a closure.
+pub fn target_resolver_fn<F, Fut>(f: F) -> Arc<dyn TargetResolver>
+where
+    F: Fn(String, String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<ResolvedTarget, StreamDialError>> + Send + 'static,
+{
+    struct FnResolver<F>(F);
+    impl<F, Fut> TargetResolver for FnResolver<F>
+    where
+        F: Fn(String, String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<ResolvedTarget, StreamDialError>> + Send + 'static,
+    {
+        fn resolve(
+            &self,
+            verified_caller: String,
+            service: String,
+        ) -> Pin<Box<dyn Future<Output = Result<ResolvedTarget, StreamDialError>> + Send + '_>>
+        {
+            Box::pin((self.0)(verified_caller, service))
+        }
+    }
+    Arc::new(FnResolver(f))
+}
+
+/// Convenience helper for building a [`NudgeSender`] from an async closure.
+pub fn nudge_sender_fn<F, Fut>(f: F) -> Arc<dyn NudgeSender>
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    struct FnNudge<F>(F);
+    impl<F, Fut> NudgeSender for FnNudge<F>
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
+        fn send_nudge(
+            &self,
+            leaf_host: String,
+        ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>> {
+            Box::pin((self.0)(leaf_host))
+        }
+    }
+    Arc::new(FnNudge(f))
+}
+
+// Re-export `STREAM_ERR_TOO_MANY` usage check helper in tests if needed.
+#[allow(dead_code)]
+const _: &str = STREAM_ERR_TOO_MANY;
