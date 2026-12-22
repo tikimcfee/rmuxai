@@ -25,10 +25,11 @@ use agent_bus::dp::{
     dp_socket_path, peer_dp_addr,
 };
 use agent_bus::{
-    AliveToken, CancelFn, Conn, Context, DEFAULT_RPC_TIMEOUT, DpNudgeRequest, LinkTracker,
-    LinkTryRecv, MAX_STREAMS_PER_CALLER, MAX_STREAMS_PER_HOST, ResolvedService, RpcClient,
-    STREAM_WINDOW, ServiceResolver, StreamCounts, StreamDialError, StreamErrorCode,
-    StreamOpenReply, StreamSockReq, StreamTarget, StreamTargetConfig, serves_dp_key,
+    AliveToken, CancelFn, CappedServiceResolver, Conn, Context, DEFAULT_RPC_TIMEOUT,
+    DpNudgeRequest, LinkTracker, LinkTryRecv, MAX_STREAMS_PER_CALLER, MAX_STREAMS_PER_HOST,
+    ResolvedService, RpcClient, STREAM_WINDOW, ServiceResolver, SharedStreamCaps, StreamCounts,
+    StreamDialError, StreamErrorCode, StreamOpenReply, StreamSockReq, StreamTarget,
+    StreamTargetConfig, serves_dp_key,
 };
 use agent_store::{CommandRecord, Store, Time};
 
@@ -86,6 +87,9 @@ pub(crate) struct StreamDpConfig {
     /// Optional metadata-only `command_log` audit handler for `<bus_dir>/data.sock`
     /// channel open/close events (NEVER receives payload bytes).
     pub channel_audit: Option<DpAuditHandlerFn>,
+    /// Optional shared incoming stream cap counter enforcing
+    /// `MAX_STREAMS_PER_HOST` / `MAX_STREAMS_PER_CALLER` across Zenoh + QUIC (`I4`).
+    pub shared_caps: Option<Arc<SharedStreamCaps>>,
 }
 
 impl std::fmt::Debug for StreamDpConfig {
@@ -95,6 +99,7 @@ impl std::fmt::Debug for StreamDpConfig {
             .field("is_hub", &self.is_hub)
             .field("dp_port", &self.dp_port)
             .field("channel_audit", &self.channel_audit.is_some())
+            .field("shared_caps", &self.shared_caps.is_some())
             .finish()
     }
 }
@@ -106,6 +111,7 @@ impl Default for StreamDpConfig {
             is_hub: false,
             dp_port: DEFAULT_DP_PORT,
             channel_audit: None,
+            shared_caps: None,
         }
     }
 }
@@ -233,6 +239,7 @@ impl DpBridge {
         tracker: &Arc<LinkTracker>,
         active_flag: &Arc<AtomicBool>,
         stop_ctx: &Context,
+        shared_caps: &Arc<SharedStreamCaps>,
     ) -> Option<Self> {
         if !dp_cfg.enabled {
             return None;
@@ -245,14 +252,19 @@ impl DpBridge {
         let stop = Arc::new(AtomicBool::new(false));
 
         // 1. Register target resolver synchronously BEFORE advertising `serves/dp`
-        //    so inbound QUIC streams always hit `BusServiceResolver` (`I3`).
+        //    so inbound QUIC streams always hit `BusServiceResolver` (`I3`) and
+        //    share the exact same `SharedStreamCaps` counter as Zenoh (`I4`).
         let (resolver_wake_wr, resolver_thread) = if cfg.serve_target
             && let Some(resolver) = &cfg.resolver
         {
             match DpIpcClient::connect_target_resolver(&dp_sock) {
                 Ok(sock) => match nonblocking_pipe() {
                     Ok((wake_rd, wake_wr)) => {
-                        let res_cl = Arc::clone(resolver);
+                        let res_cl: Arc<dyn ServiceResolver> =
+                            Arc::new(CappedServiceResolver::new(
+                                Arc::clone(resolver),
+                                Arc::clone(shared_caps),
+                            ));
                         let stop_cl = Arc::clone(&stop);
                         match std::thread::Builder::new()
                             .name("bus-dp-resolver".into())
@@ -867,6 +879,10 @@ fn try_open_session(
             return None;
         }
     };
+    let shared_caps = dp_cfg
+        .shared_caps
+        .clone()
+        .unwrap_or_else(|| SharedStreamCaps::new(MAX_STREAMS_PER_HOST, MAX_STREAMS_PER_CALLER));
     if cfg.serve_target
         && let Some(resolver) = &cfg.resolver
     {
@@ -876,6 +892,7 @@ fn try_open_session(
                 tcfg.max_streams_per_host = MAX_STREAMS_PER_HOST;
                 tcfg.max_streams_per_caller = MAX_STREAMS_PER_CALLER;
                 tcfg.open_timeout = cfg.open_timeout;
+                tcfg.shared_caps = Some(Arc::clone(&shared_caps));
                 match StreamTarget::start(target_conn.clone(), tcfg, Arc::clone(resolver)) {
                     Ok(t) => active_target.set(Some((Arc::new(t), target_conn))),
                     Err(e) => {
@@ -894,7 +911,15 @@ fn try_open_session(
             }
         }
     }
-    let dp_bridge = DpBridge::start(cfg, dp_cfg, &op_conn, tracker, dp_active, stop_ctx);
+    let dp_bridge = DpBridge::start(
+        cfg,
+        dp_cfg,
+        &op_conn,
+        tracker,
+        dp_active,
+        stop_ctx,
+        &shared_caps,
+    );
     Some((alive_conn, op_conn, dp_bridge))
 }
 
@@ -4082,6 +4107,11 @@ mod tests {
                 .filter(|op| **op != agent_bus::OP_STREAM)
                 .map(|s| (*s).to_string())
                 .collect();
+            let hub_serves_stream = super::super::bus::remote_ops_serves_stream(&ops_no_stream);
+            assert!(
+                !hub_serves_stream,
+                "ops_no_stream must derive serve_target == false"
+            );
             let hub_d = agent_bus::start_daemon_with_dp(
                 DaemonConfig {
                     dir: hub_dir.path().to_path_buf(),
@@ -4118,6 +4148,26 @@ mod tests {
             )
             .unwrap();
 
+            // Pass a REAL accepting resolver alongside `serve_target` derived from
+            // `--remote-ops` (`T1`): if `cfg.serve_target &&` were removed from
+            // `DpBridge::start`, this resolver would be registered and the QUIC
+            // dial below would succeed instead of being refused!
+            let real_resolver: Arc<dyn ServiceResolver> =
+                Arc::new(FnResolver(Box::new(|_c, _s| {
+                    let (bus_end, mut svc_end) = UnixStream::pair().unwrap();
+                    std::thread::spawn(move || {
+                        let mut b = [0u8; 4096];
+                        while let Ok(n) = svc_end.read(&mut b) {
+                            if n == 0 || svc_end.write_all(&b[..n]).is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    Ok(ResolvedService {
+                        stream: bus_end,
+                        on_close: None,
+                    })
+                })));
             let hub_sock = stream_socket_path(hub_dir.path());
             let leaf_sock = stream_socket_path(leaf_dir.path());
             let mut hub_srv = StreamServer::start_with_dp(
@@ -4127,8 +4177,8 @@ mod tests {
                     own_host: "hub".into(),
                     bus_dir: hub_dir.path().to_path_buf(),
                     connect: make_connector(hub_dir.path().to_path_buf(), "hub".into()),
-                    serve_target: false,
-                    resolver: None,
+                    serve_target: hub_serves_stream,
+                    resolver: Some(real_resolver),
                     open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
                 },
                 StreamDpConfig {
@@ -4740,6 +4790,7 @@ mod tests {
                 is_hub: true,
                 dp_port: hub_dp_port,
                 channel_audit: Some(hub_audit),
+                shared_caps: None,
             },
         )
         .unwrap();
@@ -4874,7 +4925,7 @@ mod tests {
             assert_eq!(
                 next_frame(),
                 DataFrame::StreamReset {
-                    stream_id: 0,
+                    stream_id: agent_bus::dp::RESET_INBOUND,
                     error_code: ERR_SUPERSEDED,
                 }
             );
@@ -4941,5 +4992,273 @@ mod tests {
         hub_srv.stop();
         leaf_d.shutdown();
         hub_d.shutdown();
+    }
+
+    #[test]
+    fn dp_e2e_shared_stream_caps_across_zenoh_and_quic() {
+        let Some(busd) = installed_busd() else {
+            return;
+        };
+        let hub_dir = short_tempdir();
+        let leaf_dir = short_tempdir();
+        let hub_id = init_identity(hub_dir.path(), "hub").unwrap();
+        let leaf_id = init_identity(leaf_dir.path(), "leaf").unwrap();
+        trust_peer(hub_dir.path(), leaf_id.public_bundle("")).unwrap();
+
+        let hub_d = agent_bus::start_daemon_with_dp(
+            DaemonConfig {
+                dir: hub_dir.path().to_path_buf(),
+                host: "hub".into(),
+                leaf_listen: "127.0.0.1:0".into(),
+                remote_ops: None,
+                busd_path: Some(busd.clone()),
+            },
+            agent_bus::DaemonDpConfig {
+                dp_listen: Some("127.0.0.1:0".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let hub_dp_addr = hub_d.dp_addr().to_string();
+        let hub_dp_port = hub_dp_addr.parse::<std::net::SocketAddr>().unwrap().port();
+        trust_peer(
+            leaf_dir.path(),
+            hub_id.public_bundle(&format!("tls://{}", hub_d.leaf_addr())),
+        )
+        .unwrap();
+        let leaf_d = agent_bus::start_daemon_with_dp(
+            DaemonConfig {
+                dir: leaf_dir.path().to_path_buf(),
+                host: "leaf".into(),
+                leaf_listen: String::new(),
+                remote_ops: None,
+                busd_path: Some(busd),
+            },
+            agent_bus::DaemonDpConfig {
+                dp_port: Some(hub_dp_port),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Shared per-caller cap = 2 across BOTH Zenoh (`StreamTarget`) AND QUIC (`dp.sock`) (`I4`).
+        let shared_caps = SharedStreamCaps::new(4, 2);
+        let hub_res: Arc<dyn ServiceResolver> = Arc::new(FnResolver(Box::new(|_c, _s| {
+            let (bus_end, mut svc_end) = UnixStream::pair().unwrap();
+            std::thread::spawn(move || {
+                let mut b = [0u8; 4096];
+                while let Ok(n) = svc_end.read(&mut b) {
+                    if n == 0 || svc_end.write_all(&b[..n]).is_err() {
+                        break;
+                    }
+                }
+            });
+            Ok(ResolvedService {
+                stream: bus_end,
+                on_close: None,
+            })
+        })));
+        let hub_sock = stream_socket_path(hub_dir.path());
+        let leaf_sock = stream_socket_path(leaf_dir.path());
+        let mut hub_srv = StreamServer::start_with_dp(
+            &hub_sock,
+            None,
+            StreamServerConfig {
+                own_host: "hub".into(),
+                bus_dir: hub_dir.path().to_path_buf(),
+                connect: make_connector(hub_dir.path().to_path_buf(), "hub".into()),
+                serve_target: true,
+                resolver: Some(hub_res),
+                open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
+            },
+            StreamDpConfig {
+                enabled: true,
+                is_hub: true,
+                dp_port: hub_dp_port,
+                shared_caps: Some(Arc::clone(&shared_caps)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let hub_alive_conn = connect_local(hub_dir.path(), "hub").unwrap();
+        let _hub_alive = hub_alive_conn.declare_alive(&subject_alive("hub")).unwrap();
+
+        let mut leaf_srv = StreamServer::start_with_dp(
+            &leaf_sock,
+            None,
+            StreamServerConfig {
+                own_host: "leaf".into(),
+                bus_dir: leaf_dir.path().to_path_buf(),
+                connect: make_connector(leaf_dir.path().to_path_buf(), "leaf".into()),
+                serve_target: false,
+                resolver: None,
+                open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
+            },
+            StreamDpConfig {
+                enabled: true,
+                is_hub: false,
+                dp_port: hub_dp_port,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert!(
+            leaf_srv
+                .status_handle()
+                .tracker()
+                .wait_host_serves_dp("hub", true, TEST_TIMEOUT)
+        );
+        assert!(
+            leaf_srv
+                .status_handle()
+                .tracker()
+                .wait_host_alive("hub", true, TEST_TIMEOUT)
+        );
+
+        // 1. Open stream #1 via Zenoh directly (`LinkTracker::open`) -> consumes slot 1/2.
+        let z_tracker = Arc::clone(leaf_srv.status_handle().tracker());
+        let (z1_app, z1_bridge) = UnixStream::pair().unwrap();
+        let z1_opened = z_tracker
+            .open("hub", "termd/agents")
+            .expect("Zenoh stream #1 must succeed");
+        let z1_pump = std::thread::spawn(move || z1_opened.run_pump(z1_bridge, Vec::new()));
+        assert_eq!(shared_caps.counts().0, 1);
+
+        // 2. Open stream #2 via QUIC (`dp.sock`) -> consumes slot 2/2.
+        let (q1_app, q1_bridge) = UnixStream::pair().unwrap();
+        let q1_resp = DpIpcClient::dial(
+            &dp_socket_path(leaf_dir.path()),
+            &DpDialParams::new("hub", "termd/agents").with_peer_addr(&hub_dp_addr),
+            q1_bridge.as_raw_fd(),
+        )
+        .unwrap();
+        assert!(
+            matches!(q1_resp, DpIpcResp::Dial { ok: true, .. }),
+            "{q1_resp:?}"
+        );
+        assert_eq!(shared_caps.counts().0, 2);
+
+        // 3. Stream #3 via QUIC MUST be rejected with `too_many` (no fallback).
+        let (_q2_app, q2_bridge) = UnixStream::pair().unwrap();
+        let q2_resp = DpIpcClient::dial(
+            &dp_socket_path(leaf_dir.path()),
+            &DpDialParams::new("hub", "termd/agents").with_peer_addr(&hub_dp_addr),
+            q2_bridge.as_raw_fd(),
+        )
+        .unwrap();
+        match q2_resp {
+            DpIpcResp::Dial {
+                ok,
+                code,
+                fallback_zenoh,
+                ..
+            } => {
+                assert!(!ok);
+                assert!(!fallback_zenoh);
+                assert_eq!(code, "too_many");
+            }
+            other => panic!("expected too_many on QUIC #3, got {other:?}"),
+        }
+
+        // 4. Stream #3 via Zenoh MUST ALSO be rejected with `too_many`!
+        let z2_err = match z_tracker.open("hub", "termd/agents") {
+            Ok(_) => panic!("Zenoh #3 must be rejected with too_many"),
+            Err(e) => e,
+        };
+        assert_eq!(z2_err.code, StreamErrorCode::TooMany);
+
+        // 5. Close Zenoh stream #1 -> slot frees -> QUIC stream #3 now succeeds!
+        drop(z1_app);
+        let _ = z1_pump.join();
+        agent_base::await_::until("shared cap drops to 1 after Zenoh close", || {
+            let n = shared_caps.counts().0;
+            (format!("count={n}"), n == 1)
+        });
+        let (q3_app, q3_bridge) = UnixStream::pair().unwrap();
+        let q3_resp = DpIpcClient::dial(
+            &dp_socket_path(leaf_dir.path()),
+            &DpDialParams::new("hub", "termd/agents").with_peer_addr(&hub_dp_addr),
+            q3_bridge.as_raw_fd(),
+        )
+        .unwrap();
+        assert!(
+            matches!(q3_resp, DpIpcResp::Dial { ok: true, .. }),
+            "{q3_resp:?}"
+        );
+        assert_eq!(shared_caps.counts().0, 2);
+
+        // 6. Close both QUIC streams -> shared cap returns cleanly to 0!
+        drop(q1_app);
+        drop(q3_app);
+        agent_base::await_::until("shared cap returns to 0 after QUIC closes", || {
+            let n = shared_caps.counts().0;
+            (format!("count={n}"), n == 0)
+        });
+
+        leaf_srv.stop();
+        hub_srv.stop();
+        drop(_hub_alive);
+        hub_alive_conn.close();
+        leaf_d.shutdown();
+        hub_d.shutdown();
+    }
+
+    #[test]
+    fn dp_e2e_startup_failure_preserves_zenoh_control_plane_and_reports_error() {
+        let Some(busd) = installed_busd() else {
+            return;
+        };
+        let hub_dir = short_tempdir();
+        let _hub_id = init_identity(hub_dir.path(), "hub").unwrap();
+
+        // Hold a UDP port so `agent-busd`'s QUIC listener bind fails (`I2`).
+        let blocker = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let blocked_addr = blocker.local_addr().unwrap().to_string();
+
+        let hub_d = agent_bus::start_daemon_with_dp(
+            DaemonConfig {
+                dir: hub_dir.path().to_path_buf(),
+                host: "hub".into(),
+                leaf_listen: "127.0.0.1:0".into(),
+                remote_ops: None,
+                busd_path: Some(busd),
+            },
+            agent_bus::DaemonDpConfig {
+                dp_listen: Some(blocked_addr),
+                ..Default::default()
+            },
+        )
+        .expect("DP startup failure must NOT prevent agent-busd from starting Zenoh control plane");
+
+        assert!(
+            hub_d.dp_addr().is_empty(),
+            "dp_addr must be empty on DP bind failure"
+        );
+        assert!(
+            !hub_d.dp_error().is_empty(),
+            "dp_error must record the DP startup failure for `agent bus status`"
+        );
+
+        // Zenoh control plane works cleanly even with DP down.
+        let conn = connect_local(hub_dir.path(), "hub").expect("Zenoh control plane must work");
+        let _alive = conn.declare_alive(&subject_alive("hub")).unwrap();
+        conn.flush_timeout(TEST_TIMEOUT).unwrap();
+
+        // Verify `agent bus status` formatting reports `failed (...)`.
+        let status = super::super::bus::BusDataPlaneStatus {
+            error: hub_d.dp_error().to_string(),
+            ..Default::default()
+        };
+        let rendered = super::super::bus::format_data_plane_status(&status);
+        assert!(
+            rendered.starts_with("failed ("),
+            "unexpected status format: {rendered}"
+        );
+
+        drop(_alive);
+        conn.close();
+        hub_d.shutdown();
+        drop(blocker);
     }
 }

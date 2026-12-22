@@ -273,18 +273,28 @@ pub fn candidates(pg: &Pg, o: &Options) -> Result<Vec<Candidate>> {
 /// ordered `chunks`), so `select_with` / `copied_crates` / `read` never touch
 /// hub-local disk for `origin_host != ""`.
 pub(crate) fn load_remote_texts(pg: &Pg, cands: &mut [Candidate]) -> Result<()> {
-    let remote_keys: Vec<String> = cands
-        .iter()
-        .filter(|c| !c.origin_host.is_empty() && !c.content_key.is_empty())
-        .map(|c| c.content_key.clone())
-        .collect();
-    let mut blob_by_key: HashMap<String, Vec<u8>> = HashMap::new();
-    if !remote_keys.is_empty() {
+    let mut hosts: Vec<String> = Vec::new();
+    let mut keys: Vec<String> = Vec::new();
+    let mut seen: HashSet<(&str, &str)> = HashSet::new();
+    for c in cands.iter() {
+        if !c.origin_host.is_empty()
+            && !c.content_key.is_empty()
+            && seen.insert((c.origin_host.as_str(), c.content_key.as_str()))
+        {
+            hosts.push(c.origin_host.clone());
+            keys.push(c.content_key.clone());
+        }
+    }
+    let mut blob_by_key: HashMap<(String, String), Vec<u8>> = HashMap::new();
+    if !keys.is_empty() {
         for r in pg.query(
-            "SELECT content_key, body FROM blobs WHERE content_key = ANY($1)",
-            &[&remote_keys],
+            "SELECT b.origin_host, b.content_key, b.body
+             FROM blobs b
+             JOIN unnest($1::text[], $2::text[]) AS q(origin_host, content_key)
+               ON b.origin_host = q.origin_host AND b.content_key = q.content_key",
+            &[&hosts, &keys],
         )? {
-            blob_by_key.insert(r.get(0), r.get(1));
+            blob_by_key.insert((r.get(0), r.get(1)), r.get(2));
         }
     }
     let mut need_chunks: Vec<String> = Vec::new();
@@ -292,7 +302,7 @@ pub(crate) fn load_remote_texts(pg: &Pg, cands: &mut [Candidate]) -> Result<()> 
         if c.origin_host.is_empty() {
             continue;
         }
-        if let Some(body) = blob_by_key.get(&c.content_key)
+        if let Some(body) = blob_by_key.get(&(c.origin_host.clone(), c.content_key.clone()))
             && !crate::files::is_binary(body)
             && let Ok(text) = String::from_utf8(body.clone())
         {

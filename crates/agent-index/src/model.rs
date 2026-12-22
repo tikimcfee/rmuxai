@@ -131,18 +131,14 @@ pub fn file_of(id: &str) -> &str {
     id.split('#').next().unwrap_or(id)
 }
 
-/// Namespaces a project name for a remote host (`<origin_host>/<project>`),
-/// keeping hub-local names (`origin_host == ""`) unchanged. Idempotent.
+/// Namespaces a raw wire project name for a remote host (`<origin_host>/<project>`),
+/// keeping hub-local names (`origin_host == ""`) unchanged. Always prefixes
+/// unconditionally (hub-local and wire project names are `/`-free).
 pub fn namespaced_project(origin_host: &str, project: &str) -> String {
     if origin_host.is_empty() || project.is_empty() {
         return project.to_string();
     }
-    let prefix = format!("{origin_host}/");
-    if project.starts_with(&prefix) {
-        project.to_string()
-    } else {
-        format!("{prefix}{project}")
-    }
+    format!("{origin_host}/{project}")
 }
 
 /// The project's display name with any `<origin_host>/` prefix stripped.
@@ -156,23 +152,21 @@ pub fn display_project<'a>(project: &'a str, origin_host: &str) -> &'a str {
         .unwrap_or(project)
 }
 
-/// Namespaces a root id for a remote host (`@<origin_host>/<root>`), keeping
-/// hub-local root ids (`@<root>`) unchanged. Idempotent.
+/// Namespaces a raw wire root id for a remote host (`@<origin_host>/<root>`),
+/// keeping hub-local root ids (`@<root>`) unchanged. Always prefixes
+/// unconditionally.
 pub fn namespaced_root(origin_host: &str, root_id: &str) -> String {
     if origin_host.is_empty() || root_id.is_empty() {
         return root_id.to_string();
     }
     let stripped = root_id.strip_prefix('@').unwrap_or(root_id);
-    let prefix = format!("{origin_host}/");
-    if stripped.starts_with(&prefix) {
-        format!("@{stripped}")
-    } else {
-        format!("@{prefix}{stripped}")
-    }
+    format!("@{origin_host}/{stripped}")
 }
 
-/// Namespaces any entity id for a remote host, keeping hub-local ids
-/// (`origin_host == ""`) 100% unchanged. Idempotent.
+/// Namespaces a raw wire entity id for a remote host, keeping hub-local ids
+/// (`origin_host == ""`) 100% unchanged. Always prefixes unconditionally (never
+/// passes through an id that happens to start with `<origin_host>/` or
+/// `<origin_host>:`), preventing hub/remote collisions when `origin_host == project_name`.
 pub fn namespaced_entity_id(origin_host: &str, id: &str) -> String {
     if origin_host.is_empty() || id.is_empty() {
         return id.to_string();
@@ -181,30 +175,15 @@ pub fn namespaced_entity_id(origin_host: &str, id: &str) -> String {
         return namespaced_root(origin_host, id);
     }
     if let Some(rest) = id.strip_prefix("memory:") {
-        let prefix = format!("{origin_host}/");
-        return if rest.starts_with(&prefix) {
-            id.to_string()
-        } else {
-            format!("memory:{prefix}{rest}")
-        };
+        return format!("memory:{origin_host}/{rest}");
     }
     if let Some(rest) = id.strip_prefix("session:") {
-        let prefix = format!("{origin_host}:");
-        return if rest.starts_with(&prefix) {
-            id.to_string()
-        } else {
-            format!("session:{prefix}{rest}")
-        };
+        return format!("session:{origin_host}:{rest}");
     }
     if id.starts_with("work:") || id.starts_with("concept:") || id.starts_with("friction:") {
         return id.to_string();
     }
-    let prefix = format!("{origin_host}/");
-    if id.starts_with(&prefix) {
-        id.to_string()
-    } else {
-        format!("{prefix}{id}")
-    }
+    format!("{origin_host}/{id}")
 }
 
 /// Whether `arg` has the syntactic form of an entity id rather than a

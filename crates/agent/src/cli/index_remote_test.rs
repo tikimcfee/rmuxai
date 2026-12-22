@@ -1341,9 +1341,15 @@ fn dp_index_sync_v1_end_to_end_over_loopback_quic_data_sock() {
 
             if let Some(ref url) = pg_url_for_srv {
                 let pg = agent_index::pg::Pg::connect(url, &schema_for_srv).unwrap();
-                agent_index::ingest::serve_sync_stream(&pg, &notice.caller, &mut ch_fd, |p| {
-                    pokes.push(p.to_string());
-                })
+                agent_index::ingest::serve_sync_stream(
+                    &pg,
+                    &notice.caller,
+                    "hub",
+                    &mut ch_fd,
+                    |p| {
+                        pokes.push(p.to_string());
+                    },
+                )
                 .unwrap();
             } else {
                 // Pure wire-mode fallback when AGENT_INDEX_PG is unset: still verifies full
@@ -1539,6 +1545,7 @@ fn test_index_sync_listener_stale_sock_and_refusal_clean_shutdown() {
         "idx".into(),
         Config::default(),
         watch_sock.clone(),
+        "hub".into(),
     )
     .expect("start listener guard 1");
 
@@ -1562,6 +1569,7 @@ fn test_index_sync_listener_stale_sock_and_refusal_clean_shutdown() {
         "idx".into(),
         Config::default(),
         watch_sock,
+        "hub".into(),
     )
     .expect("start listener guard 2");
 
@@ -1609,4 +1617,164 @@ fn test_index_sync_listener_stale_sock_and_refusal_clean_shutdown() {
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
         other => panic!("refused listener hammered data.sock unexpectedly: {other:?}"),
     }
+}
+
+/// Regression test for `M8`: verifies `agent index watch`'s `data.sock`
+/// listener handles accepted ingest channels concurrently (bounded pool) so
+/// one stalled edge connection NEVER blocks a second edge from being served!
+#[cfg(target_os = "linux")]
+#[test]
+fn test_index_sync_listener_concurrent_workers_no_head_of_line_blocking() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::fd::{AsRawFd as _, RawFd};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::time::Duration;
+
+    fn send_one_fd(sock: &UnixStream, payload: &[u8], fd: RawFd) {
+        let mut iov = libc::iovec {
+            iov_base: payload.as_ptr() as *mut libc::c_void,
+            iov_len: payload.len(),
+        };
+        let mut cmsg_buf =
+            vec![0u8; unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize];
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_buf.as_mut_ptr() as *mut libc::c_void;
+        msg.msg_controllen = cmsg_buf.len();
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            assert!(!cmsg.is_null());
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as usize;
+            std::ptr::copy_nonoverlapping(
+                &fd as *const RawFd as *const u8,
+                libc::CMSG_DATA(cmsg),
+                std::mem::size_of::<RawFd>(),
+            );
+            let n = libc::sendmsg(sock.as_raw_fd(), &msg, libc::MSG_NOSIGNAL);
+            assert!(
+                n as usize == payload.len(),
+                "sendmsg failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+
+    let Some((pg_url, _)) = agent_index::pg::Pg::from_env() else {
+        return;
+    };
+    let schema = format!(
+        "idx_test_conc_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0)
+    );
+    let pg = agent_index::pg::Pg::connect(&pg_url, &schema).unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bus_dir = tmp.path().join("bus");
+    std::fs::create_dir_all(&bus_dir).unwrap();
+    let data_sock = agent_bus::dp::data_socket_path(&bus_dir);
+    let watch_sock = tmp.path().join("watch.sock");
+
+    let listener = UnixListener::bind(&data_sock).unwrap();
+    let _guard = crate::cli::index::start_index_sync_listener(
+        bus_dir,
+        pg_url,
+        schema,
+        Config::default(),
+        watch_sock,
+        "hub".into(),
+    )
+    .expect("start concurrent listener");
+
+    // Accept the watcher's `op: "listen"` registration and send `{"ok":true}\n`.
+    let (mut reg_sock, _) = listener.accept().unwrap();
+    reg_sock
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(reg_sock.try_clone().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(req["op"], "listen");
+    reg_sock.write_all(b"{\"ok\":true}\n").unwrap();
+    reg_sock.flush().unwrap();
+
+    let make_notice = |caller: &str, channel_id: u16| -> Vec<u8> {
+        let mut buf = serde_json::to_vec(&agent_bus::dp::ListenerAcceptNotice {
+            caller: caller.into(),
+            capability: agent_index::sync_wire::CAPABILITY_INDEX_SYNC_V1.into(),
+            mode: agent_bus::dp::DataChannelMode::ReliableStream,
+            paired_control: false,
+            framing: agent_bus::dp::DataChannelFraming::LenU32,
+            meta: None,
+            channel_id,
+            max_datagram_payload: 0,
+        })
+        .unwrap();
+        buf.push(b'\n');
+        buf
+    };
+
+    // Deliver connection #1 (`laptop-2`) that stalls completely (never sends HELLO!).
+    let (stalled_cli, stalled_srv) = UnixStream::pair().unwrap();
+    let n1 = make_notice("laptop-2", 1);
+    send_one_fd(&reg_sock, &n1, stalled_srv.as_raw_fd());
+    drop(stalled_srv);
+
+    // Immediately deliver connection #2 (`workstation`) and run a real HELLO -> HELLO_ACK!
+    // If the accept loop were single-threaded, connection #2 would hang for 60 s behind #1.
+    let (mut fast_cli, fast_srv) = UnixStream::pair().unwrap();
+    fast_cli
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    fast_cli
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let n2 = make_notice("workstation", 2);
+    send_one_fd(&reg_sock, &n2, fast_srv.as_raw_fd());
+    drop(fast_srv);
+
+    agent_index::sync_wire::write_msg(
+        &mut fast_cli,
+        &agent_index::sync_wire::SyncMsg::Hello(agent_index::sync_wire::Hello {
+            sync_id: "sync-conc-2".into(),
+            scrub_version: agent_index::sync_wire::SCRUB_VERSION.into(),
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    let ack = agent_index::sync_wire::read_msg(&mut fast_cli)
+        .expect("second peer must not be blocked behind stalled peer #1");
+    assert!(
+        matches!(ack, Some(agent_index::sync_wire::SyncMsg::HelloAck(ref a)) if a.accepted),
+        "expected accepted HelloAck for second concurrent peer, got {ack:?}"
+    );
+
+    // Also verify self-ingest (`caller == "hub"`) through the listener is refused immediately!
+    let (mut self_cli, self_srv) = UnixStream::pair().unwrap();
+    self_cli
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let n3 = make_notice("hub", 3);
+    send_one_fd(&reg_sock, &n3, self_srv.as_raw_fd());
+    drop(self_srv);
+    let self_resp = agent_index::sync_wire::read_msg(&mut self_cli).unwrap();
+    assert!(
+        matches!(self_resp, Some(agent_index::sync_wire::SyncMsg::Error(ref e)) if e.code == "refused"),
+        "self-ingest from hub host must be refused, got {self_resp:?}"
+    );
+
+    // Clean up stalled client and drop guard cleanly without deadlock.
+    drop(stalled_cli);
+    drop(fast_cli);
+    drop(self_cli);
+    drop(reg_sock);
+    let _ = pg.drop_schema();
 }

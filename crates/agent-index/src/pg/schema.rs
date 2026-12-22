@@ -32,11 +32,14 @@ CREATE TABLE IF NOT EXISTS sync_state (
 );
 
 CREATE TABLE IF NOT EXISTS blobs (
-    content_key text PRIMARY KEY,
+    origin_host text NOT NULL,
+    content_key text NOT NULL,
     body bytea NOT NULL,
     sha256 text NOT NULL,
-    updated_at timestamptz NOT NULL DEFAULT now()
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (origin_host, content_key)
 );
+CREATE INDEX IF NOT EXISTS idx_blobs_content_key_sha256 ON blobs (content_key, sha256);
 
 CREATE UNLOGGED TABLE IF NOT EXISTS ingest_stage (
     origin_host text NOT NULL,

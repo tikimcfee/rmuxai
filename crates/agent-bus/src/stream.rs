@@ -1747,6 +1747,124 @@ fn run_stream_pump(
 // StreamTarget: target-host stream acceptor (B1, B2, B3, B6)
 // ---------------------------------------------------------------------------
 
+/// Shared target-side incoming stream cap counter enforcing `MAX_STREAMS_PER_HOST`
+/// and `MAX_STREAMS_PER_CALLER` across BOTH Zenoh (`StreamTarget`) and QUIC
+/// (`dp.sock` target resolve) so a caller can never bypass caps by splitting
+/// streams across transports (`I4`).
+#[derive(Debug)]
+pub struct SharedStreamCaps {
+    max_per_host: usize,
+    max_per_caller: usize,
+    state: Mutex<SharedCapState>,
+}
+
+#[derive(Debug, Default)]
+struct SharedCapState {
+    total: usize,
+    by_caller: BTreeMap<String, usize>,
+}
+
+impl SharedStreamCaps {
+    pub fn new(max_per_host: usize, max_per_caller: usize) -> Arc<Self> {
+        Arc::new(Self {
+            max_per_host,
+            max_per_caller,
+            state: Mutex::new(SharedCapState::default()),
+        })
+    }
+
+    /// Atomically reserves one incoming stream slot for `caller`, failing with
+    /// [`StreamErrorCode::TooMany`] if either the host or per-caller ceiling is
+    /// already reached across all transports.
+    pub fn try_acquire(
+        self: &Arc<Self>,
+        caller: &str,
+    ) -> Result<SharedStreamSlotGuard, StreamDialError> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let caller_count = st.by_caller.get(caller).copied().unwrap_or(0);
+        if st.total >= self.max_per_host {
+            return Err(StreamDialError::new(
+                StreamErrorCode::TooMany,
+                format!("host stream cap ({}) reached", self.max_per_host),
+            ));
+        }
+        if caller_count >= self.max_per_caller {
+            return Err(StreamDialError::new(
+                StreamErrorCode::TooMany,
+                format!(
+                    "per-caller stream cap ({}) reached for {caller}",
+                    self.max_per_caller
+                ),
+            ));
+        }
+        st.total += 1;
+        *st.by_caller.entry(caller.to_string()).or_insert(0) += 1;
+        drop(st);
+        Ok(SharedStreamSlotGuard {
+            caps: Arc::clone(self),
+            caller: caller.to_string(),
+        })
+    }
+
+    /// Returns the combined `(total, by_caller)` active incoming stream counts
+    /// across Zenoh and QUIC.
+    pub fn counts(&self) -> (usize, BTreeMap<String, usize>) {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (st.total, st.by_caller.clone())
+    }
+}
+
+/// RAII slot guard releasing a [`SharedStreamCaps`] reservation on drop.
+pub struct SharedStreamSlotGuard {
+    caps: Arc<SharedStreamCaps>,
+    caller: String,
+}
+
+impl Drop for SharedStreamSlotGuard {
+    fn drop(&mut self) {
+        let mut st = self.caps.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.total = st.total.saturating_sub(1);
+        if let Some(c) = st.by_caller.get_mut(&self.caller) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                st.by_caller.remove(&self.caller);
+            }
+        }
+    }
+}
+
+/// [`ServiceResolver`] wrapper that acquires a [`SharedStreamCaps`] slot before
+/// delegating to `inner` and binds the RAII slot guard to the returned
+/// `on_close` hook so QUIC target resolves share the exact same caps as Zenoh
+/// [`StreamTarget`] (`I4`).
+pub struct CappedServiceResolver {
+    inner: Arc<dyn ServiceResolver>,
+    caps: Arc<SharedStreamCaps>,
+}
+
+impl CappedServiceResolver {
+    pub fn new(inner: Arc<dyn ServiceResolver>, caps: Arc<SharedStreamCaps>) -> Self {
+        Self { inner, caps }
+    }
+}
+
+impl ServiceResolver for CappedServiceResolver {
+    fn connect(&self, caller: &str, service: &str) -> Result<ResolvedService, StreamDialError> {
+        let slot_guard = self.caps.try_acquire(caller)?;
+        let ResolvedService { stream, on_close } = self.inner.connect(caller, service)?;
+        let wrapped_on_close: StreamCloseHook = Box::new(move |reason, dur| {
+            if let Some(inner_hook) = on_close {
+                inner_hook(reason, dur);
+            }
+            drop(slot_guard);
+        });
+        Ok(ResolvedService {
+            stream,
+            on_close: Some(wrapped_on_close),
+        })
+    }
+}
+
 /// Configuration for [`StreamTarget`].
 #[derive(Debug, Clone)]
 pub struct StreamTargetConfig {
@@ -1759,6 +1877,10 @@ pub struct StreamTargetConfig {
     /// after declaring `rmux/<host>/stream/open/*` (default `true`; tests can set
     /// `false` to verify B1 gating before calling [`StreamTarget::declare_serves_stream`]).
     pub declare_serves: bool,
+    /// Optional shared incoming stream cap counter shared across Zenoh + QUIC (`I4`).
+    /// When `None`, [`StreamTarget::start`] creates a standalone counter sized from
+    /// `max_streams_per_host` / `max_streams_per_caller`.
+    pub shared_caps: Option<Arc<SharedStreamCaps>>,
 }
 
 impl StreamTargetConfig {
@@ -1770,6 +1892,7 @@ impl StreamTargetConfig {
             window: STREAM_WINDOW,
             open_timeout: DEFAULT_RPC_TIMEOUT,
             declare_serves: true,
+            shared_caps: None,
         }
     }
 }
@@ -1782,8 +1905,6 @@ struct CallerDeletedRing {
 
 struct TargetRegistry {
     stopped: bool,
-    total: usize,
-    by_caller: BTreeMap<String, usize>,
     active: HashMap<(String, String), StreamAbort>,
     by_caller_ids: HashMap<String, HashSet<String>>,
     /// Per-caller bounded FIFO rings of recently-deleted stream tokens so mesh
@@ -1799,8 +1920,6 @@ impl TargetRegistry {
     fn new() -> Self {
         Self {
             stopped: false,
-            total: 0,
-            by_caller: BTreeMap::new(),
             active: HashMap::new(),
             by_caller_ids: HashMap::new(),
             deleted_by_caller: HashMap::new(),
@@ -1845,6 +1964,7 @@ struct TargetShared {
     cfg: StreamTargetConfig,
     conn: Conn,
     resolver: Arc<dyn ServiceResolver>,
+    caps: Arc<SharedStreamCaps>,
     stop_ctx: Context,
     reg: Mutex<TargetRegistry>,
     workers_cv: Condvar,
@@ -1856,18 +1976,12 @@ struct TargetSlotGuard {
     shared: Arc<TargetShared>,
     caller: String,
     stream_id: String,
+    _cap_guard: SharedStreamSlotGuard,
 }
 
 impl Drop for TargetSlotGuard {
     fn drop(&mut self) {
         let mut reg = self.shared.reg.lock().unwrap_or_else(|e| e.into_inner());
-        reg.total = reg.total.saturating_sub(1);
-        if let Some(c) = reg.by_caller.get_mut(&self.caller) {
-            *c = c.saturating_sub(1);
-            if *c == 0 {
-                reg.by_caller.remove(&self.caller);
-            }
-        }
         let key = (self.caller.clone(), self.stream_id.clone());
         reg.active.remove(&key);
         #[cfg(feature = "test-seams")]
@@ -1922,10 +2036,14 @@ impl StreamTarget {
         }
 
         let (stop_ctx, stop_cancel) = Context::with_cancel(&Context::background());
+        let caps = cfg.shared_caps.clone().unwrap_or_else(|| {
+            SharedStreamCaps::new(cfg.max_streams_per_host, cfg.max_streams_per_caller)
+        });
         let shared = Arc::new(TargetShared {
             cfg: cfg.clone(),
             conn: conn.clone(),
             resolver,
+            caps,
             stop_ctx: stop_ctx.clone(),
             reg: Mutex::new(TargetRegistry::new()),
             workers_cv: Condvar::new(),
@@ -2091,10 +2209,10 @@ impl StreamTarget {
         Ok(())
     }
 
-    /// Current active incoming stream count and breakdown by verified caller host.
+    /// Current active incoming stream count and breakdown by verified caller host
+    /// (combined across Zenoh and QUIC when backed by [`SharedStreamCaps`]).
     pub fn counts(&self) -> (usize, BTreeMap<String, usize>) {
-        let reg = self.shared.reg.lock().unwrap_or_else(|e| e.into_inner());
-        (reg.total, reg.by_caller.clone())
+        self.shared.caps.counts()
     }
 
     /// Waits on `workers_cv` until all active incoming stream workers have
@@ -2290,7 +2408,6 @@ fn handle_target_open(shared: &Arc<TargetShared>, msg: Msg) {
     let reserved = {
         let mut reg = shared.reg.lock().unwrap_or_else(|e| e.into_inner());
         let key = (caller.clone(), req.stream_id.clone());
-        let caller_count = reg.by_caller.get(&caller).copied().unwrap_or(0);
         if reg.stopped {
             Err(StreamOpenReply::err(
                 StreamErrorCode::BusDown.as_str(),
@@ -2306,43 +2423,31 @@ fn handle_target_open(shared: &Arc<TargetShared>, msg: Msg) {
                 StreamErrorCode::Refused.as_str(),
                 "duplicate stream id already open",
             ))
-        } else if reg.total >= shared.cfg.max_streams_per_host {
-            Err(StreamOpenReply::err(
-                StreamErrorCode::TooMany.as_str(),
-                format!(
-                    "host stream cap ({}) reached",
-                    shared.cfg.max_streams_per_host
-                ),
-            ))
-        } else if caller_count >= shared.cfg.max_streams_per_caller {
-            Err(StreamOpenReply::err(
-                StreamErrorCode::TooMany.as_str(),
-                format!(
-                    "per-caller stream cap ({}) reached for {caller}",
-                    shared.cfg.max_streams_per_caller
-                ),
-            ))
         } else {
-            reg.total += 1;
-            *reg.by_caller.entry(caller.clone()).or_insert(0) += 1;
-            reg.active.insert(key.clone(), abort.clone());
-            #[cfg(feature = "test-seams")]
-            reg.rx_states.insert(key, Arc::clone(&rx_state));
-            reg.by_caller_ids
-                .entry(caller.clone())
-                .or_default()
-                .insert(req.stream_id.clone());
-            reg.active_workers += 1;
-            Ok((
-                TargetSlotGuard {
-                    shared: Arc::clone(shared),
-                    caller: caller.clone(),
-                    stream_id: req.stream_id.clone(),
-                },
-                WorkerCountGuard {
-                    shared: Arc::clone(shared),
-                },
-            ))
+            match shared.caps.try_acquire(&caller) {
+                Err(err) => Err(err.to_open_reply()),
+                Ok(cap_guard) => {
+                    reg.active.insert(key.clone(), abort.clone());
+                    #[cfg(feature = "test-seams")]
+                    reg.rx_states.insert(key, Arc::clone(&rx_state));
+                    reg.by_caller_ids
+                        .entry(caller.clone())
+                        .or_default()
+                        .insert(req.stream_id.clone());
+                    reg.active_workers += 1;
+                    Ok((
+                        TargetSlotGuard {
+                            shared: Arc::clone(shared),
+                            caller: caller.clone(),
+                            stream_id: req.stream_id.clone(),
+                            _cap_guard: cap_guard,
+                        },
+                        WorkerCountGuard {
+                            shared: Arc::clone(shared),
+                        },
+                    ))
+                }
+            }
         }
     };
     let (slot_guard, worker_guard) = match reserved {

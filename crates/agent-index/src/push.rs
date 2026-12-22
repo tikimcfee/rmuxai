@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 
 use agent_dream::scrub;
 use agent_source::GitSource;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
@@ -119,6 +119,59 @@ impl PushCheckpoint {
     }
 }
 
+/// Cached metadata for one unchanged local session so `agent index push` passes
+/// known session keys into `sessions::session_notes` and avoids re-parsing
+/// unchanged JSONL transcripts on every push (`I11`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CachedSession {
+    /// Raw `sessions::key_of(s, cfg)` (path + size + mtime + reader config).
+    pub raw_key: String,
+    /// `SCRUB_VERSION` under which `entity` was computed.
+    pub scrub_version: String,
+    /// Pre-scrubbed `WireEntity` metadata (no chunks / transcript body stored).
+    pub entity: WireEntity,
+}
+
+/// Per-hub local cache of unchanged session keys & wire metadata (`I11`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct SessionCache {
+    pub hub_host: String,
+    #[serde(default)]
+    pub entries: HashMap<String, CachedSession>,
+}
+
+impl SessionCache {
+    pub fn path_for_checkpoint(cp_path: &Path) -> PathBuf {
+        PathBuf::from(format!("{}.sessions.json", cp_path.display()))
+    }
+
+    pub fn load(path: &Path, hub_host: &str) -> Self {
+        let Ok(bytes) = std::fs::read(path) else {
+            return Self {
+                hub_host: hub_host.to_string(),
+                entries: HashMap::new(),
+            };
+        };
+        match serde_json::from_slice::<Self>(&bytes) {
+            Ok(c) if c.hub_host == hub_host => c,
+            _ => Self {
+                hub_host: hub_host.to_string(),
+                entries: HashMap::new(),
+            },
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+        std::fs::write(&tmp, serde_json::to_vec(self)?)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+}
+
 /// Report returned by [`push_over_stream`].
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct PushReport {
@@ -138,6 +191,22 @@ pub struct PushReport {
     pub wire_bytes_sent: usize,
     pub secret_files_blocked: usize,
     pub pasted_blocks_dropped: usize,
+    /// Number of project files whose bytes were lazily read for `WANT`.
+    pub files_loaded: usize,
+    /// Number of project files lazily chunked for `WANT`.
+    pub files_chunked: usize,
+    /// Number of local session transcripts actually parsed from disk.
+    pub sessions_parsed: usize,
+}
+
+/// Lightweight ledger-only snapshot of one project computed BEFORE `HELLO`
+/// (`I11`): holds NO file bytes and NO chunks in RAM.
+#[derive(Debug, Clone)]
+pub struct PreparedProjectMeta {
+    pub project: Project,
+    pub summary: WireProjectSummary,
+    pub manifest: Manifest,
+    pub secret_files_blocked: usize,
 }
 
 /// Snapshot of one project ready to stream over `index.sync/v1`, with
@@ -232,20 +301,24 @@ pub fn is_project_opted_out(p: &Project, cfg: &Config) -> bool {
     Path::new(&p.path).join(NO_INDEX_MARKER).exists()
 }
 
-/// Builds a hygiene-checked snapshot of one project from the edge's SQLite crawl
-/// ledger and working tree.
-pub fn prepare_project(
+/// Builds a lightweight ledger-only snapshot of one project BEFORE `HELLO` (`I11`):
+/// reads SQLite metadata and git ignore/HEAD state (fail-closed on git errors, `M8`),
+/// and NEVER reads project file bytes from disk or chunks any file.
+pub fn prepare_project_summary(
     sq: &Connection,
     p: &Project,
     cfg: &Config,
     sync_id: &str,
-) -> Result<PreparedProject> {
+) -> Result<PreparedProjectMeta> {
     let dir = Path::new(&p.path);
-    let git_src = if p.is_git {
-        GitSource::open(dir).ok()
-    } else {
-        None
-    };
+    let git_src =
+        if p.is_git {
+            Some(GitSource::open(dir).with_context(|| {
+                format!("opening git repo for project {} (fail-closed)", p.name)
+            })?)
+        } else {
+            None
+        };
     let (branch, head_commit) = match &git_src {
         Some(src) => {
             let head = src.head().ok().flatten().unwrap_or_default();
@@ -315,7 +388,8 @@ pub fn prepare_project(
         }
     }
 
-    // Batch-check `.gitignore` for git repos as defense-in-depth before wire serialization.
+    // Batch-check `.gitignore` for git repos (fail-closed per `M8`: never silently
+    // treat files as non-ignored if `git check-ignore` fails).
     let ignored_rels: HashSet<String> = if let Some(src) = &git_src {
         let abs_paths: Vec<PathBuf> = ents
             .iter()
@@ -326,7 +400,9 @@ pub fn prepare_project(
             HashSet::new()
         } else {
             src.check_ignored_batch(&abs_paths)
-                .unwrap_or_default()
+                .with_context(|| {
+                    format!("checking .gitignore for project {} (fail-closed)", p.name)
+                })?
                 .into_iter()
                 .filter_map(|p| {
                     p.strip_prefix(dir)
@@ -339,71 +415,30 @@ pub fn prepare_project(
         HashSet::new()
     };
 
-    let cut = if cfg.default_chunking() {
-        String::new()
-    } else {
-        format!("@{}x{}", cfg.chunks.max_lines, cfg.chunks.max_bytes)
-    };
     let full_project = p.crawled_depth == "full";
 
     let mut blocked_files: HashSet<String> = HashSet::new();
     let mut secret_files_blocked = 0usize;
     let mut manifest_files = Vec::new();
-    let mut blobs: HashMap<String, Vec<u8>> = HashMap::new();
-    let mut chunks: HashMap<String, WireChunkEntry> = HashMap::new();
+    let mut chunk_eligible_ids: HashSet<String> = HashSet::new();
 
-    // First pass: check every file entity against mandatory pre-wire hygiene.
+    // First pass: check every file entity against mandatory pre-wire hygiene
+    // using ledger metadata ONLY (zero file byte reads before HELLO!).
     for e in ents.iter().filter(|e| e.kind == "file") {
         if path_is_hygiene_blocked(&e.rel) || ignored_rels.contains(&e.rel) {
             blocked_files.insert(e.id.clone());
             secret_files_blocked += 1;
             continue;
         }
-        let mut has_blob = false;
-        let mut wants_chunks = false;
-        if e.no_content.is_empty()
+        let has_blob = e.no_content.is_empty()
             && !e.content_key.is_empty()
-            && (e.size as u64) <= files::MAX_CONTENT
-            && let Some(bytes) = crawl::read_inside(dir, &e.rel)
-            && (bytes.len() as u64) <= files::MAX_CONTENT
-            && !files::is_binary(&bytes)
-        {
-            has_blob = true;
-            blobs
-                .entry(e.content_key.clone())
-                .or_insert_with(|| bytes.clone());
-            if full_project && cfg.chunks.file_kinds.iter().any(|k| k == &e.file_kind) {
-                let text = String::from_utf8_lossy(&bytes);
-                let markdown = e.lang == "markdown";
-                let corpus = corpus_of(&e.kind, &e.file_kind).to_string();
-                let wire_chunks: Vec<WireChunk> = chunk_text(&text, markdown, &cfg.chunks)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, ch)| WireChunk {
-                        ord: i as i32,
-                        line_start: ch.line_start as i32,
-                        line_end: ch.line_end as i32,
-                        heading: ch.heading,
-                        text: ch.text,
-                        meta: serde_json::json!({"corpus": corpus, "headings": ch.path}),
-                    })
-                    .collect();
-                if !wire_chunks.is_empty() {
-                    wants_chunks = true;
-                    chunks.insert(
-                        e.id.clone(),
-                        WireChunkEntry {
-                            entity_id: e.id.clone(),
-                            content_key: e.content_key.clone(),
-                            chunk_key: format!("{}{cut}|{CHUNK_META_VERSION}", e.content_key),
-                            corpus,
-                            chunks: wire_chunks,
-                            part: 0,
-                            total_parts: 1,
-                        },
-                    );
-                }
-            }
+            && (e.size as u64) <= files::MAX_CONTENT;
+        let wants_chunks = has_blob
+            && e.size > 0
+            && full_project
+            && cfg.chunks.file_kinds.iter().any(|k| k == &e.file_kind);
+        if wants_chunks {
+            chunk_eligible_ids.insert(e.id.clone());
         }
         manifest_files.push(ManifestFile {
             rel: e.rel.clone(),
@@ -417,6 +452,7 @@ pub fn prepare_project(
             no_content: e.no_content.clone(),
             has_blob,
             wants_chunks,
+            sha256: String::new(),
         });
     }
 
@@ -453,7 +489,7 @@ pub fn prepare_project(
             importance: e.importance,
             seed: seeds.remove(&e.id).unwrap_or_default(),
             labels: labels_by_ent.remove(&e.id).unwrap_or_default(),
-            wants_chunks: chunks.contains_key(&e.id),
+            wants_chunks: chunk_eligible_ids.contains(&e.id),
         });
     }
 
@@ -555,12 +591,178 @@ pub fn prepare_project(
     summary.tree_digest = digest.clone();
     manifest.tree_digest = digest;
 
-    Ok(PreparedProject {
+    Ok(PreparedProjectMeta {
+        project: p.clone(),
         summary,
         manifest,
+        secret_files_blocked,
+    })
+}
+
+/// Streams each eligible file of a CHANGED project in 8 KiB slices to populate
+/// `ManifestFile.sha256` (for `I10` verified cross-host donor dedup) and verify
+/// symlink/size/binary hygiene WITHOUT retaining any file bytes or chunks in RAM.
+pub fn hydrate_manifest_hashes(meta: &mut PreparedProjectMeta) {
+    let dir = Path::new(&meta.project.path);
+    let mut dropped_chunk_ids: HashSet<String> = HashSet::new();
+    for f in &mut meta.manifest.files {
+        if !f.has_blob {
+            continue;
+        }
+        match crawl::hash_inside(dir, &f.rel) {
+            Some(sha) => {
+                f.sha256 = sha;
+            }
+            None => {
+                f.has_blob = false;
+                if f.wants_chunks {
+                    f.wants_chunks = false;
+                    dropped_chunk_ids.insert(f.entity_id.clone());
+                }
+            }
+        }
+    }
+    if !dropped_chunk_ids.is_empty() {
+        for e in &mut meta.manifest.entities {
+            if dropped_chunk_ids.contains(&e.id) {
+                e.wants_chunks = false;
+            }
+        }
+    }
+}
+
+/// Lazily loads file bytes and cuts chunks ONLY for files explicitly requested
+/// in `want` (`I11`), returning `(blobs, chunks, files_loaded, files_chunked)`.
+pub fn load_wanted_project_items(
+    meta: &PreparedProjectMeta,
+    want: &crate::sync_wire::Want,
+    cfg: &Config,
+) -> (
+    HashMap<String, Vec<u8>>,
+    HashMap<String, WireChunkEntry>,
+    usize,
+    usize,
+) {
+    let dir = Path::new(&meta.project.path);
+    let want_blobs: HashSet<&str> = want.want_blobs.iter().map(String::as_str).collect();
+    let want_chunks: HashSet<&str> = want.want_chunks.iter().map(String::as_str).collect();
+    let cut = if cfg.default_chunking() {
+        String::new()
+    } else {
+        format!("@{}x{}", cfg.chunks.max_lines, cfg.chunks.max_bytes)
+    };
+    let full_project = meta.project.crawled_depth == "full";
+
+    let mut blobs: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut chunks: HashMap<String, WireChunkEntry> = HashMap::new();
+    let mut files_loaded = 0usize;
+    let mut files_chunked = 0usize;
+
+    for f in &meta.manifest.files {
+        if !f.has_blob || f.content_key.is_empty() {
+            continue;
+        }
+        let need_blob =
+            want_blobs.contains(f.content_key.as_str()) && !blobs.contains_key(&f.content_key);
+        let need_chunks = full_project
+            && f.wants_chunks
+            && want_chunks.contains(f.entity_id.as_str())
+            && cfg.chunks.file_kinds.iter().any(|k| k == &f.file_kind);
+        if !need_blob && !need_chunks {
+            continue;
+        }
+        let Some(bytes) = crawl::read_inside(dir, &f.rel) else {
+            continue;
+        };
+        if (bytes.len() as u64) > files::MAX_CONTENT || files::is_binary(&bytes) {
+            continue;
+        }
+        files_loaded += 1;
+        if need_chunks {
+            let text = String::from_utf8_lossy(&bytes);
+            let markdown = f.lang == "markdown";
+            let corpus = corpus_of("file", &f.file_kind).to_string();
+            let wire_chunks: Vec<WireChunk> = chunk_text(&text, markdown, &cfg.chunks)
+                .into_iter()
+                .enumerate()
+                .map(|(i, ch)| WireChunk {
+                    ord: i as i32,
+                    line_start: ch.line_start as i32,
+                    line_end: ch.line_end as i32,
+                    heading: ch.heading,
+                    text: ch.text,
+                    meta: serde_json::json!({"corpus": corpus, "headings": ch.path}),
+                })
+                .collect();
+            if !wire_chunks.is_empty() {
+                files_chunked += 1;
+                chunks.insert(
+                    f.entity_id.clone(),
+                    WireChunkEntry {
+                        entity_id: f.entity_id.clone(),
+                        content_key: f.content_key.clone(),
+                        chunk_key: format!("{}{cut}|{CHUNK_META_VERSION}", f.content_key),
+                        corpus,
+                        chunks: wire_chunks,
+                        part: 0,
+                        total_parts: 1,
+                    },
+                );
+            }
+        }
+        if need_blob {
+            blobs.insert(f.content_key.clone(), bytes);
+        }
+    }
+
+    (blobs, chunks, files_loaded, files_chunked)
+}
+
+/// Builds a full hygiene-checked snapshot of one project (including all blobs
+/// and chunks) from the edge's SQLite crawl ledger and working tree.
+pub fn prepare_project(
+    sq: &Connection,
+    p: &Project,
+    cfg: &Config,
+    sync_id: &str,
+) -> Result<PreparedProject> {
+    let mut meta = prepare_project_summary(sq, p, cfg, sync_id)?;
+    hydrate_manifest_hashes(&mut meta);
+    let all_want = crate::sync_wire::Want {
+        project: p.name.clone(),
+        want_blobs: meta
+            .manifest
+            .files
+            .iter()
+            .filter(|f| f.has_blob && !f.content_key.is_empty())
+            .map(|f| f.content_key.clone())
+            .collect(),
+        want_chunks: meta
+            .manifest
+            .files
+            .iter()
+            .filter(|f| f.wants_chunks)
+            .map(|f| f.entity_id.clone())
+            .collect(),
+        donor_hits: 0,
+    };
+    let (blobs, chunks, _, _) = load_wanted_project_items(&meta, &all_want, cfg);
+    for f in &mut meta.manifest.files {
+        if f.wants_chunks && !chunks.contains_key(&f.entity_id) {
+            f.wants_chunks = false;
+        }
+    }
+    for e in &mut meta.manifest.entities {
+        if e.wants_chunks && !chunks.contains_key(&e.id) {
+            e.wants_chunks = false;
+        }
+    }
+    Ok(PreparedProject {
+        summary: meta.summary,
+        manifest: meta.manifest,
         blobs,
         chunks,
-        secret_files_blocked,
+        secret_files_blocked: meta.secret_files_blocked,
     })
 }
 
@@ -574,6 +776,32 @@ pub fn prepare_side(
     session_refs: &[SessionRef],
     sync_id: &str,
 ) -> PreparedSide {
+    prepare_side_with_cache(
+        cfg,
+        projects,
+        memory_dirs,
+        data_dir,
+        session_refs,
+        sync_id,
+        "",
+        None,
+    )
+    .0
+}
+
+/// Same as [`prepare_side`], passing cached known session keys from `cache` into
+/// `sessions::session_notes` so unchanged session transcripts are never re-parsed (`I11`).
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_side_with_cache(
+    cfg: &Config,
+    projects: &[(String, String)],
+    memory_dirs: &[PathBuf],
+    data_dir: &Path,
+    session_refs: &[SessionRef],
+    sync_id: &str,
+    hub_host: &str,
+    cache: Option<&SessionCache>,
+) -> (PreparedSide, SessionCache, usize) {
     let mut out = PreparedSide {
         manifest: Manifest {
             sync_id: sync_id.to_string(),
@@ -585,8 +813,13 @@ pub fn prepare_side(
         },
         ..Default::default()
     };
+    let mut next_cache = SessionCache {
+        hub_host: hub_host.to_string(),
+        entries: HashMap::new(),
+    };
+    let mut sessions_parsed = 0usize;
 
-    let mut raw_notes: Vec<SideNote> = Vec::new();
+    let mut raw_notes: Vec<(SideNote, Option<String>)> = Vec::new();
     let mut mem_digests: Vec<String> = Vec::new();
     let mut sess_digests: Vec<String> = Vec::new();
 
@@ -615,19 +848,39 @@ pub fn prepare_side(
             )[..20]
                 .to_string();
             mem_digests.push(format!("{}:{}", note.id, note.key));
-            raw_notes.push(note);
+            raw_notes.push((note, None));
         }
     }
 
     if cfg.sync.include_sessions && !session_refs.is_empty() {
-        let known = HashMap::new();
+        let mut known: HashMap<String, String> = HashMap::new();
+        if let Some(c) = cache {
+            for (id, entry) in &c.entries {
+                if entry.scrub_version == SCRUB_VERSION && !entry.raw_key.is_empty() {
+                    known.insert(id.clone(), entry.raw_key.clone());
+                }
+            }
+        }
         let (notes, srep) = sessions::session_notes(session_refs, &known, projects, &cfg.sessions);
+        sessions_parsed = srep.read;
         out.pasted_blocks_dropped += srep.pasted_blocks;
         for mut note in notes {
             // Hard drop `#pasted` entities — NEVER enter wire bytes!
             if note.corpus == "pasted" || is_pasted_id(&note.id) {
                 continue;
             }
+            if note.keep {
+                if let Some(cached) = cache.and_then(|c| c.entries.get(&note.id)) {
+                    sess_digests.push(format!(
+                        "{}:{}",
+                        cached.entity.id, cached.entity.content_key
+                    ));
+                    out.manifest.entities.push(cached.entity.clone());
+                    next_cache.entries.insert(note.id.clone(), cached.clone());
+                }
+                continue;
+            }
+            let raw_key = note.key.clone();
             let (title, d1) = scrub_text_drop_pasted(&note.title);
             let (seed, d2) = scrub_text_drop_pasted(&note.seed);
             let (body, d3) = scrub_text_drop_pasted(&note.body);
@@ -647,7 +900,7 @@ pub fn prepare_side(
                 format!(
                     "{}\0{}\0{}\0{}",
                     note.id,
-                    note.key,
+                    raw_key,
                     note.chunks.len(),
                     SCRUB_VERSION
                 )
@@ -655,7 +908,7 @@ pub fn prepare_side(
             )[..20]
                 .to_string();
             sess_digests.push(format!("{}:{}", note.id, note.key));
-            raw_notes.push(note);
+            raw_notes.push((note, Some(raw_key)));
         }
     }
 
@@ -668,7 +921,7 @@ pub fn prepare_side(
         out.session_digest = sha256_hex(sess_digests.join("\n").as_bytes());
     }
 
-    for note in raw_notes {
+    for (note, raw_session_key) in raw_notes {
         if note.corpus == "pasted" || is_pasted_id(&note.id) {
             continue;
         }
@@ -731,8 +984,8 @@ pub fn prepare_side(
                 },
             );
         }
-        out.manifest.entities.push(WireEntity {
-            id: note.id,
+        let wire_entity = WireEntity {
+            id: note.id.clone(),
             corpus: note.corpus.clone(),
             kind: note.kind,
             project: note.project,
@@ -740,7 +993,7 @@ pub fn prepare_side(
             rel: note.name.clone(),
             name: note.name,
             path: note.path,
-            file_kind: note.corpus,
+            file_kind: note.corpus.clone(),
             lang: String::new(),
             size: note.body.len() as i64,
             lines: note.body.lines().count() as i64,
@@ -755,12 +1008,24 @@ pub fn prepare_side(
             seed: note.seed,
             labels: Vec::new(),
             wants_chunks: has_chunks,
-        });
+        };
+        if let Some(raw_key) = raw_session_key {
+            next_cache.entries.insert(
+                note.id,
+                CachedSession {
+                    raw_key,
+                    scrub_version: SCRUB_VERSION.to_string(),
+                    entity: wire_entity.clone(),
+                },
+            );
+        }
+        out.manifest.entities.push(wire_entity);
     }
 
+    out.manifest.entities.sort_by(|a, b| a.id.cmp(&b.id));
     out.manifest.tree_digest =
         sha256_hex(format!("mem:{}\nsess:{}", out.memory_digest, out.session_digest).as_bytes());
-    out
+    (out, next_cache, sessions_parsed)
 }
 
 /// Splits a [`Manifest`] into `<= max_part_bytes` JSON parts (`part = 0, 1, ...`,
@@ -1069,29 +1334,41 @@ pub fn push_over_stream<S: Read + Write>(
         .unwrap_or_else(new_sync_id);
     let resume_sync_id = prev_cp.as_ref().map(|c| c.sync_id.clone());
 
-    let mut prepared_projects = Vec::with_capacity(selected.len());
+    // I11: Compute lightweight ledger-only summaries & `tree_digest` BEFORE `HELLO`
+    // (ZERO project file bytes loaded or chunked before hub confirms what changed!).
+    let mut project_metas = Vec::with_capacity(selected.len());
     let mut secret_files_blocked = 0usize;
     for p in &selected {
-        let prep = prepare_project(&ix.conn, p, cfg, &sync_id)?;
-        secret_files_blocked += prep.secret_files_blocked;
-        prepared_projects.push(prep);
+        let meta = prepare_project_summary(&ix.conn, p, cfg, &sync_id)?;
+        secret_files_blocked += meta.secret_files_blocked;
+        project_metas.push(meta);
     }
 
     let proj_pairs: Vec<(String, String)> = selected
         .iter()
         .map(|p| (p.name.clone(), p.path.clone()))
         .collect();
-    let prepared_side = if opts.project.is_none() {
-        prepare_side(
+    let sess_cache_path = opts
+        .checkpoint_path
+        .as_deref()
+        .map(SessionCache::path_for_checkpoint);
+    let prev_sess_cache = sess_cache_path
+        .as_deref()
+        .map(|p| SessionCache::load(p, &opts.hub_host));
+
+    let (mut prepared_side, next_sess_cache, mut sessions_parsed) = if opts.project.is_none() {
+        prepare_side_with_cache(
             cfg,
             &proj_pairs,
             &opts.memory_dirs,
             &opts.data_dir,
             &opts.sessions,
             &sync_id,
+            &opts.hub_host,
+            prev_sess_cache.as_ref(),
         )
     } else {
-        PreparedSide::default()
+        (PreparedSide::default(), SessionCache::default(), 0)
     };
 
     let wire_roots: Vec<WireRoot> = all_roots
@@ -1107,9 +1384,10 @@ pub fn push_over_stream<S: Read + Write>(
     let mut report = PushReport {
         hub_host: opts.hub_host.clone(),
         sync_id: sync_id.clone(),
-        projects_total: prepared_projects.len(),
+        projects_total: project_metas.len(),
         secret_files_blocked,
         pasted_blocks_dropped: prepared_side.pasted_blocks_dropped,
+        sessions_parsed,
         ..Default::default()
     };
 
@@ -1121,10 +1399,7 @@ pub fn push_over_stream<S: Read + Write>(
         resume_sync_id,
         scrub_version: SCRUB_VERSION.to_string(),
         roots: wire_roots,
-        projects: prepared_projects
-            .iter()
-            .map(|p| p.summary.clone())
-            .collect(),
+        projects: project_metas.iter().map(|p| p.summary.clone()).collect(),
         memory_digest: prepared_side.memory_digest.clone(),
         session_digest: prepared_side.session_digest.clone(),
     };
@@ -1143,7 +1418,16 @@ pub fn push_over_stream<S: Read + Write>(
     report.resume_accepted = hello_ack.resume_accepted;
     report.projects_unchanged = hello_ack.unchanged_projects.len();
 
+    let save_sess_cache = |cache: &SessionCache| {
+        if opts.project.is_none()
+            && let Some(p) = sess_cache_path.as_deref()
+        {
+            let _ = cache.save(p);
+        }
+    };
+
     if hello_ack.already_committed {
+        save_sess_cache(&next_sess_cache);
         if let Some(cp_path) = opts.checkpoint_path.as_deref() {
             PushCheckpoint::clear(cp_path);
         }
@@ -1156,14 +1440,30 @@ pub fn push_over_stream<S: Read + Write>(
         .map(String::as_str)
         .collect();
 
-    let changed_projects: Vec<&PreparedProject> = prepared_projects
+    // Reconcile `prev_cp.completed_projects` with hub's `unchanged_projects` (`I11`, `M8`):
+    // keep only deduplicated projects still confirmed unchanged by the hub, and
+    // prioritize not-yet-completed projects first on resume.
+    let prev_completed: HashSet<String> = prev_cp
+        .as_ref()
+        .map(|c| c.completed_projects.iter().cloned().collect())
+        .unwrap_or_default();
+    let mut reconciled_completed: Vec<String> = prev_completed
         .iter()
+        .filter(|name| unchanged_set.contains(name.as_str()))
+        .cloned()
+        .collect();
+    reconciled_completed.sort();
+
+    let mut changed_projects: Vec<PreparedProjectMeta> = project_metas
+        .into_iter()
         .filter(|p| !unchanged_set.contains(p.summary.name.as_str()))
         .collect();
+    changed_projects.sort_by_key(|p| prev_completed.contains(&p.summary.name));
 
-    let push_side = !prepared_side.manifest.entities.is_empty()
-        && ((!prepared_side.memory_digest.is_empty() && !hello_ack.unchanged_memory)
-            || (!prepared_side.session_digest.is_empty() && !hello_ack.unchanged_sessions));
+    // M8: on full-host syncs, send side commit whenever memory or sessions changed
+    // OR were disabled (so hub prunes stale remote memory/session rows cleanly).
+    let push_side =
+        opts.project.is_none() && (!hello_ack.unchanged_memory || !hello_ack.unchanged_sessions);
     let need_prune_commit = opts.project.is_none()
         && !hello_ack.removed_projects.is_empty()
         && changed_projects.is_empty()
@@ -1171,6 +1471,7 @@ pub fn push_over_stream<S: Read + Write>(
 
     // 1-RTT merkle short-circuit: nothing changed and nothing to prune -> done!
     if changed_projects.is_empty() && !push_side && !need_prune_commit {
+        save_sess_cache(&next_sess_cache);
         if let Some(cp_path) = opts.checkpoint_path.as_deref() {
             PushCheckpoint::clear(cp_path);
         }
@@ -1181,7 +1482,7 @@ pub fn push_over_stream<S: Read + Write>(
     let mut cp = PushCheckpoint {
         hub_host: opts.hub_host.clone(),
         sync_id: sync_id.clone(),
-        completed_projects: prev_cp.map(|c| c.completed_projects).unwrap_or_default(),
+        completed_projects: reconciled_completed,
     };
     if let Some(cp_path) = opts.checkpoint_path.as_deref() {
         cp.save(cp_path)?;
@@ -1203,89 +1504,29 @@ pub fn push_over_stream<S: Read + Write>(
         changed_projects.len() + usize::from(push_side) + usize::from(need_prune_commit);
     let mut commit_idx = 0usize;
 
-    let mut run_one = |manifest: &Manifest,
-                       blobs: &HashMap<String, Vec<u8>>,
-                       chunks: &HashMap<String, WireChunkEntry>,
-                       is_final: bool,
-                       prune_missing: bool|
-     -> Result<()> {
-        for part in split_manifest_parts(manifest, TARGET_BATCH_BYTES)? {
-            report.wire_bytes_sent += write_msg(stream, &SyncMsg::Manifest(part))?;
-        }
-        let want = match read_msg(stream)? {
-            Some(SyncMsg::Want(w)) => w,
-            Some(SyncMsg::Error(e)) => bail!("hub error on MANIFEST ({}): {}", e.code, e.message),
-            other => bail!("expected WANT from hub, got {other:?}"),
-        };
-        report.donor_hits += want.donor_hits;
-
-        let (batches, n_blobs, n_chunks) = pack_wanted_batches(
-            &sync_id,
-            &manifest.project,
-            &want,
-            blobs,
-            chunks,
-            opts.codec,
-            next_seq,
-        )?;
-        next_seq = next_seq.saturating_add(batches.len() as u32);
-        report.blobs_sent += n_blobs;
-        report.chunks_sent += n_chunks;
-
-        // Pipelined BLOB_BATCH <-> BATCH_ACK (up to MAX_INFLIGHT_BATCHES in flight).
-        let mut inflight = 0usize;
-        for batch in batches {
-            let sent = write_msg(stream, &SyncMsg::BlobBatch(batch))?;
-            report.wire_bytes_sent += sent;
-            report.batches_sent += 1;
-            pacer.pace(sent);
-            inflight += 1;
-            if inflight >= MAX_INFLIGHT_BATCHES {
-                read_batch_ack(stream)?;
-                inflight -= 1;
-            }
-        }
-        while inflight > 0 {
-            read_batch_ack(stream)?;
-            inflight -= 1;
-        }
-
-        // Send 0x07 PROJECT_COMMIT -> await 0x08 COMMIT_ACK.
-        let commit = ProjectCommit {
-            sync_id: sync_id.clone(),
-            project: manifest.project.clone(),
-            tree_digest: manifest.tree_digest.clone(),
-            is_final,
-            prune_missing,
-        };
-        report.wire_bytes_sent += write_msg(stream, &SyncMsg::ProjectCommit(commit))?;
-        let cack = match read_msg(stream)? {
-            Some(SyncMsg::CommitAck(a)) => a,
-            Some(SyncMsg::Error(e)) => {
-                bail!("hub error on PROJECT_COMMIT ({}): {}", e.code, e.message)
-            }
-            other => bail!("expected COMMIT_ACK from hub, got {other:?}"),
-        };
-        if !manifest.project.is_empty() {
-            report.projects_pushed += 1;
-            cp.completed_projects.push(manifest.project.clone());
-            if let Some(cp_path) = opts.checkpoint_path.as_deref() {
-                let _ = cp.save(cp_path);
-            }
-        }
-        report.entities_written += cack.entities_written;
-        report.entities_deleted += cack.entities_deleted;
-        Ok(())
-    };
-
-    for prep in changed_projects {
+    for mut meta in changed_projects {
         commit_idx += 1;
         let is_final = commit_idx == total_commits;
         let prune_missing = opts.project.is_none() && is_final;
-        run_one(
-            &prep.manifest,
-            &prep.blobs,
-            &prep.chunks,
+        // Stream SHA-256 hashes for this changed project ONLY (zero bytes held in RAM).
+        hydrate_manifest_hashes(&mut meta);
+        let want = send_manifest_and_want(stream, &meta.manifest, &mut report)?;
+        // Load & chunk ONLY the files requested in `WANT`, then drop after commit!
+        let (blobs, chunks, loaded, chunked) = load_wanted_project_items(&meta, &want, cfg);
+        report.files_loaded += loaded;
+        report.files_chunked += chunked;
+        stream_batches_and_commit(
+            stream,
+            &sync_id,
+            &meta.manifest,
+            &want,
+            &blobs,
+            &chunks,
+            opts,
+            &mut pacer,
+            &mut next_seq,
+            &mut cp,
+            &mut report,
             is_final,
             prune_missing,
         )?;
@@ -1295,11 +1536,48 @@ pub fn push_over_stream<S: Read + Write>(
         commit_idx += 1;
         let is_final = commit_idx == total_commits;
         let prune_missing = opts.project.is_none() && is_final;
+        let want = send_manifest_and_want(stream, &prepared_side.manifest, &mut report)?;
+        // If hub requested chunks for any cached session whose chunks were not parsed
+        // upfront (e.g. after a hub `--rebuild --all-hosts`), parse ONLY those on demand.
+        let missing_sessions: Vec<SessionRef> = want
+            .want_chunks
+            .iter()
+            .filter(|id| id.starts_with("session:") && !prepared_side.chunks.contains_key(*id))
+            .filter_map(|id| {
+                opts.sessions
+                    .iter()
+                    .find(|s| sessions::session_id(s) == *id)
+                    .cloned()
+            })
+            .collect();
+        if !missing_sessions.is_empty() {
+            let (hydrated, _, extra_parsed) = prepare_side_with_cache(
+                cfg,
+                &proj_pairs,
+                &[],
+                &opts.data_dir,
+                &missing_sessions,
+                &sync_id,
+                &opts.hub_host,
+                None,
+            );
+            sessions_parsed += extra_parsed;
+            report.sessions_parsed = sessions_parsed;
+            prepared_side.chunks.extend(hydrated.chunks);
+        }
         let empty_blobs = HashMap::new();
-        run_one(
+        stream_batches_and_commit(
+            stream,
+            &sync_id,
             &prepared_side.manifest,
+            &want,
             &empty_blobs,
             &prepared_side.chunks,
+            opts,
+            &mut pacer,
+            &mut next_seq,
+            &mut cp,
+            &mut report,
             is_final,
             prune_missing,
         )?;
@@ -1329,11 +1607,106 @@ pub fn push_over_stream<S: Read + Write>(
         }
     }
 
+    save_sess_cache(&next_sess_cache);
     if let Some(cp_path) = opts.checkpoint_path.as_deref() {
         PushCheckpoint::clear(cp_path);
     }
 
     Ok(report)
+}
+
+fn send_manifest_and_want<S: Read + Write>(
+    stream: &mut S,
+    manifest: &Manifest,
+    report: &mut PushReport,
+) -> Result<crate::sync_wire::Want> {
+    for part in split_manifest_parts(manifest, TARGET_BATCH_BYTES)? {
+        report.wire_bytes_sent += write_msg(stream, &SyncMsg::Manifest(part))?;
+    }
+    let want = match read_msg(stream)? {
+        Some(SyncMsg::Want(w)) => w,
+        Some(SyncMsg::Error(e)) => bail!("hub error on MANIFEST ({}): {}", e.code, e.message),
+        other => bail!("expected WANT from hub, got {other:?}"),
+    };
+    report.donor_hits += want.donor_hits;
+    Ok(want)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_batches_and_commit<S: Read + Write>(
+    stream: &mut S,
+    sync_id: &str,
+    manifest: &Manifest,
+    want: &crate::sync_wire::Want,
+    blobs: &HashMap<String, Vec<u8>>,
+    chunks: &HashMap<String, WireChunkEntry>,
+    opts: &PushOptions,
+    pacer: &mut BandwidthPacer,
+    next_seq: &mut u32,
+    cp: &mut PushCheckpoint,
+    report: &mut PushReport,
+    is_final: bool,
+    prune_missing: bool,
+) -> Result<()> {
+    let (batches, n_blobs, n_chunks) = pack_wanted_batches(
+        sync_id,
+        &manifest.project,
+        want,
+        blobs,
+        chunks,
+        opts.codec,
+        *next_seq,
+    )?;
+    *next_seq = next_seq.saturating_add(batches.len() as u32);
+    report.blobs_sent += n_blobs;
+    report.chunks_sent += n_chunks;
+
+    // Pipelined BLOB_BATCH <-> BATCH_ACK (up to MAX_INFLIGHT_BATCHES in flight).
+    let mut inflight = 0usize;
+    for batch in batches {
+        let sent = write_msg(stream, &SyncMsg::BlobBatch(batch))?;
+        report.wire_bytes_sent += sent;
+        report.batches_sent += 1;
+        pacer.pace(sent);
+        inflight += 1;
+        if inflight >= MAX_INFLIGHT_BATCHES {
+            read_batch_ack(stream)?;
+            inflight -= 1;
+        }
+    }
+    while inflight > 0 {
+        read_batch_ack(stream)?;
+        inflight -= 1;
+    }
+
+    // Send 0x07 PROJECT_COMMIT -> await 0x08 COMMIT_ACK.
+    let commit = ProjectCommit {
+        sync_id: sync_id.to_string(),
+        project: manifest.project.clone(),
+        tree_digest: manifest.tree_digest.clone(),
+        is_final,
+        prune_missing,
+    };
+    report.wire_bytes_sent += write_msg(stream, &SyncMsg::ProjectCommit(commit))?;
+    let cack = match read_msg(stream)? {
+        Some(SyncMsg::CommitAck(a)) => a,
+        Some(SyncMsg::Error(e)) => {
+            bail!("hub error on PROJECT_COMMIT ({}): {}", e.code, e.message)
+        }
+        other => bail!("expected COMMIT_ACK from hub, got {other:?}"),
+    };
+    if !manifest.project.is_empty() {
+        report.projects_pushed += 1;
+        if !cp.completed_projects.contains(&manifest.project) {
+            cp.completed_projects.push(manifest.project.clone());
+        }
+        if let Some(cp_path) = opts.checkpoint_path.as_deref() {
+            let _ = cp.save(cp_path);
+        }
+    }
+    report.entities_written += cack.entities_written;
+    report.entities_deleted += cack.entities_deleted;
+    Ok(())
 }
 
 fn read_batch_ack<R: Read>(stream: &mut R) -> Result<()> {

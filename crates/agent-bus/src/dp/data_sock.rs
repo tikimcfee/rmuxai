@@ -29,7 +29,7 @@ use crate::contract::STREAM_ERR_BAD_REQUEST;
 use crate::dp::channel::ListenerSpec;
 use crate::dp::endpoint::DpEndpoint;
 use crate::dp::ipc::{
-    PrivateSocketGuard, bind_private_unix_socket, send_with_fds_async, verify_peer_uid,
+    PrivateSocketGuard, bind_private_unix_socket, run_private_accept_loop, send_with_fds_async,
 };
 use crate::dp::preamble::{
     DataChannelFraming, DataChannelMode, DpChannelOpenReply, DpChannelOpenReq, MAX_PREAMBLE_LINE,
@@ -92,35 +92,24 @@ impl DataSockServer {
     /// connections against `endpoint`.
     pub fn bind(sock_path: &Path, endpoint: DpEndpoint) -> anyhow::Result<Self> {
         let (listener, guard) = bind_private_unix_socket(sock_path, DATA_SOCKET_FILE)?;
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+        let loop_shut = shutdown_rx.clone();
         let task = tokio::spawn(async move {
-            loop {
-                if *shutdown_rx.borrow() {
-                    break;
-                }
-                let accepted = tokio::select! {
-                    biased;
-                    _ = shutdown_rx.changed() => break,
-                    res = listener.accept() => res,
-                };
-                let (sock, _) = match accepted {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        tracing::debug!(error = %e, "data.sock accept error");
-                        continue;
-                    }
-                };
-                if let Err(e) = verify_peer_uid(sock.as_raw_fd()) {
-                    tracing::warn!(error = %e, "data.sock rejected connection with wrong UID");
-                    continue;
-                }
-                let ep = endpoint.clone();
-                let shut = shutdown_rx.clone();
-                tokio::spawn(async move {
-                    handle_data_sock_conn(sock, ep, shut).await;
-                });
-            }
+            run_private_accept_loop(
+                listener,
+                DATA_SOCKET_FILE,
+                loop_shut,
+                move |sock, conn_guard| {
+                    let ep = endpoint.clone();
+                    let shut = shutdown_rx.clone();
+                    tokio::spawn(async move {
+                        let _conn_guard = conn_guard;
+                        handle_data_sock_conn(sock, ep, shut).await;
+                    });
+                },
+            )
+            .await;
         });
 
         Ok(Self {

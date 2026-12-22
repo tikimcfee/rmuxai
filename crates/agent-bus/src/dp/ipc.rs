@@ -10,7 +10,7 @@
 //! - Uses `libc` directly with zero extra crate dependencies and musl/glibc/macOS
 //!   compatible `msghdr`/`cmsghdr` initialization.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -18,7 +18,7 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,7 +26,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use tokio::io::Interest;
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::dp::channel::ChannelAuditSink;
 use crate::dp::endpoint::{
@@ -1047,6 +1047,195 @@ pub(crate) fn bind_private_unix_socket(
 }
 
 // ---------------------------------------------------------------------------
+// Non-spinning private Unix accept loop with `/dev/null` reserve-FD (`I3`)
+// ---------------------------------------------------------------------------
+
+/// RAII guard tracking an active local Unix socket connection so the accept
+/// loop wakes immediately on connection close after an `EMFILE`/`ENFILE` pause.
+pub(crate) struct AcceptConnGuard {
+    active: Arc<AtomicUsize>,
+    closed_notify: Arc<Notify>,
+}
+
+impl Drop for AcceptConnGuard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+        self.closed_notify.notify_waiters();
+    }
+}
+
+const EMFILE_FALLBACK_BACKOFF: Duration = Duration::from_millis(50);
+const TRANSIENT_ACCEPT_BACKOFF: Duration = Duration::from_millis(25);
+
+/// Runs an async private Unix listener accept loop for `dp.sock` / `data.sock`
+/// using the `/dev/null` reserve-FD pattern so `EMFILE`/`ENFILE` NEVER spins
+/// the Tokio runtime at 100% CPU (`I3`).
+pub(crate) async fn run_private_accept_loop<F>(
+    listener: UnixListener,
+    label: &'static str,
+    shutdown_rx: watch::Receiver<bool>,
+    mut on_accept: F,
+) where
+    F: FnMut(UnixStream, AcceptConnGuard),
+{
+    let raw_listener_fd = listener.as_raw_fd();
+    run_private_accept_loop_with_hooks(
+        label,
+        shutdown_rx,
+        || listener.accept(),
+        move || drain_one_queued_unix_conn(raw_listener_fd),
+        || std::fs::File::open("/dev/null").ok(),
+        EMFILE_FALLBACK_BACKOFF,
+        |sock, guard| {
+            if let Err(e) = verify_peer_uid(sock.as_raw_fd()) {
+                tracing::warn!(error = %e, "{label} rejected connection with wrong UID");
+                return;
+            }
+            on_accept(sock, guard);
+        },
+    )
+    .await;
+}
+
+/// Immediately pops and drops one pending connection from `listener_fd` after
+/// releasing the reserve FD so the kernel queue stops re-firing readiness on
+/// `EMFILE`/`ENFILE` when zero connections are active.
+fn drain_one_queued_unix_conn(listener_fd: RawFd) -> bool {
+    // SAFETY: `listener_fd` is an owned non-blocking UnixListener descriptor.
+    let fd = unsafe { libc::accept(listener_fd, std::ptr::null_mut(), std::ptr::null_mut()) };
+    if fd >= 0 {
+        // SAFETY: `fd` is a newly accepted descriptor we own and close right away.
+        unsafe {
+            libc::close(fd);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Testable inner accept loop with injectable accept, reserve-FD, and drain
+/// hooks so unit tests can verify zero-spin `EMFILE`/`ENFILE` behavior cleanly.
+pub(crate) async fn run_private_accept_loop_with_hooks<T, A, AFut, D, R, H>(
+    label: &'static str,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut accept_fn: A,
+    mut drain_one_fn: D,
+    mut open_reserve: R,
+    emfile_backoff: Duration,
+    mut on_accept: H,
+) where
+    A: FnMut() -> AFut,
+    AFut: Future<Output = io::Result<(T, tokio::net::unix::SocketAddr)>>,
+    D: FnMut() -> bool,
+    R: FnMut() -> Option<std::fs::File>,
+    H: FnMut(T, AcceptConnGuard),
+{
+    let active_conns = Arc::new(AtomicUsize::new(0));
+    let closed_notify = Arc::new(Notify::new());
+    let mut reserve_fd = open_reserve();
+    let mut logged_emfile = false;
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let accepted = tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => break,
+            res = accept_fn() => res,
+        };
+        match accepted {
+            Ok((sock, _)) => {
+                logged_emfile = false;
+                if reserve_fd.is_none() {
+                    reserve_fd = open_reserve();
+                }
+                active_conns.fetch_add(1, Ordering::AcqRel);
+                let guard = AcceptConnGuard {
+                    active: Arc::clone(&active_conns),
+                    closed_notify: Arc::clone(&closed_notify),
+                };
+                on_accept(sock, guard);
+            }
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
+                if !logged_emfile {
+                    logged_emfile = true;
+                    tracing::warn!(error = %e, "{label} accept hit fd limit; pausing without spinning");
+                }
+                let active = active_conns.load(Ordering::Acquire);
+                if active > 0 {
+                    // Wait for an active handler to drop its FD (or a short fallback
+                    // backoff in case an unrelated task freed an FD).
+                    let notified = closed_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if active_conns.load(Ordering::Acquire) > 0 {
+                        tokio::select! {
+                            biased;
+                            _ = shutdown_rx.changed() => break,
+                            _ = notified => {}
+                            _ = tokio::time::sleep(emfile_backoff) => {}
+                        }
+                    }
+                    if reserve_fd.is_none() {
+                        reserve_fd = open_reserve();
+                    }
+                } else if let Some(spare) = reserve_fd.take() {
+                    // Drop reserve FD so one queued peer can be popped and closed
+                    // cleanly, preventing kernel readiness spin.
+                    drop(spare);
+                    let _ = drain_one_fn();
+                    reserve_fd = open_reserve();
+                    if reserve_fd.is_none() {
+                        let notified = closed_notify.notified();
+                        tokio::pin!(notified);
+                        notified.as_mut().enable();
+                        tokio::select! {
+                            biased;
+                            _ = shutdown_rx.changed() => break,
+                            _ = notified => {}
+                            _ = tokio::time::sleep(emfile_backoff) => {}
+                        }
+                        reserve_fd = open_reserve();
+                    }
+                } else {
+                    let notified = closed_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    tokio::select! {
+                        biased;
+                        _ = shutdown_rx.changed() => break,
+                        _ = notified => {}
+                        _ = tokio::time::sleep(emfile_backoff) => {}
+                    }
+                    reserve_fd = open_reserve();
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "{label} accept error");
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(TRANSIENT_ACCEPT_BACKOFF) => {}
+                }
+            }
+        }
+    }
+    drop(reserve_fd);
+}
+
+// ---------------------------------------------------------------------------
 // Async server inside `agent-busd` (`DpIpcServer`)
 // ---------------------------------------------------------------------------
 
@@ -1063,41 +1252,30 @@ impl DpIpcServer {
     /// local IPC requests against `endpoint`.
     pub fn bind(sock_path: &Path, endpoint: DpEndpoint) -> anyhow::Result<Self> {
         let (listener, guard) = bind_private_unix_socket(sock_path, DP_SOCKET_FILE)?;
-        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let resolver_gen = Arc::new(AtomicU64::new(0));
         let nudge_gen = Arc::new(AtomicU64::new(0));
         let audit_gen = Arc::new(AtomicU64::new(0));
 
+        let loop_shut = shutdown_rx.clone();
         let task = tokio::spawn(async move {
-            loop {
-                if *shutdown_rx.borrow() {
-                    break;
-                }
-                let accepted = tokio::select! {
-                    biased;
-                    _ = shutdown_rx.changed() => break,
-                    res = listener.accept() => res,
-                };
-                let (sock, _) = match accepted {
-                    Ok(pair) => pair,
-                    Err(e) => {
-                        tracing::debug!(error = %e, "dp.sock accept error");
-                        continue;
-                    }
-                };
-                if let Err(e) = verify_peer_uid(sock.as_raw_fd()) {
-                    tracing::warn!(error = %e, "dp.sock rejected connection with wrong UID");
-                    continue;
-                }
-                let ep = endpoint.clone();
-                let shut = shutdown_rx.clone();
-                let r_gen = Arc::clone(&resolver_gen);
-                let n_gen = Arc::clone(&nudge_gen);
-                let a_gen = Arc::clone(&audit_gen);
-                tokio::spawn(async move {
-                    handle_ipc_connection(sock, ep, shut, r_gen, n_gen, a_gen).await;
-                });
-            }
+            run_private_accept_loop(
+                listener,
+                DP_SOCKET_FILE,
+                loop_shut,
+                move |sock, conn_guard| {
+                    let ep = endpoint.clone();
+                    let shut = shutdown_rx.clone();
+                    let r_gen = Arc::clone(&resolver_gen);
+                    let n_gen = Arc::clone(&nudge_gen);
+                    let a_gen = Arc::clone(&audit_gen);
+                    tokio::spawn(async move {
+                        let _conn_guard = conn_guard;
+                        handle_ipc_connection(sock, ep, shut, r_gen, n_gen, a_gen).await;
+                    });
+                },
+            )
+            .await;
         });
 
         Ok(Self {
@@ -1286,6 +1464,7 @@ struct IpcTargetResolver {
     tx: mpsc::UnboundedSender<DpIpcTargetReq>,
     pending: Arc<Mutex<HashMap<u64, PendingTargetReply>>>,
     next_id: AtomicU64,
+    resolve_timeout: Duration,
 }
 
 impl TargetResolver for IpcTargetResolver {
@@ -1319,12 +1498,29 @@ impl TargetResolver for IpcTargetResolver {
                     "data plane target resolver disconnected",
                 ));
             }
-            let (resp, maybe_fd) = reply_rx.await.map_err(|_| {
-                StreamDialError::new(
-                    StreamErrorCode::NotReady,
-                    "data plane target resolver closed while resolving",
-                )
-            })?;
+            let (resp, maybe_fd) = match tokio::time::timeout(self.resolve_timeout, reply_rx).await
+            {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(_)) => {
+                    return Err(StreamDialError::new(
+                        StreamErrorCode::NotReady,
+                        "data plane target resolver closed while resolving",
+                    ));
+                }
+                Err(_) => {
+                    self.pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&req_id);
+                    return Err(StreamDialError::new(
+                        StreamErrorCode::Timeout,
+                        format!(
+                            "data plane target resolve timed out after {:?}",
+                            self.resolve_timeout
+                        ),
+                    ));
+                }
+            };
             if !resp.ok {
                 return Err(StreamDialError::new(
                     StreamErrorCode::parse(&resp.code),
@@ -1370,10 +1566,12 @@ async fn run_ipc_target_resolver_channel(
     let (tx, mut rx) = mpsc::unbounded_channel::<DpIpcTargetReq>();
     let pending: Arc<Mutex<HashMap<u64, PendingTargetReply>>> =
         Arc::new(Mutex::new(HashMap::new()));
+    let tx_late_close = tx.clone();
     let resolver = Arc::new(IpcTargetResolver {
         tx,
         pending: Arc::clone(&pending),
         next_id: AtomicU64::new(1),
+        resolve_timeout: endpoint.config().resolve_timeout,
     });
     let my_gen = resolver_gen.fetch_add(1, Ordering::SeqCst) + 1;
     endpoint.set_resolver(Some(resolver));
@@ -1440,9 +1638,25 @@ async fn run_ipc_target_resolver_channel(
             .unwrap_or_else(|e| e.into_inner())
             .remove(&resp.req_id);
         if let Some(tx_reply) = waiter {
-            let _ = tx_reply.send((resp, fd));
+            if let Err((late_resp, late_fd)) = tx_reply.send((resp, fd)) {
+                drop(late_fd);
+                if late_resp.ok {
+                    let _ = tx_late_close.send(DpIpcTargetReq::Closed {
+                        req_id: late_resp.req_id,
+                        reason: "resolve_timeout".to_string(),
+                        duration_ms: 0,
+                    });
+                }
+            }
         } else {
             drop(fd);
+            if resp.ok {
+                let _ = tx_late_close.send(DpIpcTargetReq::Closed {
+                    req_id: resp.req_id,
+                    reason: "resolve_timeout".to_string(),
+                    duration_ms: 0,
+                });
+            }
         }
     }
 
@@ -1451,6 +1665,7 @@ async fn run_ipc_target_resolver_channel(
     }
     pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
     writer.abort();
+    let _ = writer.await;
 }
 
 type PendingNudgeReply = oneshot::Sender<DpIpcNudgeResp>;
@@ -1602,6 +1817,7 @@ async fn run_ipc_nudge_handler_channel(
     }
     pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
     writer.abort();
+    let _ = writer.await;
 }
 
 struct IpcChannelAuditSink {
@@ -1851,7 +2067,13 @@ impl DpIpcClient {
         stop: Arc<AtomicBool>,
         stop_wake_rd: Option<RawFd>,
     ) -> anyhow::Result<()> {
-        let mut close_hooks: HashMap<u64, StreamCloseHook> = HashMap::new();
+        let write_sock = Arc::new(Mutex::new(sock.try_clone()?));
+        let close_hooks: Arc<Mutex<HashMap<u64, StreamCloseHook>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let closed_early: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(HashSet::new()));
+        let disconnected = Arc::new(AtomicBool::new(false));
+        let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
+
         while !stop.load(Ordering::SeqCst) {
             if let Some(wake_rd) = stop_wake_rd
                 && !wait_readable_or_stop(sock.as_raw_fd(), wake_rd, &stop)
@@ -1866,58 +2088,125 @@ impl DpIpcClient {
                 Ok(m) => m,
                 Err(_) => break,
             };
+            // Reap finished worker handles opportunistically so the Vec stays small.
+            workers.retain(|h| !h.is_finished());
             match msg {
                 DpIpcTargetReq::Resolve {
                     req_id,
                     verified_caller,
                     service,
-                } => match resolver.connect(&verified_caller, &service) {
-                    Ok(ResolvedService { stream, on_close }) => {
-                        if let Some(hook) = on_close {
-                            close_hooks.insert(req_id, hook);
-                        }
-                        let resp = DpIpcTargetResp {
-                            req_id,
-                            ok: true,
-                            code: String::new(),
-                            message: String::new(),
-                        };
-                        let bytes = serde_json::to_vec(&resp)?;
-                        if send_fd_frame_blocking(&sock, &bytes, Some(stream.as_raw_fd())).is_err()
-                        {
-                            if let Some(hook) = close_hooks.remove(&req_id) {
-                                hook("ipc_error", Duration::ZERO);
+                } => {
+                    // Dispatch each resolve off the IPC loop thread so one slow
+                    // target resolve (e.g. transcript-session) never stalls other
+                    // concurrent opens (`I5`, matching Zenoh `stream.rs`).
+                    let res_cl = Arc::clone(&resolver);
+                    let ws = Arc::clone(&write_sock);
+                    let hooks_cl = Arc::clone(&close_hooks);
+                    let early_cl = Arc::clone(&closed_early);
+                    let disc_cl = Arc::clone(&disconnected);
+                    if let Ok(h) = std::thread::Builder::new()
+                        .name(format!("bus-dp-resolve-{req_id}"))
+                        .spawn(move || match res_cl.connect(&verified_caller, &service) {
+                            Ok(ResolvedService { stream, on_close }) => {
+                                if disc_cl.load(Ordering::Acquire) {
+                                    if let Some(hook) = on_close {
+                                        hook("disconnected", Duration::ZERO);
+                                    }
+                                    return;
+                                }
+                                let already_closed = early_cl
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&req_id);
+                                if already_closed {
+                                    if let Some(hook) = on_close {
+                                        hook("closed_early", Duration::ZERO);
+                                    }
+                                    return;
+                                }
+                                if let Some(hook) = on_close {
+                                    hooks_cl
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(req_id, hook);
+                                }
+                                let resp = DpIpcTargetResp {
+                                    req_id,
+                                    ok: true,
+                                    code: String::new(),
+                                    message: String::new(),
+                                };
+                                let send_ok = serde_json::to_vec(&resp).ok().is_some_and(|bytes| {
+                                    let guard = ws.lock().unwrap_or_else(|e| e.into_inner());
+                                    send_fd_frame_blocking(&guard, &bytes, Some(stream.as_raw_fd()))
+                                        .is_ok()
+                                });
+                                if !send_ok {
+                                    let hook = hooks_cl
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&req_id);
+                                    if let Some(h) = hook {
+                                        h("ipc_error", Duration::ZERO);
+                                    }
+                                }
                             }
-                            break;
-                        }
-                    }
-                    Err(err) => {
+                            Err(err) => {
+                                let resp = DpIpcTargetResp {
+                                    req_id,
+                                    ok: false,
+                                    code: err.code.as_str().to_string(),
+                                    message: err.message,
+                                };
+                                if let Ok(bytes) = serde_json::to_vec(&resp) {
+                                    let guard = ws.lock().unwrap_or_else(|e| e.into_inner());
+                                    let _ = send_fd_frame_blocking(&guard, &bytes, None);
+                                }
+                            }
+                        })
+                    {
+                        workers.push(h);
+                    } else {
                         let resp = DpIpcTargetResp {
                             req_id,
                             ok: false,
-                            code: err.code.as_str().to_string(),
-                            message: err.message,
+                            code: StreamErrorCode::Refused.as_str().to_string(),
+                            message: "failed to spawn target resolve worker".to_string(),
                         };
-                        let bytes = serde_json::to_vec(&resp)?;
-                        if send_fd_frame_blocking(&sock, &bytes, None).is_err() {
-                            break;
+                        if let Ok(bytes) = serde_json::to_vec(&resp) {
+                            let guard = write_sock.lock().unwrap_or_else(|e| e.into_inner());
+                            let _ = send_fd_frame_blocking(&guard, &bytes, None);
                         }
                     }
-                },
+                }
                 DpIpcTargetReq::Closed {
                     req_id,
                     reason,
                     duration_ms,
                 } => {
-                    if let Some(hook) = close_hooks.remove(&req_id) {
+                    let hook = close_hooks
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&req_id);
+                    if let Some(hook) = hook {
                         hook(&reason, Duration::from_millis(duration_ms));
+                    } else {
+                        closed_early
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(req_id);
                     }
                 }
             }
         }
 
+        disconnected.store(true, Ordering::Release);
         // Flush any remaining open close hooks on channel disconnect.
-        for (_, hook) in close_hooks.drain() {
+        let remaining: Vec<StreamCloseHook> = {
+            let mut map = close_hooks.lock().unwrap_or_else(|e| e.into_inner());
+            map.drain().map(|(_, h)| h).collect()
+        };
+        for hook in remaining {
             hook("disconnected", Duration::ZERO);
         }
         Ok(())

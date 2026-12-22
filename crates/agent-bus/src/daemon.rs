@@ -102,6 +102,8 @@ struct ReadyReply {
     leaf_addr: String,
     #[serde(default)]
     dp_addr: String,
+    #[serde(default)]
+    dp_error: String,
 }
 
 #[derive(Deserialize)]
@@ -367,6 +369,7 @@ pub struct Daemon {
     client_url: String,
     leaf_addr: String,
     dp_addr: String,
+    dp_error: String,
     disclaimed: bool,
     monitor: ProcMonitor,
     io: Mutex<Option<DaemonIo>>,
@@ -815,6 +818,7 @@ fn start_pipeless(
         client_url: ready.client_url,
         leaf_addr: resolved_leaf_addr(ready.leaf_addr, &cfg.leaf_listen),
         dp_addr: ready.dp_addr,
+        dp_error: ready.dp_error,
         disclaimed,
         monitor,
         io: Mutex::new(Some(DaemonIo::Pipeless)),
@@ -896,6 +900,7 @@ fn start_piped(cfg: DaemonConfig, dp: &DaemonDpConfig, bin: &Path) -> anyhow::Re
         client_url: ready.client_url,
         leaf_addr: resolved_leaf_addr(ready.leaf_addr, &cfg.leaf_listen),
         dp_addr: ready.dp_addr,
+        dp_error: ready.dp_error,
         disclaimed: false,
         monitor,
         io: Mutex::new(Some(DaemonIo::Piped {
@@ -1059,6 +1064,13 @@ impl Daemon {
     /// not listening on UDP.
     pub fn dp_addr(&self) -> &str {
         &self.dp_addr
+    }
+
+    /// Data Plane startup failure reported by `agent-busd` when the QUIC Data
+    /// Plane could not start while the Zenoh control plane kept running (`I2`),
+    /// or `""` on healthy startup / when disabled.
+    pub fn dp_error(&self) -> &str {
+        &self.dp_error
     }
 
     /// Whether `agent-busd` was spawned as a disclaimed responsible process on macOS.

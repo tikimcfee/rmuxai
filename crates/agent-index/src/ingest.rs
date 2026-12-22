@@ -29,15 +29,40 @@ use crate::model::{self, Entity};
 use crate::names;
 use crate::pg::sync::{
     CHUNK_COLS, CHUNK_META_VERSION, EDGE_COLS, camel_terms, card, chunk_text, copy_in,
-    delete_entities, name_terms_of, path_terms, pg_array, read_overlay,
+    delete_entities, gc_orphan_blobs, name_terms_of, path_terms, pg_array, read_overlay,
 };
 use crate::pg::{Pg, copy_row};
 use crate::remote::is_pasted_id;
 use crate::sync_wire::{
-    BatchAck, BatchItem, BlobBatch, CommitAck, Hello, HelloAck, MAX_STAGE_BYTES_PER_HOST, Manifest,
-    ProjectCommit, SyncError, SyncMsg, TARGET_BATCH_BYTES, Want, WireChunkEntry, WireEntity,
-    WireProjectSummary, read_msg, sha256_hex, write_msg,
+    BatchAck, BatchItem, BlobBatch, CommitAck, Hello, HelloAck, MAX_MANIFEST_BYTES,
+    MAX_MANIFEST_PARTS, MAX_STAGE_BYTES_PER_HOST, Manifest, ProjectCommit, SCRUB_VERSION,
+    SyncError, SyncMsg, TARGET_BATCH_BYTES, Want, WireChunkEntry, WireEntity, WireProjectSummary,
+    read_msg_with_len, sha256_hex, write_msg,
 };
+
+/// Server-side bounds enforced during `MANIFEST` reassembly (`I9`).
+#[derive(Debug, Clone, Copy)]
+pub struct IngestLimits {
+    pub max_manifest_parts: usize,
+    pub max_manifest_bytes: usize,
+}
+
+impl Default for IngestLimits {
+    fn default() -> Self {
+        Self {
+            max_manifest_parts: MAX_MANIFEST_PARTS,
+            max_manifest_bytes: MAX_MANIFEST_BYTES,
+        }
+    }
+}
+
+struct PendingManifest {
+    manifest: Manifest,
+    seen_parts: HashSet<u32>,
+    final_part_idx: Option<u32>,
+    total_bytes: usize,
+    complete: bool,
+}
 
 /// Summary of one completed `index.sync/v1` session on the hub watcher.
 #[derive(Debug, Clone, Default)]
@@ -58,12 +83,33 @@ pub struct IngestSummary {
 }
 
 /// Serves one `index.sync/v1` channel stream for `verified_caller` (mTLS SPKI
-/// host from `agent-busd`), committing each project atomically into Postgres
-/// and invoking `on_project_commit` after each commit (to poke
-/// `watch::Request { embed_catchup: true }`).
+/// host from `agent-busd`), refusing self-ingest (`verified_caller == hub_host`),
+/// committing each project atomically into Postgres, and invoking
+/// `on_project_commit` after each commit (to poke `watch::Request { embed_catchup: true }`).
 pub fn serve_sync_stream<S: Read + Write>(
     pg: &Pg,
     verified_caller: &str,
+    hub_host: &str,
+    stream: &mut S,
+    on_project_commit: impl FnMut(&str),
+) -> Result<IngestSummary> {
+    serve_sync_stream_with_limits(
+        pg,
+        verified_caller,
+        hub_host,
+        IngestLimits::default(),
+        stream,
+        on_project_commit,
+    )
+}
+
+/// Same as [`serve_sync_stream`], with explicit [`IngestLimits`] (used in tests
+/// to exercise manifest part/byte caps without multi-megabyte fixtures).
+pub fn serve_sync_stream_with_limits<S: Read + Write>(
+    pg: &Pg,
+    verified_caller: &str,
+    hub_host: &str,
+    limits: IngestLimits,
     stream: &mut S,
     mut on_project_commit: impl FnMut(&str),
 ) -> Result<IngestSummary> {
@@ -72,9 +118,20 @@ pub fn serve_sync_stream<S: Read + Write>(
         let _ = send_err(stream, "refused", "missing verified caller host");
         bail!("index.sync/v1 ingest requires non-empty verified_caller");
     }
+    let hub_host = hub_host.trim();
+    if !hub_host.is_empty() && origin_host.eq_ignore_ascii_case(hub_host) {
+        let _ = send_err(
+            stream,
+            "refused",
+            &format!(
+                "caller host {origin_host:?} matches hub host {hub_host:?}; hub indexes locally"
+            ),
+        );
+        bail!("index.sync/v1 refused self-ingest from hub host {origin_host:?}");
+    }
 
     // 1. Read 0x01 HELLO.
-    let Some(first) = read_msg(stream)? else {
+    let Some((first, _)) = read_msg_with_len(stream)? else {
         bail!("index.sync/v1 peer {origin_host} closed before HELLO");
     };
     let SyncMsg::Hello(hello) = first else {
@@ -84,6 +141,28 @@ pub fn serve_sync_stream<S: Read + Write>(
     if hello.sync_id.trim().is_empty() {
         let _ = send_err(stream, "bad_request", "HELLO missing sync_id");
         bail!("HELLO from {origin_host} missing sync_id");
+    }
+    if hello.scrub_version != SCRUB_VERSION {
+        let msg = format!(
+            "unsupported scrub_version {:?} (hub requires {:?}); upgrade edge agent",
+            hello.scrub_version, SCRUB_VERSION
+        );
+        let _ = send_err(stream, "refused", &msg);
+        bail!("{msg}");
+    }
+    for r in &hello.roots {
+        if r.id.contains('/') {
+            let msg = format!("invalid wire root id {:?}: must not contain '/'", r.id);
+            let _ = send_err(stream, "bad_request", &msg);
+            bail!("{msg}");
+        }
+    }
+    for p in &hello.projects {
+        if let Err(e) = crate::roots::check_project_name(&p.name) {
+            let msg = format!("invalid wire project name {:?}: {e}", p.name);
+            let _ = send_err(stream, "bad_request", &msg);
+            bail!("{msg}");
+        }
     }
 
     // Opportunistically expire staged rows older than 24 h.
@@ -132,15 +211,35 @@ pub fn serve_sync_stream<S: Read + Write>(
         .collect();
     removed_projects.sort();
 
-    // Check side-corpus digests stored in `meta`.
+    // Check side-corpus digests stored in `meta` AND whether any remote side rows
+    // still exist (so disabling memory/sessions on an edge signals `unchanged_* = false`
+    // and triggers a clean side prune).
     let mem_meta_key = format!("sync:{origin_host}:memory_digest");
     let sess_meta_key = format!("sync:{origin_host}:session_digest");
     let stored_mem_digest = meta_get_pg(pg, &mem_meta_key)?;
     let stored_sess_digest = meta_get_pg(pg, &sess_meta_key)?;
-    let unchanged_memory =
-        !hello.memory_digest.is_empty() && stored_mem_digest == hello.memory_digest;
-    let unchanged_sessions =
-        !hello.session_digest.is_empty() && stored_sess_digest == hello.session_digest;
+    let has_remote_memory = !pg
+        .query(
+            "SELECT 1 FROM entities WHERE origin_host = $1 AND corpus = 'memory' LIMIT 1",
+            &[&origin_host],
+        )?
+        .is_empty();
+    let has_remote_sessions = !pg
+        .query(
+            "SELECT 1 FROM entities WHERE origin_host = $1 AND corpus = 'session' LIMIT 1",
+            &[&origin_host],
+        )?
+        .is_empty();
+    let unchanged_memory = if hello.memory_digest.is_empty() {
+        stored_mem_digest.is_empty() && !has_remote_memory
+    } else {
+        stored_mem_digest == hello.memory_digest
+    };
+    let unchanged_sessions = if hello.session_digest.is_empty() {
+        stored_sess_digest.is_empty() && !has_remote_sessions
+    } else {
+        stored_sess_digest == hello.session_digest
+    };
 
     // Check `sync_state` for 1-RTT recovery of dropped COMMIT_ACK, ONLY when every
     // project and side digest still matches what was committed!
@@ -153,8 +252,7 @@ pub fn serve_sync_stream<S: Read + Write>(
 
     let all_projects_match =
         unchanged_projects.len() == hello.projects.len() && removed_projects.is_empty();
-    let side_matches =
-        hello.memory_digest == stored_mem_digest && hello.session_digest == stored_sess_digest;
+    let side_matches = unchanged_memory && unchanged_sessions;
 
     let same_as_last_committed = hello
         .resume_sync_id
@@ -187,6 +285,7 @@ pub fn serve_sync_stream<S: Read + Write>(
     let mut resume_accepted = false;
     let mut acked_batches: Vec<u32> = Vec::new();
     let mut staged_keys: HashSet<String> = HashSet::new();
+    let mut staged_blob_shas: HashMap<String, String> = HashMap::new();
     if let Some(ref rid) = hello.resume_sync_id
         && !rid.is_empty()
         && !same_as_last_committed
@@ -204,10 +303,21 @@ pub fn serve_sync_stream<S: Read + Write>(
             acked_batches = seqs;
             active_sync_id = rid.clone();
             for r in pg.query(
-                "SELECT key FROM ingest_stage WHERE origin_host = $1 AND sync_id = $2",
+                "SELECT key, CASE WHEN starts_with(key, 'blob:') AND octet_length(payload) >= 64
+                                  THEN convert_from(substring(payload from 1 for 64), 'UTF8')
+                                  ELSE '' END
+                 FROM ingest_stage WHERE origin_host = $1 AND sync_id = $2
+                 ORDER BY batch_seq ASC",
                 &[&origin_host, rid],
             )? {
-                staged_keys.insert(r.get(0));
+                let k: String = r.get(0);
+                let sha: String = r.get(1);
+                if let Some(ck) = k.strip_prefix("blob:")
+                    && !sha.is_empty()
+                {
+                    staged_blob_shas.insert(ck.to_string(), sha);
+                }
+                staged_keys.insert(k);
             }
         }
     }
@@ -229,10 +339,11 @@ pub fn serve_sync_stream<S: Read + Write>(
     write_msg(stream, &SyncMsg::HelloAck(ack))?;
 
     // 2. Session message loop: MANIFEST -> WANT -> BLOB_BATCH* -> PROJECT_COMMIT.
-    let mut pending_manifests: HashMap<String, Manifest> = HashMap::new();
+    let mut pending_manifests: HashMap<String, PendingManifest> = HashMap::new();
+    let mut total_pending_bytes: usize = 0;
     let mut last_donor_hits: HashMap<String, usize> = HashMap::new();
 
-    while let Some(msg) = read_msg(stream)? {
+    while let Some((msg, frame_bytes)) = read_msg_with_len(stream)? {
         match msg {
             SyncMsg::Manifest(part) => {
                 if part.sync_id != active_sync_id {
@@ -246,31 +357,142 @@ pub fn serve_sync_stream<S: Read + Write>(
                     );
                     bail!("manifest sync_id mismatch from {origin_host}");
                 }
-                let final_part = part.final_part;
-                let proj_key = part.project.clone();
-                if part.part == 0 {
-                    pending_manifests.remove(&proj_key);
+                if !part.project.is_empty()
+                    && let Err(e) = crate::roots::check_project_name(&part.project)
+                {
+                    let msg = format!("invalid manifest project name {:?}: {e}", part.project);
+                    let _ = send_err(stream, "bad_request", &msg);
+                    bail!("{msg}");
                 }
+                if let Err(e) = validate_manifest_part(&part) {
+                    let msg = format!("{e:#}");
+                    let _ = send_err(stream, "refused", &msg);
+                    return Err(e);
+                }
+                if part.part as usize >= limits.max_manifest_parts {
+                    let msg = format!(
+                        "manifest part index {} out of range (max {})",
+                        part.part, limits.max_manifest_parts
+                    );
+                    let _ = send_err(stream, "bad_request", &msg);
+                    bail!("{msg}");
+                }
+                if total_pending_bytes.saturating_add(frame_bytes) > limits.max_manifest_bytes {
+                    let msg = format!(
+                        "manifest cumulative size {} + {} exceeds limit {}",
+                        total_pending_bytes, frame_bytes, limits.max_manifest_bytes
+                    );
+                    let _ = send_err(stream, "too_many", &msg);
+                    bail!("{msg}");
+                }
+
+                let final_part = part.final_part;
+                let part_idx = part.part;
+                let proj_key = part.project.clone();
                 let acc = pending_manifests
                     .entry(proj_key.clone())
-                    .or_insert_with(|| Manifest {
-                        sync_id: part.sync_id.clone(),
-                        project: part.project.clone(),
-                        tree_digest: part.tree_digest.clone(),
-                        part: 0,
-                        final_part: false,
-                        ..Default::default()
+                    .or_insert_with(|| PendingManifest {
+                        manifest: Manifest {
+                            sync_id: part.sync_id.clone(),
+                            project: part.project.clone(),
+                            tree_digest: part.tree_digest.clone(),
+                            part: 0,
+                            final_part: false,
+                            ..Default::default()
+                        },
+                        seen_parts: HashSet::new(),
+                        final_part_idx: None,
+                        total_bytes: 0,
+                        complete: false,
                     });
-                acc.tree_digest = part.tree_digest;
-                acc.files.extend(part.files);
-                acc.entities.extend(part.entities);
-                acc.edges.extend(part.edges);
-                acc.aliases.extend(part.aliases);
-                acc.dangling.extend(part.dangling);
-                acc.final_part = final_part;
 
+                if acc.complete {
+                    let msg = format!("manifest for {:?} is already complete", proj_key);
+                    let _ = send_err(stream, "bad_request", &msg);
+                    bail!("{msg}");
+                }
+                if acc.seen_parts.contains(&part_idx) {
+                    let msg = format!(
+                        "duplicate manifest part {} for project {:?}",
+                        part_idx, proj_key
+                    );
+                    let _ = send_err(stream, "bad_request", &msg);
+                    bail!("{msg}");
+                }
+                if let Some(fin) = acc.final_part_idx
+                    && (final_part || part_idx > fin)
+                {
+                    let msg = format!(
+                        "invalid manifest part {} after final_part {}",
+                        part_idx, fin
+                    );
+                    let _ = send_err(stream, "bad_request", &msg);
+                    bail!("{msg}");
+                }
+                if acc.seen_parts.len() + 1 > limits.max_manifest_parts {
+                    let msg = format!(
+                        "manifest for {:?} exceeds max part count {}",
+                        proj_key, limits.max_manifest_parts
+                    );
+                    let _ = send_err(stream, "too_many", &msg);
+                    bail!("{msg}");
+                }
+                if acc.total_bytes.saturating_add(frame_bytes) > limits.max_manifest_bytes {
+                    let msg = format!(
+                        "manifest for {:?} exceeds max byte limit {}",
+                        proj_key, limits.max_manifest_bytes
+                    );
+                    let _ = send_err(stream, "too_many", &msg);
+                    bail!("{msg}");
+                }
+                if !acc.seen_parts.is_empty() && acc.manifest.tree_digest != part.tree_digest {
+                    let msg = format!(
+                        "manifest tree_digest mismatch across parts for {:?}",
+                        proj_key
+                    );
+                    let _ = send_err(stream, "bad_request", &msg);
+                    bail!("{msg}");
+                }
+                if final_part && acc.seen_parts.iter().any(|&p| p > part_idx) {
+                    let msg = format!(
+                        "manifest final_part {} is smaller than previously seen part",
+                        part_idx
+                    );
+                    let _ = send_err(stream, "bad_request", &msg);
+                    bail!("{msg}");
+                }
+
+                acc.seen_parts.insert(part_idx);
+                acc.total_bytes = acc.total_bytes.saturating_add(frame_bytes);
+                total_pending_bytes = total_pending_bytes.saturating_add(frame_bytes);
+                acc.manifest.tree_digest = part.tree_digest;
+                acc.manifest.files.extend(part.files);
+                acc.manifest.entities.extend(part.entities);
+                acc.manifest.edges.extend(part.edges);
+                acc.manifest.aliases.extend(part.aliases);
+                acc.manifest.dangling.extend(part.dangling);
                 if final_part {
-                    let want = compute_want(pg, origin_host, &staged_keys, acc)?;
+                    acc.final_part_idx = Some(part_idx);
+                    let expected_count = part_idx as usize + 1;
+                    if acc.seen_parts.len() != expected_count
+                        || !(0..=part_idx).all(|i| acc.seen_parts.contains(&i))
+                    {
+                        let msg = format!(
+                            "incomplete manifest for {:?}: missing parts before final_part {}",
+                            proj_key, part_idx
+                        );
+                        let _ = send_err(stream, "bad_request", &msg);
+                        bail!("{msg}");
+                    }
+                    acc.manifest.final_part = true;
+                    acc.complete = true;
+                    let want = compute_want(
+                        pg,
+                        origin_host,
+                        &staged_keys,
+                        &staged_blob_shas,
+                        &acc.manifest,
+                    )?;
                     last_donor_hits.insert(proj_key, want.donor_hits);
                     write_msg(stream, &SyncMsg::Want(want))?;
                 }
@@ -280,7 +502,13 @@ pub fn serve_sync_stream<S: Read + Write>(
                     let _ = send_err(stream, "bad_request", "batch sync_id mismatch");
                     bail!("batch sync_id mismatch from {origin_host}");
                 }
-                match stage_batch(pg, origin_host, &batch, &mut staged_keys) {
+                match stage_batch_inner(
+                    pg,
+                    origin_host,
+                    &batch,
+                    &mut staged_keys,
+                    Some(&mut staged_blob_shas),
+                ) {
                     Ok(staged_bytes) => {
                         summary.batches_staged += 1;
                         write_msg(
@@ -294,12 +522,15 @@ pub fn serve_sync_stream<S: Read + Write>(
                         )?;
                     }
                     Err(e) => {
-                        let code = if e.to_string().contains("stage limit") {
+                        let msg = format!("{e:#}");
+                        let code = if msg.contains("stage limit") {
                             "too_many"
+                        } else if msg.contains("refused") {
+                            "refused"
                         } else {
                             "bad_request"
                         };
-                        let _ = send_err(stream, code, &format!("{e:#}"));
+                        let _ = send_err(stream, code, &msg);
                         return Err(e);
                     }
                 }
@@ -309,10 +540,56 @@ pub fn serve_sync_stream<S: Read + Write>(
                     let _ = send_err(stream, "bad_request", "commit sync_id mismatch");
                     bail!("commit sync_id mismatch from {origin_host}");
                 }
-                let manifest = pending_manifests.remove(&commit.project);
+                if !commit.project.is_empty()
+                    && let Err(e) = crate::roots::check_project_name(&commit.project)
+                {
+                    let msg = format!("invalid commit project name {:?}: {e}", commit.project);
+                    let _ = send_err(stream, "bad_request", &msg);
+                    bail!("{msg}");
+                }
+                let pending = pending_manifests.remove(&commit.project);
+                if let Some(ref p) = pending {
+                    total_pending_bytes = total_pending_bytes.saturating_sub(p.total_bytes);
+                }
+                let manifest: Option<Manifest> = match pending {
+                    Some(p) => {
+                        if !p.complete {
+                            let msg = format!(
+                                "refusing PROJECT_COMMIT for {:?}: incomplete manifest (missing final_part or parts 0..=final_part)",
+                                commit.project
+                            );
+                            let _ = send_err(stream, "bad_request", &msg);
+                            bail!("{msg}");
+                        }
+                        if p.manifest.tree_digest != commit.tree_digest {
+                            let msg = format!(
+                                "refusing PROJECT_COMMIT for {:?}: tree_digest does not match manifest",
+                                commit.project
+                            );
+                            let _ = send_err(stream, "bad_request", &msg);
+                            bail!("{msg}");
+                        }
+                        Some(p.manifest)
+                    }
+                    None => {
+                        let is_prune_only = commit.project.is_empty()
+                            && commit.is_final
+                            && commit.prune_missing
+                            && commit.tree_digest.is_empty();
+                        if !is_prune_only {
+                            let msg = format!(
+                                "refusing PROJECT_COMMIT for {:?}: no complete manifest received",
+                                commit.project
+                            );
+                            let _ = send_err(stream, "bad_request", &msg);
+                            bail!("{msg}");
+                        }
+                        None
+                    }
+                };
                 let donor_hint = last_donor_hits.remove(&commit.project).unwrap_or(0);
                 let proj_meta = hello_projects_by_name.get(&commit.project);
-                let ack = commit_project(
+                let ack = match commit_project(
                     pg,
                     origin_host,
                     &hello,
@@ -321,7 +598,13 @@ pub fn serve_sync_stream<S: Read + Write>(
                     &commit,
                     &hello_ns_projects,
                     donor_hint,
-                )?;
+                ) {
+                    Ok(ack) => ack,
+                    Err(e) => {
+                        let _ = send_err(stream, "bad_request", &format!("{e:#}"));
+                        return Err(e);
+                    }
+                };
                 summary.projects_committed += 1;
                 summary.entities_written += ack.entities_written;
                 summary.entities_deleted += ack.entities_deleted;
@@ -377,13 +660,15 @@ fn meta_get_pg(pg: &Pg, key: &str) -> Result<String> {
         .unwrap_or_default())
 }
 
-/// Computes `0x04 WANT` for a project's manifest, performing fleet-wide
-/// cross-host donor dedup against `blobs` and `entities(content_key)` (`M8`)
-/// as well as already-staged keys in `ingest_stage`.
+/// Computes `0x04 WANT` for a project's manifest, performing verified
+/// `(content_key, sha256)` cross-host donor dedup against `blobs` and
+/// `entities(content_key)` (`M8`, `I10`) as well as already-staged keys in
+/// `ingest_stage`.
 fn compute_want(
     pg: &Pg,
     origin_host: &str,
     staged_keys: &HashSet<String>,
+    staged_blob_shas: &HashMap<String, String>,
     manifest: &Manifest,
 ) -> Result<Want> {
     let mut blob_keys: Vec<String> = manifest
@@ -395,17 +680,25 @@ fn compute_want(
     blob_keys.sort();
     blob_keys.dedup();
 
-    let existing_blobs: HashSet<String> = if blob_keys.is_empty() {
-        HashSet::new()
-    } else {
-        pg.query(
-            "SELECT content_key FROM blobs WHERE content_key = ANY($1)",
+    // Per-host blobs keyed by `(origin_host, content_key)` plus cross-host donor
+    // `(content_key -> set<sha256>)` for verified SHA-256 donor dedup (`I10`).
+    let mut own_blobs: HashMap<String, String> = HashMap::new();
+    let mut donor_blob_shas: HashMap<String, HashSet<String>> = HashMap::new();
+    if !blob_keys.is_empty() {
+        for r in pg.query(
+            "SELECT origin_host, content_key, sha256 FROM blobs WHERE content_key = ANY($1)",
             &[&blob_keys],
-        )?
-        .into_iter()
-        .map(|r| r.get(0))
-        .collect()
-    };
+        )? {
+            let host: String = r.get(0);
+            let ck: String = r.get(1);
+            let sha: String = r.get(2);
+            if host == origin_host {
+                own_blobs.insert(ck, sha);
+            } else {
+                donor_blob_shas.entry(ck).or_default().insert(sha);
+            }
+        }
+    }
 
     let mut chunk_keys: Vec<String> = manifest
         .files
@@ -416,32 +709,62 @@ fn compute_want(
     chunk_keys.sort();
     chunk_keys.dedup();
 
-    // Fleet-wide cross-host donor chunk lookup via `idx_entities_content_key` (`M8`).
-    let donor_chunk_keys: HashSet<String> = if chunk_keys.is_empty() {
-        HashSet::new()
-    } else {
-        pg.query(
-            "SELECT DISTINCT e.content_key FROM entities e
+    // Verified donor chunk lookup via `idx_entities_content_key` joined with
+    // `blobs(origin_host, content_key)` so autocrlf/LFS/smudge mismatches never
+    // reuse chunks from mismatched bytes (`I10`).
+    let mut own_chunk_pairs: HashSet<(String, String)> = HashSet::new();
+    let mut donor_chunk_pairs: HashSet<(String, String)> = HashSet::new();
+    if !chunk_keys.is_empty() {
+        for r in pg.query(
+            "SELECT DISTINCT e.origin_host, e.content_key, b.sha256
+             FROM entities e
+             JOIN blobs b ON b.origin_host = e.origin_host AND b.content_key = e.content_key
              WHERE e.content_key = ANY($1) AND e.kind = 'file'
                AND EXISTS (SELECT 1 FROM chunks c WHERE c.entity_id = e.id)",
             &[&chunk_keys],
-        )?
-        .into_iter()
-        .map(|r| r.get(0))
-        .collect()
-    };
+        )? {
+            let host: String = r.get(0);
+            let ck: String = r.get(1);
+            let sha: String = r.get(2);
+            if host == origin_host {
+                own_chunk_pairs.insert((ck, sha));
+            } else {
+                donor_chunk_pairs.insert((ck, sha));
+            }
+        }
+    }
 
     let mut donor_hits = 0usize;
     let mut want_blobs = Vec::new();
-    for k in &blob_keys {
-        if existing_blobs.contains(k) {
+    let mut checked_blob_keys: HashSet<(String, String)> = HashSet::new();
+    for f in &manifest.files {
+        if !f.has_blob || f.content_key.is_empty() {
+            continue;
+        }
+        if !checked_blob_keys.insert((f.content_key.clone(), f.sha256.clone())) {
+            continue;
+        }
+        if let Some(own_sha) = own_blobs.get(&f.content_key)
+            && (f.sha256.is_empty() || own_sha == &f.sha256)
+        {
+            continue;
+        }
+        if !f.sha256.is_empty()
+            && donor_blob_shas
+                .get(&f.content_key)
+                .is_some_and(|shas| shas.contains(&f.sha256))
+        {
             donor_hits += 1;
             continue;
         }
-        if staged_keys.contains(&format!("blob:{k}")) {
+        if staged_keys.contains(&format!("blob:{}", f.content_key))
+            && (f.sha256.is_empty()
+                || staged_blob_shas.get(&f.content_key).map(String::as_str)
+                    == Some(f.sha256.as_str()))
+        {
             continue;
         }
-        want_blobs.push(k.clone());
+        want_blobs.push(f.content_key.clone());
     }
 
     let cut = if pg.cfg.default_chunking() {
@@ -455,9 +778,15 @@ fn compute_want(
         if !f.wants_chunks || f.content_key.is_empty() {
             continue;
         }
-        if donor_chunk_keys.contains(&f.content_key) {
-            donor_hits += 1;
-            continue;
+        if !f.sha256.is_empty() {
+            let pair = (f.content_key.clone(), f.sha256.clone());
+            if own_chunk_pairs.contains(&pair) {
+                continue;
+            }
+            if donor_chunk_pairs.contains(&pair) {
+                donor_hits += 1;
+                continue;
+            }
         }
         let ns_id = model::namespaced_entity_id(origin_host, &f.entity_id);
         let expected_ck = format!("{}{cut}|{CHUNK_META_VERSION}", f.content_key);
@@ -467,13 +796,26 @@ fn compute_want(
         want_chunks.push(f.entity_id.clone());
     }
 
-    // Side notes (memory/sessions) carrying chunks (file chunks were already
-    // handled above with fleet-wide cross-host donor dedup).
+    // Side notes (memory/sessions) carrying chunks (skip any side entity hub
+    // already holds with the exact `expected_ck` and live chunks).
     if manifest.project.is_empty() {
+        let existing_side_ck: HashMap<String, String> = pg
+            .query(
+                "SELECT e.id, e.chunk_key FROM entities e
+                 WHERE e.origin_host = $1 AND e.corpus IN ('memory', 'session')
+                   AND EXISTS (SELECT 1 FROM chunks c WHERE c.entity_id = e.id)",
+                &[&origin_host],
+            )?
+            .into_iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
         for e in &manifest.entities {
             if e.wants_chunks && !is_forbidden_remote_entity(&e.corpus, &e.id) {
                 let ns_id = model::namespaced_entity_id(origin_host, &e.id);
                 let expected_ck = format!("{}|{CHUNK_META_VERSION}", e.content_key);
+                if existing_side_ck.get(&ns_id).map(String::as_str) == Some(expected_ck.as_str()) {
+                    continue;
+                }
                 if !has_complete_staged_chunks(staged_keys, &ns_id, &expected_ck) {
                     want_chunks.push(e.id.clone());
                 }
@@ -503,28 +845,49 @@ pub fn stage_batch(
     batch: &BlobBatch,
     staged_keys: &mut HashSet<String>,
 ) -> Result<u64> {
+    stage_batch_inner(pg, origin_host, batch, staged_keys, None)
+}
+
+fn stage_batch_inner(
+    pg: &Pg,
+    origin_host: &str,
+    batch: &BlobBatch,
+    staged_keys: &mut HashSet<String>,
+    mut staged_blob_shas: Option<&mut HashMap<String, String>>,
+) -> Result<u64> {
     let items = batch.unpack().context("unpacking BLOB_BATCH")?;
 
-    // Defense-in-depth: forbid `#pasted` and hub-global corpora (`work`/`concept`/`friction`)
-    // from ever entering ingest_stage.
+    // Defense-in-depth: forbid `#pasted`, hub-global corpora (`work`/`concept`/`friction`),
+    // and secret-named files from ever entering ingest_stage.
     for item in &items {
-        if let BatchItem::Chunks(entry) = item
-            && is_forbidden_remote_entity(&entry.corpus, &entry.entity_id)
-        {
-            bail!(
-                "refused forbidden remote corpus/entity on index.sync/v1 ({}: {})",
-                entry.corpus,
-                entry.entity_id
-            );
+        if let BatchItem::Chunks(entry) = item {
+            if is_forbidden_remote_entity(&entry.corpus, &entry.entity_id) {
+                bail!(
+                    "refused forbidden remote corpus/entity on index.sync/v1 ({}: {})",
+                    entry.corpus,
+                    entry.entity_id
+                );
+            }
+            if entity_id_is_secret(&entry.entity_id) {
+                bail!(
+                    "refused secret-named file chunks on index.sync/v1 ({})",
+                    entry.entity_id
+                );
+            }
         }
     }
 
     // Prepare serialized payloads for each item.
-    let mut rows: Vec<(String, Vec<u8>)> = Vec::with_capacity(items.len());
+    struct StagedRow {
+        key: String,
+        payload: Vec<u8>,
+        blob_meta: Option<(String, String)>,
+    }
+    let mut rows: Vec<StagedRow> = Vec::with_capacity(items.len());
     let mut added_bytes: usize = 0;
     for item in &items {
         let key = item.stage_key(origin_host);
-        let payload = match item {
+        let (payload, blob_meta) = match item {
             BatchItem::Blob {
                 content_key,
                 sha256,
@@ -538,12 +901,16 @@ pub fn stage_batch(
                 let mut buf = Vec::with_capacity(64 + bytes.len());
                 buf.extend_from_slice(sha256.as_bytes());
                 buf.extend_from_slice(bytes);
-                buf
+                (buf, Some((content_key.clone(), sha256.clone())))
             }
-            BatchItem::Chunks(entry) => serde_json::to_vec(entry)?,
+            BatchItem::Chunks(entry) => (serde_json::to_vec(entry)?, None),
         };
         added_bytes = added_bytes.saturating_add(payload.len());
-        rows.push((key, payload));
+        rows.push(StagedRow {
+            key,
+            payload,
+            blob_meta,
+        });
     }
 
     let current_staged: i64 = pg
@@ -566,14 +933,17 @@ pub fn stage_batch(
     let mut tx = c.transaction()?;
     let sync_id = &batch.header.sync_id;
     let seq = batch.header.batch_seq as i32;
-    for (key, payload) in &rows {
+    for row in &rows {
         tx.execute(
             "INSERT INTO ingest_stage (origin_host, sync_id, batch_seq, key, payload)
              VALUES ($1, $2, $3, $4, $5)
              ON CONFLICT (origin_host, sync_id, batch_seq, key) DO NOTHING",
-            &[&origin_host, sync_id, &seq, key, payload],
+            &[&origin_host, sync_id, &seq, &row.key, &row.payload],
         )?;
-        staged_keys.insert(key.clone());
+        staged_keys.insert(row.key.clone());
+        if let (Some(shas), Some((ck, sha))) = (staged_blob_shas.as_deref_mut(), &row.blob_meta) {
+            shas.insert(ck.clone(), sha.clone());
+        }
     }
     let total: i64 = tx
         .query_one(
@@ -686,7 +1056,8 @@ fn commit_project(
             for r in tx.query(
                 "SELECT key, payload FROM ingest_stage
                  WHERE origin_host = $1 AND sync_id = $2
-                   AND (key = ANY($3) OR starts_with(key, 'chunks:'))",
+                   AND (key = ANY($3) OR starts_with(key, 'chunks:'))
+                 ORDER BY batch_seq ASC",
                 &[&origin_host, &commit.sync_id, &wanted_blob_keys],
             )? {
                 let key: String = r.get(0);
@@ -717,15 +1088,51 @@ fn commit_project(
         }
     }
 
-    // Write novel blobs into content-addressed `blobs`.
+    // Write novel blobs into per-host `blobs(origin_host, content_key)` (`I10`),
+    // never letting one host overwrite another host's bytes for the same `content_key`.
     for (ck, (sha, body)) in &staged_blobs {
         let n = tx.execute(
-            "INSERT INTO blobs (content_key, body, sha256, updated_at)
-             VALUES ($1, $2, $3, now())
-             ON CONFLICT (content_key) DO NOTHING",
-            &[ck, body, sha],
+            "INSERT INTO blobs (origin_host, content_key, body, sha256, updated_at)
+             VALUES ($1, $2, $3, $4, now())
+             ON CONFLICT (origin_host, content_key) DO UPDATE
+             SET body = excluded.body, sha256 = excluded.sha256, updated_at = now()
+             WHERE blobs.sha256 <> excluded.sha256",
+            &[&origin_host, ck, body, sha],
         )?;
         ack.blobs_written += n as usize;
+    }
+
+    // Clone verified cross-host donor blobs into `origin_host`'s own `blobs` rows
+    // (strictly matching BOTH `content_key` and `sha256`, `I10`), so each host owns
+    // its blob independently for summaries and GC.
+    let mut file_shas: HashMap<String, String> = HashMap::new();
+    if let Some(m) = manifest {
+        let mut cloned_keys: HashSet<&str> = HashSet::new();
+        for f in &m.files {
+            if !f.sha256.is_empty() {
+                let ns_id = model::namespaced_entity_id(origin_host, &f.entity_id);
+                file_shas.insert(ns_id, f.sha256.clone());
+            }
+            if f.has_blob
+                && !f.content_key.is_empty()
+                && !f.sha256.is_empty()
+                && !staged_blobs.contains_key(&f.content_key)
+                && cloned_keys.insert(f.content_key.as_str())
+            {
+                let n = tx.execute(
+                    "INSERT INTO blobs (origin_host, content_key, body, sha256, updated_at)
+                     SELECT $1, b.content_key, b.body, b.sha256, now()
+                     FROM blobs b
+                     WHERE b.content_key = $2 AND b.sha256 = $3
+                     LIMIT 1
+                     ON CONFLICT (origin_host, content_key) DO UPDATE
+                     SET body = excluded.body, sha256 = excluded.sha256, updated_at = now()
+                     WHERE blobs.sha256 <> excluded.sha256",
+                    &[&origin_host, &f.content_key, &f.sha256],
+                )?;
+                ack.blobs_written += n as usize;
+            }
+        }
     }
 
     if let Some(m) = manifest {
@@ -1060,6 +1467,8 @@ fn commit_project(
         }
 
         // Compare against existing rows strictly scoped to `(origin_host, project)` (or side corpora).
+        // B1: project commits MUST exclude side corpora (`memory`, `session`), which carry a
+        // namespaced `project` and are owned by the side commit!
         let have_rows = if is_side {
             tx.query(
                 "SELECT id, sync_key FROM entities WHERE origin_host = $1 AND corpus IN ('memory', 'session')",
@@ -1067,7 +1476,7 @@ fn commit_project(
             )?
         } else {
             tx.query(
-                "SELECT id, sync_key FROM entities WHERE origin_host = $1 AND project = $2",
+                "SELECT id, sync_key FROM entities WHERE origin_host = $1 AND project = $2 AND corpus NOT IN ('memory', 'session')",
                 &[&origin_host, &ns_project],
             )?
         };
@@ -1284,14 +1693,22 @@ fn commit_project(
                     continue;
                 }
 
-                // Try fleet-wide donor chunk clone via `idx_entities_content_key` (`M8`).
+                // Try verified donor chunk clone via `idx_entities_content_key` joined with
+                // `blobs(origin_host, content_key)` requiring an exact `sha256` match (`I10`).
+                let expected_sha = file_shas
+                    .get(id)
+                    .map(String::as_str)
+                    .or_else(|| staged_blobs.get(&row.content_key).map(|(s, _)| s.as_str()))
+                    .unwrap_or("");
                 if !row.content_key.is_empty()
+                    && !expected_sha.is_empty()
                     && let Some(donor_row) = tx.query_opt(
                         "SELECT e.id FROM entities e
-                         WHERE e.content_key = $1 AND e.kind = 'file' AND e.id <> $2
+                         JOIN blobs b ON b.origin_host = e.origin_host AND b.content_key = e.content_key
+                         WHERE e.content_key = $1 AND b.sha256 = $2 AND e.kind = 'file' AND e.id <> $3
                            AND EXISTS (SELECT 1 FROM chunks c WHERE c.entity_id = e.id)
-                         ORDER BY (e.origin_host <> ''), e.id LIMIT 1",
-                        &[&row.content_key, id],
+                         ORDER BY (e.origin_host <> $4), e.id LIMIT 1",
+                        &[&row.content_key, &expected_sha, id, &origin_host],
                     )?
                 {
                     let donor_id: String = donor_row.get(0);
@@ -1309,11 +1726,11 @@ fn commit_project(
                     }
                 }
 
-                // Fallback: re-cut chunks from content-addressed `blobs`.
+                // Fallback: re-cut chunks from this host's own `blobs` row (`I10`).
                 if !row.content_key.is_empty()
                     && let Some(blob_row) = tx.query_opt(
-                        "SELECT body FROM blobs WHERE content_key = $1",
-                        &[&row.content_key],
+                        "SELECT body FROM blobs WHERE origin_host = $1 AND content_key = $2",
+                        &[&origin_host, &row.content_key],
                     )?
                 {
                     let bytes: Vec<u8> = blob_row.get(0);
@@ -1361,7 +1778,7 @@ fn commit_project(
         } else {
             let proj_prefix = format!("{ns_project}:");
             tx.execute(
-                "DELETE FROM edges WHERE origin_host = $1 AND (src = $2 OR starts_with(src, $3))",
+                "DELETE FROM edges WHERE origin_host = $1 AND origin NOT IN ('memory', 'session') AND (src = $2 OR starts_with(src, $3))",
                 &[&origin_host, &ns_project, &proj_prefix],
             )?;
             tx.execute(
@@ -1426,6 +1843,15 @@ fn commit_project(
         }
 
         for a in &m.aliases {
+            if is_forbidden_remote_entity("", &a.old_id)
+                || is_forbidden_remote_entity("", &a.new_id)
+            {
+                bail!(
+                    "refused forbidden alias id on index.sync/v1 ({} -> {})",
+                    a.old_id,
+                    a.new_id
+                );
+            }
             let old_id = model::namespaced_entity_id(origin_host, &a.old_id);
             let new_id = model::namespaced_entity_id(origin_host, &a.new_id);
             tx.execute(
@@ -1437,6 +1863,12 @@ fn commit_project(
         }
 
         for d in &m.dangling {
+            if is_forbidden_remote_entity("", &d.doc) {
+                bail!(
+                    "refused forbidden dangling doc id on index.sync/v1 ({})",
+                    d.doc
+                );
+            }
             let doc = model::namespaced_entity_id(origin_host, &d.doc);
             tx.execute(
                 "INSERT INTO dangling (doc, ref, line, origin_host) VALUES ($1, $2, $3, $4)
@@ -1446,20 +1878,24 @@ fn commit_project(
             )?;
         }
 
-        // Update side digests when side commit ran.
+        // Update (or clear when disabled) side digests when side commit ran.
         if is_side {
-            if !hello.memory_digest.is_empty() {
-                let k = format!("sync:{origin_host}:memory_digest");
+            let mem_k = format!("sync:{origin_host}:memory_digest");
+            if hello.memory_digest.is_empty() {
+                tx.execute("DELETE FROM meta WHERE key = $1", &[&mem_k])?;
+            } else {
                 tx.execute(
                     "INSERT INTO meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                    &[&k, &hello.memory_digest],
+                    &[&mem_k, &hello.memory_digest],
                 )?;
             }
-            if !hello.session_digest.is_empty() {
-                let k = format!("sync:{origin_host}:session_digest");
+            let sess_k = format!("sync:{origin_host}:session_digest");
+            if hello.session_digest.is_empty() {
+                tx.execute("DELETE FROM meta WHERE key = $1", &[&sess_k])?;
+            } else {
                 tx.execute(
                     "INSERT INTO meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-                    &[&k, &hello.session_digest],
+                    &[&sess_k, &hello.session_digest],
                 )?;
             }
         }
@@ -1492,7 +1928,7 @@ fn commit_project(
                 }
                 let gone: Vec<String> = tx
                     .query(
-                        "SELECT id FROM entities WHERE origin_host = $1 AND project = $2",
+                        "SELECT id FROM entities WHERE origin_host = $1 AND project = $2 AND corpus NOT IN ('memory', 'session')",
                         &[&origin_host, &ns_proj],
                     )?
                     .into_iter()
@@ -1552,6 +1988,9 @@ fn commit_project(
             &[&origin_host, &commit.sync_id],
         )?;
     }
+
+    // Garbage-collect orphaned `blobs` rows belonging to `origin_host` (`I12`).
+    gc_orphan_blobs(&mut tx, Some(origin_host))?;
 
     tx.commit()?;
     Ok(ack)
@@ -1632,6 +2071,88 @@ fn is_forbidden_remote_entity(corpus: &str, id: &str) -> bool {
         || id.starts_with("work:")
         || id.starts_with("concept:")
         || id.starts_with("friction:")
+}
+
+fn rel_is_secret(rel: &str) -> bool {
+    let base = rel.rsplit('/').next().unwrap_or(rel);
+    !base.is_empty() && crate::files::is_secret(base)
+}
+
+fn entity_id_is_secret(id: &str) -> bool {
+    let file_id = model::file_of(id);
+    if let Some((_, rel)) = file_id.split_once(':') {
+        rel_is_secret(rel)
+    } else {
+        false
+    }
+}
+
+/// Server-side manifest-part gate (`M8` + `I8`): refuses secret-named files,
+/// invalid project names, and forbidden `work:`/`concept:`/`friction:`/`#pasted`
+/// prefixes in aliases and dangling rows.
+fn validate_manifest_part(part: &Manifest) -> Result<()> {
+    for f in &part.files {
+        if rel_is_secret(&f.rel) || entity_id_is_secret(&f.entity_id) {
+            bail!(
+                "refused secret-named file in manifest ({:?}, {:?})",
+                f.entity_id,
+                f.rel
+            );
+        }
+    }
+    for e in &part.entities {
+        if !e.project.is_empty() {
+            crate::roots::check_project_name(&e.project)
+                .with_context(|| format!("invalid wire entity project {:?}", e.project))?;
+        }
+        if rel_is_secret(&e.rel) || rel_is_secret(&e.path) || entity_id_is_secret(&e.id) {
+            bail!(
+                "refused secret-named entity in manifest ({:?}, {:?})",
+                e.id,
+                e.rel
+            );
+        }
+    }
+    for ed in &part.edges {
+        if entity_id_is_secret(&ed.src) || entity_id_is_secret(&ed.dst) {
+            bail!(
+                "refused secret-named edge in manifest ({:?} -> {:?})",
+                ed.src,
+                ed.dst
+            );
+        }
+    }
+    for a in &part.aliases {
+        if is_forbidden_remote_entity("", &a.old_id) || is_forbidden_remote_entity("", &a.new_id) {
+            bail!(
+                "refused forbidden prefix in remote alias ({:?} -> {:?})",
+                a.old_id,
+                a.new_id
+            );
+        }
+        if entity_id_is_secret(&a.old_id) || entity_id_is_secret(&a.new_id) {
+            bail!(
+                "refused secret-named file in remote alias ({:?} -> {:?})",
+                a.old_id,
+                a.new_id
+            );
+        }
+    }
+    for d in &part.dangling {
+        if is_forbidden_remote_entity("", &d.doc) {
+            bail!(
+                "refused forbidden prefix in remote dangling row ({:?})",
+                d.doc
+            );
+        }
+        if entity_id_is_secret(&d.doc) {
+            bail!(
+                "refused secret-named file in remote dangling row ({:?})",
+                d.doc
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Checks whether `staged_keys` already holds a complete chunk set for

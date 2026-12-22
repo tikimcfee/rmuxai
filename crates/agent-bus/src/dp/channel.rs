@@ -36,11 +36,14 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::contract::{STREAM_ERR_BAD_REQUEST, STREAM_ERR_REFUSED, STREAM_ERR_TOO_MANY};
 use crate::dp::close::{ERR_BRIDGE_ERROR, ExplicitSendStream, is_local_peer_write_closed_fd};
-use crate::dp::config::{DEFAULT_ADHOC_DATAGRAM_MAX_BPS, priority_for_uni_stream};
+use crate::dp::config::{
+    DEFAULT_ADHOC_DATAGRAM_MAX_BPS, DEFAULT_DATAGRAM_MAX_BPS, HARD_MAX_DATAGRAM_BPS,
+    priority_for_uni_stream,
+};
 use crate::dp::data_frame::{
     DataFrame, DataFrameOutbox, DataFrameReadStep, DataFrameReaderState, MAX_DATA_FRAME_PAYLOAD,
-    PathTelemetry, TELEMETRY_FLAG_CONGESTED, TELEMETRY_FLAG_MTU_CHANGED,
-    TELEMETRY_FLAG_STALLED_50MS,
+    PathTelemetry, RESET_BOTH, RESET_INBOUND, RESET_OUTBOUND, TELEMETRY_FLAG_CONGESTED,
+    TELEMETRY_FLAG_MTU_CHANGED, TELEMETRY_FLAG_STALLED_50MS,
 };
 use crate::dp::ipc::send_with_fds_async;
 use crate::dp::preamble::{
@@ -66,6 +69,25 @@ const ROUTINE_TELEMETRY_MIN_INTERVAL: Duration = Duration::from_millis(100);
 
 /// TX queue age threshold (`>= 50 ms`) triggering `TELEMETRY_FLAG_STALLED_50MS` (`M5`).
 const STALL_THRESHOLD_MS: u16 = 50;
+
+/// Maximum `data_fd` frames processed per `readable()` wakeup before yielding
+/// back to the `tokio::select!` loop so outbound/inbound flushes stay fair (`M6`).
+const MAX_READ_FRAMES_PER_WAKE: usize = 64;
+
+/// Resolves the mandatory `I8` datagram bandwidth cap for a channel (`bps`).
+///
+/// Every datagram channel (including `stage.*` and `adhoc/*`) gets a non-optional
+/// [`TokenBucket`] capped at [`HARD_MAX_DATAGRAM_BPS`] so `u64::MAX` can never
+/// bypass `I8`.
+#[must_use]
+pub fn effective_datagram_max_bps(capability: &str, requested: Option<u64>) -> u64 {
+    let default_bps = if is_adhoc_capability(capability) {
+        DEFAULT_ADHOC_DATAGRAM_MAX_BPS
+    } else {
+        DEFAULT_DATAGRAM_MAX_BPS
+    };
+    requested.unwrap_or(default_bps).min(HARD_MAX_DATAGRAM_BPS)
+}
 
 /// Maximum buffered outbound bytes queued on a single active `latest_wins`
 /// uni-stream before applying read backpressure on `data_fd`.
@@ -271,11 +293,13 @@ impl TelemetryTracker {
         })
     }
 
-    /// Samples live `quinn::Connection` path stats + `busd`-derived `tx_queue_age_ms` (`M5`).
+    /// Samples live `quinn::Connection` path stats + `busd`-derived `tx_queue_age_ms`
+    /// and estimated QUIC send-window drain delay (`M5`, `I16`).
     pub fn sample_conn(
         &mut self,
         conn: &quinn::Connection,
         tx_queue_age_ms: u16,
+        pending_outbound_bytes: usize,
         extra_congested: bool,
         force: bool,
         now: Instant,
@@ -284,13 +308,23 @@ impl TelemetryTracker {
         let srtt_us = stats.path.rtt.as_micros().min(u128::from(u32::MAX)) as u32;
         let cwnd_bytes = stats.path.cwnd.min(u64::from(u32::MAX)) as u32;
         let max_datagram_payload = usable_datagram_payload(conn);
+        // Fold in estimated QUIC drain time when outbound data is backed up behind
+        // a constrained congestion window so real stalls surface past QUIC's buffer.
+        let est_quic_ms = if pending_outbound_bytes > 0 && stats.path.cwnd > 0 && srtt_us > 0 {
+            let num = (pending_outbound_bytes as u128).saturating_mul(u128::from(srtt_us));
+            let den = u128::from(stats.path.cwnd).saturating_mul(1_000);
+            (num / den).min(u128::from(u16::MAX)) as u16
+        } else {
+            0
+        };
+        let effective_age_ms = tx_queue_age_ms.max(est_quic_ms);
         self.maybe_build(
             srtt_us,
             cwnd_bytes,
             stats.path.lost_packets,
             stats.path.congestion_events,
             max_datagram_payload,
-            tx_queue_age_ms,
+            effective_age_ms,
             extra_congested,
             force,
             now,
@@ -653,10 +687,8 @@ pub async fn run_split_channel_data_fd_pump(
         .map(|v| (v as usize).min(MAX_DATA_FRAME_PAYLOAD))
         .unwrap_or(MAX_DATA_FRAME_PAYLOAD);
 
-    let effective_bps = params.max_bandwidth_bps.or_else(|| {
-        is_adhoc_capability(&params.capability).then_some(DEFAULT_ADHOC_DATAGRAM_MAX_BPS)
-    });
-    let mut rate_limiter = effective_bps.map(TokenBucket::new);
+    let effective_bps = effective_datagram_max_bps(&params.capability, params.max_bandwidth_bps);
+    let mut rate_limiter = TokenBucket::new(effective_bps);
 
     let mut outbox = DataFrameOutbox::new();
     let mut reader = DataFrameReaderState::new();
@@ -686,11 +718,17 @@ pub async fn run_split_channel_data_fd_pump(
                                 telemetry: &mut TelemetryTracker,
                                 outbox: &mut DataFrameOutbox,
                                 tx_age_ms: u16,
+                                pending_bytes: usize,
                                 extra_congested: bool,
                                 force: bool| {
-        if let Some(t) =
-            telemetry.sample_conn(conn, tx_age_ms, extra_congested, force, Instant::now())
-        {
+        if let Some(t) = telemetry.sample_conn(
+            conn,
+            tx_age_ms,
+            pending_bytes,
+            extra_congested,
+            force,
+            Instant::now(),
+        ) {
             let _ = outbox.push(&DataFrame::PathTelemetry(t));
         }
     };
@@ -753,6 +791,7 @@ pub async fn run_split_channel_data_fd_pump(
                     Ok(mut send) => {
                         if let Some(pending) = pending_outbound_uni.take() {
                             let _ = send.set_priority(uni_priority);
+                            let pending_len = pending.wire.len();
                             outbound_uni = Some(ActiveOutboundUni::new(
                                 send,
                                 pending.wire,
@@ -761,7 +800,15 @@ pub async fn run_split_channel_data_fd_pump(
                             if pending.prev_age > 0 {
                                 last_tx_queue_age_ms = pending.prev_age;
                             }
-                            maybe_emit_telemetry(&conn, &mut telemetry, &mut outbox, last_tx_queue_age_ms, false, false);
+                            maybe_emit_telemetry(
+                                &conn,
+                                &mut telemetry,
+                                &mut outbox,
+                                last_tx_queue_age_ms,
+                                pending_len,
+                                false,
+                                false,
+                            );
                         } else {
                             let _ = send.reset(VarInt::from_u32(ERR_SUPERSEDED));
                         }
@@ -779,7 +826,18 @@ pub async fn run_split_channel_data_fd_pump(
                     ChannelInboundEvent::Datagram(payload) => {
                         if payload.len() <= max_msg_bytes {
                             let _ = outbox.push(&DataFrame::Datagram(payload));
-                            maybe_emit_telemetry(&conn, &mut telemetry, &mut outbox, last_tx_queue_age_ms, false, false);
+                            let pending_bytes = outbound_uni
+                                .as_ref()
+                                .map_or(0, ActiveOutboundUni::pending_len);
+                            maybe_emit_telemetry(
+                                &conn,
+                                &mut telemetry,
+                                &mut outbox,
+                                last_tx_queue_age_ms,
+                                pending_bytes,
+                                false,
+                                false,
+                            );
                         }
                     }
                     ChannelInboundEvent::UniStream { uni_id, mut recv } => {
@@ -790,7 +848,7 @@ pub async fn run_split_channel_data_fd_pump(
                         if let Some(mut old) = active_inbound_uni.take() {
                             let _ = old.recv.stop(VarInt::from_u32(ERR_SUPERSEDED));
                             let _ = outbox.push(&DataFrame::StreamReset {
-                                stream_id: 0,
+                                stream_id: RESET_INBOUND,
                                 error_code: ERR_SUPERSEDED,
                             });
                         }
@@ -817,22 +875,41 @@ pub async fn run_split_channel_data_fd_pump(
                                 DataFrame::StreamAppend(chunk)
                             };
                             let _ = outbox.push(&frame);
-                            maybe_emit_telemetry(&conn, &mut telemetry, &mut outbox, last_tx_queue_age_ms, false, false);
+                            let pending_bytes = outbound_uni
+                                .as_ref()
+                                .map_or(0, ActiveOutboundUni::pending_len);
+                            maybe_emit_telemetry(
+                                &conn,
+                                &mut telemetry,
+                                &mut outbox,
+                                last_tx_queue_age_ms,
+                                pending_bytes,
+                                false,
+                                false,
+                            );
                         }
                     }
                     InboundUniReadEvent::Eof => {
                         active_inbound_uni = None;
+                        let _ = outbox.push(&DataFrame::StreamReset {
+                            stream_id: RESET_INBOUND,
+                            error_code: ERR_BRIDGE_ERROR,
+                        });
                     }
                     InboundUniReadEvent::Reset(err_code) => {
                         active_inbound_uni = None;
                         let _ = outbox.push(&DataFrame::StreamReset {
-                            stream_id: 0,
+                            stream_id: RESET_INBOUND,
                             error_code: err_code,
                         });
                     }
                     InboundUniReadEvent::ConnectionLost => break,
                     InboundUniReadEvent::ProtocolError => {
                         active_inbound_uni = None;
+                        let _ = outbox.push(&DataFrame::StreamReset {
+                            stream_id: RESET_INBOUND,
+                            error_code: ERR_BRIDGE_ERROR,
+                        });
                     }
                 }
             }
@@ -846,31 +923,39 @@ pub async fn run_split_channel_data_fd_pump(
             }, if want_uni_write => {
                 match res {
                     Ok(n) => {
-                        let mut completed_age: Option<u16> = None;
-                        if let Some(u) = outbound_uni.as_mut() {
+                        let (age, remaining) = if let Some(u) = outbound_uni.as_mut() {
                             u.off += n;
+                            let age = Instant::now()
+                                .saturating_duration_since(u.enqueued_at)
+                                .as_millis()
+                                .min(u128::from(u16::MAX)) as u16;
                             if !u.has_bytes() {
-                                let age = Instant::now()
-                                    .saturating_duration_since(u.enqueued_at)
-                                    .as_millis()
-                                    .min(u128::from(u16::MAX)) as u16;
-                                completed_age = Some(age);
                                 u.buf.clear();
                                 u.off = 0;
                             }
-                        }
-                        if let Some(age) = completed_age {
-                            last_tx_queue_age_ms = age;
-                            maybe_emit_telemetry(&conn, &mut telemetry, &mut outbox, age, false, false);
-                        }
+                            (age, u.pending_len())
+                        } else {
+                            (0, 0)
+                        };
+                        last_tx_queue_age_ms = age;
+                        maybe_emit_telemetry(
+                            &conn,
+                            &mut telemetry,
+                            &mut outbox,
+                            age,
+                            remaining,
+                            false,
+                            false,
+                        );
                     }
                     Err(WriteError::Stopped(code)) => {
+                        let err_code = code.into_inner().min(u64::from(u32::MAX)) as u32;
                         if let Some(mut u) = outbound_uni.take() {
-                            u.send.reset(code.into_inner().min(u64::from(u32::MAX)) as u32);
+                            u.send.reset(err_code);
                         }
                         let _ = outbox.push(&DataFrame::StreamReset {
-                            stream_id: 0,
-                            error_code: code.into_inner().min(u64::from(u32::MAX)) as u32,
+                            stream_id: RESET_OUTBOUND,
+                            error_code: err_code,
                         });
                     }
                     Err(WriteError::ConnectionLost(_)) => break,
@@ -891,12 +976,13 @@ pub async fn run_split_channel_data_fd_pump(
             }, if want_uni_stopped => {
                 match stopped_res {
                     Ok(Some(code)) => {
+                        let err_code = code.into_inner().min(u64::from(u32::MAX)) as u32;
                         if let Some(mut u) = outbound_uni.take() {
-                            u.send.reset(code.into_inner().min(u64::from(u32::MAX)) as u32);
+                            u.send.reset(err_code);
                         }
                         let _ = outbox.push(&DataFrame::StreamReset {
-                            stream_id: 0,
-                            error_code: code.into_inner().min(u64::from(u32::MAX)) as u32,
+                            stream_id: RESET_OUTBOUND,
+                            error_code: err_code,
                         });
                     }
                     Ok(None) => {
@@ -922,13 +1008,32 @@ pub async fn run_split_channel_data_fd_pump(
                     .as_millis()
                     .min(u128::from(u16::MAX)) as u16;
                 last_tx_queue_age_ms = age;
+                let pending_bytes = outbound_uni
+                    .as_ref()
+                    .map_or(0, ActiveOutboundUni::pending_len);
                 match dg_res {
                     Ok(()) => {
-                        maybe_emit_telemetry(&conn, &mut telemetry, &mut outbox, age, false, false);
+                        maybe_emit_telemetry(
+                            &conn,
+                            &mut telemetry,
+                            &mut outbox,
+                            age,
+                            pending_bytes,
+                            false,
+                            false,
+                        );
                     }
                     Err(quinn::SendDatagramError::ConnectionLost(_)) => break,
                     Err(quinn::SendDatagramError::TooLarge) => {
-                        maybe_emit_telemetry(&conn, &mut telemetry, &mut outbox, age, false, true);
+                        maybe_emit_telemetry(
+                            &conn,
+                            &mut telemetry,
+                            &mut outbox,
+                            age,
+                            pending_bytes,
+                            false,
+                            true,
+                        );
                     }
                     Err(_) => {}
                 }
@@ -940,7 +1045,16 @@ pub async fn run_split_channel_data_fd_pump(
                     break;
                 }
                 let mut closed = false;
-                loop {
+                for _ in 0..MAX_READ_FRAMES_PER_WAKE {
+                    if outbound_uni
+                        .as_ref()
+                        .is_some_and(|u| u.pending_len() >= MAX_OUTBOUND_UNI_BUF_BYTES)
+                        || pending_outbound_uni
+                            .as_ref()
+                            .is_some_and(|p| p.wire.len() >= MAX_OUTBOUND_UNI_BUF_BYTES)
+                    {
+                        break;
+                    }
                     match reader.try_read_frame(&data_fd) {
                         Ok(DataFrameReadStep::WouldBlock) => break,
                         Ok(DataFrameReadStep::Eof) => {
@@ -956,20 +1070,37 @@ pub async fn run_split_channel_data_fd_pump(
                             match frame {
                                 DataFrame::Datagram(payload) => {
                                     let max_dgram = usable_datagram_payload(&conn) as usize;
+                                    let pending_bytes = outbound_uni
+                                        .as_ref()
+                                        .map_or(0, ActiveOutboundUni::pending_len);
                                     if payload.len() > max_dgram || payload.len() > max_msg_bytes {
                                         // Oversized for current MTU: drop & notify app immediately.
-                                        maybe_emit_telemetry(&conn, &mut telemetry, &mut outbox, last_tx_queue_age_ms, false, true);
+                                        maybe_emit_telemetry(
+                                            &conn,
+                                            &mut telemetry,
+                                            &mut outbox,
+                                            last_tx_queue_age_ms,
+                                            pending_bytes,
+                                            false,
+                                            true,
+                                        );
                                         continue;
                                     }
                                     let mut wire = Vec::with_capacity(2 + payload.len());
                                     wire.extend_from_slice(&channel_id.to_le_bytes());
                                     wire.extend_from_slice(&payload);
 
-                                    // `I8` Guard: enforce per-channel `max_bandwidth_bps` BEFORE QUIC send!
-                                    if let Some(bucket) = rate_limiter.as_mut()
-                                        && !bucket.try_consume_at(wire.len(), now)
-                                    {
-                                        maybe_emit_telemetry(&conn, &mut telemetry, &mut outbox, last_tx_queue_age_ms, true, false);
+                                    // `I8` Guard: mandatory per-channel `max_bandwidth_bps` BEFORE QUIC send!
+                                    if !rate_limiter.try_consume_at(wire.len(), now) {
+                                        maybe_emit_telemetry(
+                                            &conn,
+                                            &mut telemetry,
+                                            &mut outbox,
+                                            last_tx_queue_age_ms,
+                                            pending_bytes,
+                                            true,
+                                            false,
+                                        );
                                         continue;
                                     }
 
@@ -979,14 +1110,30 @@ pub async fn run_split_channel_data_fd_pump(
                                         match conn.send_datagram(wire.into()) {
                                             Ok(()) => {
                                                 last_tx_queue_age_ms = 0;
-                                                maybe_emit_telemetry(&conn, &mut telemetry, &mut outbox, 0, false, false);
+                                                maybe_emit_telemetry(
+                                                    &conn,
+                                                    &mut telemetry,
+                                                    &mut outbox,
+                                                    0,
+                                                    pending_bytes,
+                                                    false,
+                                                    false,
+                                                );
                                             }
                                             Err(quinn::SendDatagramError::ConnectionLost(_)) => {
                                                 closed = true;
                                                 break;
                                             }
                                             Err(quinn::SendDatagramError::TooLarge) => {
-                                                maybe_emit_telemetry(&conn, &mut telemetry, &mut outbox, 0, false, true);
+                                                maybe_emit_telemetry(
+                                                    &conn,
+                                                    &mut telemetry,
+                                                    &mut outbox,
+                                                    0,
+                                                    pending_bytes,
+                                                    false,
+                                                    true,
+                                                );
                                             }
                                             Err(_) => {}
                                         }
@@ -1002,13 +1149,18 @@ pub async fn run_split_channel_data_fd_pump(
                                             .map(|(_, t)| now.saturating_duration_since(*t).as_millis().min(u128::from(u16::MAX)) as u16)
                                             .unwrap_or(0);
                                         last_tx_queue_age_ms = oldest_age;
-                                        maybe_emit_telemetry(&conn, &mut telemetry, &mut outbox, oldest_age, evicted || true, false);
+                                        maybe_emit_telemetry(
+                                            &conn,
+                                            &mut telemetry,
+                                            &mut outbox,
+                                            oldest_age,
+                                            pending_bytes,
+                                            evicted || true,
+                                            false,
+                                        );
                                     }
                                 }
                                 DataFrame::StreamNew(payload) => {
-                                    if payload.len() > max_msg_bytes {
-                                        continue;
-                                    }
                                     // Immediately reset any prior in-flight uni-stream with `ERR_SUPERSEDED`!
                                     let prev_age = if let Some(mut old) = outbound_uni.take() {
                                         let age = if old.has_bytes() {
@@ -1023,6 +1175,17 @@ pub async fn run_split_channel_data_fd_pump(
                                     } else {
                                         0
                                     };
+                                    if payload.len() > max_msg_bytes {
+                                        // Oversized `StreamNew` (`M5`): never leave the prior uni-stream
+                                        // active (which would misroute subsequent `StreamAppend` frames).
+                                        pending_outbound_uni = None;
+                                        open_uni_fut = None;
+                                        let _ = outbox.push(&DataFrame::StreamReset {
+                                            stream_id: RESET_OUTBOUND,
+                                            error_code: ERR_BRIDGE_ERROR,
+                                        });
+                                        continue;
+                                    }
                                     let mut wire = Vec::with_capacity(6 + payload.len());
                                     wire.extend_from_slice(&channel_id.to_le_bytes());
                                     wire.extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -1048,8 +1211,17 @@ pub async fn run_split_channel_data_fd_pump(
                                             .saturating_duration_since(u.enqueued_at)
                                             .as_millis()
                                             .min(u128::from(u16::MAX)) as u16;
+                                        let pending_bytes = u.pending_len();
                                         last_tx_queue_age_ms = age;
-                                        maybe_emit_telemetry(&conn, &mut telemetry, &mut outbox, age, false, false);
+                                        maybe_emit_telemetry(
+                                            &conn,
+                                            &mut telemetry,
+                                            &mut outbox,
+                                            age,
+                                            pending_bytes,
+                                            false,
+                                            false,
+                                        );
                                     } else if let Some(p) = pending_outbound_uni.as_mut() {
                                         p.wire
                                             .extend_from_slice(&(payload.len() as u32).to_le_bytes());
@@ -1060,10 +1232,18 @@ pub async fn run_split_channel_data_fd_pump(
                                     stream_id,
                                     error_code,
                                 } => {
-                                    // `stream_id == 0`: cancel active inbound AND/OR outbound;
-                                    // `stream_id == 1`: inbound only; `stream_id == 2`: outbound only.
-                                    let cancel_in = stream_id != 2;
-                                    let cancel_out = stream_id != 1;
+                                    let (cancel_in, cancel_out) = match stream_id {
+                                        RESET_BOTH => (true, true),
+                                        RESET_INBOUND => (true, false),
+                                        RESET_OUTBOUND => (false, true),
+                                        other => {
+                                            tracing::debug!(
+                                                stream_id = other,
+                                                "ignoring STREAM_RESET with unknown direction selector"
+                                            );
+                                            (false, false)
+                                        }
+                                    };
                                     if cancel_in && let Some(mut inbound) = active_inbound_uni.take() {
                                         let _ = inbound.recv.stop(VarInt::from_u32(error_code));
                                     }

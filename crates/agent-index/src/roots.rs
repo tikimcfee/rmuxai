@@ -418,27 +418,33 @@ pub fn add_project(ix: &Index, dir: &Path, depth: &str, name: &str) -> Result<Pr
     })
 }
 
+/// Validates a hub-local (un-namespaced) project name: strictly `/`-free so
+/// remote `<origin_host>/<project>` names can never collide with hub-local names.
 pub fn check_project_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.starts_with('@')
         || name.starts_with('.')
-        || name.contains([':', '#', ' '])
+        || name.contains([':', '#', '/', ' '])
         || name == "concept"
     {
-        bail!("{name:?} can't name a project: no ':', '#', spaces, or a leading '@' or '.'");
+        bail!("{name:?} can't name a project: no ':', '#', '/', spaces, or a leading '@' or '.'");
     }
-    if let Some((host, proj)) = name.split_once('/')
-        && (host.is_empty()
-            || proj.is_empty()
-            || proj.contains('/')
-            || host.starts_with('@')
-            || host.starts_with('.')
-            || proj.starts_with('@')
-            || proj.starts_with('.')
-            || proj == "concept")
+    Ok(())
+}
+
+/// Validates a namespaced remote project name `<origin_host>/<project>`.
+pub fn check_namespaced_project_name(name: &str) -> Result<()> {
+    let Some((host, proj)) = name.split_once('/') else {
+        bail!("{name:?} isn't a remote project name: expected <origin_host>/<project>");
+    };
+    if host.is_empty()
+        || host.starts_with('@')
+        || host.starts_with('.')
+        || host.contains([':', '#', '/', ' '])
     {
-        bail!("{name:?} can't name a project: at most one '/' as <origin_host>/<project>");
+        bail!("{name:?} has an invalid origin_host in <origin_host>/<project>");
     }
+    check_project_name(proj)?;
     Ok(())
 }
 

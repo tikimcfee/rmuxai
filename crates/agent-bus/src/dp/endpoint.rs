@@ -32,8 +32,8 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::contract::{
     PROBE_REASON_NETWORK, PROBE_REASON_WAKE, STREAM_ERR_BAD_REQUEST, STREAM_ERR_HOST_OFFLINE,
-    STREAM_ERR_NO_HOST, STREAM_ERR_NOT_FOUND, STREAM_ERR_REFUSED, STREAM_ERR_TIMEOUT,
-    STREAM_ERR_TOO_MANY, StreamOpenReply,
+    STREAM_ERR_NO_HOST, STREAM_ERR_NOT_FOUND, STREAM_ERR_NOT_READY, STREAM_ERR_REFUSED,
+    STREAM_ERR_TIMEOUT, STREAM_ERR_TOO_MANY, StreamOpenReply,
 };
 use crate::dp::channel::{
     ChannelAuditSink, ChannelInboundEvent, ChannelMux, ListenerAcceptNotice, ListenerRegistry,
@@ -46,9 +46,10 @@ use crate::dp::close::{
 use crate::dp::config::{DpConfig, priority_for_capability, priority_for_service};
 use crate::dp::ipc::{send_split_pair_async, send_with_fds_async};
 use crate::dp::preamble::{
-    DataChannelMode, DpChannelOpenReply, DpChannelOpenReq, DpInboundOpenReq, PreambleError,
-    is_adhoc_capability, read_channel_open_reply, read_inbound_open_req, read_open_reply,
-    write_channel_open_reply, write_channel_open_req, write_open_reply, write_open_req,
+    DataChannelMode, DpChannelOpenReply, DpChannelOpenReq, DpInboundOpenReq, MAX_PREAMBLE_LINE,
+    PreambleError, is_adhoc_capability, read_channel_open_reply, read_inbound_open_req,
+    read_open_reply, write_channel_open_reply, write_channel_open_req, write_open_reply,
+    write_open_req,
 };
 use crate::dp::tls::{PeerTrustTable, sni_for_host, verified_peer_host};
 use crate::identity::Identity;
@@ -1032,10 +1033,24 @@ impl DpEndpoint {
         Ok(true)
     }
 
-    /// Dials a peer QUIC connection proactively without opening an outbound
+    /// Dials a fresh peer QUIC connection proactively without opening an outbound
     /// stream yet (used on a leaf when it receives `rmux/<leaf>/rpc/dp_nudge/<hub>`
     /// so the hub can open bi-streams back to the leaf, `I6`).
+    ///
+    /// Always dials fresh (`force_fresh = true`), evicting any stale cached
+    /// connection non-destructively via `mark_superseded`, because a hub nudge
+    /// means the hub has no usable connection to this leaf.
     pub async fn dial_peer(&self, host: &str, peer_addr: &str) -> anyhow::Result<()> {
+        self.dial_peer_with_options(host, peer_addr, true).await
+    }
+
+    /// Proactive peer dial with explicit `force_fresh` control (`I6`).
+    pub async fn dial_peer_with_options(
+        &self,
+        host: &str,
+        peer_addr: &str,
+        force_fresh: bool,
+    ) -> anyhow::Result<()> {
         let canon = self
             .inner
             .trust
@@ -1048,32 +1063,47 @@ impl DpEndpoint {
             enum DialAction {
                 Reused,
                 Wait(watch::Receiver<OutboundDialOutcome>),
-                Lead(OutboundDialGuard),
+                Lead(OutboundDialGuard, Option<Arc<PeerConn>>),
             }
             let action = {
-                let peers = self.inner.peers.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(existing) = peers.get(&host_key).cloned()
+                let mut peers = self.inner.peers.lock().unwrap_or_else(|e| e.into_inner());
+                if !force_fresh
+                    && let Some(existing) = peers.get(&host_key).cloned()
                     && existing.mark_awaiting_inbound()
                 {
                     DialAction::Reused
                 } else {
+                    let evicted = if force_fresh {
+                        peers.remove(&host_key)
+                    } else {
+                        None
+                    };
                     let mut dials = self
                         .inner
                         .outbound_dials
                         .lock()
                         .unwrap_or_else(|e| e.into_inner());
                     if let Some(entry) = dials.get(&host_key) {
-                        DialAction::Wait(entry.rx.clone())
+                        let rx = entry.rx.clone();
+                        drop(dials);
+                        drop(peers);
+                        if let Some(prev) = evicted {
+                            prev.mark_superseded();
+                        }
+                        DialAction::Wait(rx)
                     } else {
                         let id = self.inner.next_dial_id.fetch_add(1, Ordering::Relaxed);
                         let (tx, rx) = watch::channel(None);
                         dials.insert(host_key.clone(), OutboundDialEntry { id, rx });
-                        DialAction::Lead(OutboundDialGuard {
-                            inner: Arc::clone(&self.inner),
-                            host_key: host_key.clone(),
-                            id,
-                            tx: Some(tx),
-                        })
+                        DialAction::Lead(
+                            OutboundDialGuard {
+                                inner: Arc::clone(&self.inner),
+                                host_key: host_key.clone(),
+                                id,
+                                tx: Some(tx),
+                            },
+                            evicted,
+                        )
                     }
                 }
             };
@@ -1092,7 +1122,10 @@ impl DpEndpoint {
                         Err(msg) => anyhow::bail!("{msg}"),
                     }
                 }
-                DialAction::Lead(dial_guard) => {
+                DialAction::Lead(dial_guard, evicted) => {
+                    if let Some(prev) = evicted {
+                        prev.mark_superseded();
+                    }
                     let remaining = deadline
                         .saturating_duration_since(tokio::time::Instant::now())
                         .max(Duration::from_millis(1));
@@ -1178,9 +1211,27 @@ impl DpEndpoint {
                 Err(OpenOnPeerErr::RemoteRejected(reply)) => {
                     return Err(DpOpenError::RemoteRejected(reply));
                 }
+                Err(OpenOnPeerErr::PreambleTimeout(msg)) => {
+                    // QUIC connected cleanly; target-side resolve/preamble timed out.
+                    // Never pin a healthy peer to Zenoh (`I5`).
+                    return Err(DpOpenError::RemoteRejected(StreamOpenReply::err(
+                        STREAM_ERR_TIMEOUT,
+                        msg,
+                    )));
+                }
+                Err(OpenOnPeerErr::TargetNotReady(msg)) => {
+                    // QUIC connected cleanly; stream was reset/closed during preamble.
+                    // Never pin a healthy peer to Zenoh (`I5`).
+                    return Err(DpOpenError::RemoteRejected(StreamOpenReply::err(
+                        STREAM_ERR_NOT_READY,
+                        msg,
+                    )));
+                }
                 Err(OpenOnPeerErr::Protocol(msg)) => {
-                    self.inner.record_udp_failure(&canon, &msg);
-                    return Err(DpOpenError::FallbackZenoh { reason: msg });
+                    return Err(DpOpenError::RemoteRejected(StreamOpenReply::err(
+                        STREAM_ERR_BAD_REQUEST,
+                        msg,
+                    )));
                 }
             }
         }
@@ -1392,6 +1443,22 @@ impl DpEndpoint {
             }
         };
         reply_line.push(b'\n');
+        // Enforce `<= MAX_PREAMBLE_LINE` on the final serialized caller reply
+        // BEFORE creating socketpairs or delivering FDs (`M1`).
+        if reply_line.len() > MAX_PREAMBLE_LINE {
+            let _ = send.reset(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
+            let _ = recv.stop(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
+            drop(pending_ch);
+            drop(active_guard);
+            return Err((
+                STREAM_ERR_BAD_REQUEST.to_string(),
+                format!(
+                    "channel open reply ({} bytes) exceeds {MAX_PREAMBLE_LINE}-byte preamble limit",
+                    reply_line.len()
+                ),
+                Some(caller_sock),
+            ));
+        }
 
         if !uses_split {
             // Plain `reliable_stream` (`paired_control = false`): in-place upgrade on `caller_sock`!
@@ -1684,6 +1751,10 @@ impl DpEndpoint {
         }
 
         // 3. Hub -> leaf outbound-only wakeup via event-driven inbound waiter + nudge (`I6`).
+        // Hold `peers` while registering the waiter in `inbound_waiters` (matching
+        // `spawn_accept_loop`'s exact `peers -> inbound_waiters` lock order) so
+        // an inbound accept can NEVER slip between the `peers` check and waiter
+        // registration (zero lost-wakeup race!).
         let (tx, rx) = oneshot::channel();
         {
             let peers = self.inner.peers.lock().unwrap_or_else(|e| e.into_inner());
@@ -1692,7 +1763,6 @@ impl DpEndpoint {
             {
                 return Ok((existing, guard));
             }
-            drop(peers);
             let mut waiters = self
                 .inner
                 .inbound_waiters
@@ -1747,6 +1817,8 @@ impl DpEndpoint {
 enum OpenOnPeerErr {
     ConnectionLost(String),
     RemoteRejected(StreamOpenReply),
+    PreambleTimeout(String),
+    TargetNotReady(String),
     Protocol(String),
 }
 
@@ -1865,13 +1937,19 @@ async fn open_stream_on_peer(
             if e.is_connection_lost() {
                 return Err(OpenOnPeerErr::ConnectionLost(e.to_string()));
             }
+            if matches!(
+                e,
+                PreambleError::Reset(_) | PreambleError::Stopped(_) | PreambleError::Closed
+            ) {
+                return Err(OpenOnPeerErr::TargetNotReady(e.to_string()));
+            }
             return Err(OpenOnPeerErr::Protocol(e.to_string()));
         }
         Err(_) => {
             let _ = send.reset(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
             let _ = recv.stop(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
             drop(active_guard);
-            return Err(OpenOnPeerErr::Protocol(format!(
+            return Err(OpenOnPeerErr::PreambleTimeout(format!(
                 "stream preamble timed out after {:?}",
                 preamble_timeout
             )));
@@ -2003,20 +2081,6 @@ fn spawn_awaiting_first_stream_watchdog(peer: Arc<PeerConn>, epoch: u64) {
     });
 }
 
-fn install_peer_conn(inner: &DpEndpointInner, peer: Arc<PeerConn>) {
-    let new_id = peer.conn.stable_id();
-    let old = {
-        let mut peers = inner.peers.lock().unwrap_or_else(|e| e.into_inner());
-        peers.insert(peer.host_key.clone(), peer)
-    };
-    if let Some(prev) = old
-        && prev.conn.stable_id() != new_id
-    {
-        prev.mark_superseded();
-    }
-    inner.conn_change_notify.notify_waiters();
-}
-
 fn remove_closed_waiters(inner: &DpEndpointInner, host_key: &str) {
     let mut waiters = inner
         .inbound_waiters
@@ -2064,28 +2128,39 @@ fn spawn_accept_loop(inner: Arc<DpEndpointInner>, mut shutdown_rx: watch::Receiv
                 inner_conn.clear_udp_failure(&verified_host);
                 let host_key = verified_host.to_ascii_lowercase();
 
-                // Pull any waiting hub -> leaf nudge callers atomically so every
-                // waiter's pending slot is registered before the PeerConn can idle-close.
-                let waiters: Vec<InboundWaiter> = {
-                    let mut map = inner_conn
-                        .inbound_waiters
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner());
-                    map.remove(&host_key).unwrap_or_default()
-                };
-                let live_waiters: Vec<InboundWaiter> =
-                    waiters.into_iter().filter(|tx| !tx.is_closed()).collect();
+                // Install `peer` into `peers` AND drain `inbound_waiters` under the
+                // exact same `peers -> inbound_waiters` lock order as `acquire_or_connect`
+                // so no waiter can ever register between drain and install (`I6`).
+                let (old_peer, peer, live_waiters) = {
+                    let mut peers = inner_conn.peers.lock().unwrap_or_else(|e| e.into_inner());
+                    let waiters: Vec<InboundWaiter> = {
+                        let mut map = inner_conn
+                            .inbound_waiters
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        map.remove(&host_key).unwrap_or_default()
+                    };
+                    let live_waiters: Vec<InboundWaiter> =
+                        waiters.into_iter().filter(|tx| !tx.is_closed()).collect();
 
-                let awaiting_first = live_waiters.is_empty();
-                let peer = PeerConn::new(
-                    verified_host,
-                    conn,
-                    true,
-                    live_waiters.len(),
-                    awaiting_first,
-                    Arc::clone(&inner_conn),
-                );
-                install_peer_conn(&inner_conn, Arc::clone(&peer));
+                    let awaiting_first = live_waiters.is_empty();
+                    let peer = PeerConn::new(
+                        verified_host,
+                        conn,
+                        true,
+                        live_waiters.len(),
+                        awaiting_first,
+                        Arc::clone(&inner_conn),
+                    );
+                    let old = peers.insert(peer.host_key.clone(), Arc::clone(&peer));
+                    (old, peer, live_waiters)
+                };
+                if let Some(prev) = old_peer
+                    && prev.conn.stable_id() != peer.conn.stable_id()
+                {
+                    prev.mark_superseded();
+                }
+                inner_conn.conn_change_notify.notify_waiters();
                 spawn_peer_loops(Arc::clone(&peer));
 
                 for tx in live_waiters {
@@ -2412,6 +2487,40 @@ async fn handle_inbound_data_channel(
         uses_split,
         listener.spec.meta.clone(),
     );
+    // Validate serialized reply size (`<= MAX_PREAMBLE_LINE`) BEFORE creating
+    // socketpairs or delivering FDs to the listener (`M1`).
+    match serde_json::to_vec(&reply) {
+        Ok(b) if b.len() < MAX_PREAMBLE_LINE => {}
+        Ok(b) => {
+            reject_inbound_channel(
+                &mut send,
+                &mut recv,
+                STREAM_ERR_BAD_REQUEST,
+                &format!(
+                    "channel open reply ({} bytes) exceeds {MAX_PREAMBLE_LINE}-byte preamble limit",
+                    b.len() + 1
+                ),
+            )
+            .await;
+            drop(listener_slot);
+            drop(ch_slot);
+            drop(guard);
+            return;
+        }
+        Err(e) => {
+            reject_inbound_channel(
+                &mut send,
+                &mut recv,
+                STREAM_ERR_BAD_REQUEST,
+                &format!("encoding channel open reply: {e}"),
+            )
+            .await;
+            drop(listener_slot);
+            drop(ch_slot);
+            drop(guard);
+            return;
+        }
+    }
     let notice = ListenerAcceptNotice {
         caller: verified_caller.clone(),
         capability: req.capability.clone(),

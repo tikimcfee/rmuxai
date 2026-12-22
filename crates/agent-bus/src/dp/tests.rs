@@ -13,15 +13,25 @@ use tokio::net::UnixStream;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::contract::{
-    PROBE_REASON_NETWORK, STREAM_ERR_BAD_REQUEST, STREAM_ERR_REFUSED, StreamOpenReply,
+    PROBE_REASON_NETWORK, PROBE_REASON_WAKE, STREAM_ERR_BAD_REQUEST, STREAM_ERR_REFUSED,
+    STREAM_ERR_TIMEOUT, StreamOpenReply,
+};
+use crate::dp::channel::{
+    ERR_SUPERSEDED, SplitChannelPumpParams, effective_datagram_max_bps,
+    run_split_channel_data_fd_pump,
 };
 use crate::dp::close::{
     BridgeExitReason, BridgeRole, ERR_BRIDGE_ERROR, ERR_CLIENT_CLOSED, ERR_SHUTDOWN,
     ExplicitSendStream, bridge_stream,
 };
 use crate::dp::config::{
-    DEFAULT_DP_PORT, DpConfig, PRIO_BACKGROUND, PRIO_INTERACTIVE, PRIO_TRANSCRIPT, peer_dp_addr,
-    priority_for_service,
+    DEFAULT_ADHOC_DATAGRAM_MAX_BPS, DEFAULT_DATAGRAM_MAX_BPS, DEFAULT_DP_PORT, DESKTOP_SEND_WINDOW,
+    DpConfig, EDGE_SEND_WINDOW, HARD_MAX_DATAGRAM_BPS, PRIO_BACKGROUND, PRIO_INTERACTIVE,
+    PRIO_TRANSCRIPT, peer_dp_addr, priority_for_service,
+};
+use crate::dp::data_frame::{
+    DataFrame, DataFrameOutbox, RESET_BOTH, RESET_INBOUND, RESET_OUTBOUND, read_data_frame,
+    write_data_frame,
 };
 use crate::dp::endpoint::{
     DpDialOutcome, DpDialParams, DpEndpoint, DpOpenError, ResolvedTarget, nudge_sender_fn,
@@ -1107,21 +1117,37 @@ async fn bounded_connect_timeout_returns_fallback_and_probe_clears_cache() {
 
     let st = leaf_ep.stats();
     assert_eq!(st.fallback_zenoh_total, 1);
-    assert!(st.udp_failed_peers.contains_key("hub"));
+    let cached_reason = st
+        .udp_failed_peers
+        .get("hub")
+        .expect("hub must be cached in udp_failed_peers")
+        .clone();
 
-    // Second dial immediately hits cached udp_failed (instantaneous, zero handshake wait).
+    // Drain any UDP packets sent by the first handshake attempt, then verify a
+    // second dial returns the exact cached failure reason with ZERO new UDP packets
+    // sent to `blackhole` (deterministic, zero wall-clock timing assertion, `M7`).
+    blackhole.set_nonblocking(true).unwrap();
+    let mut drain_buf = [0u8; 2048];
+    while blackhole.recv(&mut drain_buf).is_ok() {}
+
     let (_v2, v2_bridge) = UnixStream::pair().unwrap();
-    let t1 = std::time::Instant::now();
     let outcome2 = leaf_ep
         .dial_and_bridge(
             DpDialParams::new("hub", "termd/agents").with_peer_addr(&blackhole_addr),
             v2_bridge,
         )
         .await;
-    assert!(matches!(outcome2, DpDialOutcome::FallbackZenoh { .. }));
-    assert!(
-        t1.elapsed() < Duration::from_millis(50),
-        "cached udp_failed dial must return immediately"
+    assert_eq!(
+        outcome2,
+        DpDialOutcome::FallbackZenoh {
+            reason: cached_reason
+        },
+        "cached udp_failed dial must return the cached reason directly"
+    );
+    assert_eq!(
+        blackhole.recv(&mut drain_buf).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "cached udp_failed dial must NOT send any UDP packets"
     );
     assert_eq!(leaf_ep.stats().fallback_zenoh_total, 2);
 
@@ -1712,8 +1738,16 @@ fn data_frame_wire_layout_exact_match_i10_outbox_i8_bucket_and_m5_telemetry() {
         DataFrame::StreamNew(vec![0xAA; 32]),
         DataFrame::StreamAppend(vec![0xBB; 17]),
         DataFrame::StreamReset {
-            stream_id: 14,
+            stream_id: RESET_INBOUND,
             error_code: 0x0001,
+        },
+        DataFrame::StreamReset {
+            stream_id: RESET_OUTBOUND,
+            error_code: 0x0002,
+        },
+        DataFrame::StreamReset {
+            stream_id: RESET_BOTH,
+            error_code: 0x0003,
         },
         DataFrame::PathTelemetry(telemetry),
     ];
@@ -1727,13 +1761,18 @@ fn data_frame_wire_layout_exact_match_i10_outbox_i8_bucket_and_m5_telemetry() {
         decoded.push(read_data_frame(&mut cursor).unwrap());
     }
     assert_eq!(decoded, frames);
-    // 4-byte legacy STREAM_RESET decodes cleanly with stream_id = 0.
+    // 4-byte legacy STREAM_RESET is rejected (`M4`: strict 8-byte wire format).
     assert_eq!(
         DataFrame::decode_payload(OP_STREAM_RESET, &42u32.to_le_bytes()),
-        Ok(DataFrame::StreamReset {
-            stream_id: 0,
-            error_code: 42
-        })
+        Err(DataFrameError::BadResetLen(4))
+    );
+    // Unknown STREAM_RESET direction selector (> 2) is rejected (`I13`).
+    let mut bad_dir = [0u8; 8];
+    bad_dir[0..4].copy_from_slice(&14u32.to_le_bytes());
+    bad_dir[4..8].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(
+        DataFrame::decode_payload(OP_STREAM_RESET, &bad_dir),
+        Err(DataFrameError::InvalidResetDirection(14))
     );
     assert_eq!(
         DataFrame::decode_payload(0x99, &[]),
@@ -2333,11 +2372,11 @@ async fn data_sock_split_ctrl_data_fd_datagrams_i8_latest_wins_reset_and_telemet
         ctrl_fd.write_all(b"GOT1").unwrap();
 
         // 4. Sender opens GOP #2 via 0x02 STREAM_NEW -> resets GOP #1 -> we MUST receive
-        //    0x04 STREAM_RESET(0, ERR_SUPERSEDED) followed by 0x02 STREAM_NEW(gop2-idr)!
+        //    0x04 STREAM_RESET(RESET_INBOUND, ERR_SUPERSEDED) followed by 0x02 STREAM_NEW(gop2-idr)!
         assert_eq!(
             next_non_telem(&mut data_fd),
             DataFrame::StreamReset {
-                stream_id: 0,
+                stream_id: RESET_INBOUND,
                 error_code: ERR_SUPERSEDED,
             }
         );
@@ -2346,12 +2385,13 @@ async fn data_sock_split_ctrl_data_fd_datagrams_i8_latest_wins_reset_and_telemet
             DataFrame::StreamNew(b"gop2-idr-bytes".to_vec())
         );
 
-        // 5. Receiver sends 0x04 STREAM_RESET(0, 0x0042) -> invokes QUIC stop_sending(0x0042)
-        //    on the active inbound uni-stream -> sender observes STREAM_RESET(0, 0x0042)!
+        // 5. Receiver sends 0x04 STREAM_RESET(RESET_INBOUND, 0x0042) -> invokes QUIC
+        //    stop_sending(0x0042) on the active inbound uni-stream -> sender observes
+        //    STREAM_RESET(RESET_OUTBOUND, 0x0042)!
         write_data_frame(
             &mut data_fd,
             &DataFrame::StreamReset {
-                stream_id: 0,
+                stream_id: RESET_INBOUND,
                 error_code: 0x0042,
             },
         )
@@ -2443,7 +2483,7 @@ async fn data_sock_split_ctrl_data_fd_datagrams_i8_latest_wins_reset_and_telemet
         )
         .unwrap();
 
-        // 4. Wait for receiver's bidirectional 0x04 STREAM_RESET(0, 0x0042) via QUIC STOP_SENDING!
+        // 4. Wait for receiver's bidirectional 0x04 STREAM_RESET(RESET_OUTBOUND, 0x0042) via QUIC STOP_SENDING!
         let got_stop = loop {
             match read_data_frame(&mut data_fd).unwrap() {
                 DataFrame::PathTelemetry(_) => continue,
@@ -2454,7 +2494,7 @@ async fn data_sock_split_ctrl_data_fd_datagrams_i8_latest_wins_reset_and_telemet
                 other => panic!("unexpected frame waiting for STOP_SENDING: {other:?}"),
             }
         };
-        assert_eq!(got_stop, (0, 0x0042));
+        assert_eq!(got_stop, (RESET_OUTBOUND, 0x0042));
 
         // 5. Close ctrl_fd -> must tear down data_fd as well (`J1`).
         drop(ctrl_fd);
@@ -3493,4 +3533,745 @@ async fn concurrent_data_sock_listen_collision_returns_json_error_reply() {
 
     hub_srv.shutdown().await;
     hub_ep.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Opus review fixes: I1, M3, I3, I5, I6, I13, I14, I15, I16, M1, M5
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn i1_target_bridge_post_fin_non_client_closed_stop_sending_exits_cleanly() {
+    for stop_code in [0u32, ERR_BRIDGE_ERROR, ERR_SHUTDOWN] {
+        let (_d1, srv_id) = make_identity("hub");
+        let (_d2, cli_id) = make_identity("workstation");
+        let (cli_ep, srv_ep, cli_conn, srv_conn) = setup_raw_quic_pair(&cli_id, &srv_id).await;
+
+        // Establish stream with 1 byte + caller SHUT_WR (`finish`) BEFORE `accept_bi`
+        // (quinn streams are lazy until the first frame is sent), while Target's
+        // local service (`termd_app`) stays completely open (`!local_rd_eof`).
+        let (mut c_send, mut c_recv) = cli_conn.open_bi().await.unwrap();
+        c_send.write_all(b"HI").await.unwrap();
+        c_send.finish().unwrap();
+        let (s_send, s_recv) = tokio::time::timeout(TEST_TIMEOUT, srv_conn.accept_bi())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (termd_app, termd_bridge) = UnixStream::pair().unwrap();
+        // `cancel = None` so any missing exit arm would panic `select!` or hang!
+        let target_task = tokio::spawn(async move {
+            bridge_stream(
+                BridgeRole::Target,
+                termd_bridge,
+                s_send,
+                s_recv,
+                Vec::new(),
+                Vec::new(),
+                None,
+            )
+            .await
+        });
+
+        // Confirm Target delivered `"HI"` + `SHUT_WR` (`remote_fin && local_wr_closed`).
+        assert_eq!(read_to_eof_tokio_unix(&termd_app).await, b"HI");
+
+        // Now caller sends non-1 `STOP_SENDING` (0, 2, or 4) while `termd_app` stays open.
+        if stop_code == 0 {
+            drop(c_recv);
+        } else {
+            let _ = c_recv.stop(quinn::VarInt::from_u32(stop_code));
+        }
+
+        let outcome = tokio::time::timeout(TEST_TIMEOUT, target_task)
+            .await
+            .unwrap_or_else(|_| panic!("target bridge parked forever on stop({stop_code})"))
+            .unwrap();
+        assert_eq!(
+            outcome.reason,
+            BridgeExitReason::RemoteReset,
+            "stop_code={stop_code}"
+        );
+
+        drop(termd_app);
+        drop(c_send);
+        cli_ep.close(quinn::VarInt::from_u32(0), b"done");
+        srv_ep.close(quinn::VarInt::from_u32(0), b"done");
+    }
+}
+
+#[tokio::test]
+async fn m3_caller_row4_full_close_resets_without_preceding_fin() {
+    let (_d1, srv_id) = make_identity("hub");
+    let (_d2, cli_id) = make_identity("workstation");
+    let (cli_ep, srv_ep, cli_conn, srv_conn) = setup_raw_quic_pair(&cli_id, &srv_id).await;
+
+    let (mut c_send, c_recv) = cli_conn.open_bi().await.unwrap();
+    c_send.write_all(b"HI").await.unwrap();
+    let (s_send, s_recv) = tokio::time::timeout(TEST_TIMEOUT, srv_conn.accept_bi())
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (viewer_app, viewer_bridge) = UnixStream::pair().unwrap();
+    let (termd_app, termd_bridge) = UnixStream::pair().unwrap();
+
+    let caller_task = tokio::spawn(async move {
+        bridge_stream(
+            BridgeRole::Caller,
+            viewer_bridge,
+            c_send,
+            c_recv,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .await
+    });
+    let target_task = tokio::spawn(async move {
+        bridge_stream(
+            BridgeRole::Target,
+            termd_bridge,
+            s_send,
+            s_recv,
+            Vec::new(),
+            Vec::new(),
+            None,
+        )
+        .await
+    });
+
+    // Establish stream so Target is actively reading from QUIC (`"HI"` + `"PING"`).
+    write_all_tokio_unix(&viewer_app, b"PING").await;
+    let mut got = [0u8; 6];
+    let mut got_off = 0usize;
+    while got_off < 6 {
+        termd_app.readable().await.unwrap();
+        match termd_app.try_read(&mut got[got_off..]) {
+            Ok(n) => got_off += n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    assert_eq!(&got, b"HIPING");
+
+    // Viewer does a FULL close (not SHUT_WR) while Target has NOT sent FIN.
+    drop(viewer_app);
+
+    let (caller_out, target_out) = tokio::time::timeout(TEST_TIMEOUT, async {
+        tokio::join!(caller_task, target_task)
+    })
+    .await
+    .unwrap();
+    let caller_out = caller_out.unwrap();
+    let target_out = target_out.unwrap();
+    assert_eq!(caller_out.reason, BridgeExitReason::ClientClosed);
+    // Because Row 4 calls `reset()` directly without `finish()`, Target MUST observe
+    // `RemoteReset` (not graceful `Eof`!).
+    assert_eq!(target_out.reason, BridgeExitReason::RemoteReset);
+
+    drop(termd_app);
+    cli_ep.close(quinn::VarInt::from_u32(0), b"done");
+    srv_ep.close(quinn::VarInt::from_u32(0), b"done");
+}
+
+#[tokio::test]
+async fn i3_private_accept_loop_emfile_pauses_without_spinning() {
+    use crate::dp::ipc::run_private_accept_loop_with_hooks;
+
+    let (shut_tx, shut_rx) = watch::channel(false);
+    let accept_calls = Arc::new(AtomicUsize::new(0));
+    let drain_calls = Arc::new(AtomicUsize::new(0));
+    let active_guard_slot = Arc::new(std::sync::Mutex::new(None));
+    let guard_ready = Arc::new(tokio::sync::Notify::new());
+    let emfile_hit = Arc::new(tokio::sync::Notify::new());
+
+    let accept_calls_cl = Arc::clone(&accept_calls);
+    let drain_calls_cl = Arc::clone(&drain_calls);
+    let guard_slot_cl = Arc::clone(&active_guard_slot);
+    let guard_ready_cl = Arc::clone(&guard_ready);
+    let emfile_hit_cl = Arc::clone(&emfile_hit);
+
+    let _dir = TempDir::new().unwrap();
+    let dummy_sock_path = _dir.path().join("s.sock");
+    let std_l = std::os::unix::net::UnixListener::bind(&dummy_sock_path).unwrap();
+    std_l.set_nonblocking(true).unwrap();
+    let tokio_l = tokio::net::UnixListener::from_std(std_l).unwrap();
+    let c1 = std::os::unix::net::UnixStream::connect(&dummy_sock_path).unwrap();
+    let (_, sample_addr) = tokio_l.accept().await.unwrap();
+    drop(c1);
+    drop(tokio_l);
+
+    let loop_task = tokio::spawn(async move {
+        run_private_accept_loop_with_hooks(
+            "test.sock",
+            shut_rx,
+            move || {
+                let n = accept_calls_cl.fetch_add(1, Ordering::SeqCst);
+                let addr = sample_addr.clone();
+                let hit = Arc::clone(&emfile_hit_cl);
+                async move {
+                    if n == 0 {
+                        Ok(((), addr))
+                    } else {
+                        hit.notify_one();
+                        Err(std::io::Error::from_raw_os_error(libc::EMFILE))
+                    }
+                }
+            },
+            move || {
+                drain_calls_cl.fetch_add(1, Ordering::SeqCst);
+                true
+            },
+            || None, // No reserve FD available: must pause on active conn / backoff, NEVER spin.
+            Duration::from_secs(30),
+            move |_, guard| {
+                *guard_slot_cl.lock().unwrap() = Some(guard);
+                guard_ready_cl.notify_one();
+            },
+        )
+        .await;
+    });
+
+    // Wait for conn #0 to be accepted and conn #1 to hit EMFILE.
+    tokio::time::timeout(TEST_TIMEOUT, guard_ready.notified())
+        .await
+        .unwrap();
+    tokio::time::timeout(TEST_TIMEOUT, emfile_hit.notified())
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+
+    // Loop MUST be paused waiting for active conn drop (NOT busy-spinning!).
+    assert_eq!(
+        accept_calls.load(Ordering::SeqCst),
+        2,
+        "accept loop busy-spun under EMFILE!"
+    );
+
+    // Dropping the active connection wakes the loop immediately for one retry,
+    // which hits EMFILE again with active==0 and pauses on backoff (still no spin).
+    let woke = emfile_hit.notified();
+    tokio::pin!(woke);
+    woke.as_mut().enable();
+    active_guard_slot.lock().unwrap().take();
+    tokio::time::timeout(TEST_TIMEOUT, woke).await.unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(
+        accept_calls.load(Ordering::SeqCst),
+        3,
+        "accept loop must resume once on conn close and then pause"
+    );
+
+    // Shutdown wakes and terminates cleanly even while paused in EMFILE backoff.
+    let _ = shut_tx.send(true);
+    tokio::time::timeout(TEST_TIMEOUT, loop_task)
+        .await
+        .expect("accept loop failed to shut down during EMFILE pause")
+        .unwrap();
+    assert_eq!(drain_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn i5_concurrent_target_resolves_and_preamble_timeout_preserves_udp_health() {
+    let (hub_dir, hub_id) = make_identity("hub");
+    let (_d2, ws_id) = make_identity("workstation");
+
+    let mut hub_cfg = DpConfig::hub("127.0.0.1:0".parse().unwrap());
+    hub_cfg.resolve_timeout = Duration::from_secs(5);
+    let hub_ep = DpEndpoint::bind(&hub_id, trust_of(&[&ws_id]), hub_cfg).unwrap();
+    let hub_addr = hub_ep.local_addr().unwrap().to_string();
+
+    let mut ws_cfg = DpConfig::leaf();
+    ws_cfg.connect_timeout = Duration::from_millis(200);
+    let ws_ep = DpEndpoint::bind(&ws_id, trust_of(&[&hub_id]), ws_cfg).unwrap();
+
+    // Part A: Run real `DpIpcServer` + `DpIpcClient::run_target_resolver_loop` where
+    // `termd/slow` blocks on a Condvar while `termd/fast` resolves immediately.
+    let dp_sock = dp_socket_path(hub_dir.path());
+    let ipc_srv = DpIpcServer::bind(&dp_sock, hub_ep.clone()).unwrap();
+
+    let slow_started = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let slow_release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    struct ConcurrentTestResolver {
+        slow_started: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        slow_release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+    impl ServiceResolver for ConcurrentTestResolver {
+        fn connect(
+            &self,
+            _caller: &str,
+            service: &str,
+        ) -> Result<ResolvedService, StreamDialError> {
+            if service == "termd/slow" {
+                {
+                    let mut started = self.slow_started.0.lock().unwrap();
+                    *started = true;
+                    self.slow_started.1.notify_all();
+                }
+                let mut rel = self.slow_release.0.lock().unwrap();
+                while !*rel {
+                    rel = self.slow_release.1.wait(rel).unwrap();
+                }
+            }
+            let (a, mut b) = StdUnixStream::pair().unwrap();
+            let tag = service.as_bytes().to_vec();
+            std::thread::spawn(move || {
+                let _ = b.write_all(&tag);
+            });
+            Ok(ResolvedService {
+                stream: a,
+                on_close: None,
+            })
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let reg_sock = DpIpcClient::connect_target_resolver(&dp_sock).unwrap();
+    let res_arc: Arc<dyn ServiceResolver> = Arc::new(ConcurrentTestResolver {
+        slow_started: Arc::clone(&slow_started),
+        slow_release: Arc::clone(&slow_release),
+    });
+    let stop_cl = Arc::clone(&stop);
+    let res_thread = std::thread::spawn(move || {
+        let _ = DpIpcClient::run_target_resolver_loop(reg_sock, res_arc, stop_cl);
+    });
+
+    // Fire `termd/slow` first so its resolver thread is blocked in `connect()`.
+    let ws_ep_slow = ws_ep.clone();
+    let hub_addr_slow = hub_addr.clone();
+    let slow_task = tokio::spawn(async move {
+        ws_ep_slow
+            .open_bi_stream("hub", "termd/slow", Some(&hub_addr_slow), None)
+            .await
+    });
+
+    // Wait until `termd/slow` is definitely inside `connect()`.
+    let started_cl = Arc::clone(&slow_started);
+    tokio::task::spawn_blocking(move || {
+        let mut g = started_cl.0.lock().unwrap();
+        while !*g {
+            g = started_cl.1.wait(g).unwrap();
+        }
+    })
+    .await
+    .unwrap();
+
+    // Now dial `termd/fast` concurrently: MUST succeed immediately without waiting
+    // on `termd/slow`!
+    let fast_opened = ws_ep
+        .open_bi_stream("hub", "termd/fast", Some(&hub_addr), None)
+        .await
+        .expect("termd/fast must NOT be blocked behind termd/slow");
+    let (v_app, v_bridge) = UnixStream::pair().unwrap();
+    let bridge = tokio::spawn(async move {
+        let _g = fast_opened.guard;
+        bridge_stream(
+            BridgeRole::Caller,
+            v_bridge,
+            fast_opened.send,
+            fast_opened.recv,
+            Vec::new(),
+            fast_opened.initial_from_peer,
+            None,
+        )
+        .await
+    });
+    assert_eq!(read_to_eof_tokio_unix(&v_app).await, b"termd/fast");
+    drop(v_app);
+    let _ = bridge.await;
+
+    // Part B: Meanwhile `termd/slow` timed out its 200ms preamble on caller -> MUST
+    // return RemoteRejected(timeout) WITHOUT flagging `hub` as `udp_failed`!
+    let slow_res = tokio::time::timeout(TEST_TIMEOUT, slow_task)
+        .await
+        .unwrap()
+        .unwrap();
+    match slow_res {
+        Err(DpOpenError::RemoteRejected(reply)) => {
+            assert_eq!(reply.code, STREAM_ERR_TIMEOUT, "{reply:?}");
+        }
+        Ok(_) => panic!("expected preamble timeout on blocked termd/slow"),
+        Err(other) => panic!("expected RemoteRejected(timeout), got {other:?}"),
+    }
+    assert!(
+        ws_ep.is_udp_failed("hub").is_none(),
+        "preamble timeout on healthy QUIC peer MUST NOT flag udp_failed!"
+    );
+    assert_eq!(ws_ep.stats().fallback_zenoh_total, 0);
+
+    // Release slow resolver thread cleanly and tear down.
+    {
+        let mut rel = slow_release.0.lock().unwrap();
+        *rel = true;
+        slow_release.1.notify_all();
+    }
+    stop.store(true, Ordering::SeqCst);
+    ipc_srv.shutdown().await;
+    tokio::time::timeout(
+        TEST_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            let _ = res_thread.join();
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    ws_ep.shutdown().await;
+    hub_ep.shutdown().await;
+}
+
+#[tokio::test]
+async fn i6_dial_peer_force_fresh_evicts_stale_conn_and_wakes_hub_waiter() {
+    let (_d1, hub_id) = make_identity("hub");
+    let (_d2, ws_id) = make_identity("workstation");
+
+    let mut hub_cfg = DpConfig::hub("127.0.0.1:0".parse().unwrap());
+    hub_cfg.connect_timeout = Duration::from_secs(2);
+    let hub_ep = DpEndpoint::bind(&hub_id, trust_of(&[&ws_id]), hub_cfg).unwrap();
+    let hub_addr = hub_ep.local_addr().unwrap().to_string();
+
+    let mut ws_cfg = DpConfig::leaf();
+    ws_cfg.connect_timeout = Duration::from_secs(2);
+    let ws_ep = DpEndpoint::bind(&ws_id, trust_of(&[&hub_id]), ws_cfg).unwrap();
+    ws_ep.set_resolver(Some(target_resolver_fn(|caller, _svc| async move {
+        assert_eq!(caller, "hub");
+        let (a, b) = UnixStream::pair().unwrap();
+        tokio::spawn(async move {
+            write_all_tokio_unix(&b, b"FRESH_OK").await;
+        });
+        Ok(ResolvedTarget {
+            stream: a,
+            on_close: None,
+        })
+    })));
+
+    // 1. Leaf establishes an initial connection to hub and wait until hub has
+    //    accepted and installed it before simulating silent hub close.
+    ws_ep.dial_peer("hub", &hub_addr).await.unwrap();
+    assert_eq!(ws_ep.stats().active_connections, 1);
+    let wait_hub = tokio::time::timeout(TEST_TIMEOUT, async {
+        while hub_ep.stats().active_connections == 0 {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(wait_hub.is_ok(), "hub never accepted initial conn");
+
+    // 2. Simulate silent hub idle-close (hub evicts/closes its conn via wake reset;
+    //    even while leaf still holds the old PeerConn in `peers`, `dial_peer` on
+    //    nudge MUST dial fresh rather than returning `Reused`!).
+    hub_ep.on_probe_event(PROBE_REASON_WAKE);
+    assert_eq!(hub_ep.stats().active_connections, 0);
+
+    let nudged = Arc::new(AtomicUsize::new(0));
+    let nudged_cl = Arc::clone(&nudged);
+    let ws_for_nudge = ws_ep.clone();
+    let hub_addr_cl = hub_addr.clone();
+    hub_ep.set_nudge_sender(Some(nudge_sender_fn(move |leaf_host| {
+        let nudged_cl = Arc::clone(&nudged_cl);
+        let ws_for_nudge = ws_for_nudge.clone();
+        let hub_addr_cl = hub_addr_cl.clone();
+        async move {
+            assert_eq!(leaf_host, "workstation");
+            nudged_cl.fetch_add(1, Ordering::SeqCst);
+            ws_for_nudge.dial_peer("hub", &hub_addr_cl).await
+        }
+    })));
+
+    let opened = hub_ep
+        .open_bi_stream("workstation", "termd/agents", None, None)
+        .await
+        .expect("hub open after nudge with stale leaf conn must succeed");
+    assert_eq!(nudged.load(Ordering::SeqCst), 1);
+    let (v_app, v_bridge) = UnixStream::pair().unwrap();
+    let bridge = tokio::spawn(async move {
+        let _g = opened.guard;
+        bridge_stream(
+            BridgeRole::Caller,
+            v_bridge,
+            opened.send,
+            opened.recv,
+            Vec::new(),
+            opened.initial_from_peer,
+            None,
+        )
+        .await
+    });
+    assert_eq!(read_to_eof_tokio_unix(&v_app).await, b"FRESH_OK");
+    drop(v_app);
+    let _ = bridge.await;
+    assert_eq!(hub_ep.stats().fallback_zenoh_total, 0);
+
+    ws_ep.shutdown().await;
+    hub_ep.shutdown().await;
+}
+
+#[test]
+fn i14_outbox_outbound_reset_preserves_queued_inbound_stream_frames() {
+    use std::io::Cursor;
+
+    let mut outbox = DataFrameOutbox::new();
+    let in_new = DataFrame::StreamNew(b"inbound-gop-1".to_vec());
+    let in_append = DataFrame::StreamAppend(b"inbound-p-frame".to_vec());
+    let out_reset = DataFrame::StreamReset {
+        stream_id: RESET_OUTBOUND,
+        error_code: 0x0042,
+    };
+    let in_reset = DataFrame::StreamReset {
+        stream_id: RESET_INBOUND,
+        error_code: ERR_SUPERSEDED,
+    };
+
+    // Push inbound StreamNew (sits in `active` at offset 0) + StreamAppend (in `pending_stream`).
+    outbox.push(&in_new).unwrap();
+    outbox.push(&in_append).unwrap();
+    // Outbound-only reset (peer STOP_SENDING on our outbound uni) MUST NOT evict either!
+    outbox.push(&out_reset).unwrap();
+    assert_eq!(
+        outbox.evicted_count(),
+        0,
+        "RESET_OUTBOUND must never evict inbound stream frames"
+    );
+
+    let mut wire = Vec::new();
+    assert!(outbox.flush(&mut wire).unwrap());
+    let mut cur = Cursor::new(wire);
+    assert_eq!(read_data_frame(&mut cur).unwrap(), in_new);
+    assert_eq!(read_data_frame(&mut cur).unwrap(), out_reset);
+    assert_eq!(read_data_frame(&mut cur).unwrap(), in_append);
+
+    // Inbound reset + outbound reset queued together must BOTH be preserved (neither clobbers!).
+    let mut outbox2 = DataFrameOutbox::new();
+    outbox2.push(&in_new).unwrap();
+    outbox2.push(&in_reset).unwrap();
+    outbox2.push(&out_reset).unwrap();
+    let mut wire2 = Vec::new();
+    assert!(outbox2.flush(&mut wire2).unwrap());
+    let mut cur2 = Cursor::new(wire2);
+    assert_eq!(read_data_frame(&mut cur2).unwrap(), in_reset);
+    assert_eq!(read_data_frame(&mut cur2).unwrap(), out_reset);
+}
+
+#[test]
+fn i15_and_i16_datagram_cap_clamping_and_send_window_stall_visibility() {
+    // `I15`: every channel gets a mandatory TokenBucket, and u64::MAX clamps to HARD_MAX.
+    assert_eq!(
+        effective_datagram_max_bps("stage.media/v1", None),
+        DEFAULT_DATAGRAM_MAX_BPS
+    );
+    assert_eq!(
+        effective_datagram_max_bps("adhoc/demo/v1", None),
+        DEFAULT_ADHOC_DATAGRAM_MAX_BPS
+    );
+    assert_eq!(
+        effective_datagram_max_bps("stage.media/v1", Some(u64::MAX)),
+        HARD_MAX_DATAGRAM_BPS
+    );
+    assert_eq!(
+        effective_datagram_max_bps("stage.media/v1", Some(500_000)),
+        500_000
+    );
+
+    // `I16`: bounded send_window defaults (512 KiB desktop, 256 KiB edge — well below quinn's 10 MiB).
+    assert_eq!(DESKTOP_SEND_WINDOW, 512 * 1024);
+    assert_eq!(EDGE_SEND_WINDOW, 256 * 1024);
+    let mut cfg = DpConfig::leaf();
+    assert!(cfg.build_transport_config().is_ok());
+    cfg.edge_profile = true;
+    assert!(cfg.build_transport_config().is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn m1_oversized_channel_reply_meta_rejected_before_fd_delivery() {
+    use crate::dp::data_sock::{DataSockServer, data_socket_path};
+
+    let (hub_dir, hub_id) = make_identity("hub");
+    let (leaf_dir, leaf_id) = make_identity("workstation");
+
+    let hub_ep = DpEndpoint::bind(
+        &hub_id,
+        trust_of(&[&leaf_id]),
+        DpConfig::hub("127.0.0.1:0".parse().unwrap()),
+    )
+    .unwrap();
+    let hub_udp = hub_ep.local_addr().unwrap().to_string();
+
+    let leaf_ep = DpEndpoint::bind(&leaf_id, trust_of(&[&hub_id]), DpConfig::leaf()).unwrap();
+    leaf_ep.set_peer_addr("hub", &hub_udp);
+
+    let hub_sock = data_socket_path(hub_dir.path());
+    let leaf_sock = data_socket_path(leaf_dir.path());
+    let hub_srv = DataSockServer::bind(&hub_sock, hub_ep.clone()).unwrap();
+    let leaf_srv = DataSockServer::bind(&leaf_sock, leaf_ep.clone()).unwrap();
+
+    // Register a listener whose `meta` fits in the <= 4096 B listen request, but
+    // pushes the final OK channel reply (which adds channel_id/mode/paired_control/
+    // max_datagram_payload) over MAX_PREAMBLE_LINE (4096 B)!
+    let mut listen_sock = StdUnixStream::connect(&hub_sock).unwrap();
+    listen_sock.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    let exact_meta = "m".repeat(3995);
+    let listen_line = format!(
+        "{{\"op\":\"listen\",\"capability\":\"s.m\",\"modes\":[\"latest_wins\"],\"paired_control\":true,\"meta\":\"{exact_meta}\"}}\n"
+    );
+    assert!(
+        listen_line.len() <= MAX_PREAMBLE_LINE,
+        "listen_line len {}",
+        listen_line.len()
+    );
+    listen_sock.write_all(listen_line.as_bytes()).unwrap();
+    let mut ack = [0u8; 256];
+    let n = listen_sock.read(&mut ack).unwrap();
+    let ack_val: serde_json::Value =
+        serde_json::from_slice(ack[..n].split(|&b| b == b'\n').next().unwrap()).unwrap();
+    assert_eq!(ack_val["ok"], true, "{ack_val}");
+
+    // Caller dials `s.m` -> target must reject with `bad_request` BEFORE delivering FDs!
+    let leaf_p = leaf_sock.clone();
+    let reply = tokio::task::spawn_blocking(move || {
+        let mut cli = StdUnixStream::connect(&leaf_p).unwrap();
+        cli.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        cli.write_all(
+            b"{\"op\":\"open\",\"host\":\"hub\",\"capability\":\"s.m\",\"mode\":\"latest_wins\",\"paired_control\":true}\n",
+        )
+        .unwrap();
+        let mut buf = [0u8; 4096];
+        let n = cli.read(&mut buf).unwrap();
+        serde_json::from_slice::<serde_json::Value>(
+            buf[..n].split(|&b| b == b'\n').next().unwrap(),
+        )
+        .unwrap()
+    })
+    .await
+    .unwrap();
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["code"], STREAM_ERR_BAD_REQUEST, "{reply}");
+
+    // Verify listener received ZERO FDs (non-blocking read returns WouldBlock).
+    listen_sock.set_nonblocking(true).unwrap();
+    let mut peek = [0u8; 64];
+    assert_eq!(
+        listen_sock.read(&mut peek).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "oversized reply MUST NOT deliver FDs to listener before failing!"
+    );
+
+    drop(listen_sock);
+    leaf_srv.shutdown().await;
+    hub_srv.shutdown().await;
+    leaf_ep.shutdown().await;
+    hub_ep.shutdown().await;
+}
+
+#[tokio::test]
+async fn m5_oversized_stream_new_cancels_prior_outbound_uni_and_inbound_protocol_err_emits_reset() {
+    let (_d1, srv_id) = make_identity("hub");
+    let (_d2, cli_id) = make_identity("workstation");
+    let (cli_ep, srv_ep, cli_conn, srv_conn) = setup_raw_quic_pair(&cli_id, &srv_id).await;
+
+    let (pump_unix, mut app_std) = {
+        let (a, b) = StdUnixStream::pair().unwrap();
+        a.set_nonblocking(true).unwrap();
+        (UnixStream::from_std(a).unwrap(), b)
+    };
+    let (inbound_tx, inbound_rx) = tokio::sync::mpsc::channel(16);
+    let (ch_cancel_tx, ch_cancel_rx) = watch::channel(false);
+    let (_ep_shut_tx, ep_shut_rx) = watch::channel(false);
+
+    let pump_task = tokio::spawn(run_split_channel_data_fd_pump(
+        SplitChannelPumpParams {
+            channel_id: 1,
+            capability: "stage.media/v1".to_string(),
+            max_bandwidth_bps: None,
+            max_msg_bytes: Some(16),
+        },
+        pump_unix,
+        cli_conn.clone(),
+        inbound_rx,
+        ch_cancel_rx,
+        ep_shut_rx,
+    ));
+
+    app_std.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    app_std.set_write_timeout(Some(TEST_TIMEOUT)).unwrap();
+
+    // 1. Open valid outbound uni-stream (`"OK1"` <= 16 B).
+    write_data_frame(&mut app_std, &DataFrame::StreamNew(b"OK1".to_vec())).unwrap();
+    let mut srv_uni_recv = tokio::time::timeout(TEST_TIMEOUT, srv_conn.accept_uni())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut hdr = [0u8; 2 + 4 + 3];
+    srv_uni_recv.read_exact(&mut hdr).await.unwrap();
+    assert_eq!(&hdr[6..], b"OK1");
+
+    // 2. Send oversized `StreamNew` (32 B > max_msg_bytes=16): MUST reset prior
+    //    outbound uni-stream and emit `StreamReset(RESET_OUTBOUND, ERR_BRIDGE_ERROR)`.
+    write_data_frame(&mut app_std, &DataFrame::StreamNew(vec![0xAA; 32])).unwrap();
+    let mut tail = [0u8; 8];
+    let err = tokio::time::timeout(TEST_TIMEOUT, srv_uni_recv.read(&mut tail))
+        .await
+        .unwrap()
+        .expect_err("prior outbound uni must be reset on oversized StreamNew");
+    assert_eq!(
+        err,
+        quinn::ReadError::Reset(quinn::VarInt::from_u32(ERR_SUPERSEDED))
+    );
+
+    let got_out_rst = tokio::task::spawn_blocking({
+        let mut rd = app_std.try_clone().unwrap();
+        move || loop {
+            match read_data_frame(&mut rd).unwrap() {
+                DataFrame::PathTelemetry(_) => continue,
+                other => return other,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        got_out_rst,
+        DataFrame::StreamReset {
+            stream_id: RESET_OUTBOUND,
+            error_code: ERR_BRIDGE_ERROR,
+        }
+    );
+
+    // 3. Inject an inbound uni-stream that closes mid-length (ProtocolError) ->
+    //    app MUST receive `StreamReset(RESET_INBOUND, ERR_BRIDGE_ERROR)`.
+    let mut srv_bad_uni = srv_conn.open_uni().await.unwrap();
+    srv_bad_uni.write_all(&[0x01, 0x02]).await.unwrap(); // truncated 4-byte length prefix
+    srv_bad_uni.finish().unwrap();
+    let cli_bad_recv = cli_conn.accept_uni().await.unwrap();
+    inbound_tx
+        .send(crate::dp::channel::ChannelInboundEvent::UniStream {
+            uni_id: 1,
+            recv: cli_bad_recv,
+        })
+        .await
+        .unwrap();
+
+    let got_in_rst = tokio::task::spawn_blocking(move || {
+        loop {
+            match read_data_frame(&mut app_std).unwrap() {
+                DataFrame::PathTelemetry(_) => continue,
+                other => return other,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        got_in_rst,
+        DataFrame::StreamReset {
+            stream_id: RESET_INBOUND,
+            error_code: ERR_BRIDGE_ERROR,
+        }
+    );
+
+    ch_cancel_tx.send(true).unwrap();
+    let _ = tokio::time::timeout(TEST_TIMEOUT, pump_task).await.unwrap();
+    cli_ep.close(quinn::VarInt::from_u32(0), b"done");
+    srv_ep.close(quinn::VarInt::from_u32(0), b"done");
 }

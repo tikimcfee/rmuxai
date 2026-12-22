@@ -220,6 +220,7 @@ pub async fn bridge_stream(
     let mut local_drained_reset = false;
     let mut remote_fin = false;
     let mut peer_stopped_send = false;
+    let mut peer_stop_code: Option<u32> = None;
     let mut bytes_local_to_quic = 0u64;
     let mut bytes_quic_to_local = 0u64;
 
@@ -246,7 +247,26 @@ pub async fn bridge_stream(
             local_wr_closed = true;
         }
 
-        // Finish QUIC send side once local read hit EOF and buffered bytes drained.
+        // Clean bidirectional EOF (check BEFORE Row 4 so a viewer closing after
+        // draining a completed target FIN exits cleanly with `Eof`).
+        if local_rd_eof && l2q_off >= l2q_buf.len() && remote_fin && q2l_off >= q2l_buf.len() {
+            if !send.is_finished() && !send.is_reset() && !peer_stopped_send {
+                let _ = send.finish();
+            }
+            break BridgeExitReason::Eof;
+        }
+
+        // Row 4: Viewer full close -> reset + stop_sending immediately WITHOUT a
+        // preceding `finish()` (otherwise the target could observe FIN before RESET
+        // and deliver a graceful EOF to termd instead of an abort).
+        if role == BridgeRole::Caller && local_peer_closed {
+            send.reset(ERR_CLIENT_CLOSED);
+            let _ = recv.stop(VarInt::from_u32(ERR_CLIENT_CLOSED));
+            break BridgeExitReason::ClientClosed;
+        }
+
+        // Finish QUIC send side once local read hit EOF and buffered bytes drained
+        // (half-close `SHUT_WR` on Caller, or Target EOF before remote FIN).
         if local_rd_eof
             && l2q_off >= l2q_buf.len()
             && !send.is_finished()
@@ -254,21 +274,6 @@ pub async fn bridge_stream(
             && !peer_stopped_send
         {
             let _ = send.finish();
-        }
-
-        // Row 4: Viewer full close -> reset + stop_sending immediately.
-        if role == BridgeRole::Caller && local_peer_closed {
-            if remote_fin && q2l_off >= q2l_buf.len() && send.is_finished() {
-                break BridgeExitReason::Eof;
-            }
-            send.reset(ERR_CLIENT_CLOSED);
-            let _ = recv.stop(VarInt::from_u32(ERR_CLIENT_CLOSED));
-            break BridgeExitReason::ClientClosed;
-        }
-
-        // Clean bidirectional EOF.
-        if local_rd_eof && l2q_off >= l2q_buf.len() && remote_fin && q2l_off >= q2l_buf.len() {
-            break BridgeExitReason::Eof;
         }
 
         // Row 1 & 2 on Target: target service closed completely and we finished
@@ -284,6 +289,18 @@ pub async fn bridge_stream(
             } else {
                 BridgeExitReason::LocalClose
             };
+        }
+
+        // Target post-FIN `STOP_SENDING` (any code, including non-1 `ERR_BRIDGE_ERROR` /
+        // `ERR_SHUTDOWN` / `0`): peer already finished sending (`remote_fin` + `SHUT_WR`
+        // delivered) AND stopped reading (`peer_stopped_send`), so neither direction can
+        // make further progress. Exit cleanly to close `local` and release guards.
+        if role == BridgeRole::Target && remote_fin && q2l_off >= q2l_buf.len() && peer_stopped_send
+        {
+            if !send.is_finished() && !send.is_reset() {
+                send.reset(peer_stop_code.unwrap_or(ERR_BRIDGE_ERROR));
+            }
+            break BridgeExitReason::RemoteReset;
         }
 
         // Caller drained remote FIN + target already sent STOP_SENDING after full close.
@@ -344,6 +361,7 @@ pub async fn bridge_stream(
                             break BridgeExitReason::RemoteReset;
                         }
                         peer_stopped_send = true;
+                        peer_stop_code = Some(code.into_inner().min(u64::from(u32::MAX)) as u32);
                         l2q_buf.clear();
                         l2q_off = 0;
                     }
@@ -390,6 +408,7 @@ pub async fn bridge_stream(
                             break BridgeExitReason::RemoteReset;
                         }
                         peer_stopped_send = true;
+                        peer_stop_code = Some(code.into_inner().min(u64::from(u32::MAX)) as u32);
                         send_stopped_done = true;
                         l2q_buf.clear();
                         l2q_off = 0;

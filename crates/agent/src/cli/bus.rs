@@ -462,6 +462,8 @@ pub struct BusDataPlaneStatus {
     pub listening: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub listen_addr: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
     pub active_conns: usize,
     pub active_streams: usize,
     pub active_streams_in: usize,
@@ -478,6 +480,7 @@ impl BusDataPlaneStatus {
             enabled: true,
             listening: stats.listening,
             listen_addr: stats.listen_addr,
+            error: String::new(),
             active_conns: stats.active_connections,
             active_streams: stats.active_streams_in + stats.active_streams_out,
             active_streams_in: stats.active_streams_in,
@@ -487,6 +490,12 @@ impl BusDataPlaneStatus {
             udp_failed_peers: stats.udp_failed_peers,
         }
     }
+}
+
+/// Derives whether incoming stream serving (both Zenoh `StreamTarget` and QUIC
+/// `dp.sock` target resolver) is enabled from the effective `--remote-ops` list.
+pub(crate) fn remote_ops_serves_stream(ops: &[String]) -> bool {
+    ops.iter().any(|o| o == agent_bus::OP_STREAM)
 }
 
 /// The bus's answer on its local-only status subject (Go: busInfo).
@@ -1198,7 +1207,7 @@ pub fn serve_bus_with_log(
         ctx.share()?,
         super::bus_gone::stderr_log(),
     );
-    let serves_stream = args.remote_ops.iter().any(|o| o == agent_bus::OP_STREAM);
+    let serves_stream = remote_ops_serves_stream(&args.remote_ops);
     ctx.service()?.set_remote_ops(args.remote_ops.clone());
     let dp_nudge_handler: agent_service::DpNudgeFn = {
         let bus_dir = std::path::PathBuf::from(cfg.bus_dir());
@@ -1293,6 +1302,7 @@ pub fn serve_bus_with_log(
         is_hub: dp_is_hub,
         dp_port: effective_dp_port,
         channel_audit: Some(channel_audit),
+        shared_caps: None,
     };
     let mut stream_server = match super::bus_stream::StreamServer::start_with_dp(
         &stream_path,
@@ -1323,7 +1333,7 @@ pub fn serve_bus_with_log(
         bus_dir: std::path::PathBuf::from(cfg.bus_dir()),
         default_termd_namespace: cfg.termd_namespace.clone(),
         stream_socket: stream_socket_str.clone(),
-        data_socket: dp_enabled
+        data_socket: (dp_enabled && d.dp_error().is_empty())
             .then(|| agent_bus::dp::data_socket_path(std::path::Path::new(&cfg.bus_dir()))),
         nc: nc.clone(),
         rpc: Arc::clone(&rpc),
@@ -1608,6 +1618,7 @@ pub fn serve_bus_with_log(
         let control_handle = control_status.clone();
         let control_sock = control_socket_str.clone();
         let dp_sock_info = agent_bus::dp::dp_socket_path(std::path::Path::new(&cfg.bus_dir()));
+        let dp_startup_err_info = d.dp_error().to_string();
         let dp_listen_info = args.dp_listen.clone();
         let dp_edge_info = args.dp_edge;
         let dp_gso_info = dp_gso_setting.clone();
@@ -1638,7 +1649,14 @@ pub fn serve_bus_with_log(
             let data_plane = if dp_enabled {
                 match agent_bus::dp::DpIpcClient::status(&dp_sock_info) {
                     Ok(stats) => BusDataPlaneStatus::from_stats(stats),
-                    Err(_) => BusDataPlaneStatus::default(),
+                    Err(e) => BusDataPlaneStatus {
+                        error: if !dp_startup_err_info.is_empty() {
+                            dp_startup_err_info.clone()
+                        } else {
+                            format!("dp.sock unreachable: {e:#}")
+                        },
+                        ..BusDataPlaneStatus::default()
+                    },
                 }
             } else {
                 BusDataPlaneStatus::default()
@@ -4236,8 +4254,11 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
     ctx.write_out(&out)
 }
 
-fn format_data_plane_status(dp: &BusDataPlaneStatus) -> String {
+pub(crate) fn format_data_plane_status(dp: &BusDataPlaneStatus) -> String {
     if !dp.enabled {
+        if !dp.error.is_empty() {
+            return format!("failed ({})", dp.error);
+        }
         return "disabled".to_string();
     }
     let role = if dp.listening {

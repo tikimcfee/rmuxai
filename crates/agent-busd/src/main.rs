@@ -104,6 +104,8 @@ struct ReadyReply<'a> {
     leaf_addr: &'a str,
     #[serde(skip_serializing_if = "str::is_empty")]
     dp_addr: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    dp_error: &'a str,
 }
 
 #[derive(Serialize)]
@@ -687,15 +689,20 @@ async fn serve_open_session(
     // Start the QUIC Data Plane (`agent-bus::dp`) + `<bus_dir>/dp.sock` BEFORE
     // publishing `busd.ready` so `agent bus run` can connect immediately upon
     // startup with zero races (`B1`).
-    let mut dp_runtime = match start_data_plane(cli, id, peers, !leaf_addr.is_empty()) {
-        Ok(rt) => rt,
+    //
+    // Data plane failure MUST NEVER take down the Zenoh control plane (`I2`,
+    // `PLAN.md §5.4 B3/J8`): log clearly, record `dp_error` in `busd.ready` for
+    // `agent bus status`, and continue serving Zenoh cleanly.
+    let (mut dp_runtime, dp_error) = match start_data_plane(cli, id, peers, !leaf_addr.is_empty()) {
+        Ok(rt) => (rt, String::new()),
         Err(e) => {
-            if let Some(pw) = parent_watch.take() {
-                pw.stop().await;
-            }
-            flush_task.abort();
-            let _ = probe_queryable.undeclare().await;
-            return Err(e);
+            let err = format!("{e:#}");
+            tracing::error!(
+                host = %cli.host,
+                error = %err,
+                "data plane startup failed; continuing with Zenoh control plane only"
+            );
+            (None, err)
         }
     };
     let dp_addr = dp_runtime
@@ -715,6 +722,7 @@ async fn serve_open_session(
         listen = %leaf_addr,
         dp_listen = %dp_addr,
         dp_enabled = dp_runtime.is_some(),
+        dp_error = %dp_error,
         peers = %peer_names.join(","),
         parent_watch = parent_watch_mode,
         "agent-busd started"
@@ -738,6 +746,7 @@ async fn serve_open_session(
         client_url: &client_url,
         leaf_addr,
         dp_addr: &dp_addr,
+        dp_error: &dp_error,
     };
     let mut ready_bytes = serde_json::to_vec(&ready)?;
     ready_bytes.push(b'\n');

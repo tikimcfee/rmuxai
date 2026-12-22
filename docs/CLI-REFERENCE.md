@@ -296,15 +296,64 @@ bounded, serving-host-scrubbed NDJSON transcript stream, served both locally
 in-process and remotely over the bus; see `docs/EVENTS.md`).
 
 `agent bus status` shows `stream: serving (<path>; ...)` / `stream: stopped
-(<path>)` and `control: serving (<path>)` / `control: stopped (<path>)` /
+(<path>)`, `data plane: listening on <addr> | outbound-only | failed (<err>) |
+disabled (...)`, and `control: serving (<path>)` / `control: stopped (<path>)` /
 `control: degraded: remote events stopped: <reason> (<path>)`
 (whenever the bus is set up, including while stopped), and `agent bus status
 --json` includes `"stream_socket"`, `"stream"`, `"stream_counts"` (while
-running), `"control_socket"`, and `"control"`. Remote `termd/<ns>` access
+running), `"data_plane"` (`enabled`, `listening`, `listen_addr`, `error`,
+`active_conns`, `active_streams`, `active_streams_in`, `active_streams_out`,
+`streams_opened_total`, `fallback_count`, `udp_failed_peers`), `"control_socket"`,
+and `"control"`. Remote `termd/<ns>` access
 requires `stream` in `--remote-ops` (without it, `HostView.termd_namespaces`
 is empty); non-agent namespaces (`rs-stage`, `default`, etc.) are served by default and can be toggled per host with `agent
 bus start|restart --non-agent-namespaces on|off` (`agents` is always served).
 Each stream open and close is recorded in the target host's command log.
+
+### Fleet Data Plane (`dp.sock`, `data.sock`, `--dp-*`)
+
+`agent-busd` runs an optional QUIC Data Plane (`rmux-dp/1` over TLS 1.3 with
+per-host SPKI pinning) alongside Zenoh for low-latency byte streams and
+high-throughput channels. On a hub, pass `--dp-listen <addr:port>` (default port
+`7423`, overridable via `--dp-port <port>`) to `agent bus start|run|restart`;
+leaves stay outbound-only (zero open UDP ports) and wake on demand via the
+hub-only `dp_nudge` RPC. Additional flags: `--dp-edge` (tight-RAM edge flow
+control budgets), `--dp-gso on|off` (UDP GSO override), and `--dp-disabled`
+(turn off the data plane completely). If Data Plane startup fails (for example,
+UDP port already in use), `agent-busd` logs the error, reports it in `agent bus
+status` (`data plane: failed (<reason>)`), and continues serving the Zenoh
+control plane cleanly.
+
+- **`<data dir>/bus/dp.sock`** (`0600`, peer-UID checked): local `SCM_RIGHTS`
+  IPC between Tokio-free `agent bus run` and `agent-busd`. `stream.sock` tries
+  QUIC first and falls back transparently to Zenoh on UDP failure (cleared on
+  link-up / wake / network probe events); target-side `MAX_STREAMS_PER_HOST`
+  (`64`) and `MAX_STREAMS_PER_CALLER` (`16`) caps are shared across Zenoh and
+  QUIC.
+- **`<data dir>/bus/data.sock`** (`0600`, peer-UID checked; advertised in
+  `control.sock` `hello.data_socket` when enabled): ephemeral FD-bound
+  `{"op":"listen",...}` and `{"op":"open",...}` channels for `reliable_stream`
+  (in-place upgrade) and split `(ctrl_fd, data_fd)` `latest_wins` / `datagram`
+  channels (`0x01..=0x05` framing with `STREAM_RESET` direction selectors
+  `0=both`, `1=inbound`, `2=outbound`, mandatory `I8` datagram bandwidth caps,
+  and piggybacked `PATH_TELEMETRY`). Metadata-only channel open/close events
+  are logged in `command_log`.
+
+### Multi-host index push (`agent index push` and `search --origin`)
+
+Edge hosts without a local Postgres instance can crawl locally and push indexed
+projects, memory notes, and sessions to the hub's `agent index watch` over
+`<bus_dir>/data.sock` (`capability: "index.sync/v1"`, `reliable_stream`):
+
+```bash
+agent index push --hub <hub-host>            # incremental merkle push (streams only changed files)
+agent index push --hub <hub-host> --dry-run  # preview projects & digests without sending
+agent index search "query" --origin <host>   # filter hub search results by origin host (or "local")
+```
+
+Hub-local `agent index sync` and `--rebuild` preserve remote hosts' rows (and
+unchanged hub vectors); `--all-hosts` is required on `--rebuild` to drop remote
+origin rows.
 
 `<data dir>/bus/control.sock` (mode `0600`, peer-uid checked, guarded by
 `control.lock`, capped at `64` active connections — excess connections receive
@@ -929,6 +978,7 @@ Everything lives in `.rmuxai/` next to the binary (`agent-busd` sits next to
 ├── agents/<name>/    # launch.sh, instructions.md (the briefing), deliver.log
 │                     #   and deliver.lock (the held-message deliverer)
 └── bus/              # this host's keys and certificate, peers/, bus.log, bus.sock,
+                      #   dp.sock & data.sock (served by agent-busd when DP is enabled),
                       #   stream.sock & stream.lock, control.sock & control.lock (served by agent bus run), ssh.json, settings.json
 ```
 

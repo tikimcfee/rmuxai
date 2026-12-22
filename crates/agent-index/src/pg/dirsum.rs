@@ -326,8 +326,8 @@ fn children(
                 // Remote-origin README: read from `blobs` or ordered `chunks`, never local disk.
                 let from_blob = if !content_key.is_empty() {
                     pg.query_opt(
-                        "SELECT body FROM blobs WHERE content_key = $1",
-                        &[&content_key],
+                        "SELECT body FROM blobs WHERE origin_host = $1 AND content_key = $2",
+                        &[&origin_host, &content_key],
                     )?
                     .and_then(|b| {
                         let bytes: Vec<u8> = b.get(0);

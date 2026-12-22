@@ -35,6 +35,22 @@ pub const PATH_TELEMETRY_WIRE_LEN: usize = 24;
 /// Fixed wire size of [`DataFrame::StreamReset`] (`[stream_id: u32 LE][error_code: u32 LE]`).
 pub const STREAM_RESET_WIRE_LEN: usize = 8;
 
+/// [`DataFrame::StreamReset`] `stream_id` direction selector: cancel BOTH active
+/// inbound and active outbound `latest_wins` uni-streams.
+///
+/// NOTE: `STREAM_RESET.stream_id` is strictly a direction selector shared across
+/// `rmuxai` and `glyph3d-rs` (`local-sock/src/data_frame.rs`), NOT a media GOP ID;
+/// GOP scoping stays strictly inside Stage's media receiver/sender.
+pub const RESET_BOTH: u32 = 0;
+/// [`DataFrame::StreamReset`] `stream_id` direction selector: cancel ONLY the
+/// active inbound `latest_wins` uni-stream (e.g. receiver rejecting a stale GOP,
+/// or `busd` reporting an inbound uni-stream reset/error).
+pub const RESET_INBOUND: u32 = 1;
+/// [`DataFrame::StreamReset`] `stream_id` direction selector: cancel ONLY the
+/// active outbound `latest_wins` uni-stream (e.g. sender proactive shed, or
+/// `busd` reporting peer `STOP_SENDING` on our outbound uni-stream).
+pub const RESET_OUTBOUND: u32 = 2;
+
 /// `data_fd` opcode: RFC 9221 datagram payload.
 pub const OP_DATAGRAM: u8 = 0x01;
 /// `data_fd` opcode: start a new `latest_wins` uni-stream (cancels prior stale uni-stream).
@@ -163,7 +179,9 @@ pub enum DataFrame {
     StreamNew(Vec<u8>),
     /// `0x03`: append payload bytes to the active `latest_wins` uni-stream.
     StreamAppend(Vec<u8>),
-    /// `0x04`: reset/stop-sending a stale stream (`stream_id = 0` means current/any stale stream).
+    /// `0x04`: reset/stop-sending a stale uni-stream.
+    /// `stream_id` is strictly a direction selector: [`RESET_BOTH`] (`0`),
+    /// [`RESET_INBOUND`] (`1`), or [`RESET_OUTBOUND`] (`2`).
     StreamReset { stream_id: u32, error_code: u32 },
     /// `0x05`: piggybacked 24-byte path telemetry snapshot.
     PathTelemetry(PathTelemetry),
@@ -231,17 +249,19 @@ impl DataFrame {
             DataFrameOp::Datagram => Ok(Self::Datagram(payload.to_vec())),
             DataFrameOp::StreamNew => Ok(Self::StreamNew(payload.to_vec())),
             DataFrameOp::StreamAppend => Ok(Self::StreamAppend(payload.to_vec())),
-            DataFrameOp::StreamReset => match payload.len() {
-                STREAM_RESET_WIRE_LEN => Ok(Self::StreamReset {
-                    stream_id: u32::from_le_bytes(payload[0..4].try_into().expect("4 bytes")),
+            DataFrameOp::StreamReset => {
+                if payload.len() != STREAM_RESET_WIRE_LEN {
+                    return Err(DataFrameError::BadResetLen(payload.len()));
+                }
+                let stream_id = u32::from_le_bytes(payload[0..4].try_into().expect("4 bytes"));
+                if !matches!(stream_id, RESET_BOTH | RESET_INBOUND | RESET_OUTBOUND) {
+                    return Err(DataFrameError::InvalidResetDirection(stream_id));
+                }
+                Ok(Self::StreamReset {
+                    stream_id,
                     error_code: u32::from_le_bytes(payload[4..8].try_into().expect("4 bytes")),
-                }),
-                4 => Ok(Self::StreamReset {
-                    stream_id: 0,
-                    error_code: u32::from_le_bytes(payload[0..4].try_into().expect("4 bytes")),
-                }),
-                other => Err(DataFrameError::BadResetLen(other)),
-            },
+                })
+            }
             DataFrameOp::PathTelemetry => {
                 PathTelemetry::from_bytes(payload).map(Self::PathTelemetry)
             }
@@ -255,6 +275,7 @@ pub enum DataFrameError {
     UnknownOp(u8),
     PayloadTooLarge(usize),
     BadResetLen(usize),
+    InvalidResetDirection(u32),
     BadTelemetryLen(usize),
 }
 
@@ -267,8 +288,15 @@ impl fmt::Display for DataFrameError {
                 "data_fd payload {n} bytes exceeds max {MAX_DATA_FRAME_PAYLOAD}"
             ),
             Self::BadResetLen(n) => {
-                write!(f, "STREAM_RESET payload is {n} bytes (expected 4 or 8)")
+                write!(
+                    f,
+                    "STREAM_RESET payload is {n} bytes (expected {STREAM_RESET_WIRE_LEN})"
+                )
             }
+            Self::InvalidResetDirection(dir) => write!(
+                f,
+                "STREAM_RESET direction selector {dir} is invalid (expected 0=both, 1=inbound, 2=outbound)"
+            ),
             Self::BadTelemetryLen(n) => write!(
                 f,
                 "PATH_TELEMETRY payload is {n} bytes (expected {PATH_TELEMETRY_WIRE_LEN})"
@@ -343,6 +371,7 @@ fn read_exact_eintr<R: Read>(reader: &mut R, mut buf: &mut [u8]) -> io::Result<(
 pub struct DataFrameOutbox {
     active: Option<(Vec<u8>, usize)>,
     pending_reset: Option<Vec<u8>>,
+    pending_outbound_reset: Option<Vec<u8>>,
     pending_telemetry: Option<Vec<u8>>,
     pending_datagram: Option<Vec<u8>>,
     pending_stream: Option<Vec<u8>>,
@@ -357,6 +386,7 @@ impl DataFrameOutbox {
         Self {
             active: None,
             pending_reset: None,
+            pending_outbound_reset: None,
             pending_telemetry: None,
             pending_datagram: None,
             pending_stream: None,
@@ -376,6 +406,7 @@ impl DataFrameOutbox {
     pub fn has_pending(&self) -> bool {
         self.active.is_some()
             || self.pending_reset.is_some()
+            || self.pending_outbound_reset.is_some()
             || self.pending_telemetry.is_some()
             || self.pending_datagram.is_some()
             || self.pending_stream.is_some()
@@ -410,19 +441,27 @@ impl DataFrameOutbox {
     pub fn push(&mut self, frame: &DataFrame) -> Result<(), DataFrameError> {
         let wire = frame.encode_wire()?;
         match frame {
-            DataFrame::StreamReset { .. } => {
-                if self.active_is_evictable_stream_frame() {
-                    self.active = None;
-                    self.evicted_count += 1;
+            DataFrame::StreamReset { stream_id, .. } => {
+                if *stream_id == RESET_OUTBOUND {
+                    // Outbound-only reset (e.g. peer `STOP_SENDING` on our outbound
+                    // uni-stream) MUST NOT evict queued inbound `StreamNew`/`StreamAppend`
+                    // frames and uses its own slot so it cannot clobber a pending inbound reset.
+                    self.pending_outbound_reset = Some(wire);
+                } else {
+                    if self.active_is_evictable_stream_frame() {
+                        self.active = None;
+                        self.evicted_count += 1;
+                    }
+                    if self.pending_stream.take().is_some() {
+                        self.evicted_count += 1;
+                    }
+                    self.pending_reset = Some(wire);
                 }
-                if self.pending_stream.take().is_some() {
-                    self.evicted_count += 1;
-                }
-                self.pending_reset = Some(wire);
             }
             DataFrame::PathTelemetry(_) => {
                 if self.active.is_none()
                     && self.pending_reset.is_none()
+                    && self.pending_outbound_reset.is_none()
                     && self.pending_telemetry.is_none()
                     && self.pending_datagram.is_none()
                     && self.pending_stream.is_none()
@@ -439,6 +478,7 @@ impl DataFrameOutbox {
                 }
                 if self.active.is_none()
                     && self.pending_reset.is_none()
+                    && self.pending_outbound_reset.is_none()
                     && self.pending_telemetry.is_none()
                     && self.pending_datagram.is_none()
                 {
@@ -453,6 +493,7 @@ impl DataFrameOutbox {
             DataFrame::StreamAppend(_) => {
                 if self.active.is_none()
                     && self.pending_reset.is_none()
+                    && self.pending_outbound_reset.is_none()
                     && self.pending_telemetry.is_none()
                     && self.pending_datagram.is_none()
                     && self.pending_stream.is_none()
@@ -472,6 +513,7 @@ impl DataFrameOutbox {
             DataFrame::Datagram(_) => {
                 if self.active.is_none()
                     && self.pending_reset.is_none()
+                    && self.pending_outbound_reset.is_none()
                     && self.pending_telemetry.is_none()
                     && self.pending_datagram.is_none()
                     && self.pending_stream.is_none()
@@ -491,6 +533,10 @@ impl DataFrameOutbox {
         }
         if let Some(reset) = self.pending_reset.take() {
             self.active = Some((reset, 0));
+            return true;
+        }
+        if let Some(out_reset) = self.pending_outbound_reset.take() {
+            self.active = Some((out_reset, 0));
             return true;
         }
         if let Some(telem) = self.pending_telemetry.take() {

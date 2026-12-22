@@ -26,6 +26,11 @@ pub const DEFAULT_DP_PORT: u16 = 7423;
 /// and `termd-client`'s 15 s handshake cap).
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(2_500);
 
+/// Default bounded target-side resolve timeout over `<bus_dir>/dp.sock`
+/// (matches Zenoh `StreamTarget`'s 10 s resolve budget so slow resolves cannot
+/// hold inbound slots indefinitely).
+pub const DEFAULT_RESOLVE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Default QUIC max idle timeout (silence-supervision clock #1).
 pub const DEFAULT_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -53,11 +58,17 @@ pub const DEFAULT_REORDERING_THRESHOLD: u32 = 5;
 pub const DESKTOP_RECEIVE_WINDOW: u32 = 16 * 1024 * 1024;
 pub const DESKTOP_STREAM_RECEIVE_WINDOW: u32 = 1024 * 1024;
 pub const DESKTOP_DATAGRAM_RECEIVE_BUFFER: usize = 256 * 1024;
+/// Bounded QUIC connection send window for desktop/hub nodes (replaces quinn's
+/// 10 MiB default so `M5` stall telemetry sees real congestion backpressure
+/// rather than hiding behind 10 MiB of buffered bytes).
+pub const DESKTOP_SEND_WINDOW: u64 = 512 * 1024;
 
 /// Tight-RAM edge device overrides (`edge_profile = true`).
 pub const EDGE_RECEIVE_WINDOW: u32 = 4 * 1024 * 1024;
 pub const EDGE_STREAM_RECEIVE_WINDOW: u32 = 512 * 1024;
 pub const EDGE_DATAGRAM_RECEIVE_BUFFER: usize = 128 * 1024;
+/// Bounded QUIC connection send window for edge devices.
+pub const EDGE_SEND_WINDOW: u64 = 256 * 1024;
 
 /// Small datagram send buffer (`16-32 KiB` range per `I9`) so datagrams never
 /// accumulate hundreds of milliseconds of stale Wi-Fi queue.
@@ -75,10 +86,18 @@ pub const MAX_CHANNELS_PER_HOST: usize = 64;
 pub const MAX_CHANNELS_PER_CALLER: usize = 16;
 pub const MAX_ADHOC_PER_CALLER: usize = 8;
 
+/// Default safety rate cap (`32 Mbps`) for non-adhoc datagram channels (such as
+/// `stage.*`) that do not specify `max_bandwidth_bps` explicitly (`I8`).
+pub const DEFAULT_DATAGRAM_MAX_BPS: u64 = 32_000_000;
+
 /// Default safety rate cap (`16 Mbps`) for `adhoc/*` datagram channels that do
 /// not specify `max_bandwidth_bps` explicitly, preventing uncapped datagrams
 /// from starving `+20` control / `+10` terminal streams (`I8`).
 pub const DEFAULT_ADHOC_DATAGRAM_MAX_BPS: u64 = 16_000_000;
+
+/// Hard upper ceiling (`250 Mbps`) clamped on caller-requested `max_bandwidth_bps`
+/// so passing `u64::MAX` can never bypass the mandatory `I8` datagram cap.
+pub const HARD_MAX_DATAGRAM_BPS: u64 = 250_000_000;
 
 /// Maps a stream service name to its internal QUIC send priority.
 pub fn priority_for_service(service: &str) -> i32 {
@@ -132,6 +151,11 @@ pub struct DpConfig {
     pub edge_profile: bool,
     /// Bounded timeout for QUIC handshake / hub-to-leaf nudge connection wait.
     pub connect_timeout: Duration,
+    /// Bounded timeout for target-side service resolution over `dp.sock`.
+    pub resolve_timeout: Duration,
+    /// Optional explicit QUIC `TransportConfig::send_window` override (defaults
+    /// to [`DESKTOP_SEND_WINDOW`] or [`EDGE_SEND_WINDOW`]).
+    pub send_window: Option<u64>,
     /// QUIC connection max idle timeout (silence supervision).
     pub max_idle_timeout: Duration,
     /// Active-stream keepalive interval for NAT/conntrack survival.
@@ -179,6 +203,8 @@ impl Default for DpConfig {
             is_hub: false,
             edge_profile: false,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            resolve_timeout: DEFAULT_RESOLVE_TIMEOUT,
+            send_window: None,
             max_idle_timeout: DEFAULT_MAX_IDLE_TIMEOUT,
             keep_alive_interval: Some(DEFAULT_KEEP_ALIVE_INTERVAL),
             min_mtu: DEFAULT_MIN_MTU,
@@ -248,21 +274,24 @@ impl DpConfig {
 
         tc.send_fairness(self.send_fairness);
 
-        let (recv_win, stream_recv_win, dgram_recv_buf) = if self.edge_profile {
+        let (recv_win, stream_recv_win, dgram_recv_buf, default_send_win) = if self.edge_profile {
             (
                 EDGE_RECEIVE_WINDOW,
                 EDGE_STREAM_RECEIVE_WINDOW,
                 EDGE_DATAGRAM_RECEIVE_BUFFER,
+                EDGE_SEND_WINDOW,
             )
         } else {
             (
                 DESKTOP_RECEIVE_WINDOW,
                 DESKTOP_STREAM_RECEIVE_WINDOW,
                 DESKTOP_DATAGRAM_RECEIVE_BUFFER,
+                DESKTOP_SEND_WINDOW,
             )
         };
         tc.receive_window(quinn::VarInt::from_u32(recv_win));
         tc.stream_receive_window(quinn::VarInt::from_u32(stream_recv_win));
+        tc.send_window(self.send_window.unwrap_or(default_send_win));
         tc.datagram_send_buffer_size(DEFAULT_DATAGRAM_SEND_BUFFER);
         tc.datagram_receive_buffer_size(Some(dgram_recv_buf));
 

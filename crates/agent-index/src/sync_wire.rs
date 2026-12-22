@@ -45,6 +45,12 @@ pub const MAX_WIRE_FRAME: usize = 4 * 1024 * 1024;
 /// Per-host staging cap in Postgres `UNLOGGED ingest_stage` (`512 MiB`).
 pub const MAX_STAGE_BYTES_PER_HOST: usize = 512 * 1024 * 1024;
 
+/// Maximum number of `MANIFEST` parts accepted for a single project/side commit.
+pub const MAX_MANIFEST_PARTS: usize = 512;
+
+/// Maximum cumulative wire bytes accepted across pending `MANIFEST` parts (`64 MiB`).
+pub const MAX_MANIFEST_BYTES: usize = 64 * 1024 * 1024;
+
 /// Default edge push bandwidth cap (`4 MiB/s` = Wi-Fi / tailnet safe).
 pub const DEFAULT_BANDWIDTH_CAP_BPS: u64 = 4 * 1024 * 1024;
 
@@ -290,6 +296,11 @@ pub struct ManifestFile {
     /// Whether this file should have text chunks on the hub.
     #[serde(default)]
     pub wants_chunks: bool,
+    /// Lowercase hex SHA-256 of the edge's actual working-tree bytes (guards
+    /// cross-host donor dedup against autocrlf/LFS/smudge mismatches on the
+    /// same git `content_key`).
+    #[serde(default)]
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -757,6 +768,12 @@ pub fn write_msg<W: Write>(w: &mut W, msg: &SyncMsg) -> Result<usize> {
 /// Reads one `len_u32`-framed `index.sync/v1` message. Returns `Ok(None)` on
 /// clean EOF at a frame boundary.
 pub fn read_msg<R: Read>(r: &mut R) -> Result<Option<SyncMsg>> {
+    Ok(read_msg_with_len(r)?.map(|(msg, _)| msg))
+}
+
+/// Reads one `len_u32`-framed `index.sync/v1` message along with its total wire
+/// frame size (`4 + frame_len`). Returns `Ok(None)` on clean EOF at a frame boundary.
+pub fn read_msg_with_len<R: Read>(r: &mut R) -> Result<Option<(SyncMsg, usize)>> {
     let mut len_buf = [0u8; 4];
     if !read_exact_or_eof(r, &mut len_buf)? {
         return Ok(None);
@@ -794,7 +811,7 @@ pub fn read_msg<R: Read>(r: &mut R) -> Result<Option<SyncMsg>> {
         MSG_ERROR => SyncMsg::Error(serde_json::from_slice(payload)?),
         other => bail!("unknown index.sync/v1 message type 0x{other:02x}"),
     };
-    Ok(Some(msg))
+    Ok(Some((msg, 4 + frame_len)))
 }
 
 fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<bool> {

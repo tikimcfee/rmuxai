@@ -384,6 +384,41 @@ pub(crate) fn read_inside(dir: &Path, rel: &str) -> Option<Vec<u8>> {
     Some(buf)
 }
 
+/// Streams a safe, non-binary, `<= MAX_CONTENT` file inside `dir` in 8 KiB
+/// slices to compute its lowercase hex SHA-256 without buffering the file in RAM.
+pub(crate) fn hash_inside(dir: &Path, rel: &str) -> Option<String> {
+    let st = stat_file(dir, rel);
+    if !st.safe || st.size > files::MAX_CONTENT {
+        return None;
+    }
+    let mut f = std::fs::File::open(dir.join(rel)).ok()?;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 8192];
+    let mut total: u64 = 0;
+    loop {
+        let n = f.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        let head_rem = 8192u64.saturating_sub(total) as usize;
+        if head_rem > 0 && files::is_binary(&buf[..n.min(head_rem)]) {
+            return None;
+        }
+        total += n as u64;
+        if total > files::MAX_CONTENT {
+            return None;
+        }
+        sha2::Digest::update(&mut hasher, &buf[..n]);
+    }
+    let digest = sha2::Digest::finalize(hasher);
+    let mut s = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(s, "{b:02x}");
+    }
+    Some(s)
+}
+
 /// A key from a file's size and mtime, for one that isn't read.
 fn meta_key(what: &str, f: &Listed) -> String {
     hash(&[

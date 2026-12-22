@@ -83,7 +83,7 @@ pub struct SessionsReport {
 
 /// The key a session's row was written from (its file's size and last write,
 /// and how it was read).
-fn key_of(s: &SessionRef, cfg: &Cfg) -> String {
+pub(crate) fn key_of(s: &SessionRef, cfg: &Cfg) -> String {
     hash(&[
         s.path.as_bytes(),
         s.size.to_string().as_bytes(),

@@ -25,7 +25,7 @@ use crate::push::{
     prepare_project, prepare_side, push_over_stream,
 };
 use crate::query::SearchOptions;
-use crate::roots::{add_root, check_project_name, list_projects};
+use crate::roots::{add_root, check_namespaced_project_name, check_project_name, list_projects};
 use crate::sync_wire::{BlobBatch, Codec, SyncMsg, Want, sha256_hex, write_msg};
 
 struct Throwaway(Pg);
@@ -80,14 +80,14 @@ fn init_git_repo(dir: &Path, branch: &str) {
     run_git(dir, &["config", "user.email", "noreply@example.invalid"]);
 }
 
-/// Pure unit test (no Postgres required): verifies ID namespacing, relaxed
-/// `check_project_name`, and `looks_like_entity_id` (`I14`, `2b-4`).
+/// Pure unit test (no Postgres required): verifies ID namespacing (unconditional
+/// prefixing, `I8`), strictly `/`-free hub-local `check_project_name`,
+/// `check_namespaced_project_name`, and `looks_like_entity_id` (`I14`, `2b-4`).
 #[test]
 fn id_namespacing_and_check_project_name_and_looks_like_id() {
-    // check_project_name accepts plain and `<origin_host>/<project>`.
+    // Hub-local `check_project_name` stays strictly `/`-free (`I8`).
     assert!(check_project_name("alpha").is_ok());
-    assert!(check_project_name("laptop-2/work-api").is_ok());
-    assert!(check_project_name("workstation/alpha").is_ok());
+    assert!(check_project_name("work-api").is_ok());
     for bad in [
         "",
         "@dev",
@@ -96,14 +96,35 @@ fn id_namespacing_and_check_project_name_and_looks_like_id() {
         "a:b",
         "a#b",
         "a b",
+        "laptop-2/work-api",
+        "workstation/alpha",
+        "a/b/c",
+        "/alpha",
+        "alpha/",
+    ] {
+        assert!(check_project_name(bad).is_err(), "should reject {bad:?}");
+    }
+
+    // Remote `<origin_host>/<project>` uses `check_namespaced_project_name` (`I8`).
+    assert!(check_namespaced_project_name("laptop-2/work-api").is_ok());
+    assert!(check_namespaced_project_name("workstation/alpha").is_ok());
+    assert!(check_namespaced_project_name("alpha/alpha").is_ok());
+    for bad in [
+        "",
+        "alpha",
         "a/b/c",
         "/alpha",
         "alpha/",
         "laptop-2/.hidden",
         "laptop-2/@root",
         "laptop-2/concept",
+        ".host/alpha",
+        "@host/alpha",
     ] {
-        assert!(check_project_name(bad).is_err(), "should reject {bad:?}");
+        assert!(
+            check_namespaced_project_name(bad).is_err(),
+            "should reject namespaced {bad:?}"
+        );
     }
 
     // looks_like_entity_id supports both hub-local and remote-namespaced IDs.
@@ -139,35 +160,42 @@ fn id_namespacing_and_check_project_name_and_looks_like_id() {
         "alpha:src/lib.rs#fn"
     );
 
-    // Remote-origin IDs namespace cleanly and idempotently.
+    // Remote-origin IDs always prefix unconditionally (no pass-through when
+    // `origin_host == project_name`, `I8`).
     assert_eq!(
         model::namespaced_project("laptop-2", "work-api"),
         "laptop-2/work-api"
     );
-    assert_eq!(
-        model::namespaced_project("laptop-2", "laptop-2/work-api"),
-        "laptop-2/work-api"
-    );
+    assert_eq!(model::namespaced_project("alpha", "alpha"), "alpha/alpha");
     assert_eq!(
         model::display_project("laptop-2/work-api", "laptop-2"),
         "work-api"
     );
     assert_eq!(model::namespaced_root("laptop-2", "@dev"), "@laptop-2/dev");
-    assert_eq!(
-        model::namespaced_root("laptop-2", "@laptop-2/dev"),
-        "@laptop-2/dev"
-    );
+    assert_eq!(model::namespaced_root("dev", "@dev"), "@dev/dev");
     assert_eq!(
         model::namespaced_entity_id("laptop-2", "work-api:src/auth.rs#verify"),
         "laptop-2/work-api:src/auth.rs#verify"
+    );
+    assert_eq!(
+        model::namespaced_entity_id("alpha", "alpha:src/lib.rs"),
+        "alpha/alpha:src/lib.rs"
     );
     assert_eq!(
         model::namespaced_entity_id("laptop-2", "memory:work-api/note.md"),
         "memory:laptop-2/work-api/note.md"
     );
     assert_eq!(
+        model::namespaced_entity_id("alpha", "memory:alpha/MEMORY.md"),
+        "memory:alpha/alpha/MEMORY.md"
+    );
+    assert_eq!(
         model::namespaced_entity_id("laptop-2", "session:claude:abc"),
         "session:laptop-2:claude:abc"
+    );
+    assert_eq!(
+        model::namespaced_entity_id("claude", "session:claude:abc"),
+        "session:claude:claude:abc"
     );
     // `project_of_id` and `file_of` align naturally with `<origin>/<project>:...`.
     assert_eq!(
@@ -414,7 +442,7 @@ fn sync_pair(
         rep
     });
     let _ = ix; // Caller ensures ledger flushed before calling sync_pair.
-    let ingest = serve_sync_stream(pg, origin_host, &mut srv, |proj| {
+    let ingest = serve_sync_stream(pg, origin_host, &opts.hub_host, &mut srv, |proj| {
         poked.lock().unwrap().push(proj.to_string());
     })
     .unwrap();
@@ -466,7 +494,8 @@ fn b4_revert_proving_hub_tidy_and_rebuild_preserve_remote_rows() {
     }];
     crate::pg::sync::sync_with(&hub_ix.conn, pg, false, Some(&hub_side)).unwrap();
 
-    // 2. Set up remote `laptop-2` repo and ingest via `index.sync/v1`.
+    // 2. Set up remote `laptop-2` repo + remote memory note + remote session (`T2`)
+    //    and ingest via `index.sync/v1`.
     let edge_dir = tempfile::tempdir().unwrap();
     let edge_root = edge_dir.path().join("dev");
     write_file(
@@ -484,6 +513,29 @@ fn b4_revert_proving_hub_tidy_and_rebuild_preserve_remote_rows() {
         "work-api/docs/NOTE.md",
         b"# Note\n\nSee `src/auth.rs` and `missing/file.rs`.\n",
     );
+    let edge_mem_dir = edge_dir.path().join("mem");
+    write_file(
+        &edge_mem_dir,
+        "remote-b4-note.md",
+        b"# Remote B4 Note\n\nRemote edge memory note that hub tidy and sync_side_ids must preserve.\n",
+    );
+    let edge_sess_file = edge_dir.path().join("remote-b4-session.jsonl");
+    std::fs::write(
+        &edge_sess_file,
+        "{\"type\":\"user\",\"timestamp\":\"2026-12-21T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Check remote work-api auth flow\"}}\n\
+         {\"type\":\"assistant\",\"timestamp\":\"2026-12-21T00:00:01Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Verified remote auth flow.\"}]}}\n",
+    )
+    .unwrap();
+    let edge_sess_ref = SessionRef {
+        harness: "claude".into(),
+        session_id: "remote-b4-sess-1".into(),
+        path: edge_sess_file.to_string_lossy().into_owned(),
+        cwd: edge_root.join("work-api").to_string_lossy().into_owned(),
+        title: "Remote B4 session".into(),
+        size: 256,
+        mtime: "2026-12-21T00:00:01Z".into(),
+        parent: String::new(),
+    };
     let mut edge_ix = Index::open(&edge_dir.path().join("index.db")).unwrap();
     add_root(&edge_ix, &edge_root, "full").unwrap();
     crawl(&mut edge_ix, &CrawlOptions::default()).unwrap();
@@ -494,6 +546,8 @@ fn b4_revert_proving_hub_tidy_and_rebuild_preserve_remote_rows() {
         bandwidth_cap_bps: 0,
         run_crawl: false,
         data_dir: edge_dir.path().to_path_buf(),
+        memory_dirs: vec![edge_mem_dir],
+        sessions: vec![edge_sess_ref],
         ..Default::default()
     };
     let (push_rep, ingest_rep) = sync_pair(
@@ -508,10 +562,14 @@ fn b4_revert_proving_hub_tidy_and_rebuild_preserve_remote_rows() {
     assert!(ingest_rep.entities_written > 0);
     assert!(ingest_rep.chunks_written > 0);
     assert!(ingest_rep.blobs_written > 0);
-    assert_eq!(poked.lock().unwrap().as_slice(), &["laptop-2/work-api"]);
+    assert_eq!(
+        poked.lock().unwrap().as_slice(),
+        &["laptop-2/work-api", "laptop-2/__side__"]
+    );
 
-    // Add a remote alias and a synthetic `vec_cards_test` row for `laptop-2` to prove
-    // ALL tables (including `aliases` and `vec_*`) survive hub tidy & rebuild!
+    // Add a remote alias and synthetic `vec_cards_*` rows for BOTH hub (`origin_host = ''`)
+    // and `laptop-2` to prove ALL remote tables survive tidy & rebuild AND hub-local
+    // vectors survive `--rebuild` and `--rebuild --all-hosts` (`I7`)!
     pg.execute(
         "INSERT INTO aliases (old_id, new_id, origin_host)
          VALUES ('laptop-2/work-api:src/old.rs', 'laptop-2/work-api:src/auth.rs', 'laptop-2')",
@@ -526,15 +584,17 @@ fn b4_revert_proving_hub_tidy_and_rebuild_preserve_remote_rows() {
     pg.execute(
         &format!(
             "INSERT INTO {vec_tbl} (entity_id, kind, file_kind, project, path, corpus, origin_host, text_key, vec)
-             VALUES ('laptop-2/work-api:src/auth.rs', 'file', 'source', 'laptop-2/work-api',
-                     '/edge/work-api/src/auth.rs', 'code', 'laptop-2', 'tk1', $1::text::halfvec({}))",
+             VALUES ('alpha:src/lib.rs', 'file', 'source', 'alpha',
+                     '/hub/alpha/src/lib.rs', 'code', '', 'tk_hub', $1::text::halfvec({0})),
+                    ('laptop-2/work-api:src/auth.rs', 'file', 'source', 'laptop-2/work-api',
+                     '/edge/work-api/src/auth.rs', 'code', 'laptop-2', 'tk1', $1::text::halfvec({0}))",
             model.dims
         ),
         &[&zeros],
     )
     .unwrap();
 
-    let remote_counts = || -> (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) {
+    let remote_counts = || -> (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) {
         let q = |sql: &str| -> i64 { pg.query(sql, &[]).unwrap()[0].get(0) };
         (
             q("SELECT count(*) FROM entities WHERE origin_host = 'laptop-2'"),
@@ -553,11 +613,23 @@ fn b4_revert_proving_hub_tidy_and_rebuild_preserve_remote_rows() {
             q(&format!(
                 "SELECT count(*) FROM {vec_tbl} WHERE origin_host = 'laptop-2'"
             )),
+            q("SELECT count(*) FROM entities WHERE origin_host = 'laptop-2' AND corpus = 'memory'"),
+            q(
+                "SELECT count(*) FROM entities WHERE origin_host = 'laptop-2' AND corpus = 'session'",
+            ),
         )
     };
+    let hub_vec_count = || -> i64 {
+        pg.query(
+            &format!("SELECT count(*) FROM {vec_tbl} WHERE origin_host = ''"),
+            &[],
+        )
+        .unwrap()[0]
+            .get(0)
+    };
     let before = remote_counts();
-    assert!(before.0 >= 4, "remote entities: {before:?}");
-    assert!(before.1 >= 2, "remote chunks: {before:?}");
+    assert!(before.0 >= 6, "remote entities: {before:?}");
+    assert!(before.1 >= 4, "remote chunks: {before:?}");
     assert!(before.3 >= 1, "remote edges: {before:?}");
     assert_eq!(before.4, 1, "remote aliases");
     assert!(before.5 >= 1, "remote dangling: {before:?}");
@@ -565,6 +637,9 @@ fn b4_revert_proving_hub_tidy_and_rebuild_preserve_remote_rows() {
     assert_eq!(before.7, 1, "remote roots");
     assert!(before.8 >= 2, "remote blobs");
     assert_eq!(before.9, 1, "remote vec_cards");
+    assert_eq!(before.10, 1, "remote memory note (T2)");
+    assert_eq!(before.11, 1, "remote session (T2)");
+    assert_eq!(hub_vec_count(), 1, "hub-local vec_cards");
 
     // 3. Run hub watcher's EXACT periodic tidy path: full `sync_with(..., Some(&side))`!
     // Before the B4 fix, `(true, None) => SELECT id, sync_key FROM entities` wiped every remote row!
@@ -575,12 +650,14 @@ fn b4_revert_proving_hub_tidy_and_rebuild_preserve_remote_rows() {
         "B4 VIOLATION: hub periodic tidy wiped remote rows!"
     );
 
-    // 4. Run `sync_side_ids` (full corpus replacement for `memory`) on hub.
+    // 4. Run `sync_side_ids` (full corpus replacement with `ids = None`) for BOTH `memory`
+    //    and `session` on hub (`T2`: reverting `pg/sync.rs:1554` fails this check!).
     crate::pg::sync::sync_side_ids(pg, "memory", &hub_side, None).unwrap();
+    crate::pg::sync::sync_side_ids(pg, "session", &[], None).unwrap();
     assert_eq!(
         remote_counts(),
         before,
-        "B4 VIOLATION: hub sync_side_ids wiped remote rows!"
+        "B4/T2 VIOLATION: hub sync_side_ids wiped remote memory or session rows!"
     );
 
     // 5. Run hub-local `rebuild` (`all_hosts = false`).
@@ -590,14 +667,27 @@ fn b4_revert_proving_hub_tidy_and_rebuild_preserve_remote_rows() {
         before,
         "B4 VIOLATION: hub rebuild (without --all-hosts) wiped remote rows!"
     );
+    assert_eq!(
+        hub_vec_count(),
+        1,
+        "I7 VIOLATION: hub-local rebuild deleted hub-local vec_* rows!"
+    );
 
-    // 6. Verify `--rebuild --all-hosts` explicitly wipes remote rows when requested.
+    // 6. Verify `--rebuild --all-hosts` explicitly wipes remote rows (including remote
+    //    `vec_*`) while still preserving hub-local `vec_*` rows (`I7`).
     crate::pg::sync::sync_with_all_hosts(&hub_ix.conn, pg, true, true, Some(&hub_side)).unwrap();
     let after_all = remote_counts();
     assert_eq!(after_all.0, 0, "all-hosts rebuild wipes remote entities");
     assert_eq!(after_all.6, 0, "all-hosts rebuild wipes remote projects");
     assert_eq!(after_all.8, 0, "all-hosts rebuild wipes blobs");
-    assert_eq!(after_all.9, 0, "all-hosts rebuild wipes vec_cards");
+    assert_eq!(after_all.9, 0, "all-hosts rebuild wipes remote vec_cards");
+    assert_eq!(after_all.10, 0, "all-hosts rebuild wipes remote memory");
+    assert_eq!(after_all.11, 0, "all-hosts rebuild wipes remote sessions");
+    assert_eq!(
+        hub_vec_count(),
+        1,
+        "I7 VIOLATION: --rebuild --all-hosts deleted hub-local vec_* rows!"
+    );
 }
 
 /// Verifies Migration 5 `idx_entities_content_key`, automatic BM25 rebuild
@@ -1505,7 +1595,7 @@ fn multipart_manifest_splitting_and_oversized_chunk_entry_guard() {
             assert_eq!(cack.chunks_written, 600);
             let _ = cli.shutdown(std::net::Shutdown::Both);
         });
-        let ingest = serve_sync_stream(pg, "laptop-2", &mut srv, |_| {}).unwrap();
+        let ingest = serve_sync_stream(pg, "laptop-2", "hub", &mut srv, |_| {}).unwrap();
         cli_t.join().unwrap();
         assert_eq!(ingest.chunks_written, 600);
         let cnt: i64 = pg
@@ -1879,7 +1969,7 @@ fn side_corpus_scrubs_heading_and_body_and_ingest_protects_hub_labels() {
         };
         let _ = cli.shutdown(std::net::Shutdown::Both);
     });
-    serve_sync_stream(pg, "laptop-2", &mut srv, |_| {}).unwrap();
+    serve_sync_stream(pg, "laptop-2", "hub", &mut srv, |_| {}).unwrap();
     cli_t.join().unwrap();
 
     // Every single hub label must still be intact!
@@ -1903,5 +1993,1692 @@ fn side_corpus_scrubs_heading_and_body_and_ingest_protects_hub_labels() {
             ("work:hub-t1".to_string(), "hub-task-label".to_string()),
         ],
         "remote manifest tampered with hub labels!"
+    );
+}
+
+/// Regression test for `B1`:
+/// Edge pushes side notes (`memory:` + `session:` linked to project `alpha`) AND
+/// project `alpha`, then edits ONLY code in `alpha` (side digest unchanged) and
+/// pushes again. 100% of remote side rows, chunks, labels, and `vec_*` rows MUST survive!
+#[test]
+fn b1_remote_project_commit_preserves_side_memory_and_sessions() {
+    let Some(t) = throwaway("b1side") else {
+        return;
+    };
+    let pg = &t.0;
+
+    let edge = tempfile::tempdir().unwrap();
+    let root = edge.path().join("dev");
+    let proj_dir = root.join("alpha");
+    write_file(
+        &proj_dir,
+        "src/lib.rs",
+        b"//! Alpha v1.\npub fn alpha_v1() -> i32 { 1 }\n",
+    );
+
+    // Encode `proj_dir` like Claude Code's project memory directory so
+    // `side::memory_notes` assigns `note.project = "alpha"`.
+    let encoded_proj: String = proj_dir
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect();
+    let mem_dir = edge
+        .path()
+        .join("projects")
+        .join(encoded_proj)
+        .join("memory");
+    write_file(
+        &mem_dir,
+        "architecture.md",
+        b"# Alpha Architecture\n\nImportant architectural note for project alpha.\n",
+    );
+
+    let sess_file = edge.path().join("alpha-session.jsonl");
+    std::fs::write(
+        &sess_file,
+        "{\"type\":\"user\",\"timestamp\":\"2026-12-21T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Explain alpha_v1 behavior\"}}\n\
+         {\"type\":\"assistant\",\"timestamp\":\"2026-12-21T00:00:01Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"alpha_v1 returns 1.\"}]}}\n",
+    )
+    .unwrap();
+    let sess_ref = SessionRef {
+        harness: "claude".into(),
+        session_id: "b1-sess-1".into(),
+        path: sess_file.to_string_lossy().into_owned(),
+        cwd: proj_dir.to_string_lossy().into_owned(),
+        title: "Alpha discussion".into(),
+        size: 256,
+        mtime: "2026-12-21T00:00:01Z".into(),
+        parent: String::new(),
+    };
+
+    let mut ix = Index::open(&edge.path().join("index.db")).unwrap();
+    add_root(&ix, &root, "full").unwrap();
+    crawl(&mut ix, &CrawlOptions::default()).unwrap();
+
+    let opts = PushOptions {
+        hub_host: "hub".into(),
+        bandwidth_cap_bps: 0,
+        run_crawl: false,
+        data_dir: edge.path().to_path_buf(),
+        memory_dirs: vec![mem_dir],
+        sessions: vec![sess_ref],
+        ..Default::default()
+    };
+
+    // 1. Initial push: commits project `alpha` + side (`memory:` and `session:`).
+    let (p1, _) = sync_pair(
+        pg,
+        "laptop-2",
+        &mut ix,
+        &Config::default(),
+        &opts,
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    assert_eq!(p1.projects_pushed, 1);
+
+    let mem_id = "memory:laptop-2/alpha/architecture.md";
+    let sess_id = "session:laptop-2:claude:b1-sess-1";
+    // Confirm both side rows really carry `project = 'laptop-2/alpha'` (the B1 trigger!).
+    let side_projs: Vec<(String, String)> = pg
+        .query(
+            "SELECT id, project FROM entities WHERE id = ANY($1) ORDER BY id",
+            &[&vec![mem_id.to_string(), sess_id.to_string()]],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    assert_eq!(
+        side_projs,
+        vec![
+            (mem_id.to_string(), "laptop-2/alpha".to_string()),
+            (sess_id.to_string(), "laptop-2/alpha".to_string()),
+        ]
+    );
+
+    // Attach labels AND `vec_cards_*` rows to both side entities so we verify
+    // entities, chunks, labels, AND vectors ALL survive!
+    pg.execute(
+        "INSERT INTO labels (entity_id, label, norm, compact, kind, origin, weight, evidence)
+         VALUES ($1, 'arch-note', 'arch note', 'archnote', 'tag', 'person', 1.0, ''),
+                ($2, 'alpha-sess', 'alpha sess', 'alphasess', 'tag', 'person', 1.0, '')",
+        &[&mem_id, &sess_id],
+    )
+    .unwrap();
+    let model =
+        crate::pg::vecs::Model::of(&Config::default().embedder, "qwen3-embedding-0.6b").unwrap();
+    crate::pg::vecs::ensure_tables(pg, &model).unwrap();
+    let vec_tbl = model.cards_table();
+    let zeros = crate::pg::vec_text(&vec![0.0f32; model.dims]);
+    pg.execute(
+        &format!(
+            "INSERT INTO {vec_tbl} (entity_id, kind, file_kind, project, path, corpus, origin_host, text_key, vec)
+             VALUES ($1, 'note', 'memory', 'laptop-2/alpha', '/mem/architecture.md', 'memory', 'laptop-2', 'tk_m', $3::text::halfvec({0})),
+                    ($2, 'session', 'session', 'laptop-2/alpha', '/sess/b1.jsonl', 'session', 'laptop-2', 'tk_s', $3::text::halfvec({0}))",
+            model.dims
+        ),
+        &[&mem_id, &sess_id, &zeros],
+    )
+    .unwrap();
+
+    let side_state = || -> (i64, i64, i64, i64) {
+        let q = |sql: &str| -> i64 { pg.query(sql, &[]).unwrap()[0].get(0) };
+        (
+            q(
+                "SELECT count(*) FROM entities WHERE origin_host = 'laptop-2' AND corpus IN ('memory', 'session')",
+            ),
+            q(
+                "SELECT count(*) FROM chunks c JOIN entities e ON e.id = c.entity_id WHERE e.origin_host = 'laptop-2' AND e.corpus IN ('memory', 'session')",
+            ),
+            q(
+                "SELECT count(*) FROM labels l JOIN entities e ON e.id = l.entity_id WHERE e.origin_host = 'laptop-2' AND e.corpus IN ('memory', 'session')",
+            ),
+            q(&format!(
+                "SELECT count(*) FROM {vec_tbl} WHERE entity_id IN ('{mem_id}', '{sess_id}')"
+            )),
+        )
+    };
+    let before = side_state();
+    assert_eq!(before.0, 2, "memory + session entities");
+    assert!(before.1 >= 2, "memory + session chunks: {before:?}");
+    assert_eq!(before.2, 2, "memory + session labels");
+    assert_eq!(before.3, 2, "memory + session vectors");
+
+    // 2. Code-only edit in project `alpha` (side notes & sessions completely unchanged!).
+    write_file(
+        &proj_dir,
+        "src/lib.rs",
+        b"//! Alpha v2.\npub fn alpha_v2_code_only_change() -> i32 { 2 }\n",
+    );
+    crawl(&mut ix, &CrawlOptions::default()).unwrap();
+
+    let poked = Arc::new(Mutex::new(Vec::new()));
+    let (p2, _) = sync_pair(
+        pg,
+        "laptop-2",
+        &mut ix,
+        &Config::default(),
+        &opts,
+        Arc::clone(&poked),
+    );
+    assert_eq!(p2.projects_pushed, 1);
+    assert_eq!(
+        poked.lock().unwrap().as_slice(),
+        &["laptop-2/alpha"],
+        "side digest unchanged so only project alpha should commit"
+    );
+
+    // 100% of side rows, chunks, labels, and vectors MUST survive!
+    assert_eq!(
+        side_state(),
+        before,
+        "B1 VIOLATION: code-only project commit deleted remote side entities/chunks/labels/vectors!"
+    );
+    let code_chunks: String = pg
+        .query(
+            "SELECT string_agg(text, '\n') FROM chunks WHERE entity_id = 'laptop-2/alpha:src/lib.rs'",
+            &[],
+        )
+        .unwrap()[0]
+        .get(0);
+    assert!(code_chunks.contains("alpha_v2_code_only_change"));
+}
+
+/// Regression test for `I7`:
+/// Hub-local `--rebuild` preserves hub-local `vec_cards_*` AND `vec_chunks_*` rows
+/// (matching CLI help), while `--rebuild --all-hosts` drops ONLY remote vec rows
+/// (`origin_host <> ''`) and preserves hub-local vec rows.
+#[test]
+fn i7_hub_rebuild_preserves_hub_vec_tables_and_all_hosts_drops_only_remote() {
+    let Some(t) = throwaway("i7vecs") else {
+        return;
+    };
+    let pg = &t.0;
+
+    let hub_dir = tempfile::tempdir().unwrap();
+    let hub_root = hub_dir.path().join("dev");
+    write_file(&hub_root, "alpha/src/lib.rs", b"pub fn hub_vec_fn() {}\n");
+    let mut hub_ix = Index::open(&hub_dir.path().join("index.db")).unwrap();
+    add_root(&hub_ix, &hub_root, "full").unwrap();
+    crawl(&mut hub_ix, &CrawlOptions::default()).unwrap();
+    crate::pg::sync::sync(&hub_ix.conn, pg, false).unwrap();
+
+    let model =
+        crate::pg::vecs::Model::of(&Config::default().embedder, "qwen3-embedding-0.6b").unwrap();
+    crate::pg::vecs::ensure_tables(pg, &model).unwrap();
+    let cards_t = model.cards_table();
+    let chunks_t = model.chunks_table();
+    let zeros = crate::pg::vec_text(&vec![0.0f32; model.dims]);
+
+    // Insert hub-local (`origin_host = ''`) and remote (`origin_host = 'laptop-2'`)
+    // rows into BOTH `vec_cards_*` and `vec_chunks_*`.
+    pg.execute(
+        &format!(
+            "INSERT INTO {cards_t} (entity_id, kind, file_kind, project, path, corpus, origin_host, text_key, vec)
+             VALUES ('alpha:src/lib.rs', 'file', 'source', 'alpha', '/hub/alpha/src/lib.rs', 'code', '', 'tk_h', $1::text::halfvec({0})),
+                    ('laptop-2/beta:src/lib.rs', 'file', 'source', 'laptop-2/beta', '/edge/beta/src/lib.rs', 'code', 'laptop-2', 'tk_r', $1::text::halfvec({0}))",
+            model.dims
+        ),
+        &[&zeros],
+    )
+    .unwrap();
+    pg.execute(
+        &format!(
+            "INSERT INTO {chunks_t} (entity_id, ord, part, line_start, line_end, kind, file_kind, project, path, corpus, origin_host, text_key, vec)
+             VALUES ('alpha:src/lib.rs', 0, 0, 1, 1, 'file', 'source', 'alpha', '/hub/alpha/src/lib.rs', 'code', '', 'ck_h', $1::text::halfvec({0})),
+                    ('laptop-2/beta:src/lib.rs', 0, 0, 1, 1, 'file', 'source', 'laptop-2/beta', '/edge/beta/src/lib.rs', 'code', 'laptop-2', 'ck_r', $1::text::halfvec({0}))",
+            model.dims
+        ),
+        &[&zeros],
+    )
+    .unwrap();
+
+    let counts = || -> (i64, i64, i64, i64) {
+        let q = |sql: &str| -> i64 { pg.query(sql, &[]).unwrap()[0].get(0) };
+        (
+            q(&format!(
+                "SELECT count(*) FROM {cards_t} WHERE origin_host = ''"
+            )),
+            q(&format!(
+                "SELECT count(*) FROM {cards_t} WHERE origin_host <> ''"
+            )),
+            q(&format!(
+                "SELECT count(*) FROM {chunks_t} WHERE origin_host = ''"
+            )),
+            q(&format!(
+                "SELECT count(*) FROM {chunks_t} WHERE origin_host <> ''"
+            )),
+        )
+    };
+    assert_eq!(counts(), (1, 1, 1, 1));
+
+    // Hub-local `--rebuild`: keeps ALL hub-local AND remote vec rows.
+    crate::pg::sync::sync(&hub_ix.conn, pg, true).unwrap();
+    assert_eq!(
+        counts(),
+        (1, 1, 1, 1),
+        "hub-local --rebuild must preserve hub-local and remote vec_* rows"
+    );
+
+    // `--rebuild --all-hosts`: drops ONLY remote vec rows, keeping hub-local vec rows intact!
+    crate::pg::sync::sync_with_all_hosts(&hub_ix.conn, pg, true, true, None).unwrap();
+    assert_eq!(
+        counts(),
+        (1, 0, 1, 0),
+        "--rebuild --all-hosts must drop remote vec_* rows while preserving hub-local vec_* rows"
+    );
+}
+
+/// Regression test for `I8`:
+/// Edge host whose hostname equals a project name (`origin_host == "alpha"`,
+/// project `"alpha"`) pushes `memory:alpha/MEMORY.md` alongside hub-local
+/// project `"alpha"` with `memory:alpha/MEMORY.md`. Verifies zero ID collision
+/// and that edge deletion never touches hub's rows! Also verifies wire project
+/// names containing `/` are rejected.
+#[test]
+fn i8_origin_host_equals_project_name_zero_collision_and_delete_isolation() {
+    use crate::sync_wire::{
+        Hello, Manifest, ProjectCommit, SCRUB_VERSION, WireEntity, WireProjectSummary, read_msg,
+    };
+
+    let Some(t) = throwaway("i8collide") else {
+        return;
+    };
+    let pg = &t.0;
+
+    // 1. Seed hub-local project `alpha` and hub-local `memory:alpha/MEMORY.md`.
+    let hub_dir = tempfile::tempdir().unwrap();
+    let hub_root = hub_dir.path().join("dev");
+    write_file(
+        &hub_root,
+        "alpha/src/lib.rs",
+        b"//! Hub alpha.\npub fn hub_alpha_original() {}\n",
+    );
+    let mut hub_ix = Index::open(&hub_dir.path().join("index.db")).unwrap();
+    add_root(&hub_ix, &hub_root, "full").unwrap();
+    crawl(&mut hub_ix, &CrawlOptions::default()).unwrap();
+    let hub_side = vec![SideNote {
+        id: "memory:alpha/MEMORY.md".into(),
+        corpus: "memory".into(),
+        kind: "note".into(),
+        project: "alpha".into(),
+        name: "MEMORY.md".into(),
+        path: "/hub/mem/MEMORY.md".into(),
+        title: "Hub Alpha Memory".into(),
+        seed: "Hub-owned alpha memory".into(),
+        body: "Hub-owned alpha memory content.".into(),
+        ..Default::default()
+    }];
+    crate::pg::sync::sync_with(&hub_ix.conn, pg, false, Some(&hub_side)).unwrap();
+
+    // 2. Edge whose `origin_host == "alpha"` pushes project `"alpha"` AND
+    //    `memory:alpha/MEMORY.md`!
+    let push_edge_alpha = |with_rows: bool, sync_id: &str| {
+        let (mut cli, mut srv) = UnixStream::pair().unwrap();
+        let sid = sync_id.to_string();
+        let cli_t = std::thread::spawn(move || {
+            let projects = if with_rows {
+                vec![WireProjectSummary {
+                    name: "alpha".into(),
+                    path: "/edge/dev/alpha".into(),
+                    depth: "full".into(),
+                    crawled_depth: "full".into(),
+                    tree_digest: "edge-alpha-d1".into(),
+                    ..Default::default()
+                }]
+            } else {
+                Vec::new()
+            };
+            write_msg(
+                &mut cli,
+                &SyncMsg::Hello(Hello {
+                    sync_id: sid.clone(),
+                    resume_sync_id: None,
+                    scrub_version: SCRUB_VERSION.into(),
+                    roots: Vec::new(),
+                    projects,
+                    memory_digest: if with_rows {
+                        "mem-alpha-1".into()
+                    } else {
+                        String::new()
+                    },
+                    session_digest: String::new(),
+                }),
+            )
+            .unwrap();
+            let Some(SyncMsg::HelloAck(ack)) = read_msg(&mut cli).unwrap() else {
+                panic!("expected HelloAck");
+            };
+            assert!(ack.accepted);
+
+            if with_rows {
+                // Project `alpha` manifest & commit.
+                write_msg(
+                    &mut cli,
+                    &SyncMsg::Manifest(Manifest {
+                        sync_id: sid.clone(),
+                        project: "alpha".into(),
+                        tree_digest: "edge-alpha-d1".into(),
+                        part: 0,
+                        final_part: true,
+                        entities: vec![WireEntity {
+                            id: "alpha:src/lib.rs".into(),
+                            corpus: "code".into(),
+                            kind: "file".into(),
+                            project: "alpha".into(),
+                            rel: "src/lib.rs".into(),
+                            name: "lib.rs".into(),
+                            path: "/edge/dev/alpha/src/lib.rs".into(),
+                            file_kind: "source".into(),
+                            lang: "rust".into(),
+                            content_key: "edge_ck_1".into(),
+                            title: "Edge Alpha Lib".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                )
+                .unwrap();
+                let Some(SyncMsg::Want(_)) = read_msg(&mut cli).unwrap() else {
+                    panic!("expected Want");
+                };
+                write_msg(
+                    &mut cli,
+                    &SyncMsg::ProjectCommit(ProjectCommit {
+                        sync_id: sid.clone(),
+                        project: "alpha".into(),
+                        tree_digest: "edge-alpha-d1".into(),
+                        is_final: false,
+                        prune_missing: false,
+                    }),
+                )
+                .unwrap();
+                let Some(SyncMsg::CommitAck(_)) = read_msg(&mut cli).unwrap() else {
+                    panic!("expected CommitAck");
+                };
+            }
+
+            // Side manifest with `memory:alpha/MEMORY.md` (or empty on delete!).
+            let side_entities = if with_rows {
+                vec![WireEntity {
+                    id: "memory:alpha/MEMORY.md".into(),
+                    corpus: "memory".into(),
+                    kind: "note".into(),
+                    project: "alpha".into(),
+                    rel: "MEMORY.md".into(),
+                    name: "MEMORY.md".into(),
+                    path: "/edge/mem/MEMORY.md".into(),
+                    file_kind: "memory".into(),
+                    content_key: "edge_mem_ck_1".into(),
+                    title: "Edge Alpha Memory".into(),
+                    seed: "Edge-owned alpha memory".into(),
+                    ..Default::default()
+                }]
+            } else {
+                Vec::new()
+            };
+            let side_dig = if with_rows { "side-d1" } else { "side-empty" };
+            write_msg(
+                &mut cli,
+                &SyncMsg::Manifest(Manifest {
+                    sync_id: sid.clone(),
+                    project: String::new(),
+                    tree_digest: side_dig.into(),
+                    part: 0,
+                    final_part: true,
+                    entities: side_entities,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            let Some(SyncMsg::Want(_)) = read_msg(&mut cli).unwrap() else {
+                panic!("expected Want");
+            };
+            write_msg(
+                &mut cli,
+                &SyncMsg::ProjectCommit(ProjectCommit {
+                    sync_id: sid,
+                    project: String::new(),
+                    tree_digest: side_dig.into(),
+                    is_final: true,
+                    prune_missing: true,
+                }),
+            )
+            .unwrap();
+            let Some(SyncMsg::CommitAck(_)) = read_msg(&mut cli).unwrap() else {
+                panic!("expected CommitAck");
+            };
+            let _ = cli.shutdown(std::net::Shutdown::Both);
+        });
+        serve_sync_stream(pg, "alpha", "hub", &mut srv, |_| {}).unwrap();
+        cli_t.join().unwrap();
+    };
+
+    push_edge_alpha(true, "sync-i8-1");
+
+    // Both hub-local AND edge-namespaced rows MUST coexist with ZERO collision!
+    let mem_rows: Vec<(String, String, String)> = pg
+        .query(
+            "SELECT id, origin_host, title FROM entities WHERE corpus = 'memory' ORDER BY id",
+            &[],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect();
+    assert_eq!(
+        mem_rows,
+        vec![
+            (
+                "memory:alpha/MEMORY.md".to_string(),
+                "".to_string(),
+                "Hub Alpha Memory".to_string()
+            ),
+            (
+                "memory:alpha/alpha/MEMORY.md".to_string(),
+                "alpha".to_string(),
+                "Edge Alpha Memory".to_string()
+            ),
+        ]
+    );
+    let file_rows: Vec<(String, String)> = pg
+        .query(
+            "SELECT id, origin_host FROM entities WHERE kind = 'file' ORDER BY id",
+            &[],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    assert_eq!(
+        file_rows,
+        vec![
+            ("alpha/alpha:src/lib.rs".to_string(), "alpha".to_string()),
+            ("alpha:src/lib.rs".to_string(), "".to_string()),
+        ]
+    );
+
+    // 3. Edge deletes both its memory note AND its project `alpha` -> hub's rows MUST stay intact!
+    push_edge_alpha(false, "sync-i8-2");
+    let mem_after: Vec<(String, String)> = pg
+        .query(
+            "SELECT id, origin_host FROM entities WHERE corpus = 'memory' ORDER BY id",
+            &[],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    assert_eq!(
+        mem_after,
+        vec![("memory:alpha/MEMORY.md".to_string(), "".to_string())],
+        "edge delete must NEVER delete hub's memory:alpha/MEMORY.md!"
+    );
+    let files_after: Vec<(String, String)> = pg
+        .query(
+            "SELECT id, origin_host FROM entities WHERE kind = 'file' ORDER BY id",
+            &[],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    assert_eq!(
+        files_after,
+        vec![("alpha:src/lib.rs".to_string(), "".to_string())],
+        "edge delete must NEVER delete hub's alpha:src/lib.rs!"
+    );
+
+    // 4. Wire project name containing `/` is refused in HELLO.
+    let (mut cli, mut srv) = UnixStream::pair().unwrap();
+    let cli_t = std::thread::spawn(move || {
+        write_msg(
+            &mut cli,
+            &SyncMsg::Hello(Hello {
+                sync_id: "sync-i8-slash".into(),
+                resume_sync_id: None,
+                scrub_version: SCRUB_VERSION.into(),
+                roots: Vec::new(),
+                projects: vec![WireProjectSummary {
+                    name: "alpha/nested".into(),
+                    tree_digest: "d1".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        let resp = read_msg(&mut cli).unwrap();
+        let _ = cli.shutdown(std::net::Shutdown::Both);
+        resp
+    });
+    assert!(serve_sync_stream(pg, "laptop-2", "hub", &mut srv, |_| {}).is_err());
+    let resp = cli_t.join().unwrap();
+    assert!(matches!(resp, Some(SyncMsg::Error(e)) if e.code == "bad_request"));
+}
+
+/// Regression test for `I9`:
+/// Verifies hub manifest reassembly rejects:
+/// 1. Duplicate part index
+/// 2. Missing part / gap before `final_part`
+/// 3. `PROJECT_COMMIT` on an incomplete manifest (preserving previously committed entities!)
+/// 4. Out-of-range part index & over-part-count cap
+/// 5. Over-byte-cap cumulative manifest bytes
+#[test]
+fn i9_manifest_reassembly_rejects_duplicates_gaps_incomplete_commit_and_over_cap() {
+    use crate::ingest::{IngestLimits, serve_sync_stream_with_limits};
+    use crate::sync_wire::{
+        Hello, Manifest, ProjectCommit, SCRUB_VERSION, WireEntity, WireProjectSummary, read_msg,
+    };
+
+    let Some(t) = throwaway("i9manifest") else {
+        return;
+    };
+    let pg = &t.0;
+
+    // Seed a valid initial project `alpha` on `laptop-2` so we can prove an
+    // incomplete commit NEVER corrupts/deletes existing entities or advances `tree_digest`!
+    {
+        let (mut cli, mut srv) = UnixStream::pair().unwrap();
+        let cli_t = std::thread::spawn(move || {
+            write_msg(
+                &mut cli,
+                &SyncMsg::Hello(Hello {
+                    sync_id: "sync-i9-seed".into(),
+                    scrub_version: SCRUB_VERSION.into(),
+                    projects: vec![WireProjectSummary {
+                        name: "alpha".into(),
+                        tree_digest: "dig-good".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            let _ = read_msg(&mut cli).unwrap();
+            write_msg(
+                &mut cli,
+                &SyncMsg::Manifest(Manifest {
+                    sync_id: "sync-i9-seed".into(),
+                    project: "alpha".into(),
+                    tree_digest: "dig-good".into(),
+                    part: 0,
+                    final_part: true,
+                    entities: vec![WireEntity {
+                        id: "alpha:src/keep.rs".into(),
+                        corpus: "code".into(),
+                        kind: "file".into(),
+                        project: "alpha".into(),
+                        rel: "src/keep.rs".into(),
+                        name: "keep.rs".into(),
+                        content_key: "ck_keep".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            let _ = read_msg(&mut cli).unwrap();
+            write_msg(
+                &mut cli,
+                &SyncMsg::ProjectCommit(ProjectCommit {
+                    sync_id: "sync-i9-seed".into(),
+                    project: "alpha".into(),
+                    tree_digest: "dig-good".into(),
+                    is_final: true,
+                    prune_missing: false,
+                }),
+            )
+            .unwrap();
+            let _ = read_msg(&mut cli).unwrap();
+            let _ = cli.shutdown(std::net::Shutdown::Both);
+        });
+        serve_sync_stream(pg, "laptop-2", "hub", &mut srv, |_| {}).unwrap();
+        cli_t.join().unwrap();
+    }
+
+    type SendSteps = Box<dyn FnOnce(&mut UnixStream, &str) -> Option<SyncMsg> + Send>;
+    let run_bad_session =
+        |limits: IngestLimits, sync_id: &str, send_steps: SendSteps| -> Option<SyncMsg> {
+            let (mut cli, mut srv) = UnixStream::pair().unwrap();
+            let sid = sync_id.to_string();
+            let cli_t = std::thread::spawn(move || {
+                write_msg(
+                    &mut cli,
+                    &SyncMsg::Hello(Hello {
+                        sync_id: sid.clone(),
+                        scrub_version: SCRUB_VERSION.into(),
+                        projects: vec![WireProjectSummary {
+                            name: "alpha".into(),
+                            tree_digest: "dig-bad".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }),
+                )
+                .unwrap();
+                let Some(SyncMsg::HelloAck(ack)) = read_msg(&mut cli).unwrap() else {
+                    panic!("expected HelloAck");
+                };
+                assert!(ack.accepted);
+                let resp = send_steps(&mut cli, &sid);
+                let _ = cli.shutdown(std::net::Shutdown::Both);
+                resp
+            });
+            let srv_res =
+                serve_sync_stream_with_limits(pg, "laptop-2", "hub", limits, &mut srv, |_| {});
+            assert!(
+                srv_res.is_err(),
+                "server must reject malformed manifest ({sync_id})"
+            );
+            cli_t.join().unwrap()
+        };
+
+    // 1. Duplicate part 0.
+    let err1 = run_bad_session(
+        IngestLimits::default(),
+        "sync-i9-dup",
+        Box::new(|cli, sid| {
+            let p0 = Manifest {
+                sync_id: sid.into(),
+                project: "alpha".into(),
+                tree_digest: "dig-bad".into(),
+                part: 0,
+                final_part: false,
+                ..Default::default()
+            };
+            write_msg(cli, &SyncMsg::Manifest(p0.clone())).unwrap();
+            write_msg(cli, &SyncMsg::Manifest(p0)).unwrap();
+            read_msg(cli).unwrap()
+        }),
+    );
+    assert!(matches!(err1, Some(SyncMsg::Error(e)) if e.code == "bad_request"));
+
+    // 2. Missing part 1 before final_part = 2.
+    let err2 = run_bad_session(
+        IngestLimits::default(),
+        "sync-i9-gap",
+        Box::new(|cli, sid| {
+            write_msg(
+                cli,
+                &SyncMsg::Manifest(Manifest {
+                    sync_id: sid.into(),
+                    project: "alpha".into(),
+                    tree_digest: "dig-bad".into(),
+                    part: 0,
+                    final_part: false,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            write_msg(
+                cli,
+                &SyncMsg::Manifest(Manifest {
+                    sync_id: sid.into(),
+                    project: "alpha".into(),
+                    tree_digest: "dig-bad".into(),
+                    part: 2,
+                    final_part: true,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            read_msg(cli).unwrap()
+        }),
+    );
+    assert!(matches!(err2, Some(SyncMsg::Error(e)) if e.code == "bad_request"));
+
+    // 3. PROJECT_COMMIT sent when only part 0 (`final_part = false`) arrived.
+    let err3 = run_bad_session(
+        IngestLimits::default(),
+        "sync-i9-incomplete",
+        Box::new(|cli, sid| {
+            write_msg(
+                cli,
+                &SyncMsg::Manifest(Manifest {
+                    sync_id: sid.into(),
+                    project: "alpha".into(),
+                    tree_digest: "dig-bad".into(),
+                    part: 0,
+                    final_part: false,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            write_msg(
+                cli,
+                &SyncMsg::ProjectCommit(ProjectCommit {
+                    sync_id: sid.into(),
+                    project: "alpha".into(),
+                    tree_digest: "dig-bad".into(),
+                    is_final: true,
+                    prune_missing: false,
+                }),
+            )
+            .unwrap();
+            read_msg(cli).unwrap()
+        }),
+    );
+    assert!(matches!(err3, Some(SyncMsg::Error(e)) if e.code == "bad_request"));
+
+    // Confirm existing entity and `dig-good` survived the refused incomplete commit!
+    let kept: i64 = pg
+        .query(
+            "SELECT count(*) FROM entities WHERE id = 'laptop-2/alpha:src/keep.rs'",
+            &[],
+        )
+        .unwrap()[0]
+        .get(0);
+    assert_eq!(
+        kept, 1,
+        "incomplete commit must NOT delete existing entities"
+    );
+    let digest: String = pg
+        .query(
+            "SELECT tree_digest FROM projects WHERE name = 'laptop-2/alpha'",
+            &[],
+        )
+        .unwrap()[0]
+        .get(0);
+    assert_eq!(
+        digest, "dig-good",
+        "incomplete commit must NOT overwrite tree_digest"
+    );
+
+    // 4. Out-of-range part index (`part >= max_manifest_parts`).
+    let err4 = run_bad_session(
+        IngestLimits {
+            max_manifest_parts: 3,
+            max_manifest_bytes: 1 << 20,
+        },
+        "sync-i9-partcap",
+        Box::new(|cli, sid| {
+            for p in 0..4u32 {
+                write_msg(
+                    cli,
+                    &SyncMsg::Manifest(Manifest {
+                        sync_id: sid.into(),
+                        project: "alpha".into(),
+                        tree_digest: "dig-bad".into(),
+                        part: p,
+                        final_part: p == 3,
+                        ..Default::default()
+                    }),
+                )
+                .unwrap();
+            }
+            read_msg(cli).unwrap()
+        }),
+    );
+    assert!(
+        matches!(err4, Some(SyncMsg::Error(e)) if e.code == "bad_request" || e.code == "too_many")
+    );
+
+    // 5. Cumulative byte cap exceeded.
+    let err5 = run_bad_session(
+        IngestLimits {
+            max_manifest_parts: 64,
+            max_manifest_bytes: 400,
+        },
+        "sync-i9-bytecap",
+        Box::new(|cli, sid| {
+            let big_ent = WireEntity {
+                id: "alpha:src/big.rs".into(),
+                corpus: "code".into(),
+                kind: "file".into(),
+                project: "alpha".into(),
+                rel: "src/big.rs".into(),
+                seed: "X".repeat(600),
+                ..Default::default()
+            };
+            write_msg(
+                cli,
+                &SyncMsg::Manifest(Manifest {
+                    sync_id: sid.into(),
+                    project: "alpha".into(),
+                    tree_digest: "dig-bad".into(),
+                    part: 0,
+                    final_part: true,
+                    entities: vec![big_ent],
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            read_msg(cli).unwrap()
+        }),
+    );
+    assert!(matches!(err5, Some(SyncMsg::Error(e)) if e.code == "too_many"));
+}
+
+/// Regression test for `I10`:
+/// Two edges (`laptop-2` and `workstation`) push a file sharing the EXACT same
+/// git `content_key` but with DIFFERENT working-tree bytes (LF vs CRLF / smudge,
+/// different `sha256`). Verifies:
+/// 1. Neither edge overwrites the other's `blobs` row (`(origin_host, content_key)`).
+/// 2. Donor reuse does NOT cross-contaminate mismatched `sha256` (`donor_reused == 0`).
+/// 3. Both `chunks` and `pg::summ::candidates` preserve each host's exact bytes!
+#[test]
+fn i10_per_host_blobs_and_sha256_guarded_donor_reuse_under_autocrlf_mismatch() {
+    let Some(t) = throwaway("i10blobs") else {
+        return;
+    };
+    let pg = &t.0;
+
+    let lf_bytes = b"//! LF file.\npub fn unix_lf_marker_fn() -> u32 { 1 }\n";
+    let crlf_bytes = b"//! CRLF file.\r\npub fn win_crlf_marker_fn() -> u32 { 2 }\r\n";
+    assert_ne!(sha256_hex(lf_bytes), sha256_hex(crlf_bytes));
+
+    let edge1 = tempfile::tempdir().unwrap();
+    let e1_root = edge1.path().join("dev");
+    write_file(&e1_root, "shared/src/config.rs", lf_bytes);
+    let mut ix1 = Index::open(&edge1.path().join("index.db")).unwrap();
+    add_root(&ix1, &e1_root, "full").unwrap();
+    crawl(&mut ix1, &CrawlOptions::default()).unwrap();
+
+    let edge2 = tempfile::tempdir().unwrap();
+    let e2_root = edge2.path().join("dev");
+    write_file(&e2_root, "shared/src/config.rs", crlf_bytes);
+    let mut ix2 = Index::open(&edge2.path().join("index.db")).unwrap();
+    add_root(&ix2, &e2_root, "full").unwrap();
+    crawl(&mut ix2, &CrawlOptions::default()).unwrap();
+
+    // Force BOTH edges to share the exact same git `content_key` (simulating
+    // autocrlf/LFS/smudge where git blob SHA-1 is identical but working-tree bytes differ).
+    let shared_ck = "deadbeef0123456789abcdef0123456789abcdef";
+    ix1.conn
+        .execute(
+            "UPDATE entities SET content_key = ?1 WHERE id = 'shared:src/config.rs'",
+            rusqlite::params![shared_ck],
+        )
+        .unwrap();
+    ix2.conn
+        .execute(
+            "UPDATE entities SET content_key = ?1 WHERE id = 'shared:src/config.rs'",
+            rusqlite::params![shared_ck],
+        )
+        .unwrap();
+
+    let opts1 = PushOptions {
+        hub_host: "hub".into(),
+        bandwidth_cap_bps: 0,
+        run_crawl: false,
+        data_dir: edge1.path().to_path_buf(),
+        ..Default::default()
+    };
+    let opts2 = PushOptions {
+        hub_host: "hub".into(),
+        bandwidth_cap_bps: 0,
+        run_crawl: false,
+        data_dir: edge2.path().to_path_buf(),
+        ..Default::default()
+    };
+
+    let (p1, i1) = sync_pair(
+        pg,
+        "laptop-2",
+        &mut ix1,
+        &Config::default(),
+        &opts1,
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    assert_eq!(p1.blobs_sent, 1);
+    assert_eq!(i1.blobs_written, 1);
+
+    let (p2, i2) = sync_pair(
+        pg,
+        "workstation",
+        &mut ix2,
+        &Config::default(),
+        &opts2,
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    assert_eq!(
+        p2.blobs_sent, 1,
+        "mismatched sha256 on same content_key MUST send workstation's own blob"
+    );
+    assert_eq!(
+        i2.donor_reused, 0,
+        "mismatched sha256 MUST NOT reuse laptop-2's donor chunks!"
+    );
+
+    // Both per-host blobs coexist with their own distinct bytes & sha256.
+    let blob_rows: Vec<(String, Vec<u8>, String)> = pg
+        .query(
+            "SELECT origin_host, body, sha256 FROM blobs WHERE content_key = $1 ORDER BY origin_host",
+            &[&shared_ck],
+        )
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect();
+    assert_eq!(blob_rows.len(), 2);
+    assert_eq!(blob_rows[0].0, "laptop-2");
+    assert_eq!(blob_rows[0].1, lf_bytes);
+    assert_eq!(blob_rows[0].2, sha256_hex(lf_bytes));
+    assert_eq!(blob_rows[1].0, "workstation");
+    assert_eq!(blob_rows[1].1, crlf_bytes);
+    assert_eq!(blob_rows[1].2, sha256_hex(crlf_bytes));
+
+    // Chunks for each host match ONLY that host's bytes!
+    let c_lap: String = pg
+        .query(
+            "SELECT string_agg(text, '\n') FROM chunks WHERE entity_id = 'laptop-2/shared:src/config.rs'",
+            &[],
+        )
+        .unwrap()[0]
+        .get(0);
+    let c_ws: String = pg
+        .query(
+            "SELECT string_agg(text, '\n') FROM chunks WHERE entity_id = 'workstation/shared:src/config.rs'",
+            &[],
+        )
+        .unwrap()[0]
+        .get(0);
+    assert!(c_lap.contains("unix_lf_marker_fn") && !c_lap.contains("win_crlf_marker_fn"));
+    assert!(c_ws.contains("win_crlf_marker_fn") && !c_ws.contains("unix_lf_marker_fn"));
+
+    // `pg::summ::candidates` reads each host's own blob independently!
+    let cands = crate::pg::summ::candidates(pg, &crate::pg::summ::Options::default()).unwrap();
+    let lap_c = cands
+        .iter()
+        .find(|c| c.id == "laptop-2/shared:src/config.rs")
+        .unwrap();
+    let ws_c = cands
+        .iter()
+        .find(|c| c.id == "workstation/shared:src/config.rs")
+        .unwrap();
+    assert_eq!(
+        lap_c.remote_text.as_deref(),
+        Some(std::str::from_utf8(lf_bytes).unwrap())
+    );
+    assert_eq!(
+        ws_c.remote_text.as_deref(),
+        Some(std::str::from_utf8(crlf_bytes).unwrap())
+    );
+}
+
+/// Regression test for `I11` (+ `PushCheckpoint.completed_projects`):
+/// Proves:
+/// 1. Unchanged projects NEVER have their file bytes read, hashed, or chunked
+///    (proved by deleting the unchanged project's file on disk before push #2!).
+/// 2. Unchanged sessions are NOT re-parsed when cached in `SessionCache`
+///    (proved by deleting the unchanged session JSONL on disk before push #2!).
+/// 3. `PushCheckpoint.completed_projects` reconciles against hub state on resume.
+#[test]
+fn i11_lazy_want_loading_skips_unchanged_projects_and_caches_sessions() {
+    let Some(t) = throwaway("i11lazy") else {
+        return;
+    };
+    let pg = &t.0;
+
+    let edge = tempfile::tempdir().unwrap();
+    let root = edge.path().join("dev");
+    write_file(
+        &root,
+        "alpha/src/a.rs",
+        b"//! Unchanged alpha.\npub fn alpha_static() -> u32 { 1 }\n",
+    );
+    write_file(
+        &root,
+        "beta/src/b.rs",
+        b"//! Beta v1.\npub fn beta_v1() -> u32 { 1 }\n",
+    );
+    write_file(
+        &root,
+        "beta/src/keep.rs",
+        b"//! Beta unchanged file.\npub fn beta_keep() -> u32 { 9 }\n",
+    );
+
+    let sess_file = edge.path().join("cached-session.jsonl");
+    std::fs::write(
+        &sess_file,
+        "{\"type\":\"user\",\"timestamp\":\"2026-12-21T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Discuss alpha_static\"}}\n\
+         {\"type\":\"assistant\",\"timestamp\":\"2026-12-21T00:00:01Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"alpha_static is constant.\"}]}}\n",
+    )
+    .unwrap();
+    let sess_ref = SessionRef {
+        harness: "claude".into(),
+        session_id: "i11-sess-1".into(),
+        path: sess_file.to_string_lossy().into_owned(),
+        cwd: root.join("alpha").to_string_lossy().into_owned(),
+        title: "Alpha session".into(),
+        size: 256,
+        mtime: "2026-12-21T00:00:01Z".into(),
+        parent: String::new(),
+    };
+
+    let mut ix = Index::open(&edge.path().join("index.db")).unwrap();
+    add_root(&ix, &root, "full").unwrap();
+    crawl(&mut ix, &CrawlOptions::default()).unwrap();
+
+    let cp = edge.path().join("cp.json");
+    let opts = PushOptions {
+        hub_host: "hub".into(),
+        bandwidth_cap_bps: 0,
+        run_crawl: false,
+        checkpoint_path: Some(cp.clone()),
+        data_dir: edge.path().to_path_buf(),
+        sessions: vec![sess_ref],
+        ..Default::default()
+    };
+
+    // 1. Initial push: loads all 3 project files and parses the 1 session.
+    let (p1, _) = sync_pair(
+        pg,
+        "laptop-2",
+        &mut ix,
+        &Config::default(),
+        &opts,
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    assert_eq!(p1.projects_pushed, 2);
+    assert_eq!(p1.files_loaded, 3);
+    assert_eq!(p1.files_chunked, 3);
+    assert_eq!(p1.sessions_parsed, 1);
+
+    // 2. Edit ONLY `beta/src/b.rs` and crawl ONLY `beta`.
+    write_file(
+        &root,
+        "beta/src/b.rs",
+        b"//! Beta v2.\npub fn beta_v2_changed() -> u32 { 2 }\n",
+    );
+    crawl(
+        &mut ix,
+        &CrawlOptions {
+            project: Some("beta".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // Remove `alpha/src/a.rs` AND `cached-session.jsonl` from disk!
+    // If push #2 attempted to read unchanged project `alpha` or re-parse the cached
+    // session, it would fail or lose the session digest.
+    std::fs::remove_file(root.join("alpha/src/a.rs")).unwrap();
+    std::fs::remove_file(&sess_file).unwrap();
+
+    // Also test `PushCheckpoint.completed_projects` reconciliation (duplicate + moved `beta`).
+    PushCheckpoint {
+        hub_host: "hub".into(),
+        sync_id: "S_RECONCILE".into(),
+        completed_projects: vec!["alpha".into(), "beta".into(), "alpha".into()],
+    }
+    .save(&cp)
+    .unwrap();
+
+    let (p2, _) = sync_pair(
+        pg,
+        "laptop-2",
+        &mut ix,
+        &Config::default(),
+        &opts,
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    assert_eq!(p2.projects_unchanged, 1, "alpha skipped in 1 RTT");
+    assert_eq!(p2.projects_pushed, 1, "only beta pushed");
+    assert_eq!(
+        p2.files_loaded, 1,
+        "ONLY beta/src/b.rs (wanted in WANT) should be loaded — not alpha/src/a.rs or unchanged beta/src/keep.rs!"
+    );
+    assert_eq!(p2.files_chunked, 1, "ONLY beta/src/b.rs should be chunked!");
+    assert_eq!(
+        p2.sessions_parsed, 0,
+        "cached unchanged session MUST NOT be re-parsed from disk!"
+    );
+    assert!(!cp.exists(), "checkpoint cleared after commit");
+
+    // Verify cached session still intact on hub!
+    let sess_cnt: i64 = pg
+        .query(
+            "SELECT count(*) FROM entities WHERE id = 'session:laptop-2:claude:i11-sess-1'",
+            &[],
+        )
+        .unwrap()[0]
+        .get(0);
+    assert_eq!(sess_cnt, 1);
+}
+
+/// Regression test for `I12`:
+/// Updating or deleting a remote file garbage-collects its orphaned `blobs` row
+/// immediately on commit (without touching other hosts' blobs for the same
+/// `content_key`), and hub periodic tidy also GCs any orphaned `blobs` rows.
+#[test]
+fn i12_orphan_blobs_gc_on_remote_commit_and_hub_tidy() {
+    let Some(t) = throwaway("i12gc") else {
+        return;
+    };
+    let pg = &t.0;
+
+    let a_v1 = b"//! File A v1.\npub fn file_a_v1() {}\n";
+    let a_v2 = b"//! File A v2.\npub fn file_a_v2() {}\n";
+    let b_v1 = b"//! File B v1.\npub fn file_b_v1() {}\n";
+
+    // Edge 1 (`laptop-2`) has a.rs (v1) + b.rs.
+    let e1 = tempfile::tempdir().unwrap();
+    let e1_root = e1.path().join("dev");
+    write_file(&e1_root, "alpha/src/a.rs", a_v1);
+    write_file(&e1_root, "alpha/src/b.rs", b_v1);
+    let mut ix1 = Index::open(&e1.path().join("index.db")).unwrap();
+    add_root(&ix1, &e1_root, "full").unwrap();
+    crawl(&mut ix1, &CrawlOptions::default()).unwrap();
+
+    // Edge 2 (`workstation`) ALSO has a.rs (v1) so we verify `laptop-2`'s GC
+    // never removes `workstation`'s blob!
+    let e2 = tempfile::tempdir().unwrap();
+    let e2_root = e2.path().join("dev");
+    write_file(&e2_root, "alpha/src/a.rs", a_v1);
+    let mut ix2 = Index::open(&e2.path().join("index.db")).unwrap();
+    add_root(&ix2, &e2_root, "full").unwrap();
+    crawl(&mut ix2, &CrawlOptions::default()).unwrap();
+
+    let opts1 = PushOptions {
+        hub_host: "hub".into(),
+        bandwidth_cap_bps: 0,
+        run_crawl: false,
+        data_dir: e1.path().to_path_buf(),
+        ..Default::default()
+    };
+    let opts2 = PushOptions {
+        hub_host: "hub".into(),
+        bandwidth_cap_bps: 0,
+        run_crawl: false,
+        data_dir: e2.path().to_path_buf(),
+        ..Default::default()
+    };
+
+    sync_pair(
+        pg,
+        "laptop-2",
+        &mut ix1,
+        &Config::default(),
+        &opts1,
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    sync_pair(
+        pg,
+        "workstation",
+        &mut ix2,
+        &Config::default(),
+        &opts2,
+        Arc::new(Mutex::new(Vec::new())),
+    );
+
+    let ck_a1: String = pg
+        .query(
+            "SELECT content_key FROM entities WHERE id = 'laptop-2/alpha:src/a.rs'",
+            &[],
+        )
+        .unwrap()[0]
+        .get(0);
+    let ck_b1: String = pg
+        .query(
+            "SELECT content_key FROM entities WHERE id = 'laptop-2/alpha:src/b.rs'",
+            &[],
+        )
+        .unwrap()[0]
+        .get(0);
+
+    let blob_count_for = |host: &str| -> i64 {
+        pg.query(
+            "SELECT count(*) FROM blobs WHERE origin_host = $1",
+            &[&host],
+        )
+        .unwrap()[0]
+            .get(0)
+    };
+    assert_eq!(blob_count_for("laptop-2"), 2);
+    assert_eq!(blob_count_for("workstation"), 1);
+
+    // 1. Update `a.rs` to v2 on `laptop-2` -> `(laptop-2, ck_a1)` MUST be GC'd,
+    //    while `(workstation, ck_a1)` MUST remain!
+    write_file(&e1_root, "alpha/src/a.rs", a_v2);
+    crawl(&mut ix1, &CrawlOptions::default()).unwrap();
+    sync_pair(
+        pg,
+        "laptop-2",
+        &mut ix1,
+        &Config::default(),
+        &opts1,
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    assert_eq!(blob_count_for("laptop-2"), 2, "v2 + b.rs only (v1 GC'd)");
+    let old_lap_a1: i64 = pg
+        .query(
+            "SELECT count(*) FROM blobs WHERE origin_host = 'laptop-2' AND content_key = $1",
+            &[&ck_a1],
+        )
+        .unwrap()[0]
+        .get(0);
+    assert_eq!(old_lap_a1, 0, "updated file's old blob must be GC'd");
+    let ws_a1: i64 = pg
+        .query(
+            "SELECT count(*) FROM blobs WHERE origin_host = 'workstation' AND content_key = $1",
+            &[&ck_a1],
+        )
+        .unwrap()[0]
+        .get(0);
+    assert_eq!(ws_a1, 1, "workstation's blob must survive laptop-2's GC");
+
+    // 2. Delete `b.rs` on `laptop-2` -> `(laptop-2, ck_b1)` MUST be GC'd!
+    std::fs::remove_file(e1_root.join("alpha/src/b.rs")).unwrap();
+    crawl(&mut ix1, &CrawlOptions::default()).unwrap();
+    sync_pair(
+        pg,
+        "laptop-2",
+        &mut ix1,
+        &Config::default(),
+        &opts1,
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    assert_eq!(blob_count_for("laptop-2"), 1, "only a_v2 remains");
+    let old_b: i64 = pg
+        .query(
+            "SELECT count(*) FROM blobs WHERE origin_host = 'laptop-2' AND content_key = $1",
+            &[&ck_b1],
+        )
+        .unwrap()[0]
+        .get(0);
+    assert_eq!(old_b, 0, "deleted file's blob must be GC'd");
+
+    // 3. Hub periodic tidy GCs any lingering orphaned blob row while preserving live blobs.
+    pg.execute(
+        "INSERT INTO blobs (origin_host, content_key, body, sha256)
+         VALUES ('laptop-2', 'synthetic_orphan_ck', '\\xdeadbeef', '0000')",
+        &[],
+    )
+    .unwrap();
+    assert_eq!(blob_count_for("laptop-2"), 2);
+
+    let hub_dir = tempfile::tempdir().unwrap();
+    let hub_root = hub_dir.path().join("dev");
+    write_file(&hub_root, "hubproj/src/lib.rs", b"pub fn hub() {}\n");
+    let mut hub_ix = Index::open(&hub_dir.path().join("index.db")).unwrap();
+    add_root(&hub_ix, &hub_root, "full").unwrap();
+    crawl(&mut hub_ix, &CrawlOptions::default()).unwrap();
+    crate::pg::sync::sync_with(&hub_ix.conn, pg, false, Some(&[])).unwrap();
+
+    assert_eq!(
+        blob_count_for("laptop-2"),
+        1,
+        "hub tidy must GC synthetic orphan blob while keeping live remote blob"
+    );
+    assert_eq!(blob_count_for("workstation"), 1);
+}
+
+/// Regression test for `M8`:
+/// 1. Rejects `work:`/`concept:`/`friction:` in remote `aliases` & `dangling`.
+/// 2. Refuses self-ingest when `verified_caller == hub_host` (case-insensitive).
+/// 3. Refuses unsupported/older `scrub_version` and secret-named files on hub ingest.
+/// 4. Fails closed on `check_ignored_batch` / broken git repo in `push.rs`.
+/// 5. Prunes remote memory & session rows when edge disables them.
+#[test]
+fn m8_ingest_guards_fail_closed_gitignore_and_side_disable_prune() {
+    use crate::sync_wire::{
+        Hello, Manifest, ManifestFile, SCRUB_VERSION, WireAlias, WireChunkEntry, WireDangling,
+        WireProjectSummary, read_msg,
+    };
+
+    // --- M8.4: Fail-closed on `check_ignored_batch` / broken git repo (pure test) ---
+    {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("dev");
+        let repo = root.join("broken-git");
+        init_git_repo(&repo, "main");
+        write_file(&repo, "src/lib.rs", b"pub fn ok() {}\n");
+        write_file(&repo, ".gitignore", b"secret.txt\n");
+        run_git(&repo, &["add", "-A"]);
+        run_git(&repo, &["commit", "-m", "init"]);
+
+        let mut ix = Index::open(&t.path().join("index.db")).unwrap();
+        add_root(&ix, &root, "full").unwrap();
+        crawl(&mut ix, &CrawlOptions::default()).unwrap();
+        let proj = list_projects(&ix.conn).unwrap().pop().unwrap();
+        assert!(proj.is_git);
+
+        // Corrupt `.git/HEAD` and `.git/config` so `git check-ignore` / `GitSource::open` fails!
+        std::fs::write(repo.join(".git/HEAD"), b"not-a-valid-ref\n").unwrap();
+        std::fs::write(repo.join(".git/config"), b"[broken\n").unwrap();
+        let err = prepare_project(&ix.conn, &proj, &Config::default(), "sync-failclosed");
+        assert!(
+            err.is_err(),
+            "M8 VIOLATION: push must fail closed when git check-ignore/open fails!"
+        );
+    }
+
+    let Some(t) = throwaway("m8guards") else {
+        return;
+    };
+    let pg = &t.0;
+
+    // --- M8.2: Refuse `verified_caller == hub_host` (exact & case-insensitive) ---
+    for caller in ["hub", "HUB"] {
+        let (mut cli, mut srv) = UnixStream::pair().unwrap();
+        let cli_t = std::thread::spawn(move || {
+            let resp = read_msg(&mut cli).unwrap();
+            let _ = cli.shutdown(std::net::Shutdown::Both);
+            resp
+        });
+        assert!(
+            serve_sync_stream(pg, caller, "hub", &mut srv, |_| {}).is_err(),
+            "self-ingest from {caller} must be refused"
+        );
+        let resp = cli_t.join().unwrap();
+        assert!(matches!(resp, Some(SyncMsg::Error(e)) if e.code == "refused"));
+    }
+
+    // --- M8.3a: Refuse older / empty `scrub_version` ---
+    for bad_ver in ["", "edge-scrub-v0", "unknown-v99"] {
+        let (mut cli, mut srv) = UnixStream::pair().unwrap();
+        let ver = bad_ver.to_string();
+        let cli_t = std::thread::spawn(move || {
+            write_msg(
+                &mut cli,
+                &SyncMsg::Hello(Hello {
+                    sync_id: "sync-bad-ver".into(),
+                    scrub_version: ver,
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            let resp = read_msg(&mut cli).unwrap();
+            let _ = cli.shutdown(std::net::Shutdown::Both);
+            resp
+        });
+        assert!(
+            serve_sync_stream(pg, "laptop-2", "hub", &mut srv, |_| {}).is_err(),
+            "unsupported scrub_version {bad_ver:?} must be refused"
+        );
+        let resp = cli_t.join().unwrap();
+        assert!(matches!(resp, Some(SyncMsg::Error(e)) if e.code == "refused"));
+    }
+
+    // --- M8.3b: Refuse secret-named files on hub ingest (Manifest & BlobBatch) ---
+    for (rel, eid) in [
+        (".env", "alpha:.env"),
+        ("certs/server.pem", "alpha:certs/server.pem"),
+        ("keys/id_ed25519", "alpha:keys/id_ed25519"),
+    ] {
+        let (mut cli, mut srv) = UnixStream::pair().unwrap();
+        let rel_s = rel.to_string();
+        let eid_s = eid.to_string();
+        let cli_t = std::thread::spawn(move || {
+            write_msg(
+                &mut cli,
+                &SyncMsg::Hello(Hello {
+                    sync_id: "sync-secret-manifest".into(),
+                    scrub_version: SCRUB_VERSION.into(),
+                    projects: vec![WireProjectSummary {
+                        name: "alpha".into(),
+                        tree_digest: "d1".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            let _ = read_msg(&mut cli).unwrap();
+            write_msg(
+                &mut cli,
+                &SyncMsg::Manifest(Manifest {
+                    sync_id: "sync-secret-manifest".into(),
+                    project: "alpha".into(),
+                    tree_digest: "d1".into(),
+                    part: 0,
+                    final_part: true,
+                    files: vec![ManifestFile {
+                        rel: rel_s,
+                        entity_id: eid_s,
+                        content_key: "ck_sec".into(),
+                        size: 32,
+                        has_blob: true,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            let resp = read_msg(&mut cli).unwrap();
+            let _ = cli.shutdown(std::net::Shutdown::Both);
+            resp
+        });
+        assert!(
+            serve_sync_stream(pg, "laptop-2", "hub", &mut srv, |_| {}).is_err(),
+            "secret file {rel} in manifest must be refused"
+        );
+        let resp = cli_t.join().unwrap();
+        assert!(matches!(resp, Some(SyncMsg::Error(e)) if e.code == "refused"));
+    }
+    let secret_batch = BlobBatch::pack(
+        "sync-secret-chunk",
+        "alpha",
+        0,
+        &[crate::sync_wire::BatchItem::Chunks(WireChunkEntry {
+            entity_id: "alpha:.env.local".into(),
+            content_key: "ck1".into(),
+            chunk_key: "ck1|v1".into(),
+            corpus: "code".into(),
+            chunks: Vec::new(),
+            part: 0,
+            total_parts: 1,
+        })],
+        Codec::Raw,
+    )
+    .unwrap();
+    let mut sk = HashSet::new();
+    assert!(
+        crate::ingest::stage_batch(pg, "laptop-2", &secret_batch, &mut sk).is_err(),
+        "stage_batch must refuse secret-named file chunks"
+    );
+
+    // --- M8.1: Reject `work:`/`concept:`/`friction:` in remote `aliases` & `dangling` ---
+    for prefix in ["work:hub-t1", "concept:auth", "friction:hub-f1"] {
+        // Alias rejection
+        let (mut cli, mut srv) = UnixStream::pair().unwrap();
+        let bad_id = prefix.to_string();
+        let cli_t = std::thread::spawn(move || {
+            write_msg(
+                &mut cli,
+                &SyncMsg::Hello(Hello {
+                    sync_id: "sync-bad-alias".into(),
+                    scrub_version: SCRUB_VERSION.into(),
+                    projects: vec![WireProjectSummary {
+                        name: "alpha".into(),
+                        tree_digest: "d1".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            let _ = read_msg(&mut cli).unwrap();
+            write_msg(
+                &mut cli,
+                &SyncMsg::Manifest(Manifest {
+                    sync_id: "sync-bad-alias".into(),
+                    project: "alpha".into(),
+                    tree_digest: "d1".into(),
+                    part: 0,
+                    final_part: true,
+                    aliases: vec![WireAlias {
+                        old_id: bad_id,
+                        new_id: "alpha:src/lib.rs".into(),
+                    }],
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            let resp = read_msg(&mut cli).unwrap();
+            let _ = cli.shutdown(std::net::Shutdown::Both);
+            resp
+        });
+        assert!(serve_sync_stream(pg, "laptop-2", "hub", &mut srv, |_| {}).is_err());
+        let resp = cli_t.join().unwrap();
+        assert!(matches!(resp, Some(SyncMsg::Error(e)) if e.code == "refused"));
+
+        // Dangling rejection
+        let (mut cli, mut srv) = UnixStream::pair().unwrap();
+        let bad_id = prefix.to_string();
+        let cli_t = std::thread::spawn(move || {
+            write_msg(
+                &mut cli,
+                &SyncMsg::Hello(Hello {
+                    sync_id: "sync-bad-dangling".into(),
+                    scrub_version: SCRUB_VERSION.into(),
+                    projects: vec![WireProjectSummary {
+                        name: "alpha".into(),
+                        tree_digest: "d1".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            let _ = read_msg(&mut cli).unwrap();
+            write_msg(
+                &mut cli,
+                &SyncMsg::Manifest(Manifest {
+                    sync_id: "sync-bad-dangling".into(),
+                    project: "alpha".into(),
+                    tree_digest: "d1".into(),
+                    part: 0,
+                    final_part: true,
+                    dangling: vec![WireDangling {
+                        doc: bad_id,
+                        reference: "foo.rs".into(),
+                        line: 1,
+                    }],
+                    ..Default::default()
+                }),
+            )
+            .unwrap();
+            let resp = read_msg(&mut cli).unwrap();
+            let _ = cli.shutdown(std::net::Shutdown::Both);
+            resp
+        });
+        assert!(serve_sync_stream(pg, "laptop-2", "hub", &mut srv, |_| {}).is_err());
+        let resp = cli_t.join().unwrap();
+        assert!(matches!(resp, Some(SyncMsg::Error(e)) if e.code == "refused"));
+    }
+
+    // --- M8.5: Prune remote side rows when edge disables memory or sessions ---
+    let edge = tempfile::tempdir().unwrap();
+    let root = edge.path().join("dev");
+    write_file(&root, "alpha/src/lib.rs", b"pub fn alpha_m8() {}\n");
+    let mem_dir = edge.path().join("mem");
+    write_file(
+        &mem_dir,
+        "edge-note.md",
+        b"# Edge Note\n\nEdge memory content.\n",
+    );
+    let sess_file = edge.path().join("edge-sess.jsonl");
+    std::fs::write(
+        &sess_file,
+        "{\"type\":\"user\",\"timestamp\":\"2026-12-21T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Hello M8\"}}\n\
+         {\"type\":\"assistant\",\"timestamp\":\"2026-12-21T00:00:01Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"World M8.\"}]}}\n",
+    )
+    .unwrap();
+    let sess_ref = SessionRef {
+        harness: "claude".into(),
+        session_id: "m8-sess-1".into(),
+        path: sess_file.to_string_lossy().into_owned(),
+        cwd: root.join("alpha").to_string_lossy().into_owned(),
+        title: "M8 session".into(),
+        size: 256,
+        mtime: "2026-12-21T00:00:01Z".into(),
+        parent: String::new(),
+    };
+    let mut ix = Index::open(&edge.path().join("index.db")).unwrap();
+    add_root(&ix, &root, "full").unwrap();
+    crawl(&mut ix, &CrawlOptions::default()).unwrap();
+
+    let opts = PushOptions {
+        hub_host: "hub".into(),
+        bandwidth_cap_bps: 0,
+        run_crawl: false,
+        checkpoint_path: Some(edge.path().join("cp.json")),
+        data_dir: edge.path().to_path_buf(),
+        memory_dirs: vec![mem_dir],
+        sessions: vec![sess_ref],
+        ..Default::default()
+    };
+    let side_counts = || -> (i64, i64) {
+        let m: i64 = pg
+            .query(
+                "SELECT count(*) FROM entities WHERE origin_host = 'laptop-2' AND corpus = 'memory'",
+                &[],
+            )
+            .unwrap()[0]
+            .get(0);
+        let s: i64 = pg
+            .query(
+                "SELECT count(*) FROM entities WHERE origin_host = 'laptop-2' AND corpus = 'session'",
+                &[],
+            )
+            .unwrap()[0]
+            .get(0);
+        (m, s)
+    };
+
+    // Push 1: both memory and sessions enabled.
+    let cfg_both = Config::default();
+    sync_pair(
+        pg,
+        "laptop-2",
+        &mut ix,
+        &cfg_both,
+        &opts,
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    assert_eq!(side_counts(), (1, 1));
+
+    // Push 2: disable memory (`include_memory = false`), keep sessions enabled ->
+    // memory rows pruned (`0`), session stays intact (`1`)!
+    let mut cfg_no_mem = Config::default();
+    cfg_no_mem.sync.include_memory = false;
+    sync_pair(
+        pg,
+        "laptop-2",
+        &mut ix,
+        &cfg_no_mem,
+        &opts,
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    assert_eq!(
+        side_counts(),
+        (0, 1),
+        "disabling memory must prune remote memory rows"
+    );
+
+    // Push 3: disable sessions too (`include_sessions = false`) with zero project changes ->
+    // session rows pruned (`0`)!
+    let mut cfg_neither = cfg_no_mem.clone();
+    cfg_neither.sync.include_sessions = false;
+    sync_pair(
+        pg,
+        "laptop-2",
+        &mut ix,
+        &cfg_neither,
+        &opts,
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    assert_eq!(
+        side_counts(),
+        (0, 0),
+        "disabling sessions must prune remote session rows even when projects are unchanged"
+    );
+
+    // Push 4: subsequent push with both disabled short-circuits cleanly in 1 RTT (0 commits!).
+    let (_, i4) = sync_pair(
+        pg,
+        "laptop-2",
+        &mut ix,
+        &cfg_neither,
+        &opts,
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    assert_eq!(
+        i4.projects_committed, 0,
+        "1-RTT short-circuit after side prune"
     );
 }

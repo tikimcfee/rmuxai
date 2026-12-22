@@ -1205,7 +1205,7 @@ fn sync_inner(
         if all_hosts {
             tx.batch_execute(
                 "CREATE TEMP TABLE keep_vec ON COMMIT DROP AS
-                     SELECT id, vec_key, card_vec FROM entities WHERE card_vec IS NOT NULL;
+                     SELECT id, vec_key, card_vec FROM entities WHERE origin_host = '' AND card_vec IS NOT NULL;
                  TRUNCATE entities, chunks, labels, edges, aliases, dangling, projects, roots, embed_queue, blobs, sync_state, ingest_stage;
                  DELETE FROM meta;",
             )?;
@@ -1218,10 +1218,12 @@ fn sync_inner(
                 .map(|r| r.get(0))
                 .collect();
             for t in vec_tables {
-                tx.batch_execute(&format!("TRUNCATE {t}"))?;
+                // Drop remote hosts' vectors while preserving unchanged hub-local vectors (`I7`).
+                tx.execute(&format!("DELETE FROM {t} WHERE origin_host <> ''"), &[])?;
             }
         } else {
-            // B4 safeguard: hub-local rebuild MUST preserve remote-origin rows (`origin_host <> ''`).
+            // B4 safeguard: hub-local rebuild MUST preserve remote-origin rows (`origin_host <> ''`),
+            // and I7: keep `vec_*` tables intact so unchanged hub-local vectors survive rebuild.
             tx.batch_execute(
                 "CREATE TEMP TABLE keep_vec ON COMMIT DROP AS
                      SELECT id, vec_key, card_vec FROM entities WHERE origin_host = '' AND card_vec IS NOT NULL;
@@ -1233,19 +1235,8 @@ fn sync_inner(
                  DELETE FROM dangling WHERE origin_host = '';
                  DELETE FROM projects WHERE origin_host = '';
                  DELETE FROM roots WHERE origin_host = '';
-                 DELETE FROM meta;",
+                 DELETE FROM meta WHERE NOT starts_with(key, 'sync:');",
             )?;
-            let vec_tables: Vec<String> = tx
-                .query(
-                    "SELECT tablename FROM pg_tables WHERE schemaname = $1 AND tablename LIKE 'vec\\_%'",
-                    &[&pg.schema],
-                )?
-                .into_iter()
-                .map(|r| r.get(0))
-                .collect();
-            for t in vec_tables {
-                tx.execute(&format!("DELETE FROM {t} WHERE origin_host = ''"), &[])?;
-            }
         }
     }
     if !mine.is_empty() && (rebuild || mine != theirs) {
@@ -1415,6 +1406,12 @@ fn sync_inner(
         )?;
     }
     phase(&mut rep, "edges and tables");
+
+    // Full hub tidy: garbage-collect any orphaned `blobs` rows no longer referenced
+    // by any file entity of the same `origin_host` (`I12`).
+    if scope.is_none() && !(rebuild && all_hosts) {
+        gc_orphan_blobs(&mut tx, None)?;
+    }
 
     if rebuild {
         // Vectors whose card text is unchanged come back.
@@ -1592,6 +1589,39 @@ pub fn sync_side_ids(
     Ok(rep)
 }
 
+/// Deletes `blobs` rows no longer referenced by any file entity of the same
+/// `origin_host` (scoped to `Some(host)` after remote commit, or fleet-wide
+/// `None` during hub periodic tidy, `I12`).
+pub(crate) fn gc_orphan_blobs(
+    tx: &mut postgres::Transaction,
+    origin_host: Option<&str>,
+) -> Result<usize> {
+    let n = match origin_host {
+        Some(host) => tx.execute(
+            "DELETE FROM blobs b
+             WHERE b.origin_host = $1
+               AND NOT EXISTS (
+                   SELECT 1 FROM entities e
+                   WHERE e.origin_host = b.origin_host
+                     AND e.content_key = b.content_key
+                     AND e.kind = 'file'
+               )",
+            &[&host],
+        )?,
+        None => tx.execute(
+            "DELETE FROM blobs b
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM entities e
+                 WHERE e.origin_host = b.origin_host
+                   AND e.content_key = b.content_key
+                   AND e.kind = 'file'
+             )",
+            &[],
+        )?,
+    };
+    Ok(n as usize)
+}
+
 /// Removes these entities and what hangs on them (labels, the embed queue,
 /// other models' vectors; chunks go with the row).
 pub(crate) fn delete_entities(
@@ -1662,6 +1692,7 @@ fn upsert_entities(
             "WITH up AS (
                  INSERT INTO entities ({STAGE_COLS}) SELECT {STAGE_COLS} FROM stage_entities
                  ON CONFLICT (id) DO UPDATE SET {sets}, updated_at = now()
+                 WHERE entities.origin_host = ''
                  RETURNING new.id AS id, new.embed AS embed, (old.id IS NULL) AS fresh,
                            old.text_key AS old_tk, new.text_key AS new_tk,
                            coalesce(old.chunk_key, '') AS old_ck, new.chunk_key AS new_ck, new.rel AS rel,

@@ -146,7 +146,10 @@ struct Keep<'a> {
     /// [embedder].endpoint names one, else (or when it doesn't answer) the
     /// CPU.
     #[cfg(feature = "embed")]
-    models: Vec<(agent_index::pg::vecs::Live, agent_index::embed_models::Shared)>,
+    models: Vec<(
+        agent_index::pg::vecs::Live,
+        agent_index::embed_models::Shared,
+    )>,
     /// Cards and windows a flush left for the embedder's server
     /// ([watch].cpu_texts).
     #[cfg(feature = "embed")]
@@ -376,7 +379,10 @@ fn run_watch(ctx: &Ctx, a: &WatchArgs) -> anyhow::Result<()> {
     if a.status {
         // A watcher that just started may not have read its socket yet (or
         // be busy): asked again a few times before saying so.
-        let req = watch::Request { status: true, ..Default::default() };
+        let req = watch::Request {
+            status: true,
+            ..Default::default()
+        };
         let mut tries = 0;
         let st = loop {
             match watch::ask(&socket, &req, std::time::Duration::from_secs(5)) {
@@ -390,7 +396,7 @@ fn run_watch(ctx: &Ctx, a: &WatchArgs) -> anyhow::Result<()> {
                         "the index watcher at {} didn't answer its status in {} tries",
                         socket.display(),
                         tries + 1
-                    )))
+                    )));
                 }
             }
         };
@@ -477,7 +483,11 @@ fn run_watch(ctx: &Ctx, a: &WatchArgs) -> anyhow::Result<()> {
             vecs::live(&cfg)?
                 .into_iter()
                 .map(|l| {
-                    let workers = if small_models { cfg.watch.embed_workers } else { 1 };
+                    let workers = if small_models {
+                        cfg.watch.embed_workers
+                    } else {
+                        1
+                    };
                     let e = embed_models::load_model(&cfg.embedder, &l.model.name, workers)?;
                     Ok((l, e))
                 })
@@ -542,6 +552,7 @@ fn run_watch(ctx: &Ctx, a: &WatchArgs) -> anyhow::Result<()> {
         schema.clone(),
         cfg.clone(),
         socket.clone(),
+        ctx.cfg().host.clone(),
     );
 
     watch::run_with_feed(&mut keep, &cfg.watch, &socket, feed, |line| {
@@ -571,6 +582,12 @@ impl Drop for IndexSyncListenerGuard {
     }
 }
 
+/// Maximum concurrent `index.sync/v1` ingest worker threads handled by
+/// `agent index watch` (`M8`). Bounded so one stalled peer cannot block others
+/// while preventing unbounded thread/connection growth.
+#[cfg(target_os = "linux")]
+pub(crate) const MAX_CONCURRENT_INGEST: usize = 8;
+
 /// Starts the watcher-owned `index.sync/v1` listener on `<bus_dir>/data.sock`.
 #[cfg(target_os = "linux")]
 pub(crate) fn start_index_sync_listener(
@@ -579,10 +596,19 @@ pub(crate) fn start_index_sync_listener(
     pg_schema: String,
     cfg: agent_index::config::Config,
     watch_socket: PathBuf,
+    hub_host: String,
 ) -> Option<IndexSyncListenerGuard> {
     let (stop_rd, stop_wr) = std::os::unix::net::UnixStream::pair().ok()?;
     let handle = std::thread::spawn(move || {
-        run_index_sync_listener_loop(&bus_dir, &pg_url, &pg_schema, &cfg, &watch_socket, &stop_rd);
+        run_index_sync_listener_loop(
+            &bus_dir,
+            &pg_url,
+            &pg_schema,
+            &cfg,
+            &watch_socket,
+            &hub_host,
+            &stop_rd,
+        );
     });
     Some(IndexSyncListenerGuard {
         stop_wr: Some(stop_wr),
@@ -598,12 +624,24 @@ pub(crate) fn run_index_sync_listener_loop(
     pg_schema: &str,
     cfg: &agent_index::config::Config,
     watch_socket: &Path,
+    hub_host: &str,
     stop_rd: &std::os::unix::net::UnixStream,
 ) {
     use std::io::{Read as _, Write as _};
     use std::os::fd::AsRawFd as _;
     use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
+
+    struct IngestSlotGuard(Arc<AtomicUsize>);
+    impl Drop for IngestSlotGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    let active_ingest = Arc::new(AtomicUsize::new(0));
 
     let data_sock = agent_bus::dp::data_socket_path(bus_dir);
     let stop_fd = stop_rd.as_raw_fd();
@@ -686,8 +724,7 @@ pub(crate) fn run_index_sync_listener_loop(
                     // SAFETY: valid 1-element pollfd.
                     let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
                     if rc < 0
-                        && std::io::Error::last_os_error().kind()
-                            == std::io::ErrorKind::Interrupted
+                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
                     {
                         continue;
                     }
@@ -796,10 +833,11 @@ pub(crate) fn run_index_sync_listener_loop(
             if (sock_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) == 0 {
                 continue;
             }
-            let (n, mut ch_fd) = match agent_bus::dp::recv_one_fd_blocking(&listen_sock, &mut notice_buf) {
-                Ok(pair) => pair,
-                Err(_) => break,
-            };
+            let (n, mut ch_fd) =
+                match agent_bus::dp::recv_one_fd_blocking(&listen_sock, &mut notice_buf) {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
             let notice_line = &notice_buf[..n];
             let notice_trimmed = notice_line
                 .iter()
@@ -811,50 +849,88 @@ pub(crate) fn run_index_sync_listener_loop(
             else {
                 continue;
             };
-            let _ = ch_fd.set_read_timeout(Some(Duration::from_secs(60)));
-            let _ = ch_fd.set_write_timeout(Some(Duration::from_secs(60)));
-            match Pg::connect_with(pg_url, pg_schema, cfg.clone()) {
-                Ok(pg) => {
-                    let res = agent_index::ingest::serve_sync_stream(
-                        &pg,
-                        &notice.caller,
-                        &mut ch_fd,
-                        |_proj| {
-                            let req = agent_index::watch::Request {
-                                embed_catchup: true,
-                                ..Default::default()
-                            };
-                            let _ = agent_index::watch::ask(
-                                watch_socket,
-                                &req,
-                                Duration::from_millis(500),
+            let acquired = active_ingest.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
+                (c < MAX_CONCURRENT_INGEST).then_some(c + 1)
+            });
+            if acquired.is_err() {
+                let _ = ch_fd.set_write_timeout(Some(Duration::from_secs(2)));
+                let _ = agent_index::sync_wire::write_msg(
+                    &mut ch_fd,
+                    &agent_index::sync_wire::SyncMsg::Error(agent_index::sync_wire::SyncError {
+                        code: "too_many".into(),
+                        message: "hub index ingest concurrency limit reached; retry shortly".into(),
+                    }),
+                );
+                eprintln!(
+                    "{} index.sync/v1 from {} refused: max concurrent ingest ({MAX_CONCURRENT_INGEST}) reached",
+                    jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.3f"),
+                    notice.caller
+                );
+                continue;
+            }
+            let slot_guard = IngestSlotGuard(Arc::clone(&active_ingest));
+            let pg_url = pg_url.to_string();
+            let pg_schema = pg_schema.to_string();
+            let cfg = cfg.clone();
+            let watch_socket = watch_socket.to_path_buf();
+            let hub_host = hub_host.to_string();
+            let caller = notice.caller;
+            let spawn_res = std::thread::Builder::new()
+                .name(format!("index-ingest-{caller}"))
+                .spawn(move || {
+                    let _slot = slot_guard;
+                    let _ = ch_fd.set_read_timeout(Some(Duration::from_secs(60)));
+                    let _ = ch_fd.set_write_timeout(Some(Duration::from_secs(60)));
+                    match Pg::connect_with(&pg_url, &pg_schema, cfg) {
+                        Ok(pg) => {
+                            let res = agent_index::ingest::serve_sync_stream(
+                                &pg,
+                                &caller,
+                                &hub_host,
+                                &mut ch_fd,
+                                |_proj| {
+                                    let req = agent_index::watch::Request {
+                                        embed_catchup: true,
+                                        ..Default::default()
+                                    };
+                                    let _ = agent_index::watch::ask(
+                                        &watch_socket,
+                                        &req,
+                                        Duration::from_millis(500),
+                                    );
+                                },
                             );
-                        },
-                    );
-                    match res {
-                        Ok(sum) => eprintln!(
-                            "{} index.sync/v1 from {}: {} projects committed ({} unchanged), {} entities written, {} deleted, {} chunks, {} blobs, {} donor-reused",
-                            jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.3f"),
-                            sum.origin_host,
-                            sum.projects_committed,
-                            sum.unchanged_projects,
-                            sum.entities_written,
-                            sum.entities_deleted,
-                            sum.chunks_written,
-                            sum.blobs_written,
-                            sum.donor_reused
-                        ),
+                            match res {
+                                Ok(sum) => eprintln!(
+                                    "{} index.sync/v1 from {}: {} projects committed ({} unchanged), {} entities written, {} deleted, {} chunks, {} blobs, {} donor-reused",
+                                    jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.3f"),
+                                    sum.origin_host,
+                                    sum.projects_committed,
+                                    sum.unchanged_projects,
+                                    sum.entities_written,
+                                    sum.entities_deleted,
+                                    sum.chunks_written,
+                                    sum.blobs_written,
+                                    sum.donor_reused
+                                ),
+                                Err(e) => eprintln!(
+                                    "{} index.sync/v1 from {} failed: {e:#}",
+                                    jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.3f"),
+                                    caller
+                                ),
+                            }
+                        }
                         Err(e) => eprintln!(
-                            "{} index.sync/v1 from {} failed: {e:#}",
-                            jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.3f"),
-                            notice.caller
+                            "{} index.sync/v1 postgres connect failed: {e:#}",
+                            jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.3f")
                         ),
                     }
-                }
-                Err(e) => eprintln!(
-                    "{} index.sync/v1 postgres connect failed: {e:#}",
+                });
+            if let Err(e) = spawn_res {
+                eprintln!(
+                    "{} index.sync/v1 thread spawn failed: {e:#}",
                     jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.3f")
-                ),
+                );
             }
         }
     }
@@ -989,7 +1065,10 @@ pub struct UsageArgs {
         help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)"
     )]
     pub config: String,
-    #[arg(long = "all", help = "Count the eval's own searches too (agent eval; left out by default)")]
+    #[arg(
+        long = "all",
+        help = "Count the eval's own searches too (agent eval; left out by default)"
+    )]
     pub all: bool,
     #[arg(long = "json", help = "Print the counts as JSON")]
     pub json: bool,
@@ -1012,7 +1091,8 @@ fn run_usage(ctx: &Ctx, a: &UsageArgs) -> anyhow::Result<()> {
     let u = agent_index::qlog::usage(&path, since.as_deref(), a.all)
         .map_err(|e| anyhow::anyhow!("reading the query log {}: {e}", path.display()))?;
     if a.json {
-        return ctx.print_json(&serde_json::json!({"log": path, "enabled": cfg.log.enabled, "usage": u}));
+        return ctx
+            .print_json(&serde_json::json!({"log": path, "enabled": cfg.log.enabled, "usage": u}));
     }
     let mut o = String::new();
     let counts = |m: &std::collections::BTreeMap<String, usize>| {
@@ -1147,7 +1227,10 @@ pub struct MissesArgs {
         help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)"
     )]
     pub config: String,
-    #[arg(long = "all", help = "List the eval's own searches too (agent eval; left out by default)")]
+    #[arg(
+        long = "all",
+        help = "List the eval's own searches too (agent eval; left out by default)"
+    )]
     pub all: bool,
     #[arg(long = "json", help = "Print the misses as JSON")]
     pub json: bool,
@@ -1280,7 +1363,11 @@ fn run_gaps(ctx: &Ctx, a: &GapsArgs) -> anyhow::Result<()> {
         let _ = writeln!(o, "No gaps logged in {}.", path.display());
         return ctx.write_out(&o);
     }
-    let _ = writeln!(o, "{} text searches named files the index's answer missed:", gaps.len());
+    let _ = writeln!(
+        o,
+        "{} text searches named files the index's answer missed:",
+        gaps.len()
+    );
     let clean = |s: &str| -> String {
         s.chars()
             .map(|c| if c.is_control() { ' ' } else { c })
@@ -1296,7 +1383,11 @@ fn run_gaps(ctx: &Ctx, a: &GapsArgs) -> anyhow::Result<()> {
     for e in &gaps {
         let Some(p) = &e.probe else { continue };
         let who = e.agent.clone().unwrap_or_else(|| "(someone)".into());
-        let who = if e.subagent.is_empty() { who } else { format!("{who} ({})", e.subagent) };
+        let who = if e.subagent.is_empty() {
+            who
+        } else {
+            format!("{who} ({})", e.subagent)
+        };
         let _ = writeln!(
             o,
             "  {}  {}  {} {:?} → \"{}\"",
@@ -1307,7 +1398,12 @@ fn run_gaps(ctx: &Ctx, a: &GapsArgs) -> anyhow::Result<()> {
             clean(&e.query)
         );
         let found: Vec<String> = p.found_sample.iter().take(3).map(|f| short(f)).collect();
-        let _ = writeln!(o, "      search found {}: {}", p.found, clean(&found.join(", ")));
+        let _ = writeln!(
+            o,
+            "      search found {}: {}",
+            p.found,
+            clean(&found.join(", "))
+        );
         let ranked: Vec<String> = e.top.iter().take(3).map(|f| short(f)).collect();
         if !ranked.is_empty() {
             let _ = writeln!(o, "      index ranked: {}", clean(&ranked.join(", ")));
@@ -1635,8 +1731,15 @@ fn work_item_from_wire(item: agent_bus::TaskItem) -> agent_index::pg::side::Work
             })
             .collect(),
         state: item.state.as_str().to_string(),
-        outcome: item.outcome.map(|o| o.as_str().to_string()).unwrap_or_default(),
-        created_at: agent_store::Time::from_timestamp_offset(item.created_at.timestamp(), item.created_at.offset()).to_string(),
+        outcome: item
+            .outcome
+            .map(|o| o.as_str().to_string())
+            .unwrap_or_default(),
+        created_at: agent_store::Time::from_timestamp_offset(
+            item.created_at.timestamp(),
+            item.created_at.offset(),
+        )
+        .to_string(),
         id: item.id,
         kind,
         source: item.source,
@@ -1720,7 +1823,9 @@ pub(crate) fn remote_work_notes(
             None,
         )? {
             agent_bus::TaskReply::Items(items) => items,
-            other => anyhow::bail!("unexpected task list reply for the index's work corpus: {other:?}"),
+            other => {
+                anyhow::bail!("unexpected task list reply for the index's work corpus: {other:?}")
+            }
         },
         Some(ids) => {
             let mut items = Vec::with_capacity(ids.len());
@@ -2060,7 +2165,10 @@ dream proposals)."#,
 };
 
 fn skip_def() -> Def {
-    Def::group(&SKIP, vec![skip_list_def(), skip_add_def(), skip_remove_def()])
+    Def::group(
+        &SKIP,
+        vec![skip_list_def(), skip_add_def(), skip_remove_def()],
+    )
 }
 
 pub const SKIP_LIST: Doc = Doc {
@@ -2152,8 +2260,9 @@ fn run_skip_remove(ctx: &Ctx, a: &SkipEditArgs) -> anyhow::Result<()> {
 /// Adds or removes a name, says so, and tells the watcher if it changed.
 pub(crate) fn skip_edit(ctx: &Ctx, name: &str, add: bool) -> anyhow::Result<()> {
     use agent_dream::skip::{self, Change};
-    let file = skip::default_file()
-        .ok_or_else(|| anyhow::anyhow!("no config directory for the skip list: set HOME or XDG_CONFIG_HOME"))?;
+    let file = skip::default_file().ok_or_else(|| {
+        anyhow::anyhow!("no config directory for the skip list: set HOME or XDG_CONFIG_HOME")
+    })?;
     let change = if add {
         skip::add(&file, name)?
     } else {
@@ -2296,10 +2405,7 @@ struct Unknown {
 }
 
 impl Blind {
-    fn read(
-        ix: &Index,
-        projects: &[agent_index::roots::Project],
-    ) -> anyhow::Result<Blind> {
+    fn read(ix: &Index, projects: &[agent_index::roots::Project]) -> anyhow::Result<Blind> {
         let mut b = Blind {
             behind: Vec::new(),
             unknown: Vec::new(),
@@ -2320,8 +2426,13 @@ impl Blind {
 
     fn write(&self, o: &mut String) {
         let worktrees = self.skipped.iter().filter(|k| k.kind == "worktree").count();
-        let others: Vec<_> = self.skipped.iter().filter(|k| k.kind != "worktree").collect();
-        if self.behind.is_empty() && self.unknown.is_empty() && others.is_empty() && worktrees == 0 {
+        let others: Vec<_> = self
+            .skipped
+            .iter()
+            .filter(|k| k.kind != "worktree")
+            .collect();
+        if self.behind.is_empty() && self.unknown.is_empty() && others.is_empty() && worktrees == 0
+        {
             return;
         }
         let _ = writeln!(o, "Not seen by the index:");
@@ -2598,12 +2709,20 @@ fn run_embed(ctx: &Ctx, a: &EmbedArgs) -> anyhow::Result<()> {
             && e.corpus.values().all(|m| m == "bge-small-en-v1.5")
             && !e.chunks.enabled
             && e.backend != "http";
-        if !bge_only || !e.keep.is_empty() || !a.model.is_empty() || !a.endpoint.is_empty() || a.dry_run {
+        if !bge_only
+            || !e.keep.is_empty()
+            || !a.model.is_empty()
+            || !a.endpoint.is_empty()
+            || a.dry_run
+        {
             let workers = usize::try_from(a.workers.max(0)).unwrap_or(0);
             return embed_models_pg(ctx, a, pg, workers);
         }
-    } else if !a.model.is_empty() || !a.endpoint.is_empty() || !a.copy_from.is_empty() || a.dry_run {
-        anyhow::bail!("--model, --endpoint, --copy-from and --dry-run need the pg store (--store pg)");
+    } else if !a.model.is_empty() || !a.endpoint.is_empty() || !a.copy_from.is_empty() || a.dry_run
+    {
+        anyhow::bail!(
+            "--model, --endpoint, --copy-from and --dry-run need the pg store (--store pg)"
+        );
     }
     // --model-dir, else the pg store's configured one, else the cache's.
     let mut given = (!a.model_dir.is_empty()).then(|| PathBuf::from(&a.model_dir));
@@ -2683,8 +2802,8 @@ fn embed_models_pg(
     pg: &agent_index::pg::Pg,
     workers: usize,
 ) -> anyhow::Result<()> {
-    use agent_index::pg::{embed_pg, vecs};
     use agent_index::embed_models;
+    use agent_index::pg::{embed_pg, vecs};
     let plan = vecs::live(&pg.cfg)?;
     let wanted = |name: &str| a.model.is_empty() || a.model == name;
     let mut reports: Vec<serde_json::Value> = Vec::new();
@@ -2695,8 +2814,16 @@ fn embed_models_pg(
     }
     if !a.endpoint.is_empty() {
         ecfg.backend = "http".into();
-        ecfg.endpoint = a.endpoint.trim_end_matches('/').trim_end_matches("/v1").to_string();
-        ecfg.served = if a.served.is_empty() { a.model.clone() } else { a.served.clone() };
+        ecfg.endpoint = a
+            .endpoint
+            .trim_end_matches('/')
+            .trim_end_matches("/v1")
+            .to_string();
+        ecfg.served = if a.served.is_empty() {
+            a.model.clone()
+        } else {
+            a.served.clone()
+        };
     }
     if !a.model.is_empty() && !plan.iter().any(|l| l.model.name == a.model) {
         anyhow::bail!(
@@ -2712,7 +2839,11 @@ fn embed_models_pg(
         }
         if !a.copy_from.is_empty() {
             if dry {
-                let _ = writeln!(o, "{}: compared with schema {}'s vectors (a copy from it leaves what follows to do)", m.name, a.copy_from);
+                let _ = writeln!(
+                    o,
+                    "{}: compared with schema {}'s vectors (a copy from it leaves what follows to do)",
+                    m.name, a.copy_from
+                );
             } else {
                 let c = embed_pg::copy_from(pg, m, &a.copy_from)?;
                 let _ = writeln!(
@@ -2731,20 +2862,37 @@ fn embed_models_pg(
         };
         if m.legacy_cards {
             if dry {
-                let n: i64 = pg.query("SELECT count(*) FROM entities WHERE embed AND vec_key <> text_key", &[])?[0].get(0);
+                let n: i64 = pg.query(
+                    "SELECT count(*) FROM entities WHERE embed AND vec_key <> text_key",
+                    &[],
+                )?[0]
+                    .get(0);
                 let _ = writeln!(o, "{}: {n} card vectors to embed (dry run)", m.name);
-                reports.push(serde_json::json!({"model": m.name, "key": m.key, "cards": n, "dry_run": true}));
+                reports.push(
+                    serde_json::json!({"model": m.name, "key": m.key, "cards": n, "dry_run": true}),
+                );
             } else {
                 let mut last = 0;
-                let r = embed_pg::drain(pg, enc.as_ref(), int_flag(a.limit, "limit")?, |done, total| {
-                    if done >= last + 1000 && done < total {
-                        last = done;
-                        eprintln!("{}: cards {done} of {total}", m.name);
-                    }
-                })?;
-                let _ = writeln!(o, "{}: {} card vectors in {:.1}s ({} left)", m.name, r.embedded, r.secs, r.remaining);
-                reports.push(serde_json::json!({"model": m.name, "key": m.key, "cards": r.embedded,
-                    "removed": r.removed, "remaining": r.remaining, "secs": r.secs}));
+                let r = embed_pg::drain(
+                    pg,
+                    enc.as_ref(),
+                    int_flag(a.limit, "limit")?,
+                    |done, total| {
+                        if done >= last + 1000 && done < total {
+                            last = done;
+                            eprintln!("{}: cards {done} of {total}", m.name);
+                        }
+                    },
+                )?;
+                let _ = writeln!(
+                    o,
+                    "{}: {} card vectors in {:.1}s ({} left)",
+                    m.name, r.embedded, r.secs, r.remaining
+                );
+                reports.push(
+                    serde_json::json!({"model": m.name, "key": m.key, "cards": r.embedded,
+                    "removed": r.removed, "remaining": r.remaining, "secs": r.secs}),
+                );
             }
             if !l.chunks {
                 continue;
@@ -3162,7 +3310,11 @@ fn push_def() -> Def {
     leaf!(PUSH, PushArgs, run_push)
 }
 
-fn resolve_push_hub(ctx: &Ctx, asked: &str, cfg: &agent_index::config::Config) -> anyhow::Result<String> {
+fn resolve_push_hub(
+    ctx: &Ctx,
+    asked: &str,
+    cfg: &agent_index::config::Config,
+) -> anyhow::Result<String> {
     if !asked.trim().is_empty() {
         agent_bus::validate_host(asked)?;
         return Ok(super::remote::canonical_host(ctx, asked));
@@ -4069,7 +4221,9 @@ fn query_embedder(ctx: &Ctx, cfg: &agent_index::config::Config) -> Option<QueryE
     }
     if cfg.embedder.backend != "http" {
         for m in embedder_models(cfg) {
-            let Ok(spec) = embed_models::spec(&m) else { continue };
+            let Ok(spec) = embed_models::spec(&m) else {
+                continue;
+            };
             let given = (m == cfg.embedder.model && !cfg.embedder.model_dir.is_empty())
                 .then(|| PathBuf::from(&cfg.embedder.model_dir));
             if let Err(e) = embed_models::model_dir(spec.repo, given.as_deref()) {
@@ -4162,7 +4316,9 @@ pub(crate) fn top_paths(r: &agent_index::SearchResult) -> Vec<String> {
 
 /// A grouped answer's first hit per side corpus (work, session, memory,
 /// pasted): its id, which the flat list's paths can't show.
-pub(crate) fn corpus_tops(r: &agent_index::SearchResult) -> std::collections::BTreeMap<String, String> {
+pub(crate) fn corpus_tops(
+    r: &agent_index::SearchResult,
+) -> std::collections::BTreeMap<String, String> {
     r.groups
         .iter()
         .flatten()
@@ -4327,7 +4483,12 @@ fn run_search_sqlite(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<(Vec<String>, 
 /// nothing useful when it didn't (`agent_index::remote::miss`).
 /// A pg search's top paths, where its query was embedded, why it missed,
 /// and its side corpora's first hits (for the log).
-type PgSearched = (Vec<String>, Option<String>, Option<String>, std::collections::BTreeMap<String, String>);
+type PgSearched = (
+    Vec<String>,
+    Option<String>,
+    Option<String>,
+    std::collections::BTreeMap<String, String>,
+);
 
 fn run_search_pg(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<PgSearched> {
     use agent_index::pg::serve;
@@ -4368,7 +4529,12 @@ fn run_search_pg(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<PgSearched> {
         anyhow::bail!("the search gave no result");
     };
     let on = r.embedder.as_ref().map(|e| e.on.clone());
-    let top = (top_paths(&r), on, agent_index::remote::miss(&r), corpus_tops(&r));
+    let top = (
+        top_paths(&r),
+        on,
+        agent_index::remote::miss(&r),
+        corpus_tops(&r),
+    );
     // The ledger names the projects, for the blind-spot notes, read without
     // writing it; there are none to tell without one (a host that only
     // searches).
@@ -4807,9 +4973,9 @@ fn serve_status(ctx: &Ctx, a: &ServeArgs, socket: &Path) -> anyhow::Result<()> {
         ..Default::default()
     };
     let resp = serve::ask(socket, &req, std::time::Duration::from_secs(5))?;
-    let st = resp
-        .status
-        .ok_or_else(|| anyhow::anyhow!("the index server at {} sent no status", socket.display()))?;
+    let st = resp.status.ok_or_else(|| {
+        anyhow::anyhow!("the index server at {} sent no status", socket.display())
+    })?;
     if a.json {
         return ctx.print_json(&st);
     }

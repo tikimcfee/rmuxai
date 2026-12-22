@@ -2748,9 +2748,11 @@ over the dialed Unix socket.
     and `rmux/<target>/s/<caller>/<id>/s2c` (target writes, caller reads), enforced
     directionally by hub and leaf Zenoh ACLs.
   - Resource caps (B6): at most `MAX_STREAMS_PER_HOST` (64) concurrent incoming
-    streams per target host and `MAX_STREAMS_PER_CALLER` (16) per verified caller host.
-    Slots are reserved atomically *before* connecting to the local service socket and
-    released on connect failure or stream teardown.
+    streams per target host and `MAX_STREAMS_PER_CALLER` (16) per verified caller host,
+    enforced through one `SharedStreamCaps` counter shared across Zenoh `StreamTarget`
+    and the QUIC Data Plane target resolver. Slots are reserved atomically *before*
+    connecting to the local service socket and released on connect failure or stream
+    teardown.
 - **Strict open ordering (B2):**
   1. Caller reserves a unique stream ID, declares `rmux/<caller>/stream/<id>`,
      subscribes to `s2c`, declares its `c2s` publisher, and sends the open query.
@@ -2902,6 +2904,32 @@ over the dialed Unix socket.
     `{"type":"end"}`, Ctrl-C, broken pipe, or the immediate reconnect bound (counting progress only
     when `(last_at, last_seq)` or `session_token` advances). Local reads (`name`, `name@own_host`,
     session id, path) stay on full un-narrowed shapes.
+
+### QUIC Data Plane (`rmux-dp/1`, `dp.sock`, `data.sock`)
+
+`crates/agent-bus/src/dp/` implements the pinned-mTLS QUIC Data Plane running
+inside `agent-busd` (keeping `crates/agent` and `crates/agent-index` Tokio-free):
+
+- **Transport & trust:** TLS 1.3 only (`ring` provider, zero public CA roots,
+  strict ALPN `rmux-dp/1`, no 0-RTT) with per-host SPKI SHA-256 pinning on both
+  client and server. Hubs listen only when `--dp-listen` is configured (default
+  port `7423`, `--dp-port`); leaves are outbound-only and wake on hub
+  `OP_DP_NUDGE` (always dialing a fresh connection, evicting stale cached
+  connections non-destructively). Startup failure degrades cleanly to Zenoh
+  only and records `dp_error` in `busd.ready` / `agent bus status`.
+- **IPC (`<bus_dir>/dp.sock`):** `0600` / UID-checked Unix socket with
+  reserve-FD non-spinning accept loop (`EMFILE`/`ENFILE`-safe) passing viewer
+  and resolved service FDs via `SCM_RIGHTS`. Target resolves dispatch
+  concurrently off the loop thread with a bounded resolve timeout; preamble
+  timeouts/resets return `timeout`/`not_ready` without flagging a healthy QUIC
+  peer UDP-failed.
+- **Data channels (`<bus_dir>/data.sock`):** Ephemeral FD-bound `listen`/`open`
+  server supporting `reliable_stream` (used by `index.sync/v1`) and split
+  `(ctrl_fd, data_fd)` `latest_wins` / `datagram` channels with 5-byte binary
+  frames (`0x01..=0x05`), explicit `STREAM_RESET` direction selectors
+  (`RESET_BOTH = 0`, `RESET_INBOUND = 1`, `RESET_OUTBOUND = 2`), mandatory
+  clamped `I8` datagram bandwidth caps, bounded `send_window`, and piggybacked
+  24-byte `PATH_TELEMETRY`.
 
 ### Remote attach over `stream.sock` (`g3d --fd`)
 
