@@ -23,6 +23,7 @@ use crate::common::tempdir;
 #[test]
 fn test_agent_service_end_to_end_on_termd() {
     crate::require_termd!();
+    #[cfg_attr(not(target_os = "linux"), expect(unused_mut))]
     let mut srv = testing::setup();
     #[cfg(target_os = "linux")]
     srv.env().set("RMUXAI_TEST_TERMD_CGROUPS", "1");

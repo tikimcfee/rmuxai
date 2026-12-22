@@ -35,6 +35,7 @@ fn poll_single_wake_nodrain(wake_fd: RawFd) {
 }
 
 /// Which directory entries a watcher wakes for: `None` is every event.
+#[cfg(target_os = "linux")]
 pub(crate) type EntryFilter = Option<fn(&[u8]) -> bool>;
 
 /// Drains all queued events from a non-blocking Linux inotify fd and returns
