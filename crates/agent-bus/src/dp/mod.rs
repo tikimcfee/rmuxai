@@ -46,9 +46,10 @@ pub use endpoint::{
     target_resolver_fn,
 };
 pub use ipc::{
-    DP_SOCKET_FILE, DpIpcClient, DpIpcReq, DpIpcResp, DpIpcServer, DpIpcTargetReq, DpIpcTargetResp,
-    MAX_IPC_FRAME_BYTES, dp_socket_path, recv_fd_frame_async, recv_fd_frame_blocking,
-    send_fd_frame_async, send_fd_frame_blocking, verify_peer_uid,
+    DP_SOCKET_FILE, DpIpcClient, DpIpcNudgeReq, DpIpcNudgeResp, DpIpcReq, DpIpcResp, DpIpcServer,
+    DpIpcTargetReq, DpIpcTargetResp, DpNudgeHandlerFn, MAX_IPC_FRAME_BYTES, dp_socket_path,
+    recv_fd_frame_async, recv_fd_frame_blocking, send_fd_frame_async, send_fd_frame_blocking,
+    verify_peer_uid,
 };
 pub use preamble::{
     DP_ERROR_CODES, DpStreamOpenReq, MAX_PREAMBLE_LINE, PreambleError, is_valid_dp_error_code,

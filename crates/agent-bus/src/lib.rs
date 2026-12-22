@@ -44,10 +44,11 @@ pub use client_focus::{
 pub use contract::*;
 pub use daemon::{
     BUS_LOG_FILE, BUS_URL_FILE, BUSD_BINARY_NAME, BUSD_ERR_FILE, BUSD_LINKS_FILE, BUSD_READY_FILE,
-    BUSD_READY_TIMEOUT, DISCLAIMED_ENV, Daemon, DaemonConfig, FileId, LOCAL_NETWORK_WARNING,
-    LaunchOptions, RuntimeOwner, SingleWriteAppendFile, WAKE_TIMELINE_PREFIX, find_busd,
-    find_busd_with, installed_busd, local_network_warning, ready_pid, remove_owned_runtime_files,
-    start_daemon, start_daemon_pipeless, start_daemon_with, stop_pid,
+    BUSD_READY_TIMEOUT, DISCLAIMED_ENV, Daemon, DaemonConfig, DaemonDpConfig, FileId,
+    LOCAL_NETWORK_WARNING, LaunchOptions, RuntimeOwner, SingleWriteAppendFile,
+    WAKE_TIMELINE_PREFIX, find_busd, find_busd_with, installed_busd, local_network_warning,
+    ready_pid, remove_owned_runtime_files, start_daemon, start_daemon_pipeless, start_daemon_with,
+    start_daemon_with_dp, stop_pid,
 };
 pub use events::{
     AllKinds, BusEvent, CONNECTED_DROPPED, CONNECTED_RECONNECTED, CONNECTED_START, CheckFn,

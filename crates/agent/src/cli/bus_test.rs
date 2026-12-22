@@ -72,6 +72,7 @@ fn default_start_args() -> BusStartArgs {
         task_store: String::new(),
         non_agent_namespaces: String::new(),
         args: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -200,6 +201,7 @@ fn bus_run_serves_until_stopped() {
         non_agent_namespaces: String::new(),
         saved: false,
         args: Vec::new(),
+        ..Default::default()
     };
     let stop = BusStop::new().unwrap();
     let locator = agent_bus::zconfig::local_locator(std::path::Path::new(&cfg.bus_dir()));
@@ -359,7 +361,7 @@ fn bus_run_serves_until_stopped() {
     assert!(
         out.contains("  not served to peers (the default serves them): capture, send, ")
             && out.contains(
-                ", cleanup, revive, restart, stream, transcript, read_file; to serve every op: agent bus restart --remote-ops fleet,status,capture,"
+                ", cleanup, revive, restart, stream, transcript, read_file, dp_nudge; to serve every op: agent bus restart --remote-ops fleet,status,capture,"
             ),
         "{out}"
     );
@@ -385,6 +387,7 @@ fn bus_run_command_line() {
         remote_ops: vec!["fleet".into(), "send".into()],
         task_store: None,
         non_agent_namespaces: None,
+        ..Default::default()
     };
     assert_eq!(
         bus_run_command(&ctx, "local", &s).unwrap(),
@@ -422,6 +425,7 @@ fn bus_start_and_run_reject_overlong_socket_dir_up_front() {
         remote_ops: vec!["fleet".into()],
         task_store: None,
         non_agent_namespaces: None,
+        ..Default::default()
     };
 
     // `bus_run_command` (used by `bus start`, `bus restart`, `bus rename`) fails
@@ -445,6 +449,7 @@ fn bus_start_and_run_reject_overlong_socket_dir_up_front() {
         task_store: String::new(),
         non_agent_namespaces: String::new(),
         args: Vec::new(),
+        ..Default::default()
     };
     let err = serve_bus(&ctx, &run_args, None, &stop).expect_err("overlong serve_bus must fail");
     let msg = format!("{err:#}");
@@ -1775,6 +1780,7 @@ fn serve_bus_task_store_role_defaults_and_overrides() {
             non_agent_namespaces: String::new(),
             saved: false,
             args: Vec::new(),
+            ..Default::default()
         };
         let stop = BusStop::new().unwrap();
         std::thread::scope(|s| {
@@ -1971,6 +1977,7 @@ fn bus_status_shows_real_port_when_saved_listen_is_port_zero() {
             remote_ops: vec!["fleet".into(), "status".into()],
             task_store: Some(false),
             non_agent_namespaces: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1983,6 +1990,7 @@ fn bus_status_shows_real_port_when_saved_listen_is_port_zero() {
             non_agent_namespaces: String::new(),
             saved: true,
             args: Vec::new(),
+            ..Default::default()
         },
         &|_| false,
     )
@@ -2133,6 +2141,7 @@ fn serve_bus_non_agent_namespaces_default_and_off() {
             non_agent_namespaces: flag.into(),
             saved: false,
             args: Vec::new(),
+            ..Default::default()
         };
         let stop = BusStop::new().unwrap();
         std::thread::scope(|s| {
@@ -2219,6 +2228,7 @@ fn bus_run_exits_when_busd_dies_unexpectedly() {
         non_agent_namespaces: String::new(),
         saved: false,
         args: Vec::new(),
+        ..Default::default()
     };
     let stop = BusStop::new().unwrap();
     let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
@@ -2926,6 +2936,7 @@ fn serve_bus_declares_alive_only_after_local_bus_answers() {
         task_store: String::new(),
         non_agent_namespaces: String::new(),
         args: Vec::new(),
+        ..Default::default()
     };
 
     let mut watcher = crate::cli::bus_dir_watch::BusDirWatcher::open(&bus_dir);
@@ -3406,6 +3417,7 @@ fn stale_busd_binary_surfaces_in_status_and_fails_restart() {
         task_store: String::new(),
         non_agent_namespaces: String::new(),
         args: Vec::new(),
+        ..Default::default()
     };
     let restart_res = crate::cli::bus_identity::bus_restart(&env.ctx, &rargs, &|_| false);
     let err = format!(
@@ -3416,4 +3428,141 @@ fn stale_busd_binary_surfaces_in_status_and_fails_restart() {
         err.contains("4242") && err.contains("deleted binary"),
         "expected stale binary error on bus restart, got: {err}"
     );
+}
+
+#[test]
+fn serve_bus_data_plane_status_hub_leaf_and_disabled() {
+    let Some(busd) = busd_binary() else {
+        eprintln!(
+            "skipping: no agent-busd binary (run `cargo build -p agent-busd` or `make test`)"
+        );
+        return;
+    };
+
+    struct ReadyNotifyWriter(Option<std::sync::mpsc::SyncSender<()>>);
+    impl std::io::Write for ReadyNotifyWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if !buf.is_empty()
+                && let Some(tx) = self.0.take()
+            {
+                let _ = tx.try_send(());
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let cases = [
+        ("hub-dp", "127.0.0.1:0", "127.0.0.1:0", false, true, true),
+        ("leaf-dp", "", "", false, true, false),
+        ("dp-disabled", "", "", true, false, false),
+    ];
+
+    for (label, listen, dp_listen, dp_disabled, want_enabled, want_listening) in cases {
+        let env = TestEnv::new();
+        env.ctx.set_termd(Arc::new(NoTerm));
+        env.ctx.set_caller_chain(|| Ok(Vec::new()));
+        let cfg = env.ctx.cfg().clone();
+        agent_bus::init_identity(cfg.bus_dir(), "local").unwrap();
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let mut serve_ctx = Ctx::new(
+            Box::new(ReadyNotifyWriter(Some(ready_tx))),
+            Box::new(std::io::sink()),
+        );
+        serve_ctx.base_cfg = Some(cfg.clone());
+        serve_ctx.set_cfg(cfg);
+        serve_ctx.set_termd(Arc::new(NoTerm));
+        serve_ctx.set_caller_chain(|| Ok(Vec::new()));
+
+        let args = BusRunArgs {
+            listen: listen.into(),
+            remote_ops: agent_bus::DEFAULT_REMOTE_OPS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            dp_listen: dp_listen.into(),
+            dp_disabled,
+            ..Default::default()
+        };
+        let stop = BusStop::new().unwrap();
+        let busd_cl = busd.clone();
+        std::thread::scope(|s| {
+            let stop_ref = &stop;
+            let args_ref = &args;
+            let run = s.spawn(move || serve_bus(&serve_ctx, args_ref, Some(busd_cl), stop_ref));
+            let _stop_on_panic = StopOnDrop(&stop);
+
+            let ready_timeout = Duration::from_secs(10);
+            ready_rx
+                .recv_timeout(ready_timeout)
+                .unwrap_or_else(|e| panic!("{label}: serve_bus ready timeout: {e}"));
+
+            let nc = env.ctx.bus_connect().expect("connecting to local bus");
+            let alive_key = agent_bus::subject_alive("local");
+            let mut alive = nc
+                .follow_alive(&alive_key)
+                .expect("following rmux/local/alive");
+            let deadline = Instant::now() + ready_timeout;
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                assert!(!left.is_zero(), "{label}: timed out waiting for {alive_key}");
+                let msg = alive
+                    .next_msg(left)
+                    .unwrap_or_else(|e| panic!("{label}: alive wait failed: {e:#}"));
+                if !msg.is_delete() && msg.subject == alive_key {
+                    break;
+                }
+            }
+            drop(alive);
+            nc.close();
+
+            env.take_out();
+            bus_status(&env.ctx, false).unwrap();
+            let text = env.take_out();
+            bus_status(&env.ctx, true).unwrap();
+            let json: serde_json::Value = serde_json::from_str(&env.take_out()).unwrap();
+
+            assert_eq!(
+                json["data_plane"]["enabled"],
+                serde_json::json!(want_enabled),
+                "{label}: {json}"
+            );
+            assert_eq!(
+                json["data_plane"]["listening"],
+                serde_json::json!(want_listening),
+                "{label}: {json}"
+            );
+            assert_eq!(
+                json["data_plane"]["fallback_count"],
+                serde_json::json!(0),
+                "{label}: {json}"
+            );
+            if !want_enabled {
+                assert!(
+                    text.contains("  data plane: disabled\n"),
+                    "{label}: {text}"
+                );
+            } else if want_listening {
+                let addr = json["data_plane"]["listen_addr"]
+                    .as_str()
+                    .expect("listen_addr");
+                assert!(addr.starts_with("127.0.0.1:"), "{label}: addr={addr}");
+                assert!(
+                    text.contains(&format!("  data plane: enabled (listening on {addr};")),
+                    "{label}: {text}"
+                );
+            } else {
+                assert!(
+                    text.contains("  data plane: enabled (outbound-only;"),
+                    "{label}: {text}"
+                );
+            }
+
+            stop.stop();
+            run.join().unwrap().expect("serve_bus");
+        });
+    }
 }

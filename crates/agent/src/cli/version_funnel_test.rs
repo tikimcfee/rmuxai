@@ -45,6 +45,7 @@ fn enable_local_task_store(ctx: &super::root::Ctx) {
                 .collect(),
             task_store: Some(true),
             non_agent_namespaces: None,
+            ..Default::default()
         },
     )
     .unwrap();

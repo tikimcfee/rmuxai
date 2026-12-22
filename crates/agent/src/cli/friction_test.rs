@@ -61,6 +61,7 @@ impl Host {
                         .collect(),
                     task_store: None,
                     non_agent_namespaces: None,
+                    ..Default::default()
                 },
             )
             .unwrap();

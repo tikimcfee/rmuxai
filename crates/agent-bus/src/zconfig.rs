@@ -909,4 +909,72 @@ mod tests {
             "{c_err}"
         );
     }
+
+    #[test]
+    fn dp_nudge_and_serves_dp_acls_match_contract() {
+        use crate::contract::{
+            ALL_OPS, DEFAULT_REMOTE_OPS, OP_DP_NUDGE, host_of_key, rpc_caller_of, serves_dp_key,
+            subject_rpc_from,
+        };
+
+        assert!(ALL_OPS.contains(&OP_DP_NUDGE));
+        assert!(DEFAULT_REMOTE_OPS.contains(&OP_DP_NUDGE));
+
+        let nudge_key = subject_rpc_from("laptop-2", OP_DP_NUDGE, "hub");
+        assert_eq!(nudge_key, "rmux/laptop-2/rpc/dp_nudge/hub");
+        assert_eq!(nudge_key.split('/').count(), 5);
+        assert_eq!(rpc_caller_of(&nudge_key).unwrap(), "hub");
+
+        let dp_tok = serves_dp_key("workstation");
+        assert_eq!(dp_tok, "rmux/workstation/serves/dp");
+        assert_eq!(host_of_key(&dp_tok, "serves/dp"), "workstation");
+
+        let peers = vec![LinkPeer {
+            host: "laptop-2".into(),
+            cn: "laptop-2".into(),
+            cert_pem: String::new(),
+        }];
+        let hub_peer = LinkPeer {
+            host: "hub".into(),
+            cn: "hub".into(),
+            cert_pem: String::new(),
+        };
+        let all_ops: Vec<String> = DEFAULT_REMOTE_OPS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+
+        // Hub ACL: allows `rmux/*/serves/*` and `rmux/laptop-2/serves/*` (covering serves/dp),
+        // allows hub -> leaf `dp_nudge` via `rmux/laptop-2/rpc/*/*`, and allows peer -> hub
+        // `dp_nudge` when in remote_ops.
+        let hub_acl_val = hub_acl("hub", &peers, &all_ops);
+        let hub_json = hub_acl_val.to_string();
+        assert!(hub_json.contains("rmux/*/serves/*"), "{hub_json}");
+        assert!(hub_json.contains("rmux/laptop-2/serves/*"), "{hub_json}");
+        assert!(
+            hub_json.contains("rmux/hub/rpc/dp_nudge/laptop-2"),
+            "{hub_json}"
+        );
+
+        // Leaf ACL: allows `rmux/laptop-2/serves/*` (covering serves/dp) and allows hub -> leaf
+        // `rmux/laptop-2/rpc/dp_nudge/*` when `dp_nudge` is in remote_ops, but omits it when excluded.
+        let leaf_acl_val = leaf_acl("laptop-2", &hub_peer, &all_ops);
+        let leaf_json = leaf_acl_val.to_string();
+        assert!(leaf_json.contains("rmux/laptop-2/serves/*"), "{leaf_json}");
+        assert!(
+            leaf_json.contains("rmux/laptop-2/rpc/dp_nudge/*"),
+            "{leaf_json}"
+        );
+
+        let no_nudge_ops: Vec<String> = DEFAULT_REMOTE_OPS
+            .iter()
+            .filter(|op| **op != OP_DP_NUDGE)
+            .map(|s| (*s).to_string())
+            .collect();
+        let leaf_acl_no_nudge = leaf_acl("laptop-2", &hub_peer, &no_nudge_ops).to_string();
+        assert!(
+            !leaf_acl_no_nudge.contains("dp_nudge"),
+            "{leaf_acl_no_nudge}"
+        );
+    }
 }

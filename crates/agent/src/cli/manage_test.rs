@@ -991,6 +991,7 @@ fn test_manage_view_fetches_tasks_via_tasks_op() {
                 .collect(),
             task_store: None,
             non_agent_namespaces: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1094,6 +1095,7 @@ fn test_manage_view_fetches_tasks_via_tasks_op() {
             .collect(),
         task_store: Some(true),
         non_agent_namespaces: None,
+        ..Default::default()
     };
     std::fs::create_dir_all(local_bus_env.ctx.cfg().bus_dir()).unwrap();
     crate::cli::bus_identity::save_bus_settings(&local_bus_env.ctx, &saved_settings).unwrap();
@@ -1661,6 +1663,7 @@ fn test_manage_view_hosts_filter_contacts_only_named_hosts() {
                 .collect(),
             task_store: Some(true),
             non_agent_namespaces: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1828,6 +1831,7 @@ fn local_host_populates_termd_namespaces_respecting_non_agent_flag_and_settings(
                 .collect(),
             task_store: None,
             non_agent_namespaces: Some(false),
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1855,6 +1859,7 @@ fn local_host_populates_termd_namespaces_respecting_non_agent_flag_and_settings(
                 .collect(),
             task_store: None,
             non_agent_namespaces: Some(true),
+            ..Default::default()
         },
     )
     .unwrap();

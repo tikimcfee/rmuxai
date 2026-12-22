@@ -863,6 +863,7 @@ fn rejected_first_sync_leaves_no_practice_dir_and_corrupt_config_fails_closed() 
         remote_ops: vec!["fleet".into(), "status".into()],
         task_store: None,
         non_agent_namespaces: None,
+        ..Default::default()
     };
     assert!(
         super::bus_identity::practice_store_missing_op_warning(scratch.path(), &old_settings)
@@ -999,6 +1000,7 @@ fn serve_bus_answers_practice_status_on_a_host_without_a_source() {
         non_agent_namespaces: String::new(),
         saved: false,
         args: Vec::new(),
+        ..Default::default()
     };
     struct StopOnDrop<'a>(&'a BusStop);
     impl Drop for StopOnDrop<'_> {

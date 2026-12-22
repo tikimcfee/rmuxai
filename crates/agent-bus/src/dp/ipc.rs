@@ -29,7 +29,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::dp::endpoint::{
-    DpDialOutcome, DpDialParams, DpEndpoint, DpStats, ResolvedTarget, TargetResolver,
+    DpDialOutcome, DpDialParams, DpEndpoint, DpStats, NudgeSender, ResolvedTarget, TargetResolver,
 };
 use crate::stream::{
     ResolvedService, ServiceResolver, StreamCloseHook, StreamDialError, StreamErrorCode,
@@ -84,6 +84,9 @@ pub enum DpIpcReq {
     /// Upgrade this `dp.sock` connection into the persistent target-resolver
     /// reverse-RPC channel (`busd` -> `bus run` `ServiceResolver::connect`).
     RegisterTargetResolver,
+    /// Upgrade this `dp.sock` connection into the persistent hub -> leaf nudge
+    /// reverse-RPC channel (`busd` -> `bus run` Zenoh `OP_DP_NUDGE` RPC).
+    RegisterNudgeHandler,
 }
 
 /// Reply sent by `agent-busd` to `agent bus run` over `dp.sock`.
@@ -135,6 +138,25 @@ pub struct DpIpcTargetResp {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub code: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message: String,
+}
+
+/// Reverse-RPC message sent by hub `agent-busd` -> `agent bus run` on a
+/// registered nudge-handler connection (`I6`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DpIpcNudgeReq {
+    pub req_id: u64,
+    pub leaf_host: String,
+    #[serde(default)]
+    pub dp_port: u16,
+}
+
+/// Reply sent by `agent bus run` -> hub `agent-busd` for [`DpIpcNudgeReq`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DpIpcNudgeResp {
+    pub req_id: u64,
+    pub ok: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub message: String,
 }
@@ -708,6 +730,8 @@ impl DpIpcServer {
     pub fn bind(sock_path: &Path, endpoint: DpEndpoint) -> anyhow::Result<Self> {
         let (listener, guard) = bind_dp_socket(sock_path)?;
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let resolver_gen = Arc::new(AtomicU64::new(0));
+        let nudge_gen = Arc::new(AtomicU64::new(0));
 
         let task = tokio::spawn(async move {
             loop {
@@ -732,8 +756,10 @@ impl DpIpcServer {
                 }
                 let ep = endpoint.clone();
                 let shut = shutdown_rx.clone();
+                let r_gen = Arc::clone(&resolver_gen);
+                let n_gen = Arc::clone(&nudge_gen);
                 tokio::spawn(async move {
-                    handle_ipc_connection(sock, ep, shut).await;
+                    handle_ipc_connection(sock, ep, shut, r_gen, n_gen).await;
                 });
             }
         });
@@ -768,6 +794,8 @@ async fn handle_ipc_connection(
     sock: UnixStream,
     endpoint: DpEndpoint,
     shutdown_rx: watch::Receiver<bool>,
+    resolver_gen: Arc<AtomicU64>,
+    nudge_gen: Arc<AtomicU64>,
 ) {
     let (raw, fd) = match recv_fd_frame_async(&sock).await {
         Ok(pair) => pair,
@@ -892,7 +920,10 @@ async fn handle_ipc_connection(
             let _ = send_ipc_resp(&sock, &resp).await;
         }
         DpIpcReq::RegisterTargetResolver => {
-            run_ipc_target_resolver_channel(sock, endpoint, shutdown_rx).await;
+            run_ipc_target_resolver_channel(sock, endpoint, shutdown_rx, resolver_gen).await;
+        }
+        DpIpcReq::RegisterNudgeHandler => {
+            run_ipc_nudge_handler_channel(sock, endpoint, shutdown_rx, nudge_gen).await;
         }
     }
 }
@@ -994,6 +1025,7 @@ async fn run_ipc_target_resolver_channel(
     sock: UnixStream,
     endpoint: DpEndpoint,
     mut shutdown_rx: watch::Receiver<bool>,
+    resolver_gen: Arc<AtomicU64>,
 ) {
     let (tx, mut rx) = mpsc::unbounded_channel::<DpIpcTargetReq>();
     let pending: Arc<Mutex<HashMap<u64, PendingTargetReply>>> =
@@ -1003,13 +1035,16 @@ async fn run_ipc_target_resolver_channel(
         pending: Arc::clone(&pending),
         next_id: AtomicU64::new(1),
     });
+    let my_gen = resolver_gen.fetch_add(1, Ordering::SeqCst) + 1;
     endpoint.set_resolver(Some(resolver));
 
     let sock_rd = sock;
     let sock_wr = match dup_tokio_unix(&sock_rd) {
         Ok(s) => s,
         Err(_) => {
-            endpoint.set_resolver(None);
+            if resolver_gen.load(Ordering::SeqCst) == my_gen {
+                endpoint.set_resolver(None);
+            }
             return;
         }
     };
@@ -1017,7 +1052,9 @@ async fn run_ipc_target_resolver_channel(
     // Install resolver BEFORE replying `Ack` so the caller has a strict
     // happens-before guarantee once `connect_target_resolver` returns.
     if send_ipc_resp(&sock_wr, &DpIpcResp::Ack).await.is_err() {
-        endpoint.set_resolver(None);
+        if resolver_gen.load(Ordering::SeqCst) == my_gen {
+            endpoint.set_resolver(None);
+        }
         return;
     }
 
@@ -1069,7 +1106,160 @@ async fn run_ipc_target_resolver_channel(
         }
     }
 
-    endpoint.set_resolver(None);
+    if resolver_gen.load(Ordering::SeqCst) == my_gen {
+        endpoint.set_resolver(None);
+    }
+    pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    writer.abort();
+}
+
+type PendingNudgeReply = oneshot::Sender<DpIpcNudgeResp>;
+
+struct IpcNudgeSender {
+    tx: mpsc::UnboundedSender<DpIpcNudgeReq>,
+    pending: Arc<Mutex<HashMap<u64, PendingNudgeReply>>>,
+    next_id: AtomicU64,
+    dp_port: u16,
+}
+
+impl NudgeSender for IpcNudgeSender {
+    fn send_nudge(
+        &self,
+        leaf_host: String,
+    ) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            let req_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let (reply_tx, reply_rx) = oneshot::channel();
+            {
+                let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                map.insert(req_id, reply_tx);
+            }
+            if self
+                .tx
+                .send(DpIpcNudgeReq {
+                    req_id,
+                    leaf_host: leaf_host.clone(),
+                    dp_port: self.dp_port,
+                })
+                .is_err()
+            {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&req_id);
+                anyhow::bail!("data plane nudge handler disconnected");
+            }
+            let resp = reply_rx
+                .await
+                .map_err(|_| anyhow::anyhow!("data plane nudge handler closed while nudging"))?;
+            if resp.ok {
+                Ok(())
+            } else {
+                anyhow::bail!(
+                    "dp_nudge to {leaf_host} failed: {}",
+                    if resp.message.is_empty() {
+                        "unknown error"
+                    } else {
+                        &resp.message
+                    }
+                )
+            }
+        })
+    }
+}
+
+async fn run_ipc_nudge_handler_channel(
+    sock: UnixStream,
+    endpoint: DpEndpoint,
+    mut shutdown_rx: watch::Receiver<bool>,
+    nudge_gen: Arc<AtomicU64>,
+) {
+    let (tx, mut rx) = mpsc::unbounded_channel::<DpIpcNudgeReq>();
+    let pending: Arc<Mutex<HashMap<u64, PendingNudgeReply>>> = Arc::new(Mutex::new(HashMap::new()));
+    let dp_port = endpoint
+        .local_addr()
+        .ok()
+        .map(|a| a.port())
+        .filter(|&p| p > 0)
+        .unwrap_or(endpoint.config().default_port);
+    let sender = Arc::new(IpcNudgeSender {
+        tx,
+        pending: Arc::clone(&pending),
+        next_id: AtomicU64::new(1),
+        dp_port,
+    });
+    let my_gen = nudge_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    endpoint.set_nudge_sender(Some(sender));
+
+    let sock_rd = sock;
+    let sock_wr = match dup_tokio_unix(&sock_rd) {
+        Ok(s) => s,
+        Err(_) => {
+            if nudge_gen.load(Ordering::SeqCst) == my_gen {
+                endpoint.set_nudge_sender(None);
+            }
+            return;
+        }
+    };
+
+    // Install nudge sender BEFORE replying `Ack` so callers have a strict
+    // happens-before guarantee once `connect_nudge_handler` returns.
+    if send_ipc_resp(&sock_wr, &DpIpcResp::Ack).await.is_err() {
+        if nudge_gen.load(Ordering::SeqCst) == my_gen {
+            endpoint.set_nudge_sender(None);
+        }
+        return;
+    }
+
+    let mut shut_wr = shutdown_rx.clone();
+    let writer = tokio::spawn(async move {
+        loop {
+            let msg = tokio::select! {
+                biased;
+                _ = shut_wr.changed() => break,
+                m = rx.recv() => match m {
+                    Some(m) => m,
+                    None => break,
+                }
+            };
+            let Ok(bytes) = serde_json::to_vec(&msg) else {
+                continue;
+            };
+            if send_fd_frame_async(&sock_wr, &bytes, None).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let received = tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => break,
+            res = recv_fd_frame_async(&sock_rd) => res,
+        };
+        let (raw, fd) = match received {
+            Ok(pair) => pair,
+            Err(_) => break,
+        };
+        drop(fd);
+        let Ok(resp) = serde_json::from_slice::<DpIpcNudgeResp>(&raw) else {
+            break;
+        };
+        let waiter = pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&resp.req_id);
+        if let Some(tx_reply) = waiter {
+            let _ = tx_reply.send(resp);
+        }
+    }
+
+    if nudge_gen.load(Ordering::SeqCst) == my_gen {
+        endpoint.set_nudge_sender(None);
+    }
     pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
     writer.abort();
 }
@@ -1088,6 +1278,10 @@ fn dup_tokio_unix(sock: &UnixStream) -> io::Result<UnixStream> {
 // ---------------------------------------------------------------------------
 // Blocking (Tokio-free) client helpers for `agent bus run` (`DpIpcClient`)
 // ---------------------------------------------------------------------------
+
+/// Callback invoked on a hub `agent bus run` when `agent-busd` requests a
+/// one-shot `OP_DP_NUDGE` RPC (`leaf_host`, hub bound `dp_port`).
+pub type DpNudgeHandlerFn = Arc<dyn Fn(&str, u16) -> anyhow::Result<()> + Send + Sync>;
 
 /// Blocking, Tokio-free client for `<bus_dir>/dp.sock` used by `agent bus run`.
 pub struct DpIpcClient;
@@ -1216,8 +1410,34 @@ impl DpIpcClient {
         resolver: Arc<dyn ServiceResolver>,
         stop: Arc<AtomicBool>,
     ) -> anyhow::Result<()> {
+        Self::run_target_resolver_loop_inner(sock, resolver, stop, None)
+    }
+
+    /// Like [`Self::run_target_resolver_loop`], multiplexing `stop_wake_rd`
+    /// with `sock` in `poll(2)` so shutdown returns immediately even while
+    /// `agent-busd` is still alive (zero polling, zero timers).
+    pub fn run_target_resolver_loop_with_wake(
+        sock: StdUnixStream,
+        resolver: Arc<dyn ServiceResolver>,
+        stop: Arc<AtomicBool>,
+        stop_wake_rd: RawFd,
+    ) -> anyhow::Result<()> {
+        Self::run_target_resolver_loop_inner(sock, resolver, stop, Some(stop_wake_rd))
+    }
+
+    fn run_target_resolver_loop_inner(
+        sock: StdUnixStream,
+        resolver: Arc<dyn ServiceResolver>,
+        stop: Arc<AtomicBool>,
+        stop_wake_rd: Option<RawFd>,
+    ) -> anyhow::Result<()> {
         let mut close_hooks: HashMap<u64, StreamCloseHook> = HashMap::new();
         while !stop.load(Ordering::SeqCst) {
+            if let Some(wake_rd) = stop_wake_rd
+                && !wait_readable_or_stop(sock.as_raw_fd(), wake_rd, &stop)
+            {
+                break;
+            }
             let (raw, _) = match recv_fd_frame_blocking(&sock) {
                 Ok(pair) => pair,
                 Err(_) => break,
@@ -1283,6 +1503,73 @@ impl DpIpcClient {
         Ok(())
     }
 
+    /// Connects to `sock_path` and completes the `RegisterNudgeHandler`
+    /// handshake. When this returns `Ok`, hub `agent-busd` has already
+    /// installed this connection as its active [`NudgeSender`].
+    pub fn connect_nudge_handler(sock_path: &Path) -> anyhow::Result<StdUnixStream> {
+        let sock = StdUnixStream::connect(sock_path)
+            .map_err(|e| anyhow::anyhow!("connecting to {}: {e}", sock_path.display()))?;
+        let reg_bytes = serde_json::to_vec(&DpIpcReq::RegisterNudgeHandler)?;
+        send_fd_frame_blocking(&sock, &reg_bytes, None)?;
+        let (ack_bytes, _) = recv_fd_frame_blocking(&sock)?;
+        match serde_json::from_slice::<DpIpcResp>(&ack_bytes)? {
+            DpIpcResp::Ack => Ok(sock),
+            DpIpcResp::Error { message } => {
+                anyhow::bail!("register nudge handler refused: {message}")
+            }
+            other => anyhow::bail!("unexpected register nudge handler reply: {other:?}"),
+        }
+    }
+
+    /// Runs the blocking hub -> leaf nudge dispatch loop on a socket returned
+    /// by [`Self::connect_nudge_handler`] until `stop` is set or `sock` closes.
+    /// Each nudge runs on a short worker thread so concurrent nudges to
+    /// different leaves do not serialize behind one offline leaf.
+    pub fn run_nudge_handler_loop_with_wake(
+        sock: StdUnixStream,
+        handler: DpNudgeHandlerFn,
+        stop: Arc<AtomicBool>,
+        stop_wake_rd: RawFd,
+    ) -> anyhow::Result<()> {
+        let write_sock = Arc::new(Mutex::new(sock.try_clone()?));
+        while !stop.load(Ordering::SeqCst) {
+            if !wait_readable_or_stop(sock.as_raw_fd(), stop_wake_rd, &stop) {
+                break;
+            }
+            let (raw, _) = match recv_fd_frame_blocking(&sock) {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            let req: DpIpcNudgeReq = match serde_json::from_slice(&raw) {
+                Ok(r) => r,
+                Err(_) => break,
+            };
+            let h = Arc::clone(&handler);
+            let ws = Arc::clone(&write_sock);
+            let _ = std::thread::Builder::new()
+                .name("bus-dp-nudge".into())
+                .spawn(move || {
+                    let resp = match h(&req.leaf_host, req.dp_port) {
+                        Ok(()) => DpIpcNudgeResp {
+                            req_id: req.req_id,
+                            ok: true,
+                            message: String::new(),
+                        },
+                        Err(e) => DpIpcNudgeResp {
+                            req_id: req.req_id,
+                            ok: false,
+                            message: format!("{e:#}"),
+                        },
+                    };
+                    if let Ok(bytes) = serde_json::to_vec(&resp) {
+                        let guard = ws.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = send_fd_frame_blocking(&guard, &bytes, None);
+                    }
+                });
+        }
+        Ok(())
+    }
+
     /// Connects to `sock_path`, registers as `agent-busd`'s target resolver,
     /// and serves [`DpIpcTargetReq::Resolve`] + [`DpIpcTargetReq::Closed`]
     /// synchronously until `stop` is set or the socket closes.
@@ -1297,4 +1584,39 @@ impl DpIpcClient {
         let sock = Self::connect_target_resolver(sock_path)?;
         Self::run_target_resolver_loop(sock, resolver, stop)
     }
+}
+
+/// Waits via `poll(2)` until `sock_fd` is readable/closed or `stop_wake_rd`
+/// fires / `stop` is set. Returns `true` when `sock_fd` should be read next,
+/// `false` on shutdown.
+fn wait_readable_or_stop(sock_fd: RawFd, stop_wake_rd: RawFd, stop: &AtomicBool) -> bool {
+    while !stop.load(Ordering::SeqCst) {
+        let mut fds = [
+            libc::pollfd {
+                fd: sock_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stop_wake_rd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        // SAFETY: `fds` holds two valid open descriptors owned by the caller.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        if stop.load(Ordering::SeqCst) || fds[1].revents != 0 {
+            return false;
+        }
+        if fds[0].revents != 0 {
+            return true;
+        }
+    }
+    false
 }

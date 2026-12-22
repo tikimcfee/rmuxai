@@ -45,6 +45,7 @@ fn enable_local_task_store(env: &mut TestEnv) {
                 .collect(),
             task_store: None,
             non_agent_namespaces: None,
+            ..Default::default()
         },
     )
     .unwrap();

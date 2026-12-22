@@ -420,6 +420,7 @@ fn run_saved_settings() {
         non_agent_namespaces: String::new(),
         saved: true,
         args: Vec::new(),
+        ..Default::default()
     };
     std::fs::create_dir_all(env.ctx.cfg().bus_dir()).unwrap();
     let none = |_: &str| false;
@@ -437,6 +438,7 @@ fn run_saved_settings() {
             remote_ops: vec!["fleet".into(), "send".into()],
             task_store: None,
             non_agent_namespaces: None,
+            ..Default::default()
         },
     )
     .unwrap();

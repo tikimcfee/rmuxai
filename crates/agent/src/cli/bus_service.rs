@@ -507,6 +507,7 @@ fn unit_settings(
                 .collect(),
             task_store: None,
             non_agent_namespaces: None,
+            ..Default::default()
         },
         "the defaults; on the hub: agent bus restart --listen 0.0.0.0:7422",
         UnitSettingsOrigin::Defaults,

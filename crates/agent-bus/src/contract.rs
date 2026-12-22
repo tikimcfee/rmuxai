@@ -63,6 +63,12 @@ pub const OP_RESTART: &str = "restart";
 /// `rmux/<target>/stream/open/<caller>`). Terminal-agnostic transport gated on
 /// `rmux/<host>/serves/stream` and `--remote-ops`.
 pub const OP_STREAM: &str = "stream";
+/// One-shot hub -> leaf wakeup RPC asking an outbound-only leaf's Data Plane
+/// (`agent-busd`) to dial the hub's QUIC listener (`rmux/<leaf>/rpc/dp_nudge/<hub>`).
+pub const OP_DP_NUDGE: &str = "dp_nudge";
+
+/// Service tag advertised on `rmux/<host>/serves/dp` when a host speaks `rmux-dp/1`.
+pub const SERVES_DP: &str = "dp";
 
 /// Bounds an `index` answer: hits are cut to fit, the provenance kept.
 pub const MAX_INDEX_REPLY: usize = 512 << 10;
@@ -95,6 +101,7 @@ pub const ALL_OPS: &[&str] = &[
     OP_STREAM,
     OP_TRANSCRIPT,
     OP_READ_FILE,
+    OP_DP_NUDGE,
 ];
 
 /// Ops a bus serves to other hosts unless configured otherwise: every op.
@@ -243,6 +250,12 @@ pub fn subject_alive(host: &str) -> String {
 /// [`subject_alive`]; anyone may follow them.
 pub fn subject_serves(host: &str, what: &str) -> String {
     format!("{SUBJECT_ROOT}/{host}/serves/{what}")
+}
+
+/// Payload-less liveliness token advertising that `host` speaks the Fleet Data
+/// Plane (`rmux-dp/1`): `rmux/<host>/serves/dp` (matching existing `serves/*` ACLs).
+pub fn serves_dp_key(host: &str) -> String {
+    subject_serves(host, SERVES_DP)
 }
 
 /// Direction chunk for caller-to-target stream frames (`rmux/<target>/s/<caller>/<id>/c2s`).
@@ -437,6 +450,10 @@ pub(crate) fn is_zero_i64(n: &i64) -> bool {
     *n == 0
 }
 
+pub(crate) fn is_zero_u16(n: &u16) -> bool {
+    *n == 0
+}
+
 pub(crate) fn is_zero_u32(n: &u32) -> bool {
     *n == 0
 }
@@ -457,6 +474,18 @@ where
 pub struct StatusRequest {
     #[serde(default, deserialize_with = "null_default")]
     pub agent: String,
+}
+
+/// Request payload for `OP_DP_NUDGE` (`rmux/<leaf>/rpc/dp_nudge/<hub>`).
+///
+/// The leaf always resolves the target IP/host strictly from its own local
+/// trusted `peers/<verified_caller>.json` bundle URL; `dp_port` optionally
+/// carries the hub's bound Data Plane UDP port (`0` = use the leaf's
+/// configured `--dp-port`, default `7423`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DpNudgeRequest {
+    #[serde(default, skip_serializing_if = "is_zero_u16")]
+    pub dp_port: u16,
 }
 
 /// Mirrors `service.StatusInfo`.

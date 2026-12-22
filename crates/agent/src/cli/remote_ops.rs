@@ -19,7 +19,7 @@ use super::root::{Ctx, CtxShare, SharedBuf};
 /// and resume, whose logic lives here in the CLI (Go: busHandler). Each
 /// request gets a Ctx of its own over ctx's store, termd and service.
 pub fn bus_handler(ctx: &Ctx) -> anyhow::Result<RpcHandler> {
-    bus_handler_with_opts(ctx, Arc::clone(ctx.service()?), None, None, None)
+    bus_handler_with_opts(ctx, Arc::clone(ctx.service()?), None, None, None, None)
 }
 
 /// [`bus_handler`] wired with a host-local [`RestartController`] for `OP_RESTART`.
@@ -50,13 +50,39 @@ pub fn bus_handler_with_restart_version_and_ns(
     host_ver: Option<Arc<agent_bus::HostVersionState>>,
     serving: Option<StreamServing>,
 ) -> anyhow::Result<RpcHandler> {
-    bus_handler_with_opts(ctx, Arc::clone(ctx.service()?), restart, host_ver, serving)
+    bus_handler_with_opts(
+        ctx,
+        Arc::clone(ctx.service()?),
+        restart,
+        host_ver,
+        serving,
+        None,
+    )
+}
+
+/// [`bus_handler_with_restart_version_and_ns`] also wiring the inbound
+/// `OP_DP_NUDGE` handler for outbound-only Data Plane leaves.
+pub fn bus_handler_with_restart_version_ns_and_dp(
+    ctx: &Ctx,
+    restart: Option<Arc<RestartController>>,
+    host_ver: Option<Arc<agent_bus::HostVersionState>>,
+    serving: Option<StreamServing>,
+    dp_nudge: Option<agent_service::DpNudgeFn>,
+) -> anyhow::Result<RpcHandler> {
+    bus_handler_with_opts(
+        ctx,
+        Arc::clone(ctx.service()?),
+        restart,
+        host_ver,
+        serving,
+        dp_nudge,
+    )
 }
 
 /// bus_handler serving svc's ops (tests: a service with a config of its
 /// own); logs and resume still run on ctx's.
 pub fn bus_handler_with(ctx: &Ctx, svc: Arc<AgentService>) -> anyhow::Result<RpcHandler> {
-    bus_handler_with_opts(ctx, svc, None, None, None)
+    bus_handler_with_opts(ctx, svc, None, None, None, None)
 }
 
 fn bus_handler_with_opts(
@@ -65,6 +91,7 @@ fn bus_handler_with_opts(
     restart_ctrl: Option<Arc<RestartController>>,
     host_ver: Option<Arc<agent_bus::HostVersionState>>,
     serving: Option<StreamServing>,
+    dp_nudge: Option<agent_service::DpNudgeFn>,
 ) -> anyhow::Result<RpcHandler> {
     let share = ctx.share()?;
     let logs_share = share.clone();
@@ -141,6 +168,7 @@ fn bus_handler_with_opts(
                     )
                 },
             )),
+            dp_nudge,
         },
     ))
 }

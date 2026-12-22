@@ -1526,3 +1526,130 @@ async fn ipc_dp_sock_end_to_end_dial_target_resolver_audit_and_refused_gate() {
         StreamErrorCode::BadRequest
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dp_ipc_nudge_handler_registration_and_roundtrip() {
+    let (hub_dir, hub_id) = make_identity("hub");
+    let (leaf_dir, leaf_id) = make_identity("leaf");
+
+    let hub_ep = DpEndpoint::bind(
+        &hub_id,
+        trust_of(&[&leaf_id]),
+        DpConfig::hub("127.0.0.1:0".parse().unwrap()),
+    )
+    .unwrap();
+    let hub_udp = hub_ep.local_addr().unwrap();
+    let leaf_ep = DpEndpoint::bind(&leaf_id, trust_of(&[&hub_id]), DpConfig::leaf()).unwrap();
+
+    // Leaf serves echo target over QUIC.
+    leaf_ep.set_resolver(Some(target_resolver_fn(|caller, svc| async move {
+        assert_eq!(caller, "hub");
+        assert_eq!(svc, "echo");
+        let (a, b) = UnixStream::pair().unwrap();
+        tokio::spawn(async move {
+            let mut msg = read_to_eof_tokio_unix(&b).await;
+            msg.extend_from_slice(b":ack");
+            write_all_tokio_unix(&b, &msg).await;
+            let _ = b.into_std().map(|s| s.shutdown(Shutdown::Write));
+        });
+        Ok(ResolvedTarget {
+            stream: a,
+            on_close: None,
+        })
+    })));
+
+    let hub_sock = dp_socket_path(hub_dir.path());
+    let leaf_sock = dp_socket_path(leaf_dir.path());
+    let hub_ipc = DpIpcServer::bind(&hub_sock, hub_ep.clone()).unwrap();
+    let leaf_ipc = DpIpcServer::bind(&leaf_sock, leaf_ep.clone()).unwrap();
+
+    // Register blocking `RegisterNudgeHandler` on hub's `dp.sock` using a pipe wake fd.
+    let mut wake_fds = [0 as libc::c_int; 2];
+    assert_eq!(unsafe { libc::pipe(wake_fds.as_mut_ptr()) }, 0);
+    let (wake_rd, wake_wr) = (wake_fds[0], wake_fds[1]);
+    let stop_nudge = Arc::new(AtomicBool::new(false));
+    let stop_nudge_cl = Arc::clone(&stop_nudge);
+    let hub_sock_cl = hub_sock.clone();
+    let leaf_sock_cl = leaf_sock.clone();
+    let seen_port = Arc::new(AtomicUsize::new(0));
+    let seen_port_cl = Arc::clone(&seen_port);
+    let (reg_tx, reg_rx) = oneshot::channel::<()>();
+
+    let nudge_thread = std::thread::spawn(move || {
+        let sock = DpIpcClient::connect_nudge_handler(&hub_sock_cl).unwrap();
+        let _ = reg_tx.send(());
+        let handler: crate::dp::DpNudgeHandlerFn = Arc::new(move |leaf_host, dp_port| {
+            assert_eq!(leaf_host, "leaf");
+            seen_port_cl.store(dp_port as usize, Ordering::SeqCst);
+            let addr = format!("127.0.0.1:{dp_port}");
+            DpIpcClient::dial_peer(&leaf_sock_cl, "hub", &addr)
+        });
+        let _ =
+            DpIpcClient::run_nudge_handler_loop_with_wake(sock, handler, stop_nudge_cl, wake_rd);
+        unsafe {
+            libc::close(wake_rd);
+        }
+    });
+
+    tokio::time::timeout(TEST_TIMEOUT, reg_rx)
+        .await
+        .expect("nudge handler registration timeout")
+        .unwrap();
+
+    // Hub dials idle leaf (peer_addr = None): triggers IPC nudge -> leaf dials hub -> bi-stream opens!
+    let hub_sock_dial = hub_sock.clone();
+    let dial_res = tokio::task::spawn_blocking(move || {
+        let (mut viewer_app, viewer_bridge) = StdUnixStream::pair().unwrap();
+        let resp = DpIpcClient::dial(
+            &hub_sock_dial,
+            &DpDialParams::new("leaf", "echo"),
+            viewer_bridge.as_raw_fd(),
+        )
+        .unwrap();
+        assert_eq!(
+            resp,
+            DpIpcResp::Dial {
+                ok: true,
+                code: String::new(),
+                message: String::new(),
+                fallback_zenoh: false,
+            }
+        );
+        drop(viewer_bridge);
+
+        let mut ok_line = [0u8; 12];
+        viewer_app.read_exact(&mut ok_line).unwrap();
+        assert_eq!(&ok_line, b"{\"ok\":true}\n");
+        viewer_app.write_all(b"ping").unwrap();
+        viewer_app.shutdown(Shutdown::Write).unwrap();
+        let mut out = Vec::new();
+        viewer_app.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"ping:ack");
+    });
+
+    tokio::time::timeout(TEST_TIMEOUT, dial_res)
+        .await
+        .expect("hub->leaf IPC nudge dial timeout")
+        .unwrap();
+    assert_eq!(seen_port.load(Ordering::SeqCst), hub_udp.port() as usize);
+
+    // Verify stop_wake_rd cleanly exits nudge handler thread even while `hub_ipc` is still live.
+    stop_nudge.store(true, Ordering::SeqCst);
+    let b = [1u8];
+    unsafe {
+        let _ = libc::write(wake_wr, b.as_ptr().cast(), 1);
+        libc::close(wake_wr);
+    }
+    tokio::time::timeout(
+        TEST_TIMEOUT,
+        tokio::task::spawn_blocking(move || nudge_thread.join().unwrap()),
+    )
+    .await
+    .expect("nudge handler thread failed to exit on stop_wake_rd")
+    .unwrap();
+
+    leaf_ipc.shutdown().await;
+    hub_ipc.shutdown().await;
+    leaf_ep.shutdown().await;
+    hub_ep.shutdown().await;
+}

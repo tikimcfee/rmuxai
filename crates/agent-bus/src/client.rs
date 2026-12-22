@@ -29,16 +29,16 @@ use zenoh::sample::{Sample, SampleKind};
 
 use crate::contract::{
     AgentRef, CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, DeliverResponse,
-    ErrNoBus, FleetHost, FleetRequest, KeysRequest, KeysResponse, LOCAL_PROBE, LogsRequest,
-    LogsResponse, OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_INDEX, OP_KEYS, OP_LOGS, OP_MANAGE,
-    OP_READ_FILE, OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER, OP_SEND, OP_SPAWN,
-    OP_STAGE, OP_STATE, OP_STATUS, OP_STREAM, OP_TRANSCRIPT, ProbeRequest, ProbeResponse,
-    RESPONSE_DELIVER, RPCResponse, ReadFileRequest, ReadFileResponse, RespondRequest,
-    RespondResponse, RestartRequest, RestartResponse, ResumeRequest, ResumeResponse, ReviveRequest,
-    ReviveResponse, STAGE_STAGE, SUBJECT_ROOT, SendRequest, SendResponse, SpawnRequest,
-    SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse, StatusRequest,
-    StatusResponse, TranscriptRequest, TranscriptResponse, TranscriptSession,
-    TranscriptStreamFrame, subject_local, subject_rpc_from, validate_host,
+    DpNudgeRequest, ErrNoBus, FleetHost, FleetRequest, KeysRequest, KeysResponse, LOCAL_PROBE,
+    LogsRequest, LogsResponse, OP_CAPTURE, OP_CLEANUP, OP_DP_NUDGE, OP_FLEET, OP_INDEX, OP_KEYS,
+    OP_LOGS, OP_MANAGE, OP_READ_FILE, OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER,
+    OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_STREAM, OP_TRANSCRIPT, ProbeRequest,
+    ProbeResponse, RESPONSE_DELIVER, RPCResponse, ReadFileRequest, ReadFileResponse,
+    RespondRequest, RespondResponse, RestartRequest, RestartResponse, ResumeRequest,
+    ResumeResponse, ReviveRequest, ReviveResponse, STAGE_STAGE, SUBJECT_ROOT, SendRequest,
+    SendResponse, SpawnRequest, SpawnResponse, StageRequest, StageResponse, StateRequest,
+    StateResponse, StatusRequest, StatusResponse, TranscriptRequest, TranscriptResponse,
+    TranscriptSession, TranscriptStreamFrame, subject_local, subject_rpc_from, validate_host,
 };
 use crate::daemon::BUS_URL_FILE;
 use crate::runtime::{Context, ContextError, block_on};
@@ -1640,6 +1640,16 @@ impl RpcClient {
         let mut resp: ReadFileResponse = self.call(ctx, host, OP_READ_FILE, &req)?;
         resp.path = clean(&resp.path);
         Ok(resp)
+    }
+
+    /// Sends a one-shot Data Plane wakeup (`OP_DP_NUDGE`) to `host`, asking its
+    /// `agent-busd` to dial this hub's QUIC listener (`dp_port`, or `0` for the
+    /// leaf's configured default).
+    pub fn dp_nudge(&self, ctx: &Context, host: &str, dp_port: u16) -> anyhow::Result<()> {
+        if host.is_empty() {
+            anyhow::bail!("{OP_DP_NUDGE}: no host given");
+        }
+        self.call_unit(ctx, host, OP_DP_NUDGE, &DpNudgeRequest { dp_port })
     }
 
     /// Reads a remote agent's state, one key or (`req.key` empty) every key,

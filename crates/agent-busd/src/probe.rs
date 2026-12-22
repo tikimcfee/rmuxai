@@ -19,6 +19,7 @@ use std::str::FromStr;
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+use agent_bus::dp::DpEndpoint;
 use agent_bus::{
     PROBE_REASON_MANUAL, PROBE_REASON_NETWORK, PROBE_REASON_WAKE, ProbeRequest, ProbeResponse,
 };
@@ -157,8 +158,25 @@ pub fn parse_probe_request(payload: &[u8]) -> Result<ProbeEvent, String> {
     Ok(ProbeEvent { reason, gone_addrs })
 }
 
-/// Runs one probe against `session` and the process's live TLS links.
-pub async fn run_probe(session: &zenoh::Session, host: &str, event: &ProbeEvent) -> ProbeResponse {
+/// Runs one probe against `session`, the process's live TLS links, and the
+/// optional Fleet Data Plane QUIC endpoint (`B3`, `M7`).
+pub async fn run_probe(
+    session: &zenoh::Session,
+    host: &str,
+    event: &ProbeEvent,
+    dp: Option<&DpEndpoint>,
+) -> ProbeResponse {
+    if let Some(dp_ep) = dp {
+        dp_ep.on_probe_event(event.reason.as_str());
+        // `on_probe_event("network")` already calls `rebind_on_network_change()`
+        // on leaves; on `Wake` also rebind leaves so a post-sleep interface
+        // shift starts cleanly on a fresh UDP socket (strict no-op on hub, M7).
+        if event.reason == ProbeReason::Wake
+            && let Err(err) = dp_ep.rebind_on_network_change()
+        {
+            tracing::warn!(error = %err, "data plane leaf UDP rebind on wake failed");
+        }
+    }
     let (probe_seq, started) = note_probe_start();
     let active_before = zenoh_link_tls::active_links().len();
     tracing::info!(

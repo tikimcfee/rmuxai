@@ -33,6 +33,7 @@ fn enable_local_task_store(env: &mut TestEnv) {
                 .collect(),
             task_store: None,
             non_agent_namespaces: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1511,6 +1512,7 @@ fn dream_finding_writes_leading_kind_header_and_queues_when_hub_unreachable() {
             remote_ops: Vec::new(),
             task_store: Some(false),
             non_agent_namespaces: None,
+            ..Default::default()
         },
     )
     .unwrap();

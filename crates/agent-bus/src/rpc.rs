@@ -17,12 +17,12 @@ use crate::client::{CallbackSubscription, Conn, Msg};
 use crate::contract::{Caller, is_valid_name, rpc_caller_of, subject_rpc_any_caller};
 use crate::contract::{
     CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, DEFAULT_READ_FILE_BYTES,
-    DeliverResponse, FleetHost, FleetRequest, KeysRequest, KeysResponse, LogsRequest, LogsResponse,
-    MAX_READ_FILE_BYTES, MAX_READ_FILE_PATH_BYTES, MAX_TRANSCRIPT_REPLY,
-    MAX_TRANSCRIPT_SESSION_TOKEN, OP_CAPTURE, OP_CLEANUP, OP_FLEET, OP_INDEX, OP_KEYS, OP_LOGS,
-    OP_MANAGE, OP_PRACTICE, OP_READ_FILE, OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER,
-    OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_STREAM, OP_TASKS, OP_TRANSCRIPT,
-    PracticeReply, PracticeRequest, RESPONSE_DELIVER, RPCResponse, ReadFileRequest,
+    DeliverResponse, DpNudgeRequest, FleetHost, FleetRequest, KeysRequest, KeysResponse,
+    LogsRequest, LogsResponse, MAX_READ_FILE_BYTES, MAX_READ_FILE_PATH_BYTES, MAX_TRANSCRIPT_REPLY,
+    MAX_TRANSCRIPT_SESSION_TOKEN, OP_CAPTURE, OP_CLEANUP, OP_DP_NUDGE, OP_FLEET, OP_INDEX, OP_KEYS,
+    OP_LOGS, OP_MANAGE, OP_PRACTICE, OP_READ_FILE, OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE,
+    OP_ROSTER, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_STREAM, OP_TASKS,
+    OP_TRANSCRIPT, PracticeReply, PracticeRequest, RESPONSE_DELIVER, RPCResponse, ReadFileRequest,
     ReadFileResponse, RespondRequest, RespondResponse, RestartRequest, RestartResponse,
     ResumeRequest, ResumeResponse, ReviveRequest, ReviveResponse, STAGE_ACTIONS, STAGE_CLOSE,
     STAGE_LIST, STAGE_STAGE, SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest,
@@ -217,6 +217,11 @@ pub trait Handler: Send + Sync + 'static {
     fn read_file(&self, _ctx: &Context, _req: ReadFileRequest) -> anyhow::Result<ReadFileResponse> {
         anyhow::bail!("this host's bus doesn't serve {OP_READ_FILE}")
     }
+    /// One-shot hub -> leaf Data Plane wakeup (`OP_DP_NUDGE`): asks an
+    /// outbound-only leaf's `agent-busd` to dial the verified calling hub.
+    fn dp_nudge(&self, _ctx: &Context, _req: DpNudgeRequest) -> anyhow::Result<()> {
+        anyhow::bail!("this host's bus doesn't serve {OP_DP_NUDGE}")
+    }
 }
 
 type OpRunner = fn(&Context, &dyn Handler, &[u8]) -> anyhow::Result<Option<Box<RawValue>>>;
@@ -243,6 +248,7 @@ const RPC_OPS: &[(&str, OpRunner)] = &[
     (OP_RESTART, run_restart),
     (OP_TRANSCRIPT, run_transcript),
     (OP_READ_FILE, run_read_file),
+    (OP_DP_NUDGE, run_dp_nudge),
 ];
 
 fn find_op(op: &str) -> Option<(&'static str, OpRunner)> {
@@ -645,6 +651,16 @@ fn run_read_file(
     encode_opt(OP_READ_FILE, h.read_file(ctx, req)?)
 }
 
+fn run_dp_nudge(
+    ctx: &Context,
+    h: &dyn Handler,
+    data: &[u8],
+) -> anyhow::Result<Option<Box<RawValue>>> {
+    let req: DpNudgeRequest = decode(OP_DP_NUDGE, data)?;
+    h.dp_nudge(ctx, req)?;
+    Ok(None)
+}
+
 fn run_state(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
     let req: StateRequest = decode(OP_STATE, data)?;
     validate_agent(&req.agent)?;
@@ -1031,6 +1047,7 @@ const CACHE_KEEPING_OPS: &[&str] = &[
     OP_PRACTICE,
     OP_TRANSCRIPT,
     OP_READ_FILE,
+    OP_DP_NUDGE,
 ];
 
 // MAX_CACHED_REPLIES bounds the distinct manage requests kept at once.

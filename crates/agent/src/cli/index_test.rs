@@ -379,6 +379,7 @@ fn leaf_index_sync_keeps_work_corpus_on_hub_error_and_matches_hub_doc_ids() {
             remote_ops: Vec::new(),
             task_store: Some(false),
             non_agent_namespaces: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -551,6 +552,7 @@ fn leaf_index_sync_keeps_work_corpus_on_hub_error_and_matches_hub_doc_ids() {
             remote_ops: Vec::new(),
             task_store: Some(false),
             non_agent_namespaces: None,
+            ..Default::default()
         },
     )
     .unwrap();

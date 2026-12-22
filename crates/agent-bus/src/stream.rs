@@ -89,14 +89,15 @@ use crate::client::{
 };
 use crate::contract::{
     MAX_STREAMS_PER_CALLER, MAX_STREAMS_PER_HOST, OP_STREAM, PROBE_REASON_MANUAL,
-    PROBE_REASON_NETWORK, PROBE_REASON_WAKE, ProbeRequest, STREAM_CHUNK_MAX, STREAM_DIR_C2S,
-    STREAM_DIR_S2C, STREAM_ERR_BAD_REQUEST, STREAM_ERR_BUS_DOWN, STREAM_ERR_HOST_OFFLINE,
-    STREAM_ERR_LOCAL, STREAM_ERR_NO_HOST, STREAM_ERR_NOT_FOUND, STREAM_ERR_NOT_READY,
-    STREAM_ERR_REFUSED, STREAM_ERR_TIMEOUT, STREAM_ERR_TOO_MANY, STREAM_WIN_THRESHOLD,
-    STREAM_WINDOW, StreamCounts, StreamOpenReply, StreamOpenRequest, host_of_key,
-    stream_open_caller_of, stream_token_parts, subject_alive, subject_local, subject_serves,
-    subject_stream_data, subject_stream_open, subject_stream_open_any_caller, subject_stream_token,
-    validate_host, validate_stream_id, validate_stream_service,
+    PROBE_REASON_NETWORK, PROBE_REASON_WAKE, ProbeRequest, SERVES_DP, STREAM_CHUNK_MAX,
+    STREAM_DIR_C2S, STREAM_DIR_S2C, STREAM_ERR_BAD_REQUEST, STREAM_ERR_BUS_DOWN,
+    STREAM_ERR_HOST_OFFLINE, STREAM_ERR_LOCAL, STREAM_ERR_NO_HOST, STREAM_ERR_NOT_FOUND,
+    STREAM_ERR_NOT_READY, STREAM_ERR_REFUSED, STREAM_ERR_TIMEOUT, STREAM_ERR_TOO_MANY,
+    STREAM_WIN_THRESHOLD, STREAM_WINDOW, StreamCounts, StreamOpenReply, StreamOpenRequest,
+    host_of_key, serves_dp_key, stream_open_caller_of, stream_token_parts, subject_alive,
+    subject_local, subject_serves, subject_stream_data, subject_stream_open,
+    subject_stream_open_any_caller, subject_stream_token, validate_host, validate_stream_id,
+    validate_stream_service,
 };
 use crate::identity::{canonical_host, load_peers};
 use crate::runtime::{CancelFn, Context, ContextError, block_on};
@@ -2545,6 +2546,7 @@ struct LinkState {
     alive_conn: Option<Conn>,
     alive_hosts: HashSet<String>,
     serves_stream_hosts: HashSet<String>,
+    serves_dp_hosts: HashSet<String>,
     seen_hosts: HashSet<String>,
     known_hosts: HashSet<String>,
     ready_hosts: HashSet<String>,
@@ -2614,6 +2616,7 @@ impl LinkState {
             alive_conn: None,
             alive_hosts: HashSet::new(),
             serves_stream_hosts: HashSet::new(),
+            serves_dp_hosts: HashSet::new(),
             seen_hosts: HashSet::new(),
             known_hosts: HashSet::new(),
             ready_hosts: HashSet::new(),
@@ -2881,6 +2884,8 @@ impl OpenedStream {
 #[cfg(feature = "test-seams")]
 type BarrierWaitHook = Arc<dyn Fn() + Send + Sync>;
 
+pub type PeerLinkUpHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 pub struct LinkTracker {
     own_host: String,
     bus_dir: Option<PathBuf>,
@@ -2894,6 +2899,7 @@ pub struct LinkTracker {
     state: Mutex<LinkState>,
     state_cv: Condvar,
     pumps_cv: Condvar,
+    on_peer_link_up: Mutex<Option<PeerLinkUpHook>>,
     #[cfg(feature = "test-seams")]
     drop_probe_barrier: AtomicBool,
     #[cfg(feature = "test-seams")]
@@ -2965,6 +2971,7 @@ impl LinkTracker {
             state: Mutex::new(LinkState::new()),
             state_cv: Condvar::new(),
             pumps_cv: Condvar::new(),
+            on_peer_link_up: Mutex::new(None),
             #[cfg(feature = "test-seams")]
             drop_probe_barrier: AtomicBool::new(false),
             #[cfg(feature = "test-seams")]
@@ -2989,6 +2996,57 @@ impl LinkTracker {
             .on_barrier_wait
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    /// Registers a non-blocking callback invoked whenever a peer host comes up
+    /// (`alive` put or link transition to ready), used to clear Data Plane
+    /// `udp_failed` caches strictly on events (`J9`).
+    pub fn set_on_peer_link_up(&self, hook: Option<PeerLinkUpHook>) {
+        *self
+            .on_peer_link_up
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    fn notify_peer_link_up(&self, host: &str) {
+        let hook = self
+            .on_peer_link_up
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = hook {
+            cb(host);
+        }
+    }
+
+    /// Reports whether `host` currently advertises `rmux/<host>/serves/dp`.
+    pub fn host_serves_dp(&self, host: &str) -> bool {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.serves_dp_hosts.contains(host)
+    }
+
+    /// Waits event-driven until `host` is (or is not) advertising `serves/dp`.
+    #[doc(hidden)]
+    pub fn wait_host_serves_dp(&self, host: &str, expected: bool, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if st.serves_dp_hosts.contains(host) == expected {
+                return true;
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return false;
+            }
+            let (guard, res) = self
+                .state_cv
+                .wait_timeout(st, rem)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+            if res.timed_out() {
+                return st.serves_dp_hosts.contains(host) == expected;
+            }
+        }
     }
 
     /// Waits event-driven until `host` is (or is not) tracked as `alive`.
@@ -3087,6 +3145,7 @@ impl LinkTracker {
         let mut sub = alive_conn.subscribe_keys(&[
             SubscribeKey::Alive(subject_alive("*")),
             SubscribeKey::Alive(subject_serves("*", OP_STREAM)),
+            SubscribeKey::Alive(serves_dp_key("*")),
             SubscribeKey::Put(probe_barrier_key.clone()),
         ])?;
         alive_conn.flush_timeout(self.open_timeout)?;
@@ -3109,6 +3168,7 @@ impl LinkTracker {
             st.alive_conn = Some(alive_conn.clone());
             st.alive_hosts.clear();
             st.serves_stream_hosts.clear();
+            st.serves_dp_hosts.clear();
             st.ready_hosts.clear();
             st.pending_probe_down_reason.clear();
             st.cleared_probe_gens.clear();
@@ -3118,6 +3178,7 @@ impl LinkTracker {
         on_ready();
 
         let serves_suffix = format!("serves/{OP_STREAM}");
+        let serves_dp_suffix = format!("serves/{SERVES_DP}");
         while let Ok(msg) = sub.next_msg_ctx(&loop_ctx) {
             // L5: on any dropped liveliness event, abort all active outgoing
             // streams, mark ready hosts down, and re-subscribe to resnapshot.
@@ -3136,6 +3197,7 @@ impl LinkTracker {
                     }
                     st.alive_hosts.clear();
                     st.serves_stream_hosts.clear();
+                    st.serves_dp_hosts.clear();
                     st.ready_hosts.clear();
                     st.pending_probe_down_reason.clear();
                     st.cleared_probe_gens.clear();
@@ -3157,6 +3219,7 @@ impl LinkTracker {
                 match alive_conn.subscribe_keys(&[
                     SubscribeKey::Alive(subject_alive("*")),
                     SubscribeKey::Alive(subject_serves("*", OP_STREAM)),
+                    SubscribeKey::Alive(serves_dp_key("*")),
                     SubscribeKey::Put(probe_barrier_key.clone()),
                 ]) {
                     Ok(new_sub) => {
@@ -3236,7 +3299,36 @@ impl LinkTracker {
                     "wake-timeline: liveliness"
                 );
                 if let Some(log) = ready_log {
+                    let became_up = log.up;
                     log.emit();
+                    if became_up {
+                        self.notify_peer_link_up(alive_host);
+                    }
+                } else if !deleted {
+                    self.notify_peer_link_up(alive_host);
+                }
+                continue;
+            }
+            let serves_dp_host = host_of_key(&msg.subject, &serves_dp_suffix);
+            if !serves_dp_host.is_empty() {
+                if serves_dp_host.eq_ignore_ascii_case(&self.own_host) {
+                    continue;
+                }
+                {
+                    let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.session_id != session_id {
+                        break;
+                    }
+                    if !deleted {
+                        st.serves_dp_hosts.insert(serves_dp_host.to_string());
+                        st.seen_hosts.insert(serves_dp_host.to_string());
+                    } else {
+                        st.serves_dp_hosts.remove(serves_dp_host);
+                    }
+                    self.state_cv.notify_all();
+                }
+                if !deleted {
+                    self.notify_peer_link_up(serves_dp_host);
                 }
                 continue;
             }
@@ -3287,7 +3379,11 @@ impl LinkTracker {
                     "wake-timeline: liveliness"
                 );
                 if let Some(log) = ready_log {
+                    let became_up = log.up;
                     log.emit();
+                    if became_up {
+                        self.notify_peer_link_up(serves_host);
+                    }
                 }
             }
         }
@@ -3307,6 +3403,7 @@ impl LinkTracker {
             st.alive_conn = None;
             st.alive_hosts.clear();
             st.serves_stream_hosts.clear();
+            st.serves_dp_hosts.clear();
             st.ready_hosts.clear();
             st.pending_probe_down_reason.clear();
             st.cleared_probe_gens.clear();
@@ -3579,6 +3676,94 @@ impl LinkTracker {
             other => other,
         };
         StreamDialError::new(final_code, message)
+    }
+
+    /// Checks B1 readiness (`bus_up`, known host, `alive`, `serves/stream`)
+    /// without opening a Zenoh stream yet, returning `(canonical_host,
+    /// Ok(peer_serves_dp))` when the host is ready to dial.
+    pub fn check_dial_gate(
+        &self,
+        raw_host: &str,
+        service: &str,
+    ) -> (String, Result<bool, StreamDialError>) {
+        let host = match &self.bus_dir {
+            Some(dir) => canonical_host(dir, &self.own_host, raw_host),
+            None => raw_host.to_string(),
+        };
+        if let Err(e) = validate_host(&host) {
+            return (
+                host,
+                Err(StreamDialError::new(
+                    StreamErrorCode::NoHost,
+                    format!("{e:#}"),
+                )),
+            );
+        }
+        if host.eq_ignore_ascii_case(&self.own_host) {
+            return (
+                host.clone(),
+                Err(StreamDialError::new(
+                    StreamErrorCode::Local,
+                    format!("host {host} is this bus's own host: dial the termd socket directly"),
+                )),
+            );
+        }
+        if let Err(e) = validate_stream_service(service) {
+            return (
+                host,
+                Err(StreamDialError::new(
+                    StreamErrorCode::BadRequest,
+                    format!("{e:#}"),
+                )),
+            );
+        }
+        let gate: Result<bool, Option<StreamDialError>> = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.bus_up || st.conn.is_none() {
+                Err(Some(StreamDialError::new(
+                    StreamErrorCode::BusDown,
+                    "local bus is not connected",
+                )))
+            } else if !Self::is_known_host_in_memory(&st, &host) {
+                Err(None)
+            } else if !st.alive_hosts.contains(&host) {
+                Err(Some(StreamDialError::new(
+                    StreamErrorCode::HostOffline,
+                    format!("host {host} is offline"),
+                )))
+            } else if !st.serves_stream_hosts.contains(&host) {
+                Err(Some(StreamDialError::new(
+                    StreamErrorCode::NotReady,
+                    format!("host {host} is not advertising serves/stream yet"),
+                )))
+            } else {
+                Ok(st.serves_dp_hosts.contains(&host))
+            }
+        };
+        let res = match gate {
+            Ok(serves_dp) => Ok(serves_dp),
+            Err(Some(e)) => Err(e),
+            Err(None) => {
+                let trusted = self.bus_dir.as_deref().is_some_and(|dir| {
+                    load_peers(dir)
+                        .unwrap_or_default()
+                        .iter()
+                        .any(|p| p.host == host)
+                });
+                if trusted {
+                    Err(StreamDialError::new(
+                        StreamErrorCode::HostOffline,
+                        format!("host {host} is offline"),
+                    ))
+                } else {
+                    Err(StreamDialError::new(
+                        StreamErrorCode::NoHost,
+                        format!("unknown host {host:?}"),
+                    ))
+                }
+            }
+        };
+        (host, res)
     }
 
     /// Opens a remote byte stream to `(raw_host, service)` following strict

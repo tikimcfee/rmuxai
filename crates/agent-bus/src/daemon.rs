@@ -57,8 +57,30 @@ pub struct DaemonConfig {
     pub busd_path: Option<PathBuf>,
 }
 
+/// Optional Fleet Data Plane (`rmux-dp/1`) flags forwarded to `agent-busd`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DaemonDpConfig {
+    /// Hub QUIC UDP listen address (`--dp-listen <addr>`), e.g. `0.0.0.0:7423`
+    /// or `[::]:7423`. `None` / empty = outbound-only leaf (or no DP on a hub).
+    pub dp_listen: Option<String>,
+    /// Default Data Plane UDP port (`--dp-port <u16>`).
+    pub dp_port: Option<u16>,
+    /// Enable tight-RAM edge flow-control overrides (`--dp-edge`).
+    pub dp_edge: bool,
+    /// UDP GSO mode override: `"auto"`, `"on"`, or `"off"` (`--dp-gso`).
+    pub dp_gso: Option<String>,
+    /// Bounded QUIC connect / nudge wait timeout in milliseconds (`--dp-connect-timeout-ms`).
+    pub dp_connect_timeout_ms: Option<u64>,
+    /// Loss detection packet reordering threshold (`--dp-packet-threshold`).
+    pub dp_packet_threshold: Option<u32>,
+    /// ACK frequency max ACK delay in milliseconds (`--dp-max-ack-delay-ms`).
+    pub dp_max_ack_delay_ms: Option<u64>,
+    /// Disable the QUIC Data Plane entirely (`--dp-disabled`).
+    pub dp_disabled: bool,
+}
+
 /// Launch mode overrides for [`start_daemon_with`].
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct LaunchOptions {
     /// Forces the pipe-less (`--no-stdio`, `busd.ready` / `busd.links`, stop by
     /// pid) code path even on non-macOS hosts.
@@ -66,6 +88,9 @@ pub struct LaunchOptions {
     /// Optional override for how long [`start_daemon_with`] waits for `busd.ready`
     /// (defaults to [`BUSD_READY_TIMEOUT`]).
     pub ready_timeout: Option<Duration>,
+    /// Optional Data Plane CLI flags threaded into `agent-busd` (preserving
+    /// macOS disclaimed `Info.plist` launch in `start_pipeless`).
+    pub dp: DaemonDpConfig,
 }
 
 #[derive(Deserialize)]
@@ -75,6 +100,8 @@ struct ReadyReply {
     client_url: String,
     #[serde(default)]
     leaf_addr: String,
+    #[serde(default)]
+    dp_addr: String,
 }
 
 #[derive(Deserialize)]
@@ -339,6 +366,7 @@ pub struct Daemon {
     owner: RuntimeOwner,
     client_url: String,
     leaf_addr: String,
+    dp_addr: String,
     disclaimed: bool,
     monitor: ProcMonitor,
     io: Mutex<Option<DaemonIo>>,
@@ -480,6 +508,17 @@ pub fn start_daemon_pipeless(cfg: DaemonConfig) -> anyhow::Result<Daemon> {
     )
 }
 
+/// Starts `agent-busd` with Data Plane configuration overrides.
+pub fn start_daemon_with_dp(cfg: DaemonConfig, dp: DaemonDpConfig) -> anyhow::Result<Daemon> {
+    start_daemon_with(
+        cfg,
+        LaunchOptions {
+            dp,
+            ..Default::default()
+        },
+    )
+}
+
 /// Starts `agent-busd` with explicit [`LaunchOptions`].
 pub fn start_daemon_with(cfg: DaemonConfig, opts: LaunchOptions) -> anyhow::Result<Daemon> {
     crate::zconfig::check_bus_socket_path_len(&cfg.dir)?;
@@ -490,13 +529,13 @@ pub fn start_daemon_with(cfg: DaemonConfig, opts: LaunchOptions) -> anyhow::Resu
 
     let ready_timeout = opts.ready_timeout.unwrap_or(BUSD_READY_TIMEOUT);
     if cfg!(target_os = "macos") || opts.force_pipeless {
-        start_pipeless(cfg, &bin, ready_timeout)
+        start_pipeless(cfg, &opts.dp, &bin, ready_timeout)
     } else {
-        start_piped(cfg, &bin)
+        start_piped(cfg, &opts.dp, &bin)
     }
 }
 
-fn busd_args(cfg: &DaemonConfig, no_stdio: bool) -> Vec<String> {
+fn busd_args(cfg: &DaemonConfig, dp: &DaemonDpConfig, no_stdio: bool) -> Vec<String> {
     let mut args = vec![
         "--dir".to_string(),
         cfg.dir.to_string_lossy().into_owned(),
@@ -512,6 +551,43 @@ fn busd_args(cfg: &DaemonConfig, no_stdio: bool) -> Vec<String> {
     if let Some(ref ops) = cfg.remote_ops {
         args.push("--remote-ops".to_string());
         args.push(ops.join(","));
+    }
+    if let Some(ref addr) = dp.dp_listen
+        && !addr.is_empty()
+    {
+        args.push("--dp-listen".to_string());
+        args.push(addr.clone());
+    }
+    if let Some(port) = dp.dp_port
+        && port != crate::dp::DEFAULT_DP_PORT
+    {
+        args.push("--dp-port".to_string());
+        args.push(port.to_string());
+    }
+    if dp.dp_edge {
+        args.push("--dp-edge".to_string());
+    }
+    if let Some(ref gso) = dp.dp_gso
+        && !gso.is_empty()
+        && gso != "auto"
+    {
+        args.push("--dp-gso".to_string());
+        args.push(gso.clone());
+    }
+    if let Some(ms) = dp.dp_connect_timeout_ms {
+        args.push("--dp-connect-timeout-ms".to_string());
+        args.push(ms.to_string());
+    }
+    if let Some(th) = dp.dp_packet_threshold {
+        args.push("--dp-packet-threshold".to_string());
+        args.push(th.to_string());
+    }
+    if let Some(ms) = dp.dp_max_ack_delay_ms {
+        args.push("--dp-max-ack-delay-ms".to_string());
+        args.push(ms.to_string());
+    }
+    if dp.dp_disabled {
+        args.push("--dp-disabled".to_string());
     }
     if no_stdio {
         args.push("--no-stdio".to_string());
@@ -610,11 +686,12 @@ fn safe_bus_log_path(dir: &Path) -> Option<PathBuf> {
 
 fn start_pipeless(
     cfg: DaemonConfig,
+    dp: &DaemonDpConfig,
     bin: &Path,
     ready_timeout: Duration,
 ) -> anyhow::Result<Daemon> {
     clean_pipeless_files(&cfg.dir);
-    let args = busd_args(&cfg, true);
+    let args = busd_args(&cfg, dp, true);
     let bin_str = bin.to_string_lossy();
 
     let already_disclaimed = std::env::var_os(DISCLAIMED_ENV).is_some_and(|v| !v.is_empty());
@@ -737,14 +814,15 @@ fn start_pipeless(
         dir: cfg.dir,
         client_url: ready.client_url,
         leaf_addr: resolved_leaf_addr(ready.leaf_addr, &cfg.leaf_listen),
+        dp_addr: ready.dp_addr,
         disclaimed,
         monitor,
         io: Mutex::new(Some(DaemonIo::Pipeless)),
     })
 }
 
-fn start_piped(cfg: DaemonConfig, bin: &Path) -> anyhow::Result<Daemon> {
-    let args = busd_args(&cfg, false);
+fn start_piped(cfg: DaemonConfig, dp: &DaemonDpConfig, bin: &Path) -> anyhow::Result<Daemon> {
+    let args = busd_args(&cfg, dp, false);
     let mut cmd = Command::new(bin);
     cmd.args(&args)
         .stdin(Stdio::piped())
@@ -817,6 +895,7 @@ fn start_piped(cfg: DaemonConfig, bin: &Path) -> anyhow::Result<Daemon> {
         dir: cfg.dir,
         client_url: ready.client_url,
         leaf_addr: resolved_leaf_addr(ready.leaf_addr, &cfg.leaf_listen),
+        dp_addr: ready.dp_addr,
         disclaimed: false,
         monitor,
         io: Mutex::new(Some(DaemonIo::Piped {
@@ -974,6 +1053,12 @@ impl Daemon {
     /// Where the hub accepts peer links (`"host:port"`), or `""` if not a hub.
     pub fn leaf_addr(&self) -> &str {
         &self.leaf_addr
+    }
+
+    /// Where the hub accepts Data Plane QUIC links (`"ip:port"`), or `""` if
+    /// not listening on UDP.
+    pub fn dp_addr(&self) -> &str {
+        &self.dp_addr
     }
 
     /// Whether `agent-busd` was spawned as a disclaimed responsible process on macOS.

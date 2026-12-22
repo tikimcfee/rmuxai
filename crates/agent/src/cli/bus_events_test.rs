@@ -77,6 +77,7 @@ fn test_store_changes_are_published() {
                 .collect(),
             task_store: Some(true),
             non_agent_namespaces: None,
+            ..Default::default()
         },
     )
     .unwrap();

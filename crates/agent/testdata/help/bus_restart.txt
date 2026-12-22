@@ -13,7 +13,7 @@ start saves them, so a later agent bus start (after a reboot, say) runs
 the same way. A list saved by an earlier agent stays as saved: give the
 whole list to serve what the default now serves (every op).
 
-  every op:   --remote-ops status,capture,send,respond,keys,spawn,logs,resume,fleet,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript,read_file
+  every op:   --remote-ops status,capture,send,respond,keys,spawn,logs,resume,fleet,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript,read_file,dp_nudge
 
 Usage:
   agent bus restart [flags]
@@ -25,6 +25,11 @@ Examples:
   agent bus restart --remote-ops status,capture,send,respond,logs,fleet,manage,roster,state,stream   # narrowed: no keys, spawn, resume or cleanup
 
 Flags:
+      --dp-disabled                   Disable the QUIC Data Plane (use Zenoh BusStream only)
+      --dp-edge                       Use tight-RAM Data Plane flow-control budgets for edge devices
+      --dp-gso string                 Data Plane UDP GSO mode instead: auto, on, or off
+      --dp-listen string              Accept Data Plane QUIC links on this UDP address instead ("" stops listening)
+      --dp-port int                   Default Data Plane UDP port for dialing the hub (default 7423)
   -h, --help                          help for restart
       --listen string                 Accept peer links on this address instead ("" stops accepting them)
       --non-agent-namespaces string   Serve non-agent termd namespaces (rs-stage, default, etc.) over stream instead: on or off (default: on)

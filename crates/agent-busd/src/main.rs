@@ -37,17 +37,21 @@ mod probe;
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
+use std::net::SocketAddr;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use agent_bus::dp::{
+    DEFAULT_DP_PORT, DpConfig, DpEndpoint, DpIpcServer, PeerTrustTable, dp_socket_path,
+};
 use agent_bus::zconfig::{self, RouterSpec};
 use agent_bus::{
     BUS_LOG_FILE, BUS_URL_FILE, BUSD_ERR_FILE, BUSD_LINKS_FILE, BUSD_READY_FILE, DISCLAIMED_ENV,
-    LOCAL_PROBE, RuntimeOwner, SingleWriteAppendFile, load_identity, load_peers,
-    remove_owned_runtime_files, subject_local, validate_host,
+    Identity, LOCAL_PROBE, PeerBundle, RuntimeOwner, SingleWriteAppendFile, load_identity,
+    load_peers, remove_owned_runtime_files, subject_local, validate_host,
 };
 use serde::Serialize;
 use tokio::signal::unix::{SignalKind, signal};
@@ -69,12 +73,20 @@ struct CliArgs {
     keep_alive: Option<usize>,
     backoff_init_ms: Option<u64>,
     backoff_max_ms: Option<u64>,
+    dp_listen: String,
+    dp_port: u16,
+    dp_edge: bool,
+    dp_gso: Option<bool>,
+    dp_connect_timeout_ms: Option<u64>,
+    dp_packet_threshold: Option<u32>,
+    dp_max_ack_delay_ms: Option<u64>,
+    dp_disabled: bool,
 }
 
 #[derive(Debug)]
 enum ParseOutcome {
     Help,
-    Run(CliArgs),
+    Run(Box<CliArgs>),
 }
 
 #[derive(Debug)]
@@ -89,6 +101,8 @@ struct ReadyReply<'a> {
     pid: u32,
     client_url: &'a str,
     leaf_addr: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    dp_addr: &'a str,
 }
 
 #[derive(Serialize)]
@@ -340,6 +354,8 @@ fn run_checked(cli: &CliArgs, parent_pid: i32) -> anyhow::Result<()> {
         cli,
         parent_pid,
         zcfg,
+        &id,
+        &peers,
         listen.as_ref(),
         &peer_names,
     ));
@@ -354,6 +370,8 @@ async fn serve_router(
     cli: &CliArgs,
     parent_pid: i32,
     zcfg: zenoh::Config,
+    id: &Identity,
+    peers: &[PeerBundle],
     listen: Option<&ListenSpec>,
     peer_names: &[&str],
 ) -> anyhow::Result<()> {
@@ -495,6 +513,8 @@ async fn serve_router(
                 cli,
                 parent_pid,
                 &session,
+                id,
+                peers,
                 &leaf_addr,
                 peer_names,
                 peer_rx,
@@ -623,6 +643,8 @@ async fn serve_open_session(
     cli: &CliArgs,
     parent_pid: i32,
     session: &zenoh::Session,
+    id: &Identity,
+    peers: &[PeerBundle],
     leaf_addr: &str,
     peer_names: &[&str],
     mut peer_rx: mpsc::UnboundedReceiver<PeerEvent>,
@@ -661,6 +683,25 @@ async fn serve_open_session(
         .await
         .map_err(|e| anyhow::anyhow!("declaring probe queryable on {probe_key}: {e}"))?;
 
+    // Start the QUIC Data Plane (`agent-bus::dp`) + `<bus_dir>/dp.sock` BEFORE
+    // publishing `busd.ready` so `agent bus run` can connect immediately upon
+    // startup with zero races (`B1`).
+    let mut dp_runtime = match start_data_plane(cli, id, peers, !leaf_addr.is_empty()) {
+        Ok(rt) => rt,
+        Err(e) => {
+            if let Some(pw) = parent_watch.take() {
+                pw.stop().await;
+            }
+            flush_task.abort();
+            let _ = probe_queryable.undeclare().await;
+            return Err(e);
+        }
+    };
+    let dp_addr = dp_runtime
+        .as_ref()
+        .map(|rt| rt.listen_addr.clone())
+        .unwrap_or_default();
+
     let role = if leaf_addr.is_empty() { "leaf" } else { "hub" };
     let parent_watch_mode = if parent_watch.is_some() {
         "kernel"
@@ -671,6 +712,8 @@ async fn serve_open_session(
         host = %cli.host,
         role = role,
         listen = %leaf_addr,
+        dp_listen = %dp_addr,
+        dp_enabled = dp_runtime.is_some(),
         peers = %peer_names.join(","),
         parent_watch = parent_watch_mode,
         "agent-busd started"
@@ -693,6 +736,7 @@ async fn serve_open_session(
         pid: std::process::id(),
         client_url: &client_url,
         leaf_addr,
+        dp_addr: &dp_addr,
     };
     let mut ready_bytes = serde_json::to_vec(&ready)?;
     ready_bytes.push(b'\n');
@@ -701,6 +745,9 @@ async fn serve_open_session(
 
     let mut stdin_rx = if !cli.no_stdio {
         if let Err(e) = write_stdout_line(&ready_bytes) {
+            if let Some(dp) = dp_runtime.take() {
+                dp.shutdown().await;
+            }
             if let Some(pw) = parent_watch.take() {
                 pw.stop().await;
             }
@@ -719,6 +766,7 @@ async fn serve_open_session(
         let session = session.clone();
         let host = cli.host.clone();
         let shutdown = probe_shutdown.clone();
+        let dp_for_probe = dp_runtime.as_ref().map(|rt| rt.endpoint.clone());
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -738,7 +786,12 @@ async fn serve_open_session(
                                 let reply = tokio::select! {
                                     biased;
                                     _ = shutdown.cancelled() => break,
-                                    reply = probe::run_probe(&session, &host, &ev) => reply,
+                                    reply = probe::run_probe(
+                                        &session,
+                                        &host,
+                                        &ev,
+                                        dp_for_probe.as_ref(),
+                                    ) => reply,
                                 };
                                 if let Ok(bytes) = serde_json::to_vec(&reply) {
                                     let _ = query.reply(key, bytes).await;
@@ -767,7 +820,12 @@ async fn serve_open_session(
                         tokio::select! {
                             biased;
                             _ = shutdown.cancelled() => break,
-                            _ = probe::run_probe(&session, &host, &ev) => {}
+                            _ = probe::run_probe(
+                                &session,
+                                &host,
+                                &ev,
+                                dp_for_probe.as_ref(),
+                            ) => {}
                         }
                     }
                 }
@@ -852,8 +910,112 @@ async fn serve_open_session(
     if !run_shutdown_step("probe_task", rem(), &mut probe_task).await {
         probe_task.abort();
     }
+    if let Some(dp) = dp_runtime.take() {
+        run_shutdown_step(
+            "dp.shutdown",
+            rem().max(SHUTDOWN_STEP_TIMEOUT),
+            dp.shutdown(),
+        )
+        .await;
+    }
     flush_task.abort();
     Ok(())
+}
+
+struct DpRuntime {
+    endpoint: DpEndpoint,
+    ipc_server: DpIpcServer,
+    listen_addr: String,
+}
+
+impl DpRuntime {
+    async fn shutdown(self) {
+        self.ipc_server.shutdown().await;
+        self.endpoint.shutdown().await;
+    }
+}
+
+fn parse_dp_listen(raw: &str) -> anyhow::Result<SocketAddr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("empty --dp-listen address");
+    }
+    if let Some(port_str) = trimmed.strip_prefix(':') {
+        let port: u16 = port_str
+            .parse()
+            .map_err(|e| anyhow::anyhow!("invalid --dp-listen {raw:?}: {e}"))?;
+        return Ok(SocketAddr::from(([0, 0, 0, 0], port)));
+    }
+    trimmed
+        .parse::<SocketAddr>()
+        .map_err(|e| anyhow::anyhow!("invalid --dp-listen {raw:?}: {e}"))
+}
+
+fn build_dp_config(cli: &CliArgs, is_zenoh_hub: bool) -> anyhow::Result<Option<DpConfig>> {
+    if cli.dp_disabled {
+        return Ok(None);
+    }
+    let mut cfg = if !cli.dp_listen.is_empty() {
+        let addr = parse_dp_listen(&cli.dp_listen)?;
+        DpConfig::hub(addr)
+    } else if is_zenoh_hub {
+        // A hub without explicit `--dp-listen` does not open a UDP port.
+        return Ok(None);
+    } else {
+        DpConfig::leaf()
+    };
+    cfg.default_port = cli.dp_port;
+    cfg.edge_profile = cli.dp_edge;
+    cfg.enable_gso = cli.dp_gso;
+    if let Some(ms) = cli.dp_connect_timeout_ms {
+        cfg.connect_timeout = Duration::from_millis(ms);
+    }
+    if let Some(th) = cli.dp_packet_threshold {
+        cfg.packet_threshold = th;
+    }
+    if let Some(ms) = cli.dp_max_ack_delay_ms {
+        cfg.max_ack_delay = Some(Duration::from_millis(ms));
+    }
+    Ok(Some(cfg))
+}
+
+fn start_data_plane(
+    cli: &CliArgs,
+    id: &Identity,
+    peers: &[PeerBundle],
+    is_zenoh_hub: bool,
+) -> anyhow::Result<Option<DpRuntime>> {
+    let Some(dp_cfg) = build_dp_config(cli, is_zenoh_hub)? else {
+        return Ok(None);
+    };
+    // Match `zconfig.rs`: a hub trusts every peer bundle; a leaf trusts only
+    // its hub bundle(s) carrying a `url`.
+    let trust = if dp_cfg.is_hub {
+        PeerTrustTable::from_peers(peers)?
+    } else {
+        let hubs: Vec<PeerBundle> = peers
+            .iter()
+            .filter(|p| !p.url.is_empty())
+            .cloned()
+            .collect();
+        PeerTrustTable::from_peers(&hubs)?
+    };
+    let listen_configured = dp_cfg.listen_addr.is_some();
+    let endpoint = DpEndpoint::bind(id, trust, dp_cfg)?;
+    let listen_addr = if listen_configured {
+        endpoint
+            .local_addr()
+            .map(|a| a.to_string())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let ipc_server = DpIpcServer::bind(&dp_socket_path(&cli.dir), endpoint.clone())?;
+    Ok(Some(DpRuntime {
+        endpoint,
+        ipc_server,
+        listen_addr,
+    }))
 }
 
 async fn wait_parent_exit(watch: &mut Option<parent::ParentWatch>) {
@@ -1242,9 +1404,41 @@ fn print_usage(out: &mut dyn Write) {
     );
     let _ = writeln!(
         out,
-        "  --parent-pid <N>      exit if getppid() differs from this PID"
+        "  --parent-pid <N>            exit if getppid() differs from this PID"
     );
-    let _ = writeln!(out, "  --help                show this help");
+    let _ = writeln!(
+        out,
+        "  --dp-listen <addr:port>     accept Data Plane QUIC links on UDP addr:port (hub)"
+    );
+    let _ = writeln!(
+        out,
+        "  --dp-port <u16>             default Data Plane UDP port (default {DEFAULT_DP_PORT})"
+    );
+    let _ = writeln!(
+        out,
+        "  --dp-edge                   use tight-RAM Data Plane flow-control budgets"
+    );
+    let _ = writeln!(
+        out,
+        "  --dp-gso <auto|on|off>      Data Plane UDP GSO override (default auto)"
+    );
+    let _ = writeln!(
+        out,
+        "  --dp-connect-timeout-ms <N> Data Plane bounded connect/nudge timeout in ms"
+    );
+    let _ = writeln!(
+        out,
+        "  --dp-packet-threshold <N>   Data Plane loss detection packet reordering threshold"
+    );
+    let _ = writeln!(
+        out,
+        "  --dp-max-ack-delay-ms <N>   Data Plane ACK frequency max ACK delay in ms"
+    );
+    let _ = writeln!(
+        out,
+        "  --dp-disabled               disable the QUIC Data Plane completely"
+    );
+    let _ = writeln!(out, "  --help                      show this help");
 }
 
 fn parse_flags(args: &[String]) -> Result<ParseOutcome, ParseFailure> {
@@ -1258,6 +1452,14 @@ fn parse_flags(args: &[String]) -> Result<ParseOutcome, ParseFailure> {
     let mut keep_alive: Option<usize> = None;
     let mut backoff_init_ms: Option<u64> = None;
     let mut backoff_max_ms: Option<u64> = None;
+    let mut dp_listen = String::new();
+    let mut dp_port: u16 = DEFAULT_DP_PORT;
+    let mut dp_edge = false;
+    let mut dp_gso: Option<bool> = None;
+    let mut dp_connect_timeout_ms: Option<u64> = None;
+    let mut dp_packet_threshold: Option<u32> = None;
+    let mut dp_max_ack_delay_ms: Option<u64> = None;
+    let mut dp_disabled = false;
 
     // Pre-scan for --no-stdio and --dir so early flag errors in --no-stdio mode
     // can still write busd.err when --dir was supplied later on the command line.
@@ -1337,8 +1539,45 @@ fn parse_flags(args: &[String]) -> Result<ParseOutcome, ParseFailure> {
                     None => true,
                 };
             }
-            "dir" | "host" | "listen" | "remote-ops" | "parent-pid" | "lease-ms" | "keep-alive"
-            | "backoff-init-ms" | "backoff-max-ms" => {
+            "dp-edge" => {
+                dp_edge = match inline_val {
+                    Some(v) => parse_bool(v).map_err(|_| {
+                        fail(
+                            &dir,
+                            no_stdio,
+                            anyhow::anyhow!("invalid boolean value {v:?} for -dp-edge"),
+                        )
+                    })?,
+                    None => true,
+                };
+            }
+            "dp-disabled" => {
+                dp_disabled = match inline_val {
+                    Some(v) => parse_bool(v).map_err(|_| {
+                        fail(
+                            &dir,
+                            no_stdio,
+                            anyhow::anyhow!("invalid boolean value {v:?} for -dp-disabled"),
+                        )
+                    })?,
+                    None => true,
+                };
+            }
+            "dir"
+            | "host"
+            | "listen"
+            | "remote-ops"
+            | "parent-pid"
+            | "lease-ms"
+            | "keep-alive"
+            | "backoff-init-ms"
+            | "backoff-max-ms"
+            | "dp-listen"
+            | "dp-port"
+            | "dp-gso"
+            | "dp-connect-timeout-ms"
+            | "dp-packet-threshold"
+            | "dp-max-ack-delay-ms" => {
                 let val = match inline_val {
                     Some(v) => v,
                     None => {
@@ -1443,6 +1682,95 @@ fn parse_flags(args: &[String]) -> Result<ParseOutcome, ParseFailure> {
                             list.extend(val.split(',').map(str::to_string));
                         }
                     }
+                    "dp-listen" => {
+                        if !val.is_empty() {
+                            parse_dp_listen(val).map_err(|e| fail(&dir, no_stdio, e))?;
+                        }
+                        dp_listen = val.to_string();
+                    }
+                    "dp-port" => {
+                        let parsed = val.parse::<u16>().map_err(|e| {
+                            fail(
+                                &dir,
+                                no_stdio,
+                                anyhow::anyhow!("invalid value {val:?} for flag -dp-port: {e}"),
+                            )
+                        })?;
+                        if parsed == 0 {
+                            return Err(fail(
+                                &dir,
+                                no_stdio,
+                                anyhow::anyhow!("-dp-port must be > 0"),
+                            ));
+                        }
+                        dp_port = parsed;
+                    }
+                    "dp-gso" => {
+                        dp_gso = match val.trim() {
+                            "auto" => None,
+                            "on" => Some(true),
+                            "off" => Some(false),
+                            other => {
+                                return Err(fail(
+                                    &dir,
+                                    no_stdio,
+                                    anyhow::anyhow!(
+                                        "invalid value {other:?} for flag -dp-gso (expected auto, on, or off)"
+                                    ),
+                                ));
+                            }
+                        };
+                    }
+                    "dp-connect-timeout-ms" => {
+                        let parsed = val.parse::<u64>().map_err(|e| {
+                            fail(
+                                &dir,
+                                no_stdio,
+                                anyhow::anyhow!(
+                                    "invalid value {val:?} for flag -dp-connect-timeout-ms: {e}"
+                                ),
+                            )
+                        })?;
+                        if parsed == 0 {
+                            return Err(fail(
+                                &dir,
+                                no_stdio,
+                                anyhow::anyhow!("-dp-connect-timeout-ms must be > 0"),
+                            ));
+                        }
+                        dp_connect_timeout_ms = Some(parsed);
+                    }
+                    "dp-packet-threshold" => {
+                        let parsed = val.parse::<u32>().map_err(|e| {
+                            fail(
+                                &dir,
+                                no_stdio,
+                                anyhow::anyhow!(
+                                    "invalid value {val:?} for flag -dp-packet-threshold: {e}"
+                                ),
+                            )
+                        })?;
+                        if parsed == 0 {
+                            return Err(fail(
+                                &dir,
+                                no_stdio,
+                                anyhow::anyhow!("-dp-packet-threshold must be > 0"),
+                            ));
+                        }
+                        dp_packet_threshold = Some(parsed);
+                    }
+                    "dp-max-ack-delay-ms" => {
+                        let parsed = val.parse::<u64>().map_err(|e| {
+                            fail(
+                                &dir,
+                                no_stdio,
+                                anyhow::anyhow!(
+                                    "invalid value {val:?} for flag -dp-max-ack-delay-ms: {e}"
+                                ),
+                            )
+                        })?;
+                        dp_max_ack_delay_ms = Some(parsed);
+                    }
                     _ => unreachable!(),
                 }
             }
@@ -1473,7 +1801,7 @@ fn parse_flags(args: &[String]) -> Result<ParseOutcome, ParseFailure> {
         });
     }
 
-    Ok(ParseOutcome::Run(CliArgs {
+    Ok(ParseOutcome::Run(Box::new(CliArgs {
         dir: dir_path,
         host,
         listen,
@@ -1484,7 +1812,15 @@ fn parse_flags(args: &[String]) -> Result<ParseOutcome, ParseFailure> {
         keep_alive,
         backoff_init_ms,
         backoff_max_ms,
-    }))
+        dp_listen,
+        dp_port,
+        dp_edge,
+        dp_gso,
+        dp_connect_timeout_ms,
+        dp_packet_threshold,
+        dp_max_ack_delay_ms,
+        dp_disabled,
+    })))
 }
 
 fn parse_bool(s: &str) -> Result<bool, ()> {
@@ -1924,6 +2260,14 @@ mod tests {
             keep_alive: None,
             backoff_init_ms: None,
             backoff_max_ms: None,
+            dp_listen: String::new(),
+            dp_port: DEFAULT_DP_PORT,
+            dp_edge: false,
+            dp_gso: None,
+            dp_connect_timeout_ms: None,
+            dp_packet_threshold: None,
+            dp_max_ack_delay_ms: None,
+            dp_disabled: false,
         };
         let err = run_checked(&cli, 0).expect_err("overlong --dir must fail up front");
         let msg = format!("{err:#}");
@@ -1963,6 +2307,106 @@ mod tests {
             )
             .await,
             "stalled shutdown step must time out and return false"
+        );
+    }
+
+    #[test]
+    fn parse_dp_flags_and_build_dp_config() {
+        let Ok(ParseOutcome::Run(cli)) = parse_flags(&s(&[
+            "--dir",
+            "/var/tmp/dp-hub",
+            "--host",
+            "hub",
+            "--listen",
+            "0.0.0.0:7422",
+            "--dp-listen",
+            "[::]:7423",
+            "--dp-port",
+            "7499",
+            "--dp-edge",
+            "--dp-gso",
+            "off",
+            "--dp-connect-timeout-ms",
+            "400",
+            "--dp-packet-threshold",
+            "8",
+            "--dp-max-ack-delay-ms",
+            "3",
+        ])) else {
+            panic!("expected valid DP flags");
+        };
+        assert_eq!(cli.dp_listen, "[::]:7423");
+        assert_eq!(cli.dp_port, 7499);
+        assert!(cli.dp_edge);
+        assert_eq!(cli.dp_gso, Some(false));
+        assert_eq!(cli.dp_connect_timeout_ms, Some(400));
+        assert_eq!(cli.dp_packet_threshold, Some(8));
+        assert_eq!(cli.dp_max_ack_delay_ms, Some(3));
+        assert!(!cli.dp_disabled);
+
+        let cfg = build_dp_config(&cli, true).unwrap().expect("hub DP config");
+        assert!(cfg.is_hub);
+        assert_eq!(cfg.listen_addr, Some("[::]:7423".parse().unwrap()));
+        assert_eq!(cfg.default_port, 7499);
+        assert!(cfg.edge_profile);
+        assert_eq!(cfg.enable_gso, Some(false));
+        assert_eq!(cfg.connect_timeout, Duration::from_millis(400));
+        assert_eq!(cfg.packet_threshold, 8);
+        assert_eq!(cfg.max_ack_delay, Some(Duration::from_millis(3)));
+
+        // Hub without --dp-listen keeps DP inactive (no unsolicited UDP port).
+        let mut hub_no_dp = cli.clone();
+        hub_no_dp.dp_listen.clear();
+        assert!(build_dp_config(&hub_no_dp, true).unwrap().is_none());
+
+        // Leaf without --dp-listen enables outbound-only DP.
+        let leaf_cfg = build_dp_config(&hub_no_dp, false)
+            .unwrap()
+            .expect("leaf DP config");
+        assert!(!leaf_cfg.is_hub);
+        assert!(leaf_cfg.listen_addr.is_none());
+
+        // --dp-disabled disables DP on both hub and leaf.
+        let mut disabled = cli.clone();
+        disabled.dp_disabled = true;
+        assert!(build_dp_config(&disabled, true).unwrap().is_none());
+        assert!(build_dp_config(&disabled, false).unwrap().is_none());
+
+        // Invalid values rejected cleanly.
+        assert!(parse_flags(&s(&["--dir", "/tmp/x", "--host", "h", "--dp-gso", "maybe"])).is_err());
+        assert!(parse_flags(&s(&["--dir", "/tmp/x", "--host", "h", "--dp-port", "0"])).is_err());
+        assert!(
+            parse_flags(&s(&[
+                "--dir",
+                "/tmp/x",
+                "--host",
+                "h",
+                "--dp-listen",
+                "not-a-sockaddr"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_flags(&s(&[
+                "--dir",
+                "/tmp/x",
+                "--host",
+                "h",
+                "--dp-connect-timeout-ms",
+                "0"
+            ]))
+            .is_err()
+        );
+        assert!(
+            parse_flags(&s(&[
+                "--dir",
+                "/tmp/x",
+                "--host",
+                "h",
+                "--dp-packet-threshold",
+                "0"
+            ]))
+            .is_err()
         );
     }
 }

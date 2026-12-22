@@ -209,9 +209,57 @@ pub struct BusRestartArgs {
         help = "Serve non-agent termd namespaces (rs-stage, default, etc.) over stream instead: on or off (default: on)"
     )]
     pub non_agent_namespaces: String,
+    #[arg(
+        long = "dp-listen",
+        value_name = "string",
+        default_value = "",
+        help = r#"Accept Data Plane QUIC links on this UDP address instead ("" stops listening)"#
+    )]
+    pub dp_listen: String,
+    #[arg(
+        long = "dp-port",
+        value_name = "int",
+        default_value_t = agent_bus::dp::DEFAULT_DP_PORT,
+        help = "Default Data Plane UDP port for dialing the hub"
+    )]
+    pub dp_port: u16,
+    #[arg(
+        long = "dp-edge",
+        help = "Use tight-RAM Data Plane flow-control budgets for edge devices"
+    )]
+    pub dp_edge: bool,
+    #[arg(
+        long = "dp-gso",
+        value_name = "string",
+        default_value = "",
+        help = "Data Plane UDP GSO mode instead: auto, on, or off"
+    )]
+    pub dp_gso: String,
+    #[arg(
+        long = "dp-disabled",
+        help = "Disable the QUIC Data Plane (use Zenoh BusStream only)"
+    )]
+    pub dp_disabled: bool,
     /// The positional arguments, checked against BUS_RESTART.args.
     #[arg(hide = true)]
     pub args: Vec<String>,
+}
+
+impl Default for BusRestartArgs {
+    fn default() -> Self {
+        Self {
+            listen: String::new(),
+            remote_ops: Vec::new(),
+            task_store: String::new(),
+            non_agent_namespaces: String::new(),
+            dp_listen: String::new(),
+            dp_port: agent_bus::dp::DEFAULT_DP_PORT,
+            dp_edge: false,
+            dp_gso: String::new(),
+            dp_disabled: false,
+            args: Vec::new(),
+        }
+    }
 }
 
 pub fn bus_restart_def() -> Def {
@@ -230,6 +278,45 @@ pub fn parse_task_store_value(raw: &str) -> anyhow::Result<bool> {
 /// Parses a `--non-agent-namespaces` flag value (`"on"` or `"off"`).
 pub fn parse_non_agent_namespaces_value(raw: &str) -> anyhow::Result<bool> {
     parse_on_off_flag("--non-agent-namespaces", raw)
+}
+
+/// Parses a `--dp-gso` flag value (`""` / `"auto"`, `"on"`, or `"off"`).
+pub fn parse_dp_gso_value(raw: &str) -> anyhow::Result<String> {
+    match raw.trim() {
+        "" | "auto" => Ok("auto".to_string()),
+        "on" => Ok("on".to_string()),
+        "off" => Ok("off".to_string()),
+        other => anyhow::bail!(
+            "invalid --dp-gso {}: use \"auto\", \"on\", or \"off\"",
+            quote(other)
+        ),
+    }
+}
+
+/// Validates `--dp-listen` when non-empty (must parse as `ip:port` or `:port`).
+pub fn validate_dp_listen(raw: &str) -> anyhow::Result<()> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if let Some(port_str) = trimmed.strip_prefix(':') {
+        port_str
+            .parse::<u16>()
+            .map_err(|e| anyhow::anyhow!("invalid --dp-listen {}: {e}", quote(raw)))?;
+        return Ok(());
+    }
+    trimmed
+        .parse::<std::net::SocketAddr>()
+        .map_err(|e| anyhow::anyhow!("invalid --dp-listen {}: {e}", quote(raw)))?;
+    Ok(())
+}
+
+/// Validates `--dp-port` (must be `1..=65535`).
+pub fn validate_dp_port(port: u16) -> anyhow::Result<()> {
+    if port == 0 {
+        anyhow::bail!("invalid --dp-port 0: port must be between 1 and 65535");
+    }
+    Ok(())
 }
 
 fn parse_on_off_flag(flag: &str, raw: &str) -> anyhow::Result<bool> {
@@ -257,6 +344,21 @@ pub struct BusSettings {
     /// `stream` (`--non-agent-namespaces on|off`). `None` defaults to on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub non_agent_namespaces: Option<bool>,
+    /// Hub Data Plane UDP listen address (`--dp-listen`), e.g. `0.0.0.0:7423`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dp_listen: String,
+    /// Default Data Plane UDP port (`--dp-port`), `None` = `7423`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dp_port: Option<u16>,
+    /// Tight-RAM edge Data Plane profile (`--dp-edge`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dp_edge: bool,
+    /// Data Plane UDP GSO override (`--dp-gso auto|on|off`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dp_gso: String,
+    /// Disable the QUIC Data Plane (`--dp-disabled`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dp_disabled: bool,
 }
 
 impl BusSettings {
@@ -268,6 +370,11 @@ impl BusSettings {
     /// Resolved non-agent namespaces setting: explicit `--non-agent-namespaces`, else on.
     pub fn effective_non_agent_namespaces(&self) -> bool {
         self.non_agent_namespaces.unwrap_or(true)
+    }
+
+    /// Effective Data Plane UDP port (defaults to `7423`).
+    pub fn effective_dp_port(&self) -> u16 {
+        self.dp_port.unwrap_or(agent_bus::dp::DEFAULT_DP_PORT)
     }
 }
 
@@ -348,6 +455,23 @@ impl fmt::Display for BusSettings {
                 if on { "on" } else { "off" }
             )?;
         }
+        if !self.dp_listen.is_empty() {
+            write!(f, " --dp-listen {}", self.dp_listen)?;
+        }
+        if let Some(port) = self.dp_port
+            && port != agent_bus::dp::DEFAULT_DP_PORT
+        {
+            write!(f, " --dp-port {port}")?;
+        }
+        if self.dp_edge {
+            write!(f, " --dp-edge")?;
+        }
+        if !self.dp_gso.is_empty() && self.dp_gso != "auto" {
+            write!(f, " --dp-gso {}", self.dp_gso)?;
+        }
+        if self.dp_disabled {
+            write!(f, " --dp-disabled")?;
+        }
         Ok(())
     }
 }
@@ -408,6 +532,13 @@ pub enum BusOpsSource<'a> {
 /// printing a cleaned `--remote-ops` list when the invalid ops came from
 /// `bus/settings.json` or a running bus.
 pub fn check_bus_settings_from(s: &BusSettings, source: BusOpsSource<'_>) -> anyhow::Result<()> {
+    validate_dp_listen(&s.dp_listen)?;
+    if let Some(port) = s.dp_port {
+        validate_dp_port(port)?;
+    }
+    if !s.dp_gso.is_empty() {
+        let _ = parse_dp_gso_value(&s.dp_gso)?;
+    }
     let unknown: Vec<&str> = s
         .remote_ops
         .iter()
@@ -481,6 +612,11 @@ pub fn running_bus_settings(ctx: &Ctx) -> anyhow::Result<Option<BusSettings>> {
         remote_ops: info.remote_ops,
         task_store: info.task_store_setting,
         non_agent_namespaces: info.non_agent_namespaces_setting,
+        dp_listen: info.dp_listen,
+        dp_port: info.dp_port_setting,
+        dp_edge: info.dp_edge,
+        dp_gso: info.dp_gso,
+        dp_disabled: info.dp_disabled,
     }))
 }
 
@@ -611,6 +747,23 @@ pub fn bus_restart(
         s.non_agent_namespaces = Some(parse_non_agent_namespaces_value(
             &args.non_agent_namespaces,
         )?);
+    }
+    if changed("dp-listen") {
+        validate_dp_listen(&args.dp_listen)?;
+        s.dp_listen = args.dp_listen.clone();
+    }
+    if changed("dp-port") {
+        validate_dp_port(args.dp_port)?;
+        s.dp_port = Some(args.dp_port);
+    }
+    if changed("dp-edge") {
+        s.dp_edge = args.dp_edge;
+    }
+    if changed("dp-gso") {
+        s.dp_gso = parse_dp_gso_value(&args.dp_gso)?;
+    }
+    if changed("dp-disabled") {
+        s.dp_disabled = args.dp_disabled;
     }
     let ops_source = if changed("remote-ops") {
         BusOpsSource::Flag

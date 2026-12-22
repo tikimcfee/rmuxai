@@ -52,6 +52,7 @@ fn store_env(host: &str) -> TestEnv {
                 .collect(),
             task_store: None,
             non_agent_namespaces: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1105,6 +1106,7 @@ fn bus_down_fallback_requires_tasks_in_remote_ops() {
             remote_ops: vec!["fleet".into(), "send".into()],
             task_store: None,
             non_agent_namespaces: None,
+            ..Default::default()
         },
     )
     .unwrap();

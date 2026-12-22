@@ -514,6 +514,7 @@ fn test_daemon_pipeless_waits_out_a_slow_launch() {
         agent_bus::LaunchOptions {
             force_pipeless: true,
             ready_timeout: Some(Duration::from_millis(100)),
+            ..Default::default()
         },
     ) {
         Ok(_) => panic!("expected timeout when launch exceeds ready_timeout"),
@@ -531,6 +532,7 @@ fn test_daemon_pipeless_waits_out_a_slow_launch() {
         agent_bus::LaunchOptions {
             force_pipeless: true,
             ready_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
         },
     )
     .expect("a slow agent-busd comes up");

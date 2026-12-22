@@ -25,8 +25,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use super::bus_identity::{
     BusOpsSource, BusSettings, bus_settings_path, check_bus_settings_from,
-    clean_parsed_remote_ops, load_bus_settings, parse_non_agent_namespaces_value,
-    parse_task_store_value, save_bus_settings, warn_practice_store_missing_op,
+    clean_parsed_remote_ops, load_bus_settings, parse_dp_gso_value,
+    parse_non_agent_namespaces_value, parse_task_store_value, save_bus_settings,
+    validate_dp_listen, validate_dp_port, warn_practice_store_missing_op,
     warn_task_store_missing_op,
 };
 use super::command::{ArgRule, Def, Doc};
@@ -364,6 +365,37 @@ pub struct BusRunArgs {
     )]
     pub non_agent_namespaces: String,
     #[arg(
+        long = "dp-listen",
+        value_name = "string",
+        default_value = "",
+        help = "Accept Data Plane QUIC links on this UDP address (hub), e.g. 0.0.0.0:7423"
+    )]
+    pub dp_listen: String,
+    #[arg(
+        long = "dp-port",
+        value_name = "int",
+        default_value_t = agent_bus::dp::DEFAULT_DP_PORT,
+        help = "Default Data Plane UDP port for dialing the hub"
+    )]
+    pub dp_port: u16,
+    #[arg(
+        long = "dp-edge",
+        help = "Use tight-RAM Data Plane flow-control budgets for edge devices"
+    )]
+    pub dp_edge: bool,
+    #[arg(
+        long = "dp-gso",
+        value_name = "string",
+        default_value = "auto",
+        help = "Data Plane UDP GSO mode: auto, on, or off"
+    )]
+    pub dp_gso: String,
+    #[arg(
+        long = "dp-disabled",
+        help = "Disable the QUIC Data Plane (use Zenoh BusStream only)"
+    )]
+    pub dp_disabled: bool,
+    #[arg(
         long = "saved",
         help = "For the flags not given, use the settings agent bus start saved (what the systemd unit runs)"
     )]
@@ -371,6 +403,24 @@ pub struct BusRunArgs {
     /// The positional arguments, checked against BUS_RUN.args.
     #[arg(hide = true)]
     pub args: Vec<String>,
+}
+
+impl Default for BusRunArgs {
+    fn default() -> Self {
+        Self {
+            listen: String::new(),
+            remote_ops: Vec::new(),
+            task_store: String::new(),
+            non_agent_namespaces: String::new(),
+            dp_listen: String::new(),
+            dp_port: agent_bus::dp::DEFAULT_DP_PORT,
+            dp_edge: false,
+            dp_gso: "auto".to_string(),
+            dp_disabled: false,
+            saved: false,
+            args: Vec::new(),
+        }
+    }
 }
 
 pub fn bus_run_def() -> Def {
@@ -403,6 +453,40 @@ fn default_true() -> bool {
 
 fn is_zero_u64(v: &u64) -> bool {
     *v == 0
+}
+
+/// Fleet Data Plane (`rmux-dp/1`) status surfaced in `agent bus status` (human + `--json`).
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct BusDataPlaneStatus {
+    pub enabled: bool,
+    pub listening: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub listen_addr: String,
+    pub active_conns: usize,
+    pub active_streams: usize,
+    pub active_streams_in: usize,
+    pub active_streams_out: usize,
+    pub streams_opened_total: u64,
+    pub fallback_count: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub udp_failed_peers: BTreeMap<String, String>,
+}
+
+impl BusDataPlaneStatus {
+    pub(crate) fn from_stats(stats: agent_bus::dp::DpStats) -> Self {
+        Self {
+            enabled: true,
+            listening: stats.listening,
+            listen_addr: stats.listen_addr,
+            active_conns: stats.active_connections,
+            active_streams: stats.active_streams_in + stats.active_streams_out,
+            active_streams_in: stats.active_streams_in,
+            active_streams_out: stats.active_streams_out,
+            streams_opened_total: stats.streams_opened_total,
+            fallback_count: stats.fallback_zenoh_total,
+            udp_failed_peers: stats.udp_failed_peers,
+        }
+    }
 }
 
 /// The bus's answer on its local-only status subject (Go: busInfo).
@@ -443,6 +527,21 @@ pub struct BusInfo {
     /// Explicit `--non-agent-namespaces on|off` setting, if overridden from default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub non_agent_namespaces_setting: Option<bool>,
+    /// The `--dp-listen` it runs with, preserved across `agent bus restart`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dp_listen: String,
+    /// Explicit `--dp-port` setting if overridden from default `7423`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dp_port_setting: Option<u16>,
+    /// Whether `--dp-edge` is enabled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dp_edge: bool,
+    /// Explicit `--dp-gso` setting (`"on"` or `"off"`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub dp_gso: String,
+    /// Whether `--dp-disabled` is set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dp_disabled: bool,
     /// Live install watcher health when `task_store` is on: `"running"` or `"stopped: <reason>"`.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub install_watcher_status: String,
@@ -467,6 +566,9 @@ pub struct BusInfo {
     /// Active incoming/outgoing byte stream counts (total, by caller, by host).
     #[serde(default)]
     pub stream_counts: agent_bus::StreamCounts,
+    /// Live QUIC Data Plane (`rmux-dp/1`) status and fallback counters.
+    #[serde(default)]
+    pub data_plane: BusDataPlaneStatus,
     /// Absolute path of the bus local control socket (`<data dir>/bus/control.sock`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub control_socket: String,
@@ -496,6 +598,11 @@ impl Default for BusInfo {
             task_store_setting: None,
             non_agent_namespaces: true,
             non_agent_namespaces_setting: None,
+            dp_listen: String::new(),
+            dp_port_setting: None,
+            dp_edge: false,
+            dp_gso: String::new(),
+            dp_disabled: false,
             install_watcher_status: String::new(),
             reconciler_status: String::new(),
             version_funnel_status: String::new(),
@@ -504,6 +611,7 @@ impl Default for BusInfo {
             stream_socket: String::new(),
             stream_serving: false,
             stream_counts: agent_bus::StreamCounts::default(),
+            data_plane: BusDataPlaneStatus::default(),
             control_socket: String::new(),
             control_serving: false,
             control_status: String::new(),
@@ -791,6 +899,15 @@ pub fn run_settings(
     if changed("non-agent-namespaces") || !args.non_agent_namespaces.is_empty() {
         let _ = parse_non_agent_namespaces_value(&args.non_agent_namespaces)?;
     }
+    if changed("dp-listen") || !args.dp_listen.is_empty() {
+        validate_dp_listen(&args.dp_listen)?;
+    }
+    if changed("dp-port") {
+        validate_dp_port(args.dp_port)?;
+    }
+    if changed("dp-gso") || !args.dp_gso.is_empty() {
+        args.dp_gso = parse_dp_gso_value(&args.dp_gso)?;
+    }
     let mut ops_from_saved = false;
     if args.saved
         && let Some(s) = load_bus_settings(ctx)?
@@ -816,6 +933,23 @@ pub fn run_settings(
                 None => String::new(),
             };
         }
+        if !changed("dp-listen") {
+            args.dp_listen = s.dp_listen;
+        }
+        if !changed("dp-port")
+            && let Some(p) = s.dp_port
+        {
+            args.dp_port = p;
+        }
+        if !changed("dp-edge") {
+            args.dp_edge = s.dp_edge;
+        }
+        if !changed("dp-gso") && !s.dp_gso.is_empty() {
+            args.dp_gso = s.dp_gso;
+        }
+        if !changed("dp-disabled") {
+            args.dp_disabled = s.dp_disabled;
+        }
     }
     let task_store = if args.task_store.is_empty() {
         None
@@ -829,6 +963,13 @@ pub fn run_settings(
             &args.non_agent_namespaces,
         )?)
     };
+    let dp_port = (args.dp_port != 0 && args.dp_port != agent_bus::dp::DEFAULT_DP_PORT)
+        .then_some(args.dp_port);
+    let dp_gso = if args.dp_gso.is_empty() || args.dp_gso == "auto" {
+        String::new()
+    } else {
+        args.dp_gso.clone()
+    };
     let settings_path = bus_settings_path(ctx);
     let ops_source = if ops_from_saved {
         BusOpsSource::SavedFile(&settings_path)
@@ -841,6 +982,11 @@ pub fn run_settings(
             remote_ops: args.remote_ops.clone(),
             task_store,
             non_agent_namespaces,
+            dp_listen: args.dp_listen.clone(),
+            dp_port,
+            dp_edge: args.dp_edge,
+            dp_gso,
+            dp_disabled: args.dp_disabled,
         },
         ops_source,
     )?;
@@ -930,17 +1076,42 @@ pub fn serve_bus_with_log(
     // with a clear error instead of Zenoh's bare SUN_LEN (frictions #80, #101).
     let (stream_path, control_path) =
         check_bus_dir_socket_paths(std::path::Path::new(&cfg.bus_dir()))?;
+    let effective_dp_port = if args.dp_port > 0 {
+        args.dp_port
+    } else {
+        agent_bus::dp::DEFAULT_DP_PORT
+    };
+    let dp_port_setting =
+        (effective_dp_port != agent_bus::dp::DEFAULT_DP_PORT).then_some(effective_dp_port);
+    let dp_gso_setting = if args.dp_gso.is_empty() || args.dp_gso == "auto" {
+        String::new()
+    } else {
+        parse_dp_gso_value(&args.dp_gso)?
+    };
+    let dp_is_hub = !args.dp_disabled && !args.dp_listen.is_empty();
+    let dp_enabled = !args.dp_disabled && (dp_is_hub || args.listen.is_empty());
+    let daemon_dp = agent_bus::DaemonDpConfig {
+        dp_listen: (!args.dp_listen.is_empty()).then(|| args.dp_listen.clone()),
+        dp_port: dp_port_setting,
+        dp_edge: args.dp_edge,
+        dp_gso: (!dp_gso_setting.is_empty()).then(|| dp_gso_setting.clone()),
+        dp_disabled: args.dp_disabled,
+        ..Default::default()
+    };
     // On macOS the daemon spawns agent-busd as its own responsible process
     // when it can hold the Local Network permission (Go: runBusDisclaimed,
     // for the agent binary itself), and agent-busd watches this process
     // (Go: watchBusParent).
-    let d = Arc::new(agent_bus::start_daemon(DaemonConfig {
-        dir: cfg.bus_dir().into(),
-        host: host.clone(),
-        leaf_listen: args.listen.clone(),
-        remote_ops: Some(args.remote_ops.clone()),
-        busd_path: busd.clone(),
-    })?);
+    let d = Arc::new(agent_bus::start_daemon_with_dp(
+        DaemonConfig {
+            dir: cfg.bus_dir().into(),
+            host: host.clone(),
+            leaf_listen: args.listen.clone(),
+            remote_ops: Some(args.remote_ops.clone()),
+            busd_path: busd.clone(),
+        },
+        daemon_dp,
+    )?);
     if let Some(path) = log_path {
         init_bus_run_logging(path);
     }
@@ -1029,8 +1200,25 @@ pub fn serve_bus_with_log(
     );
     let serves_stream = args.remote_ops.iter().any(|o| o == agent_bus::OP_STREAM);
     ctx.service()?.set_remote_ops(args.remote_ops.clone());
+    let dp_nudge_handler: agent_service::DpNudgeFn = {
+        let bus_dir = std::path::PathBuf::from(cfg.bus_dir());
+        let own_host = host.clone();
+        Box::new(move |rpc_ctx, req| {
+            let Some(caller) = rpc_ctx.caller() else {
+                anyhow::bail!("dp_nudge requires a bus-verified caller");
+            };
+            super::bus_stream::handle_dp_nudge(
+                &bus_dir,
+                &own_host,
+                dp_enabled,
+                effective_dp_port,
+                &caller.host,
+                req,
+            )
+        })
+    };
     let handler = Arc::new(
-        super::remote_ops::bus_handler_with_restart_version_and_ns(
+        super::remote_ops::bus_handler_with_restart_version_ns_and_dp(
             ctx,
             Some(Arc::clone(&restart_ctrl)),
             Some(Arc::clone(&host_ver)),
@@ -1038,6 +1226,7 @@ pub fn serve_bus_with_log(
                 stream: serves_stream,
                 non_agent_namespaces: serve_non_agent_namespaces,
             }),
+            Some(dp_nudge_handler),
         )?,
     );
     let served_ops: Vec<&str> = agent_bus::ALL_OPS
@@ -1085,10 +1274,16 @@ pub fn serve_bus_with_log(
         resolver: Some(stream_resolver),
         open_timeout: super::bus_stream::DEFAULT_STREAM_OPEN_TIMEOUT,
     };
-    let mut stream_server = match super::bus_stream::StreamServer::start_with_lock(
+    let stream_dp_cfg = super::bus_stream::StreamDpConfig {
+        enabled: dp_enabled,
+        is_hub: dp_is_hub,
+        dp_port: effective_dp_port,
+    };
+    let mut stream_server = match super::bus_stream::StreamServer::start_with_dp(
         &stream_path,
         Some(&stream_lock),
         stream_cfg,
+        stream_dp_cfg,
     ) {
         Ok(s) => Some(s),
         Err(e) => {
@@ -1395,6 +1590,11 @@ pub fn serve_bus_with_log(
         let stream_sock = stream_socket_str.clone();
         let control_handle = control_status.clone();
         let control_sock = control_socket_str.clone();
+        let dp_sock_info = agent_bus::dp::dp_socket_path(std::path::Path::new(&cfg.bus_dir()));
+        let dp_listen_info = args.dp_listen.clone();
+        let dp_edge_info = args.dp_edge;
+        let dp_gso_info = dp_gso_setting.clone();
+        let dp_disabled_info = args.dp_disabled;
         move || {
             let (bus_instance, current_host_ver) = host_ver_info.snapshot();
             let version_funnel_status = funnel_status_info.label();
@@ -1418,6 +1618,14 @@ pub fn serve_bus_with_log(
                 Some(h) => (h.is_serving(), h.status_label()),
                 None => (false, "stopped".to_string()),
             };
+            let data_plane = if dp_enabled {
+                match agent_bus::dp::DpIpcClient::status(&dp_sock_info) {
+                    Ok(stats) => BusDataPlaneStatus::from_stats(stats),
+                    Err(_) => BusDataPlaneStatus::default(),
+                }
+            } else {
+                BusDataPlaneStatus::default()
+            };
             BusInfo {
                 host: host.clone(),
                 bus_instance,
@@ -1432,6 +1640,11 @@ pub fn serve_bus_with_log(
                 task_store_setting,
                 non_agent_namespaces: serve_non_agent_namespaces,
                 non_agent_namespaces_setting,
+                dp_listen: dp_listen_info.clone(),
+                dp_port_setting,
+                dp_edge: dp_edge_info,
+                dp_gso: dp_gso_info.clone(),
+                dp_disabled: dp_disabled_info,
                 install_watcher_status,
                 reconciler_status,
                 version_funnel_status,
@@ -1440,6 +1653,7 @@ pub fn serve_bus_with_log(
                 stream_socket: stream_sock.clone(),
                 stream_serving,
                 stream_counts,
+                data_plane,
                 control_socket: control_sock.clone(),
                 control_serving,
                 control_status,
@@ -1526,6 +1740,11 @@ pub fn serve_bus_with_log(
         remote_ops: args.remote_ops.clone(),
         task_store: task_store_setting,
         non_agent_namespaces: non_agent_namespaces_setting,
+        dp_listen: args.dp_listen.clone(),
+        dp_port: dp_port_setting,
+        dp_edge: args.dp_edge,
+        dp_gso: dp_gso_setting,
+        dp_disabled: args.dp_disabled,
     };
     warn_task_store_missing_op(ctx, &active_bus_settings);
     warn_practice_store_missing_op(ctx, &active_bus_settings);
@@ -1698,9 +1917,57 @@ pub struct BusStartArgs {
         help = "Serve non-agent termd namespaces (rs-stage, default, etc.) over stream: on or off (default: on)"
     )]
     pub non_agent_namespaces: String,
+    #[arg(
+        long = "dp-listen",
+        value_name = "string",
+        default_value = "",
+        help = "Accept Data Plane QUIC links on this UDP address (hub), e.g. 0.0.0.0:7423"
+    )]
+    pub dp_listen: String,
+    #[arg(
+        long = "dp-port",
+        value_name = "int",
+        default_value_t = agent_bus::dp::DEFAULT_DP_PORT,
+        help = "Default Data Plane UDP port for dialing the hub"
+    )]
+    pub dp_port: u16,
+    #[arg(
+        long = "dp-edge",
+        help = "Use tight-RAM Data Plane flow-control budgets for edge devices"
+    )]
+    pub dp_edge: bool,
+    #[arg(
+        long = "dp-gso",
+        value_name = "string",
+        default_value = "auto",
+        help = "Data Plane UDP GSO mode: auto, on, or off"
+    )]
+    pub dp_gso: String,
+    #[arg(
+        long = "dp-disabled",
+        help = "Disable the QUIC Data Plane (use Zenoh BusStream only)"
+    )]
+    pub dp_disabled: bool,
     /// The positional arguments, checked against BUS_START.args.
     #[arg(hide = true)]
     pub args: Vec<String>,
+}
+
+impl Default for BusStartArgs {
+    fn default() -> Self {
+        Self {
+            listen: String::new(),
+            remote_ops: Vec::new(),
+            task_store: String::new(),
+            non_agent_namespaces: String::new(),
+            dp_listen: String::new(),
+            dp_port: agent_bus::dp::DEFAULT_DP_PORT,
+            dp_edge: false,
+            dp_gso: "auto".to_string(),
+            dp_disabled: false,
+            args: Vec::new(),
+        }
+    }
 }
 
 pub fn bus_start_def() -> Def {
@@ -1781,11 +2048,34 @@ pub fn start_settings(
         } else {
             None
         };
+    let dp_port = if changed("dp-port") {
+        validate_dp_port(args.dp_port)?;
+        Some(args.dp_port)
+    } else if args.dp_port != 0 && args.dp_port != agent_bus::dp::DEFAULT_DP_PORT {
+        Some(args.dp_port)
+    } else {
+        None
+    };
+    let dp_gso = if changed("dp-gso") || (!args.dp_gso.is_empty() && args.dp_gso != "auto") {
+        let parsed = parse_dp_gso_value(&args.dp_gso)?;
+        if parsed == "auto" {
+            String::new()
+        } else {
+            parsed
+        }
+    } else {
+        String::new()
+    };
     let mut s = BusSettings {
         listen: args.listen.clone(),
         remote_ops: args.remote_ops.clone(),
         task_store,
         non_agent_namespaces,
+        dp_listen: args.dp_listen.clone(),
+        dp_port,
+        dp_edge: args.dp_edge,
+        dp_gso,
+        dp_disabled: args.dp_disabled,
     };
     clean_parsed_remote_ops(&mut s.remote_ops);
     let mut from = String::new();
@@ -1804,11 +2094,31 @@ pub fn start_settings(
         if !changed("non-agent-namespaces") {
             s.non_agent_namespaces = saved.non_agent_namespaces;
         }
+        if !changed("dp-listen") {
+            s.dp_listen = saved.dp_listen;
+        }
+        if !changed("dp-port") {
+            s.dp_port = saved.dp_port;
+        }
+        if !changed("dp-edge") {
+            s.dp_edge = saved.dp_edge;
+        }
+        if !changed("dp-gso") {
+            s.dp_gso = saved.dp_gso;
+        }
+        if !changed("dp-disabled") {
+            s.dp_disabled = saved.dp_disabled;
+        }
         from = "; saved settings".to_string();
         if changed("listen")
             || changed("remote-ops")
             || changed("task-store")
             || changed("non-agent-namespaces")
+            || changed("dp-listen")
+            || changed("dp-port")
+            || changed("dp-edge")
+            || changed("dp-gso")
+            || changed("dp-disabled")
         {
             from = "; saved settings, with the flags given".to_string();
         }
@@ -1935,6 +2245,7 @@ pub(crate) fn check_bus_dir_socket_paths(
     bus_dir: &std::path::Path,
 ) -> anyhow::Result<(std::path::PathBuf, std::path::PathBuf)> {
     agent_bus::check_bus_socket_path_len(bus_dir)?;
+    agent_bus::check_socket_path_len(&agent_bus::dp::dp_socket_path(bus_dir))?;
     let stream_path = super::bus_stream::stream_socket_path(bus_dir);
     agent_bus::check_socket_path_len(&stream_path)?;
     let control_path = super::bus_control::control_socket_path(bus_dir);
@@ -1973,6 +2284,26 @@ pub fn bus_run_command(ctx: &Ctx, host: &str, s: &BusSettings) -> anyhow::Result
     if let Some(on) = s.non_agent_namespaces {
         run.push("--non-agent-namespaces".to_string());
         run.push(if on { "on" } else { "off" }.to_string());
+    }
+    if !s.dp_listen.is_empty() {
+        run.push("--dp-listen".to_string());
+        run.push(shell_quote(&s.dp_listen));
+    }
+    if let Some(port) = s.dp_port
+        && port != agent_bus::dp::DEFAULT_DP_PORT
+    {
+        run.push("--dp-port".to_string());
+        run.push(port.to_string());
+    }
+    if s.dp_edge {
+        run.push("--dp-edge".to_string());
+    }
+    if !s.dp_gso.is_empty() && s.dp_gso != "auto" {
+        run.push("--dp-gso".to_string());
+        run.push(shell_quote(&s.dp_gso));
+    }
+    if s.dp_disabled {
+        run.push("--dp-disabled".to_string());
     }
     Ok(run.join(" "))
 }
@@ -3593,6 +3924,9 @@ struct BusStatusOut {
     /// Active incoming/outgoing bus byte streams when the bus is running.
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_counts: Option<agent_bus::StreamCounts>,
+    /// Fleet Data Plane (`rmux-dp/1`) status and fallback counters when running.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data_plane: Option<BusDataPlaneStatus>,
     /// Absolute path of the bus local control socket (`<data dir>/bus/control.sock`),
     /// present whenever the bus is set up.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -3753,6 +4087,7 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         }
         .to_string();
         out.stream_counts = Some(info.stream_counts);
+        out.data_plane = Some(info.data_plane);
         out.control_socket = if info.control_socket.is_empty() {
             default_control_socket
         } else {
@@ -3845,6 +4180,7 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
     } else {
         out += &format!("  stream: stopped ({stream_sock})\n");
     }
+    out += &format!("  data plane: {}\n", format_data_plane_status(&info.data_plane));
     let control_sock = if info.control_socket.is_empty() {
         default_control_socket
     } else {
@@ -3880,6 +4216,39 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         out += &format!("  ssh (agent bus ssh): {}\n", dests.join(", "));
     }
     ctx.write_out(&out)
+}
+
+fn format_data_plane_status(dp: &BusDataPlaneStatus) -> String {
+    if !dp.enabled {
+        return "disabled".to_string();
+    }
+    let role = if dp.listening {
+        if dp.listen_addr.is_empty() {
+            "listening".to_string()
+        } else {
+            format!("listening on {}", dp.listen_addr)
+        }
+    } else {
+        "outbound-only".to_string()
+    };
+    let mut parts = vec![
+        role,
+        format!("conns: {}", dp.active_conns),
+        format!(
+            "streams: {} ({} in, {} out)",
+            dp.active_streams, dp.active_streams_in, dp.active_streams_out
+        ),
+        format!("fallbacks: {}", dp.fallback_count),
+    ];
+    if !dp.udp_failed_peers.is_empty() {
+        let failed: Vec<String> = dp
+            .udp_failed_peers
+            .iter()
+            .map(|(h, r)| format!("{h} ({r})"))
+            .collect();
+        parts.push(format!("udp_failed: {}", failed.join(", ")));
+    }
+    format!("enabled ({})", parts.join("; "))
 }
 
 #[cfg(test)]

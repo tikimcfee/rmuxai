@@ -138,6 +138,7 @@ fn restart_args() -> BusRestartArgs {
         task_store: String::new(),
         non_agent_namespaces: String::new(),
         args: Vec::new(),
+        ..Default::default()
     }
 }
 
@@ -515,6 +516,7 @@ fn bus_start_settings() {
         task_store: String::new(),
         non_agent_namespaces: String::new(),
         args: Vec::new(),
+        ..Default::default()
     };
     let none = |_: &str| false;
     let (s, from) = start_settings(ctx, &args, &none).unwrap();
@@ -534,6 +536,7 @@ fn bus_start_settings() {
             remote_ops: vec!["fleet".into(), "resume".into()],
             task_store: None,
             non_agent_namespaces: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -564,6 +567,7 @@ fn bus_start_settings() {
             remote_ops: vec!["fleet".into()],
             task_store: None,
             non_agent_namespaces: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -598,7 +602,7 @@ fn bus_start_keeps_saved_ops_without_the_new_defaults() {
     assert_eq!(
         (s.to_string(), from.as_str()),
         (
-            "--remote-ops status,capture,send,respond,keys,spawn,logs,resume,fleet,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript,read_file".to_string(),
+            "--remote-ops status,capture,send,respond,keys,spawn,logs,resume,fleet,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript,read_file,dp_nudge".to_string(),
             ""
         ),
         "nothing saved: the new defaults (retired ops filtered out)"
@@ -612,6 +616,7 @@ fn bus_start_keeps_saved_ops_without_the_new_defaults() {
             remote_ops: old.map(String::from).to_vec(),
             task_store: None,
             non_agent_namespaces: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -627,7 +632,7 @@ fn bus_start_keeps_saved_ops_without_the_new_defaults() {
     let (s, _) = start_settings(ctx, &args, &|f| f == "remote-ops").unwrap();
     assert!(
         s.to_string().ends_with(
-            ",logs,resume,fleet,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript,read_file"
+            ",logs,resume,fleet,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript,read_file,dp_nudge"
         ),
         "--remote-ops given: {s}"
     );
@@ -669,6 +674,7 @@ fn restart_bus_keeps_session() {
         remote_ops: vec!["fleet".into(), "resume".into()],
         task_store: None,
         non_agent_namespaces: None,
+        ..Default::default()
     };
     restart_bus(&with_binary("/bin/echo"), &s).unwrap();
     assert!(
@@ -723,6 +729,7 @@ fn task_store_role_persists_across_settings_restart_and_saved() {
         task_store: "on".into(),
         non_agent_namespaces: String::new(),
         args: Vec::new(),
+        ..Default::default()
     };
     let (s, _) = start_settings(ctx, &args, &|f| f == "task-store").unwrap();
     assert_eq!(s.task_store, Some(true));
@@ -756,6 +763,7 @@ fn task_store_role_persists_across_settings_restart_and_saved() {
         non_agent_namespaces: String::new(),
         saved: true,
         args: Vec::new(),
+        ..Default::default()
     };
     let from_saved = run_settings(ctx, &run_args, &none).unwrap();
     assert_eq!(from_saved.task_store, "on");
@@ -851,6 +859,7 @@ fn task_store_missing_op_warns_on_start_and_restart() {
             remote_ops: vec!["fleet".into(), "send".into()],
             task_store: None,
             non_agent_namespaces: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -864,6 +873,7 @@ fn task_store_missing_op_warns_on_start_and_restart() {
         task_store: String::new(),
         non_agent_namespaces: String::new(),
         args: Vec::new(),
+        ..Default::default()
     };
     b.env.take_err();
     bus_start(b.ctx(), &default_start, &|_| false, &noop_start).unwrap();
@@ -898,6 +908,7 @@ fn task_store_missing_op_warns_on_start_and_restart() {
         task_store: "on".into(),
         non_agent_namespaces: String::new(),
         args: Vec::new(),
+        ..Default::default()
     };
     b.env.take_err();
     bus_start(
@@ -925,6 +936,7 @@ fn task_store_missing_op_warns_on_start_and_restart() {
         task_store: "off".into(),
         non_agent_namespaces: String::new(),
         args: Vec::new(),
+        ..Default::default()
     };
     b.env.take_err();
     bus_start(
@@ -994,6 +1006,7 @@ fn non_agent_namespaces_persists_across_settings_restart_and_saved() {
         task_store: String::new(),
         non_agent_namespaces: String::new(),
         args: Vec::new(),
+        ..Default::default()
     };
     let (def, _) = start_settings(ctx, &args, &none).unwrap();
     assert_eq!(def.non_agent_namespaces, None);
@@ -1032,6 +1045,7 @@ fn non_agent_namespaces_persists_across_settings_restart_and_saved() {
         non_agent_namespaces: String::new(),
         saved: true,
         args: Vec::new(),
+        ..Default::default()
     };
     let from_saved = run_settings(ctx, &run_args, &none).unwrap();
     assert_eq!(from_saved.non_agent_namespaces, "off");
@@ -1311,6 +1325,7 @@ fn invalid_ops_name_source_and_cleaned_fix_and_config_check_catches_them() {
             ],
             task_store: None,
             non_agent_namespaces: None,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -1323,6 +1338,7 @@ fn invalid_ops_name_source_and_cleaned_fix_and_config_check_catches_them() {
         task_store: String::new(),
         non_agent_namespaces: String::new(),
         args: Vec::new(),
+        ..Default::default()
     };
     let err = err_text(start_settings(ctx, &start_args, &none));
     assert!(
@@ -1340,6 +1356,7 @@ fn invalid_ops_name_source_and_cleaned_fix_and_config_check_catches_them() {
             non_agent_namespaces: String::new(),
             saved: true,
             args: Vec::new(),
+            ..Default::default()
         },
         &none,
     ));
@@ -1355,6 +1372,7 @@ fn invalid_ops_name_source_and_cleaned_fix_and_config_check_catches_them() {
         remote_ops: vec!["list".into(), "friction".into()],
         task_store: None,
         non_agent_namespaces: None,
+        ..Default::default()
     };
     let all_retired_err = err_text(check_bus_settings_from(
         &all_retired,
@@ -1433,4 +1451,132 @@ fn invalid_ops_name_source_and_cleaned_fix_and_config_check_catches_them() {
         !msg.contains("list") && !msg.contains("template") && msg.contains("--remote-ops status,"),
         "left_out_ops = {msg}"
     );
+}
+
+#[test]
+fn dp_settings_persist_across_start_run_restart_and_validate() {
+    use crate::cli::bus::{BusRunArgs, bus_run_command, run_settings};
+    let mut b = BusEnv::new(TestEnv::new());
+    let ctx = b.ctx();
+    let none = |_: &str| false;
+
+    // 1. start_settings saves DP flags and reloads them on subsequent starts & `bus run --saved`.
+    let args = BusStartArgs {
+        listen: "0.0.0.0:7422".into(),
+        remote_ops: vec!["fleet".into(), "stream".into(), "dp_nudge".into()],
+        dp_listen: "0.0.0.0:7423".into(),
+        dp_port: 8423,
+        dp_edge: true,
+        dp_gso: "off".into(),
+        dp_disabled: false,
+        ..Default::default()
+    };
+    let (s, _) = start_settings(ctx, &args, &|f| {
+        matches!(
+            f,
+            "listen" | "remote-ops" | "dp-listen" | "dp-port" | "dp-edge" | "dp-gso"
+        )
+    })
+    .unwrap();
+    assert_eq!(s.dp_listen, "0.0.0.0:7423");
+    assert_eq!(s.dp_port, Some(8423));
+    assert!(s.dp_edge);
+    assert_eq!(s.dp_gso, "off");
+    assert!(!s.dp_disabled);
+    assert!(
+        s.to_string()
+            .contains("--dp-listen 0.0.0.0:7423 --dp-port 8423 --dp-edge --dp-gso off"),
+        "{s}"
+    );
+    save_bus_settings(ctx, &s).unwrap();
+
+    let (reloaded, from) = start_settings(ctx, &BusStartArgs::default(), &none).unwrap();
+    assert_eq!(reloaded.dp_listen, "0.0.0.0:7423");
+    assert_eq!(reloaded.dp_port, Some(8423));
+    assert!(reloaded.dp_edge);
+    assert_eq!(reloaded.dp_gso, "off");
+    assert_eq!(from, "; saved settings");
+
+    let mut cfg = ctx.cfg().clone();
+    cfg.agent_binary = "/usr/local/bin/agent".into();
+    let cmd_ctx = Ctx::new(Box::new(std::io::sink()), Box::new(std::io::sink()));
+    cmd_ctx.set_cfg(cfg);
+    let cmd = bus_run_command(&cmd_ctx, "local", &reloaded).unwrap();
+    assert!(
+        cmd.contains("--dp-listen '0.0.0.0:7423'")
+            && cmd.contains("--dp-port 8423")
+            && cmd.contains("--dp-edge")
+            && cmd.contains("--dp-gso 'off'"),
+        "cmd = {cmd}"
+    );
+
+    let run_saved = run_settings(
+        ctx,
+        &BusRunArgs {
+            saved: true,
+            ..Default::default()
+        },
+        &none,
+    )
+    .unwrap();
+    assert_eq!(run_saved.dp_listen, "0.0.0.0:7423");
+    assert_eq!(run_saved.dp_port, 8423);
+    assert!(run_saved.dp_edge);
+    assert_eq!(run_saved.dp_gso, "off");
+
+    // 2. Invalid DP flag values are refused cleanly.
+    assert!(
+        start_settings(
+            ctx,
+            &BusStartArgs {
+                dp_gso: "bogus".into(),
+                ..Default::default()
+            },
+            &|f| f == "dp-gso",
+        )
+        .is_err()
+    );
+    assert!(
+        start_settings(
+            ctx,
+            &BusStartArgs {
+                dp_listen: "not-an-addr".into(),
+                ..Default::default()
+            },
+            &|f| f == "dp-listen",
+        )
+        .is_err()
+    );
+    assert!(
+        start_settings(
+            ctx,
+            &BusStartArgs {
+                dp_port: 0,
+                ..Default::default()
+            },
+            &|f| f == "dp-port",
+        )
+        .is_err()
+    );
+
+    // 3. `bus restart --dp-disabled` updates running settings and persists `"dp_disabled": true`.
+    let Some(()) = b.running_bus(BusInfo {
+        host: "local".into(),
+        client_url: "unixsock-stream/bus.sock".into(),
+        listen: "0.0.0.0:7422".into(),
+        leaf_addr: "0.0.0.0:7422".into(),
+        remote_ops: vec!["fleet".into(), "stream".into()],
+        dp_listen: "0.0.0.0:7423".into(),
+        ..Default::default()
+    }) else {
+        return;
+    };
+    let mut rargs = restart_args();
+    rargs.dp_disabled = true;
+    bus_restart(b.ctx(), &rargs, &|f| f == "dp-disabled").unwrap();
+    let restarted = b.restarts();
+    assert_eq!(restarted.len(), 1);
+    assert!(restarted[0].dp_disabled);
+    let saved = load_bus_settings(b.ctx()).unwrap().unwrap();
+    assert!(saved.dp_disabled);
 }

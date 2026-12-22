@@ -11,16 +11,17 @@ use agent_backend::PermissionResponse;
 use agent_base::gostd::{filepath, strconv};
 use agent_bus::{
     CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, Context,
-    DEFAULT_READ_FILE_BYTES, DeliverResponse, FileWatch, FleetHost, FleetRequest, Handler,
-    KeysRequest, KeysResponse, LogsRequest, LogsResponse, MAX_READ_FILE_BYTES,
-    MAX_READ_FILE_PATH_BYTES, MAX_STATE_REPLY, OP_CLEANUP, OP_FLEET, OP_LOGS, OP_RESTART,
-    OP_RESUME, OP_REVIVE, OP_TRANSCRIPT, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY,
-    RESPONSE_TEXT, ReadFileRequest, ReadFileResponse, RespondRequest, RespondResponse,
-    RestartRequest, RestartResponse, ResumeRequest, ResumeResponse, ReviveRequest, ReviveResponse,
-    STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, SendRequest, SendResponse, SpawnRequest, SpawnResponse,
-    SpawnTaskStatus, StageRequest, StageResponse, StagedInfo, StagedTerminalInfo, StateEntryInfo,
-    StateRequest, StateResponse, StatusRequest, StatusResponse, TaskArtifactKind, TaskReply,
-    TaskRequest, TranscriptRequest, TranscriptResponse, parse_agent_ref, validate_task_id,
+    DEFAULT_READ_FILE_BYTES, DeliverResponse, DpNudgeRequest, FileWatch, FleetHost, FleetRequest,
+    Handler, KeysRequest, KeysResponse, LogsRequest, LogsResponse, MAX_READ_FILE_BYTES,
+    MAX_READ_FILE_PATH_BYTES, MAX_STATE_REPLY, OP_CLEANUP, OP_DP_NUDGE, OP_FLEET, OP_LOGS,
+    OP_RESTART, OP_RESUME, OP_REVIVE, OP_TRANSCRIPT, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS,
+    RESPONSE_DENY, RESPONSE_TEXT, ReadFileRequest, ReadFileResponse, RespondRequest,
+    RespondResponse, RestartRequest, RestartResponse, ResumeRequest, ResumeResponse, ReviveRequest,
+    ReviveResponse, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, SendRequest, SendResponse, SpawnRequest,
+    SpawnResponse, SpawnTaskStatus, StageRequest, StageResponse, StagedInfo, StagedTerminalInfo,
+    StateEntryInfo, StateRequest, StateResponse, StatusRequest, StatusResponse, TaskArtifactKind,
+    TaskReply, TaskRequest, TranscriptRequest, TranscriptResponse, parse_agent_ref,
+    validate_task_id,
 };
 use agent_store::Agent;
 
@@ -261,6 +262,8 @@ pub type SpawnBriefFn = Box<dyn Fn(&str, &str, &str) -> Result<SpawnBriefOutput>
 /// Never called on failed spawns.
 pub type SpawnRegisterFn =
     Box<dyn Fn(&Agent, &str, &str, &str) -> SpawnRegisterOutput + Send + Sync>;
+/// Handles inbound `OP_DP_NUDGE` RPCs on an outbound-only leaf.
+pub type DpNudgeFn = Box<dyn Fn(&Context, DpNudgeRequest) -> Result<()> + Send + Sync>;
 
 /// RPCExtras serves the ops whose logic lives outside `agent-service`: what
 /// `agent logs` prints, `agent resume`, and `agent fleet`.
@@ -280,6 +283,7 @@ pub struct RpcExtras {
     pub index: Option<IndexFn>,
     pub spawn_brief: Option<SpawnBriefFn>,
     pub spawn_register: Option<SpawnRegisterFn>,
+    pub dp_nudge: Option<DpNudgeFn>,
 }
 
 /// rpcHandler serves bus RPC ops through an AgentService.
@@ -322,6 +326,13 @@ impl Handler for RpcHandler {
 
     fn read_file(&self, ctx: &Context, req: ReadFileRequest) -> Result<ReadFileResponse> {
         read_regular_file_ctx(ctx, req).map_err(remote_err)
+    }
+
+    fn dp_nudge(&self, ctx: &Context, req: DpNudgeRequest) -> Result<()> {
+        let Some(dp_nudge) = &self.x.dp_nudge else {
+            bail!("this host's bus doesn't serve {OP_DP_NUDGE}");
+        };
+        dp_nudge(ctx, req).map_err(remote_err)
     }
 
     fn resume(&self, ctx: &Context, req: ResumeRequest) -> Result<ResumeResponse> {
