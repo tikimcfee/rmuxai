@@ -12,7 +12,7 @@ Usage:
   agent task done <id> [flags]
 
 Examples:
-  agent task done hub-t4 --resolution "pruned merged checkouts (scripts/wt.sh prune)"
+  agent task done hub-t4 --resolution "pruned merged checkouts (disk-sweep --apply)"
   agent task done hub-t9 --resolution "not needed after hub-t7" --outcome wontfix
 
 Flags:

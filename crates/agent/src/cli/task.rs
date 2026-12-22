@@ -3213,7 +3213,7 @@ done.
 Landed work does not need this: `agent task land-check` moves it to done.
 
 `--if-version N` applies only while the task is at version N."#,
-    example: r#"  agent task done hub-t4 --resolution "pruned merged checkouts (scripts/wt.sh prune)"
+    example: r#"  agent task done hub-t4 --resolution "pruned merged checkouts (disk-sweep --apply)"
   agent task done hub-t9 --resolution "not needed after hub-t7" --outcome wontfix"#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT

@@ -258,17 +258,19 @@ pub fn build(args: &BuildArgs) -> Result<(), String> {
 
     let built: Vec<PathBuf> = bins.iter().map(|bin| from.join(bin)).collect();
     machine.read_back(&built)?;
+    // Signed before they are copied, so an unsigned binary never reaches the output directory,
+    // where `make install` would take it.
+    if args.what == What::Macos {
+        let identity = signing::identity(args.identity.as_deref())?;
+        for bin in &built {
+            signing::sign(bin, &identity)?;
+        }
+    }
     fs::create_dir_all(&args.out)
         .map_err(|e| format!("cannot create {}: {e}", args.out.display()))?;
     let copied: Vec<PathBuf> = bins.iter().map(|bin| args.out.join(bin)).collect();
     for (src, dst) in built.iter().zip(&copied) {
         replace_file(src, dst)?;
-    }
-    if args.what == What::Macos {
-        let identity = signing::identity(args.identity.as_deref())?;
-        for bin in &copied {
-            signing::sign(bin, &identity)?;
-        }
     }
     for bin in &copied {
         println!("built {}", bin.display());
