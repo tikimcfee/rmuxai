@@ -652,14 +652,19 @@ fn search_bm25_lists() {
 /// prefix.
 #[test]
 fn projects_under_a_path() {
-    let p = |n: &str, d: &str| (n.to_string(), d.to_string());
+    let p = |n: &str, d: &str| (n.to_string(), d.to_string(), String::new());
     let projects = vec![
         p("a", "/dev/a"),
         p("ab", "/dev/ab"),
         p("inner", "/dev/a/vendor/inner"),
         p("b", "/dev/b"),
+        (
+            "laptop-2/a".to_string(),
+            "/dev/a".to_string(),
+            "laptop-2".to_string(),
+        ),
     ];
-    let under = |u: &str| super::search::projects_under(u, &projects);
+    let under = |u: &str| super::search::projects_under(u, &projects, Some(""));
     assert_eq!(under("/dev/a"), vec!["a", "inner"]);
     assert_eq!(under("/dev/a/"), vec!["a", "inner"]);
     assert_eq!(under("/dev/a/src"), vec!["a"]);
@@ -667,6 +672,10 @@ fn projects_under_a_path() {
     assert_eq!(under("/dev"), vec!["a", "ab", "b", "inner"]);
     assert!(under("/elsewhere").is_empty());
     assert!(under("").is_empty());
+    assert_eq!(
+        super::search::projects_under("/dev/a", &projects, Some("laptop-2")),
+        vec!["laptop-2/a"]
+    );
 }
 
 /// The filters inside pg_search's query (`[bm25] pushdown`) rank exactly
@@ -1816,6 +1825,7 @@ fn hit(id: &str, kind: &str, path: &Path) -> crate::query::Hit {
         here: String::new(),
         pinned: false,
         rerank: None,
+        origin_host: String::new(),
     }
 }
 

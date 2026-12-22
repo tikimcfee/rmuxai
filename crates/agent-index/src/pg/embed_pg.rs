@@ -191,8 +191,9 @@ fn embed_cards<E: Encode + ?Sized>(
 }
 
 /// An entity's columns for its windows: kind, file_kind, project, rel,
-/// path, corpus, its summary (else seed), title.
+/// path, corpus, origin_host, its summary (else seed), title.
 type EntCols = (
+    String,
     String,
     String,
     String,
@@ -241,37 +242,45 @@ fn upsert(
     if rows.is_empty() {
         return Ok(());
     }
-    // (entity_id, kind, file_kind, project, path, corpus, text_key) and, for
+    // (entity_id, kind, file_kind, project, path, corpus, origin_host, text_key) and, for
     // chunks, (ord, part, line_start, line_end).
     let col = |i: usize| -> Vec<String> { rows.iter().map(|r| r.0[i].clone()).collect() };
     let num = |i: usize| -> Vec<i32> { rows.iter().map(|r| r.1[i]).collect() };
     let vecs: Vec<String> = rows.iter().map(|r| vec_text(&r.2)).collect();
-    let (ids, kinds, fks, projects, paths, corpora, keys) =
-        (col(0), col(1), col(2), col(3), col(4), col(5), col(6));
+    let (ids, kinds, fks, projects, paths, corpora, origins, keys) = (
+        col(0),
+        col(1),
+        col(2),
+        col(3),
+        col(4),
+        col(5),
+        col(6),
+        col(7),
+    );
     if chunks {
         let (ord, part, a, b) = (num(0), num(1), num(2), num(3));
         pg.execute(
             &format!(
-                "INSERT INTO {table} (entity_id, ord, part, line_start, line_end, kind, file_kind, project, path, corpus, text_key, vec)
-                 SELECT id, o, p, a, b, k, f, pr, pa, c, t, v::halfvec({dims}) FROM unnest($1::text[], $2::int[], $3::int[], $4::int[], $5::int[],
-                     $6::text[], $7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::text[]) AS x(id, o, p, a, b, k, f, pr, pa, c, t, v)
+                "INSERT INTO {table} (entity_id, ord, part, line_start, line_end, kind, file_kind, project, path, corpus, origin_host, text_key, vec)
+                 SELECT id, o, p, a, b, k, f, pr, pa, c, oh, t, v::halfvec({dims}) FROM unnest($1::text[], $2::int[], $3::int[], $4::int[], $5::int[],
+                     $6::text[], $7::text[], $8::text[], $9::text[], $10::text[], $11::text[], $12::text[], $13::text[]) AS x(id, o, p, a, b, k, f, pr, pa, c, oh, t, v)
                  ON CONFLICT (entity_id, ord, part) DO UPDATE SET line_start = excluded.line_start, line_end = excluded.line_end,
                      kind = excluded.kind, file_kind = excluded.file_kind, project = excluded.project, path = excluded.path,
-                     corpus = excluded.corpus, text_key = excluded.text_key, vec = excluded.vec"
+                     corpus = excluded.corpus, origin_host = excluded.origin_host, text_key = excluded.text_key, vec = excluded.vec"
             ),
-            &[&ids, &ord, &part, &a, &b, &kinds, &fks, &projects, &paths, &corpora, &keys, &vecs],
+            &[&ids, &ord, &part, &a, &b, &kinds, &fks, &projects, &paths, &corpora, &origins, &keys, &vecs],
         )?;
     } else {
         pg.execute(
             &format!(
-                "INSERT INTO {table} (entity_id, kind, file_kind, project, path, corpus, text_key, vec)
-                 SELECT id, k, f, pr, pa, c, t, v::halfvec({dims}) FROM unnest($1::text[], $2::text[], $3::text[], $4::text[],
-                     $5::text[], $6::text[], $7::text[], $8::text[]) AS x(id, k, f, pr, pa, c, t, v)
+                "INSERT INTO {table} (entity_id, kind, file_kind, project, path, corpus, origin_host, text_key, vec)
+                 SELECT id, k, f, pr, pa, c, oh, t, v::halfvec({dims}) FROM unnest($1::text[], $2::text[], $3::text[], $4::text[],
+                     $5::text[], $6::text[], $7::text[], $8::text[], $9::text[]) AS x(id, k, f, pr, pa, c, oh, t, v)
                  ON CONFLICT (entity_id) DO UPDATE SET kind = excluded.kind, file_kind = excluded.file_kind,
                      project = excluded.project, path = excluded.path, corpus = excluded.corpus,
-                     text_key = excluded.text_key, vec = excluded.vec"
+                     origin_host = excluded.origin_host, text_key = excluded.text_key, vec = excluded.vec"
             ),
-            &[&ids, &kinds, &fks, &projects, &paths, &corpora, &keys, &vecs],
+            &[&ids, &kinds, &fks, &projects, &paths, &corpora, &origins, &keys, &vecs],
         )?;
     }
     Ok(())
@@ -362,7 +371,7 @@ pub fn drain_model<E: Encode + ?Sized>(
         pg.query(
         &format!(
             "SELECT e.id, e.text_key, e.project, e.rel, e.title, e.seed, e.summary, e.why, e.symbols, e.asks,
-                    e.kind, e.file_kind, e.path, e.corpus
+                    e.kind, e.file_kind, e.path, e.corpus, e.origin_host
              FROM entities e LEFT JOIN {have_cards} v ON v.entity_id = e.id
              WHERE e.embed AND e.corpus = ANY($1) AND ($2::text[] IS NULL OR e.id = ANY($2))
                AND (v.entity_id IS NULL OR v.text_key <> e.text_key)
@@ -392,6 +401,7 @@ pub fn drain_model<E: Encode + ?Sized>(
             r.get(2),
             r.get(12),
             r.get(13),
+            r.get(14),
             r.get(1),
         ];
         todo.push((cols, card));
@@ -473,7 +483,7 @@ pub fn drain_model<E: Encode + ?Sized>(
             let g: Vec<String> = group.to_vec();
             let ents: HashMap<String, EntCols> = pg
                 .query(
-                    "SELECT id, kind, file_kind, project, rel, path, corpus,
+                    "SELECT id, kind, file_kind, project, rel, path, corpus, origin_host,
                             CASE WHEN summary <> '' THEN summary ELSE seed END, title
                      FROM entities WHERE id = ANY($1)",
                     &[&g],
@@ -481,8 +491,8 @@ pub fn drain_model<E: Encode + ?Sized>(
                 .into_iter()
                 .map(|r| {
                     let id: String = r.get(0);
-                    let summary: String = r.get(7);
-                    let title: String = r.get(8);
+                    let summary: String = r.get(8);
+                    let title: String = r.get(9);
                     (
                         id,
                         (
@@ -492,6 +502,7 @@ pub fn drain_model<E: Encode + ?Sized>(
                             r.get(4),
                             r.get(5),
                             r.get(6),
+                            r.get(7),
                             summary,
                             title,
                         ),
@@ -539,13 +550,13 @@ pub fn drain_model<E: Encode + ?Sized>(
                 if headings.is_empty() && !heading.is_empty() {
                     headings.push(heading.clone());
                 }
-                if (e.5 == "session" || e.5 == "pasted") && !e.7.is_empty() {
-                    headings.insert(0, e.7.clone());
+                if (e.5 == "session" || e.5 == "pasted") && !e.8.is_empty() {
+                    headings.insert(0, e.8.clone());
                 }
                 let parts = vecs::HeaderParts {
                     project: &e.2,
                     rel: &e.3,
-                    summary: &e.6,
+                    summary: &e.7,
                     headings,
                 };
                 let empty = Vec::new();
@@ -602,6 +613,7 @@ pub fn drain_model<E: Encode + ?Sized>(
                         e.2.clone(),
                         e.4.clone(),
                         e.5.clone(),
+                        e.6.clone(),
                         key,
                     ];
                     todo.push((
@@ -894,8 +906,8 @@ pub fn copy_from(pg: &Pg, m: &super::vecs::Model, from: &str) -> Result<CopyRepo
     if !m.legacy_cards {
         rep.cards = pg.execute(
             &format!(
-                "INSERT INTO {cards_t} (entity_id, kind, file_kind, project, path, corpus, text_key, vec)
-                 SELECT e.id, e.kind, e.file_kind, e.project, e.path, e.corpus, v.text_key, v.vec::halfvec({d})
+                "INSERT INTO {cards_t} (entity_id, kind, file_kind, project, path, corpus, origin_host, text_key, vec)
+                 SELECT e.id, e.kind, e.file_kind, e.project, e.path, e.corpus, e.origin_host, v.text_key, v.vec::halfvec({d})
                  FROM {from}.{cards_t} v JOIN entities e ON e.id = v.entity_id AND e.text_key = v.text_key AND e.embed
                  ON CONFLICT (entity_id) DO NOTHING"
             ),
@@ -905,8 +917,8 @@ pub fn copy_from(pg: &Pg, m: &super::vecs::Model, from: &str) -> Result<CopyRepo
     }
     rep.windows = pg.execute(
         &format!(
-            "INSERT INTO {chunks_t} (entity_id, ord, part, line_start, line_end, kind, file_kind, project, path, corpus, text_key, vec)
-             SELECT v.entity_id, v.ord, v.part, v.line_start, v.line_end, e.kind, e.file_kind, e.project, e.path, e.corpus,
+            "INSERT INTO {chunks_t} (entity_id, ord, part, line_start, line_end, kind, file_kind, project, path, corpus, origin_host, text_key, vec)
+             SELECT v.entity_id, v.ord, v.part, v.line_start, v.line_end, e.kind, e.file_kind, e.project, e.path, e.corpus, e.origin_host,
                     v.text_key, v.vec::halfvec({d})
              FROM {from}.{chunks_t} v JOIN entities e ON e.id = v.entity_id
              WHERE EXISTS (SELECT 1 FROM chunks c WHERE c.entity_id = e.id)

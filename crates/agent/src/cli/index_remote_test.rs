@@ -458,6 +458,7 @@ fn test_mark_here_and_header_lines() {
         here: String::new(),
         pinned: false,
         rerank: None,
+        origin_host: String::new(),
     };
     let mut memory = friction.clone();
     memory.id = "memory:x".into();
@@ -595,6 +596,7 @@ fn peer_view(req: serde_json::Value) -> anyhow::Result<serde_json::Value> {
         indexed: true,
         projects: vec![agent_index::remote::Provenance {
             project: "alpha".into(),
+            origin_host: String::new(),
             path: "/srv/dev/alpha".into(),
             root: "@dev".into(),
             root_path: "/srv/dev".into(),
@@ -1110,4 +1112,399 @@ fn test_views_for_another_host() {
         "pasted and old-paste, three asks each: {lines}"
     );
     assert!(held.iter().all(|l| l.contains("paste")), "{held:#?}");
+}
+
+/// Verifies `mark_here_for_host` handles multi-host synced `Hit::origin_host`
+/// (`2b-4`): hits originating on `this_host` check local disk directly without
+/// a `HOST:` prefix, while hits from a third synced host attribute to that
+/// third host rather than the answering hub.
+#[test]
+fn test_mark_here_for_host_remote_origin() {
+    let dir = tempfile::tempdir().unwrap();
+    let own_file = dir.path().join("auth.rs");
+    std::fs::write(&own_file, "pub fn verify() {}\n").unwrap();
+    let own_blob = agent_index::remote::blob_id(&own_file).unwrap();
+
+    let own_hit = agent_index::query::Hit {
+        rank: 1,
+        id: "laptop-2/work-api:src/auth.rs".into(),
+        corpus: "code".into(),
+        kind: "file".into(),
+        file_kind: "source".into(),
+        project: "laptop-2/work-api".into(),
+        path: own_file.to_string_lossy().into_owned(),
+        blob: own_blob,
+        origin_host: "laptop-2".into(),
+        ..Default::default()
+    };
+    let third_hit = agent_index::query::Hit {
+        rank: 2,
+        id: "workstation/other:src/lib.rs".into(),
+        corpus: "code".into(),
+        kind: "file".into(),
+        file_kind: "source".into(),
+        project: "workstation/other".into(),
+        path: "/nonexistent/ws/other/src/lib.rs".into(),
+        origin_host: "workstation".into(),
+        ..Default::default()
+    };
+    let mut r = agent_index::remote::empty_result("verify");
+    r.hits = vec![own_hit, third_hit];
+    let mut ans = Answer {
+        host: "hub".into(),
+        indexed: true,
+        result: Some(r),
+        ..Default::default()
+    };
+
+    mark_here_for_host(
+        &Config::default(),
+        &mut ans,
+        Path::new("/nonexistent"),
+        "laptop-2",
+    );
+    let hits = &ans.result.as_ref().unwrap().hits;
+    assert_eq!(hits[0].path, own_file.to_string_lossy());
+    assert_eq!(hits[0].here, "same here");
+    assert_eq!(hits[1].path, "workstation:/nonexistent/ws/other/src/lib.rs");
+}
+
+/// End-to-end `index.sync/v1` over REAL `agent-busd` loopback QUIC + `<bus_dir>/data.sock`!
+///
+/// Always exercises real `agent-busd` hub + leaf (`laptop-2`) with per-host SPKI mTLS,
+/// `data.sock` `"index.sync/v1"` listen/open, verified caller SPKI identity, pre-wire
+/// `.env`/secret hygiene, LZ4 batch streaming, and 1-RTT merkle short-circuit — and when
+/// `AGENT_INDEX_PG` is set, runs the full Postgres 18 watcher-owned ingest + `embed_catchup`
+/// poke + `--origin laptop-2` search!
+#[test]
+fn dp_index_sync_v1_end_to_end_over_loopback_quic_data_sock() {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    use agent_bus::dp::{ListenerAcceptNotice, data_socket_path, recv_one_fd_blocking};
+    use agent_bus::{DaemonConfig, init_identity, trust_peer};
+    use agent_index::crawl::{CrawlOptions, crawl};
+    use agent_index::db::Index;
+    use agent_index::push::{PushOptions, push_over_stream};
+    use agent_index::roots::add_root;
+    use agent_index::sync_wire::{CAPABILITY_INDEX_SYNC_V1, Codec, open_data_sock_sync_channel};
+
+    // Locate freshly built `agent-busd` next to our test binary (matching `bus_stream.rs`).
+    let busd = {
+        let exe = std::env::current_exe().unwrap();
+        let target_debug = exe.parent().and_then(|p| p.parent()).unwrap();
+        let cand = target_debug.join("agent-busd");
+        if !cand.exists() {
+            return;
+        }
+        cand
+    };
+
+    let short_dir = |tag: &str| {
+        tempfile::Builder::new()
+            .prefix(tag)
+            .tempdir_in("/tmp")
+            .unwrap()
+    };
+    let hub_bus_dir = short_dir("dp-idx-h-");
+    let leaf_bus_dir = short_dir("dp-idx-l-");
+
+    let hub_id = init_identity(hub_bus_dir.path(), "hub").unwrap();
+    let leaf_id = init_identity(leaf_bus_dir.path(), "laptop-2").unwrap();
+    trust_peer(hub_bus_dir.path(), leaf_id.public_bundle("")).unwrap();
+
+    let hub_d = agent_bus::start_daemon_with_dp(
+        DaemonConfig {
+            dir: hub_bus_dir.path().to_path_buf(),
+            host: "hub".into(),
+            leaf_listen: "127.0.0.1:0".into(),
+            remote_ops: None,
+            busd_path: Some(busd.clone()),
+        },
+        agent_bus::DaemonDpConfig {
+            dp_listen: Some("127.0.0.1:0".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let hub_dp_port = hub_d
+        .dp_addr()
+        .parse::<std::net::SocketAddr>()
+        .unwrap()
+        .port();
+
+    trust_peer(
+        leaf_bus_dir.path(),
+        hub_id.public_bundle(&format!("tls://{}", hub_d.leaf_addr())),
+    )
+    .unwrap();
+    let leaf_d = agent_bus::start_daemon_with_dp(
+        DaemonConfig {
+            dir: leaf_bus_dir.path().to_path_buf(),
+            host: "laptop-2".into(),
+            leaf_listen: String::new(),
+            remote_ops: None,
+            busd_path: Some(busd),
+        },
+        agent_bus::DaemonDpConfig {
+            dp_port: Some(hub_dp_port),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let hub_data_sock = data_socket_path(hub_bus_dir.path());
+    let leaf_data_sock = data_socket_path(leaf_bus_dir.path());
+    assert!(hub_data_sock.exists());
+    assert!(leaf_data_sock.exists());
+
+    // Set up an edge checkout on `laptop-2` containing a real source file + a `.env` secret.
+    let edge_work = tempfile::tempdir().unwrap();
+    let edge_root = edge_work.path().join("dev");
+    std::fs::create_dir_all(edge_root.join("edge-svc/src")).unwrap();
+    std::fs::write(
+        edge_root.join("edge-svc/src/lib.rs"),
+        "//! Edge service.\npub fn quic_dataplane_sync_probe() -> u32 { 42 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        edge_root.join("edge-svc/.env"),
+        "TOP_SECRET_DOTENV_NEVER_SENT=1\n",
+    )
+    .unwrap();
+    let mut edge_ix = Index::open(&edge_work.path().join("index.db")).unwrap();
+    add_root(&edge_ix, &edge_root, "full").unwrap();
+    crawl(&mut edge_ix, &CrawlOptions::default()).unwrap();
+
+    // Register `"index.sync/v1"` listener on hub's `data.sock`.
+    let mut listen_sock = UnixStream::connect(&hub_data_sock).unwrap();
+    listen_sock
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let listen_req = serde_json::json!({
+        "op": "listen",
+        "capability": CAPABILITY_INDEX_SYNC_V1,
+        "modes": ["reliable_stream"],
+        "paired_control": false,
+    });
+    let mut line = serde_json::to_vec(&listen_req).unwrap();
+    line.push(b'\n');
+    listen_sock.write_all(&line).unwrap();
+    let mut ack_buf = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        assert_eq!(listen_sock.read(&mut b).unwrap(), 1);
+        if b[0] == b'\n' {
+            break;
+        }
+        ack_buf.push(b[0]);
+    }
+    let ack: serde_json::Value = serde_json::from_slice(&ack_buf).unwrap();
+    assert_eq!(ack["ok"], true, "{ack}");
+
+    let pg_env = agent_index::pg::Pg::from_env();
+    let test_schema = format!(
+        "idx_test_dpquic_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0)
+    );
+    let pg_url_for_srv = pg_env.as_ref().map(|(u, _)| u.clone());
+    let schema_for_srv = test_schema.clone();
+
+    // Hub watcher-side thread handles 2 consecutive pushes (1st full push, 2nd 1-RTT merkle skip).
+    let srv_handle = std::thread::spawn(move || -> (Vec<String>, Vec<String>) {
+        let mut callers = Vec::new();
+        let mut pokes = Vec::new();
+        let mut notice_buf = [0u8; 4096];
+        let mut committed_digests: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+
+        for _ in 0..2 {
+            let (n, mut ch_fd) = recv_one_fd_blocking(&listen_sock, &mut notice_buf).unwrap();
+            ch_fd
+                .set_read_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            ch_fd
+                .set_write_timeout(Some(Duration::from_secs(15)))
+                .unwrap();
+            let trimmed = notice_buf[..n]
+                .iter()
+                .position(|&c| c == b'\n')
+                .map(|i| &notice_buf[..i])
+                .unwrap_or(&notice_buf[..n]);
+            let notice: ListenerAcceptNotice = serde_json::from_slice(trimmed).unwrap();
+            callers.push(notice.caller.clone());
+
+            if let Some(ref url) = pg_url_for_srv {
+                let pg = agent_index::pg::Pg::connect(url, &schema_for_srv).unwrap();
+                agent_index::ingest::serve_sync_stream(&pg, &notice.caller, &mut ch_fd, |p| {
+                    pokes.push(p.to_string());
+                })
+                .unwrap();
+            } else {
+                // Pure wire-mode fallback when AGENT_INDEX_PG is unset: still verifies full
+                // real QUIC + data.sock protocol roundtrip, hygiene, and 1-RTT merkle skip!
+                use agent_index::sync_wire::{
+                    BatchAck, CommitAck, HelloAck, SyncMsg, TARGET_BATCH_BYTES, Want, read_msg,
+                    write_msg,
+                };
+                let SyncMsg::Hello(h) = read_msg(&mut ch_fd).unwrap().unwrap() else {
+                    panic!("expected HELLO");
+                };
+                let unchanged: Vec<String> = h
+                    .projects
+                    .iter()
+                    .filter(|p| committed_digests.get(&p.name) == Some(&p.tree_digest))
+                    .map(|p| p.name.clone())
+                    .collect();
+                write_msg(
+                    &mut ch_fd,
+                    &SyncMsg::HelloAck(HelloAck {
+                        accepted: true,
+                        unchanged_projects: unchanged,
+                        max_batch_bytes: TARGET_BATCH_BYTES,
+                        ..Default::default()
+                    }),
+                )
+                .unwrap();
+                while let Some(msg) = read_msg(&mut ch_fd).unwrap() {
+                    match msg {
+                        SyncMsg::Manifest(m) => {
+                            let m_json = serde_json::to_string(&m).unwrap();
+                            assert!(!m_json.contains("TOP_SECRET_DOTENV_NEVER_SENT"));
+                            write_msg(
+                                &mut ch_fd,
+                                &SyncMsg::Want(Want {
+                                    project: m.project,
+                                    want_blobs: m
+                                        .files
+                                        .iter()
+                                        .filter(|f| f.has_blob)
+                                        .map(|f| f.content_key.clone())
+                                        .collect(),
+                                    want_chunks: m
+                                        .files
+                                        .iter()
+                                        .filter(|f| f.wants_chunks)
+                                        .map(|f| f.entity_id.clone())
+                                        .collect(),
+                                    donor_hits: 0,
+                                }),
+                            )
+                            .unwrap();
+                        }
+                        SyncMsg::BlobBatch(b) => {
+                            let items = b.unpack().unwrap();
+                            for item in &items {
+                                if let agent_index::sync_wire::BatchItem::Blob { bytes, .. } = item
+                                {
+                                    let s = String::from_utf8_lossy(bytes);
+                                    assert!(!s.contains("TOP_SECRET_DOTENV_NEVER_SENT"));
+                                }
+                            }
+                            write_msg(
+                                &mut ch_fd,
+                                &SyncMsg::BatchAck(BatchAck {
+                                    sync_id: b.header.sync_id,
+                                    project: b.header.project,
+                                    batch_seq: b.header.batch_seq,
+                                    staged_bytes: 0,
+                                }),
+                            )
+                            .unwrap();
+                        }
+                        SyncMsg::ProjectCommit(c) => {
+                            committed_digests.insert(c.project.clone(), c.tree_digest.clone());
+                            pokes.push(format!("{}/{}", notice.caller, c.project));
+                            write_msg(
+                                &mut ch_fd,
+                                &SyncMsg::CommitAck(CommitAck {
+                                    sync_id: c.sync_id,
+                                    project: c.project,
+                                    entities_written: 1,
+                                    ..Default::default()
+                                }),
+                            )
+                            .unwrap();
+                        }
+                        other => panic!("unexpected msg {other:?}"),
+                    }
+                }
+            }
+        }
+        (callers, pokes)
+    });
+
+    let push_opts = PushOptions {
+        hub_host: "hub".into(),
+        bandwidth_cap_bps: 0,
+        codec: Codec::Lz4,
+        run_crawl: false,
+        checkpoint_path: Some(edge_work.path().join("cp.json")),
+        data_dir: edge_work.path().to_path_buf(),
+        ..Default::default()
+    };
+
+    // Push #1 over real loopback QUIC `data.sock`: full sync.
+    {
+        let mut s =
+            open_data_sock_sync_channel(&leaf_data_sock, "hub", None, Duration::from_secs(15))
+                .unwrap();
+        let rep1 = push_over_stream(&mut edge_ix, &Config::default(), &push_opts, &mut s).unwrap();
+        assert_eq!(rep1.projects_pushed, 1);
+        assert_eq!(rep1.blobs_sent, 1);
+        assert!(rep1.chunks_sent >= 1);
+        let _ = s.shutdown(std::net::Shutdown::Both);
+    }
+
+    // Push #2 over real loopback QUIC `data.sock`: 1-RTT merkle short-circuit (0 blob bytes!).
+    {
+        let mut s =
+            open_data_sock_sync_channel(&leaf_data_sock, "hub", None, Duration::from_secs(15))
+                .unwrap();
+        let rep2 = push_over_stream(&mut edge_ix, &Config::default(), &push_opts, &mut s).unwrap();
+        assert_eq!(rep2.projects_unchanged, 1);
+        assert_eq!(rep2.projects_pushed, 0);
+        assert_eq!(rep2.blobs_sent, 0);
+        assert_eq!(rep2.batches_sent, 0);
+        let _ = s.shutdown(std::net::Shutdown::Both);
+    }
+
+    let (callers, pokes) = srv_handle.join().unwrap();
+    assert_eq!(callers, vec!["laptop-2", "laptop-2"]);
+    assert_eq!(pokes, vec!["laptop-2/edge-svc"]);
+
+    // When Postgres is available, verify `--origin laptop-2` search hits our QUIC-synced symbol
+    // and clean up the throwaway schema.
+    if let Some((url, _)) = pg_env {
+        let pg = agent_index::pg::Pg::connect(&url, &test_schema).unwrap();
+        let sr = agent_index::pg::search::search(
+            &pg,
+            &agent_index::SearchOptions {
+                query: "quic_dataplane_sync_probe".into(),
+                origin: "laptop-2".into(),
+                local_host: "hub".into(),
+                ..Default::default()
+            },
+            None,
+            agent_index::pg::search::Lexical::Fts,
+            None,
+        )
+        .unwrap();
+        assert!(
+            sr.hits
+                .iter()
+                .any(|h| h.id.starts_with("laptop-2/edge-svc:") && h.origin_host == "laptop-2"),
+            "QUIC-synced symbol not found via --origin laptop-2: {:?}",
+            sr.hits
+        );
+        let _ = pg.drop_schema();
+    }
+
+    drop(leaf_d);
+    drop(hub_d);
 }

@@ -283,7 +283,8 @@ fn children(
     let rows = pg.query(
         "SELECT e.parent, e.id, e.kind, e.rel, e.file_kind, e.seed, e.path, l.summary, l.incomplete,
                 EXISTS (SELECT 1 FROM summaries f WHERE f.entity_id = e.id AND f.status = 'failed'
-                          AND coalesce(f.meta->>'unit', '') <> 'part')
+                          AND coalesce(f.meta->>'unit', '') <> 'part'),
+                e.origin_host, e.content_key
          FROM entities e
          LEFT JOIN LATERAL (
              SELECT s.summary, coalesce((s.meta->>'incomplete')::int, 0) AS incomplete
@@ -303,6 +304,8 @@ fn children(
         let summary: Option<String> = r.get(7);
         let incomplete: Option<i32> = r.get(8);
         let failed: bool = r.get(9);
+        let origin_host: String = r.get(10);
+        let content_key: String = r.get(11);
         let seed: String = r.get(5);
         let name = rel.rsplit('/').next().unwrap_or(&rel).to_string();
         let path: String = r.get(6);
@@ -316,10 +319,44 @@ fn children(
             && !out
             && !readme.contains_key(&parent)
             && name.to_ascii_lowercase().starts_with("readme")
-            && let Ok(t) = std::fs::read_to_string(&path)
         {
-            let start: String = t.chars().take(README_CHARS * 2).collect();
-            readme.insert(parent.clone(), (name.clone(), sm::scrub(&start, words).0));
+            let readme_text = if origin_host.is_empty() {
+                std::fs::read_to_string(&path).ok()
+            } else {
+                // Remote-origin README: read from `blobs` or ordered `chunks`, never local disk.
+                let from_blob = if !content_key.is_empty() {
+                    pg.query_opt(
+                        "SELECT body FROM blobs WHERE content_key = $1",
+                        &[&content_key],
+                    )?
+                    .and_then(|b| {
+                        let bytes: Vec<u8> = b.get(0);
+                        (!crate::files::is_binary(&bytes))
+                            .then(|| String::from_utf8(bytes).ok())
+                            .flatten()
+                    })
+                } else {
+                    None
+                };
+                match from_blob {
+                    Some(t) => Some(t),
+                    None => {
+                        let parts: Vec<String> = pg
+                            .query(
+                                "SELECT text FROM chunks WHERE entity_id = $1 ORDER BY ord",
+                                &[&id],
+                            )?
+                            .into_iter()
+                            .map(|cr| cr.get(0))
+                            .collect();
+                        (!parts.is_empty()).then(|| parts.join("\n"))
+                    }
+                }
+            };
+            if let Some(t) = readme_text {
+                let start: String = t.chars().take(README_CHARS * 2).collect();
+                readme.insert(parent.clone(), (name.clone(), sm::scrub(&start, words).0));
+            }
         }
         by.entry(parent).or_default().push(Child {
             name,

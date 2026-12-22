@@ -8,7 +8,67 @@ use anyhow::{Context, Result, bail};
 use super::Pg;
 
 /// The migrations, oldest first; a migration's version is its place (from 1).
-pub const MIGRATIONS: &[&str] = &[MIGRATION_1, BM25_INDEXES, LEXEMES, SUMMARIES];
+pub const MIGRATIONS: &[&str] = &[MIGRATION_1, BM25_INDEXES, LEXEMES, SUMMARIES, MIGRATION_5];
+
+/// 5: multi-host fleet index sync (`index.sync/v1`, `PLAN.md §4.4C`, Phase 2b-1).
+/// Adds `origin_host` across core and vector tables, branch/head/merkle columns on
+/// `projects`, `sync_state`, content-addressed `blobs`, `UNLOGGED ingest_stage`,
+/// and `idx_entities_content_key` for cross-host donor lookups (`M8`).
+const MIGRATION_5: &str = r#"
+ALTER TABLE roots ADD COLUMN IF NOT EXISTS origin_host text NOT NULL DEFAULT '';
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS origin_host text NOT NULL DEFAULT '';
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS branch text NOT NULL DEFAULT '';
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS head_commit text NOT NULL DEFAULT '';
+ALTER TABLE projects ADD COLUMN IF NOT EXISTS tree_digest text NOT NULL DEFAULT '';
+ALTER TABLE entities ADD COLUMN IF NOT EXISTS origin_host text NOT NULL DEFAULT '';
+ALTER TABLE aliases ADD COLUMN IF NOT EXISTS origin_host text NOT NULL DEFAULT '';
+ALTER TABLE dangling ADD COLUMN IF NOT EXISTS origin_host text NOT NULL DEFAULT '';
+ALTER TABLE edges ADD COLUMN IF NOT EXISTS origin_host text NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS sync_state (
+    origin_host text PRIMARY KEY,
+    last_committed_sync_id text NOT NULL,
+    committed_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS blobs (
+    content_key text PRIMARY KEY,
+    body bytea NOT NULL,
+    sha256 text NOT NULL,
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE UNLOGGED TABLE IF NOT EXISTS ingest_stage (
+    origin_host text NOT NULL,
+    sync_id text NOT NULL,
+    batch_seq integer NOT NULL,
+    key text NOT NULL,
+    payload bytea NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (origin_host, sync_id, batch_seq, key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_entities_content_key ON entities (content_key);
+CREATE INDEX IF NOT EXISTS idx_entities_origin_host ON entities (origin_host);
+CREATE INDEX IF NOT EXISTS idx_projects_origin_host ON projects (origin_host);
+
+-- Backfill existing dynamically created vec_cards_* / vec_chunks_* tables in this schema.
+DO $do$
+DECLARE
+    tbl record;
+BEGIN
+    FOR tbl IN
+        SELECT tablename FROM pg_tables
+        WHERE schemaname = current_schema() AND tablename LIKE 'vec\_%'
+    LOOP
+        EXECUTE format(
+            'ALTER TABLE %I.%I ADD COLUMN IF NOT EXISTS origin_host text NOT NULL DEFAULT ''''',
+            current_schema(), tbl.tablename
+        );
+    END LOOP;
+END
+$do$;
+"#;
 
 /// 4: every summary a model wrote (`agent index summarize`, `pg::summ`),
 /// kept: the live one per entity is shown over its seed while its content
@@ -244,10 +304,8 @@ CREATE TABLE queries (
 );
 "#;
 
-/// The card index's fields: what the card list matches (`terms` and the
-/// card's text) and, since the filters went inside the query (`[bm25]
-/// pushdown`), the filter fields, one term per value (`pdb.literal`).
-macro_rules! entities_bm25_fields {
+/// Migration 2's card index fields (before Migration 5 added `origin_host`).
+macro_rules! entities_bm25_v2_fields {
     () => {
         "id,
         (terms::pdb.source_code),
@@ -265,6 +323,28 @@ macro_rules! entities_bm25_fields {
     };
 }
 
+/// The current card index's fields (v5+): what the card list matches (`terms`
+/// and the card's text) and the filter fields, one term per value
+/// (`pdb.literal`), including `origin_host` (`M8`).
+macro_rules! entities_bm25_fields {
+    () => {
+        "id,
+        (terms::pdb.source_code),
+        (labels_text::pdb.source_code),
+        (title::pdb.source_code('stemmer=english')),
+        (summary::pdb.source_code('stemmer=english')),
+        ((words_of(asks))::pdb.source_code('stemmer=english', 'alias=asks')),
+        (seed::pdb.source_code('stemmer=english')),
+        (why::pdb.source_code('stemmer=english')),
+        (symbols::pdb.source_code),
+        (project::pdb.literal),
+        (kind::pdb.literal),
+        (file_kind::pdb.literal),
+        (corpus::pdb.literal),
+        (origin_host::pdb.literal)"
+    };
+}
+
 /// 2: the BM25 indexes of the A/B (docs/INDEX-V2.md, "ParadeDB pg_search: an
 /// A/B"), over the same card text and chunks as the native lists. Only where
 /// the database has the `pg_search` extension: elsewhere this does nothing,
@@ -275,8 +355,29 @@ macro_rules! entities_bm25_fields {
 /// Chunks index `text` alone: `chunks.terms` holds what the tokenizer
 /// already yields, and their filters stay on the heap (a chunk holds no
 /// project of its own). A schema whose card index predates the filter
-/// fields gets them at connect ([`BM25_FIELDS`]).
+/// fields (or `origin_host`) gets them at connect ([`BM25_FIELDS`]).
 const BM25_INDEXES: &str = concat!(
+    r#"
+DO $do$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pg_search') THEN
+        RETURN;
+    END IF;
+    CREATE INDEX IF NOT EXISTS entities_bm25 ON entities USING paradedb (
+        "#,
+    entities_bm25_v2_fields!(),
+    r#");
+    CREATE INDEX IF NOT EXISTS chunks_bm25 ON chunks USING paradedb (
+        entity_id,
+        ord,
+        (text::pdb.source_code('stemmer=english')));
+END
+$do$;
+"#
+);
+
+/// Current BM25 index builder for [`ensure_bm25`] (runs on migrated v5+ schemas).
+const BM25_INDEXES_CURRENT: &str = concat!(
     r#"
 DO $do$
 BEGIN
@@ -296,11 +397,10 @@ $do$;
 "#
 );
 
-/// The card index built again with the filter fields, for a schema whose
-/// index predates them (a table takes one ParadeDB index, so it is dropped
-/// first: searches wait for the build, about 2 s for 460,000 cards). Not a
-/// migration: an older agent still reads the schema, and its queries never
-/// touch the new fields.
+/// The card index built again with the filter fields (including `origin_host`),
+/// for a schema whose index predates them (a table takes one ParadeDB index, so
+/// it is dropped first: searches wait for the build, about 2 s for 460,000
+/// cards).
 const BM25_FIELDS: &str = concat!(
     "DROP INDEX entities_bm25;
      CREATE INDEX entities_bm25 ON entities USING paradedb (",
@@ -316,9 +416,9 @@ const CARD_INDEX_DEF: &str = "SELECT pg_get_indexdef(c.oid) FROM pg_class c
      JOIN pg_namespace n ON n.oid = c.relnamespace
      WHERE n.nspname = $1 AND c.relname = 'entities_bm25' AND c.relkind = 'i'";
 
-/// Whether a card index definition has the filter fields.
+/// Whether a card index definition has all current filter fields (including `origin_host`, `M8`).
 fn has_fields(def: &str) -> bool {
-    def.contains("(project)::pdb.literal")
+    def.contains("(project)::pdb.literal") && def.contains("(origin_host)::pdb.literal")
 }
 
 /// Whether the card index has the filter fields, so a search may filter
@@ -349,7 +449,7 @@ pub fn ensure_bm25(pg: &Pg) -> Result<()> {
     if has_bm25(pg)? {
         return Ok(());
     }
-    pg.batch(BM25_INDEXES)
+    pg.batch(BM25_INDEXES_CURRENT)
         .with_context(|| format!("building the BM25 indexes in schema {}", pg.schema))?;
     if !has_bm25(pg)? {
         bail!(

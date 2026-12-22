@@ -60,10 +60,7 @@ pub fn resolve(conn: &Connection, arg: &str, cwd: &Path) -> Result<Resolved> {
             nearest_of: None,
         });
     }
-    let looks_like_id = arg.starts_with('@')
-        || arg
-            .split_once(':')
-            .is_some_and(|(p, _)| !p.is_empty() && !p.contains('/'));
+    let looks_like_id = model::looks_like_entity_id(arg);
     let raw = Path::new(arg);
     let abs = if raw.is_absolute() {
         raw.to_path_buf()
@@ -894,10 +891,19 @@ pub fn render_search(r: &SearchResult, budget: usize, explain: bool) -> (String,
             kind = format!("{kind} ({})", h.file_kind);
         }
         let _ = writeln!(b, "{}. {}   {}  {}", h.rank, h.id, kind, h.freshness);
-        let path = if h.line > 0 {
-            format!("{}:{}", h.path, h.line)
+        let raw_path = if !h.origin_host.is_empty()
+            && h.here.is_empty()
+            && !h.path.is_empty()
+            && !h.path.starts_with(&format!("{}:", h.origin_host))
+        {
+            format!("{}:{}", h.origin_host, h.path)
         } else {
             h.path.clone()
+        };
+        let path = if h.line > 0 {
+            format!("{raw_path}:{}", h.line)
+        } else {
+            raw_path
         };
         let here = if h.here.is_empty() {
             String::new()

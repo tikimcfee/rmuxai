@@ -68,6 +68,14 @@ pub struct Candidate {
     /// pass weren't settled yet (no summary, or a provisional one): its
     /// summary is kept and shown, but a resume composes it again.
     pub incomplete: usize,
+    /// Origin host of the entity (`""` for hub-local). Non-empty origins never
+    /// read hub-local disk; their text is loaded from `blobs` or `chunks`.
+    pub origin_host: String,
+    /// Pre-loaded text for a remote-origin entity (from `blobs` or ordered `chunks`).
+    pub remote_text: Option<String>,
+    /// True when `remote_text` was reconstructed from `chunks` (skipping the
+    /// exact `b.len() != c.size` byte-length check).
+    pub remote_from_chunks: bool,
 }
 
 /// Directory names that hold a program's output, not its source.

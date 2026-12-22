@@ -314,7 +314,7 @@ pub fn corpus_of(kind: &str, file_kind: &str) -> &'static str {
 }
 
 /// What the chunks' meta records; changing it rewrites every chunk once.
-const CHUNK_META_VERSION: &str = "m1";
+pub(crate) const CHUNK_META_VERSION: &str = "m1";
 
 impl Out {
     /// The row as the sync key hashes it.
@@ -380,7 +380,7 @@ type Label = (String, String, String, String, String, f64, String);
 type Labels = HashMap<String, Vec<Label>>;
 
 /// A text array in Postgres's literal form (`{"a","b"}`).
-fn pg_array(items: &[String]) -> String {
+pub(crate) fn pg_array(items: &[String]) -> String {
     let mut s = String::from("{");
     for (i, a) in items.iter().enumerate() {
         if i > 0 {
@@ -1002,10 +1002,16 @@ const SMALL: &[(&str, &str, &str)] = &[
 ];
 
 const EDGES_SQL: &str = "SELECT source, target, kind, weight, origin, evidence, source_key, target_key FROM edges ORDER BY source, target, kind";
-const EDGE_COLS: &str = "src, dst, kind, weight, origin, evidence, src_key, dst_key";
-const CHUNK_COLS: &str = "entity_id, ord, line_start, line_end, heading, text, terms, meta";
+pub(crate) const EDGE_COLS: &str = "src, dst, kind, weight, origin, evidence, src_key, dst_key";
+pub(crate) const CHUNK_COLS: &str =
+    "entity_id, ord, line_start, line_end, heading, text, terms, meta";
 
-fn copy_in(tx: &mut postgres::Transaction, table: &str, cols: &str, rows: &str) -> Result<()> {
+pub(crate) fn copy_in(
+    tx: &mut postgres::Transaction,
+    table: &str,
+    cols: &str,
+    rows: &str,
+) -> Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
@@ -1024,14 +1030,28 @@ pub fn sync(sq: &Connection, pg: &Pg, rebuild: bool) -> Result<SyncReport> {
 
 /// [`sync`], and with `side` the side corpora too (memory, work, sessions): their
 /// notes become exactly these (a note not given is removed). A rebuild
-/// without `side` leaves them out until the next sync with it.
+/// without `side` leaves them out until the next sync with it. Preserves
+/// remote-origin rows (`origin_host <> ''`) even on `rebuild` (see
+/// [`sync_with_all_hosts`] for `--rebuild --all-hosts`).
 pub fn sync_with(
     sq: &Connection,
     pg: &Pg,
     rebuild: bool,
     side: Option<&[SideNote]>,
 ) -> Result<SyncReport> {
-    sync_inner(sq, pg, rebuild, side, None)
+    sync_inner(sq, pg, rebuild, false, side, None)
+}
+
+/// [`sync_with`], optionally wiping remote-origin hosts as well when
+/// `rebuild && all_hosts` (`agent index sync --rebuild --all-hosts`).
+pub fn sync_with_all_hosts(
+    sq: &Connection,
+    pg: &Pg,
+    rebuild: bool,
+    all_hosts: bool,
+    side: Option<&[SideNote]>,
+) -> Result<SyncReport> {
+    sync_inner(sq, pg, rebuild, all_hosts, side, None)
 }
 
 /// The watcher's flush: mirrors only these projects' entities (their rows,
@@ -1039,7 +1059,7 @@ pub fn sync_with(
 /// always), leaving every other row as it is. The words' document counts
 /// wait for the next full sync, which recounts them.
 pub fn sync_projects(sq: &Connection, pg: &Pg, projects: &[String]) -> Result<SyncReport> {
-    sync_inner(sq, pg, false, None, Some(projects))
+    sync_inner(sq, pg, false, false, None, Some(projects))
 }
 
 /// The meta key that names the ledger a schema is synced from.
@@ -1081,6 +1101,7 @@ fn sync_inner(
     sq: &Connection,
     pg: &Pg,
     rebuild: bool,
+    all_hosts: bool,
     side: Option<&[SideNote]>,
     scope: Option<&[String]>,
 ) -> Result<SyncReport> {
@@ -1181,30 +1202,73 @@ fn sync_inner(
         )?
         .get(0);
     if rebuild {
-        tx.batch_execute(
-            "CREATE TEMP TABLE keep_vec ON COMMIT DROP AS
-                 SELECT id, vec_key, card_vec FROM entities WHERE card_vec IS NOT NULL;
-             TRUNCATE entities, chunks, labels, edges, aliases, dangling, projects, roots, embed_queue;
-             DELETE FROM meta;",
-        )?;
+        if all_hosts {
+            tx.batch_execute(
+                "CREATE TEMP TABLE keep_vec ON COMMIT DROP AS
+                     SELECT id, vec_key, card_vec FROM entities WHERE card_vec IS NOT NULL;
+                 TRUNCATE entities, chunks, labels, edges, aliases, dangling, projects, roots, embed_queue, blobs, sync_state, ingest_stage;
+                 DELETE FROM meta;",
+            )?;
+            let vec_tables: Vec<String> = tx
+                .query(
+                    "SELECT tablename FROM pg_tables WHERE schemaname = $1 AND tablename LIKE 'vec\\_%'",
+                    &[&pg.schema],
+                )?
+                .into_iter()
+                .map(|r| r.get(0))
+                .collect();
+            for t in vec_tables {
+                tx.batch_execute(&format!("TRUNCATE {t}"))?;
+            }
+        } else {
+            // B4 safeguard: hub-local rebuild MUST preserve remote-origin rows (`origin_host <> ''`).
+            tx.batch_execute(
+                "CREATE TEMP TABLE keep_vec ON COMMIT DROP AS
+                     SELECT id, vec_key, card_vec FROM entities WHERE origin_host = '' AND card_vec IS NOT NULL;
+                 DELETE FROM embed_queue WHERE entity_id IN (SELECT id FROM entities WHERE origin_host = '');
+                 DELETE FROM labels WHERE entity_id IN (SELECT id FROM entities WHERE origin_host = '');
+                 DELETE FROM entities WHERE origin_host = '';
+                 DELETE FROM edges WHERE origin_host = '';
+                 DELETE FROM aliases WHERE origin_host = '';
+                 DELETE FROM dangling WHERE origin_host = '';
+                 DELETE FROM projects WHERE origin_host = '';
+                 DELETE FROM roots WHERE origin_host = '';
+                 DELETE FROM meta;",
+            )?;
+            let vec_tables: Vec<String> = tx
+                .query(
+                    "SELECT tablename FROM pg_tables WHERE schemaname = $1 AND tablename LIKE 'vec\\_%'",
+                    &[&pg.schema],
+                )?
+                .into_iter()
+                .map(|r| r.get(0))
+                .collect();
+            for t in vec_tables {
+                tx.execute(&format!("DELETE FROM {t} WHERE origin_host = ''"), &[])?;
+            }
+        }
     }
-    if !mine.is_empty() && mine != theirs {
+    if !mine.is_empty() && (rebuild || mine != theirs) {
         tx.execute(
             "INSERT INTO meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
             &[&LEDGER_KEY, &mine],
         )?;
     }
     // Without side notes, their rows aren't this sync's to change; with a
-    // scope, only its projects' rows are.
+    // scope, only its projects' rows are. Every hub-local sync arm is strictly
+    // scoped to `origin_host = ''` so remote-origin rows are never deleted (`B4`).
     let side_corpora: Vec<String> = SIDE_CORPORA.iter().map(|s| s.to_string()).collect();
     let have_rows = match (side.is_some(), scope) {
         (_, Some(ps)) => tx.query(
-            "SELECT id, sync_key FROM entities WHERE project = ANY($1) AND corpus <> ALL($2::text[])",
+            "SELECT id, sync_key FROM entities WHERE origin_host = '' AND project = ANY($1) AND corpus <> ALL($2::text[])",
             &[&ps.to_vec(), &side_corpora],
         )?,
-        (true, None) => tx.query("SELECT id, sync_key FROM entities", &[])?,
+        (true, None) => tx.query(
+            "SELECT id, sync_key FROM entities WHERE origin_host = ''",
+            &[],
+        )?,
         (false, None) => tx.query(
-            "SELECT id, sync_key FROM entities WHERE corpus <> ALL($1::text[])",
+            "SELECT id, sync_key FROM entities WHERE origin_host = '' AND corpus <> ALL($1::text[])",
             &[&side_corpora],
         )?,
     };
@@ -1245,7 +1309,7 @@ fn sync_inner(
         copy_in(&mut tx, "stage_mtime", "id, mtime", &buf)?;
         rep.mtimes = tx.execute(
             "UPDATE entities e SET mtime = s.mtime FROM stage_mtime s
-             WHERE e.id = s.id AND e.mtime IS DISTINCT FROM s.mtime",
+             WHERE e.id = s.id AND e.origin_host = '' AND e.mtime IS DISTINCT FROM s.mtime",
             &[],
         )? as usize;
     }
@@ -1304,14 +1368,15 @@ fn sync_inner(
             copy_row(&mut buf, &r.iter().map(String::as_str).collect::<Vec<_>>());
         }
         copy_in(&mut tx, "stage_edges", EDGE_COLS, &buf)?;
-        // The side corpora's edges (origin memory, work, session) are theirs.
+        // The side corpora's edges (origin memory, work, session) are theirs;
+        // remote-origin edges (`origin_host <> ''`) are preserved (`B4`).
         tx.batch_execute(&format!(
-            "DELETE FROM edges e WHERE e.origin NOT IN {SIDE_ORIGINS} AND NOT EXISTS (
+            "DELETE FROM edges e WHERE e.origin_host = '' AND e.origin NOT IN {SIDE_ORIGINS} AND NOT EXISTS (
                  SELECT 1 FROM stage_edges s WHERE s.src = e.src AND s.dst = e.dst AND s.kind = e.kind);
              INSERT INTO edges ({EDGE_COLS}) SELECT {EDGE_COLS} FROM stage_edges
              ON CONFLICT (src, dst, kind) DO UPDATE SET weight = excluded.weight, origin = excluded.origin,
                  evidence = excluded.evidence, src_key = excluded.src_key, dst_key = excluded.dst_key
-             WHERE (edges.weight, edges.origin, edges.evidence, edges.src_key, edges.dst_key)
+             WHERE edges.origin_host = '' AND (edges.weight, edges.origin, edges.evidence, edges.src_key, edges.dst_key)
                  IS DISTINCT FROM (excluded.weight, excluded.origin, excluded.evidence, excluded.src_key, excluded.dst_key);"
         ))?;
         tx.execute(
@@ -1319,12 +1384,12 @@ fn sync_inner(
             &[&d],
         )?;
     }
-    // The side corpora's edges, made again from their notes.
+    // The side corpora's edges, made again from their notes (hub-local only, `B4`).
     if side.is_some() {
         // A kept note's edges stay (they are what its last read made).
         tx.execute(
             &format!(
-                "DELETE FROM edges WHERE origin IN {SIDE_ORIGINS}
+                "DELETE FROM edges WHERE origin_host = '' AND origin IN {SIDE_ORIGINS}
                  AND NOT (src = ANY($1) OR dst = ANY($1))"
             ),
             &[&kept],
@@ -1338,7 +1403,7 @@ fn sync_inner(
             continue;
         }
         rep.tables_replaced.push(table.to_string());
-        tx.batch_execute(&format!("DELETE FROM {table}"))?;
+        tx.batch_execute(&format!("DELETE FROM {table} WHERE origin_host = ''"))?;
         let mut buf = String::new();
         for r in &trows {
             copy_row(&mut buf, &r.iter().map(String::as_str).collect::<Vec<_>>());
@@ -1459,7 +1524,7 @@ pub fn sync_side_ids(
         Vec::new()
     } else {
         tx.query(
-            "SELECT id, project, rel FROM entities WHERE kind = 'file'
+            "SELECT id, project, rel FROM entities WHERE origin_host = '' AND kind = 'file'
              AND (rel = ANY($1) OR regexp_replace(rel, '^.*/', '') = ANY($2))",
             &[&refs, &bases],
         )?
@@ -1468,7 +1533,10 @@ pub fn sync_side_ids(
         .collect()
     };
     let projects: HashMap<String, String> = tx
-        .query("SELECT name, path FROM projects", &[])?
+        .query(
+            "SELECT name, path FROM projects WHERE origin_host = ''",
+            &[],
+        )?
         .into_iter()
         .map(|r| (r.get(0), r.get(1)))
         .collect();
@@ -1476,14 +1544,14 @@ pub fn sync_side_ids(
     rep.side = rows.len();
     rep.entities = rows.len();
     // The rows this upsert owns: those the ids name, or (None) the whole
-    // corpus's, read here under the lock.
+    // corpus's on this host (`origin_host = ''`, `B4`), read here under the lock.
     let have: HashMap<String, String> = match ids {
         Some(ids) => tx.query(
-            "SELECT id, sync_key FROM entities WHERE id = ANY($1) AND corpus = $2",
+            "SELECT id, sync_key FROM entities WHERE origin_host = '' AND id = ANY($1) AND corpus = $2",
             &[&ids, &corpus],
         )?,
         None => tx.query(
-            "SELECT id, sync_key FROM entities WHERE corpus = ANY($1)",
+            "SELECT id, sync_key FROM entities WHERE origin_host = '' AND corpus = ANY($1)",
             &[&corpora],
         )?,
     }
@@ -1506,13 +1574,16 @@ pub fn sync_side_ids(
     write_chunks(&mut tx, &rows, &rechunk, &projects, cfg, &mut rep)?;
     // The notes' edges, made again: theirs from either end (an edge between
     // two notes goes when either is rewritten, and comes back from both).
-    // (The whole corpus: every edge of its origins.)
+    // Scoped to hub-local edges (`origin_host = ''`, `B4`).
     match ids {
         Some(ids) => tx.execute(
-            "DELETE FROM edges WHERE origin = $1 AND (src = ANY($2) OR dst = ANY($2))",
+            "DELETE FROM edges WHERE origin_host = '' AND origin = $1 AND (src = ANY($2) OR dst = ANY($2))",
             &[&corpus, &ids],
         )?,
-        None => tx.execute("DELETE FROM edges WHERE origin = ANY($1)", &[&corpora])?,
+        None => tx.execute(
+            "DELETE FROM edges WHERE origin_host = '' AND origin = ANY($1)",
+            &[&corpora],
+        )?,
     };
     insert_side_edges(&mut tx, &edges)?;
     rep.side_edges = edges.len();
@@ -1523,7 +1594,11 @@ pub fn sync_side_ids(
 
 /// Removes these entities and what hangs on them (labels, the embed queue,
 /// other models' vectors; chunks go with the row).
-fn delete_entities(tx: &mut postgres::Transaction, schema: &str, gone: &[String]) -> Result<()> {
+pub(crate) fn delete_entities(
+    tx: &mut postgres::Transaction,
+    schema: &str,
+    gone: &[String],
+) -> Result<()> {
     if gone.is_empty() {
         return Ok(());
     }

@@ -234,8 +234,10 @@ dependencies = [
  "candle-core",
  "candle-nn",
  "candle-transformers",
+ "flate2",
  "half",
  "jiff 1.0.3",
+ "lz4_flex",
  "postgres",
  "regex",
  "rusqlite",
@@ -248,6 +250,7 @@ dependencies = [
  "tokenizers",
  "toml 1.2.2+spec-1.1.0",
  "ureq",
+ "uuid",
 ]
 
 [[package]]

@@ -94,11 +94,11 @@ fn key_of(s: &SessionRef, cfg: &Cfg) -> String {
     ])
 }
 
-/// The sessions' keys as the store holds them, by id.
+/// The sessions' keys as the store holds them, by id (hub-local only).
 pub fn known_keys(pg: &Pg) -> anyhow::Result<HashMap<String, String>> {
     Ok(pg
         .query(
-            "SELECT id, content_key FROM entities WHERE corpus IN ('session', 'pasted')",
+            "SELECT id, content_key FROM entities WHERE origin_host = '' AND corpus IN ('session', 'pasted')",
             &[],
         )?
         .into_iter()

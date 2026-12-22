@@ -62,6 +62,15 @@ pub struct SearchOptions {
     /// with slots for each, and its candidates reranked against it. The
     /// sqlite store searches `query`.
     pub queries: Vec<String>,
+    /// The pg store: only entities from this origin host (`""`: all hosts;
+    /// `"local"` or `local_host`: hub-local rows with `origin_host = ''`).
+    pub origin: String,
+    /// The host issuing the search (for caller-host boost and `--under`
+    /// origin qualification; `""` means the local hub).
+    pub caller_host: String,
+    /// This hub's own host name, so `--origin <hub>` and `caller_host == <hub>`
+    /// normalize to `origin_host = ''`.
+    pub local_host: String,
 }
 
 /// One label the query matched, and the entity it named.
@@ -131,6 +140,9 @@ pub struct Hit {
     /// fused rank score.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerank: Option<f64>,
+    /// The host this entity originated from (`""` for hub-local rows).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub origin_host: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -623,6 +635,7 @@ fn search_files(
                 here: String::new(),
                 pinned: false,
                 rerank: None,
+                origin_host: String::new(),
             }
         };
         hits.push(Hit {
@@ -1051,6 +1064,7 @@ fn search_entities(
             here: String::new(),
             pinned: false,
             rerank: None,
+            origin_host: String::new(),
         });
         if hits.len() >= limit {
             break;

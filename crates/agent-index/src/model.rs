@@ -130,3 +130,105 @@ pub fn project_of_id(id: &str) -> &str {
 pub fn file_of(id: &str) -> &str {
     id.split('#').next().unwrap_or(id)
 }
+
+/// Namespaces a project name for a remote host (`<origin_host>/<project>`),
+/// keeping hub-local names (`origin_host == ""`) unchanged. Idempotent.
+pub fn namespaced_project(origin_host: &str, project: &str) -> String {
+    if origin_host.is_empty() || project.is_empty() {
+        return project.to_string();
+    }
+    let prefix = format!("{origin_host}/");
+    if project.starts_with(&prefix) {
+        project.to_string()
+    } else {
+        format!("{prefix}{project}")
+    }
+}
+
+/// The project's display name with any `<origin_host>/` prefix stripped.
+pub fn display_project<'a>(project: &'a str, origin_host: &str) -> &'a str {
+    if origin_host.is_empty() {
+        return project;
+    }
+    project
+        .strip_prefix(origin_host)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .unwrap_or(project)
+}
+
+/// Namespaces a root id for a remote host (`@<origin_host>/<root>`), keeping
+/// hub-local root ids (`@<root>`) unchanged. Idempotent.
+pub fn namespaced_root(origin_host: &str, root_id: &str) -> String {
+    if origin_host.is_empty() || root_id.is_empty() {
+        return root_id.to_string();
+    }
+    let stripped = root_id.strip_prefix('@').unwrap_or(root_id);
+    let prefix = format!("{origin_host}/");
+    if stripped.starts_with(&prefix) {
+        format!("@{stripped}")
+    } else {
+        format!("@{prefix}{stripped}")
+    }
+}
+
+/// Namespaces any entity id for a remote host, keeping hub-local ids
+/// (`origin_host == ""`) 100% unchanged. Idempotent.
+pub fn namespaced_entity_id(origin_host: &str, id: &str) -> String {
+    if origin_host.is_empty() || id.is_empty() {
+        return id.to_string();
+    }
+    if id.starts_with('@') {
+        return namespaced_root(origin_host, id);
+    }
+    if let Some(rest) = id.strip_prefix("memory:") {
+        let prefix = format!("{origin_host}/");
+        return if rest.starts_with(&prefix) {
+            id.to_string()
+        } else {
+            format!("memory:{prefix}{rest}")
+        };
+    }
+    if let Some(rest) = id.strip_prefix("session:") {
+        let prefix = format!("{origin_host}:");
+        return if rest.starts_with(&prefix) {
+            id.to_string()
+        } else {
+            format!("session:{prefix}{rest}")
+        };
+    }
+    if id.starts_with("work:") || id.starts_with("concept:") || id.starts_with("friction:") {
+        return id.to_string();
+    }
+    let prefix = format!("{origin_host}/");
+    if id.starts_with(&prefix) {
+        id.to_string()
+    } else {
+        format!("{prefix}{id}")
+    }
+}
+
+/// Whether `arg` has the syntactic form of an entity id rather than a
+/// filesystem path: a root (`@dev`, `@host/dev`), a hub-local id
+/// (`alpha:src/lib.rs`, `memory:...`, `session:...`), or a remote-namespaced
+/// id (`host/alpha:src/lib.rs`).
+pub fn looks_like_entity_id(arg: &str) -> bool {
+    if arg.starts_with('@') {
+        return true;
+    }
+    let Some((prefix, _)) = arg.split_once(':') else {
+        return false;
+    };
+    if prefix.is_empty() || prefix.starts_with('/') || prefix.starts_with('.') {
+        return false;
+    }
+    match prefix.split_once('/') {
+        None => !prefix.contains(' '),
+        Some((host, proj)) => {
+            !host.is_empty()
+                && !proj.is_empty()
+                && !proj.contains('/')
+                && !host.contains(' ')
+                && !proj.contains(' ')
+        }
+    }
+}

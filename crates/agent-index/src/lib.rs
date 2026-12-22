@@ -21,17 +21,20 @@ pub mod embed_models;
 pub mod eval;
 pub mod extract;
 pub mod files;
+pub mod ingest;
 pub mod labels;
 pub mod manifest;
 pub mod model;
 pub mod names;
 pub mod pg;
 pub mod probe;
+pub mod push;
 pub mod qlog;
 pub mod query;
 pub mod remote;
 pub mod roots;
 pub mod summarize;
+pub mod sync_wire;
 pub mod view;
 pub mod walk;
 #[cfg(target_os = "linux")]
@@ -43,6 +46,8 @@ mod followup_test;
 mod index_test;
 #[cfg(test)]
 mod review_test;
+#[cfg(test)]
+mod sync_test;
 
 pub use crawl::{CrawlOptions, CrawlReport, ProjectReport, crawl};
 pub use db::{Index, SCHEMA_VERSION, path_beside};

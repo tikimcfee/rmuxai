@@ -1,0 +1,36 @@
+Push runs the local regex crawl across this host's discovered projects
+(reusing agent-index roots, .gitignore, skip-dirs.txt, and optional per-repo
+opt-out via [sync].skip_projects or a .rmuxai-no-index file) and streams
+hygiene-filtered metadata, chunks and content-addressed blobs over
+<bus_dir>/data.sock (capability index.sync/v1, reliable_stream, Priority -10)
+into the hub's Postgres index watcher.
+
+Mandatory pre-wire edge hygiene runs before serialization: .env*, SSH keys,
+*.pem/*.key/*.p12/*.pfx/*.keystore/*.jks, ignored files, symlink escapes,
+binaries and files over 1 MB are never sent; memory notes and sessions are
+redacted and #pasted blocks are hard-dropped. Unchanged projects short-circuit
+in 1 RTT by SHA-256 tree_digest, fleet-wide donors avoid re-sending shared
+content, and interrupted transfers resume via checkpointed resume_sync_id.
+
+Usage:
+  agent index push [flags]
+
+Examples:
+  agent index push
+  agent index push --hub hub --project alpha
+  agent index push --bandwidth-cap 4194304 --json
+
+Flags:
+      --bandwidth-cap bytes   Bandwidth cap in bytes/sec for blob streaming (default: 4194304 = 4 MiB/s; 0: uncapped)
+      --config string         The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)
+  -h, --help                  help for push
+      --hub string            Target hub host to push to (default: [sync].hub, else the bus host serving an index)
+      --json                  Print the push report as JSON
+      --no-crawl              Skip running a local crawl first and push the current ledger state
+      --project string        Push only this project (default: all discovered projects not opted out)
+
+Global Flags:
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
+      --termd-ns string         g3d-termd namespace (default: agents; never default)

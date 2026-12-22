@@ -64,6 +64,7 @@ pub fn def() -> Def {
             project_def(),
             crawl_def(),
             sync_def(),
+            push_def(),
             summarize_def(),
             config_def(),
             serve_def(),
@@ -335,6 +336,21 @@ impl agent_index::watch::Keeper for Keep<'_> {
         let (e, by_model) = self.embed(false, &[])?;
         Ok((e > 0).then_some(by_model))
     }
+
+    /// Triggered by remote `index.sync/v1` commits (`Request { embed_catchup: true }`):
+    /// drains newly queued remote entities in `embed_queue` immediately.
+    fn embed_catchup(&mut self) -> anyhow::Result<Option<String>> {
+        #[cfg(feature = "embed")]
+        if self
+            .models
+            .iter()
+            .any(|(_, e)| e.server_back() == Some(false))
+        {
+            return Ok(None);
+        }
+        let (e, by_model) = self.embed(false, &[])?;
+        Ok((e > 0).then_some(by_model))
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -517,12 +533,259 @@ fn run_watch(ctx: &Ctx, a: &WatchArgs) -> anyhow::Result<()> {
             })
         }
     };
+    // Register the watcher-owned `index.sync/v1` listener on `<bus_dir>/data.sock`
+    // (single Postgres schema writer, `PLAN.md §4.4C`, `J7`). Stays active for the
+    // lifetime of the watcher; FD close unregisters immediately (zero TTL timers).
+    let _sync_listener = start_index_sync_listener(
+        PathBuf::from(ctx.cfg().bus_dir()),
+        url.clone(),
+        schema.clone(),
+        cfg.clone(),
+        socket.clone(),
+    );
+
     watch::run_with_feed(&mut keep, &cfg.watch, &socket, feed, |line| {
         eprintln!(
             "{} {line}",
             jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.3f")
         );
     })
+}
+
+/// Guard owning the watcher's background `<bus_dir>/data.sock` listener for
+/// `index.sync/v1`. Dropping it signals shutdown and joins the listener thread
+/// (closing the `data.sock` FD immediately unregisters the capability).
+#[cfg(target_os = "linux")]
+pub(crate) struct IndexSyncListenerGuard {
+    stop_wr: Option<std::os::unix::net::UnixStream>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for IndexSyncListenerGuard {
+    fn drop(&mut self) {
+        self.stop_wr.take();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Starts the watcher-owned `index.sync/v1` listener on `<bus_dir>/data.sock`.
+#[cfg(target_os = "linux")]
+pub(crate) fn start_index_sync_listener(
+    bus_dir: PathBuf,
+    pg_url: String,
+    pg_schema: String,
+    cfg: agent_index::config::Config,
+    watch_socket: PathBuf,
+) -> Option<IndexSyncListenerGuard> {
+    let (stop_rd, stop_wr) = std::os::unix::net::UnixStream::pair().ok()?;
+    let handle = std::thread::spawn(move || {
+        run_index_sync_listener_loop(&bus_dir, &pg_url, &pg_schema, &cfg, &watch_socket, &stop_rd);
+    });
+    Some(IndexSyncListenerGuard {
+        stop_wr: Some(stop_wr),
+        handle: Some(handle),
+    })
+}
+
+/// Event-driven `data.sock` listener loop for `index.sync/v1` inside `agent index watch`.
+#[cfg(target_os = "linux")]
+pub(crate) fn run_index_sync_listener_loop(
+    bus_dir: &Path,
+    pg_url: &str,
+    pg_schema: &str,
+    cfg: &agent_index::config::Config,
+    watch_socket: &Path,
+    stop_rd: &std::os::unix::net::UnixStream,
+) {
+    use std::io::{Read as _, Write as _};
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let data_sock = agent_bus::dp::data_socket_path(bus_dir);
+    let stop_fd = stop_rd.as_raw_fd();
+
+    let poll_two = |fd_a: i32, fd_b: i32| -> (bool, bool) {
+        let mut fds = [
+            libc::pollfd {
+                fd: fd_a,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: fd_b,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        loop {
+            // SAFETY: valid 2-element pollfd array.
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return (false, true);
+            }
+            let a_ready = (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0;
+            let b_ready = (fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0;
+            return (a_ready, b_ready);
+        }
+    };
+
+    let mut watcher = super::bus_dir_watch::BusDirWatcher::open(bus_dir);
+    let mut wait_for_data_sock = || -> bool {
+        loop {
+            if data_sock.exists() {
+                return true;
+            }
+            if watcher.refresh(bus_dir) {
+                continue;
+            }
+            let Some(wfd) = watcher.raw_fd() else {
+                return false;
+            };
+            let (ev, stop) = poll_two(wfd, stop_fd);
+            if stop {
+                return false;
+            }
+            if ev {
+                watcher.drain_events(libc::POLLIN);
+            }
+        }
+    };
+
+    loop {
+        if !data_sock.exists() && !wait_for_data_sock() {
+            return;
+        }
+        let Ok(mut listen_sock) = UnixStream::connect(&data_sock) else {
+            if !wait_for_data_sock() {
+                return;
+            }
+            continue;
+        };
+        let _ = listen_sock.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = listen_sock.set_write_timeout(Some(Duration::from_secs(10)));
+        let req = serde_json::json!({
+            "op": "listen",
+            "capability": agent_index::sync_wire::CAPABILITY_INDEX_SYNC_V1,
+            "modes": ["reliable_stream"],
+            "paired_control": false,
+        });
+        let mut line = serde_json::to_vec(&req).unwrap_or_default();
+        line.push(b'\n');
+        if listen_sock.write_all(&line).is_err() {
+            if !wait_for_data_sock() {
+                return;
+            }
+            continue;
+        }
+        // Read 1-line JSON listen ack byte-by-byte.
+        let mut ack_buf = Vec::with_capacity(256);
+        let mut b = [0u8; 1];
+        let mut ack_ok = false;
+        loop {
+            match listen_sock.read(&mut b) {
+                Ok(0) | Err(_) => break,
+                Ok(_) if b[0] == b'\n' => {
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&ack_buf) {
+                        ack_ok = v.get("ok").and_then(|x| x.as_bool()) == Some(true);
+                    }
+                    break;
+                }
+                Ok(_) => {
+                    if ack_buf.len() >= 4096 {
+                        break;
+                    }
+                    ack_buf.push(b[0]);
+                }
+            }
+        }
+        if !ack_ok {
+            if !wait_for_data_sock() {
+                return;
+            }
+            continue;
+        }
+        // Clear read timeout while awaiting accepted channels (poll_two supervises shutdown).
+        let _ = listen_sock.set_read_timeout(None);
+
+        let mut notice_buf = [0u8; 4096];
+        loop {
+            let (sock_ready, stop) = poll_two(listen_sock.as_raw_fd(), stop_fd);
+            if stop {
+                return;
+            }
+            if !sock_ready {
+                continue;
+            }
+            let (n, mut ch_fd) = match agent_bus::dp::recv_one_fd_blocking(&listen_sock, &mut notice_buf) {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            let notice_line = &notice_buf[..n];
+            let notice_trimmed = notice_line
+                .iter()
+                .position(|&c| c == b'\n')
+                .map(|i| &notice_line[..i])
+                .unwrap_or(notice_line);
+            let Ok(notice) =
+                serde_json::from_slice::<agent_bus::dp::ListenerAcceptNotice>(notice_trimmed)
+            else {
+                continue;
+            };
+            let _ = ch_fd.set_read_timeout(Some(Duration::from_secs(60)));
+            let _ = ch_fd.set_write_timeout(Some(Duration::from_secs(60)));
+            match Pg::connect_with(pg_url, pg_schema, cfg.clone()) {
+                Ok(pg) => {
+                    let res = agent_index::ingest::serve_sync_stream(
+                        &pg,
+                        &notice.caller,
+                        &mut ch_fd,
+                        |_proj| {
+                            let req = agent_index::watch::Request {
+                                embed_catchup: true,
+                                ..Default::default()
+                            };
+                            let _ = agent_index::watch::ask(
+                                watch_socket,
+                                &req,
+                                Duration::from_millis(500),
+                            );
+                        },
+                    );
+                    match res {
+                        Ok(sum) => eprintln!(
+                            "{} index.sync/v1 from {}: {} projects committed ({} unchanged), {} entities written, {} deleted, {} chunks, {} blobs, {} donor-reused",
+                            jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.3f"),
+                            sum.origin_host,
+                            sum.projects_committed,
+                            sum.unchanged_projects,
+                            sum.entities_written,
+                            sum.entities_deleted,
+                            sum.chunks_written,
+                            sum.blobs_written,
+                            sum.donor_reused
+                        ),
+                        Err(e) => eprintln!(
+                            "{} index.sync/v1 from {} failed: {e:#}",
+                            jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.3f"),
+                            notice.caller
+                        ),
+                    }
+                }
+                Err(e) => eprintln!(
+                    "{} index.sync/v1 postgres connect failed: {e:#}",
+                    jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.3f")
+                ),
+            }
+        }
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1048,10 +1311,21 @@ fn sync_pg(
     pg: &Pg,
     rebuild: bool,
 ) -> anyhow::Result<agent_index::pg::sync::SyncReport> {
+    sync_pg_with(ctx, ix, pg, rebuild, false)
+}
+
+fn sync_pg_with(
+    ctx: &Ctx,
+    ix: &Index,
+    pg: &Pg,
+    rebuild: bool,
+    all_hosts: bool,
+) -> anyhow::Result<agent_index::pg::sync::SyncReport> {
     let t0 = std::time::Instant::now();
     let (side, sessions) = side_notes(ctx, ix, pg)?;
     let read_ms = t0.elapsed().as_millis();
-    let mut r = agent_index::pg::sync::sync_with(&ix.conn, pg, rebuild, Some(&side))?;
+    let mut r =
+        agent_index::pg::sync::sync_with_all_hosts(&ix.conn, pg, rebuild, all_hosts, Some(&side))?;
     r.phases.insert("read side corpora".into(), read_ms);
     ctx.notice(format!(
         "Synced to Postgres ({}, schema {}): {} entities ({} memory notes, friction entries and sessions, {} edges from them), {} written, {} removed, {} files cut into {} chunks, {} queued for embedding, in {}.",
@@ -1121,7 +1395,7 @@ fn side_notes(
             notes.extend(collect_leaf_work_notes(ctx, &projects, || {
                 Ok(pg
                     .query(
-                        "SELECT id FROM entities WHERE corpus IN ('work', 'friction')",
+                        "SELECT id FROM entities WHERE origin_host = '' AND corpus IN ('work', 'friction')",
                         &[],
                     )?
                     .into_iter()
@@ -2671,9 +2945,14 @@ remove rows. --adopt-ledger moves the schema to this ledger on purpose
 pub struct SyncArgs {
     #[arg(
         long = "rebuild",
-        help = "Empty the Postgres tables and write everything again"
+        help = "Empty the hub-local Postgres tables and write everything again (preserves remote-origin hosts unless --all-hosts is set)"
     )]
     pub rebuild: bool,
+    #[arg(
+        long = "all-hosts",
+        help = "With --rebuild: also wipe rows synced from remote hosts"
+    )]
+    pub all_hosts: bool,
     #[arg(
         long = "adopt-ledger",
         help = "Make this ledger the one the schema is synced from (a schema refuses a sync from any other ledger than its own)"
@@ -2714,7 +2993,7 @@ fn run_sync(ctx: &Ctx, a: &SyncArgs) -> anyhow::Result<()> {
             }
         ));
     }
-    let r = sync_pg(ctx, &ix, &pg, a.rebuild)?;
+    let r = sync_pg_with(ctx, &ix, &pg, a.rebuild, a.all_hosts)?;
     if a.json {
         return ctx.print_json(&r);
     }
@@ -2738,6 +3017,187 @@ fn run_sync(ctx: &Ctx, a: &SyncArgs) -> anyhow::Result<()> {
         if r.edges_replaced { format!("; edges rewritten ({})", r.edges) } else { String::new() },
         if r.tables_replaced.is_empty() { String::new() } else { format!("; {} rewritten", r.tables_replaced.join(", ")) },
         phases.join(", ")
+    ))
+}
+
+// `agent index push`
+
+pub const PUSH: Doc = Doc {
+    use_line: "push",
+    short: "Crawl locally and push indexed projects to the hub over the data plane (index.sync/v1)",
+    long: r#"Push runs the local regex crawl across this host's discovered projects
+(reusing agent-index roots, .gitignore, skip-dirs.txt, and optional per-repo
+opt-out via [sync].skip_projects or a .rmuxai-no-index file) and streams
+hygiene-filtered metadata, chunks and content-addressed blobs over
+<bus_dir>/data.sock (capability index.sync/v1, reliable_stream, Priority -10)
+into the hub's Postgres index watcher.
+
+Mandatory pre-wire edge hygiene runs before serialization: .env*, SSH keys,
+*.pem/*.key/*.p12/*.pfx/*.keystore/*.jks, ignored files, symlink escapes,
+binaries and files over 1 MB are never sent; memory notes and sessions are
+redacted and #pasted blocks are hard-dropped. Unchanged projects short-circuit
+in 1 RTT by SHA-256 tree_digest, fleet-wide donors avoid re-sending shared
+content, and interrupted transfers resume via checkpointed resume_sync_id."#,
+    example: r#"  agent index push
+  agent index push --hub hub --project alpha
+  agent index push --bandwidth-cap 4194304 --json"#,
+    args: ArgRule::None,
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct PushArgs {
+    #[arg(
+        long = "hub",
+        value_name = "string",
+        default_value = "",
+        help = "Target hub host to push to (default: [sync].hub, else the bus host serving an index)"
+    )]
+    pub hub: String,
+    #[arg(
+        long = "project",
+        value_name = "string",
+        default_value = "",
+        help = "Push only this project (default: all discovered projects not opted out)"
+    )]
+    pub project: String,
+    #[arg(
+        long = "bandwidth-cap",
+        value_name = "bytes",
+        value_parser = flags::parse_int,
+        help = "Bandwidth cap in bytes/sec for blob streaming (default: 4194304 = 4 MiB/s; 0: uncapped)"
+    )]
+    pub bandwidth_cap: Option<i64>,
+    #[arg(
+        long = "no-crawl",
+        help = "Skip running a local crawl first and push the current ledger state"
+    )]
+    pub no_crawl: bool,
+    #[arg(
+        long = "config",
+        value_name = "string",
+        default_value = "",
+        help = "The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)"
+    )]
+    pub config: String,
+    #[arg(long = "json", help = "Print the push report as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+fn push_def() -> Def {
+    leaf!(PUSH, PushArgs, run_push)
+}
+
+fn resolve_push_hub(ctx: &Ctx, asked: &str, cfg: &agent_index::config::Config) -> anyhow::Result<String> {
+    if !asked.trim().is_empty() {
+        agent_bus::validate_host(asked)?;
+        return Ok(super::remote::canonical_host(ctx, asked));
+    }
+    if !cfg.sync.hub.trim().is_empty() {
+        agent_bus::validate_host(&cfg.sync.hub)?;
+        return Ok(super::remote::canonical_host(ctx, &cfg.sync.hub));
+    }
+    if let Ok(nc) = ctx.bus_connect() {
+        let hosts = super::index_remote::discover_index_hosts(ctx, &nc);
+        nc.close();
+        if let Ok(hs) = hosts
+            && hs.len() == 1
+        {
+            return Ok(hs[0].clone());
+        }
+    }
+    let peers = super::remote::trusted_hosts(ctx);
+    if peers.len() == 1 {
+        return Ok(peers[0].clone());
+    }
+    anyhow::bail!("no target hub specified: pass --hub HOST (or set [sync].hub in index.toml)")
+}
+
+fn run_push(ctx: &Ctx, a: &PushArgs) -> anyhow::Result<()> {
+    let cfg = load_config(&a.config)?.config;
+    let hub = resolve_push_hub(ctx, &a.hub, &cfg)?;
+    let bw_cap: u64 = match a.bandwidth_cap {
+        Some(n) if n < 0 => anyhow::bail!("--bandwidth-cap must be >= 0"),
+        Some(n) => n as u64,
+        None => cfg.sync.bandwidth_cap_bps,
+    };
+
+    let ledger_path = cfg.ledger_path(agent_index::path_beside(&ctx.cfg().database_path));
+    let mut ix = Index::open(&ledger_path)?;
+    let data_dir = agent_index::path_beside(&ctx.cfg().database_path)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let checkpoint_path = ledger_path
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join("index-push-checkpoint.json");
+
+    let memory_dirs = if cfg.sync.include_memory {
+        agent_index::pg::side::expand_dirs(&cfg.memory.dirs, &data_dir)
+    } else {
+        Vec::new()
+    };
+    let sessions = if cfg.sync.include_sessions && !cfg.sessions.off {
+        agent_discovery::scan(&super::transcript::session_dirs(ctx))
+            .into_iter()
+            .map(|s| agent_index::pg::sessions::SessionRef {
+                harness: s.harness,
+                session_id: s.session_id,
+                path: s.path,
+                cwd: s.cwd,
+                title: s.title,
+                size: s.size,
+                mtime: s.mtime.map(|t| t.to_string()).unwrap_or_default(),
+                parent: s.parent_session.map(|p| p.session_id).unwrap_or_default(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let data_sock = agent_bus::dp::data_socket_path(Path::new(&ctx.cfg().bus_dir()));
+    let mut stream = agent_index::sync_wire::open_data_sock_sync_channel(
+        &data_sock,
+        &hub,
+        Some(bw_cap),
+        std::time::Duration::from_secs(60),
+    )?;
+
+    let opts = agent_index::push::PushOptions {
+        hub_host: hub.clone(),
+        project: (!a.project.is_empty()).then(|| a.project.clone()),
+        bandwidth_cap_bps: bw_cap,
+        codec: agent_index::sync_wire::Codec::Lz4,
+        run_crawl: !a.no_crawl,
+        checkpoint_path: Some(checkpoint_path),
+        memory_dirs,
+        data_dir,
+        sessions,
+    };
+    let rep = agent_index::push::push_over_stream(&mut ix, &cfg, &opts, &mut stream)?;
+    if a.json {
+        return ctx.print_json(&rep);
+    }
+    if rep.already_committed {
+        return ctx.write_out(&format!(
+            "Push to {hub} already committed (sync_id {}, 1-RTT recovery).\n",
+            rep.sync_id
+        ));
+    }
+    ctx.write_out(&format!(
+        "Pushed to {hub}: {} projects ({} unchanged, {} pushed), {} entities written, {} deleted, {} blobs, {} chunks, {} donor hits, {} bytes on wire.\n",
+        rep.projects_total,
+        rep.projects_unchanged,
+        rep.projects_pushed,
+        rep.entities_written,
+        rep.entities_deleted,
+        rep.blobs_sent,
+        rep.chunks_sent,
+        rep.donor_hits,
+        rep.wire_bytes_sent
     ))
 }
 
@@ -3492,6 +3952,13 @@ pub struct SearchArgs {
         help = "Ask this host's index over the agent bus (default: this host's own index; with none here, every host on the bus that has one)"
     )]
     pub host: String,
+    #[arg(
+        long = "origin",
+        value_name = "string",
+        default_value = "",
+        help = "pg store: only entities synced from this origin host (\"local\" or this host's name for hub-local rows; default: all hosts)"
+    )]
+    pub origin: String,
     #[arg(long = "json", help = "Print the results as JSON")]
     pub json: bool,
     #[arg(hide = true)]
@@ -3691,6 +4158,7 @@ fn run_search(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<()> {
     e.flag("corpus", a.corpus.as_str(), a.corpus.is_empty());
     e.flag("rerank", a.rerank, !a.rerank);
     e.flag("cold", a.cold, !a.cold);
+    e.flag("origin", a.origin.as_str(), a.origin.is_empty());
     log_common(&mut e, &a.store, &a.config, a.json);
     log_call(&cfg, e, t0, pg, &res);
     res.map(|_| ())
@@ -3722,6 +4190,9 @@ fn run_search_sqlite(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<(Vec<String>, 
         corpora: Vec::new(),
         // The sqlite store searches the parts as one query.
         queries: Vec::new(),
+        origin: String::new(),
+        caller_host: String::new(),
+        local_host: String::new(),
     };
     let o = SearchOptions {
         query: agent_index::pg::serve::split_query(&o.query, &a.queries).0,
@@ -3815,6 +4286,9 @@ fn run_search_pg(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<PgSearched> {
         build: serve::build_id(),
         status: false,
         caller_project: String::new(),
+        origin: a.origin.clone(),
+        caller_host: ctx.cfg().host.clone(),
+        local_host: ctx.cfg().host.clone(),
     };
     let resp = pg_answer(ctx, &loaded.config, &req, a.cold)?;
     nudge_watcher(ctx, &loaded.config, &resp.stale);

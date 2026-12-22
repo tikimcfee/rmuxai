@@ -63,6 +63,7 @@ Flags:
       --kind string      Only this kind: project, dir, symbol, section; or file, or a file kind (source, test, fixture, doc, config, build, data, asset, submodule), one row per file, a symbol or section counting for its file
       --lexical string   pg store: bm25 (pg_search), fts (native full text), both, or auto (default: AGENT_INDEX_LEXICAL, else [search].lexical, else auto: bm25 where the schema has its indexes)
       --limit int        At most this many results (default 10; the pg store's search.limit)
+      --origin string    pg store: only entities synced from this origin host ("local" or this host's name for hub-local rows; default: all hosts)
       --project string   Only this project
       --query string     pg store: another part of the question, searched on its own and pooled with the others (repeatable; or cut the words with a lone |)
       --rerank           pg store: rerank the top candidates with the cross-encoder ([reranker] in the configuration), even when it is off there

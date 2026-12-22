@@ -79,6 +79,11 @@ pub trait Keeper {
     fn catch_up(&mut self) -> Result<Option<String>> {
         Ok(None)
     }
+    /// Embeds any newly queued cards/windows immediately (triggered by remote
+    /// `index.sync/v1` commits via `Request { embed_catchup: true }`).
+    fn embed_catchup(&mut self) -> Result<Option<String>> {
+        self.catch_up()
+    }
 }
 
 /// How often the watcher asks the keeper to catch up on waiting windows.
@@ -355,6 +360,10 @@ pub struct Request {
     /// one): their `work` rows are written again ([`Keeper::work`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub work: Vec<String>,
+    /// Wake the watcher's embedder to drain `embed_queue` (poked after a remote
+    /// `index.sync/v1` per-project commit, `PLAN.md §4.4C`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub embed_catchup: bool,
 }
 
 /// What the watcher says back.
@@ -406,6 +415,9 @@ pub struct Status {
     /// The task events' feed: `following`, `stopped: <why>`, or "" (none).
     #[serde(default)]
     pub task_events: String,
+    /// Remote `index.sync/v1` embed catch-up wakes handled.
+    #[serde(default)]
+    pub embed_catchups: usize,
 }
 
 /// Names changed paths to the watcher at `socket` (or asks its status);
@@ -429,6 +441,8 @@ enum Msg {
     Reload,
     /// Work items that changed (`*`: every one).
     Work(Vec<String>),
+    /// Wake embedder for newly queued rows (e.g. after remote `index.sync/v1` commit).
+    EmbedCatchup,
     /// The task events' feed returned (why).
     FeedEnded(String),
     /// inotify's reader stopped (its descriptor failed).
@@ -658,6 +672,9 @@ pub fn run_with_feed(
                     return;
                 }
                 if !req.work.is_empty() && tx.send(Msg::Work(req.work.clone())).is_err() {
+                    return;
+                }
+                if req.embed_catchup && tx.send(Msg::EmbedCatchup).is_err() {
                     return;
                 }
                 let mut st = status.lock().map(|s| s.clone()).unwrap_or_default();
@@ -997,6 +1014,36 @@ pub fn run_with_feed(
                     Err(e) => {
                         st.last_error = format!("{e:#}");
                         log(&format!("work ({what}) failed: {e:#}"));
+                    }
+                }
+            }
+            Ok(Msg::EmbedCatchup) => {
+                // Coalesce repeated embed_catchup pokes.
+                while let Ok(m) = rx.try_recv() {
+                    match m {
+                        Msg::EmbedCatchup => {}
+                        other => backlog.push_back(other),
+                    }
+                }
+                let t = Instant::now();
+                match keeper.embed_catchup() {
+                    Ok(Some(line)) => {
+                        let mut st = status.lock().unwrap();
+                        st.embed_catchups += 1;
+                        st.texts_waiting = keeper.texts_waiting();
+                        log(&format!(
+                            "embed catch-up in {} ms: {line}",
+                            t.elapsed().as_millis()
+                        ));
+                    }
+                    Ok(None) => {
+                        let mut st = status.lock().unwrap();
+                        st.embed_catchups += 1;
+                        st.texts_waiting = keeper.texts_waiting();
+                    }
+                    Err(e) => {
+                        status.lock().unwrap().last_error = format!("{e:#}");
+                        log(&format!("embed catch-up failed: {e:#}"));
                     }
                 }
             }

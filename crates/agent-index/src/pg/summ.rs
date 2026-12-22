@@ -175,8 +175,16 @@ fn copied_crates(cands: &[Candidate], keep: &[Candidate]) -> BTreeMap<String, Co
         if name != "Cargo.toml" && name != "package.json" {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&c.path) else {
-            continue;
+        let text = if !c.origin_host.is_empty() {
+            let Some(t) = c.remote_text.as_ref() else {
+                continue;
+            };
+            t.clone()
+        } else {
+            let Ok(t) = std::fs::read_to_string(&c.path) else {
+                continue;
+            };
+            t
         };
         repos.insert(
             format!("{}:{dir}", c.project),
@@ -227,7 +235,7 @@ pub fn candidates(pg: &Pg, o: &Options) -> Result<Vec<Candidate>> {
     };
     let rows = pg.query(
         "WITH f AS (
-             SELECT e.id, e.project, e.rel, e.path, e.file_kind, e.size, e.content_key, e.seed, e.no_content
+             SELECT e.id, e.project, e.rel, e.path, e.file_kind, e.size, e.content_key, e.seed, e.no_content, e.origin_host
              FROM entities e JOIN projects p ON p.name = e.project
              WHERE e.kind = 'file' AND e.corpus = ANY($2::text[]) AND p.crawled_depth = 'full'
                AND (cardinality($1::text[]) = 0 OR e.project = ANY($1)))
@@ -249,18 +257,87 @@ pub fn candidates(pg: &Pg, o: &Options) -> Result<Vec<Candidate>> {
             content_key: r.get(6),
             seed: r.get(7),
             no_content: r.get(8),
-            symbols: r.get(9),
+            origin_host: r.get(9),
+            symbols: r.get(10),
             ..Default::default()
         })
         .collect();
     if !o.prefixes.is_empty() {
         out.retain(|c| o.prefixes.iter().any(|p| c.id.starts_with(p.as_str())));
     }
+    load_remote_texts(pg, &mut out)?;
     Ok(out)
+}
+
+/// Loads text for remote-origin candidates from Postgres (`blobs` first, then
+/// ordered `chunks`), so `select_with` / `copied_crates` / `read` never touch
+/// hub-local disk for `origin_host != ""`.
+pub(crate) fn load_remote_texts(pg: &Pg, cands: &mut [Candidate]) -> Result<()> {
+    let remote_keys: Vec<String> = cands
+        .iter()
+        .filter(|c| !c.origin_host.is_empty() && !c.content_key.is_empty())
+        .map(|c| c.content_key.clone())
+        .collect();
+    let mut blob_by_key: HashMap<String, Vec<u8>> = HashMap::new();
+    if !remote_keys.is_empty() {
+        for r in pg.query(
+            "SELECT content_key, body FROM blobs WHERE content_key = ANY($1)",
+            &[&remote_keys],
+        )? {
+            blob_by_key.insert(r.get(0), r.get(1));
+        }
+    }
+    let mut need_chunks: Vec<String> = Vec::new();
+    for c in cands.iter_mut() {
+        if c.origin_host.is_empty() {
+            continue;
+        }
+        if let Some(body) = blob_by_key.get(&c.content_key)
+            && !crate::files::is_binary(body)
+            && let Ok(text) = String::from_utf8(body.clone())
+        {
+            c.remote_text = Some(text);
+            c.remote_from_chunks = false;
+            continue;
+        }
+        need_chunks.push(c.id.clone());
+    }
+    if !need_chunks.is_empty() {
+        let mut by_entity: HashMap<String, Vec<String>> = HashMap::new();
+        for r in pg.query(
+            "SELECT entity_id, text FROM chunks WHERE entity_id = ANY($1) ORDER BY entity_id, ord",
+            &[&need_chunks],
+        )? {
+            by_entity.entry(r.get(0)).or_default().push(r.get(1));
+        }
+        for c in cands.iter_mut() {
+            if !c.origin_host.is_empty()
+                && c.remote_text.is_none()
+                && let Some(parts) = by_entity.remove(&c.id)
+                && !parts.is_empty()
+            {
+                c.remote_text = Some(parts.join("\n"));
+                c.remote_from_chunks = true;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Reads a file for the summarizer: its text, or why not.
 fn read(c: &Candidate) -> Result<String, &'static str> {
+    if !c.origin_host.is_empty() {
+        let Some(text) = c.remote_text.as_ref() else {
+            return Err("unreadable");
+        };
+        if !c.remote_from_chunks && text.len() as u64 != c.size {
+            return Err("changed since the crawl");
+        }
+        if crate::files::is_binary(text.as_bytes()) {
+            return Err("binary");
+        }
+        return Ok(text.clone());
+    }
     let b = std::fs::read(&c.path).map_err(|_| "unreadable")?;
     if b.len() as u64 != c.size {
         return Err("changed since the crawl");

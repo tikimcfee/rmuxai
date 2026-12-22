@@ -149,12 +149,19 @@ pub fn check(pg: &Pg, r: &mut SearchResult) -> Result<Vec<String>> {
     if !ids.is_empty() {
         let ids: Vec<String> = ids.into_iter().collect();
         let rows = pg.query(
-            "SELECT e.id, e.path, e.size, e.mtime, e.content_key, coalesce(p.path, ''), coalesce(p.is_git, false)
+            "SELECT e.id, e.path, e.size, e.mtime, e.content_key, coalesce(p.path, ''), coalesce(p.is_git, false), e.origin_host
              FROM entities e LEFT JOIN projects p ON p.name = e.project
              WHERE e.id = ANY($1) AND e.kind = 'file'",
             &[&ids],
         )?;
         for row in rows {
+            let origin_host: String = row.get(7);
+            if !origin_host.is_empty() {
+                // Remote-origin files live on another host's disk; never stat
+                // hub-local disk or falsely mark them `gone`/`changed`.
+                seen.insert(row.get(0), Disk::Fresh);
+                continue;
+            }
             let f = Indexed {
                 path: row.get(1),
                 size: row.get(2),

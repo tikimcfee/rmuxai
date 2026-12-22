@@ -65,6 +65,17 @@ pub struct Request {
     /// `cwd` is "".
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub caller_project: String,
+    /// Only entities synced from this origin host (`""` = all origins;
+    /// `"local"` or `local_host` = hub-local rows).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub origin: String,
+    /// Verified host issuing the search (for caller-host boost and `--under`
+    /// origin qualification).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub caller_host: String,
+    /// The hub's own host name (so `--origin <hub>` normalizes to `""`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub local_host: String,
 }
 
 /// The server's health, for `agent index serve --status`.
@@ -180,6 +191,9 @@ pub fn answer(
         limit,
         caller_project: caller.clone(),
         scope: String::new(),
+        origin: req.origin.clone(),
+        caller_host: req.caller_host.clone(),
+        local_host: req.local_host.clone(),
         corpora: {
             // `friction` is the work corpus's old name.
             let mut cs: Vec<String> = Vec::new();
@@ -239,7 +253,9 @@ pub fn answer(
     };
     let mut hint = None;
     if !project.is_empty()
-        && let Ok(Some((true, path, last))) = super::view::project_crawl(pg, project)
+        && let Ok(Some((true, path, last, origin_host))) =
+            super::view::project_crawl_with_origin(pg, project)
+        && origin_host.is_empty()
         && !last.is_empty()
         && let Ok(src) = agent_source::GitSource::open(Path::new(&path))
         && let Ok(Some(head)) = src.head()

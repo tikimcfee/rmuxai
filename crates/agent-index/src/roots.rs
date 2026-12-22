@@ -422,10 +422,22 @@ pub fn check_project_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.starts_with('@')
         || name.starts_with('.')
-        || name.contains([':', '#', '/', ' '])
+        || name.contains([':', '#', ' '])
         || name == "concept"
     {
-        bail!("{name:?} can't name a project: no ':', '#', '/', spaces, or a leading '@' or '.'");
+        bail!("{name:?} can't name a project: no ':', '#', spaces, or a leading '@' or '.'");
+    }
+    if let Some((host, proj)) = name.split_once('/')
+        && (host.is_empty()
+            || proj.is_empty()
+            || proj.contains('/')
+            || host.starts_with('@')
+            || host.starts_with('.')
+            || proj.starts_with('@')
+            || proj.starts_with('.')
+            || proj == "concept")
+    {
+        bail!("{name:?} can't name a project: at most one '/' as <origin_host>/<project>");
     }
     Ok(())
 }

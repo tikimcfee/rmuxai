@@ -163,6 +163,7 @@ index project
 index project add
 index crawl
 index sync
+index push
 index summarize
 index config
 index serve

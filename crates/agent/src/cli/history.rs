@@ -214,6 +214,7 @@ pub const WRITES: &[&str] = &[
     "index project add",
     "index crawl",
     "index sync",
+    "index push",
     "index summarize",
     "index serve",
     "index embed",

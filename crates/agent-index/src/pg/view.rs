@@ -105,6 +105,18 @@ pub fn projects(pg: &Pg) -> Result<Vec<(String, String)>> {
         .collect())
 }
 
+/// Local hub projects (`origin_host = ''`) as (name, path).
+pub fn local_projects(pg: &Pg) -> Result<Vec<(String, String)>> {
+    Ok(pg
+        .query(
+            "SELECT name, path FROM projects WHERE origin_host = '' ORDER BY name",
+            &[],
+        )?
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect())
+}
+
 /// One project's last crawl: (is git, its path, the commit crawled).
 pub fn project_crawl(pg: &Pg, name: &str) -> Result<Option<(bool, String, String)>> {
     Ok(pg
@@ -115,9 +127,22 @@ pub fn project_crawl(pg: &Pg, name: &str) -> Result<Option<(bool, String, String
         .map(|r| (r.get(0), r.get(1), r.get(2))))
 }
 
-/// The deepest project whose directory holds `dir`, or "".
+/// One project's last crawl with its origin host: (is git, path, crawled_commit, origin_host).
+pub fn project_crawl_with_origin(
+    pg: &Pg,
+    name: &str,
+) -> Result<Option<(bool, String, String, String)>> {
+    Ok(pg
+        .query_opt(
+            "SELECT is_git, path, crawled_commit, origin_host FROM projects WHERE name = $1",
+            &[&name],
+        )?
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3))))
+}
+
+/// The deepest hub-local project (`origin_host = ''`) whose directory holds `dir`, or "".
 pub fn project_at(pg: &Pg, dir: &str) -> Result<String> {
-    Ok(projects(pg)?
+    Ok(local_projects(pg)?
         .into_iter()
         .filter(|(_, p)| dir == p || dir.starts_with(&format!("{p}/")))
         .max_by_key(|(_, p)| p.len())
@@ -142,12 +167,19 @@ fn alias(pg: &Pg, id: &str) -> Result<Option<String>> {
         .map(|r| r.get(0)))
 }
 
+/// Resolves a hub-local filesystem path (`origin_host = ''`) to its entity id
+/// so identical `~/dev` paths synced from remote hosts never collide (`I14`).
 fn entity_at_path(pg: &Pg, path: &str) -> Result<Option<String>> {
+    entity_at_path_for_origin(pg, path, "")
+}
+
+/// Resolves a filesystem path for a specific `origin_host` (`""` = hub-local).
+pub fn entity_at_path_for_origin(pg: &Pg, path: &str, origin_host: &str) -> Result<Option<String>> {
     Ok(pg
         .query_opt(
-            "SELECT id FROM entities WHERE path = $1 AND kind IN ('file', 'dir', 'project', 'root')
+            "SELECT id FROM entities WHERE path = $1 AND origin_host = $2 AND kind IN ('file', 'dir', 'project', 'root')
              ORDER BY CASE kind WHEN 'file' THEN 0 WHEN 'project' THEN 1 WHEN 'dir' THEN 2 ELSE 3 END LIMIT 1",
-            &[&path],
+            &[&path, &origin_host],
         )?
         .map(|r| r.get(0)))
 }
@@ -177,10 +209,7 @@ pub fn resolve(pg: &Pg, arg: &str, cwd: &Path) -> Result<Resolved> {
     if let Some(r) = resolve_id(pg, arg)? {
         return Ok(r);
     }
-    let looks_like_id = arg.starts_with('@')
-        || arg
-            .split_once(':')
-            .is_some_and(|(p, _)| !p.is_empty() && !p.contains('/'));
+    let looks_like_id = model::looks_like_entity_id(arg);
     let raw = Path::new(arg);
     let abs = if raw.is_absolute() {
         raw.to_path_buf()
@@ -202,7 +231,7 @@ pub fn resolve(pg: &Pg, arg: &str, cwd: &Path) -> Result<Resolved> {
             nearest_of: None,
         });
     }
-    let projects = projects(pg)?;
+    let projects = local_projects(pg)?;
     let Some((pname, ppath)) = projects
         .iter()
         .filter(|(_, p)| path == *p || path.starts_with(&format!("{p}/")))

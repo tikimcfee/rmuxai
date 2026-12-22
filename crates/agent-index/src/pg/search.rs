@@ -52,10 +52,44 @@ fn num(x: f64) -> String {
     format!("{x}")
 }
 
-/// The filter of kind, project, under and corpus on entity alias `e`:
-/// parameters $2, $3, $4 and $13 (the corpora searched).
-const FILTER: &str = "($2 = '' OR e.kind = $2 OR e.file_kind = $2) AND ($3 = '' OR e.project = $3) \
-     AND ($4 = '' OR e.path = $4 OR starts_with(e.path, $4 || '/')) AND e.corpus = ANY($13::text[])";
+/// The filter of kind, project, under, corpus and origin_host on entity/vector
+/// alias `e`: parameters $2, $3, $4, $13 (the corpora searched) and $14
+/// (`Option<String>` origin_host gate: NULL for all origins, `""` for local).
+const FILTER: &str = "($2 = '' OR e.kind = $2 OR e.file_kind = $2) \
+     AND ($3 = '' OR e.project = $3 OR (e.origin_host <> '' AND e.project = e.origin_host || '/' || $3)) \
+     AND ($4 = '' OR e.path = $4 OR starts_with(e.path, $4 || '/')) \
+     AND e.corpus = ANY($13::text[]) \
+     AND ($14::text IS NULL OR e.origin_host = $14)";
+
+/// Normalizes an origin host argument: `"local"` or the hub's own host name
+/// maps to `""` (hub-local rows); any other host stays as-is.
+pub fn normalize_origin(origin: &str, local_host: &str) -> String {
+    let o = origin.trim();
+    if o.eq_ignore_ascii_case("local")
+        || (!local_host.is_empty() && o.eq_ignore_ascii_case(local_host))
+    {
+        String::new()
+    } else {
+        o.to_string()
+    }
+}
+
+/// The effective `origin_host` SQL gate (`None` = all fleet hosts, `Some("")`
+/// = hub-local only, `Some(host)` = synced rows from `host`).
+///
+/// Explicit `--origin` always wins. Otherwise, `--under` (a filesystem path)
+/// automatically qualifies by the caller's origin (`""` for local hub searches,
+/// or `caller_host`) so identical `~/dev` trees across devices never
+/// collide (`I14`).
+pub fn effective_origin(o: &SearchOptions) -> Option<String> {
+    if !o.origin.trim().is_empty() {
+        return Some(normalize_origin(&o.origin, &o.local_host));
+    }
+    if !o.under.trim().is_empty() {
+        return Some(normalize_origin(&o.caller_host, &o.local_host));
+    }
+    None
+}
 /// The corpus filter on chunk alias `c`, which records its entity's corpus
 /// in its meta (no join; a chunk from before records nothing: code).
 const CHUNK_CORPUS: &str = "coalesce(c.meta->>'corpus', 'code') = ANY($13::text[])";
@@ -131,32 +165,43 @@ impl Lexical {
 pub struct Push {
     pub kind: bool,
     pub project: bool,
+    /// Expanded project names matching `$3` (including `<origin>/<project>`
+    /// forms when `$3` is an unprefixed display name).
+    pub project_matches: Vec<String>,
     pub under: bool,
     /// With `under`: the projects an entity at or under that path can be
     /// in (the one holding it, those above it, those inside it), pushed as
     /// a term set before the path is checked on the rows kept. Empty: the
     /// path alone (it is in no project).
     pub under_projects: Vec<String>,
+    /// Push `e.origin_host === $14::text::pdb.const(0)` into ParadeDB (`M8`).
+    pub origin: bool,
 }
 
-/// The projects an entity at or under `under` can belong to: a project's
-/// entities lie under its directory, so only one whose directory holds
-/// `under`, or lies inside it.
-pub fn projects_under(under: &str, projects: &[(String, String)]) -> Vec<String> {
+/// The projects an entity at or under `under` can belong to (qualified by
+/// `origin` when given, so identical `~/dev` paths on another host
+/// don't collide, `I14`): a project's entities lie under its directory, so
+/// only one whose directory holds `under`, or lies inside it.
+pub fn projects_under(
+    under: &str,
+    projects: &[(String, String, String)],
+    origin: Option<&str>,
+) -> Vec<String> {
     let under = under.trim_end_matches('/');
     if under.is_empty() {
         return Vec::new();
     }
     let mut out: Vec<String> = projects
         .iter()
-        .filter(|(_, p)| {
+        .filter(|(_, _, oh)| origin.is_none_or(|want| oh == want))
+        .filter(|(_, p, _)| {
             let p = p.trim_end_matches('/');
             !p.is_empty()
                 && (under == p
                     || under.starts_with(&format!("{p}/"))
                     || p.starts_with(&format!("{under}/")))
         })
-        .map(|(n, _)| n.clone())
+        .map(|(n, _, _)| n.clone())
         .collect();
     out.sort();
     out.dedup();
@@ -230,13 +275,23 @@ pub fn bm25_ctes(
             );
         }
         if p.project {
-            w.push_str(" AND e.project === $3::text::pdb.const(0)");
+            if !p.project_matches.is_empty() {
+                w.push_str(&format!(
+                    " AND e.project === {}::pdb.const(0)",
+                    text_array(&p.project_matches)
+                ));
+            } else {
+                w.push_str(" AND e.project === $3::text::pdb.const(0)");
+            }
         }
         if p.under && !p.under_projects.is_empty() {
             w.push_str(&format!(
                 " AND e.project === {}::pdb.const(0)",
                 text_array(&p.under_projects)
             ));
+        }
+        if p.origin {
+            w.push_str(" AND e.origin_host === $14::text::pdb.const(0)");
         }
         let mut cols = String::new();
         if p.under {
@@ -271,7 +326,7 @@ pub fn bm25_ctes(
         // every row of the table (690 ms with --under or --kind, against
         // 17 ms this way; same ranking).
         ctes.push(format!(
-            "bm25_hits AS MATERIALIZED (SELECT e.id, pdb.score(e.id)::float8 AS s, e.project, e.kind, e.file_kind, e.path, e.corpus \
+            "bm25_hits AS MATERIALIZED (SELECT e.id, pdb.score(e.id)::float8 AS s, e.project, e.kind, e.file_kind, e.path, e.corpus, e.origin_host \
              FROM entities e WHERE ({matches}))"
         ));
         let card = |name: &str, scope: &str| {
@@ -411,7 +466,7 @@ pub fn fused_sql(
     // each term is a probe, and a long question's common words took most of
     // its time while matching most names.
     ctes.push(format!(
-        "tri_hits AS (SELECT e.id, sum(word_similarity(t, e.tri))::float8 AS s, e.project, e.kind, e.file_kind, e.path, e.corpus \
+        "tri_hits AS (SELECT e.id, sum(word_similarity(t, e.tri))::float8 AS s, e.project, e.kind, e.file_kind, e.path, e.corpus, e.origin_host \
          FROM (SELECT t FROM unnest($6::text[]) AS t JOIN qt USING (t) ORDER BY qt.df, t LIMIT {trigram_terms}) tt \
          JOIN entities e ON e.tri %> tt.t GROUP BY e.id)"
     ));
@@ -459,9 +514,9 @@ pub fn fused_sql(
         ctes.extend(c);
         lists.extend(l);
     }
-    // The dense lists, each with its query vector at $14, $15, ...
+    // The dense lists, each with its query vector at $15, $16, ... ($14 is origin_host).
     for (i, d) in dense.iter().enumerate() {
-        let p = 14 + i;
+        let p = 15 + i;
         let dims = d.dims;
         let only = if d.only.is_empty() {
             String::new()
@@ -584,8 +639,11 @@ pub fn fused_sql(
     Ok(format!(
         "WITH {} SELECT \
          (SELECT coalesce(jsonb_agg(jsonb_build_array(e.id, e.kind, e.file_kind, e.project, e.rel, e.importance, \
-             coalesce(f.rrf, 0), coalesce(f.lists, '[]'::jsonb), e.corpus)), '[]'::jsonb) \
-          FROM cand c JOIN entities e ON e.id = c.id LEFT JOIN fused f ON f.id = c.id), \
+             coalesce(f.rrf, 0), coalesce(f.lists, '[]'::jsonb), e.corpus, e.origin_host, \
+             coalesce(pf.content_key, e.content_key))), '[]'::jsonb) \
+          FROM cand c JOIN entities e ON e.id = c.id \
+          LEFT JOIN entities pf ON pf.id = split_part(e.id, '#', 1) \
+          LEFT JOIN fused f ON f.id = c.id), \
          (SELECT coalesce(jsonb_agg(id ORDER BY r), '[]'::jsonb) FROM exact), \
          (SELECT coalesce(jsonb_agg(id ORDER BY n), '[]'::jsonb) FROM rare_here), \
          (SELECT coalesce(jsonb_agg(id ORDER BY n), '[]'::jsonb) FROM rare_all), \
@@ -603,11 +661,13 @@ struct Cand {
     importance: f64,
     rrf: f64,
     lists: Vec<(String, i64, f64)>,
+    origin_host: String,
+    file_content_key: String,
 }
 
 /// What a search needs to know before its lists: the projects the caller's
 /// depends on, whether any vectors exist, the largest importance, and the
-/// projects (to read `--under`).
+/// projects (to read `--under`, with their `origin_host`).
 struct Context {
     near: HashMap<String, f64>,
     /// bge's card vectors exist (`entities.card_vec`).
@@ -615,7 +675,7 @@ struct Context {
     /// The search's dense lists (set once the corpora are known).
     dense: Vec<DenseSpec>,
     max_imp: f64,
-    projects: Vec<(String, String)>,
+    projects: Vec<(String, String, String)>,
     /// The projects crawled at full depth (the others hold no files).
     full: HashSet<String>,
 }
@@ -629,8 +689,10 @@ fn context(pg: &Pg, caller: &str) -> Result<Context> {
                           AND $1 <> '' AND (src = $1 OR (src >= $2 AND src < $3))),
                     EXISTS (SELECT 1 FROM meta WHERE key = 'vectors' AND value <> '0'),
                     (SELECT coalesce(max(importance), 0) FROM entities),
-                    ARRAY(SELECT name FROM projects), ARRAY(SELECT path FROM projects),
-                    ARRAY(SELECT name FROM projects WHERE depth <> 'shallow')",
+                    ARRAY(SELECT name FROM projects ORDER BY name),
+                    ARRAY(SELECT path FROM projects ORDER BY name),
+                    ARRAY(SELECT name FROM projects WHERE depth <> 'shallow'),
+                    ARRAY(SELECT origin_host FROM projects ORDER BY name)",
             &[&caller, &lo, &hi],
         )?
         .into_iter()
@@ -649,12 +711,18 @@ fn context(pg: &Pg, caller: &str) -> Result<Context> {
     }
     let names: Vec<String> = r.get(3);
     let paths: Vec<String> = r.get(4);
+    let origins: Vec<String> = r.get(6);
     Ok(Context {
         near,
         vectors: r.get(1),
         dense: Vec::new(),
         max_imp: r.get(2),
-        projects: names.into_iter().zip(paths).collect(),
+        projects: names
+            .into_iter()
+            .zip(paths)
+            .zip(origins)
+            .map(|((n, p), o)| (n, p, o))
+            .collect(),
         full: r.get::<_, Vec<String>>(5).into_iter().collect(),
     })
 }
@@ -664,6 +732,7 @@ fn context(pg: &Pg, caller: &str) -> Result<Context> {
 /// caller working in it, or its name in the query.
 fn sunk_projects(cfg: &crate::config::Config, o: &SearchOptions, ctx: &Context) -> HashSet<String> {
     let query = o.query.to_lowercase();
+    let eff_origin = effective_origin(o);
     cfg.search
         .archived
         .iter()
@@ -671,8 +740,10 @@ fn sunk_projects(cfg: &crate::config::Config, o: &SearchOptions, ctx: &Context) 
             let under = ctx
                 .projects
                 .iter()
-                .find(|(name, _)| name == *p)
-                .is_some_and(|(_, path)| {
+                .find(|(name, _, oh)| {
+                    name == *p && eff_origin.as_deref().is_none_or(|want| oh == want)
+                })
+                .is_some_and(|(_, path, _)| {
                     o.under == *path || o.under.starts_with(&format!("{path}/"))
                 });
             let named = o.project == **p
@@ -735,6 +806,7 @@ fn label_matches(pg: &Pg, query: &str, o: &SearchOptions) -> Result<Vec<Mapping>
     }
     let phrases: Vec<String> = grams.iter().map(|g| g.2.clone()).collect();
     let compacts: Vec<String> = grams.iter().map(|g| g.3.clone()).collect();
+    let origin_filter = effective_origin(o);
     let rows = pg.query(
         &format!(
             "SELECT g.ord::int8, l.entity_id, l.label, l.kind, l.origin, l.weight, e.importance
@@ -743,7 +815,7 @@ fn label_matches(pg: &Pg, query: &str, o: &SearchOptions) -> Result<Vec<Mapping>
              JOIN entities e ON e.id = l.entity_id
              WHERE {}
              ORDER BY g.ord, l.entity_id, l.weight DESC, l.label",
-            FILTER.replace("$13", "$6")
+            FILTER.replace("$13", "$6").replace("$14", "$7")
         ),
         &[
             &phrases,
@@ -752,6 +824,7 @@ fn label_matches(pg: &Pg, query: &str, o: &SearchOptions) -> Result<Vec<Mapping>
             &o.under,
             &compacts,
             &corpora_of(o),
+            &origin_filter,
         ],
     )?;
     // Per gram: one row per entity (its best label), by weight then importance.
@@ -1090,6 +1163,7 @@ struct Detail {
     labels_text: String,
     symbols: String,
     corpus: String,
+    origin_host: String,
 }
 
 impl Detail {
@@ -1113,7 +1187,7 @@ impl Detail {
 
 const DETAIL_COLS: &str = "id, kind, parent, project, rel, name, path, file_kind, lang, size, lines, line, \
      content_key, title, signature, untracked, no_content, importance, seed, summary, why, summary_writer, \
-     summary_key, labels_text, symbols, corpus";
+     summary_key, labels_text, symbols, corpus, origin_host";
 
 fn details(pg: &Pg, ids: &[String]) -> Result<HashMap<String, Detail>> {
     let rows = pg.query(
@@ -1136,6 +1210,7 @@ fn details(pg: &Pg, ids: &[String]) -> Result<HashMap<String, Detail>> {
                     labels_text: r.get(23),
                     symbols: r.get(24),
                     corpus: r.get(25),
+                    origin_host: r.get(26),
                 },
             )
         })
@@ -1219,6 +1294,7 @@ fn search_files(
                 // A pinned symbol or section pins its file.
                 pinned: h.pinned,
                 rerank: h.rerank,
+                origin_host: d.origin_host.clone(),
             }
         };
         hits.push(Hit {
@@ -1318,13 +1394,38 @@ fn run_fused(
     ctx: &Context,
 ) -> Result<Fused> {
     let cfg = &pg.cfg;
-    let filtered = !(o.kind.is_empty() && o.project.is_empty() && o.under.is_empty());
+    let origin_filter = effective_origin(o);
+    let filtered = !(o.kind.is_empty()
+        && o.project.is_empty()
+        && o.under.is_empty()
+        && origin_filter.is_none());
+    let project_matches: Vec<String> = if o.project.is_empty() {
+        Vec::new()
+    } else {
+        let mut ms: Vec<String> = ctx
+            .projects
+            .iter()
+            .filter(|(_, _, oh)| origin_filter.as_deref().is_none_or(|want| oh == want))
+            .filter(|(name, _, oh)| {
+                name == &o.project || model::display_project(name, oh) == o.project
+            })
+            .map(|(name, _, _)| name.clone())
+            .collect();
+        if !ms.contains(&o.project) {
+            ms.push(o.project.clone());
+        }
+        ms.sort();
+        ms.dedup();
+        ms
+    };
     let push = if lexical != Lexical::Fts && cfg.bm25.pushdown && super::schema::bm25_fields(pg)? {
         Some(Push {
             kind: !o.kind.is_empty(),
             project: !o.project.is_empty(),
+            project_matches,
             under: !o.under.is_empty(),
-            under_projects: projects_under(&o.under, &ctx.projects),
+            under_projects: projects_under(&o.under, &ctx.projects, origin_filter.as_deref()),
+            origin: origin_filter.is_some(),
         })
     } else {
         None
@@ -1368,6 +1469,7 @@ fn run_fused(
         &check,
         &lim,
         &corpora,
+        &origin_filter,
     ];
     if !dense.is_empty() {
         for v in a.qvecs {
@@ -1415,6 +1517,8 @@ fn run_fused(
                 importance: a.get(5).and_then(Value::as_f64).unwrap_or(0.0),
                 rrf: a.get(6).and_then(Value::as_f64).unwrap_or(0.0),
                 lists,
+                origin_host: s(9),
+                file_content_key: s(10),
             },
         );
     }
@@ -1883,14 +1987,16 @@ fn search_entities(
     let candidates = score.len();
 
     // v1's priors.
+    let origin_filter = effective_origin(o);
     let under_parts: Vec<String> = if o.under.is_empty() {
         Vec::new()
     } else {
         ctx.projects
             .iter()
-            .filter(|(_, p)| o.under == *p || o.under.starts_with(&format!("{p}/")))
-            .max_by_key(|(_, p)| p.len())
-            .map(|(_, p)| {
+            .filter(|(_, _, oh)| origin_filter.as_deref().is_none_or(|want| oh == want))
+            .filter(|(_, p, _)| o.under == *p || o.under.starts_with(&format!("{p}/")))
+            .max_by_key(|(_, p, _)| p.len())
+            .map(|(_, p, _)| {
                 o.under[p.len()..]
                     .split('/')
                     .filter(|c| !c.is_empty())
@@ -1899,6 +2005,8 @@ fn search_entities(
             })
             .unwrap_or_default()
     };
+    let has_multi_origin = cands.values().any(|c| !c.origin_host.is_empty());
+    let caller_origin = normalize_origin(&o.caller_host, &o.local_host);
     let under_targets = under_parts.iter().any(|c| files::is_out_of_the_way(c));
     let asks_tests = matches!(o.kind.as_str(), "test" | "fixture")
         || under_parts.iter().any(|c| {
@@ -1950,6 +2058,18 @@ fn search_entities(
                 format!("a project yours depends on ×{f}")
             });
         }
+        // Multi-host caller-origin boost: prefer the asking host's own synced
+        // or local copy when ranking across origins.
+        if has_multi_origin && e.origin_host == caller_origin {
+            if s > 0.0 {
+                s *= 1.15;
+            }
+            ex.push(if caller_origin.is_empty() {
+                "local host ×1.15".into()
+            } else {
+                format!("caller host {caller_origin} ×1.15")
+            });
+        }
         score.insert(id, s);
     }
     let by_score = |score: &HashMap<String, f64>| {
@@ -1990,8 +2110,10 @@ fn search_entities(
             .collect();
         if !missing.is_empty() {
             for r in pg.query(
-                "SELECT id, kind, project, rel, importance, corpus FROM entities \
-                 WHERE id = ANY($1) AND corpus = ANY($2)",
+                "SELECT e.id, e.kind, e.project, e.rel, e.importance, e.corpus, e.origin_host,
+                        coalesce(pf.content_key, e.content_key)
+                 FROM entities e LEFT JOIN entities pf ON pf.id = split_part(e.id, '#', 1)
+                 WHERE e.id = ANY($1) AND e.corpus = ANY($2)",
                 &[&missing, &corpora],
             )? {
                 cands.insert(
@@ -2004,6 +2126,8 @@ fn search_entities(
                         corpus: r.get(5),
                         rrf: 0.0,
                         lists: Vec::new(),
+                        origin_host: r.get(6),
+                        file_content_key: r.get(7),
                     },
                 );
             }
@@ -2147,10 +2271,34 @@ fn search_entities(
     // A pool the slots filled may hold an archived candidate, which the
     // reranker may have moved up: down again.
     sink(&mut order, &cands, &sunk);
-    // At most two results per file.
+    // At most two results per file, plus cross-device dedup for identical
+    // `(display_project, rel, file_content_key)` across devices while keeping
+    // diverged branches/edits distinct (`2b-4`).
     let mut per_file: HashMap<String, usize> = HashMap::new();
+    let mut seen_cross_device: HashSet<(String, String, String, String, String)> = HashSet::new();
     let mut chosen: Vec<(String, f64)> = Vec::new();
     for (id, s) in order {
+        if has_multi_origin
+            && origin_filter.is_none()
+            && let Some(c) = cands.get(&id)
+            && !c.rel.is_empty()
+            && !c.file_content_key.is_empty()
+        {
+            let disp = model::display_project(&c.project, &c.origin_host).to_string();
+            let frag = id
+                .split_once('#')
+                .map(|(_, f)| f.to_string())
+                .unwrap_or_default();
+            if !seen_cross_device.insert((
+                disp,
+                c.rel.clone(),
+                c.file_content_key.clone(),
+                c.kind.clone(),
+                frag,
+            )) {
+                continue;
+            }
+        }
         let n = per_file.entry(model::file_of(&id).to_string()).or_insert(0);
         if *n >= cfg.search.per_file {
             continue;
@@ -2201,6 +2349,7 @@ fn search_entities(
             here: String::new(),
             pinned: pinned_ids.contains(&id),
             rerank: rerank_of.get(&id).copied(),
+            origin_host: d.origin_host.clone(),
         });
     }
     lap(&mut ms, "results");

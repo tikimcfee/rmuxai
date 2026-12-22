@@ -72,6 +72,40 @@ pub struct Config {
     /// `[remote]`: where another host's answers are on this host (not in
     /// the fingerprint: it changes how an answer is shown, not what it is).
     pub remote: Remote,
+    /// `[sync]`: optional edge push defaults (`agent index push`, fleet-wide
+    /// trust with optional per-repo opt-out; not in the fingerprint).
+    pub sync: SyncConfig,
+}
+
+/// Optional settings for edge push (`agent index push`, `index.sync/v1`).
+/// Fleet-wide trust applies by default — no bespoke export manifest needed;
+/// projects listed in `skip_projects` (or containing `.rmuxai-no-index`) are
+/// skipped.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SyncConfig {
+    /// Default hub host to push to when `--hub` is omitted.
+    pub hub: String,
+    /// Optional per-project opt-out names (plain display names).
+    pub skip_projects: Vec<String>,
+    /// Default push bandwidth cap in bytes/sec (`4 MiB/s` = `4_194_304`; `0` = uncapped).
+    pub bandwidth_cap_bps: u64,
+    /// Include scrubbed local memory notes when pushing (`true` by default).
+    pub include_memory: bool,
+    /// Include scrubbed local sessions (with `#pasted` hard-dropped) when pushing.
+    pub include_sessions: bool,
+}
+
+impl Default for SyncConfig {
+    fn default() -> Self {
+        SyncConfig {
+            hub: String::new(),
+            skip_projects: Vec::new(),
+            bandwidth_cap_bps: 4 * 1024 * 1024,
+            include_memory: true,
+            include_sessions: true,
+        }
+    }
 }
 
 /// Where the trees another host's index answers from are on this host
@@ -1046,7 +1080,7 @@ pub struct Loaded {
 }
 
 /// The sections [`Config::fingerprint`] leaves out.
-const NOT_FINGERPRINTED: &[&str] = &["store", "ledger", "log", "probe", "watch", "remote"];
+const NOT_FINGERPRINTED: &[&str] = &["store", "ledger", "log", "probe", "watch", "remote", "sync"];
 
 /// The default file: `$XDG_CONFIG_HOME/rmuxai/index.toml`, else
 /// `~/.config/rmuxai/index.toml`.

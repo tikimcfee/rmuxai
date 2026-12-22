@@ -273,21 +273,26 @@ pub fn live(cfg: &Config) -> Result<Vec<Live>> {
 }
 
 /// Makes a model's tables when missing (without their HNSW indexes: those
-/// are built once their rows are in, see [`ensure_indexes`]).
+/// are built once their rows are in, see [`ensure_indexes`]), and ensures
+/// `origin_host` is present on any pre-existing vector tables (`I14`).
 pub fn ensure_tables(pg: &Pg, m: &Model) -> Result<()> {
     let (cards, chunks, d) = (m.cards_table(), m.chunks_table(), m.dims);
     pg.batch(&format!(
         "CREATE TABLE IF NOT EXISTS {cards} (
              entity_id text PRIMARY KEY, kind text NOT NULL, file_kind text NOT NULL,
              project text NOT NULL, path text NOT NULL, corpus text NOT NULL,
+             origin_host text NOT NULL DEFAULT '',
              text_key text NOT NULL, vec halfvec({d}) NOT NULL);
+         ALTER TABLE {cards} ADD COLUMN IF NOT EXISTS origin_host text NOT NULL DEFAULT '';
          CREATE TABLE IF NOT EXISTS {chunks} (
              entity_id text NOT NULL, ord integer NOT NULL, part integer NOT NULL,
              line_start integer NOT NULL, line_end integer NOT NULL,
              kind text NOT NULL, file_kind text NOT NULL, project text NOT NULL,
              path text NOT NULL, corpus text NOT NULL,
+             origin_host text NOT NULL DEFAULT '',
              text_key text NOT NULL, vec halfvec({d}) NOT NULL,
-             PRIMARY KEY (entity_id, ord, part));"
+             PRIMARY KEY (entity_id, ord, part));
+         ALTER TABLE {chunks} ADD COLUMN IF NOT EXISTS origin_host text NOT NULL DEFAULT '';"
     ))
 }
 

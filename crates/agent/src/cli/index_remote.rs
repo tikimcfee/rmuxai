@@ -62,6 +62,11 @@ fn has_local_index(ctx: &Ctx, store: &str, cfg: &Config) -> anyhow::Result<bool>
     Ok(n > 0)
 }
 
+/// Exposed for `agent index push` hub discovery.
+pub(crate) fn discover_index_hosts(ctx: &Ctx, nc: &agent_bus::Conn) -> anyhow::Result<Vec<String>> {
+    index_hosts(ctx, nc)
+}
+
 /// The hosts to ask: those whose bus holds `rmux/<host>/serves/index`
 /// now (a liveliness get: no poll, and a host that drops off loses its
 /// token), this one left out.
@@ -176,6 +181,7 @@ pub(crate) fn run_remote_search(ctx: &Ctx, a: &SearchArgs, cfg: &Config) -> anyh
         caller_project: caller_project(cfg),
         who: std::env::var("AGENT_NAME").unwrap_or_default(),
         host: ctx.cfg().host.clone(),
+        origin: a.origin.clone(),
     };
     let mut answers: Vec<Answer> = ask_index(ctx, &a.host, &ask, |host, v| {
         let mut ans: Answer = serde_json::from_value(v)?;
@@ -183,8 +189,9 @@ pub(crate) fn run_remote_search(ctx: &Ctx, a: &SearchArgs, cfg: &Config) -> anyh
         Ok(ans.indexed.then_some(ans))
     })?;
     let home = dirs_home();
+    let this_host = ctx.cfg().host.clone();
     for ans in &mut answers {
-        mark_here(cfg, ans, &home);
+        mark_here_for_host(cfg, ans, &home, &this_host);
     }
     // The exact-name note is the query's and the hits', so it is said here;
     // the checkout notes need the answering host's checkouts, so they aren't.
@@ -595,13 +602,49 @@ fn dirs_home() -> PathBuf {
 /// here when there is one, else `HOST:path` (and a hit not on a tree, a
 /// session or a note, as `HOST:path`; one with no path, friction, as `on
 /// HOST`). Each hit is looked for once, however many lists hold it.
+#[cfg_attr(not(test), allow(dead_code))]
 fn mark_here(cfg: &Config, ans: &mut Answer, home: &Path) {
-    let host = ans.host.clone();
+    mark_here_for_host(cfg, ans, home, "");
+}
+
+/// [`mark_here`], aware of `this_host` for multi-host synced hits
+/// (`Hit::origin_host`, `PLAN.md §4.4C`, Phase 2b-4):
+/// - If `h.origin_host` equals `this_host`, checks `h.path` directly on this
+///   host's disk (no `HOST:` prefix).
+/// - If `h.origin_host` is another synced host, attributes missing files to
+///   `h.origin_host` rather than the answering hub `ans.host`.
+fn mark_here_for_host(cfg: &Config, ans: &mut Answer, home: &Path, this_host: &str) {
+    let ans_host = ans.host.clone();
     let projects = ans.projects.clone();
     let Some(r) = ans.result.as_mut() else { return };
     let mut seen: std::collections::HashMap<String, Option<(PathBuf, Drift)>> =
         std::collections::HashMap::new();
     let mut mark = |h: &mut agent_index::query::Hit| {
+        let hit_host = if h.origin_host.is_empty() {
+            ans_host.as_str()
+        } else {
+            h.origin_host.as_str()
+        };
+        // Hit originated on THIS asking host: stat/compare its own path directly.
+        if !h.origin_host.is_empty()
+            && !this_host.is_empty()
+            && h.origin_host.eq_ignore_ascii_case(this_host)
+            && !h.path.is_empty()
+        {
+            let p = PathBuf::from(&h.path);
+            let drift = match std::fs::symlink_metadata(&p) {
+                Err(_) => Drift::NotHere,
+                Ok(md) if md.is_dir() => Drift::Same,
+                Ok(_) if h.blob.is_empty() => Drift::Unchecked,
+                Ok(_) => match remote::same_content(&p, &h.blob) {
+                    Some(true) => Drift::Same,
+                    Some(false) => Drift::Differs,
+                    None => Drift::Unchecked,
+                },
+            };
+            h.here = drift.word().to_string();
+            return;
+        }
         let found = seen
             .entry(h.id.clone())
             .or_insert_with(|| remote::locate(&cfg.remote, &projects, h, home))
@@ -613,10 +656,10 @@ fn mark_here(cfg: &Config, ans: &mut Answer, home: &Path) {
             }
             Some((_, d)) => {
                 h.here = d.word().to_string();
-                h.path = format!("{host}:{}", h.path);
+                h.path = format!("{hit_host}:{}", h.path);
             }
-            None if h.path.is_empty() => h.here = format!("on {host}"),
-            None => h.path = format!("{host}:{}", h.path),
+            None if h.path.is_empty() => h.here = format!("on {hit_host}"),
+            None => h.path = format!("{hit_host}:{}", h.path),
         }
     };
     r.hits.iter_mut().for_each(&mut mark);
@@ -859,6 +902,9 @@ pub(crate) fn answer_ask(ctx: &Ctx, cfg: &Config, ask: &Ask) -> anyhow::Result<A
         build: serve::build_id(),
         status: false,
         caller_project: ask.caller_project.clone(),
+        origin: ask.origin.clone(),
+        caller_host: ask.host.clone(),
+        local_host: ctx.cfg().host.clone(),
     };
     let res = pg_answer(ctx, &cfg, &req, false).and_then(|resp| {
         nudge_watcher(ctx, &cfg, &resp.stale);
