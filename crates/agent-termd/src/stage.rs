@@ -721,13 +721,15 @@ mod tests {
             (out.ns.as_str(), out.id.as_str(), out.ran),
             ("default", "stage-1", false)
         );
+        // A long temp dir wraps the command across rows.
+        let typed = out.screen.replace('\n', "");
         assert!(
-            out.screen.contains("echo staged-$((6*7))"),
+            typed.contains("echo staged-$((6*7))"),
             "screen:\n{}",
             out.screen
         );
         assert!(
-            !out.screen.contains("staged-42"),
+            !typed.contains("staged-42"),
             "ran without Enter!\n{}",
             out.screen
         );
@@ -857,11 +859,11 @@ mod tests {
             let mut srv = testing::setup();
             private_shell(&mut srv, shell);
             let lab = testing::new_test_client("lab");
-            stage("lab", "long", "sleep 600", true).unwrap().unwrap();
-            lab.wait_screen("long", 20, Duration::from_secs(5), |s| {
-                s.contains("$ sleep 600")
-            })
-            .unwrap();
+            // Ctrl-C waits for the command's own output: until it runs, the shell would swallow it.
+            let text = "(echo up-$((40+1)); exec sleep 600)";
+            stage("lab", "long", text, true).unwrap().unwrap();
+            lab.wait_screen("long", 20, Duration::from_secs(5), |s| s.contains("up-41"))
+                .unwrap();
             lab.send_special_key("long", "ctrl+c").unwrap();
             lab.send_keys("long", "echo back-$((40+2))").unwrap();
             lab.send_special_key("long", "Enter").unwrap();

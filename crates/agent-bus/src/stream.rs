@@ -4128,6 +4128,33 @@ mod wire_tests {
 
     const UNIT_TIMEOUT: Duration = Duration::from_secs(10);
 
+    /// Reads `sock` to its end, waiting in `poll` before each read. macOS now and
+    /// then doesn't wake a reader blocked in `recv` when the peer half-closes and
+    /// keeps its socket open; one in `poll` is woken every time.
+    fn read_to_end(sock: &mut UnixStream, out: &mut Vec<u8>) {
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            let mut pfd = libc::pollfd {
+                fd: sock.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd, owned here, on an open socket.
+            let rc = unsafe { libc::poll(&raw mut pfd, 1, -1) };
+            if rc < 0 {
+                let e = io::Error::last_os_error();
+                assert_eq!(e.kind(), io::ErrorKind::Interrupted, "poll: {e}");
+                continue;
+            }
+            match sock.read(&mut buf) {
+                Ok(0) => return,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => panic!("read: {e}"),
+            }
+        }
+    }
+
     /// Opens an isolated in-process Zenoh session (scouting and listeners
     /// disabled, no network, no firewall prompt on macOS, no external
     /// `agent-busd` binary) for portable pump unit tests.
@@ -4576,7 +4603,7 @@ mod wire_tests {
 
             let svc_th = std::thread::spawn(move || {
                 let mut req = Vec::new();
-                svc_sock.read_to_end(&mut req).unwrap();
+                read_to_end(&mut svc_sock, &mut req);
                 assert_eq!(req, b"HALF-CLOSE-REQ");
                 svc_sock.write_all(b"HALF-CLOSE-REPLY").unwrap();
                 drop(svc_sock);
@@ -4586,7 +4613,7 @@ mod wire_tests {
             client_sock.shutdown(Shutdown::Write).unwrap();
 
             let mut reply = Vec::new();
-            client_sock.read_to_end(&mut reply).unwrap();
+            read_to_end(&mut client_sock, &mut reply);
             assert_eq!(reply, b"HALF-CLOSE-REPLY");
 
             svc_th.join().unwrap();
@@ -4614,12 +4641,12 @@ mod wire_tests {
                 svc_sock.write_all(b"BANNER-THEN-HALF-CLOSE").unwrap();
                 svc_sock.shutdown(Shutdown::Write).unwrap();
                 let mut tail = Vec::new();
-                svc_sock.read_to_end(&mut tail).unwrap();
+                read_to_end(&mut svc_sock, &mut tail);
                 assert_eq!(tail, b"CALLER-FOLLOWUP-AFTER-REMOTE-FIN");
             });
 
             let mut banner = Vec::new();
-            client_sock.read_to_end(&mut banner).unwrap();
+            read_to_end(&mut client_sock, &mut banner);
             assert_eq!(banner, b"BANNER-THEN-HALF-CLOSE");
             client_sock
                 .write_all(b"CALLER-FOLLOWUP-AFTER-REMOTE-FIN")
@@ -4742,12 +4769,12 @@ mod wire_tests {
             client_sock.write_all(&expected_w[off..]).unwrap();
             client_sock.shutdown(Shutdown::Write).unwrap();
             let mut drain = Vec::new();
-            client_sock.read_to_end(&mut drain).unwrap();
+            read_to_end(&mut client_sock, &mut drain);
             assert!(drain.is_empty());
         });
 
         let mut got = Vec::with_capacity(total_len);
-        svc_sock.read_to_end(&mut got).unwrap();
+        read_to_end(&mut svc_sock, &mut got);
         drop(svc_sock);
 
         writer.join().unwrap();
@@ -4811,7 +4838,7 @@ mod wire_tests {
         });
 
         let mut got = Vec::new();
-        client_rd.read_to_end(&mut got).unwrap();
+        read_to_end(&mut client_rd, &mut got);
         stop_wr.store(true, Ordering::Release);
         drop(client_rd);
 
@@ -4854,7 +4881,7 @@ mod wire_tests {
         let t_th = std::thread::spawn(move || run_stream_pump(t_parts, t_bus, Vec::new()));
 
         let mut got = Vec::new();
-        client_sock.read_to_end(&mut got).unwrap();
+        read_to_end(&mut client_sock, &mut got);
         assert_eq!(got, b"ERROR restart\n");
         let c_why = c_th.join().unwrap();
         assert_eq!(c_why, "remote_eof");
@@ -5209,7 +5236,7 @@ mod wire_tests {
             });
 
             let mut got = Vec::new();
-            client_rd.read_to_end(&mut got).unwrap();
+            read_to_end(&mut client_rd, &mut got);
             assert_eq!(got, b"ERROR restart\n");
 
             // Notice `client_rd` and `client_wr` are STILL open when joining `c_th`,
@@ -5282,7 +5309,7 @@ mod wire_tests {
         s2c_pub.put(StreamFrame::encode_fin()).wait().unwrap();
 
         let mut got = Vec::new();
-        client_rd.read_to_end(&mut got).unwrap();
+        read_to_end(&mut client_rd, &mut got);
         assert_eq!(got, b"half");
 
         // Confirm pump stayed alive after FIN + re-arm by granting WIN(32) and

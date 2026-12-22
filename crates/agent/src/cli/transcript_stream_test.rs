@@ -2993,8 +2993,11 @@ fn local_splice_paused_client_after_tailer_end_does_not_busy_spin() {
             "2026-08-01T12:00:01Z",
         ));
     }
-    set_state(&store, "worker", STATE_KEY_STATUS, "ended");
+    // The events are on disk before the agent reads as ended, or a late wake in between makes the
+    // tailer end the stream without them. The blank line is the wake that shows it the end.
     append_lines(&tx_path, &batch);
+    set_state(&store, "worker", STATE_KEY_STATUS, "ended");
+    writeln!(OpenOptions::new().append(true).open(&tx_path).unwrap()).unwrap();
 
     s2c_full_rx
         .recv_timeout(TEST_TIMEOUT)

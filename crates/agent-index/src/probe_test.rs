@@ -279,8 +279,10 @@ fn seen_reads_output() {
 #[test]
 fn worktrees_map_to_their_main_checkout() {
     let dir = tempfile::tempdir().unwrap();
-    let main = dir.path().join("repo");
-    let wt = dir.path().join("repo-wt-x");
+    // A checkout's paths are resolved, and macOS's temp dir is behind a symlink.
+    let root = dir.path().canonicalize().unwrap();
+    let main = root.join("repo");
+    let wt = root.join("repo-wt-x");
     std::fs::create_dir_all(main.join(".git/worktrees/repo-wt-x")).unwrap();
     std::fs::create_dir_all(wt.join("src")).unwrap();
     std::fs::write(

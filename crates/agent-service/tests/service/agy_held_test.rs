@@ -908,7 +908,9 @@ fn register_agy_cat(env: &mut TestEnv, backend_name: &str) -> FakeAgyScreen {
     let o = Arc::new(AgyOverrides {
         name: name_str.clone(),
         launch_command_with_hooks: Some(Box::new(|_, _| {
-            "stty -echo; printf 'RDY''_MARK\\n'; exec cat #".to_string()
+            // The typed launch line can wrap, and the shell may redraw it: clear what is left of it
+            // below the cursor, so the marker has its row to itself.
+            "stty -echo; printf '\\033[JRDY''_MARK\\n'; exec cat #".to_string()
         })),
         at_prompt: Some(Box::new(move |_, _| {
             let s = a.0.lock().unwrap();
@@ -944,7 +946,7 @@ fn register_agy_cat(env: &mut TestEnv, backend_name: &str) -> FakeAgyScreen {
 
 /// Returns every non-empty line printed after the `RDY_MARK` marker in `name`'s pane.
 fn typed_lines(env: &TestEnv, name: &str) -> Vec<String> {
-    let screen = env.service.capture(name, 100, false).unwrap_or_default();
+    let screen = env.service.capture(name, 100, false).unwrap();
     let mut after_ready = false;
     let mut out = Vec::new();
     for line in screen.lines() {
@@ -959,6 +961,10 @@ fn typed_lines(env: &TestEnv, name: &str) -> Vec<String> {
             out.push(t.to_string());
         }
     }
+    assert!(
+        after_ready,
+        "no RDY_MARK line on {name}'s screen: {screen:?}"
+    );
     out
 }
 

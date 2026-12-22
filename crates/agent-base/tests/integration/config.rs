@@ -494,7 +494,10 @@ fn test_default_config_portable_storage() {
     let cfg = config::default_config();
 
     // CRITICAL: Storage must NOT be in the home directory. This ensures the
-    // tool is portable.
+    // tool is portable. It sits next to the binary, which may itself be in a
+    // checkout under home.
+    let exe = config::agent_binary_path();
+    let bin_dir = std::path::Path::new(&exe).parent().unwrap();
     let Ok(home) = std::env::var("HOME") else {
         return; // cannot determine home directory
     };
@@ -504,7 +507,8 @@ fn test_default_config_portable_storage() {
         ("state_dir", &cfg.state_dir),
     ] {
         assert!(
-            !(p.len() > home.len() && p.starts_with(&home)),
+            std::path::Path::new(p).starts_with(bin_dir)
+                || !std::path::Path::new(p).starts_with(&home),
             "{name} should NOT be in the home directory for portability, got {p:?}"
         );
     }

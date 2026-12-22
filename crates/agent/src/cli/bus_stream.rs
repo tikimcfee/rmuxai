@@ -2607,6 +2607,7 @@ mod tests {
         let (emfile_tx, emfile_rx) = mpsc::channel::<()>();
         let (reserve_tx, reserve_rx) = mpsc::channel::<bool>();
         let (accepted_tx, accepted_rx) = mpsc::channel::<UnixStream>();
+        let (drained_tx, drained_rx) = mpsc::channel::<()>();
 
         let stop_bg = Arc::clone(&stop);
         let conn_state_bg = Arc::clone(&conn_state);
@@ -2642,7 +2643,13 @@ mod tests {
                                 let _ = emfile_tx.send(());
                                 Err(io::Error::from_raw_os_error(libc::EMFILE))
                             }
-                            _ => ln.accept(),
+                            _ => {
+                                let res = ln.accept();
+                                if matches!(&res, Err(e) if e.kind() == io::ErrorKind::WouldBlock) {
+                                    let _ = drained_tx.send(());
+                                }
+                                res
+                            }
                         }
                     },
                     open_reserve: move || {
@@ -2698,6 +2705,9 @@ mod tests {
         assert!(reserve_rx.recv_timeout(TEST_TIMEOUT).unwrap());
         let accepted1 = accepted_rx.recv_timeout(TEST_TIMEOUT).unwrap();
         drop(accepted1);
+        // The loop accepts again after each client. Case 2's one EMFILE must wait until that
+        // found the queue empty, or it is spent before client 2 is there to be rejected.
+        drained_rx.recv_timeout(TEST_TIMEOUT).unwrap();
 
         // Case 2: loop now holds a spare fd. Fail future spare reopens, inject
         // one EMFILE, and queue client 2 + client 3. Loop drops spare, accepts
