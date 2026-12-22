@@ -290,11 +290,15 @@ fn guards_worktrees_build_dirs_collisions_and_scratch() {
 
     let active_cwds = vec![wt_busy.join("subdir"), bd_busy.clone(), sc_busy.clone()];
 
+    // Both dirs are given through a link: git resolves its paths, and the plan must still match.
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&root, &link).unwrap();
+
     // 1. Dry-run reports exact plan without deleting anything on disk.
     let dry = sweep(
         &SweepConfig {
-            dev_dir: dev.clone(),
-            vt_dir: vt.clone(),
+            dev_dir: link.join("dev"),
+            vt_dir: link.join("vt"),
             idle_days: 2,
             apply: false,
             now,
@@ -331,8 +335,8 @@ fn guards_worktrees_build_dirs_collisions_and_scratch() {
     // 2. `--apply` deletes ONLY the 4 eligible items and leaves every guarded item untouched.
     let applied = sweep(
         &SweepConfig {
-            dev_dir: dev.clone(),
-            vt_dir: vt.clone(),
+            dev_dir: link.join("dev"),
+            vt_dir: link.join("vt"),
             idle_days: 2,
             apply: true,
             now,

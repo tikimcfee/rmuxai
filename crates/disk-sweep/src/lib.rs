@@ -426,8 +426,12 @@ fn record_remove(
 
 /// Runs the sweep over worktrees, orphan build directories, and test scratch.
 pub fn sweep(cfg: &SweepConfig, active_cwds: &[PathBuf]) -> SweepReport {
-    let dev = normalize_path_for_prefix(&cfg.dev_dir);
-    let vt = normalize_path_for_prefix(&cfg.vt_dir);
+    // Resolved, as git names worktrees: a build dir's owner is looked up among the paths git gave,
+    // and a dry run through a link (macOS's /var is one) must list what `--apply` removes.
+    let resolved =
+        |dir: &Path| fs::canonicalize(dir).unwrap_or_else(|_| normalize_path_for_prefix(dir));
+    let dev = resolved(&cfg.dev_dir);
+    let vt = resolved(&cfg.vt_dir);
     let cutoff = cfg
         .now
         .checked_sub(Duration::from_secs(cfg.idle_days.saturating_mul(86_400)))
