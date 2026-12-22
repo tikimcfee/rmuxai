@@ -1068,6 +1068,7 @@ fn test_store_backstop_catches_sigkilled_writer_invalidates_manage_and_notifies_
             bus_dir: bus.dir.path().to_path_buf(),
             default_termd_namespace: "agents".into(),
             stream_socket: String::new(),
+            data_socket: None,
             nc: bus.conn.clone(),
             rpc: Arc::clone(&rpc),
             host_ver: Arc::clone(&host_ver),

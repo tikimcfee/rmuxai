@@ -45,7 +45,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use agent_bus::dp::{
-    DEFAULT_DP_PORT, DpConfig, DpEndpoint, DpIpcServer, PeerTrustTable, dp_socket_path,
+    DEFAULT_DP_PORT, DataSockServer, DpConfig, DpEndpoint, DpIpcServer, PeerTrustTable,
+    data_socket_path, dp_socket_path, peer_dp_addr,
 };
 use agent_bus::zconfig::{self, RouterSpec};
 use agent_bus::{
@@ -925,11 +926,13 @@ async fn serve_open_session(
 struct DpRuntime {
     endpoint: DpEndpoint,
     ipc_server: DpIpcServer,
+    data_server: DataSockServer,
     listen_addr: String,
 }
 
 impl DpRuntime {
     async fn shutdown(self) {
+        self.data_server.shutdown().await;
         self.ipc_server.shutdown().await;
         self.endpoint.shutdown().await;
     }
@@ -1001,7 +1004,15 @@ fn start_data_plane(
         PeerTrustTable::from_peers(&hubs)?
     };
     let listen_configured = dp_cfg.listen_addr.is_some();
+    let default_port = dp_cfg.default_port;
     let endpoint = DpEndpoint::bind(id, trust, dp_cfg)?;
+    for p in peers {
+        if !p.url.is_empty()
+            && let Ok(addr) = peer_dp_addr(&p.url, default_port)
+        {
+            endpoint.set_peer_addr(&p.host, addr);
+        }
+    }
     let listen_addr = if listen_configured {
         endpoint
             .local_addr()
@@ -1011,9 +1022,11 @@ fn start_data_plane(
         String::new()
     };
     let ipc_server = DpIpcServer::bind(&dp_socket_path(&cli.dir), endpoint.clone())?;
+    let data_server = DataSockServer::bind(&data_socket_path(&cli.dir), endpoint.clone())?;
     Ok(Some(DpRuntime {
         endpoint,
         ipc_server,
+        data_server,
         listen_addr,
     }))
 }

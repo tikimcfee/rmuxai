@@ -1653,3 +1653,914 @@ async fn dp_ipc_nudge_handler_registration_and_roundtrip() {
     leaf_ep.shutdown().await;
     hub_ep.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// 7. Phase 2a + 3a/3b: `data_frame.rs` Wire Layout, `I10` Outbox, `I8` TokenBucket,
+//    `M5` TelemetryTracker, `<bus_dir>/data.sock`, Ephemeral `adhoc/*`, `allow_hosts`,
+//    and Split `(ctrl_fd, data_fd)` `SCM_RIGHTS` Over Real Loopback QUIC
+// ---------------------------------------------------------------------------
+
+#[test]
+fn data_frame_wire_layout_exact_match_i10_outbox_i8_bucket_and_m5_telemetry() {
+    use std::io::Cursor;
+    use std::time::Instant;
+
+    use crate::dp::channel::{TelemetryTracker, TokenBucket};
+    use crate::dp::data_frame::{
+        DataFrame, DataFrameError, DataFrameOutbox, MAX_DATA_FRAME_PAYLOAD, OP_DATAGRAM,
+        OP_PATH_TELEMETRY, OP_STREAM_APPEND, OP_STREAM_NEW, OP_STREAM_RESET,
+        PATH_TELEMETRY_WIRE_LEN, PathTelemetry, TELEMETRY_FLAG_CONGESTED,
+        TELEMETRY_FLAG_MTU_CHANGED, TELEMETRY_FLAG_STALLED_50MS, read_data_frame, write_data_frame,
+    };
+
+    // 1. Exact 24-byte LE PathTelemetry wire layout (matching local-sock/src/data_frame.rs).
+    let telemetry = PathTelemetry {
+        srtt_us: 9_400,
+        cwnd_bytes: 65_536,
+        lost_packets: 3,
+        max_datagram_payload: 1_414,
+        tx_queue_age_ms: 55,
+        flags: TELEMETRY_FLAG_STALLED_50MS | TELEMETRY_FLAG_MTU_CHANGED,
+        pacing_rate_kbps: 24_000,
+    };
+    let raw = telemetry.to_bytes();
+    assert_eq!(raw.len(), PATH_TELEMETRY_WIRE_LEN);
+    assert_eq!(raw.len(), 24);
+    assert_eq!(&raw[0..4], &9_400u32.to_le_bytes());
+    assert_eq!(&raw[4..8], &65_536u32.to_le_bytes());
+    assert_eq!(&raw[8..12], &3u32.to_le_bytes());
+    assert_eq!(&raw[12..14], &1_414u16.to_le_bytes());
+    assert_eq!(&raw[14..16], &55u16.to_le_bytes());
+    assert_eq!(
+        &raw[16..20],
+        &(TELEMETRY_FLAG_STALLED_50MS | TELEMETRY_FLAG_MTU_CHANGED).to_le_bytes()
+    );
+    assert_eq!(&raw[20..24], &24_000u32.to_le_bytes());
+    assert_eq!(PathTelemetry::from_bytes(&raw).unwrap(), telemetry);
+    assert!(telemetry.is_stalled_50ms());
+    assert!(!telemetry.is_congested());
+
+    // 2. All 5 opcodes 0x01..=0x05 wire header + payload roundtrip.
+    assert_eq!(OP_DATAGRAM, 0x01);
+    assert_eq!(OP_STREAM_NEW, 0x02);
+    assert_eq!(OP_STREAM_APPEND, 0x03);
+    assert_eq!(OP_STREAM_RESET, 0x04);
+    assert_eq!(OP_PATH_TELEMETRY, 0x05);
+
+    let frames = vec![
+        DataFrame::Datagram(vec![1, 2, 3, 4]),
+        DataFrame::StreamNew(vec![0xAA; 32]),
+        DataFrame::StreamAppend(vec![0xBB; 17]),
+        DataFrame::StreamReset {
+            stream_id: 14,
+            error_code: 0x0001,
+        },
+        DataFrame::PathTelemetry(telemetry),
+    ];
+    let mut wire = Vec::new();
+    for f in &frames {
+        write_data_frame(&mut wire, f).unwrap();
+    }
+    let mut cursor = Cursor::new(wire);
+    let mut decoded = Vec::new();
+    for _ in 0..frames.len() {
+        decoded.push(read_data_frame(&mut cursor).unwrap());
+    }
+    assert_eq!(decoded, frames);
+    // 4-byte legacy STREAM_RESET decodes cleanly with stream_id = 0.
+    assert_eq!(
+        DataFrame::decode_payload(OP_STREAM_RESET, &42u32.to_le_bytes()),
+        Ok(DataFrame::StreamReset {
+            stream_id: 0,
+            error_code: 42
+        })
+    );
+    assert_eq!(
+        DataFrame::decode_payload(0x99, &[]),
+        Err(DataFrameError::UnknownOp(0x99))
+    );
+    assert_eq!(
+        DataFrame::decode_payload(OP_PATH_TELEMETRY, &[0u8; 23]),
+        Err(DataFrameError::BadTelemetryLen(23))
+    );
+    let mut bad_hdr = [0u8; 5];
+    bad_hdr[0] = OP_STREAM_NEW;
+    bad_hdr[1..5].copy_from_slice(&((MAX_DATA_FRAME_PAYLOAD as u32) + 1).to_le_bytes());
+    assert_eq!(
+        read_data_frame(&mut Cursor::new(bad_hdr))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+
+    // 3. `I10` 1+1 partial-write outbox preserves in-progress frame, evicts unstarted,
+    //    orders STREAM_RESET strictly after active, and keeps telemetry separate.
+    struct BudgetWriter {
+        budget: usize,
+        out: Vec<u8>,
+    }
+    impl Write for BudgetWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.budget == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+            }
+            let n = buf.len().min(self.budget);
+            self.budget -= n;
+            self.out.extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut outbox = DataFrameOutbox::new();
+    let f1 = DataFrame::StreamNew(vec![0x11; 20]);
+    let f2 = DataFrame::StreamAppend(vec![0x22; 12]);
+    let f3 = DataFrame::StreamAppend(vec![0x33; 12]);
+    let rst = DataFrame::StreamReset {
+        stream_id: 0,
+        error_code: 7,
+    };
+    let pt = DataFrame::PathTelemetry(telemetry);
+    let f4 = DataFrame::StreamNew(vec![0x44; 16]);
+
+    outbox.push(&f1).unwrap();
+    let mut sink = BudgetWriter {
+        budget: 7,
+        out: Vec::new(),
+    };
+    assert!(!outbox.flush(&mut sink).unwrap());
+    assert_eq!(sink.out.len(), 7);
+
+    outbox.push(&f2).unwrap();
+    outbox.push(&f3).unwrap();
+    assert_eq!(outbox.evicted_count(), 1);
+    outbox.push(&rst).unwrap();
+    assert_eq!(outbox.evicted_count(), 2);
+    outbox.push(&pt).unwrap();
+    outbox.push(&f4).unwrap();
+
+    sink.budget = usize::MAX;
+    assert!(outbox.flush(&mut sink).unwrap());
+    assert!(!outbox.has_pending());
+
+    let mut cur = Cursor::new(sink.out);
+    assert_eq!(read_data_frame(&mut cur).unwrap(), f1);
+    assert_eq!(read_data_frame(&mut cur).unwrap(), rst);
+    assert_eq!(read_data_frame(&mut cur).unwrap(), pt);
+    assert_eq!(read_data_frame(&mut cur).unwrap(), f4);
+
+    // 4. `I8` TokenBucket deterministic rate enforcement (injectable Instant, zero sleeps).
+    let t0 = Instant::now();
+    let mut bucket = TokenBucket::new(8_000); // 1000 B/s
+    assert!(bucket.try_consume_at(200, t0));
+    assert!(!bucket.try_consume_at(200, t0));
+    assert_eq!(bucket.dropped_count(), 1);
+    assert!(!bucket.try_consume_at(200, t0 + Duration::from_millis(100)));
+    assert!(bucket.try_consume_at(200, t0 + Duration::from_millis(200)));
+
+    // 5. `M5` TelemetryTracker zero-timer event triggers.
+    let mut tracker = TelemetryTracker::new();
+    let first = tracker
+        .maybe_build(10_000, 65_536, 0, 0, 1_190, 5, false, false, t0)
+        .expect("first event emits");
+    assert_eq!(first.flags, 0);
+    assert_eq!(first.pacing_rate_kbps, 52_428);
+    // Same metrics 10ms later -> no duplicate spam.
+    assert!(
+        tracker
+            .maybe_build(
+                10_000,
+                65_536,
+                0,
+                0,
+                1_190,
+                5,
+                false,
+                false,
+                t0 + Duration::from_millis(10)
+            )
+            .is_none()
+    );
+    // MTU change -> immediate emit with MTU_CHANGED.
+    let mtu_ev = tracker
+        .maybe_build(
+            10_000,
+            65_536,
+            0,
+            0,
+            1_414,
+            5,
+            false,
+            false,
+            t0 + Duration::from_millis(12),
+        )
+        .expect("mtu change emits");
+    assert_ne!(mtu_ev.flags & TELEMETRY_FLAG_MTU_CHANGED, 0);
+    // Stall >= 50ms -> immediate emit with STALLED_50MS + congestion.
+    let stall_ev = tracker
+        .maybe_build(
+            10_000,
+            32_768,
+            1,
+            1,
+            1_414,
+            62,
+            false,
+            false,
+            t0 + Duration::from_millis(15),
+        )
+        .expect("stall emits");
+    assert_ne!(stall_ev.flags & TELEMETRY_FLAG_STALLED_50MS, 0);
+    assert_ne!(stall_ev.flags & TELEMETRY_FLAG_CONGESTED, 0);
+}
+
+fn read_json_line_bytewise(stream: &mut StdUnixStream) -> serde_json::Value {
+    let mut line = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        match stream.read(&mut b) {
+            Ok(0) => panic!(
+                "EOF before newline; partial={:?}",
+                String::from_utf8_lossy(&line)
+            ),
+            Ok(_) => {
+                if b[0] == b'\n' {
+                    break;
+                }
+                line.push(b[0]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => panic!("reading reply line: {e}"),
+        }
+    }
+    serde_json::from_slice(&line)
+        .unwrap_or_else(|e| panic!("bad JSON {:?}: {e}", String::from_utf8_lossy(&line)))
+}
+
+struct RecordingAudit {
+    events: Mutex<Vec<String>>,
+    notify: Notify,
+}
+
+impl RecordingAudit {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            events: Mutex::new(Vec::new()),
+            notify: Notify::new(),
+        })
+    }
+
+    async fn wait_count(&self, want: usize) -> Vec<String> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let g = self.events.lock().unwrap();
+                if g.len() >= want {
+                    return g.clone();
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
+impl crate::dp::channel::ChannelAuditSink for RecordingAudit {
+    fn on_channel_open(
+        &self,
+        verified_caller: &str,
+        capability: &str,
+        mode: crate::dp::preamble::DataChannelMode,
+    ) {
+        self.events.lock().unwrap().push(format!(
+            "open:{verified_caller}:{capability}:{}",
+            mode.as_str()
+        ));
+        self.notify.notify_waiters();
+    }
+
+    fn on_channel_close(
+        &self,
+        verified_caller: &str,
+        capability: &str,
+        mode: crate::dp::preamble::DataChannelMode,
+        reason: &str,
+        _duration: Duration,
+    ) {
+        self.events.lock().unwrap().push(format!(
+            "close:{verified_caller}:{capability}:{}:{reason}",
+            mode.as_str()
+        ));
+        self.notify.notify_waiters();
+    }
+}
+
+#[tokio::test]
+async fn data_sock_ephemeral_adhoc_reliable_stream_and_fd_close_unregisters() {
+    use crate::dp::data_sock::{DataSockServer, data_socket_path};
+    use crate::dp::ipc::recv_one_fd_blocking;
+
+    let (hub_dir, hub_id) = make_identity("hub");
+    let (leaf_dir, leaf_id) = make_identity("leaf");
+
+    let hub_ep = DpEndpoint::bind(
+        &hub_id,
+        trust_of(&[&leaf_id]),
+        DpConfig::hub("127.0.0.1:0".parse().unwrap()),
+    )
+    .unwrap();
+    let audit = RecordingAudit::new();
+    hub_ep.set_channel_audit_sink(Some(Arc::clone(&audit) as _));
+    let hub_addr = hub_ep.local_addr().unwrap().to_string();
+
+    let leaf_ep = DpEndpoint::bind(&leaf_id, trust_of(&[&hub_id]), DpConfig::leaf()).unwrap();
+    leaf_ep.set_peer_addr("hub", &hub_addr);
+
+    let hub_data_path = data_socket_path(hub_dir.path());
+    let leaf_data_path = data_socket_path(leaf_dir.path());
+    let hub_srv = DataSockServer::bind(&hub_data_path, hub_ep.clone()).unwrap();
+    let leaf_srv = DataSockServer::bind(&leaf_data_path, leaf_ep.clone()).unwrap();
+
+    // Verify 0600 permissions on data.sock.
+    let mode = std::fs::symlink_metadata(&hub_data_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+
+    // 1. Register ephemeral FD-bound `adhoc/tester/echo/v1` listener on hub's data.sock.
+    let hub_path_listen = hub_data_path.clone();
+    let listen_sock = tokio::task::spawn_blocking(move || {
+        let mut s = StdUnixStream::connect(&hub_path_listen).unwrap();
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(
+            br#"{"op":"listen","capability":"adhoc/tester/echo/v1","modes":["reliable_stream"]}"#,
+        )
+        .unwrap();
+        s.write_all(b"\n").unwrap();
+        let ack = read_json_line_bytewise(&mut s);
+        assert_eq!(ack["ok"], true, "listen ack = {ack}");
+        assert_eq!(ack["capability"], "adhoc/tester/echo/v1");
+        s
+    })
+    .await
+    .unwrap();
+
+    // 2. Spawn listener accept handler (receives 1 SCM_RIGHTS FD + 1-line JSON notice).
+    let (accepted_tx, accepted_rx) = oneshot::channel::<serde_json::Value>();
+    let listener_handle = tokio::task::spawn_blocking(move || {
+        let mut notice_buf = [0u8; 4096];
+        let (n, mut ch_fd) = recv_one_fd_blocking(&listen_sock, &mut notice_buf).unwrap();
+        let line = notice_buf[..n].split(|&b| b == b'\n').next().unwrap();
+        let notice: serde_json::Value = serde_json::from_slice(line).unwrap();
+        let _ = accepted_tx.send(notice);
+
+        ch_fd.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        let mut buf = [0u8; 4096];
+        while let Ok(k) = ch_fd.read(&mut buf) {
+            if k == 0 {
+                break;
+            }
+            ch_fd.write_all(&buf[..k]).unwrap();
+        }
+        let _ = ch_fd.shutdown(Shutdown::Write);
+        listen_sock
+    });
+
+    // 3. Open `adhoc/tester/echo/v1` from leaf's data.sock using Stage's exact in-place JSON shape!
+    let leaf_path_open = leaf_data_path.clone();
+    let echoed = tokio::task::spawn_blocking(move || {
+        let mut s = StdUnixStream::connect(&leaf_path_open).unwrap();
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        // Pipeline payload immediately after open line? Wait: send open line, read reply bytewise, then stream!
+        s.write_all(
+            br#"{"op":"open","host":"hub","capability":"adhoc/tester/echo/v1","mode":"reliable_stream","framing":"raw"}"#,
+        )
+        .unwrap();
+        s.write_all(b"\n").unwrap();
+        let rep = read_json_line_bytewise(&mut s);
+        assert_eq!(rep["ok"], true, "open reply = {rep}");
+        assert!(rep["channel_id"].as_u64().unwrap_or(0) > 0, "{rep}");
+        assert!(
+            rep["max_datagram_payload"].as_u64().unwrap_or(0) >= 1_000,
+            "{rep}"
+        );
+        s.write_all(b"SECRET_ECHO_PAYLOAD_12345").unwrap();
+        s.shutdown(Shutdown::Write).unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).unwrap();
+        out
+    })
+    .await
+    .unwrap();
+    assert_eq!(echoed, b"SECRET_ECHO_PAYLOAD_12345");
+
+    let notice = tokio::time::timeout(TEST_TIMEOUT, accepted_rx)
+        .await
+        .expect("accept notice timeout")
+        .unwrap();
+    assert_eq!(notice["caller"], "leaf");
+    assert_eq!(notice["capability"], "adhoc/tester/echo/v1");
+    assert_eq!(notice["mode"], "reliable_stream");
+
+    let listen_sock = listener_handle.await.unwrap();
+    let audit_events = tokio::time::timeout(TEST_TIMEOUT, audit.wait_count(2))
+        .await
+        .expect("audit open+close timeout");
+    assert_eq!(
+        audit_events[0],
+        "open:leaf:adhoc/tester/echo/v1:reliable_stream"
+    );
+    assert!(
+        audit_events[1].starts_with("close:leaf:adhoc/tester/echo/v1:reliable_stream:"),
+        "{audit_events:?}"
+    );
+    assert!(
+        !audit_events
+            .iter()
+            .any(|e| e.contains("SECRET_ECHO_PAYLOAD")),
+        "audit must never record payload bytes: {audit_events:?}"
+    );
+
+    // 4. Close the listener FD -> IMMEDIATELY unregisters capability (`not_found`, ZERO sleeps!).
+    drop(listen_sock);
+    let leaf_path_after = leaf_data_path.clone();
+    let rep_after = tokio::task::spawn_blocking(move || {
+        let mut s = StdUnixStream::connect(&leaf_path_after).unwrap();
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(
+            br#"{"op":"open","host":"hub","capability":"adhoc/tester/echo/v1","mode":"reliable_stream","framing":"raw"}"#,
+        )
+        .unwrap();
+        s.write_all(b"\n").unwrap();
+        read_json_line_bytewise(&mut s)
+    })
+    .await
+    .unwrap();
+    assert_eq!(rep_after["ok"], false, "expected not_found: {rep_after}");
+    assert_eq!(rep_after["code"], "not_found", "{rep_after}");
+
+    // Event-driven idle close (`J9`): connection closes with zero linger timer.
+    tokio::time::timeout(TEST_TIMEOUT, leaf_ep.wait_all_connections_closed())
+        .await
+        .expect("leaf connection idle close");
+
+    leaf_srv.shutdown().await;
+    hub_srv.shutdown().await;
+    leaf_ep.shutdown().await;
+    hub_ep.shutdown().await;
+}
+
+#[tokio::test]
+async fn data_sock_allow_hosts_refusal_and_adhoc_caps() {
+    use crate::dp::data_sock::{DataSockServer, data_socket_path};
+    use crate::dp::ipc::recv_one_fd_blocking;
+
+    let (hub_dir, hub_id) = make_identity("hub");
+    let (ws_dir, ws_id) = make_identity("workstation");
+    let (lap_dir, lap_id) = make_identity("laptop-2");
+
+    let mut hub_cfg = DpConfig::hub("127.0.0.1:0".parse().unwrap());
+    hub_cfg.max_adhoc_per_caller = 2;
+    let hub_ep = DpEndpoint::bind(&hub_id, trust_of(&[&ws_id, &lap_id]), hub_cfg).unwrap();
+    let hub_addr = hub_ep.local_addr().unwrap().to_string();
+
+    let ws_ep = DpEndpoint::bind(&ws_id, trust_of(&[&hub_id]), DpConfig::leaf()).unwrap();
+    ws_ep.set_peer_addr("hub", &hub_addr);
+    let lap_ep = DpEndpoint::bind(&lap_id, trust_of(&[&hub_id]), DpConfig::leaf()).unwrap();
+    lap_ep.set_peer_addr("hub", &hub_addr);
+
+    let hub_sock_path = data_socket_path(hub_dir.path());
+    let ws_sock_path = data_socket_path(ws_dir.path());
+    let lap_sock_path = data_socket_path(lap_dir.path());
+    let hub_srv = DataSockServer::bind(&hub_sock_path, hub_ep.clone()).unwrap();
+    let ws_srv = DataSockServer::bind(&ws_sock_path, ws_ep.clone()).unwrap();
+    let lap_srv = DataSockServer::bind(&lap_sock_path, lap_ep.clone()).unwrap();
+
+    // Register listener restricted strictly to `allow_hosts: ["workstation"]`.
+    let hub_p = hub_sock_path.clone();
+    let listen_sock = tokio::task::spawn_blocking(move || {
+        let mut s = StdUnixStream::connect(&hub_p).unwrap();
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(
+            br#"{"op":"listen","capability":"adhoc/tester/only-ws/v1","modes":["reliable_stream"],"allow_hosts":["workstation"]}"#,
+        )
+        .unwrap();
+        s.write_all(b"\n").unwrap();
+        let ack = read_json_line_bytewise(&mut s);
+        assert_eq!(ack["ok"], true, "{ack}");
+        s
+    })
+    .await
+    .unwrap();
+
+    // 1. Trusted peer `laptop-2` is NOT in `allow_hosts` -> immediately refused!
+    let lap_p = lap_sock_path.clone();
+    let lap_rep = tokio::task::spawn_blocking(move || {
+        let mut s = StdUnixStream::connect(&lap_p).unwrap();
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(
+            br#"{"op":"open","host":"hub","capability":"adhoc/tester/only-ws/v1","mode":"reliable_stream"}"#,
+        )
+        .unwrap();
+        s.write_all(b"\n").unwrap();
+        read_json_line_bytewise(&mut s)
+    })
+    .await
+    .unwrap();
+    assert_eq!(lap_rep["ok"], false, "{lap_rep}");
+    assert_eq!(lap_rep["code"], "refused", "{lap_rep}");
+
+    // 2. `workstation` IS allowed; verify `max_adhoc_per_caller = 2` enforces `too_many` on #3!
+    let accept_task = tokio::task::spawn_blocking(move || {
+        let mut kept = Vec::new();
+        for _ in 0..2 {
+            let mut buf = [0u8; 4096];
+            let (_n, ch_fd) = recv_one_fd_blocking(&listen_sock, &mut buf).unwrap();
+            kept.push(ch_fd);
+        }
+        (listen_sock, kept)
+    });
+
+    let ws_p = ws_sock_path.clone();
+    let open_ws = move || {
+        let mut s = StdUnixStream::connect(&ws_p).unwrap();
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(
+            br#"{"op":"open","host":"hub","capability":"adhoc/tester/only-ws/v1","mode":"reliable_stream"}"#,
+        )
+        .unwrap();
+        s.write_all(b"\n").unwrap();
+        let rep = read_json_line_bytewise(&mut s);
+        (rep, s)
+    };
+
+    let open_fn = open_ws.clone();
+    let (rep1, ch1) = tokio::task::spawn_blocking(open_fn).await.unwrap();
+    assert_eq!(rep1["ok"], true, "{rep1}");
+    let open_fn = open_ws.clone();
+    let (rep2, ch2) = tokio::task::spawn_blocking(open_fn).await.unwrap();
+    assert_eq!(rep2["ok"], true, "{rep2}");
+
+    // 3rd concurrent adhoc channel hits `too_many`.
+    let (rep3, _ch3) = tokio::task::spawn_blocking(open_ws).await.unwrap();
+    assert_eq!(rep3["ok"], false, "{rep3}");
+    assert_eq!(rep3["code"], "too_many", "{rep3}");
+
+    drop(ch1);
+    drop(ch2);
+    let (_listen_sock, _kept) = accept_task.await.unwrap();
+
+    lap_srv.shutdown().await;
+    ws_srv.shutdown().await;
+    hub_srv.shutdown().await;
+    lap_ep.shutdown().await;
+    ws_ep.shutdown().await;
+    hub_ep.shutdown().await;
+}
+
+#[tokio::test]
+async fn data_sock_split_ctrl_data_fd_datagrams_i8_latest_wins_reset_and_telemetry() {
+    use crate::dp::channel::ERR_SUPERSEDED;
+    use crate::dp::data_frame::{
+        DataFrame, OP_PATH_TELEMETRY, PATH_TELEMETRY_WIRE_LEN, read_data_frame, write_data_frame,
+    };
+    use crate::dp::data_sock::{DataSockServer, data_socket_path};
+    use crate::dp::ipc::recv_split_pair_blocking;
+
+    let (hub_dir, hub_id) = make_identity("hub");
+    let (leaf_dir, leaf_id) = make_identity("leaf");
+
+    let hub_ep = DpEndpoint::bind(
+        &hub_id,
+        trust_of(&[&leaf_id]),
+        DpConfig::hub("127.0.0.1:0".parse().unwrap()),
+    )
+    .unwrap();
+    let hub_addr = hub_ep.local_addr().unwrap().to_string();
+
+    let leaf_ep = DpEndpoint::bind(&leaf_id, trust_of(&[&hub_id]), DpConfig::leaf()).unwrap();
+    leaf_ep.set_peer_addr("hub", &hub_addr);
+
+    let hub_sock_path = data_socket_path(hub_dir.path());
+    let leaf_sock_path = data_socket_path(leaf_dir.path());
+    let hub_srv = DataSockServer::bind(&hub_sock_path, hub_ep.clone()).unwrap();
+    let leaf_srv = DataSockServer::bind(&leaf_sock_path, leaf_ep.clone()).unwrap();
+
+    // Register split-mode listener for both `latest_wins` and `datagram`.
+    let hub_p = hub_sock_path.clone();
+    let listen_sock = tokio::task::spawn_blocking(move || {
+        let mut s = StdUnixStream::connect(&hub_p).unwrap();
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(
+            br#"{"op":"listen","capability":"stage.media/v1","modes":["latest_wins","datagram"],"paired_control":true}"#,
+        )
+        .unwrap();
+        s.write_all(b"\n").unwrap();
+        let ack = read_json_line_bytewise(&mut s);
+        assert_eq!(ack["ok"], true, "{ack}");
+        s
+    })
+    .await
+    .unwrap();
+
+    // --- Part A: Full split `(ctrl_fd, data_fd)` `latest_wins` + `0x01 DATAGRAM` +
+    //     `0x02 STREAM_NEW` reset -> `0x04 STREAM_RESET` + `0x03 STREAM_APPEND` +
+    //     bidirectional `STOP_SENDING` + exact 24-byte `0x05 PATH_TELEMETRY` ---
+    let (srv_ready_tx, srv_ready_rx) = oneshot::channel::<()>();
+    let (srv_stop_sent_tx, srv_stop_sent_rx) = oneshot::channel::<()>();
+    let srv_part_a = tokio::task::spawn_blocking(move || {
+        let mut buf = [0u8; 4096];
+        let (n, mut ctrl_fd, mut data_fd) =
+            recv_split_pair_blocking(&listen_sock, &mut buf).unwrap();
+        let notice: serde_json::Value =
+            serde_json::from_slice(buf[..n].split(|&b| b == b'\n').next().unwrap()).unwrap();
+        assert_eq!(notice["caller"], "leaf");
+        assert_eq!(notice["capability"], "stage.media/v1");
+        assert_eq!(notice["paired_control"], true);
+        let ch_id = notice["channel_id"].as_u64().unwrap();
+        assert!(
+            ch_id > 0 && ch_id.is_multiple_of(2),
+            "server target allocates even channel_id: {ch_id}"
+        );
+
+        ctrl_fd.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        data_fd.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+
+        // 1. Paired ctrl_fd reliable bidirectional exchange (`+20`).
+        let mut hello = [0u8; 10];
+        ctrl_fd.read_exact(&mut hello).unwrap();
+        assert_eq!(&hello, b"CTRL_HELLO");
+        ctrl_fd.write_all(b"CTRL_READY").unwrap();
+        let _ = srv_ready_tx.send(());
+
+        // Helper reading next non-telemetry frame while validating any piggybacked 0x05 PathTelemetry.
+        let mut saw_telemetry = false;
+        let mut next_non_telem = |fd: &mut StdUnixStream| -> DataFrame {
+            loop {
+                match read_data_frame(fd).unwrap() {
+                    DataFrame::PathTelemetry(t) => {
+                        let wire = t.to_bytes();
+                        assert_eq!(wire.len(), PATH_TELEMETRY_WIRE_LEN);
+                        assert!(t.max_datagram_payload >= 1_000, "{t:?}");
+                        saw_telemetry = true;
+                    }
+                    other => return other,
+                }
+            }
+        };
+
+        // 2. Receive 0x01 DATAGRAM (channel_id stripped by busd!).
+        assert_eq!(
+            next_non_telem(&mut data_fd),
+            DataFrame::Datagram(b"cursor-pose-42".to_vec())
+        );
+
+        // 3. Receive 0x02 STREAM_NEW + 0x03 STREAM_APPEND on GOP #1, then ack on ctrl_fd
+        //    so sender sends superseding GOP #2 strictly after GOP #1 is in-flight.
+        assert_eq!(
+            next_non_telem(&mut data_fd),
+            DataFrame::StreamNew(b"gop1-idr-bytes".to_vec())
+        );
+        assert_eq!(
+            next_non_telem(&mut data_fd),
+            DataFrame::StreamAppend(b"gop1-p1-bytes".to_vec())
+        );
+        ctrl_fd.write_all(b"GOT1").unwrap();
+
+        // 4. Sender opens GOP #2 via 0x02 STREAM_NEW -> resets GOP #1 -> we MUST receive
+        //    0x04 STREAM_RESET(0, ERR_SUPERSEDED) followed by 0x02 STREAM_NEW(gop2-idr)!
+        assert_eq!(
+            next_non_telem(&mut data_fd),
+            DataFrame::StreamReset {
+                stream_id: 0,
+                error_code: ERR_SUPERSEDED,
+            }
+        );
+        assert_eq!(
+            next_non_telem(&mut data_fd),
+            DataFrame::StreamNew(b"gop2-idr-bytes".to_vec())
+        );
+
+        // 5. Receiver sends 0x04 STREAM_RESET(0, 0x0042) -> invokes QUIC stop_sending(0x0042)
+        //    on the active inbound uni-stream -> sender observes STREAM_RESET(0, 0x0042)!
+        write_data_frame(
+            &mut data_fd,
+            &DataFrame::StreamReset {
+                stream_id: 0,
+                error_code: 0x0042,
+            },
+        )
+        .unwrap();
+        let _ = srv_stop_sent_tx.send(());
+
+        // Wait for caller to close ctrl_fd (verifying J1 channel lifetime == ctrl bi-stream).
+        let mut eof_buf = [0u8; 8];
+        let _ = ctrl_fd.read(&mut eof_buf);
+        assert!(
+            saw_telemetry,
+            "server target must observe piggybacked 0x05 PATH_TELEMETRY"
+        );
+        listen_sock
+    });
+
+    // Caller dials split `(ctrl_fd, data_fd)` matching Stage's exact `dial_data_socket_split` JSON!
+    let leaf_p = leaf_sock_path.clone();
+    let cli_part_a = tokio::task::spawn_blocking(move || {
+        let mut s = StdUnixStream::connect(&leaf_p).unwrap();
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(
+            br#"{"op":"open","host":"hub","capability":"stage.media/v1","mode":"latest_wins","paired_control":true}"#,
+        )
+        .unwrap();
+        s.write_all(b"\n").unwrap();
+
+        let mut reply_buf = [0u8; 4096];
+        let (n, mut ctrl_fd, mut data_fd) = recv_split_pair_blocking(&s, &mut reply_buf).unwrap();
+        drop(s);
+        let reply: serde_json::Value =
+            serde_json::from_slice(reply_buf[..n].split(|&b| b == b'\n').next().unwrap()).unwrap();
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["mode"], "latest_wins");
+        assert_eq!(reply["paired_control"], true);
+        assert!(reply["max_datagram_payload"].as_u64().unwrap_or(0) >= 1_000);
+
+        ctrl_fd.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        data_fd.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+
+        // 1. Ctrl exchange.
+        ctrl_fd.write_all(b"CTRL_HELLO").unwrap();
+        let mut ready = [0u8; 10];
+        ctrl_fd.read_exact(&mut ready).unwrap();
+        assert_eq!(&ready, b"CTRL_READY");
+
+        // 2. Send 0x01 DATAGRAM.
+        write_data_frame(
+            &mut data_fd,
+            &DataFrame::Datagram(b"cursor-pose-42".to_vec()),
+        )
+        .unwrap();
+
+        // Read piggybacked 0x05 PATH_TELEMETRY on sender side and verify exact 24-byte wire encoding!
+        let telem_frame = read_data_frame(&mut data_fd).unwrap();
+        match telem_frame {
+            DataFrame::PathTelemetry(t) => {
+                let encoded = telem_frame.encode_wire().unwrap();
+                assert_eq!(encoded[0], OP_PATH_TELEMETRY);
+                assert_eq!(
+                    u32::from_le_bytes(encoded[1..5].try_into().unwrap()),
+                    PATH_TELEMETRY_WIRE_LEN as u32
+                );
+                assert_eq!(encoded.len(), 5 + 24);
+                assert!(t.max_datagram_payload >= 1_000, "{t:?}");
+                assert!(t.cwnd_bytes > 0, "{t:?}");
+            }
+            other => panic!("expected piggybacked PathTelemetry after send, got {other:?}"),
+        }
+
+        // 3. Send GOP #1 STREAM_NEW + STREAM_APPEND, wait for receiver ctrl ack so GOP #1
+        //    is strictly in-flight on QUIC, then supersede with GOP #2 STREAM_NEW!
+        write_data_frame(
+            &mut data_fd,
+            &DataFrame::StreamNew(b"gop1-idr-bytes".to_vec()),
+        )
+        .unwrap();
+        write_data_frame(
+            &mut data_fd,
+            &DataFrame::StreamAppend(b"gop1-p1-bytes".to_vec()),
+        )
+        .unwrap();
+        let mut got1 = [0u8; 4];
+        ctrl_fd.read_exact(&mut got1).unwrap();
+        assert_eq!(&got1, b"GOT1");
+        write_data_frame(
+            &mut data_fd,
+            &DataFrame::StreamNew(b"gop2-idr-bytes".to_vec()),
+        )
+        .unwrap();
+
+        // 4. Wait for receiver's bidirectional 0x04 STREAM_RESET(0, 0x0042) via QUIC STOP_SENDING!
+        let got_stop = loop {
+            match read_data_frame(&mut data_fd).unwrap() {
+                DataFrame::PathTelemetry(_) => continue,
+                DataFrame::StreamReset {
+                    stream_id,
+                    error_code,
+                } => break (stream_id, error_code),
+                other => panic!("unexpected frame waiting for STOP_SENDING: {other:?}"),
+            }
+        };
+        assert_eq!(got_stop, (0, 0x0042));
+
+        // 5. Close ctrl_fd -> must tear down data_fd as well (`J1`).
+        drop(ctrl_fd);
+        let mut drain = [0u8; 64];
+        loop {
+            match data_fd.read(&mut drain) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => continue,
+            }
+        }
+    });
+
+    tokio::time::timeout(TEST_TIMEOUT, srv_ready_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(TEST_TIMEOUT, srv_stop_sent_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    cli_part_a.await.unwrap();
+    let listen_sock = srv_part_a.await.unwrap();
+
+    // --- Part B: `I8` bandwidth cap test over live loopback QUIC `data.sock` (ZERO sleeps!) ---
+    let srv_part_b = tokio::task::spawn_blocking(move || {
+        let mut buf = [0u8; 4096];
+        let (_n, mut ctrl_fd, mut data_fd) =
+            recv_split_pair_blocking(&listen_sock, &mut buf).unwrap();
+        data_fd.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        let mut dgrams = 0usize;
+        loop {
+            match read_data_frame(&mut data_fd).unwrap() {
+                DataFrame::Datagram(p) => {
+                    assert_eq!(p.len(), 200);
+                    dgrams += 1;
+                }
+                DataFrame::StreamNew(b) if b == b"I8_BARRIER" => break,
+                DataFrame::PathTelemetry(_) | DataFrame::StreamReset { .. } => continue,
+                other => panic!("unexpected frame in I8 test: {other:?}"),
+            }
+        }
+        ctrl_fd.write_all(b"DONE").unwrap();
+        drop(ctrl_fd);
+        drop(data_fd);
+        drop(listen_sock);
+        dgrams
+    });
+
+    let leaf_p2 = leaf_sock_path.clone();
+    let cli_part_b = tokio::task::spawn_blocking(move || {
+        let mut s = StdUnixStream::connect(&leaf_p2).unwrap();
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        // Tight 8_000 bps (1_000 B/s) cap: blasting 20 x 200 B datagrams must be capped!
+        s.write_all(
+            br#"{"op":"open","host":"hub","capability":"stage.media/v1","mode":"datagram","paired_control":true,"max_bandwidth_bps":8000}"#,
+        )
+        .unwrap();
+        s.write_all(b"\n").unwrap();
+        let mut reply_buf = [0u8; 4096];
+        let (_n, mut ctrl_fd, mut data_fd) = recv_split_pair_blocking(&s, &mut reply_buf).unwrap();
+        drop(s);
+        ctrl_fd.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        data_fd.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+
+        let payload = vec![0x5A; 200];
+        for _ in 0..20 {
+            write_data_frame(&mut data_fd, &DataFrame::Datagram(payload.clone())).unwrap();
+        }
+        // Barrier frame processed strictly AFTER all 20 datagrams in busd's data_fd reader.
+        write_data_frame(&mut data_fd, &DataFrame::StreamNew(b"I8_BARRIER".to_vec())).unwrap();
+
+        // Sender must observe congested PathTelemetry piggybacked due to I8 rate-limiting!
+        let mut saw_congested = false;
+        while let Ok(frame) = read_data_frame(&mut data_fd) {
+            if let DataFrame::PathTelemetry(t) = frame
+                && t.is_congested()
+            {
+                saw_congested = true;
+                break;
+            }
+        }
+        assert!(
+            saw_congested,
+            "I8 rate limit must piggyback CONGESTED telemetry back to sender"
+        );
+        // Keep channel open until server receives I8_BARRIER and replies DONE on ctrl_fd.
+        let mut done = [0u8; 4];
+        ctrl_fd.read_exact(&mut done).unwrap();
+        assert_eq!(&done, b"DONE");
+        drop(ctrl_fd);
+        drop(data_fd);
+    });
+
+    cli_part_b.await.unwrap();
+    let delivered = srv_part_b.await.unwrap();
+    assert!(
+        (1..=3).contains(&delivered),
+        "I8 8kbps cap must deliver 1..=3 of 20 burst datagrams, got {delivered}"
+    );
+
+    tokio::time::timeout(TEST_TIMEOUT, leaf_ep.wait_all_connections_closed())
+        .await
+        .expect("connections close cleanly after split channels end");
+
+    leaf_srv.shutdown().await;
+    hub_srv.shutdown().await;
+    leaf_ep.shutdown().await;
+    hub_ep.shutdown().await;
+}

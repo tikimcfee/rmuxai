@@ -264,6 +264,12 @@ fn bus_run_serves_until_stopped() {
             assert_eq!(hello.local_host, "local");
             assert_eq!(hello.bus_instance, info.bus_instance);
             assert_eq!(hello.stream_socket, expected_stream.to_string_lossy());
+            let expected_data = agent_bus::dp::data_socket_path(std::path::Path::new(&cfg.bus_dir()));
+            assert_eq!(hello.data_socket, Some(expected_data.clone()));
+            assert!(
+                expected_data.exists(),
+                "data.sock should exist while bus runs with data plane enabled"
+            );
             assert_eq!(
                 hello.capabilities,
                 vec![
@@ -3540,6 +3546,45 @@ fn serve_bus_data_plane_status_hub_leaf_and_disabled() {
                 serde_json::json!(0),
                 "{label}: {json}"
             );
+            let expected_data =
+                agent_bus::dp::data_socket_path(std::path::Path::new(&env.ctx.cfg().bus_dir()));
+            let control_path = super::super::bus_control::control_socket_path(std::path::Path::new(
+                &env.ctx.cfg().bus_dir(),
+            ));
+            {
+                use std::io::{BufRead, BufReader, Write};
+                let mut cs = std::os::unix::net::UnixStream::connect(&control_path).unwrap();
+                cs.write_all(br#"{"id":1,"op":"hello","client":"dp-test"}"#)
+                    .unwrap();
+                cs.write_all(b"\n").unwrap();
+                let mut line = String::new();
+                BufReader::new(&cs).read_line(&mut line).unwrap();
+                let resp: agent_wire::ControlResponse = serde_json::from_str(line.trim()).unwrap();
+                assert!(resp.ok, "{label}: {line}");
+                let hello: agent_wire::ControlHelloData =
+                    serde_json::from_str(resp.data.unwrap().get()).unwrap();
+                if want_enabled {
+                    assert_eq!(
+                        hello.data_socket,
+                        Some(expected_data.clone()),
+                        "{label}: hello must advertise data_socket"
+                    );
+                    assert!(
+                        expected_data.exists(),
+                        "{label}: data.sock must exist when DP enabled"
+                    );
+                } else {
+                    assert_eq!(
+                        hello.data_socket, None,
+                        "{label}: hello must omit data_socket when DP disabled"
+                    );
+                    assert!(
+                        !expected_data.exists(),
+                        "{label}: data.sock must not exist when DP disabled"
+                    );
+                }
+            }
+
             if !want_enabled {
                 assert!(
                     text.contains("  data plane: disabled\n"),

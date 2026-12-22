@@ -28,9 +28,11 @@ use tokio::io::Interest;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot, watch};
 
+use crate::dp::channel::ChannelAuditSink;
 use crate::dp::endpoint::{
     DpDialOutcome, DpDialParams, DpEndpoint, DpStats, NudgeSender, ResolvedTarget, TargetResolver,
 };
+use crate::dp::preamble::DataChannelMode;
 use crate::stream::{
     ResolvedService, ServiceResolver, StreamCloseHook, StreamDialError, StreamErrorCode,
 };
@@ -41,6 +43,10 @@ pub const DP_SOCKET_FILE: &str = "dp.sock";
 
 /// Hard upper bound on a single length-prefixed JSON control frame over `dp.sock`.
 pub const MAX_IPC_FRAME_BYTES: usize = 128 * 1024;
+
+/// Maximum file descriptors transferred in a single `SCM_RIGHTS` message
+/// (matches `glyph3d-rs` `local-sock/src/fd_pass.rs`).
+pub const MAX_PASS_FDS: usize = 16;
 
 /// Returns `<bus_dir>/dp.sock`.
 pub fn dp_socket_path(bus_dir: &Path) -> PathBuf {
@@ -87,6 +93,10 @@ pub enum DpIpcReq {
     /// Upgrade this `dp.sock` connection into the persistent hub -> leaf nudge
     /// reverse-RPC channel (`busd` -> `bus run` Zenoh `OP_DP_NUDGE` RPC).
     RegisterNudgeHandler,
+    /// Upgrade this `dp.sock` connection into the persistent metadata-only
+    /// `data.sock` channel audit notification channel (`busd` -> `bus run`
+    /// `command_log`, NEVER carrying payload bytes).
+    RegisterAuditHandler,
 }
 
 /// Reply sent by `agent-busd` to `agent bus run` over `dp.sock`.
@@ -159,6 +169,26 @@ pub struct DpIpcNudgeResp {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub message: String,
+}
+
+/// Metadata-only audit event sent by `agent-busd` -> `agent bus run` over a
+/// registered audit connection (`command_log` for `data.sock` channels; NEVER
+/// carries payload bytes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum DpIpcAuditEvent {
+    ChannelOpen {
+        verified_caller: String,
+        capability: String,
+        mode: String,
+    },
+    ChannelClose {
+        verified_caller: String,
+        capability: String,
+        mode: String,
+        reason: String,
+        duration_ms: u64,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -619,16 +649,317 @@ pub async fn recv_fd_frame_async(sock: &UnixStream) -> io::Result<(Vec<u8>, Opti
 }
 
 // ---------------------------------------------------------------------------
+// Multi-FD `SCM_RIGHTS` raw message helpers (byte-for-byte compatible with
+// `glyph3d-rs` `local-sock/src/fd_pass.rs` `send_with_fds` / `recv_split_pair`)
+// ---------------------------------------------------------------------------
+
+fn sendmsg_multi_once(
+    fd: RawFd,
+    payload: &[u8],
+    fds: &[RawFd],
+    nonblock: bool,
+) -> io::Result<usize> {
+    if fds.len() > MAX_PASS_FDS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "cannot pass {} fds in one SCM_RIGHTS message (max {MAX_PASS_FDS})",
+                fds.len()
+            ),
+        ));
+    }
+    if payload.is_empty() && !fds.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SCM_RIGHTS requires at least 1 payload byte",
+        ));
+    }
+    if payload.is_empty() {
+        return Ok(0);
+    }
+
+    let mut iov = libc::iovec {
+        iov_base: payload.as_ptr().cast_mut().cast(),
+        iov_len: payload.len(),
+    };
+
+    let fds_bytes = std::mem::size_of_val(fds) as u32;
+    let cmsg_space = if fds.is_empty() {
+        0usize
+    } else {
+        // SAFETY: `CMSG_SPACE` is a pure size calculation on `u32` byte lengths.
+        unsafe { libc::CMSG_SPACE(fds_bytes) as usize }
+    };
+    let word_count = cmsg_space.div_ceil(std::mem::size_of::<usize>());
+    let mut cmsg_buf = vec![0usize; word_count];
+
+    // SAFETY: zero-initializing `msghdr` handles platform-private padding fields on musl/macOS.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1 as _;
+
+    if !fds.is_empty() {
+        msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+        msg.msg_controllen = cmsg_space as _;
+        // SAFETY: `msg_control` is `usize`-aligned and sized to `CMSG_SPACE(fds_bytes)`.
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            if cmsg.is_null() {
+                return Err(io::Error::other("CMSG_FIRSTHDR returned null"));
+            }
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(fds_bytes) as _;
+            std::ptr::copy_nonoverlapping(
+                fds.as_ptr().cast::<u8>(),
+                libc::CMSG_DATA(cmsg),
+                fds_bytes as usize,
+            );
+        }
+    }
+
+    #[allow(unused_mut)]
+    let mut flags: libc::c_int = if nonblock { libc::MSG_DONTWAIT } else { 0 };
+    #[cfg(target_os = "linux")]
+    {
+        flags |= libc::MSG_NOSIGNAL;
+    }
+
+    // SAFETY: `fd` is open and `msg`/`iov`/`payload`/`cmsg_buf` remain live across `sendmsg`.
+    let rc = unsafe { libc::sendmsg(fd, &msg, flags) };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(rc as usize)
+    }
+}
+
+fn recvmsg_multi_once(
+    fd: RawFd,
+    buf: &mut [u8],
+    max_fds: usize,
+    nonblock: bool,
+) -> io::Result<(usize, Vec<OwnedFd>)> {
+    if buf.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "recv_with_fds requires a non-empty payload buffer",
+        ));
+    }
+    if max_fds > MAX_PASS_FDS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("max_fds {max_fds} exceeds MAX_PASS_FDS ({MAX_PASS_FDS})"),
+        ));
+    }
+
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    let fds_bytes = (max_fds * std::mem::size_of::<RawFd>()) as u32;
+    let cmsg_space = if max_fds == 0 {
+        0usize
+    } else {
+        // SAFETY: pure size calculation.
+        unsafe { libc::CMSG_SPACE(fds_bytes) as usize }
+    };
+    let word_count = cmsg_space.div_ceil(std::mem::size_of::<usize>());
+    let mut cmsg_buf = vec![0usize; word_count];
+
+    // SAFETY: zero-initializing `msghdr` handles platform-private padding fields on musl/macOS.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1 as _;
+    if cmsg_space > 0 {
+        msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+        msg.msg_controllen = cmsg_space as _;
+    }
+
+    #[allow(unused_mut)]
+    let mut flags: libc::c_int = if nonblock { libc::MSG_DONTWAIT } else { 0 };
+    #[cfg(target_os = "linux")]
+    {
+        flags |= libc::MSG_CMSG_CLOEXEC;
+    }
+
+    // SAFETY: `fd` is open and `msg`/`iov`/`buf`/`cmsg_buf` remain live across `recvmsg`.
+    let rc = unsafe { libc::recvmsg(fd, &mut msg, flags) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let n = rc as usize;
+
+    // Wrap every received FD in `OwnedFd` BEFORE checking `MSG_CTRUNC` so errors never leak FDs.
+    let mut owned_fds = Vec::new();
+    if cmsg_space > 0 && (msg.msg_controllen as usize) > 0 {
+        // SAFETY: walking kernel-populated control messages within `cmsg_buf`.
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                    let data_ptr = libc::CMSG_DATA(cmsg);
+                    let header_len = data_ptr.offset_from(cmsg.cast::<u8>()) as usize;
+                    let total_len = (*cmsg).cmsg_len as usize;
+                    if total_len >= header_len {
+                        let fd_count = (total_len - header_len) / std::mem::size_of::<RawFd>();
+                        for idx in 0..fd_count {
+                            let raw_fd = std::ptr::read_unaligned(
+                                data_ptr
+                                    .add(idx * std::mem::size_of::<RawFd>())
+                                    .cast::<RawFd>(),
+                            );
+                            if raw_fd >= 0 {
+                                #[cfg(not(target_os = "linux"))]
+                                {
+                                    let _ = libc::fcntl(raw_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                                }
+                                owned_fds.push(OwnedFd::from_raw_fd(raw_fd));
+                            }
+                        }
+                    }
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+        }
+    }
+
+    if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "SCM_RIGHTS control data truncated (MSG_CTRUNC)",
+        ));
+    }
+    Ok((n, owned_fds))
+}
+
+/// Sends `payload` together with `fds` (0..=16 FDs in ONE `SCM_RIGHTS` message)
+/// completely over an async [`tokio::net::UnixStream`].
+pub async fn send_with_fds_async(
+    sock: &UnixStream,
+    payload: &[u8],
+    fds: &[RawFd],
+) -> io::Result<usize> {
+    configure_nosigpipe_fd(sock.as_raw_fd())?;
+    if payload.is_empty() && fds.is_empty() {
+        return Ok(0);
+    }
+    let mut off = 0usize;
+    let mut attached = fds;
+    while off < payload.len() {
+        sock.writable().await?;
+        match sock.try_io(Interest::WRITABLE, || {
+            sendmsg_multi_once(sock.as_raw_fd(), &payload[off..], attached, true)
+        }) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "peer closed while sending SCM_RIGHTS payload",
+                ));
+            }
+            Ok(n) => {
+                off += n;
+                attached = &[];
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(off)
+}
+
+/// Sends a split `(ctrl_fd, data_fd)` pair together with `reply` bytes in ONE
+/// `SCM_RIGHTS` message (matching `local-sock/src/fd_pass.rs::recv_split_pair`).
+pub async fn send_split_pair_async(
+    sock: &UnixStream,
+    reply: &[u8],
+    ctrl_fd: RawFd,
+    data_fd: RawFd,
+) -> io::Result<usize> {
+    send_with_fds_async(sock, reply, &[ctrl_fd, data_fd]).await
+}
+
+/// Receives payload bytes and up to `max_fds` file descriptors from a blocking
+/// [`StdUnixStream`] in one `recvmsg(2)` call (matching `local-sock/src/fd_pass.rs`).
+pub fn recv_with_fds_blocking(
+    sock: &StdUnixStream,
+    buf: &mut [u8],
+    max_fds: usize,
+) -> io::Result<(usize, Vec<OwnedFd>)> {
+    loop {
+        match recvmsg_multi_once(sock.as_raw_fd(), buf, max_fds, false) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            other => return other,
+        }
+    }
+}
+
+/// Receives a split `(ctrl_fd, data_fd)` `UnixStream` pair together with reply
+/// bytes from `<bus_dir>/data.sock` (blocking, matching `local_sock::recv_split_pair`).
+pub fn recv_split_pair_blocking(
+    sock: &StdUnixStream,
+    reply_buf: &mut [u8],
+) -> io::Result<(usize, StdUnixStream, StdUnixStream)> {
+    let (n, mut fds) = recv_with_fds_blocking(sock, reply_buf, 2)?;
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "peer closed before delivering split (ctrl_fd, data_fd) pair",
+        ));
+    }
+    if fds.len() != 2 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "expected exactly 2 fds (ctrl_fd, data_fd), received {}",
+                fds.len()
+            ),
+        ));
+    }
+    let data_fd = fds.pop().expect("len checked == 2");
+    let ctrl_fd = fds.pop().expect("len checked == 2");
+    Ok((
+        n,
+        StdUnixStream::from(ctrl_fd),
+        StdUnixStream::from(data_fd),
+    ))
+}
+
+/// Receives a single `SCM_RIGHTS` `UnixStream` together with reply/notice bytes
+/// (blocking, used by `reliable_stream` `data.sock` listeners).
+pub fn recv_one_fd_blocking(
+    sock: &StdUnixStream,
+    buf: &mut [u8],
+) -> io::Result<(usize, StdUnixStream)> {
+    let (n, mut fds) = recv_with_fds_blocking(sock, buf, 1)?;
+    if n == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "peer closed before delivering SCM_RIGHTS fd",
+        ));
+    }
+    if fds.len() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("expected exactly 1 fd, received {}", fds.len()),
+        ));
+    }
+    let fd = fds.pop().expect("len checked == 1");
+    Ok((n, StdUnixStream::from(fd)))
+}
+
+// ---------------------------------------------------------------------------
 // Socket binding with 0600 mode, parent 0700 + owner UID check, (dev, ino) guard
 // ---------------------------------------------------------------------------
 
-struct DpSocketGuard {
+pub(crate) struct PrivateSocketGuard {
     path: PathBuf,
     dev: u64,
     ino: u64,
 }
 
-impl Drop for DpSocketGuard {
+impl Drop for PrivateSocketGuard {
     fn drop(&mut self) {
         if std::fs::symlink_metadata(&self.path)
             .is_ok_and(|m| m.file_type().is_socket() && m.dev() == self.dev && m.ino() == self.ino)
@@ -640,7 +971,10 @@ impl Drop for DpSocketGuard {
 
 static TMP_DP_SOCK_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn bind_dp_socket(path: &Path) -> anyhow::Result<(UnixListener, DpSocketGuard)> {
+pub(crate) fn bind_private_unix_socket(
+    path: &Path,
+    label: &str,
+) -> anyhow::Result<(UnixListener, PrivateSocketGuard)> {
     check_socket_path_len(path)?;
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
@@ -655,7 +989,7 @@ fn bind_dp_socket(path: &Path) -> anyhow::Result<(UnixListener, DpSocketGuard)> 
     let my_uid = unsafe { libc::getuid() };
     if dir_meta.uid() != my_uid {
         anyhow::bail!(
-            "refusing to serve dp.sock in {}: directory uid {} != current uid {my_uid}",
+            "refusing to serve {label} in {}: directory uid {} != current uid {my_uid}",
             dir.display(),
             dir_meta.uid()
         );
@@ -663,7 +997,7 @@ fn bind_dp_socket(path: &Path) -> anyhow::Result<(UnixListener, DpSocketGuard)> 
     let dir_mode = dir_meta.permissions().mode() & 0o777;
     if (dir_mode & 0o077) != 0 {
         anyhow::bail!(
-            "refusing to serve dp.sock in {}: mode {dir_mode:o} is reachable by group/others (expected 0700)",
+            "refusing to serve {label} in {}: mode {dir_mode:o} is reachable by group/others (expected 0700)",
             dir.display()
         );
     }
@@ -685,7 +1019,7 @@ fn bind_dp_socket(path: &Path) -> anyhow::Result<(UnixListener, DpSocketGuard)> 
 
     let seq = TMP_DP_SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
-    let candidate = dir.join(format!(".dp.sock.{pid}.{seq}"));
+    let candidate = dir.join(format!(".{label}.{pid}.{seq}"));
     let tmp_path = if check_socket_path_len(&candidate).is_ok() {
         candidate
     } else {
@@ -698,7 +1032,7 @@ fn bind_dp_socket(path: &Path) -> anyhow::Result<(UnixListener, DpSocketGuard)> 
         .map_err(|e| anyhow::anyhow!("binding {}: {e}", tmp_path.display()))?;
     std_listener.set_nonblocking(true)?;
     let meta = std::fs::symlink_metadata(&tmp_path)?;
-    let mut guard = DpSocketGuard {
+    let mut guard = PrivateSocketGuard {
         path: tmp_path.clone(),
         dev: meta.dev(),
         ino: meta.ino(),
@@ -721,17 +1055,18 @@ pub struct DpIpcServer {
     path: PathBuf,
     shutdown_tx: watch::Sender<bool>,
     task: Option<tokio::task::JoinHandle<()>>,
-    _guard: DpSocketGuard,
+    _guard: PrivateSocketGuard,
 }
 
 impl DpIpcServer {
     /// Binds `<bus_dir>/dp.sock` (mode `0600`, `0700` dir) and starts serving
     /// local IPC requests against `endpoint`.
     pub fn bind(sock_path: &Path, endpoint: DpEndpoint) -> anyhow::Result<Self> {
-        let (listener, guard) = bind_dp_socket(sock_path)?;
+        let (listener, guard) = bind_private_unix_socket(sock_path, DP_SOCKET_FILE)?;
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let resolver_gen = Arc::new(AtomicU64::new(0));
         let nudge_gen = Arc::new(AtomicU64::new(0));
+        let audit_gen = Arc::new(AtomicU64::new(0));
 
         let task = tokio::spawn(async move {
             loop {
@@ -758,8 +1093,9 @@ impl DpIpcServer {
                 let shut = shutdown_rx.clone();
                 let r_gen = Arc::clone(&resolver_gen);
                 let n_gen = Arc::clone(&nudge_gen);
+                let a_gen = Arc::clone(&audit_gen);
                 tokio::spawn(async move {
-                    handle_ipc_connection(sock, ep, shut, r_gen, n_gen).await;
+                    handle_ipc_connection(sock, ep, shut, r_gen, n_gen, a_gen).await;
                 });
             }
         });
@@ -796,6 +1132,7 @@ async fn handle_ipc_connection(
     shutdown_rx: watch::Receiver<bool>,
     resolver_gen: Arc<AtomicU64>,
     nudge_gen: Arc<AtomicU64>,
+    audit_gen: Arc<AtomicU64>,
 ) {
     let (raw, fd) = match recv_fd_frame_async(&sock).await {
         Ok(pair) => pair,
@@ -924,6 +1261,9 @@ async fn handle_ipc_connection(
         }
         DpIpcReq::RegisterNudgeHandler => {
             run_ipc_nudge_handler_channel(sock, endpoint, shutdown_rx, nudge_gen).await;
+        }
+        DpIpcReq::RegisterAuditHandler => {
+            run_ipc_audit_handler_channel(sock, endpoint, shutdown_rx, audit_gen).await;
         }
     }
 }
@@ -1264,6 +1604,82 @@ async fn run_ipc_nudge_handler_channel(
     writer.abort();
 }
 
+struct IpcChannelAuditSink {
+    tx: mpsc::UnboundedSender<DpIpcAuditEvent>,
+}
+
+impl ChannelAuditSink for IpcChannelAuditSink {
+    fn on_channel_open(&self, verified_caller: &str, capability: &str, mode: DataChannelMode) {
+        let _ = self.tx.send(DpIpcAuditEvent::ChannelOpen {
+            verified_caller: verified_caller.to_string(),
+            capability: capability.to_string(),
+            mode: mode.as_str().to_string(),
+        });
+    }
+
+    fn on_channel_close(
+        &self,
+        verified_caller: &str,
+        capability: &str,
+        mode: DataChannelMode,
+        reason: &str,
+        duration: Duration,
+    ) {
+        let _ = self.tx.send(DpIpcAuditEvent::ChannelClose {
+            verified_caller: verified_caller.to_string(),
+            capability: capability.to_string(),
+            mode: mode.as_str().to_string(),
+            reason: reason.to_string(),
+            duration_ms: duration.as_millis() as u64,
+        });
+    }
+}
+
+async fn run_ipc_audit_handler_channel(
+    sock: UnixStream,
+    endpoint: DpEndpoint,
+    mut shutdown_rx: watch::Receiver<bool>,
+    audit_gen: Arc<AtomicU64>,
+) {
+    let (tx, mut rx) = mpsc::unbounded_channel::<DpIpcAuditEvent>();
+    let sink = Arc::new(IpcChannelAuditSink { tx });
+    let my_gen = audit_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    endpoint.set_channel_audit_sink(Some(sink));
+
+    // Install audit sink BEFORE replying `Ack` so callers have a strict
+    // happens-before guarantee once `connect_audit_handler` returns.
+    if send_ipc_resp(&sock, &DpIpcResp::Ack).await.is_err() {
+        if audit_gen.load(Ordering::SeqCst) == my_gen {
+            endpoint.set_channel_audit_sink(None);
+        }
+        return;
+    }
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        let ev = tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => break,
+            m = rx.recv() => match m {
+                Some(ev) => ev,
+                None => break,
+            }
+        };
+        let Ok(bytes) = serde_json::to_vec(&ev) else {
+            continue;
+        };
+        if send_fd_frame_async(&sock, &bytes, None).await.is_err() {
+            break;
+        }
+    }
+
+    if audit_gen.load(Ordering::SeqCst) == my_gen {
+        endpoint.set_channel_audit_sink(None);
+    }
+}
+
 fn dup_tokio_unix(sock: &UnixStream) -> io::Result<UnixStream> {
     // SAFETY: duplicating an owned open fd with CLOEXEC.
     let dup_fd = unsafe { libc::fcntl(sock.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
@@ -1278,6 +1694,10 @@ fn dup_tokio_unix(sock: &UnixStream) -> io::Result<UnixStream> {
 // ---------------------------------------------------------------------------
 // Blocking (Tokio-free) client helpers for `agent bus run` (`DpIpcClient`)
 // ---------------------------------------------------------------------------
+
+/// Callback invoked on `agent bus run` when `agent-busd` reports a metadata-only
+/// `data.sock` channel open/close audit event (for `command_log`).
+pub type DpAuditHandlerFn = Arc<dyn Fn(DpIpcAuditEvent) + Send + Sync>;
 
 /// Callback invoked on a hub `agent bus run` when `agent-busd` requests a
 /// one-shot `OP_DP_NUDGE` RPC (`leaf_host`, hub bound `dp_port`).
@@ -1566,6 +1986,49 @@ impl DpIpcClient {
                         let _ = send_fd_frame_blocking(&guard, &bytes, None);
                     }
                 });
+        }
+        Ok(())
+    }
+
+    /// Connects to `sock_path` and completes the `RegisterAuditHandler`
+    /// handshake. When this returns `Ok`, `agent-busd` has already installed
+    /// this connection as its active metadata-only [`ChannelAuditSink`].
+    pub fn connect_audit_handler(sock_path: &Path) -> anyhow::Result<StdUnixStream> {
+        let sock = StdUnixStream::connect(sock_path)
+            .map_err(|e| anyhow::anyhow!("connecting to {}: {e}", sock_path.display()))?;
+        let reg_bytes = serde_json::to_vec(&DpIpcReq::RegisterAuditHandler)?;
+        send_fd_frame_blocking(&sock, &reg_bytes, None)?;
+        let (ack_bytes, _) = recv_fd_frame_blocking(&sock)?;
+        match serde_json::from_slice::<DpIpcResp>(&ack_bytes)? {
+            DpIpcResp::Ack => Ok(sock),
+            DpIpcResp::Error { message } => {
+                anyhow::bail!("register audit handler refused: {message}")
+            }
+            other => anyhow::bail!("unexpected register audit handler reply: {other:?}"),
+        }
+    }
+
+    /// Runs the blocking metadata-only audit event receiver loop on a socket
+    /// returned by [`Self::connect_audit_handler`] until `stop` is set or `sock` closes.
+    pub fn run_audit_handler_loop_with_wake(
+        sock: StdUnixStream,
+        handler: DpAuditHandlerFn,
+        stop: Arc<AtomicBool>,
+        stop_wake_rd: RawFd,
+    ) -> anyhow::Result<()> {
+        while !stop.load(Ordering::SeqCst) {
+            if !wait_readable_or_stop(sock.as_raw_fd(), stop_wake_rd, &stop) {
+                break;
+            }
+            let (raw, _) = match recv_fd_frame_blocking(&sock) {
+                Ok(pair) => pair,
+                Err(_) => break,
+            };
+            let ev: DpIpcAuditEvent = match serde_json::from_slice(&raw) {
+                Ok(e) => e,
+                Err(_) => break,
+            };
+            handler(ev);
         }
         Ok(())
     }

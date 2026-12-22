@@ -386,6 +386,7 @@ fn outbox_transport_failure_leaves_pending_and_control_kick_wakes_drain() {
             bus_dir: bus.leaf_bus_dir.clone(),
             default_termd_namespace: "agents".into(),
             stream_socket: String::new(),
+            data_socket: None,
             nc: bus.leaf_conn.clone(),
             rpc: leaf_rpc,
             host_ver,

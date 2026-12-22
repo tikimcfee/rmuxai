@@ -64,9 +64,21 @@ pub const EDGE_DATAGRAM_RECEIVE_BUFFER: usize = 128 * 1024;
 pub const DEFAULT_DATAGRAM_SEND_BUFFER: usize = 24 * 1024;
 
 /// Internal stream priority constants (`J10`; higher values drain first).
+pub const PRIO_CONTROL: i32 = 20;
 pub const PRIO_INTERACTIVE: i32 = 10;
+pub const PRIO_MEDIA_STATE: i32 = 5;
 pub const PRIO_TRANSCRIPT: i32 = 5;
 pub const PRIO_BACKGROUND: i32 = -10;
+
+/// Hard data-channel caps (`PLAN.md §4.4B`, Phase 2a/3).
+pub const MAX_CHANNELS_PER_HOST: usize = 64;
+pub const MAX_CHANNELS_PER_CALLER: usize = 16;
+pub const MAX_ADHOC_PER_CALLER: usize = 8;
+
+/// Default safety rate cap (`16 Mbps`) for `adhoc/*` datagram channels that do
+/// not specify `max_bandwidth_bps` explicitly, preventing uncapped datagrams
+/// from starving `+20` control / `+10` terminal streams (`I8`).
+pub const DEFAULT_ADHOC_DATAGRAM_MAX_BPS: u64 = 16_000_000;
 
 /// Maps a stream service name to its internal QUIC send priority.
 pub fn priority_for_service(service: &str) -> i32 {
@@ -78,6 +90,30 @@ pub fn priority_for_service(service: &str) -> i32 {
         PRIO_TRANSCRIPT
     } else {
         PRIO_BACKGROUND
+    }
+}
+
+/// Maps a data-channel capability to its internal QUIC bi-stream send priority:
+/// - `paired_control` bi-stream: `PRIO_CONTROL` (`+20`).
+/// - `stage.*`: `PRIO_MEDIA_STATE` (`+5`).
+/// - `adhoc/*`, `index.sync/*`, and default: `PRIO_BACKGROUND` (`-10`).
+pub fn priority_for_capability(capability: &str, paired_control: bool) -> i32 {
+    if paired_control {
+        PRIO_CONTROL
+    } else if capability.starts_with("stage.") {
+        PRIO_MEDIA_STATE
+    } else {
+        PRIO_BACKGROUND
+    }
+}
+
+/// Maps a data-channel capability to its `latest_wins` uni-stream send priority
+/// (`+5` for `stage.*` and default media/state streams; `-10` for `adhoc/*` / `index.sync/*`).
+pub fn priority_for_uni_stream(capability: &str) -> i32 {
+    if capability.starts_with("adhoc/") || capability.starts_with("index.sync/") {
+        PRIO_BACKGROUND
+    } else {
+        PRIO_MEDIA_STATE
     }
 }
 
@@ -127,6 +163,12 @@ pub struct DpConfig {
     pub max_streams_per_host: usize,
     /// Target-side hard cap on concurrent incoming streams per verified caller.
     pub max_streams_per_caller: usize,
+    /// Target-side hard cap on total concurrent `data.sock` channels.
+    pub max_channels_per_host: usize,
+    /// Target-side hard cap on concurrent `data.sock` channels per verified caller.
+    pub max_channels_per_caller: usize,
+    /// Target-side hard cap on concurrent `adhoc/*` channels per verified caller.
+    pub max_adhoc_per_caller: usize,
 }
 
 impl Default for DpConfig {
@@ -152,6 +194,9 @@ impl Default for DpConfig {
             max_concurrent_uni_streams: 64,
             max_streams_per_host: MAX_STREAMS_PER_HOST,
             max_streams_per_caller: MAX_STREAMS_PER_CALLER,
+            max_channels_per_host: MAX_CHANNELS_PER_HOST,
+            max_channels_per_caller: MAX_CHANNELS_PER_CALLER,
+            max_adhoc_per_caller: MAX_ADHOC_PER_CALLER,
         }
     }
 }

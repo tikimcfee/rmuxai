@@ -28,19 +28,27 @@ use quinn::VarInt;
 use serde::{Deserialize, Serialize};
 use tokio::io::Interest;
 use tokio::net::UnixStream;
-use tokio::sync::{Notify, oneshot, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::contract::{
-    PROBE_REASON_NETWORK, PROBE_REASON_WAKE, STREAM_ERR_BAD_REQUEST, STREAM_ERR_REFUSED,
+    PROBE_REASON_NETWORK, PROBE_REASON_WAKE, STREAM_ERR_BAD_REQUEST, STREAM_ERR_HOST_OFFLINE,
+    STREAM_ERR_NO_HOST, STREAM_ERR_NOT_FOUND, STREAM_ERR_REFUSED, STREAM_ERR_TIMEOUT,
     STREAM_ERR_TOO_MANY, StreamOpenReply,
+};
+use crate::dp::channel::{
+    ChannelAuditSink, ChannelInboundEvent, ChannelMux, ListenerAcceptNotice, ListenerRegistry,
+    ListenerSpec, SplitChannelPumpParams, run_split_channel_data_fd_pump, usable_datagram_payload,
 };
 use crate::dp::close::{
     BridgeExitReason, BridgeOutcome, BridgeRole, ERR_BRIDGE_ERROR, ERR_CLIENT_CLOSED,
     ERR_CONN_IDLE, ERR_PREAMBLE_REJECTED, ERR_SHUTDOWN, bridge_stream,
 };
-use crate::dp::config::{DpConfig, priority_for_service};
+use crate::dp::config::{DpConfig, priority_for_capability, priority_for_service};
+use crate::dp::ipc::{send_split_pair_async, send_with_fds_async};
 use crate::dp::preamble::{
-    PreambleError, read_open_reply, read_open_req, write_open_reply, write_open_req,
+    DataChannelMode, DpChannelOpenReply, DpChannelOpenReq, DpInboundOpenReq, PreambleError,
+    is_adhoc_capability, read_channel_open_reply, read_inbound_open_req, read_open_reply,
+    write_channel_open_reply, write_channel_open_req, write_open_reply, write_open_req,
 };
 use crate::dp::tls::{PeerTrustTable, sni_for_host, verified_peer_host};
 use crate::identity::Identity;
@@ -187,6 +195,7 @@ struct PeerConn {
     host: String,
     host_key: String,
     conn: quinn::Connection,
+    channels: Arc<ChannelMux>,
     counters: Mutex<PeerConnCounters>,
     endpoint: Arc<DpEndpointInner>,
 }
@@ -195,6 +204,7 @@ impl PeerConn {
     fn new(
         host: String,
         conn: quinn::Connection,
+        is_server_side: bool,
         pending_opens: usize,
         awaiting_first_stream: bool,
         endpoint: Arc<DpEndpointInner>,
@@ -204,6 +214,7 @@ impl PeerConn {
             host,
             host_key,
             conn,
+            channels: ChannelMux::new(is_server_side),
             counters: Mutex::new(PeerConnCounters {
                 pending_opens,
                 active_streams: 0,
@@ -363,6 +374,53 @@ impl StreamAccounting {
     }
 }
 
+struct ChannelAccounting {
+    active_total: usize,
+    by_caller: HashMap<String, usize>,
+    adhoc_by_caller: HashMap<String, usize>,
+}
+
+impl ChannelAccounting {
+    fn new() -> Self {
+        Self {
+            active_total: 0,
+            by_caller: HashMap::new(),
+            adhoc_by_caller: HashMap::new(),
+        }
+    }
+}
+
+struct ChannelSlotGuard {
+    endpoint: Arc<DpEndpointInner>,
+    caller_key: String,
+    is_adhoc: bool,
+}
+
+impl Drop for ChannelSlotGuard {
+    fn drop(&mut self) {
+        let mut acc = self
+            .endpoint
+            .channel_accounting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        acc.active_total = acc.active_total.saturating_sub(1);
+        if let Some(c) = acc.by_caller.get_mut(&self.caller_key) {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                acc.by_caller.remove(&self.caller_key);
+            }
+        }
+        if self.is_adhoc
+            && let Some(c) = acc.adhoc_by_caller.get_mut(&self.caller_key)
+        {
+            *c = c.saturating_sub(1);
+            if *c == 0 {
+                acc.adhoc_by_caller.remove(&self.caller_key);
+            }
+        }
+    }
+}
+
 type InboundWaiter = oneshot::Sender<(Arc<PeerConn>, PendingOpenGuard)>;
 
 struct DpEndpointInner {
@@ -372,11 +430,15 @@ struct DpEndpointInner {
     endpoint: quinn::Endpoint,
     listen_addr: Option<SocketAddr>,
     peers: Mutex<HashMap<String, Arc<PeerConn>>>,
+    peer_addrs: RwLock<HashMap<String, String>>,
     inbound_waiters: Mutex<HashMap<String, Vec<InboundWaiter>>>,
     udp_failed: RwLock<HashMap<String, String>>,
     resolver: RwLock<Option<Arc<dyn TargetResolver>>>,
     nudge: RwLock<Option<Arc<dyn NudgeSender>>>,
+    channel_audit: RwLock<Option<Arc<dyn ChannelAuditSink>>>,
+    listeners: Arc<ListenerRegistry>,
     accounting: Mutex<StreamAccounting>,
+    channel_accounting: Mutex<ChannelAccounting>,
     streams_opened_total: AtomicU64,
     fallback_zenoh_total: AtomicU64,
     shutdown_tx: watch::Sender<bool>,
@@ -384,6 +446,87 @@ struct DpEndpointInner {
 }
 
 impl DpEndpointInner {
+    fn try_acquire_channel_slot(
+        self: &Arc<Self>,
+        verified_caller: &str,
+        capability: &str,
+    ) -> Result<ChannelSlotGuard, (String, String)> {
+        let caller_key = verified_caller.to_ascii_lowercase();
+        let is_adhoc = is_adhoc_capability(capability);
+        let mut acc = self
+            .channel_accounting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if acc.active_total >= self.config.max_channels_per_host {
+            return Err((
+                STREAM_ERR_TOO_MANY.to_string(),
+                format!(
+                    "data plane channel limit ({}) reached on {}",
+                    self.config.max_channels_per_host, self.own_host
+                ),
+            ));
+        }
+        let caller_cur = acc.by_caller.get(&caller_key).copied().unwrap_or(0);
+        if caller_cur >= self.config.max_channels_per_caller {
+            return Err((
+                STREAM_ERR_TOO_MANY.to_string(),
+                format!(
+                    "data plane per-caller channel limit ({}) reached for {verified_caller}",
+                    self.config.max_channels_per_caller
+                ),
+            ));
+        }
+        if is_adhoc {
+            let adhoc_cur = acc.adhoc_by_caller.get(&caller_key).copied().unwrap_or(0);
+            if adhoc_cur >= self.config.max_adhoc_per_caller {
+                return Err((
+                    STREAM_ERR_TOO_MANY.to_string(),
+                    format!(
+                        "data plane per-caller adhoc channel limit ({}) reached for {verified_caller}",
+                        self.config.max_adhoc_per_caller
+                    ),
+                ));
+            }
+            *acc.adhoc_by_caller.entry(caller_key.clone()).or_insert(0) += 1;
+        }
+        acc.active_total += 1;
+        *acc.by_caller.entry(caller_key.clone()).or_insert(0) += 1;
+        drop(acc);
+        Ok(ChannelSlotGuard {
+            endpoint: Arc::clone(self),
+            caller_key,
+            is_adhoc,
+        })
+    }
+
+    fn audit_channel_open(&self, caller: &str, capability: &str, mode: DataChannelMode) {
+        if let Some(sink) = self
+            .channel_audit
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            sink.on_channel_open(caller, capability, mode);
+        }
+    }
+
+    fn audit_channel_close(
+        &self,
+        caller: &str,
+        capability: &str,
+        mode: DataChannelMode,
+        reason: &str,
+        duration: Duration,
+    ) {
+        if let Some(sink) = self
+            .channel_audit
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            sink.on_channel_close(caller, capability, mode, reason, duration);
+        }
+    }
     fn record_stream_started(&self, inbound: bool, peer_host: &str) {
         self.streams_opened_total.fetch_add(1, Ordering::Relaxed);
         let mut acc = self.accounting.lock().unwrap_or_else(|e| e.into_inner());
@@ -533,11 +676,15 @@ impl DpEndpoint {
             endpoint,
             listen_addr: listening.then_some(bound_addr),
             peers: Mutex::new(HashMap::new()),
+            peer_addrs: RwLock::new(HashMap::new()),
             inbound_waiters: Mutex::new(HashMap::new()),
             udp_failed: RwLock::new(HashMap::new()),
             resolver: RwLock::new(None),
             nudge: RwLock::new(None),
+            channel_audit: RwLock::new(None),
+            listeners: ListenerRegistry::new(),
             accounting: Mutex::new(StreamAccounting::new()),
+            channel_accounting: Mutex::new(ChannelAccounting::new()),
             streams_opened_total: AtomicU64::new(0),
             fallback_zenoh_total: AtomicU64::new(0),
             shutdown_tx,
@@ -561,9 +708,34 @@ impl DpEndpoint {
         &self.inner.trust
     }
 
+    /// Returns this host's own canonical name.
+    pub fn own_host(&self) -> &str {
+        &self.inner.own_host
+    }
+
     /// Returns this endpoint's configuration.
     pub fn config(&self) -> &DpConfig {
         &self.inner.config
+    }
+
+    /// Registers a peer's Data Plane `host:port` dial address (used on leaves
+    /// dialing their hub from `<bus_dir>/data.sock`, or in tests).
+    pub fn set_peer_addr(&self, host: &str, addr: impl Into<String>) {
+        self.inner
+            .peer_addrs
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(host.to_ascii_lowercase(), addr.into());
+    }
+
+    /// Looks up the configured Data Plane `host:port` dial address for `host`.
+    pub fn peer_addr_for(&self, host: &str) -> Option<String> {
+        self.inner
+            .peer_addrs
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&host.to_ascii_lowercase())
+            .cloned()
     }
 
     /// Installs or clears the inbound stream [`TargetResolver`].
@@ -578,6 +750,49 @@ impl DpEndpoint {
     /// Installs or clears the hub->leaf [`NudgeSender`] hook (`I6`).
     pub fn set_nudge_sender(&self, nudge: Option<Arc<dyn NudgeSender>>) {
         *self.inner.nudge.write().unwrap_or_else(|e| e.into_inner()) = nudge;
+    }
+
+    /// Installs or clears the metadata-only `data.sock` channel audit sink (`command_log`).
+    pub fn set_channel_audit_sink(&self, sink: Option<Arc<dyn ChannelAuditSink>>) {
+        *self
+            .inner
+            .channel_audit
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = sink;
+    }
+
+    /// Returns the ephemeral FD-bound `data.sock` capability listener registry.
+    pub fn listeners(&self) -> &Arc<ListenerRegistry> {
+        &self.inner.listeners
+    }
+
+    /// Registers an ephemeral FD-bound listener on `data.sock` (ZERO `ttl_s` timers, `J9`).
+    ///
+    /// On failure before ack, writes the JSON error reply to `listener_sock` before dropping it.
+    pub async fn register_listener(
+        &self,
+        spec: ListenerSpec,
+        listener_sock: UnixStream,
+    ) -> Result<(), (&'static str, String)> {
+        let shutdown_rx = self.inner.shutdown_tx.subscribe();
+        // Check duplicate/error cleanly so we can reply on `listener_sock` before dropping.
+        if let Some(existing) = self.inner.listeners.lookup_live(&spec.capability) {
+            let _ = existing;
+            let msg = format!(
+                "capability {} already has an active listener",
+                spec.capability
+            );
+            let reply = DpChannelOpenReply::err(STREAM_ERR_REFUSED, &msg);
+            if let Ok(mut bytes) = serde_json::to_vec(&reply) {
+                bytes.push(b'\n');
+                let _ = send_with_fds_async(&listener_sock, &bytes, &[]).await;
+            }
+            return Err((STREAM_ERR_REFUSED, msg));
+        }
+        self.inner
+            .listeners
+            .register(spec, listener_sock, shutdown_rx)
+            .await
     }
 
     /// Returns whether `host` is currently marked UDP-failed (along with the
@@ -713,9 +928,9 @@ impl DpEndpoint {
         .await?;
 
         self.inner.clear_udp_failure(&canon);
-        let peer = PeerConn::new(canon, conn, 0, true, Arc::clone(&self.inner));
+        let peer = PeerConn::new(canon, conn, false, 0, true, Arc::clone(&self.inner));
         install_peer_conn(&self.inner, Arc::clone(&peer));
-        spawn_peer_stream_acceptor(peer);
+        spawn_peer_loops(peer);
         Ok(())
     }
 
@@ -859,6 +1074,283 @@ impl DpEndpoint {
         DpDialOutcome::Connected
     }
 
+    /// Opens a Phase 2a/3a/3b `data.sock` channel to `host` and wires either:
+    /// - an in-place upgraded `reliable_stream` directly on `caller_sock`
+    ///   (zero `SCM_RIGHTS` needed on caller side, matching `dial_data_socket`), OR
+    /// - a split `(ctrl_fd, data_fd)` pair delivered in ONE `SCM_RIGHTS` message
+    ///   (matching `dial_data_socket_split` + `local-sock::recv_split_pair`) with
+    ///   `0x01..=0x05` framing, `I8`/`I9` datagrams, `latest_wins` uni-streams,
+    ///   `I10` `1+1` outbox, and `M5` piggybacked `PATH_TELEMETRY`.
+    ///
+    /// On error before replying to the caller, returns `Err((code, message, Some(caller_sock)))`
+    /// so `data.sock` can write the JSON error line cleanly.
+    pub async fn open_data_channel_and_bridge(
+        &self,
+        host: &str,
+        req: DpChannelOpenReq,
+        caller_sock: UnixStream,
+        initial_caller_bytes: Vec<u8>,
+    ) -> Result<(), (String, String, Option<UnixStream>)> {
+        let Some(canon) = self.inner.trust.canonical_host(host) else {
+            return Err((
+                STREAM_ERR_NO_HOST.to_string(),
+                format!("unknown or untrusted peer {host}"),
+                Some(caller_sock),
+            ));
+        };
+
+        let peer_addr = if self.inner.config.is_hub {
+            None
+        } else {
+            self.peer_addr_for(&canon)
+        };
+        let host_key = canon.to_ascii_lowercase();
+        let uses_split = req.uses_split_fds();
+        let prio = priority_for_capability(&req.capability, uses_split);
+
+        let mut last_err: Option<(String, String)> = None;
+        let mut opened_opt: Option<OpenedPeerChannel> = None;
+
+        for attempt in 0..2 {
+            let (peer, pending_guard) = match self
+                .acquire_or_connect(&canon, &host_key, peer_addr.as_deref())
+                .await
+            {
+                Ok(pair) => pair,
+                Err(reason) => {
+                    let code = if reason.contains("timed out") {
+                        STREAM_ERR_TIMEOUT
+                    } else {
+                        STREAM_ERR_HOST_OFFLINE
+                    };
+                    return Err((code.to_string(), reason, Some(caller_sock)));
+                }
+            };
+
+            let pending_ch = peer.channels.begin_pending_open();
+            match open_channel_on_peer(&peer, pending_guard, &req, prio).await {
+                Ok(opened) => {
+                    self.inner.clear_udp_failure(&canon);
+                    opened_opt = Some(OpenedPeerChannel {
+                        peer,
+                        send: opened.send,
+                        recv: opened.recv,
+                        reply: opened.reply,
+                        leftover: opened.leftover,
+                        active_guard: opened.active_guard,
+                        pending_ch,
+                    });
+                    break;
+                }
+                Err(OpenChannelOnPeerErr::ConnectionLost(msg)) if attempt == 0 => {
+                    drop(pending_ch);
+                    self.inner.evict_peer_conn(&host_key, peer.conn.stable_id());
+                    last_err = Some((STREAM_ERR_HOST_OFFLINE.to_string(), msg));
+                    continue;
+                }
+                Err(OpenChannelOnPeerErr::ConnectionLost(msg)) => {
+                    drop(pending_ch);
+                    last_err = Some((STREAM_ERR_HOST_OFFLINE.to_string(), msg));
+                    break;
+                }
+                Err(OpenChannelOnPeerErr::RemoteRejected(reply)) => {
+                    drop(pending_ch);
+                    return Err((reply.code, reply.message, Some(caller_sock)));
+                }
+                Err(OpenChannelOnPeerErr::Protocol(msg)) => {
+                    drop(pending_ch);
+                    let code = if msg.contains("timed out") {
+                        STREAM_ERR_TIMEOUT
+                    } else {
+                        STREAM_ERR_BAD_REQUEST
+                    };
+                    return Err((code.to_string(), msg, Some(caller_sock)));
+                }
+            }
+        }
+
+        let Some(OpenedPeerChannel {
+            peer,
+            mut send,
+            mut recv,
+            mut reply,
+            leftover,
+            active_guard,
+            pending_ch,
+        }) = opened_opt
+        else {
+            let (code, msg) = last_err.unwrap_or_else(|| {
+                (
+                    STREAM_ERR_HOST_OFFLINE.to_string(),
+                    format!("could not connect to {canon}"),
+                )
+            });
+            return Err((code, msg, Some(caller_sock)));
+        };
+
+        // Ensure `max_datagram_payload` reflects the smaller of peer and local path MTU.
+        let local_dgram_cap = usable_datagram_payload(&peer.conn);
+        if reply.max_datagram_payload == 0 || local_dgram_cap < reply.max_datagram_payload {
+            reply.max_datagram_payload = local_dgram_cap;
+        }
+        reply.mode = Some(req.mode);
+        reply.paired_control = uses_split;
+
+        let mut reply_line = match serde_json::to_vec(&reply) {
+            Ok(b) => b,
+            Err(e) => {
+                let _ = send.reset(VarInt::from_u32(ERR_BRIDGE_ERROR));
+                let _ = recv.stop(VarInt::from_u32(ERR_BRIDGE_ERROR));
+                drop(pending_ch);
+                drop(active_guard);
+                return Err((
+                    STREAM_ERR_BAD_REQUEST.to_string(),
+                    format!("encoding channel reply: {e}"),
+                    Some(caller_sock),
+                ));
+            }
+        };
+        reply_line.push(b'\n');
+
+        if !uses_split {
+            // Plain `reliable_stream` (`paired_control = false`): in-place upgrade on `caller_sock`!
+            drop(pending_ch);
+            if send_with_fds_async(&caller_sock, &reply_line, &[])
+                .await
+                .is_err()
+            {
+                let _ = send.reset(VarInt::from_u32(ERR_CLIENT_CLOSED));
+                let _ = recv.stop(VarInt::from_u32(ERR_CLIENT_CLOSED));
+                drop(active_guard);
+                return Ok(());
+            }
+            let cancel = self.inner.shutdown_tx.subscribe();
+            tokio::spawn(async move {
+                let _guard = active_guard;
+                let _outcome: BridgeOutcome = bridge_stream(
+                    BridgeRole::Caller,
+                    caller_sock,
+                    send,
+                    recv,
+                    initial_caller_bytes,
+                    leftover,
+                    Some(cancel),
+                )
+                .await;
+            });
+            return Ok(());
+        }
+
+        // Split `(ctrl_fd, data_fd)` handoff (`paired_control = true` / `datagram` / `latest_wins`).
+        let (ctrl_busd, ctrl_app) = match make_busd_app_pair() {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = send.reset(VarInt::from_u32(ERR_BRIDGE_ERROR));
+                let _ = recv.stop(VarInt::from_u32(ERR_BRIDGE_ERROR));
+                drop(pending_ch);
+                drop(active_guard);
+                return Err((
+                    STREAM_ERR_REFUSED.to_string(),
+                    format!("creating ctrl_fd socketpair: {e}"),
+                    Some(caller_sock),
+                ));
+            }
+        };
+        let (data_busd, data_app) = match make_busd_app_pair() {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = send.reset(VarInt::from_u32(ERR_BRIDGE_ERROR));
+                let _ = recv.stop(VarInt::from_u32(ERR_BRIDGE_ERROR));
+                drop(pending_ch);
+                drop(active_guard);
+                return Err((
+                    STREAM_ERR_REFUSED.to_string(),
+                    format!("creating data_fd socketpair: {e}"),
+                    Some(caller_sock),
+                ));
+            }
+        };
+
+        let channel_id = reply.channel_id;
+        let (inbound_tx, inbound_rx) = mpsc::channel::<ChannelInboundEvent>(64);
+        if !peer.channels.register(channel_id, inbound_tx) {
+            let _ = send.reset(VarInt::from_u32(ERR_BRIDGE_ERROR));
+            let _ = recv.stop(VarInt::from_u32(ERR_BRIDGE_ERROR));
+            drop(pending_ch);
+            drop(active_guard);
+            return Err((
+                STREAM_ERR_TOO_MANY.to_string(),
+                format!("duplicate or invalid channel_id {channel_id}"),
+                Some(caller_sock),
+            ));
+        }
+        // Release `pending_ch` strictly AFTER registering `channel_id` so any early
+        // inbound uni-stream wakes and delivers immediately!
+        drop(pending_ch);
+
+        if send_split_pair_async(
+            &caller_sock,
+            &reply_line,
+            ctrl_app.as_raw_fd(),
+            data_app.as_raw_fd(),
+        )
+        .await
+        .is_err()
+        {
+            peer.channels.unregister(channel_id);
+            let _ = send.reset(VarInt::from_u32(ERR_CLIENT_CLOSED));
+            let _ = recv.stop(VarInt::from_u32(ERR_CLIENT_CLOSED));
+            drop(active_guard);
+            return Ok(());
+        }
+        drop(ctrl_app);
+        drop(data_app);
+        drop(caller_sock);
+
+        let ep_shutdown = self.inner.shutdown_tx.subscribe();
+        let (ch_cancel_tx, ch_cancel_rx) = watch::channel(false);
+        let pump_params = SplitChannelPumpParams {
+            channel_id,
+            capability: req.capability,
+            max_bandwidth_bps: req.max_bandwidth_bps,
+            max_msg_bytes: req.max_msg_bytes,
+        };
+        let conn_for_data = peer.conn.clone();
+        let ep_shut_data = ep_shutdown.clone();
+        let data_task = tokio::spawn(async move {
+            run_split_channel_data_fd_pump(
+                pump_params,
+                data_busd,
+                conn_for_data,
+                inbound_rx,
+                ch_cancel_rx,
+                ep_shut_data,
+            )
+            .await;
+        });
+
+        let peer_for_ctrl = Arc::clone(&peer);
+        tokio::spawn(async move {
+            let _guard = active_guard;
+            let _outcome = bridge_stream(
+                BridgeRole::Caller,
+                ctrl_busd,
+                send,
+                recv,
+                initial_caller_bytes,
+                leftover,
+                Some(ep_shutdown),
+            )
+            .await;
+            // Channel lifetime == control bi-stream lifetime (`J1`, `J9`).
+            let _ = ch_cancel_tx.send(true);
+            peer_for_ctrl.channels.unregister(channel_id);
+            let _ = data_task.await;
+        });
+
+        Ok(())
+    }
+
     /// Event-driven waiter that resolves once all peer connections on this
     /// endpoint have been closed and drained by `quinn` (zero polling, zero sleeps).
     pub async fn wait_all_connections_closed(&self) {
@@ -938,6 +1430,7 @@ impl DpEndpoint {
             let peer = PeerConn::new(
                 canon_host.to_string(),
                 conn,
+                false,
                 1,
                 false,
                 Arc::clone(&self.inner),
@@ -947,7 +1440,7 @@ impl DpEndpoint {
                 active: true,
             };
             install_peer_conn(&self.inner, Arc::clone(&peer));
-            spawn_peer_stream_acceptor(Arc::clone(&peer));
+            spawn_peer_loops(Arc::clone(&peer));
             return Ok((peer, guard));
         }
 
@@ -1016,6 +1509,90 @@ enum OpenOnPeerErr {
     ConnectionLost(String),
     RemoteRejected(StreamOpenReply),
     Protocol(String),
+}
+
+struct OpenedPeerChannel {
+    peer: Arc<PeerConn>,
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    reply: DpChannelOpenReply,
+    leftover: Vec<u8>,
+    active_guard: ActiveStreamGuard,
+    pending_ch: crate::dp::channel::PendingChannelOpenGuard,
+}
+
+struct OpenedRawChannel {
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    reply: DpChannelOpenReply,
+    leftover: Vec<u8>,
+    active_guard: ActiveStreamGuard,
+}
+
+enum OpenChannelOnPeerErr {
+    ConnectionLost(String),
+    RemoteRejected(Box<DpChannelOpenReply>),
+    Protocol(String),
+}
+
+async fn open_channel_on_peer(
+    peer: &Arc<PeerConn>,
+    pending_guard: PendingOpenGuard,
+    req: &DpChannelOpenReq,
+    priority: i32,
+) -> Result<OpenedRawChannel, OpenChannelOnPeerErr> {
+    let (mut send, mut recv) = peer
+        .conn
+        .open_bi()
+        .await
+        .map_err(|e| OpenChannelOnPeerErr::ConnectionLost(e.to_string()))?;
+
+    let _ = send.set_priority(priority);
+    let active_guard = pending_guard.promote_to_outbound_stream();
+
+    let preamble_timeout = peer.endpoint.config.connect_timeout;
+    let res = tokio::time::timeout(preamble_timeout, async {
+        write_channel_open_req(&mut send, req).await?;
+        read_channel_open_reply(&mut recv).await
+    })
+    .await;
+
+    let (reply, leftover) = match res {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => {
+            let _ = send.reset(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
+            let _ = recv.stop(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
+            drop(active_guard);
+            if e.is_connection_lost() {
+                return Err(OpenChannelOnPeerErr::ConnectionLost(e.to_string()));
+            }
+            return Err(OpenChannelOnPeerErr::Protocol(e.to_string()));
+        }
+        Err(_) => {
+            let _ = send.reset(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
+            let _ = recv.stop(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
+            drop(active_guard);
+            return Err(OpenChannelOnPeerErr::Protocol(format!(
+                "channel open preamble timed out after {:?}",
+                preamble_timeout
+            )));
+        }
+    };
+
+    if !reply.ok {
+        let _ = send.reset(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
+        let _ = recv.stop(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
+        drop(active_guard);
+        return Err(OpenChannelOnPeerErr::RemoteRejected(Box::new(reply)));
+    }
+
+    Ok(OpenedRawChannel {
+        send,
+        recv,
+        reply,
+        leftover,
+        active_guard,
+    })
 }
 
 async fn open_stream_on_peer(
@@ -1205,12 +1782,13 @@ fn spawn_accept_loop(inner: Arc<DpEndpointInner>, mut shutdown_rx: watch::Receiv
                 let peer = PeerConn::new(
                     verified_host,
                     conn,
+                    true,
                     live_waiters.len(),
                     awaiting_first,
                     Arc::clone(&inner_conn),
                 );
                 install_peer_conn(&inner_conn, Arc::clone(&peer));
-                spawn_peer_stream_acceptor(Arc::clone(&peer));
+                spawn_peer_loops(Arc::clone(&peer));
 
                 for tx in live_waiters {
                     let guard = PendingOpenGuard {
@@ -1220,6 +1798,60 @@ fn spawn_accept_loop(inner: Arc<DpEndpointInner>, mut shutdown_rx: watch::Receiv
                     let _ = tx.send((Arc::clone(&peer), guard));
                 }
             });
+        }
+    });
+}
+
+fn spawn_peer_loops(peer: Arc<PeerConn>) {
+    spawn_peer_stream_acceptor(Arc::clone(&peer));
+    spawn_peer_uni_acceptor(Arc::clone(&peer));
+    spawn_peer_datagram_reader(peer);
+}
+
+fn spawn_peer_uni_acceptor(peer: Arc<PeerConn>) {
+    tokio::spawn(async move {
+        let mut shutdown_rx = peer.endpoint.shutdown_tx.subscribe();
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let accepted = tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => break,
+                res = peer.conn.accept_uni() => res,
+            };
+            match accepted {
+                Ok(recv) => {
+                    let mux = Arc::clone(&peer.channels);
+                    let shut = shutdown_rx.clone();
+                    tokio::spawn(async move {
+                        mux.route_uni_stream(recv, shut).await;
+                    });
+                }
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+fn spawn_peer_datagram_reader(peer: Arc<PeerConn>) {
+    tokio::spawn(async move {
+        let mut shutdown_rx = peer.endpoint.shutdown_tx.subscribe();
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let received = tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => break,
+                res = peer.conn.read_datagram() => res,
+            };
+            match received {
+                Ok(dgram) => {
+                    peer.channels.route_datagram(&dgram);
+                }
+                Err(_) => break,
+            }
         }
     });
 }
@@ -1269,8 +1901,8 @@ async fn handle_inbound_bi_stream(
     let verified_caller = peer.host.clone();
 
     let preamble_timeout = peer.endpoint.config.connect_timeout;
-    let read_res = tokio::time::timeout(preamble_timeout, read_open_req(&mut recv)).await;
-    let (req, leftover) = match read_res {
+    let read_res = tokio::time::timeout(preamble_timeout, read_inbound_open_req(&mut recv)).await;
+    let (inbound_req, leftover) = match read_res {
         Ok(Ok(pair)) => pair,
         Ok(Err(
             PreambleError::TooLong
@@ -1291,6 +1923,14 @@ async fn handle_inbound_bi_stream(
             let _ = send.reset(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
             let _ = recv.stop(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
             drop(guard);
+            return;
+        }
+    };
+
+    let req = match inbound_req {
+        DpInboundOpenReq::Service(req) => req,
+        DpInboundOpenReq::Channel(ch_req) => {
+            handle_inbound_data_channel(peer, send, recv, guard, ch_req, leftover, opened_at).await;
             return;
         }
     };
@@ -1372,6 +2012,302 @@ async fn handle_inbound_bi_stream(
         hook(outcome.reason.as_str(), opened_at.elapsed());
     }
     drop(guard);
+}
+
+async fn reject_inbound_channel(
+    send: &mut quinn::SendStream,
+    recv: &mut quinn::RecvStream,
+    code: &str,
+    message: &str,
+) {
+    let reply = DpChannelOpenReply::err(code, message);
+    let _ = write_channel_open_reply(send, &reply).await;
+    let _ = send.finish();
+    let _ = send.stopped().await;
+    let _ = recv.stop(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
+}
+
+async fn handle_inbound_data_channel(
+    peer: Arc<PeerConn>,
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    guard: ActiveStreamGuard,
+    req: DpChannelOpenReq,
+    leftover: Vec<u8>,
+    opened_at: Instant,
+) {
+    let verified_caller = peer.host.clone();
+
+    // Fleet-wide trust (`§7.1` decision 5): peer is already mTLS-verified by SPKI;
+    // look up an active ephemeral FD-bound listener for `req.capability`.
+    let Some(listener) = peer.endpoint.listeners.lookup_live(&req.capability) else {
+        reject_inbound_channel(
+            &mut send,
+            &mut recv,
+            STREAM_ERR_NOT_FOUND,
+            &format!(
+                "no active listener for capability {} on {}",
+                req.capability, peer.endpoint.own_host
+            ),
+        )
+        .await;
+        drop(guard);
+        return;
+    };
+
+    if let Err((code, msg)) = listener.check_open(&verified_caller, &req) {
+        reject_inbound_channel(&mut send, &mut recv, code, &msg).await;
+        drop(guard);
+        return;
+    }
+
+    let ch_slot = match peer
+        .endpoint
+        .try_acquire_channel_slot(&verified_caller, &req.capability)
+    {
+        Ok(s) => s,
+        Err((code, msg)) => {
+            reject_inbound_channel(&mut send, &mut recv, &code, &msg).await;
+            drop(guard);
+            return;
+        }
+    };
+
+    let listener_slot = match listener.try_acquire_slot() {
+        Ok(s) => s,
+        Err((code, msg)) => {
+            reject_inbound_channel(&mut send, &mut recv, code, &msg).await;
+            drop(ch_slot);
+            drop(guard);
+            return;
+        }
+    };
+
+    let Some(channel_id) = peer.channels.allocate_channel_id() else {
+        reject_inbound_channel(
+            &mut send,
+            &mut recv,
+            STREAM_ERR_TOO_MANY,
+            "exhausted channel IDs on connection",
+        )
+        .await;
+        drop(listener_slot);
+        drop(ch_slot);
+        drop(guard);
+        return;
+    };
+
+    let uses_split = req.uses_split_fds();
+    let max_dgram = usable_datagram_payload(&peer.conn);
+    let _ = send.set_priority(priority_for_capability(&req.capability, uses_split));
+
+    let reply = DpChannelOpenReply::ok(
+        channel_id,
+        max_dgram,
+        req.mode,
+        uses_split,
+        listener.spec.meta.clone(),
+    );
+    let notice = ListenerAcceptNotice {
+        caller: verified_caller.clone(),
+        capability: req.capability.clone(),
+        channel_id,
+        mode: req.mode,
+        paired_control: uses_split,
+        framing: req.framing,
+        max_datagram_payload: max_dgram,
+        meta: req.meta.clone(),
+    };
+
+    if !uses_split {
+        let (busd_stream, app_stream) = match make_busd_app_pair() {
+            Ok(p) => p,
+            Err(e) => {
+                reject_inbound_channel(
+                    &mut send,
+                    &mut recv,
+                    STREAM_ERR_REFUSED,
+                    &format!("creating channel socketpair: {e}"),
+                )
+                .await;
+                drop(listener_slot);
+                drop(ch_slot);
+                drop(guard);
+                return;
+            }
+        };
+
+        if let Err(msg) = listener.deliver(&notice, vec![app_stream]).await {
+            reject_inbound_channel(&mut send, &mut recv, STREAM_ERR_NOT_FOUND, &msg).await;
+            drop(listener_slot);
+            drop(ch_slot);
+            drop(guard);
+            return;
+        }
+
+        if write_channel_open_reply(&mut send, &reply).await.is_err() {
+            let _ = send.reset(VarInt::from_u32(ERR_BRIDGE_ERROR));
+            let _ = recv.stop(VarInt::from_u32(ERR_BRIDGE_ERROR));
+            drop(listener_slot);
+            drop(ch_slot);
+            drop(guard);
+            return;
+        }
+
+        peer.endpoint
+            .audit_channel_open(&verified_caller, &req.capability, req.mode);
+        let cancel = peer.endpoint.shutdown_tx.subscribe();
+        let outcome = bridge_stream(
+            BridgeRole::Target,
+            busd_stream,
+            send,
+            recv,
+            Vec::new(),
+            leftover,
+            Some(cancel),
+        )
+        .await;
+        peer.endpoint.audit_channel_close(
+            &verified_caller,
+            &req.capability,
+            req.mode,
+            outcome.reason.as_str(),
+            opened_at.elapsed(),
+        );
+        drop(listener_slot);
+        drop(ch_slot);
+        drop(guard);
+        return;
+    }
+
+    // Split `(ctrl_fd, data_fd)` target acceptance.
+    let (ctrl_busd, ctrl_app) = match make_busd_app_pair() {
+        Ok(p) => p,
+        Err(e) => {
+            reject_inbound_channel(
+                &mut send,
+                &mut recv,
+                STREAM_ERR_REFUSED,
+                &format!("creating ctrl_fd socketpair: {e}"),
+            )
+            .await;
+            drop(listener_slot);
+            drop(ch_slot);
+            drop(guard);
+            return;
+        }
+    };
+    let (data_busd, data_app) = match make_busd_app_pair() {
+        Ok(p) => p,
+        Err(e) => {
+            reject_inbound_channel(
+                &mut send,
+                &mut recv,
+                STREAM_ERR_REFUSED,
+                &format!("creating data_fd socketpair: {e}"),
+            )
+            .await;
+            drop(listener_slot);
+            drop(ch_slot);
+            drop(guard);
+            return;
+        }
+    };
+
+    let (inbound_tx, inbound_rx) = mpsc::channel::<ChannelInboundEvent>(64);
+    if !peer.channels.register(channel_id, inbound_tx) {
+        reject_inbound_channel(
+            &mut send,
+            &mut recv,
+            STREAM_ERR_TOO_MANY,
+            "channel_id allocation collision",
+        )
+        .await;
+        drop(listener_slot);
+        drop(ch_slot);
+        drop(guard);
+        return;
+    }
+
+    if let Err(msg) = listener.deliver(&notice, vec![ctrl_app, data_app]).await {
+        peer.channels.unregister(channel_id);
+        reject_inbound_channel(&mut send, &mut recv, STREAM_ERR_NOT_FOUND, &msg).await;
+        drop(listener_slot);
+        drop(ch_slot);
+        drop(guard);
+        return;
+    }
+
+    if write_channel_open_reply(&mut send, &reply).await.is_err() {
+        peer.channels.unregister(channel_id);
+        let _ = send.reset(VarInt::from_u32(ERR_BRIDGE_ERROR));
+        let _ = recv.stop(VarInt::from_u32(ERR_BRIDGE_ERROR));
+        drop(listener_slot);
+        drop(ch_slot);
+        drop(guard);
+        return;
+    }
+
+    peer.endpoint
+        .audit_channel_open(&verified_caller, &req.capability, req.mode);
+
+    let ep_shutdown = peer.endpoint.shutdown_tx.subscribe();
+    let (ch_cancel_tx, ch_cancel_rx) = watch::channel(false);
+    let pump_params = SplitChannelPumpParams {
+        channel_id,
+        capability: req.capability.clone(),
+        max_bandwidth_bps: req.max_bandwidth_bps,
+        max_msg_bytes: req.max_msg_bytes,
+    };
+    let conn_for_data = peer.conn.clone();
+    let ep_shut_data = ep_shutdown.clone();
+    let data_task = tokio::spawn(async move {
+        run_split_channel_data_fd_pump(
+            pump_params,
+            data_busd,
+            conn_for_data,
+            inbound_rx,
+            ch_cancel_rx,
+            ep_shut_data,
+        )
+        .await;
+    });
+
+    let outcome = bridge_stream(
+        BridgeRole::Target,
+        ctrl_busd,
+        send,
+        recv,
+        Vec::new(),
+        leftover,
+        Some(ep_shutdown),
+    )
+    .await;
+
+    let _ = ch_cancel_tx.send(true);
+    peer.channels.unregister(channel_id);
+    let _ = data_task.await;
+
+    peer.endpoint.audit_channel_close(
+        &verified_caller,
+        &req.capability,
+        req.mode,
+        outcome.reason.as_str(),
+        opened_at.elapsed(),
+    );
+    drop(listener_slot);
+    drop(ch_slot);
+    drop(guard);
+}
+
+/// Creates a Unix socketpair where `busd`'s end is non-blocking (`tokio::net::UnixStream`)
+/// and the app-facing end passed via `SCM_RIGHTS` remains blocking (`std::os::unix::net::UnixStream`),
+/// matching what blocking consumers (Stage `RemoteMediaProvider`, `RemoteSceneBridge`, CLI) expect.
+fn make_busd_app_pair() -> io::Result<(UnixStream, std::os::unix::net::UnixStream)> {
+    let (busd_std, app_std) = std::os::unix::net::UnixStream::pair()?;
+    busd_std.set_nonblocking(true)?;
+    let busd_tokio = UnixStream::from_std(busd_std)?;
+    Ok((busd_tokio, app_std))
 }
 
 fn bind_udp_socket(addr: SocketAddr) -> io::Result<UdpSocket> {

@@ -318,6 +318,7 @@ pub(crate) struct ControlServerConfig {
     pub bus_dir: PathBuf,
     pub default_termd_namespace: String,
     pub stream_socket: String,
+    pub data_socket: Option<PathBuf>,
     pub nc: Conn,
     pub rpc: Arc<RpcServer>,
     pub host_ver: Arc<HostVersionState>,
@@ -1236,6 +1237,7 @@ struct ControlShared {
     own_host: String,
     bus_dir: PathBuf,
     stream_socket: String,
+    data_socket: Option<PathBuf>,
     nc: Conn,
     rpc: Arc<RpcServer>,
     host_ver: Arc<HostVersionState>,
@@ -1295,6 +1297,7 @@ fn run_control_server(
         own_host: cfg.own_host.clone(),
         bus_dir: cfg.bus_dir.clone(),
         stream_socket: cfg.stream_socket,
+        data_socket: cfg.data_socket,
         nc: cfg.nc.clone(),
         rpc: cfg.rpc,
         host_ver: cfg.host_ver,
@@ -2586,6 +2589,7 @@ fn dispatch_control_line(
                 bus_instance: bus_instance.clone(),
                 host_ver,
                 stream_socket: shared.stream_socket.clone(),
+                data_socket: shared.data_socket.clone(),
                 capabilities: CONTROL_CAPABILITIES
                     .iter()
                     .map(|s| (*s).to_string())
@@ -4264,6 +4268,7 @@ mod tests {
                     .join("stream.sock")
                     .to_string_lossy()
                     .into_owned(),
+                data_socket: Some(agent_bus::dp::data_socket_path(&self.bus_dir)),
                 nc: self.nc.clone(),
                 rpc: Arc::clone(&self.rpc),
                 host_ver: Arc::clone(&self.host_ver),
@@ -6155,6 +6160,7 @@ mod tests {
                 .join("stream.sock")
                 .to_string_lossy()
                 .into_owned(),
+            data_socket: None,
             nc: node.nc.clone(),
             rpc: Arc::clone(&node.rpc),
             host_ver: Arc::clone(&node.host_ver),
@@ -6398,6 +6404,7 @@ mod tests {
                 .join("stream.sock")
                 .to_string_lossy()
                 .into_owned(),
+            data_socket: None,
             nc: node.nc.clone(),
             rpc: Arc::clone(&node.rpc),
             host_ver: Arc::clone(&node.host_ver),
@@ -6559,6 +6566,7 @@ mod tests {
                 .join("stream.sock")
                 .to_string_lossy()
                 .into_owned(),
+            data_socket: None,
             nc: node.nc.clone(),
             rpc: Arc::clone(&node.rpc),
             host_ver: Arc::clone(&node.host_ver),
@@ -8432,6 +8440,7 @@ mod tests {
                 .join("stream.sock")
                 .to_string_lossy()
                 .into_owned(),
+            data_socket: None,
             nc: node.nc.clone(),
             rpc: Arc::clone(&rpc),
             host_ver: Arc::clone(&node.host_ver),

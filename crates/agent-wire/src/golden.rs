@@ -443,6 +443,7 @@ mod tests {
             bus_instance: BUS_INSTANCE.to_string(),
             host_ver: 10,
             stream_socket: "stream.sock".to_string(),
+            data_socket: None,
             capabilities: vec![
                 "rpc".to_string(),
                 "events".to_string(),

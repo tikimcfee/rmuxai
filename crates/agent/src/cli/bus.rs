@@ -1274,10 +1274,25 @@ pub fn serve_bus_with_log(
         resolver: Some(stream_resolver),
         open_timeout: super::bus_stream::DEFAULT_STREAM_OPEN_TIMEOUT,
     };
+    let channel_audit = {
+        let audit_svc = Arc::clone(ctx.service()?);
+        let audit_store = Arc::clone(audit_svc.storage());
+        let audit_host = host.clone();
+        let audit_build = audit_svc.build_id().to_string();
+        super::bus_stream::new_channel_audit_handler(
+            audit_store,
+            audit_host,
+            audit_build,
+            Some(Arc::new(move || {
+                audit_svc.publish_changed(agent_bus::CHANGED_HISTORY);
+            })),
+        )
+    };
     let stream_dp_cfg = super::bus_stream::StreamDpConfig {
         enabled: dp_enabled,
         is_hub: dp_is_hub,
         dp_port: effective_dp_port,
+        channel_audit: Some(channel_audit),
     };
     let mut stream_server = match super::bus_stream::StreamServer::start_with_dp(
         &stream_path,
@@ -1308,6 +1323,8 @@ pub fn serve_bus_with_log(
         bus_dir: std::path::PathBuf::from(cfg.bus_dir()),
         default_termd_namespace: cfg.termd_namespace.clone(),
         stream_socket: stream_socket_str.clone(),
+        data_socket: dp_enabled
+            .then(|| agent_bus::dp::data_socket_path(std::path::Path::new(&cfg.bus_dir()))),
         nc: nc.clone(),
         rpc: Arc::clone(&rpc),
         host_ver: Arc::clone(&host_ver),
@@ -2246,6 +2263,7 @@ pub(crate) fn check_bus_dir_socket_paths(
 ) -> anyhow::Result<(std::path::PathBuf, std::path::PathBuf)> {
     agent_bus::check_bus_socket_path_len(bus_dir)?;
     agent_bus::check_socket_path_len(&agent_bus::dp::dp_socket_path(bus_dir))?;
+    agent_bus::check_socket_path_len(&agent_bus::dp::data_socket_path(bus_dir))?;
     let stream_path = super::bus_stream::stream_socket_path(bus_dir);
     agent_bus::check_socket_path_len(&stream_path)?;
     let control_path = super::bus_control::control_socket_path(bus_dir);

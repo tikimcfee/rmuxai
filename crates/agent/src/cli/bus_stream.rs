@@ -21,7 +21,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use agent_bus::dp::{
-    DEFAULT_DP_PORT, DpDialParams, DpIpcClient, DpIpcResp, dp_socket_path, peer_dp_addr,
+    DEFAULT_DP_PORT, DpAuditHandlerFn, DpDialParams, DpIpcAuditEvent, DpIpcClient, DpIpcResp,
+    dp_socket_path, peer_dp_addr,
 };
 use agent_bus::{
     AliveToken, CancelFn, Conn, Context, DEFAULT_RPC_TIMEOUT, DpNudgeRequest, LinkTracker,
@@ -72,7 +73,7 @@ pub(crate) fn stream_lock_path(bus_dir: &Path) -> PathBuf {
 }
 
 /// Data Plane (`rmux-dp/1`) wiring options for [`StreamServer`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct StreamDpConfig {
     /// Whether the QUIC Data Plane is enabled on this host.
     pub enabled: bool,
@@ -82,6 +83,20 @@ pub(crate) struct StreamDpConfig {
     /// Default Data Plane UDP port when resolving a leaf -> hub address from
     /// `peers/<hub>.json`'s bundle URL.
     pub dp_port: u16,
+    /// Optional metadata-only `command_log` audit handler for `<bus_dir>/data.sock`
+    /// channel open/close events (NEVER receives payload bytes).
+    pub channel_audit: Option<DpAuditHandlerFn>,
+}
+
+impl std::fmt::Debug for StreamDpConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamDpConfig")
+            .field("enabled", &self.enabled)
+            .field("is_hub", &self.is_hub)
+            .field("dp_port", &self.dp_port)
+            .field("channel_audit", &self.channel_audit.is_some())
+            .finish()
+    }
 }
 
 impl Default for StreamDpConfig {
@@ -90,8 +105,73 @@ impl Default for StreamDpConfig {
             enabled: true,
             is_hub: false,
             dp_port: DEFAULT_DP_PORT,
+            channel_audit: None,
         }
     }
+}
+
+/// Builds a metadata-only `command_log` audit callback for `<bus_dir>/data.sock`
+/// channel opens and closes (recording caller, capability, mode, close reason,
+/// and duration — NEVER payload bytes).
+pub(crate) fn new_channel_audit_handler(
+    store: Arc<Store>,
+    own_host: String,
+    build_id: String,
+    on_history: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> DpAuditHandlerFn {
+    Arc::new(move |ev: DpIpcAuditEvent| {
+        let (args, duration_ms) = match ev {
+            DpIpcAuditEvent::ChannelOpen {
+                verified_caller,
+                capability,
+                mode,
+            } => (
+                vec![
+                    "data".into(),
+                    "open".into(),
+                    capability,
+                    "--from".into(),
+                    verified_caller,
+                    "--mode".into(),
+                    mode,
+                ],
+                0i64,
+            ),
+            DpIpcAuditEvent::ChannelClose {
+                verified_caller,
+                capability,
+                mode,
+                reason,
+                duration_ms,
+            } => (
+                vec![
+                    "data".into(),
+                    "close".into(),
+                    capability,
+                    "--from".into(),
+                    verified_caller,
+                    "--mode".into(),
+                    mode,
+                    "--why".into(),
+                    reason,
+                ],
+                duration_ms as i64,
+            ),
+        };
+        let mut rec = CommandRecord {
+            started_at: Time::now(),
+            duration_ms,
+            host: own_host.clone(),
+            args,
+            build: build_id.clone(),
+            ..Default::default()
+        };
+        if store.log_command(&mut rec).is_ok()
+            && let Some(cb) = on_history.as_deref()
+        {
+            cb();
+        }
+    })
 }
 
 /// Handles an inbound `OP_DP_NUDGE` RPC (`rmux/<leaf>/rpc/dp_nudge/<caller>`)
@@ -138,6 +218,8 @@ struct DpBridge {
     resolver_thread: Option<JoinHandle<()>>,
     nudge_wake_wr: Option<OwnedFd>,
     nudge_thread: Option<JoinHandle<()>>,
+    audit_wake_wr: Option<OwnedFd>,
+    audit_thread: Option<JoinHandle<()>>,
     link_up_tx: Option<std::sync::mpsc::SyncSender<String>>,
     link_up_thread: Option<JoinHandle<()>>,
     tracker: Arc<LinkTracker>,
@@ -276,6 +358,46 @@ impl DpBridge {
             (None, None)
         };
 
+        // 2b. Connect metadata-only `data.sock` channel audit handler (independent
+        //     of `serve_target`, since `data.sock` uses fleet-wide trust).
+        let (audit_wake_wr, audit_thread) = if let Some(audit_fn) = &dp_cfg.channel_audit {
+            match DpIpcClient::connect_audit_handler(&dp_sock) {
+                Ok(sock) => match nonblocking_pipe() {
+                    Ok((wake_rd, wake_wr)) => {
+                        let cb = Arc::clone(audit_fn);
+                        let stop_cl = Arc::clone(&stop);
+                        match std::thread::Builder::new()
+                            .name("bus-dp-audit".into())
+                            .spawn(move || {
+                                let _ = DpIpcClient::run_audit_handler_loop_with_wake(
+                                    sock,
+                                    cb,
+                                    stop_cl,
+                                    wake_rd.as_raw_fd(),
+                                );
+                                drop(wake_rd);
+                            }) {
+                            Ok(t) => (Some(wake_wr), Some(t)),
+                            Err(e) => {
+                                eprintln!("agent bus: dp audit handler thread failed: {e}");
+                                (None, None)
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("agent bus: dp audit pipe failed: {e}");
+                        (None, None)
+                    }
+                },
+                Err(e) => {
+                    tracing::debug!(error = %e, "dp.sock audit handler connect skipped");
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
+
         // 3. Wire `LinkTracker` peer-up events -> `DpIpcClient::notify_link_up`
         //    on a dedicated non-blocking worker so `udp_failed` clears strictly
         //    on events without ever blocking liveliness processing (`J9`).
@@ -316,6 +438,8 @@ impl DpBridge {
             resolver_thread,
             nudge_wake_wr,
             nudge_thread,
+            audit_wake_wr,
+            audit_thread,
             link_up_tx: Some(link_up_tx),
             link_up_thread,
             tracker: Arc::clone(tracker),
@@ -339,10 +463,16 @@ impl DpBridge {
         if let Some(wr) = self.nudge_wake_wr.take() {
             wake_fd(wr.as_raw_fd());
         }
+        if let Some(wr) = self.audit_wake_wr.take() {
+            wake_fd(wr.as_raw_fd());
+        }
         if let Some(t) = self.resolver_thread.take() {
             let _ = t.join();
         }
         if let Some(t) = self.nudge_thread.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.audit_thread.take() {
             let _ = t.join();
         }
     }
@@ -3599,6 +3729,7 @@ mod tests {
                 enabled: true,
                 is_hub: true,
                 dp_port: hub_dp_port,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3620,6 +3751,7 @@ mod tests {
                 enabled: true,
                 is_hub: false,
                 dp_port: hub_dp_port,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3839,6 +3971,7 @@ mod tests {
                 enabled: true,
                 is_hub: false,
                 dp_port: DEFAULT_DP_PORT,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3858,6 +3991,7 @@ mod tests {
                 enabled: true,
                 is_hub: true,
                 dp_port: DEFAULT_DP_PORT,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -4001,6 +4135,7 @@ mod tests {
                     enabled: true,
                     is_hub: true,
                     dp_port: hub_dp_port,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -4022,6 +4157,7 @@ mod tests {
                     enabled: true,
                     is_hub: false,
                     dp_port: hub_dp_port,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -4156,6 +4292,7 @@ mod tests {
                     enabled: true,
                     is_hub: true,
                     dp_port: hub_dp_port,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -4177,6 +4314,7 @@ mod tests {
                     enabled: true,
                     is_hub: false,
                     dp_port: hub_dp_port,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -4324,6 +4462,7 @@ mod tests {
                 enabled: true,
                 is_hub: true,
                 dp_port: DEFAULT_DP_PORT,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -4345,6 +4484,7 @@ mod tests {
                 enabled: true,
                 is_hub: false,
                 dp_port: blackhole_port,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -4501,6 +4641,304 @@ mod tests {
         hub_srv.stop();
         drop(_hub_alive);
         hub_alive_conn.close();
+        leaf_d.shutdown();
+        hub_d.shutdown();
+    }
+
+    #[test]
+    fn dp_e2e_data_sock_adhoc_allow_hosts_split_and_command_log_audit() {
+        use agent_bus::dp::{
+            DataFrame, ERR_SUPERSEDED, data_socket_path, read_data_frame, recv_one_fd_blocking,
+            recv_split_pair_blocking, write_data_frame,
+        };
+
+        let Some(busd) = installed_busd() else {
+            return;
+        };
+
+        let hub_env = super::super::testenv::TestEnv::new();
+        hub_env
+            .ctx
+            .set_termd(Arc::new(super::super::testenv::NoTerm));
+        let hub_dir = PathBuf::from(hub_env.ctx.cfg().bus_dir());
+        std::fs::create_dir_all(&hub_dir).unwrap();
+        let leaf_dir = short_tempdir();
+
+        let hub_id = init_identity(&hub_dir, "hub").unwrap();
+        let leaf_id = init_identity(leaf_dir.path(), "leaf").unwrap();
+        trust_peer(&hub_dir, leaf_id.public_bundle("")).unwrap();
+
+        // Intentionally EXCLUDE `stream` from `--remote-ops` to prove fleet-wide
+        // trust on `data.sock` needs ZERO `--remote-ops` ceremony (`§7.1` decision 5)!
+        let ops_no_stream: Vec<String> = agent_bus::DEFAULT_REMOTE_OPS
+            .iter()
+            .filter(|op| **op != agent_bus::OP_STREAM)
+            .map(|s| (*s).to_string())
+            .collect();
+
+        let hub_d = agent_bus::start_daemon_with_dp(
+            DaemonConfig {
+                dir: hub_dir.clone(),
+                host: "hub".into(),
+                leaf_listen: "127.0.0.1:0".into(),
+                remote_ops: Some(ops_no_stream),
+                busd_path: Some(busd.clone()),
+            },
+            agent_bus::DaemonDpConfig {
+                dp_listen: Some("127.0.0.1:0".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let hub_dp_port = hub_d
+            .dp_addr()
+            .parse::<std::net::SocketAddr>()
+            .unwrap()
+            .port();
+
+        trust_peer(
+            leaf_dir.path(),
+            hub_id.public_bundle(&format!("tls://{}", hub_d.leaf_addr())),
+        )
+        .unwrap();
+        let leaf_d = agent_bus::start_daemon_with_dp(
+            DaemonConfig {
+                dir: leaf_dir.path().to_path_buf(),
+                host: "leaf".into(),
+                leaf_listen: String::new(),
+                remote_ops: None,
+                busd_path: Some(busd),
+            },
+            agent_bus::DaemonDpConfig {
+                dp_port: Some(hub_dp_port),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let hub_store = Arc::clone(hub_env.ctx.store().unwrap());
+        let hub_audit = new_channel_audit_handler(
+            Arc::clone(&hub_store),
+            "hub".into(),
+            "test-build".into(),
+            None,
+        );
+        let hub_stream_sock = stream_socket_path(&hub_dir);
+        let mut hub_srv = StreamServer::start_with_dp(
+            &hub_stream_sock,
+            None,
+            StreamServerConfig {
+                own_host: "hub".into(),
+                bus_dir: hub_dir.clone(),
+                connect: make_connector(hub_dir.clone(), "hub".into()),
+                serve_target: false,
+                resolver: None,
+                open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
+            },
+            StreamDpConfig {
+                enabled: true,
+                is_hub: true,
+                dp_port: hub_dp_port,
+                channel_audit: Some(hub_audit),
+            },
+        )
+        .unwrap();
+
+        let hub_data_sock = data_socket_path(&hub_dir);
+        let leaf_data_sock = data_socket_path(leaf_dir.path());
+        assert!(hub_data_sock.exists(), "hub data.sock must be bound");
+        assert!(leaf_data_sock.exists(), "leaf data.sock must be bound");
+
+        let read_line_bytewise = |s: &mut UnixStream| -> serde_json::Value {
+            let mut out = Vec::new();
+            let mut b = [0u8; 1];
+            loop {
+                let n = s.read(&mut b).unwrap();
+                assert!(n > 0, "EOF before newline");
+                if b[0] == b'\n' {
+                    break;
+                }
+                out.push(b[0]);
+            }
+            serde_json::from_slice(&out).unwrap()
+        };
+
+        // 1. Ephemeral `adhoc/tester/echo/v1` listen + open over real `agent-busd` `data.sock`!
+        let mut listen_sock = UnixStream::connect(&hub_data_sock).unwrap();
+        listen_sock.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        listen_sock
+            .write_all(
+                b"{\"op\":\"listen\",\"capability\":\"adhoc/tester/echo/v1\",\"modes\":[\"reliable_stream\"]}\n",
+            )
+            .unwrap();
+        let ack = read_line_bytewise(&mut listen_sock);
+        assert_eq!(ack["ok"], true, "{ack}");
+
+        let srv_echo = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let (_n, mut ch_fd) = recv_one_fd_blocking(&listen_sock, &mut buf).unwrap();
+            ch_fd.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+            let mut data = Vec::new();
+            ch_fd.read_to_end(&mut data).unwrap();
+            ch_fd.write_all(&data).unwrap();
+            let _ = ch_fd.shutdown(Shutdown::Write);
+            listen_sock
+        });
+
+        let secret_payload = b"SUPER_SECRET_DATA_PAYLOAD_NEVER_IN_COMMAND_LOG";
+        {
+            let mut cli = UnixStream::connect(&leaf_data_sock).unwrap();
+            cli.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+            cli.write_all(
+                b"{\"op\":\"open\",\"host\":\"hub\",\"capability\":\"adhoc/tester/echo/v1\",\"mode\":\"reliable_stream\",\"framing\":\"raw\"}\n",
+            )
+            .unwrap();
+            let rep = read_line_bytewise(&mut cli);
+            assert_eq!(rep["ok"], true, "{rep}");
+            cli.write_all(secret_payload).unwrap();
+            cli.shutdown(Shutdown::Write).unwrap();
+            let mut got = Vec::new();
+            cli.read_to_end(&mut got).unwrap();
+            assert_eq!(got, secret_payload);
+        }
+        let listen_sock = srv_echo.join().unwrap();
+
+        // 2. Listener FD close immediately unregisters capability -> `not_found`.
+        drop(listen_sock);
+        {
+            let mut cli = UnixStream::connect(&leaf_data_sock).unwrap();
+            cli.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+            cli.write_all(
+                b"{\"op\":\"open\",\"host\":\"hub\",\"capability\":\"adhoc/tester/echo/v1\",\"mode\":\"reliable_stream\"}\n",
+            )
+            .unwrap();
+            let rep = read_line_bytewise(&mut cli);
+            assert_eq!(rep["ok"], false, "{rep}");
+            assert_eq!(rep["code"], "not_found", "{rep}");
+        }
+
+        // 3. Optional `allow_hosts` refusal over real `agent-busd`.
+        let mut restricted_listen = UnixStream::connect(&hub_data_sock).unwrap();
+        restricted_listen
+            .set_read_timeout(Some(TEST_TIMEOUT))
+            .unwrap();
+        restricted_listen
+            .write_all(
+                b"{\"op\":\"listen\",\"capability\":\"adhoc/tester/allow/v1\",\"allow_hosts\":[\"other-host\"]}\n",
+            )
+            .unwrap();
+        assert_eq!(read_line_bytewise(&mut restricted_listen)["ok"], true);
+        {
+            let mut cli = UnixStream::connect(&leaf_data_sock).unwrap();
+            cli.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+            cli.write_all(
+                b"{\"op\":\"open\",\"host\":\"hub\",\"capability\":\"adhoc/tester/allow/v1\"}\n",
+            )
+            .unwrap();
+            let rep = read_line_bytewise(&mut cli);
+            assert_eq!(rep["ok"], false, "{rep}");
+            assert_eq!(rep["code"], "refused", "{rep}");
+        }
+        drop(restricted_listen);
+
+        // 4. Split `(ctrl_fd, data_fd)` end-to-end through real `agent-busd` processes.
+        let mut split_listen = UnixStream::connect(&hub_data_sock).unwrap();
+        split_listen.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        split_listen
+            .write_all(
+                b"{\"op\":\"listen\",\"capability\":\"stage.video/v1\",\"modes\":[\"latest_wins\"],\"paired_control\":true}\n",
+            )
+            .unwrap();
+        assert_eq!(read_line_bytewise(&mut split_listen)["ok"], true);
+
+        let srv_split = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let (_n, mut ctrl_fd, mut data_fd) =
+                recv_split_pair_blocking(&split_listen, &mut buf).unwrap();
+            ctrl_fd.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+            data_fd.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+
+            let mut ping = [0u8; 4];
+            ctrl_fd.read_exact(&mut ping).unwrap();
+            assert_eq!(&ping, b"PING");
+            ctrl_fd.write_all(b"PONG").unwrap();
+
+            let mut next_frame = || loop {
+                match read_data_frame(&mut data_fd).unwrap() {
+                    DataFrame::PathTelemetry(_) => continue,
+                    other => return other,
+                }
+            };
+            assert_eq!(next_frame(), DataFrame::StreamNew(b"frame-1".to_vec()));
+            ctrl_fd.write_all(b"GOT1").unwrap();
+            assert_eq!(
+                next_frame(),
+                DataFrame::StreamReset {
+                    stream_id: 0,
+                    error_code: ERR_SUPERSEDED,
+                }
+            );
+            assert_eq!(next_frame(), DataFrame::StreamNew(b"frame-2".to_vec()));
+            drop(ctrl_fd);
+            drop(data_fd);
+            drop(split_listen);
+        });
+
+        {
+            let mut cli = UnixStream::connect(&leaf_data_sock).unwrap();
+            cli.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+            cli.write_all(
+                b"{\"op\":\"open\",\"host\":\"hub\",\"capability\":\"stage.video/v1\",\"mode\":\"latest_wins\",\"paired_control\":true}\n",
+            )
+            .unwrap();
+            let mut reply_buf = [0u8; 4096];
+            let (_n, mut ctrl_fd, mut data_fd) =
+                recv_split_pair_blocking(&cli, &mut reply_buf).unwrap();
+            ctrl_fd.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+            ctrl_fd.write_all(b"PING").unwrap();
+            let mut pong = [0u8; 4];
+            ctrl_fd.read_exact(&mut pong).unwrap();
+            assert_eq!(&pong, b"PONG");
+            write_data_frame(&mut data_fd, &DataFrame::StreamNew(b"frame-1".to_vec())).unwrap();
+            let mut got1 = [0u8; 4];
+            ctrl_fd.read_exact(&mut got1).unwrap();
+            assert_eq!(&got1, b"GOT1");
+            write_data_frame(&mut data_fd, &DataFrame::StreamNew(b"frame-2".to_vec())).unwrap();
+            srv_split.join().unwrap();
+        }
+
+        // 5. Verify SQLite `command_log` recorded metadata-only open & close rows with ZERO payload leak!
+        agent_base::await_::until("data.sock command_log rows", || {
+            let rows = hub_store
+                .list_commands(&agent_store::CommandFilter::default())
+                .unwrap_or_default();
+            let saw_open = rows.iter().any(|r| {
+                r.args.first().map(String::as_str) == Some("data")
+                    && r.args.get(1).map(String::as_str) == Some("open")
+                    && r.args.get(2).map(String::as_str) == Some("adhoc/tester/echo/v1")
+                    && r.args.iter().any(|a| a == "leaf")
+            });
+            let saw_close = rows.iter().any(|r| {
+                r.args.first().map(String::as_str) == Some("data")
+                    && r.args.get(1).map(String::as_str) == Some("close")
+                    && r.args.get(2).map(String::as_str) == Some("adhoc/tester/echo/v1")
+                    && r.args.iter().any(|a| a == "leaf")
+            });
+            (format!("rows={}", rows.len()), saw_open && saw_close)
+        });
+        let rows = hub_store
+            .list_commands(&agent_store::CommandFilter::default())
+            .unwrap();
+        assert!(
+            !rows.iter().any(|r| {
+                r.args
+                    .iter()
+                    .any(|a| a.contains("SUPER_SECRET_DATA_PAYLOAD"))
+            }),
+            "command_log must NEVER contain channel payload bytes: {rows:?}"
+        );
+
+        hub_srv.stop();
         leaf_d.shutdown();
         hub_d.shutdown();
     }

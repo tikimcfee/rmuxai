@@ -203,6 +203,7 @@ impl ControlTestHarness {
                 bus_dir: std::path::PathBuf::from(cfg.bus_dir()),
                 default_termd_namespace: "agents".into(),
                 stream_socket: String::new(),
+                data_socket: None,
                 nc: bus.conn.clone(),
                 rpc: Arc::clone(&rpc),
                 host_ver,

@@ -1,5 +1,7 @@
 //! Wire envelopes for `<bus_dir>/control.sock`.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
@@ -140,6 +142,8 @@ pub struct ControlHelloData {
         skip_serializing_if = "String::is_empty"
     )]
     pub stream_socket: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_socket: Option<PathBuf>,
     #[serde(
         default,
         deserialize_with = "null_default",

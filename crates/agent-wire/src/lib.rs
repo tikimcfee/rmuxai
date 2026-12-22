@@ -465,6 +465,7 @@ mod tests {
             bus_instance: "uuid-1".into(),
             host_ver: 5,
             stream_socket: "/tmp/bus/stream.sock".into(),
+            data_socket: Some(std::path::PathBuf::from("/tmp/bus/data.sock")),
             capabilities: vec!["rpc".into(), "events".into(), "focus".into()],
         };
         let raw_hello = serde_json::value::to_raw_value(&hello).unwrap();
@@ -481,6 +482,10 @@ mod tests {
             resp_json.contains(r#""bus_instance":"uuid-1""#),
             "{resp_json}"
         );
+        assert!(
+            resp_json.contains(r#""data_socket":"/tmp/bus/data.sock""#),
+            "{resp_json}"
+        );
         let resp_back: ControlResponse = serde_json::from_str(&resp_json).unwrap();
         assert!(resp_back.ok);
         assert_eq!(resp_back.bus_instance, "uuid-1");
@@ -488,6 +493,18 @@ mod tests {
         let hello_back: ControlHelloData =
             serde_json::from_str(resp_back.data.unwrap().get()).unwrap();
         assert_eq!(hello_back, hello);
+
+        // Backward compatibility: omitting data_socket deserializes to None and omits on serialize.
+        let hello_no_data: ControlHelloData = serde_json::from_str(
+            r#"{"local_host":"workstation","bus_instance":"uuid-1","host_ver":5,"stream_socket":"/tmp/bus/stream.sock"}"#,
+        )
+        .unwrap();
+        assert_eq!(hello_no_data.data_socket, None);
+        assert!(
+            !serde_json::to_string(&hello_no_data)
+                .unwrap()
+                .contains("data_socket")
+        );
 
         // Remote RPC reply omits bus_instance and host_ver (0) on the envelope.
         let remote_resp = ControlResponse {
