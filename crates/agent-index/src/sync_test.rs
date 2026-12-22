@@ -3682,3 +3682,196 @@ fn m8_ingest_guards_fail_closed_gitignore_and_side_disable_prune() {
         "1-RTT short-circuit after side prune"
     );
 }
+
+#[test]
+fn test_push_dry_run_whole_host_and_single_project() {
+    let Some(t) = throwaway("dry_run_preview") else {
+        return;
+    };
+    let pg = &t.0;
+
+    let edge = tempfile::tempdir().unwrap();
+    let root = edge.path().join("dev");
+    write_file(&root, "alpha/src/lib.rs", b"pub fn alpha_dry() {}\n");
+    write_file(&root, "beta/src/lib.rs", b"pub fn beta_dry() {}\n");
+    let mem_dir = edge.path().join("mem");
+    write_file(
+        &mem_dir,
+        "dry-note.md",
+        b"# Dry Note\n\nDry run memory content.\n",
+    );
+    let sess_file = edge.path().join("dry-sess.jsonl");
+    std::fs::write(
+        &sess_file,
+        "{\"type\":\"user\",\"timestamp\":\"2026-12-22T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"Hello dry run\"}}\n\
+         {\"type\":\"assistant\",\"timestamp\":\"2026-12-22T00:00:01Z\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Dry reply.\"}]}}\n",
+    )
+    .unwrap();
+    let sess_ref = SessionRef {
+        harness: "claude".into(),
+        session_id: "dry-sess-1".into(),
+        path: sess_file.to_string_lossy().into_owned(),
+        cwd: root.join("alpha").to_string_lossy().into_owned(),
+        title: "Dry session".into(),
+        size: 256,
+        mtime: "2026-12-22T00:00:01Z".into(),
+        parent: String::new(),
+    };
+
+    let mut ix = Index::open(&edge.path().join("index.db")).unwrap();
+    add_root(&ix, &root, "full").unwrap();
+    crawl(&mut ix, &CrawlOptions::default()).unwrap();
+
+    let cp_path = edge.path().join("cp.json");
+    let sess_cache_path = crate::push::SessionCache::path_for_checkpoint(&cp_path);
+    let base_opts = PushOptions {
+        hub_host: "hub".into(),
+        bandwidth_cap_bps: 0,
+        run_crawl: false,
+        dry_run: true,
+        checkpoint_path: Some(cp_path.clone()),
+        data_dir: edge.path().to_path_buf(),
+        memory_dirs: vec![mem_dir.clone()],
+        sessions: vec![sess_ref.clone()],
+        ..Default::default()
+    };
+
+    let row_count = || -> i64 {
+        pg.query(
+            "SELECT count(*) FROM entities WHERE origin_host = 'laptop-2'",
+            &[],
+        )
+        .unwrap()[0]
+            .get(0)
+    };
+    let stage_count = || -> i64 {
+        pg.query(
+            "SELECT count(*) FROM ingest_stage WHERE origin_host = 'laptop-2'",
+            &[],
+        )
+        .unwrap()[0]
+            .get(0)
+    };
+
+    // 1. Whole-host dry-run against empty hub: previews both projects + memory + session,
+    //    sends 0 batches, writes 0 hub rows, 0 staged rows, and 0 local checkpoint/cache files.
+    let (dry1, ing1) = sync_pair(
+        pg,
+        "laptop-2",
+        &mut ix,
+        &Config::default(),
+        &base_opts,
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    assert!(dry1.dry_run);
+    assert_eq!(dry1.projects_total, 2);
+    assert_eq!(dry1.projects_unchanged, 0);
+    assert_eq!(dry1.projects_pushed, 0);
+    assert_eq!(dry1.batches_sent, 0);
+    assert_eq!(dry1.blobs_sent, 0);
+    assert_eq!(dry1.files_loaded, 0);
+    assert_eq!(dry1.files_chunked, 0);
+    assert_eq!(
+        dry1.dry_run_projects_to_push
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["alpha", "beta"]
+    );
+    assert!(dry1.dry_run_blobs_wanted >= 2);
+    assert!(dry1.dry_run_chunks_wanted >= 2);
+    assert!(dry1.dry_run_projects_to_prune.is_empty());
+    assert_eq!(dry1.dry_run_memory_entities, 1);
+    assert!(dry1.dry_run_memory_changed);
+    assert_eq!(dry1.dry_run_session_entities, 1);
+    assert!(dry1.dry_run_sessions_changed);
+    assert!(dry1.dry_run_side_chunks_wanted >= 2);
+    assert_eq!(ing1.projects_committed, 0);
+    assert_eq!(ing1.batches_staged, 0);
+    assert_eq!(row_count(), 0, "dry-run must not write hub entities");
+    assert_eq!(stage_count(), 0, "dry-run must not stage hub batches");
+    assert!(!cp_path.exists(), "dry-run must not write checkpoint");
+    assert!(
+        !sess_cache_path.exists(),
+        "dry-run must not write session cache"
+    );
+
+    // 2. Real push populates alpha, beta, memory, and session on the hub.
+    let real_opts = PushOptions {
+        dry_run: false,
+        ..base_opts.clone()
+    };
+    let (push1, _) = sync_pair(
+        pg,
+        "laptop-2",
+        &mut ix,
+        &Config::default(),
+        &real_opts,
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    assert_eq!(push1.projects_pushed, 2);
+    let rows_after_push = row_count();
+    assert!(rows_after_push >= 4);
+
+    // 3. Single-project dry-run (`--project alpha`) after modifying alpha:
+    //    must report alpha to push, MUST NOT list `beta` in `dry_run_projects_to_prune`,
+    //    and must skip memories/sessions completely.
+    write_file(&root, "alpha/src/lib.rs", b"pub fn alpha_dry_v2() {}\n");
+    crawl(&mut ix, &CrawlOptions::default()).unwrap();
+    let single_dry_opts = PushOptions {
+        project: Some("alpha".into()),
+        dry_run: true,
+        ..base_opts.clone()
+    };
+    let (dry2, ing2) = sync_pair(
+        pg,
+        "laptop-2",
+        &mut ix,
+        &Config::default(),
+        &single_dry_opts,
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    assert!(dry2.dry_run);
+    assert_eq!(dry2.projects_total, 1);
+    assert_eq!(dry2.dry_run_projects_to_push.len(), 1);
+    assert_eq!(dry2.dry_run_projects_to_push[0].name, "alpha");
+    assert!(
+        dry2.dry_run_projects_to_prune.is_empty(),
+        "single-project dry-run must never report other remote projects as prunes"
+    );
+    assert_eq!(dry2.dry_run_memory_entities, 0);
+    assert!(!dry2.dry_run_memory_changed);
+    assert_eq!(dry2.dry_run_session_entities, 0);
+    assert!(!dry2.dry_run_sessions_changed);
+    assert_eq!(ing2.projects_committed, 0);
+    assert_eq!(row_count(), rows_after_push);
+
+    // 4. Remove `beta` locally, then run whole-host dry-run: must report `alpha` to push,
+    //    `beta` to prune, and memories/sessions unchanged without mutating hub rows.
+    std::fs::remove_dir_all(root.join("beta")).unwrap();
+    crawl(&mut ix, &CrawlOptions::default()).unwrap();
+    let (dry3, ing3) = sync_pair(
+        pg,
+        "laptop-2",
+        &mut ix,
+        &Config::default(),
+        &base_opts,
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    assert_eq!(
+        dry3.dry_run_projects_to_push
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["alpha"]
+    );
+    assert_eq!(dry3.dry_run_projects_to_prune, vec!["beta"]);
+    assert!(!dry3.dry_run_memory_changed);
+    assert!(!dry3.dry_run_sessions_changed);
+    assert_eq!(ing3.projects_committed, 0);
+    assert_eq!(
+        row_count(),
+        rows_after_push,
+        "beta must still exist on hub after dry-run"
+    );
+}

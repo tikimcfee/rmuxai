@@ -6,14 +6,15 @@ and a short summary. Ask it before grep and find: search ranks entities
 and gives their paths, show . says where you are and what is here, and
 tree PROJECT --depth 1 prints a project's map.
 
-Opt-in: agent index root add DIR adds a tree, and every directory directly
-under it becomes a project, a repo or not; agent index crawl reads them.
-A crawl is cheap and incremental: it re-reads only files whose git blob
-(or, outside git, content hash) changed, and carries renamed files'
-summaries and labels over, keeping the old id as an alias. It never
-indexes .env*, *.pem, *.key, id_* or *.p12 files, reads no file over 1 MB
-or binary file (an entity, no content), and never follows a symlink out
-of its project.
+Opt-in: agent index root add DIR adds a parent tree where every directory
+directly under it becomes a project, a repo or not; agent index project add DIR
+adds one standalone directory (or nested repo) as a single project without
+adding its parent tree. agent index crawl reads them. A crawl is cheap and
+incremental: it re-reads only files whose git blob (or, outside git, content
+hash) changed, and carries renamed files' summaries and labels over, keeping
+the old id as an alias. It never indexes .env*, *.pem, *.key, id_* or *.p12
+files, reads no file over 1 MB or binary file (an entity, no content), and
+never follows a symlink out of its project.
 
 Summaries in this version are seeds: what the code itself says (a crate's
 description and //! doc, a Go package comment, a docstring, a doc's first
@@ -29,6 +30,7 @@ Usage:
 
 Examples:
   agent index root add ~/dev
+  agent index project add ~/dev/alpha
   agent index crawl
   agent index search "word wall"
   agent index show .

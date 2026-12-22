@@ -61,6 +61,10 @@ pub struct PushOptions {
     pub codec: Codec,
     /// Run `crawl::crawl` before scanning ledger state.
     pub run_crawl: bool,
+    /// Preview projects, blobs/chunks needed, memories/sessions, and remote
+    /// prunes via read-only `HELLO` + `MANIFEST`/`WANT` without sending blobs,
+    /// committing on the hub, or writing local checkpoint/session cache.
+    pub dry_run: bool,
     /// Optional checkpoint file path for `resume_sync_id` persistence.
     pub checkpoint_path: Option<PathBuf>,
     /// Optional local memory directories to scrub and push.
@@ -79,6 +83,7 @@ impl Default for PushOptions {
             bandwidth_cap_bps: DEFAULT_BANDWIDTH_CAP_BPS,
             codec: Codec::Lz4,
             run_crawl: true,
+            dry_run: false,
             checkpoint_path: None,
             memory_dirs: Vec::new(),
             data_dir: PathBuf::new(),
@@ -172,11 +177,28 @@ impl SessionCache {
     }
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Per-project preview populated when [`PushOptions::dry_run`] is set.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DryRunProjectPreview {
+    pub name: String,
+    pub tree_digest: String,
+    pub entities: usize,
+    pub blobs_wanted: usize,
+    pub chunks_wanted: usize,
+    pub donor_hits: usize,
+}
+
 /// Report returned by [`push_over_stream`].
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct PushReport {
     pub hub_host: String,
     pub sync_id: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
     pub already_committed: bool,
     pub resume_accepted: bool,
     pub projects_total: usize,
@@ -197,6 +219,26 @@ pub struct PushReport {
     pub files_chunked: usize,
     /// Number of local session transcripts actually parsed from disk.
     pub sessions_parsed: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dry_run_projects_to_push: Vec<DryRunProjectPreview>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dry_run_projects_unchanged: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dry_run_projects_to_prune: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dry_run_memory_entities: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run_memory_changed: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dry_run_session_entities: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run_sessions_changed: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dry_run_side_chunks_wanted: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dry_run_blobs_wanted: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dry_run_chunks_wanted: usize,
 }
 
 /// Lightweight ledger-only snapshot of one project computed BEFORE `HELLO`
@@ -1384,6 +1426,7 @@ pub fn push_over_stream<S: Read + Write>(
     let mut report = PushReport {
         hub_host: opts.hub_host.clone(),
         sync_id: sync_id.clone(),
+        dry_run: opts.dry_run,
         projects_total: project_metas.len(),
         secret_files_blocked,
         pasted_blocks_dropped: prepared_side.pasted_blocks_dropped,
@@ -1427,6 +1470,26 @@ pub fn push_over_stream<S: Read + Write>(
     };
 
     if hello_ack.already_committed {
+        if opts.dry_run {
+            let mut unchanged = hello_ack.unchanged_projects;
+            unchanged.sort();
+            report.dry_run_projects_unchanged = unchanged;
+            if opts.project.is_none() {
+                report.dry_run_memory_entities = prepared_side
+                    .manifest
+                    .entities
+                    .iter()
+                    .filter(|e| e.corpus == "memory")
+                    .count();
+                report.dry_run_session_entities = prepared_side
+                    .manifest
+                    .entities
+                    .iter()
+                    .filter(|e| e.corpus == "session")
+                    .count();
+            }
+            return Ok(report);
+        }
         save_sess_cache(&next_sess_cache);
         if let Some(cp_path) = opts.checkpoint_path.as_deref() {
             PushCheckpoint::clear(cp_path);
@@ -1468,6 +1531,54 @@ pub fn push_over_stream<S: Read + Write>(
         && !hello_ack.removed_projects.is_empty()
         && changed_projects.is_empty()
         && !push_side;
+
+    if opts.dry_run {
+        let mut unchanged = hello_ack.unchanged_projects;
+        unchanged.sort();
+        report.dry_run_projects_unchanged = unchanged;
+        if opts.project.is_none() {
+            let mut to_prune = hello_ack.removed_projects;
+            to_prune.sort();
+            report.dry_run_projects_to_prune = to_prune;
+            report.dry_run_memory_entities = prepared_side
+                .manifest
+                .entities
+                .iter()
+                .filter(|e| e.corpus == "memory")
+                .count();
+            report.dry_run_session_entities = prepared_side
+                .manifest
+                .entities
+                .iter()
+                .filter(|e| e.corpus == "session")
+                .count();
+            report.dry_run_memory_changed = !hello_ack.unchanged_memory;
+            report.dry_run_sessions_changed = !hello_ack.unchanged_sessions;
+        }
+        changed_projects.sort_by(|a, b| a.summary.name.cmp(&b.summary.name));
+        for mut meta in changed_projects {
+            hydrate_manifest_hashes(&mut meta);
+            let want = send_manifest_and_want(stream, &meta.manifest, &mut report)?;
+            let blobs_wanted = want.want_blobs.len();
+            let chunks_wanted = want.want_chunks.len();
+            report.dry_run_blobs_wanted += blobs_wanted;
+            report.dry_run_chunks_wanted += chunks_wanted;
+            report.dry_run_projects_to_push.push(DryRunProjectPreview {
+                name: meta.summary.name,
+                tree_digest: meta.summary.tree_digest,
+                entities: meta.manifest.entities.len(),
+                blobs_wanted,
+                chunks_wanted,
+                donor_hits: want.donor_hits,
+            });
+        }
+        if push_side {
+            let want = send_manifest_and_want(stream, &prepared_side.manifest, &mut report)?;
+            report.dry_run_side_chunks_wanted = want.want_chunks.len();
+            report.dry_run_chunks_wanted += want.want_chunks.len();
+        }
+        return Ok(report);
+    }
 
     // 1-RTT merkle short-circuit: nothing changed and nothing to prune -> done!
     if changed_projects.is_empty() && !push_side && !need_prune_commit {

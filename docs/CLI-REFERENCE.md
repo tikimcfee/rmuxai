@@ -341,14 +341,17 @@ control plane cleanly.
 
 ### Multi-host index push (`agent index push` and `search --origin`)
 
-Edge hosts without a local Postgres instance can crawl locally and push indexed
-projects, memory notes, and sessions to the hub's `agent index watch` over
-`<bus_dir>/data.sock` (`capability: "index.sync/v1"`, `reliable_stream`):
+Edge hosts without a local Postgres instance can register trees
+(`agent index root add DIR`) or standalone repos (`agent index project add DIR`),
+crawl locally, and push indexed projects, memory notes, and sessions to the
+hub's `agent index watch` over `<bus_dir>/data.sock`
+(`capability: "index.sync/v1"`, `reliable_stream`):
 
 ```bash
-agent index push --hub <hub-host>            # incremental merkle push (streams only changed files)
-agent index push --hub <hub-host> --dry-run  # preview projects & digests without sending
-agent index search "query" --origin <host>   # filter hub search results by origin host (or "local")
+agent index push --hub <hub-host> --dry-run                # whole-host preview (projects, blobs/chunks, memories/sessions, prunes)
+agent index push --hub <hub-host>                          # whole-host push (all projects + remote pruning + memories/sessions)
+agent index push --hub <hub-host> --project <name>         # single-project push (skips memory/session upload and remote pruning)
+agent index search "query" --origin <host>                 # filter hub search results by origin host (or "local")
 ```
 
 Hub-local `agent index sync` and `--rebuild` preserve remote hosts' rows (and

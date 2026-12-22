@@ -1,9 +1,23 @@
-Push runs the local regex crawl across this host's discovered projects
-(reusing agent-index roots, .gitignore, skip-dirs.txt, and optional per-repo
-opt-out via [sync].skip_projects or a .rmuxai-no-index file) and streams
-hygiene-filtered metadata, chunks and content-addressed blobs over
-<bus_dir>/data.sock (capability index.sync/v1, reliable_stream, Priority -10)
-into the hub's Postgres index watcher.
+Push runs the local regex crawl across this host's registered projects
+(added via agent index root add DIR or agent index project add DIR, reusing
+.gitignore, skip-dirs.txt, and optional per-repo opt-out via
+[sync].skip_projects or a .rmuxai-no-index file) and streams hygiene-filtered
+metadata, chunks and content-addressed blobs over <bus_dir>/data.sock
+(capability index.sync/v1, reliable_stream, Priority -10) into the hub's
+Postgres index watcher.
+
+Two scopes:
+- Whole-host push (no --project): pushes every discovered non-opted-out project,
+  prunes remote projects on the hub that were removed locally, and uploads
+  redacted memory notes and session transcripts (controlled by
+  [sync].include_memory and [sync].include_sessions).
+- Single-project push (--project NAME): pushes only that one repo; skips local
+  memory/session scanning and upload, and does not prune other remote projects.
+
+Use --dry-run to preview what would be pushed, skipped, or pruned against the
+hub (including wanted blobs/chunks, donor hits, and memory/session counts)
+without sending blobs or modifying hub state (add --no-crawl to also skip the
+local crawl).
 
 Mandatory pre-wire edge hygiene runs before serialization: .env*, SSH keys,
 *.pem/*.key/*.p12/*.pfx/*.keystore/*.jks, ignored files, symlink escapes,
@@ -16,18 +30,21 @@ Usage:
   agent index push [flags]
 
 Examples:
+  agent index push --dry-run
   agent index push
+  agent index push --hub hub --project alpha --dry-run
   agent index push --hub hub --project alpha
   agent index push --bandwidth-cap 4194304 --json
 
 Flags:
       --bandwidth-cap int   Bandwidth cap in bytes/sec for blob streaming (default: 4194304 = 4 MiB/s; 0: uncapped)
       --config string       The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)
+      --dry-run             Preview projects, blobs/chunks, memories/sessions, and remote prunes without sending blobs or modifying hub state
   -h, --help                help for push
       --hub string          Target hub host to push to (default: [sync].hub, else the bus host serving an index)
       --json                Print the push report as JSON
       --no-crawl            Skip running a local crawl first and push the current ledger state
-      --project string      Push only this project (default: all discovered projects not opted out)
+      --project string      Push only this single project (skips memory/session upload and remote project pruning; default: whole-host push)
 
 Global Flags:
       --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)

@@ -30,14 +30,15 @@ and a short summary. Ask it before grep and find: search ranks entities
 and gives their paths, show . says where you are and what is here, and
 tree PROJECT --depth 1 prints a project's map.
 
-Opt-in: agent index root add DIR adds a tree, and every directory directly
-under it becomes a project, a repo or not; agent index crawl reads them.
-A crawl is cheap and incremental: it re-reads only files whose git blob
-(or, outside git, content hash) changed, and carries renamed files'
-summaries and labels over, keeping the old id as an alias. It never
-indexes .env*, *.pem, *.key, id_* or *.p12 files, reads no file over 1 MB
-or binary file (an entity, no content), and never follows a symlink out
-of its project.
+Opt-in: agent index root add DIR adds a parent tree where every directory
+directly under it becomes a project, a repo or not; agent index project add DIR
+adds one standalone directory (or nested repo) as a single project without
+adding its parent tree. agent index crawl reads them. A crawl is cheap and
+incremental: it re-reads only files whose git blob (or, outside git, content
+hash) changed, and carries renamed files' summaries and labels over, keeping
+the old id as an alias. It never indexes .env*, *.pem, *.key, id_* or *.p12
+files, reads no file over 1 MB or binary file (an entity, no content), and
+never follows a symlink out of its project.
 
 Summaries in this version are seeds: what the code itself says (a crate's
 description and //! doc, a Go package comment, a docstring, a doc's first
@@ -47,6 +48,7 @@ Freshness reads seed (only a seed exists), fresh, stale or none.
 The index lives in index.db beside this binary's rmuxai.db; everything
 but labels a person or a glossary added is rebuilt by crawl --rebuild."#,
     example: r#"  agent index root add ~/dev
+  agent index project add ~/dev/alpha
   agent index crawl
   agent index search "word wall"
   agent index show .
@@ -3245,12 +3247,26 @@ fn run_sync(ctx: &Ctx, a: &SyncArgs) -> anyhow::Result<()> {
 pub const PUSH: Doc = Doc {
     use_line: "push",
     short: "Crawl locally and push indexed projects to the hub over the data plane (index.sync/v1)",
-    long: r#"Push runs the local regex crawl across this host's discovered projects
-(reusing agent-index roots, .gitignore, skip-dirs.txt, and optional per-repo
-opt-out via [sync].skip_projects or a .rmuxai-no-index file) and streams
-hygiene-filtered metadata, chunks and content-addressed blobs over
-<bus_dir>/data.sock (capability index.sync/v1, reliable_stream, Priority -10)
-into the hub's Postgres index watcher.
+    long: r#"Push runs the local regex crawl across this host's registered projects
+(added via agent index root add DIR or agent index project add DIR, reusing
+.gitignore, skip-dirs.txt, and optional per-repo opt-out via
+[sync].skip_projects or a .rmuxai-no-index file) and streams hygiene-filtered
+metadata, chunks and content-addressed blobs over <bus_dir>/data.sock
+(capability index.sync/v1, reliable_stream, Priority -10) into the hub's
+Postgres index watcher.
+
+Two scopes:
+- Whole-host push (no --project): pushes every discovered non-opted-out project,
+  prunes remote projects on the hub that were removed locally, and uploads
+  redacted memory notes and session transcripts (controlled by
+  [sync].include_memory and [sync].include_sessions).
+- Single-project push (--project NAME): pushes only that one repo; skips local
+  memory/session scanning and upload, and does not prune other remote projects.
+
+Use --dry-run to preview what would be pushed, skipped, or pruned against the
+hub (including wanted blobs/chunks, donor hits, and memory/session counts)
+without sending blobs or modifying hub state (add --no-crawl to also skip the
+local crawl).
 
 Mandatory pre-wire edge hygiene runs before serialization: .env*, SSH keys,
 *.pem/*.key/*.p12/*.pfx/*.keystore/*.jks, ignored files, symlink escapes,
@@ -3258,7 +3274,9 @@ binaries and files over 1 MB are never sent; memory notes and sessions are
 redacted and #pasted blocks are hard-dropped. Unchanged projects short-circuit
 in 1 RTT by SHA-256 tree_digest, fleet-wide donors avoid re-sending shared
 content, and interrupted transfers resume via checkpointed resume_sync_id."#,
-    example: r#"  agent index push
+    example: r#"  agent index push --dry-run
+  agent index push
+  agent index push --hub hub --project alpha --dry-run
   agent index push --hub hub --project alpha
   agent index push --bandwidth-cap 4194304 --json"#,
     args: ArgRule::None,
@@ -3278,9 +3296,14 @@ pub struct PushArgs {
         long = "project",
         value_name = "string",
         default_value = "",
-        help = "Push only this project (default: all discovered projects not opted out)"
+        help = "Push only this single project (skips memory/session upload and remote project pruning; default: whole-host push)"
     )]
     pub project: String,
+    #[arg(
+        long = "dry-run",
+        help = "Preview projects, blobs/chunks, memories/sessions, and remote prunes without sending blobs or modifying hub state"
+    )]
+    pub dry_run: bool,
     #[arg(
         long = "bandwidth-cap",
         value_name = "int",
@@ -3359,12 +3382,13 @@ fn run_push(ctx: &Ctx, a: &PushArgs) -> anyhow::Result<()> {
         .unwrap_or(Path::new("."))
         .join("index-push-checkpoint.json");
 
-    let memory_dirs = if cfg.sync.include_memory {
+    let whole_host = a.project.is_empty();
+    let memory_dirs = if whole_host && cfg.sync.include_memory {
         agent_index::pg::side::expand_dirs(&cfg.memory.dirs, &data_dir)
     } else {
         Vec::new()
     };
-    let sessions = if cfg.sync.include_sessions && !cfg.sessions.off {
+    let sessions = if whole_host && cfg.sync.include_sessions && !cfg.sessions.off {
         agent_discovery::scan(&super::transcript::session_dirs(ctx))
             .into_iter()
             .map(|s| agent_index::pg::sessions::SessionRef {
@@ -3392,10 +3416,11 @@ fn run_push(ctx: &Ctx, a: &PushArgs) -> anyhow::Result<()> {
 
     let opts = agent_index::push::PushOptions {
         hub_host: hub.clone(),
-        project: (!a.project.is_empty()).then(|| a.project.clone()),
+        project: (!whole_host).then(|| a.project.clone()),
         bandwidth_cap_bps: bw_cap,
         codec: agent_index::sync_wire::Codec::Lz4,
         run_crawl: !a.no_crawl,
+        dry_run: a.dry_run,
         checkpoint_path: Some(checkpoint_path),
         memory_dirs,
         data_dir,
@@ -3404,6 +3429,102 @@ fn run_push(ctx: &Ctx, a: &PushArgs) -> anyhow::Result<()> {
     let rep = agent_index::push::push_over_stream(&mut ix, &cfg, &opts, &mut stream)?;
     if a.json {
         return ctx.print_json(&rep);
+    }
+    if rep.dry_run {
+        let mut out = String::new();
+        let _ = writeln!(
+            out,
+            "Dry run (no blobs sent, no hub state changed) -> {hub}:"
+        );
+        if whole_host {
+            let _ = writeln!(
+                out,
+                "  mode: whole-host (all projects + remote pruning + memories/sessions)"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  mode: single-project ({}; skips memories/sessions and remote pruning)",
+                a.project
+            );
+        }
+        let _ = writeln!(
+            out,
+            "  projects: {} total ({} unchanged, {} to push, {} to prune)",
+            rep.projects_total,
+            rep.projects_unchanged,
+            rep.dry_run_projects_to_push.len(),
+            rep.dry_run_projects_to_prune.len()
+        );
+        for p in &rep.dry_run_projects_to_push {
+            let short_dig: String = p.tree_digest.chars().take(12).collect();
+            let _ = writeln!(
+                out,
+                "    push {}  digest={}  entities={}  blobs={}  chunks={}  donor_hits={}",
+                p.name, short_dig, p.entities, p.blobs_wanted, p.chunks_wanted, p.donor_hits
+            );
+        }
+        if !rep.dry_run_projects_unchanged.is_empty() {
+            let _ = writeln!(
+                out,
+                "    unchanged: {}",
+                rep.dry_run_projects_unchanged.join(", ")
+            );
+        }
+        if !rep.dry_run_projects_to_prune.is_empty() {
+            let _ = writeln!(
+                out,
+                "    prune: {}",
+                rep.dry_run_projects_to_prune.join(", ")
+            );
+        }
+        if whole_host {
+            let mem_state = if rep.dry_run_memory_changed {
+                if rep.dry_run_memory_entities == 0 {
+                    "changed (would prune remote memory rows)"
+                } else {
+                    "changed"
+                }
+            } else {
+                "unchanged"
+            };
+            let sess_state = if rep.dry_run_sessions_changed {
+                if rep.dry_run_session_entities == 0 {
+                    "changed (would prune remote session rows)"
+                } else {
+                    "changed"
+                }
+            } else {
+                "unchanged"
+            };
+            let _ = writeln!(
+                out,
+                "  memories: {} entities ({mem_state})",
+                rep.dry_run_memory_entities
+            );
+            let _ = writeln!(
+                out,
+                "  sessions: {} entities ({sess_state})",
+                rep.dry_run_session_entities
+            );
+            if rep.dry_run_side_chunks_wanted > 0 {
+                let _ = writeln!(
+                    out,
+                    "  side chunks wanted: {}",
+                    rep.dry_run_side_chunks_wanted
+                );
+            }
+        }
+        let _ = writeln!(
+            out,
+            "  totals: {} blobs wanted, {} chunks wanted, {} donor hits ({} secret files blocked, {} pasted blocks dropped)",
+            rep.dry_run_blobs_wanted,
+            rep.dry_run_chunks_wanted,
+            rep.donor_hits,
+            rep.secret_files_blocked,
+            rep.pasted_blocks_dropped
+        );
+        return ctx.write_out(&out);
     }
     if rep.already_committed {
         return ctx.write_out(&format!(
