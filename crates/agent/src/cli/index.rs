@@ -608,7 +608,26 @@ pub(crate) fn run_index_sync_listener_loop(
     let data_sock = agent_bus::dp::data_socket_path(bus_dir);
     let stop_fd = stop_rd.as_raw_fd();
 
-    let poll_two = |fd_a: i32, fd_b: i32| -> (bool, bool) {
+    let stop_requested = || -> bool {
+        let mut pfd = libc::pollfd {
+            fd: stop_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: valid 1-element pollfd with timeout 0 (non-blocking).
+            let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+            if rc < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return true;
+            }
+            return (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0;
+        }
+    };
+
+    let poll_two = |fd_a: i32, fd_b: i32, timeout_ms: i32| -> (libc::c_short, bool) {
         let mut fds = [
             libc::pollfd {
                 fd: fd_a,
@@ -623,48 +642,85 @@ pub(crate) fn run_index_sync_listener_loop(
         ];
         loop {
             // SAFETY: valid 2-element pollfd array.
-            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+            let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout_ms) };
             if rc < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == std::io::ErrorKind::Interrupted {
                     continue;
                 }
-                return (false, true);
+                return (0, true);
             }
-            let a_ready = (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0;
             let b_ready = (fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0;
-            return (a_ready, b_ready);
+            return (fds[0].revents, b_ready);
         }
     };
 
-    let mut watcher = super::bus_dir_watch::BusDirWatcher::open(bus_dir);
-    let mut wait_for_data_sock = || -> bool {
+    let mut watcher = super::bus_dir_watch::BusDirWatcher::open_entries(bus_dir, |name| {
+        name == agent_bus::dp::DATA_SOCKET_FILE.as_bytes()
+    });
+    let wait_for_data_sock = |watcher: &mut super::bus_dir_watch::BusDirWatcher,
+                              require_event: bool|
+     -> bool {
+        let mut need_event = require_event;
         loop {
-            if data_sock.exists() {
+            if stop_requested() {
+                return false;
+            }
+            if !need_event && data_sock.exists() {
                 return true;
             }
             if watcher.refresh(bus_dir) {
+                if data_sock.exists() {
+                    return true;
+                }
                 continue;
             }
             let Some(wfd) = watcher.raw_fd() else {
-                return false;
+                // Without inotify, park cleanly on `stop_fd` rather than busy-spinning.
+                let mut pfd = libc::pollfd {
+                    fd: stop_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                loop {
+                    // SAFETY: valid 1-element pollfd.
+                    let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+                    if rc < 0
+                        && std::io::Error::last_os_error().kind()
+                            == std::io::ErrorKind::Interrupted
+                    {
+                        continue;
+                    }
+                    return false;
+                }
             };
-            let (ev, stop) = poll_two(wfd, stop_fd);
+            let (ev_revents, stop) = poll_two(wfd, stop_fd, -1);
             if stop {
                 return false;
             }
-            if ev {
-                watcher.drain_events(libc::POLLIN);
+            if ev_revents != 0 && watcher.drain_relevant(ev_revents) {
+                need_event = false;
             }
         }
     };
 
     loop {
-        if !data_sock.exists() && !wait_for_data_sock() {
+        if stop_requested() {
             return;
         }
+        if !data_sock.exists() && !wait_for_data_sock(&mut watcher, false) {
+            return;
+        }
+        if stop_requested() {
+            return;
+        }
+        // Drain pre-connect directory events BEFORE connecting so a concurrent
+        // `data.sock` recreation during a failed connect still wakes `wait_for_data_sock`.
+        let _ = watcher.refresh(bus_dir);
+        watcher.drain_events(libc::POLLIN);
+
         let Ok(mut listen_sock) = UnixStream::connect(&data_sock) else {
-            if !wait_for_data_sock() {
+            if !wait_for_data_sock(&mut watcher, true) {
                 return;
             }
             continue;
@@ -680,16 +736,31 @@ pub(crate) fn run_index_sync_listener_loop(
         let mut line = serde_json::to_vec(&req).unwrap_or_default();
         line.push(b'\n');
         if listen_sock.write_all(&line).is_err() {
-            if !wait_for_data_sock() {
+            if !wait_for_data_sock(&mut watcher, true) {
                 return;
             }
             continue;
         }
-        // Read 1-line JSON listen ack byte-by-byte.
+        // Read 1-line JSON listen ack byte-by-byte while supervising `stop_fd`.
         let mut ack_buf = Vec::with_capacity(256);
         let mut b = [0u8; 1];
         let mut ack_ok = false;
+        let ack_deadline = std::time::Instant::now() + Duration::from_secs(10);
         loop {
+            let rem_ms = ack_deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis()
+                .min(i32::MAX as u128) as i32;
+            if rem_ms == 0 {
+                break;
+            }
+            let (sock_revents, stop) = poll_two(listen_sock.as_raw_fd(), stop_fd, rem_ms);
+            if stop {
+                return;
+            }
+            if sock_revents == 0 {
+                break;
+            }
             match listen_sock.read(&mut b) {
                 Ok(0) | Err(_) => break,
                 Ok(_) if b[0] == b'\n' => {
@@ -707,7 +778,8 @@ pub(crate) fn run_index_sync_listener_loop(
             }
         }
         if !ack_ok {
-            if !wait_for_data_sock() {
+            drop(listen_sock);
+            if !wait_for_data_sock(&mut watcher, true) {
                 return;
             }
             continue;
@@ -717,11 +789,11 @@ pub(crate) fn run_index_sync_listener_loop(
 
         let mut notice_buf = [0u8; 4096];
         loop {
-            let (sock_ready, stop) = poll_two(listen_sock.as_raw_fd(), stop_fd);
+            let (sock_revents, stop) = poll_two(listen_sock.as_raw_fd(), stop_fd, -1);
             if stop {
                 return;
             }
-            if !sock_ready {
+            if (sock_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) == 0 {
                 continue;
             }
             let (n, mut ch_fd) = match agent_bus::dp::recv_one_fd_blocking(&listen_sock, &mut notice_buf) {

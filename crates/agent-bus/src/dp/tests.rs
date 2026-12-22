@@ -2564,3 +2564,933 @@ async fn data_sock_split_ctrl_data_fd_datagrams_i8_latest_wins_reset_and_telemet
     leaf_ep.shutdown().await;
     hub_ep.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests for adversarial review defects (#2, #5, #6, #7, #9, #11-#15)
+// ---------------------------------------------------------------------------
+
+async fn read_line_tokio_unix(sock: &UnixStream) -> String {
+    let mut line = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        sock.readable().await.expect("unix readable");
+        match sock.try_io(Interest::READABLE, || {
+            // SAFETY: open connected socket fd and 1-byte buffer.
+            let n = unsafe {
+                libc::recv(
+                    sock.as_raw_fd(),
+                    b.as_mut_ptr().cast(),
+                    1,
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if n < 0 {
+                Err(std::io::Error::last_os_error())
+            } else {
+                Ok(n as usize)
+            }
+        }) {
+            Ok(0) => panic!("unexpected EOF reading line"),
+            Ok(_) if b[0] == b'\n' => return String::from_utf8(line).unwrap(),
+            Ok(_) => line.push(b[0]),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => panic!("read_line_tokio_unix failed: {e}"),
+        }
+    }
+}
+
+#[test]
+fn dp_public_ca_chain_refused_by_pinned_server_and_client_verifiers() {
+    use rustls::CertificateError;
+    use rustls::client::danger::ServerCertVerifier as _;
+    use rustls::server::danger::ClientCertVerifier as _;
+    use rustls_pki_types::pem::PemObject as _;
+    use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
+
+    use crate::dp::config::DESKTOP_DATAGRAM_RECEIVE_BUFFER;
+    use crate::dp::tls::{PinnedClientVerifier, PinnedServerVerifier};
+
+    const PUBLIC_CHAIN: &[u8] = include_bytes!("../../testdata/public-ca/example.com-chain.pem");
+    const CAPTURED_AT: u64 = 1_795_886_575;
+
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(PUBLIC_CHAIN)
+        .collect::<Result<Vec<_>, _>>()
+        .expect("parse public CA chain fixture");
+    assert!(certs.len() >= 2);
+    let now = UnixTime::since_unix_epoch(Duration::from_secs(CAPTURED_AT));
+    let server_name = ServerName::try_from("example.com".to_string()).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+
+    // 1. Empty PeerTrustTable: both verifiers refuse the publicly signed chain.
+    let empty_trust = PeerTrustTable::new();
+    let srv_v_empty = PinnedServerVerifier::new(empty_trust.clone(), Arc::clone(&provider));
+    let cli_v_empty = PinnedClientVerifier::new(empty_trust, Arc::clone(&provider));
+    assert_eq!(
+        srv_v_empty
+            .verify_server_cert(&certs[0], &certs[1..], &server_name, &[], now)
+            .unwrap_err(),
+        rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)
+    );
+    assert_eq!(
+        cli_v_empty
+            .verify_client_cert(&certs[0], &certs[1..], now)
+            .unwrap_err(),
+        rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)
+    );
+
+    // 2. Populated PeerTrustTable (with a blessed fleet host `hub`):
+    //    - public-CA chain presented for `example.com` is refused as `UnknownIssuer`
+    //    - public-CA chain presented for `hub` is refused as `NotValidForName`
+    //    - public-CA chain presented as a client cert is refused as `UnknownIssuer`
+    let (_d, blessed) = make_identity("hub");
+    let populated = PeerTrustTable::new();
+    populated.upsert_peer("hub", &blessed.cert_sha).unwrap();
+    let srv_v = PinnedServerVerifier::new(populated.clone(), Arc::clone(&provider));
+    let cli_v = PinnedClientVerifier::new(populated, provider);
+    assert_eq!(
+        srv_v
+            .verify_server_cert(&certs[0], &certs[1..], &server_name, &[], now)
+            .unwrap_err(),
+        rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)
+    );
+    let hub_name = ServerName::try_from("hub".to_string()).unwrap();
+    assert_eq!(
+        srv_v
+            .verify_server_cert(&certs[0], &certs[1..], &hub_name, &[], now)
+            .unwrap_err(),
+        rustls::Error::InvalidCertificate(CertificateError::NotValidForName)
+    );
+    assert_eq!(
+        cli_v
+            .verify_client_cert(&certs[0], &certs[1..], now)
+            .unwrap_err(),
+        rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)
+    );
+
+    // 3. Desktop datagram receive buffer matches PLAN.md §2.3 (256 KiB).
+    assert_eq!(DESKTOP_DATAGRAM_RECEIVE_BUFFER, 256 * 1024);
+}
+
+#[test]
+fn data_frame_outbox_preserves_promoted_reset_telemetry_and_separates_datagrams() {
+    use std::io;
+
+    use crate::dp::channel::ERR_SUPERSEDED;
+    use crate::dp::data_frame::{DataFrame, DataFrameOutbox, PathTelemetry, read_data_frame};
+
+    struct BlockingWriter;
+    impl Write for BlockingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct LimitedWriter {
+        out: Vec<u8>,
+        remaining: usize,
+    }
+    impl Write for LimitedWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.remaining == 0 {
+                return Err(io::Error::from(io::ErrorKind::WouldBlock));
+            }
+            let n = buf.len().min(self.remaining);
+            self.out.extend_from_slice(&buf[..n]);
+            self.remaining -= n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    // Part A: Promoted `OP_STREAM_RESET` at offset == 0 must NEVER be evicted by a
+    // superseding `StreamNew`!
+    let mut outbox = DataFrameOutbox::new();
+    let reset = DataFrame::StreamReset {
+        stream_id: 0,
+        error_code: ERR_SUPERSEDED,
+    };
+    outbox.push(&reset).unwrap();
+    assert!(!outbox.flush(&mut BlockingWriter).unwrap());
+    let gop2 = DataFrame::StreamNew(b"gop2-idr".to_vec());
+    outbox.push(&gop2).unwrap();
+    let mut wire = Vec::new();
+    assert!(outbox.flush(&mut wire).unwrap());
+    let mut cur = &wire[..];
+    assert_eq!(read_data_frame(&mut cur).unwrap(), reset);
+    assert_eq!(read_data_frame(&mut cur).unwrap(), gop2);
+    assert!(cur.is_empty());
+
+    // Part B: Promoted `OP_PATH_TELEMETRY` at offset == 0 must NEVER be evicted by
+    // `StreamNew` or `StreamReset`!
+    let mut outbox2 = DataFrameOutbox::new();
+    let telem = DataFrame::PathTelemetry(PathTelemetry {
+        srtt_us: 1200,
+        cwnd_bytes: 32_768,
+        lost_packets: 1,
+        max_datagram_payload: 1200,
+        tx_queue_age_ms: 4,
+        flags: 0,
+        pacing_rate_kbps: 10_000,
+    });
+    outbox2.push(&telem).unwrap();
+    assert!(!outbox2.flush(&mut BlockingWriter).unwrap());
+    outbox2.push(&gop2).unwrap();
+    let mut wire2 = Vec::new();
+    assert!(outbox2.flush(&mut wire2).unwrap());
+    let mut cur2 = &wire2[..];
+    assert_eq!(read_data_frame(&mut cur2).unwrap(), telem);
+    assert_eq!(read_data_frame(&mut cur2).unwrap(), gop2);
+    assert!(cur2.is_empty());
+
+    // Part C: Pushing `Datagram` frames must NEVER overwrite a queued `StreamNew` or
+    // `StreamAppend` in `pending_stream`!
+    let mut outbox3 = DataFrameOutbox::new();
+    let s_new = DataFrame::StreamNew(b"gop1-idr-payload".to_vec());
+    let s_app = DataFrame::StreamAppend(b"gop1-p1-payload".to_vec());
+    let dg1 = DataFrame::Datagram(b"cursor-old".to_vec());
+    let dg2 = DataFrame::Datagram(b"cursor-new".to_vec());
+    outbox3.push(&s_new).unwrap();
+    let mut partial = LimitedWriter {
+        out: Vec::new(),
+        remaining: 3,
+    };
+    assert!(!outbox3.flush(&mut partial).unwrap());
+    outbox3.push(&s_app).unwrap();
+    outbox3.push(&dg1).unwrap();
+    outbox3.push(&dg2).unwrap();
+    assert_eq!(outbox3.evicted_count(), 1, "only dg1 evicted by dg2");
+    assert!(outbox3.flush(&mut partial.out).unwrap());
+
+    let mut cur3 = &partial.out[..];
+    let mut decoded = Vec::new();
+    while !cur3.is_empty() {
+        decoded.push(read_data_frame(&mut cur3).unwrap());
+    }
+    assert_eq!(decoded[0], s_new);
+    assert!(decoded.contains(&s_app), "StreamAppend lost: {decoded:?}");
+    assert!(decoded.contains(&dg2), "newest Datagram lost: {decoded:?}");
+    assert!(!decoded.contains(&dg1), "older Datagram should be evicted");
+}
+
+#[tokio::test]
+async fn close_matrix_row1_idle_close_race_drains_error_restart() {
+    use crate::dp::close::ERR_CONN_IDLE;
+
+    let (_d1, hub_id) = make_identity("hub");
+    let (_d2, ws_id) = make_identity("workstation");
+
+    // Part A: Target writes `ERROR restart\n` + FIN, awaits `send.stopped()`, and
+    // immediately closes the QUIC connection with `ERR_CONN_IDLE` BEFORE Caller's
+    // `bridge_stream` even starts polling! Caller MUST still deliver all bytes + EOF.
+    let (cli_ep, srv_ep, cli_conn, srv_conn) = setup_raw_quic_pair(&ws_id, &hub_id).await;
+    let (mut c_send, c_recv) = cli_conn.open_bi().await.unwrap();
+    c_send.write_all(b"H").await.unwrap();
+    let (mut s_send, mut s_recv) = srv_conn.accept_bi().await.unwrap();
+    let mut h = [0u8; 1];
+    s_recv.read_exact(&mut h).await.unwrap();
+
+    s_send.write_all(b"ERROR restart\n").await.unwrap();
+    s_send.finish().unwrap();
+    let _ = s_send.stopped().await;
+    // Immediately emit CONNECTION_CLOSE(ERR_CONN_IDLE) just like `ActiveStreamGuard::drop`!
+    srv_conn.close(quinn::VarInt::from_u32(ERR_CONN_IDLE), b"idle");
+
+    // Wait deterministically until Caller's QUIC stack has processed CONNECTION_CLOSE(ERR_CONN_IDLE),
+    // guaranteeing `send.stopped()` is already ready on the very first poll of `biased; select!`.
+    let _ = tokio::time::timeout(TEST_TIMEOUT, cli_conn.closed())
+        .await
+        .expect("caller observed CONNECTION_CLOSE(ERR_CONN_IDLE)");
+
+    let (viewer_app, viewer_bridge) = UnixStream::pair().unwrap();
+    let caller_task = tokio::spawn(bridge_stream(
+        BridgeRole::Caller,
+        viewer_bridge,
+        c_send,
+        c_recv,
+        Vec::new(),
+        b"PRE:".to_vec(),
+        None,
+    ));
+
+    let got = tokio::time::timeout(TEST_TIMEOUT, read_to_eof_tokio_unix(&viewer_app))
+        .await
+        .expect("viewer drained ERROR restart despite ERR_CONN_IDLE race");
+    assert_eq!(got, b"PRE:ERROR restart\n");
+    drop(viewer_app);
+
+    let caller_out = tokio::time::timeout(TEST_TIMEOUT, caller_task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(caller_out.reason, BridgeExitReason::RemoteEof);
+
+    cli_ep.close(quinn::VarInt::from_u32(0), b"done");
+    srv_ep.close(quinn::VarInt::from_u32(0), b"done");
+
+    // Part B: Negative control — if Target did NOT finish its send stream before
+    // `ERR_CONN_IDLE`, Caller must still detect ConnectionLost when `recv.read()` fails.
+    let (cli_ep2, srv_ep2, cli_conn2, srv_conn2) = setup_raw_quic_pair(&ws_id, &hub_id).await;
+    let (mut c2_send, c2_recv) = cli_conn2.open_bi().await.unwrap();
+    c2_send.write_all(b"H").await.unwrap();
+    let (_s2_send, mut s2_recv) = srv_conn2.accept_bi().await.unwrap();
+    s2_recv.read_exact(&mut h).await.unwrap();
+    srv_conn2.close(quinn::VarInt::from_u32(ERR_CONN_IDLE), b"premature");
+    let _ = tokio::time::timeout(TEST_TIMEOUT, cli_conn2.closed())
+        .await
+        .unwrap();
+
+    let (viewer_app2, viewer_bridge2) = UnixStream::pair().unwrap();
+    let caller_out2 = tokio::time::timeout(
+        TEST_TIMEOUT,
+        bridge_stream(
+            BridgeRole::Caller,
+            viewer_bridge2,
+            c2_send,
+            c2_recv,
+            Vec::new(),
+            Vec::new(),
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(caller_out2.reason, BridgeExitReason::ConnectionLost);
+    drop(viewer_app2);
+
+    cli_ep2.close(quinn::VarInt::from_u32(0), b"done");
+    srv_ep2.close(quinn::VarInt::from_u32(0), b"done");
+}
+
+#[tokio::test]
+async fn concurrent_cold_start_dials_coalesce_and_never_kill_live_streams() {
+    let (_d1, hub_id) = make_identity("hub");
+    let (_d2, ws_id) = make_identity("workstation");
+
+    let hub_ep = DpEndpoint::bind(
+        &hub_id,
+        trust_of(&[&ws_id]),
+        DpConfig::hub("127.0.0.1:0".parse().unwrap()),
+    )
+    .unwrap();
+    let hub_addr = hub_ep.local_addr().unwrap().to_string();
+
+    // Echo target service so every concurrent stream proves live end-to-end I/O.
+    hub_ep.set_resolver(Some(target_resolver_fn(|_caller, _svc| async move {
+        let (srv_bridge, srv_app) = UnixStream::pair().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let mut off = 0usize;
+            while off < 8 {
+                if srv_app.readable().await.is_err() {
+                    return;
+                }
+                match srv_app.try_read(&mut buf[off..]) {
+                    Ok(0) => return,
+                    Ok(n) => off += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(_) => return,
+                }
+            }
+            write_all_tokio_unix(&srv_app, &buf[..off]).await;
+            drop(srv_app);
+        });
+        Ok(ResolvedTarget {
+            stream: srv_bridge,
+            on_close: None,
+        })
+    })));
+
+    let leaf_ep = DpEndpoint::bind(&ws_id, trust_of(&[&hub_id]), DpConfig::leaf()).unwrap();
+
+    // Fire 8 concurrent cold-start opens simultaneously before any PeerConn exists!
+    let mut handles = Vec::new();
+    for i in 0u8..8 {
+        let ep = leaf_ep.clone();
+        let addr = hub_addr.clone();
+        handles.push(tokio::spawn(async move {
+            let (viewer, viewer_bridge) = UnixStream::pair().unwrap();
+            let outcome = ep
+                .dial_and_bridge(
+                    DpDialParams::new("hub", "termd/agents")
+                        .with_peer_addr(&addr)
+                        .with_write_ok_reply(true),
+                    viewer_bridge,
+                )
+                .await;
+            assert_eq!(outcome, DpDialOutcome::Connected, "caller {i} failed");
+            let reply = read_line_tokio_unix(&viewer).await;
+            assert_eq!(reply, "{\"ok\":true}", "caller {i} bad reply");
+            let msg = format!("PING-{i:03}");
+            write_all_tokio_unix(&viewer, msg.as_bytes()).await;
+            let got = read_to_eof_tokio_unix(&viewer).await;
+            assert_eq!(got, msg.as_bytes(), "caller {i} aborted mid-stream!");
+            drop(viewer);
+        }));
+    }
+
+    for h in handles {
+        tokio::time::timeout(TEST_TIMEOUT, h)
+            .await
+            .expect("concurrent cold-start open timed out")
+            .unwrap();
+    }
+
+    tokio::time::timeout(TEST_TIMEOUT, leaf_ep.wait_all_connections_closed())
+        .await
+        .expect("leaf idle close after concurrent opens");
+    tokio::time::timeout(TEST_TIMEOUT, hub_ep.wait_all_connections_closed())
+        .await
+        .expect("hub idle close after concurrent opens");
+
+    // Part B: Verify a second inbound connection from the same peer identity does NOT
+    // kill an active stream on the first connection (`install_peer_conn` evicts & drains).
+    let leaf_ep2 = DpEndpoint::bind(&ws_id, trust_of(&[&hub_id]), DpConfig::leaf()).unwrap();
+    let (v1, v1_bridge) = UnixStream::pair().unwrap();
+    assert_eq!(
+        leaf_ep
+            .dial_and_bridge(
+                DpDialParams::new("hub", "termd/agents")
+                    .with_peer_addr(&hub_addr)
+                    .with_write_ok_reply(true),
+                v1_bridge,
+            )
+            .await,
+        DpDialOutcome::Connected
+    );
+    assert_eq!(read_line_tokio_unix(&v1).await, "{\"ok\":true}");
+
+    // Second independent endpoint with same identity dials hub, replacing hub's peers entry.
+    let (v2, v2_bridge) = UnixStream::pair().unwrap();
+    assert_eq!(
+        leaf_ep2
+            .dial_and_bridge(
+                DpDialParams::new("hub", "termd/agents")
+                    .with_peer_addr(&hub_addr)
+                    .with_write_ok_reply(true),
+                v2_bridge,
+            )
+            .await,
+        DpDialOutcome::Connected
+    );
+    assert_eq!(read_line_tokio_unix(&v2).await, "{\"ok\":true}");
+
+    // Stream on first (evicted) connection MUST still complete cleanly!
+    write_all_tokio_unix(&v1, b"FIRST-OK").await;
+    assert_eq!(read_to_eof_tokio_unix(&v1).await, b"FIRST-OK");
+    drop(v1);
+
+    write_all_tokio_unix(&v2, b"SECONDOK").await;
+    assert_eq!(read_to_eof_tokio_unix(&v2).await, b"SECONDOK");
+    drop(v2);
+
+    tokio::time::timeout(TEST_TIMEOUT, leaf_ep.wait_all_connections_closed())
+        .await
+        .unwrap();
+    tokio::time::timeout(TEST_TIMEOUT, leaf_ep2.wait_all_connections_closed())
+        .await
+        .unwrap();
+    tokio::time::timeout(TEST_TIMEOUT, hub_ep.wait_all_connections_closed())
+        .await
+        .unwrap();
+
+    leaf_ep.shutdown().await;
+    leaf_ep2.shutdown().await;
+    hub_ep.shutdown().await;
+}
+
+#[tokio::test]
+async fn split_channel_data_fd_pump_cancels_cleanly_when_open_uni_blocked() {
+    use crate::dp::channel::{
+        ChannelInboundEvent, SplitChannelPumpParams, run_split_channel_data_fd_pump,
+    };
+    use crate::dp::data_frame::{DataFrame, read_data_frame, write_data_frame};
+
+    let (_d1, hub_id) = make_identity("hub");
+    let (_d2, ws_id) = make_identity("workstation");
+
+    // Build a raw QUIC pair with server's `max_concurrent_uni_streams = 1` so we can
+    // deterministically exhaust uni-stream credits on the client with 1 open uni-stream.
+    let cfg = DpConfig::leaf();
+    let mut srv_cfg = cfg
+        .build_server_config(&hub_id, trust_of(&[&ws_id]))
+        .unwrap();
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(1));
+    transport.datagram_receive_buffer_size(Some(64 * 1024));
+    transport.datagram_send_buffer_size(24 * 1024);
+    srv_cfg.transport_config(Arc::new(transport));
+
+    let srv_ep = quinn::Endpoint::server(srv_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let srv_addr = srv_ep.local_addr().unwrap();
+    let mut cli_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    cli_ep.set_default_client_config(
+        cfg.build_client_config(&ws_id, trust_of(&[&hub_id]))
+            .unwrap(),
+    );
+
+    let accept_task = tokio::spawn(async move {
+        let conn = srv_ep.accept().await.unwrap().await.unwrap();
+        (srv_ep, conn)
+    });
+    let cli_conn = cli_ep
+        .connect(srv_addr, &sni_for_host(&hub_id.host))
+        .unwrap()
+        .await
+        .unwrap();
+    let (srv_ep, srv_conn) = accept_task.await.unwrap();
+
+    // Exhaust the 1 allowed uni-stream and keep it open so the next `open_uni()` blocks!
+    let _exhaust = cli_conn.open_uni().await.unwrap();
+
+    let (pump_data_fd, app_data_fd) = UnixStream::pair().unwrap();
+    let (inbound_tx, inbound_rx) = mpsc::channel(8);
+    let (ch_cancel_tx, ch_cancel_rx) = watch::channel(false);
+    let (_ep_shut_tx, ep_shut_rx) = watch::channel(false);
+
+    let pump_task = tokio::spawn(run_split_channel_data_fd_pump(
+        SplitChannelPumpParams {
+            channel_id: 7,
+            capability: "stage.media/v1".into(),
+            max_bandwidth_bps: None,
+            max_msg_bytes: None,
+        },
+        pump_data_fd,
+        cli_conn.clone(),
+        inbound_rx,
+        ch_cancel_rx,
+        ep_shut_rx,
+    ));
+
+    // Keep `app_keepalive` open until AFTER `ch_cancel_tx.send(true)` + `pump_task.await`
+    // so `pump_data_fd` never sees EOF before cancellation fires!
+    let app_keepalive = app_data_fd.into_std().unwrap();
+    app_keepalive.set_nonblocking(false).unwrap();
+    app_keepalive.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    app_keepalive.set_write_timeout(Some(TEST_TIMEOUT)).unwrap();
+
+    // Send `StreamNew` followed immediately by an outbound `Datagram` barrier:
+    // FIFO processing in `pump_task` guarantees `StreamNew` has already been parsed
+    // and `open_uni_fut` is parked on exhausted credit once `srv_conn` receives the datagram!
+    let mut app_wr = app_keepalive.try_clone().unwrap();
+    tokio::task::spawn_blocking(move || {
+        write_data_frame(&mut app_wr, &DataFrame::StreamNew(b"blocked-gop".to_vec())).unwrap();
+        write_data_frame(
+            &mut app_wr,
+            &DataFrame::Datagram(b"after-stream-new".to_vec()),
+        )
+        .unwrap();
+    })
+    .await
+    .unwrap();
+
+    let dgram = tokio::time::timeout(TEST_TIMEOUT, srv_conn.read_datagram())
+        .await
+        .expect("outbound datagram barrier timed out (pump frozen on open_uni!)")
+        .unwrap();
+    let mut expected_wire = 7u16.to_le_bytes().to_vec();
+    expected_wire.extend_from_slice(b"after-stream-new");
+    assert_eq!(dgram.as_ref(), expected_wire.as_slice());
+
+    // Prove inbound pumping is ALSO not frozen while `open_uni_fut` is parked:
+    // skip any piggybacked `PathTelemetry` frames emitted from the outbound datagram.
+    inbound_tx
+        .send(ChannelInboundEvent::Datagram(b"pump-not-frozen".to_vec()))
+        .await
+        .unwrap();
+    let mut app_rd = app_keepalive.try_clone().unwrap();
+    let got = tokio::task::spawn_blocking(move || {
+        loop {
+            match read_data_frame(&mut app_rd).unwrap() {
+                DataFrame::PathTelemetry(_) => continue,
+                other => return other,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(got, DataFrame::Datagram(b"pump-not-frozen".to_vec()));
+
+    // Pump must STILL be alive (holding `ch_cancel_rx`) until we cancel it explicitly!
+    assert!(
+        !pump_task.is_finished(),
+        "pump exited early before cancellation!"
+    );
+    ch_cancel_tx.send(true).unwrap();
+    tokio::time::timeout(TEST_TIMEOUT, pump_task)
+        .await
+        .expect("data_fd pump deadlocked on blocked conn.open_uni()!")
+        .unwrap();
+
+    drop(app_keepalive);
+    cli_ep.close(quinn::VarInt::from_u32(0), b"done");
+    srv_ep.close(quinn::VarInt::from_u32(0), b"done");
+}
+
+#[tokio::test]
+async fn data_sock_channels_do_not_starve_stream_sock_service_caps() {
+    use crate::contract::STREAM_ERR_TOO_MANY;
+    use crate::dp::data_sock::{DataSockServer, data_socket_path};
+    use crate::dp::ipc::recv_one_fd_blocking;
+
+    let (hub_dir, hub_id) = make_identity("hub");
+    let (ws_dir, ws_id) = make_identity("workstation");
+
+    // Tight service cap (`max_streams_per_caller = 2`) vs 4 data.sock channels!
+    let mut hub_cfg = DpConfig::hub("127.0.0.1:0".parse().unwrap());
+    hub_cfg.max_streams_per_caller = 2;
+    hub_cfg.max_streams_per_host = 4;
+    hub_cfg.max_channels_per_caller = 4;
+    hub_cfg.max_channels_per_host = 8;
+
+    let hub_ep = DpEndpoint::bind(&hub_id, trust_of(&[&ws_id]), hub_cfg).unwrap();
+    let hub_addr = hub_ep.local_addr().unwrap().to_string();
+    let leaf_ep = DpEndpoint::bind(&ws_id, trust_of(&[&hub_id]), DpConfig::leaf()).unwrap();
+    leaf_ep.set_peer_addr("hub", &hub_addr);
+
+    // Keep service target streams open until caller closes.
+    hub_ep.set_resolver(Some(target_resolver_fn(|_caller, _svc| async move {
+        let (srv_bridge, srv_app) = UnixStream::pair().unwrap();
+        tokio::spawn(async move {
+            let _ = read_to_eof_tokio_unix(&srv_app).await;
+        });
+        Ok(ResolvedTarget {
+            stream: srv_bridge,
+            on_close: None,
+        })
+    })));
+
+    let hub_sock = data_socket_path(hub_dir.path());
+    let leaf_sock = data_socket_path(ws_dir.path());
+    let hub_srv = DataSockServer::bind(&hub_sock, hub_ep.clone()).unwrap();
+    let leaf_srv = DataSockServer::bind(&leaf_sock, leaf_ep.clone()).unwrap();
+
+    // Register capability listener on hub accepting 4 channels.
+    let hs = hub_sock.clone();
+    let mut listen_sock = tokio::task::spawn_blocking(move || {
+        let mut s = StdUnixStream::connect(&hs).unwrap();
+        s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        s.write_all(
+            br#"{"op":"listen","capability":"stage.caps/v1","modes":["reliable_stream"],"paired_control":false,"max_channels":4}"#,
+        )
+        .unwrap();
+        s.write_all(b"\n").unwrap();
+        let mut line = Vec::new();
+        let mut b = [0u8; 1];
+        loop {
+            s.read_exact(&mut b).unwrap();
+            if b[0] == b'\n' {
+                break;
+            }
+            line.push(b[0]);
+        }
+        let v: serde_json::Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(v["ok"], true, "{v}");
+        s
+    })
+    .await
+    .unwrap();
+
+    // Open 3 concurrent `data.sock` channels (> max_streams_per_caller = 2!).
+    let mut open_channels = Vec::new();
+    let mut accepted_channels = Vec::new();
+    for _ in 0..3 {
+        let ls = leaf_sock.clone();
+        let cli_fut = tokio::task::spawn_blocking(move || {
+            let mut s = StdUnixStream::connect(&ls).unwrap();
+            s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+            s.write_all(
+                br#"{"op":"open","host":"hub","capability":"stage.caps/v1","mode":"reliable_stream","paired_control":false}"#,
+            )
+            .unwrap();
+            s.write_all(b"\n").unwrap();
+            let mut line = Vec::new();
+            let mut b = [0u8; 1];
+            loop {
+                s.read_exact(&mut b).unwrap();
+                if b[0] == b'\n' {
+                    break;
+                }
+                line.push(b[0]);
+            }
+            let v: serde_json::Value = serde_json::from_slice(&line).unwrap();
+            assert_eq!(v["ok"], true, "{v}");
+            s
+        });
+        let srv_fut = tokio::task::spawn_blocking(move || {
+            let mut buf = [0u8; 4096];
+            let (_n, fd) = recv_one_fd_blocking(&listen_sock, &mut buf).unwrap();
+            (listen_sock, fd)
+        });
+        let cli_fd = cli_fut.await.unwrap();
+        let (ls_back, srv_fd) = srv_fut.await.unwrap();
+        listen_sock = ls_back;
+        open_channels.push(cli_fd);
+        accepted_channels.push(srv_fd);
+    }
+
+    // With 3 data.sock channels active, opening 2 `termd/*` service streams MUST succeed!
+    let s1 = leaf_ep
+        .open_bi_stream("hub", "termd/agents", Some(&hub_addr), None)
+        .await
+        .expect("1st termd stream must NOT be blocked by data.sock channels");
+    let s2 = leaf_ep
+        .open_bi_stream("hub", "termd/agents", Some(&hub_addr), None)
+        .await
+        .expect("2nd termd stream must NOT be blocked by data.sock channels");
+
+    // 3rd `termd/*` stream hits `max_streams_per_caller = 2` -> `too_many`!
+    match leaf_ep
+        .open_bi_stream("hub", "termd/agents", Some(&hub_addr), None)
+        .await
+    {
+        Err(DpOpenError::RemoteRejected(reply)) => {
+            assert_eq!(reply.code, STREAM_ERR_TOO_MANY, "{reply:?}");
+        }
+        Ok(_) => panic!("3rd termd stream should be rejected by max_streams_per_caller"),
+        Err(other) => panic!("expected RemoteRejected(too_many), got {other:?}"),
+    }
+
+    drop(s1);
+    drop(s2);
+    drop(open_channels);
+    drop(accepted_channels);
+    drop(listen_sock);
+
+    hub_srv.shutdown().await;
+    leaf_srv.shutdown().await;
+    leaf_ep.shutdown().await;
+    hub_ep.shutdown().await;
+}
+
+#[tokio::test]
+async fn unused_nudged_connection_closes_after_connect_timeout() {
+    let (_d1, hub_id) = make_identity("hub");
+    let (_d2, ws_id) = make_identity("workstation");
+
+    let mut hub_cfg = DpConfig::hub("127.0.0.1:0".parse().unwrap());
+    hub_cfg.connect_timeout = Duration::from_millis(150);
+    let mut leaf_cfg = DpConfig::leaf();
+    leaf_cfg.connect_timeout = Duration::from_millis(150);
+
+    let hub_ep = DpEndpoint::bind(&hub_id, trust_of(&[&ws_id]), hub_cfg).unwrap();
+    let hub_addr = hub_ep.local_addr().unwrap().to_string();
+    let leaf_ep = DpEndpoint::bind(&ws_id, trust_of(&[&hub_id]), leaf_cfg).unwrap();
+
+    // Leaf dials hub proactively (as on `dp_nudge`), setting `awaiting_first_stream = true`,
+    // and hub NEVER opens a stream. Supervision MUST close both sides after `connect_timeout`!
+    leaf_ep.dial_peer("hub", &hub_addr).await.unwrap();
+    assert_eq!(leaf_ep.stats().active_connections, 1);
+
+    tokio::time::timeout(TEST_TIMEOUT, leaf_ep.wait_all_connections_closed())
+        .await
+        .expect("leaf unused nudged conn must close after connect_timeout");
+    tokio::time::timeout(TEST_TIMEOUT, hub_ep.wait_all_connections_closed())
+        .await
+        .expect("hub unused accepted conn must close after connect_timeout");
+
+    leaf_ep.shutdown().await;
+    hub_ep.shutdown().await;
+}
+
+#[tokio::test]
+async fn split_channel_stream_reset_zero_cancels_outbound_while_inbound_active() {
+    use crate::dp::channel::{
+        ChannelInboundEvent, SplitChannelPumpParams, run_split_channel_data_fd_pump,
+    };
+    use crate::dp::data_frame::{DataFrame, read_data_frame, write_data_frame};
+
+    let (_d1, hub_id) = make_identity("hub");
+    let (_d2, ws_id) = make_identity("workstation");
+    let (cli_ep, srv_ep, cli_conn, srv_conn) = setup_raw_quic_pair(&ws_id, &hub_id).await;
+
+    let (pump_data_fd, app_data_fd) = UnixStream::pair().unwrap();
+    let (inbound_tx, inbound_rx) = mpsc::channel(8);
+    let (ch_cancel_tx, ch_cancel_rx) = watch::channel(false);
+    let (_ep_shut_tx, ep_shut_rx) = watch::channel(false);
+
+    let pump_task = tokio::spawn(run_split_channel_data_fd_pump(
+        SplitChannelPumpParams {
+            channel_id: 9,
+            capability: "stage.bidir/v1".into(),
+            max_bandwidth_bps: None,
+            max_msg_bytes: None,
+        },
+        pump_data_fd,
+        cli_conn.clone(),
+        inbound_rx,
+        ch_cancel_rx,
+        ep_shut_rx,
+    ));
+
+    // 1. Start an active inbound uni-stream (server -> client) and keep it open.
+    let mut srv_uni_send = srv_conn.open_uni().await.unwrap();
+    let mut in_hdr = Vec::new();
+    in_hdr.extend_from_slice(&9u16.to_le_bytes());
+    in_hdr.extend_from_slice(&4u32.to_le_bytes());
+    in_hdr.extend_from_slice(b"PING");
+    srv_uni_send.write_all(&in_hdr).await.unwrap();
+    let mut cli_uni_recv = cli_conn.accept_uni().await.unwrap();
+    let mut ch_id_bytes = [0u8; 2];
+    cli_uni_recv.read_exact(&mut ch_id_bytes).await.unwrap();
+    inbound_tx
+        .send(ChannelInboundEvent::UniStream {
+            uni_id: 1,
+            recv: cli_uni_recv,
+        })
+        .await
+        .unwrap();
+
+    let app_std = app_data_fd.into_std().unwrap();
+    app_std.set_nonblocking(false).unwrap();
+    app_std.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    app_std.set_write_timeout(Some(TEST_TIMEOUT)).unwrap();
+    let mut app_rd = app_std.try_clone().unwrap();
+
+    // Wait until inbound `StreamNew("PING")` is read -> inbound uni-stream is confirmed active!
+    let app_rd = tokio::task::spawn_blocking(move || {
+        loop {
+            match read_data_frame(&mut app_rd).unwrap() {
+                DataFrame::PathTelemetry(_) => continue,
+                DataFrame::StreamNew(b) => {
+                    assert_eq!(b, b"PING");
+                    return app_rd;
+                }
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    // 2. Start an active outbound uni-stream (client -> server) simultaneously.
+    let mut app_wr = app_std.try_clone().unwrap();
+    tokio::task::spawn_blocking(move || {
+        write_data_frame(&mut app_wr, &DataFrame::StreamNew(b"OUT1".to_vec())).unwrap();
+    })
+    .await
+    .unwrap();
+    let mut srv_uni_recv = tokio::time::timeout(TEST_TIMEOUT, srv_conn.accept_uni())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut out_prefix = [0u8; 2 + 4 + 4];
+    srv_uni_recv.read_exact(&mut out_prefix).await.unwrap();
+    assert_eq!(&out_prefix[6..], b"OUT1");
+
+    // 3. Send StreamReset { stream_id: 0, error_code: 0x0099 } while BOTH inbound and
+    //    outbound uni-streams are active -> BOTH must be cancelled (outbound NOT blocked!).
+    let mut app_wr2 = app_std;
+    tokio::task::spawn_blocking(move || {
+        write_data_frame(
+            &mut app_wr2,
+            &DataFrame::StreamReset {
+                stream_id: 0,
+                error_code: 0x0099,
+            },
+        )
+        .unwrap();
+    })
+    .await
+    .unwrap();
+
+    // Server must observe RESET(0x0099) on the client's outbound uni-stream!
+    let mut tail = [0u8; 16];
+    let err = tokio::time::timeout(TEST_TIMEOUT, srv_uni_recv.read(&mut tail))
+        .await
+        .expect("outbound uni-stream reset timed out")
+        .expect_err("expected Reset(0x0099) on outbound uni-stream");
+    assert_eq!(
+        err,
+        quinn::ReadError::Reset(quinn::VarInt::from_u32(0x0099))
+    );
+
+    // Server must ALSO observe STOP_SENDING(0x0099) on its inbound uni-stream!
+    let stopped = tokio::time::timeout(TEST_TIMEOUT, srv_uni_send.stopped())
+        .await
+        .expect("inbound uni-stream stop_sending timed out")
+        .unwrap();
+    assert_eq!(stopped, Some(quinn::VarInt::from_u32(0x0099)));
+
+    ch_cancel_tx.send(true).unwrap();
+    let _ = tokio::time::timeout(TEST_TIMEOUT, pump_task).await.unwrap();
+    drop(app_rd);
+    cli_ep.close(quinn::VarInt::from_u32(0), b"done");
+    srv_ep.close(quinn::VarInt::from_u32(0), b"done");
+}
+
+#[tokio::test]
+async fn concurrent_data_sock_listen_collision_returns_json_error_reply() {
+    use crate::dp::data_sock::{DataSockServer, data_socket_path};
+
+    let (hub_dir, hub_id) = make_identity("hub");
+    let hub_ep = DpEndpoint::bind(
+        &hub_id,
+        PeerTrustTable::new(),
+        DpConfig::hub("127.0.0.1:0".parse().unwrap()),
+    )
+    .unwrap();
+    let hub_sock = data_socket_path(hub_dir.path());
+    let hub_srv = DataSockServer::bind(&hub_sock, hub_ep.clone()).unwrap();
+
+    // Barrier synchronizes 4 concurrent listeners racing to claim the exact same capability!
+    let barrier = Arc::new(std::sync::Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let p = hub_sock.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(tokio::task::spawn_blocking(move || {
+            let mut s = StdUnixStream::connect(&p).unwrap();
+            s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+            b.wait();
+            s.write_all(
+                br#"{"op":"listen","capability":"stage.race/v1","modes":["reliable_stream"],"paired_control":false}"#,
+            )
+            .unwrap();
+            s.write_all(b"\n").unwrap();
+            let mut line = Vec::new();
+            let mut byte = [0u8; 1];
+            loop {
+                match s.read(&mut byte) {
+                    Ok(0) => panic!("listen socket dropped silently without JSON reply!"),
+                    Ok(_) if byte[0] == b'\n' => break,
+                    Ok(_) => line.push(byte[0]),
+                    Err(e) => panic!("read listen reply error: {e}"),
+                }
+            }
+            let reply: serde_json::Value = serde_json::from_slice(&line).unwrap();
+            (reply, s)
+        }));
+    }
+
+    let mut wins = 0usize;
+    let mut refusals = 0usize;
+    let mut kept = Vec::new();
+    for h in handles {
+        let (reply, sock) = tokio::time::timeout(TEST_TIMEOUT, h)
+            .await
+            .unwrap()
+            .unwrap();
+        if reply["ok"] == true {
+            wins += 1;
+            kept.push(sock);
+        } else {
+            assert_eq!(reply["ok"], false, "{reply}");
+            assert_eq!(reply["code"], STREAM_ERR_REFUSED, "{reply}");
+            refusals += 1;
+        }
+    }
+    assert_eq!(wins, 1, "exactly one listener should win");
+    assert_eq!(
+        refusals, 3,
+        "every losing listener must get JSON refused reply"
+    );
+    drop(kept);
+
+    hub_srv.shutdown().await;
+    hub_ep.shutdown().await;
+}

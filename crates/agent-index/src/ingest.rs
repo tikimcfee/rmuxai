@@ -98,68 +98,9 @@ pub fn serve_sync_stream<S: Read + Write>(
         ..Default::default()
     };
 
-    // Check `sync_state` for 1-RTT recovery of dropped COMMIT_ACK.
-    let last_committed: Option<String> = pg
-        .query_opt(
-            "SELECT last_committed_sync_id FROM sync_state WHERE origin_host = $1",
-            &[&origin_host],
-        )?
-        .map(|r| r.get(0));
-
-    if let Some(ref rid) = hello.resume_sync_id
-        && !rid.is_empty()
-        && last_committed.as_deref() == Some(rid.as_str())
-    {
-        summary.sync_id = rid.clone();
-        summary.already_committed = true;
-        let ack = HelloAck {
-            accepted: true,
-            already_committed: true,
-            resume_accepted: false,
-            acked_batches: Vec::new(),
-            unchanged_projects: hello.projects.iter().map(|p| p.name.clone()).collect(),
-            unchanged_memory: true,
-            unchanged_sessions: true,
-            removed_projects: Vec::new(),
-            max_batch_bytes: TARGET_BATCH_BYTES,
-            message: String::new(),
-        };
-        write_msg(stream, &SyncMsg::HelloAck(ack))?;
-        return Ok(summary);
-    }
-
-    // Check `UNLOGGED ingest_stage` for resume of an interrupted sync.
-    let mut active_sync_id = hello.sync_id.clone();
-    let mut resume_accepted = false;
-    let mut acked_batches: Vec<u32> = Vec::new();
-    let mut staged_keys: HashSet<String> = HashSet::new();
-    if let Some(ref rid) = hello.resume_sync_id
-        && !rid.is_empty()
-    {
-        let seqs: Vec<u32> = pg
-            .query(
-                "SELECT DISTINCT batch_seq FROM ingest_stage WHERE origin_host = $1 AND sync_id = $2 ORDER BY batch_seq",
-                &[&origin_host, rid],
-            )?
-            .into_iter()
-            .map(|r| r.get::<_, i32>(0) as u32)
-            .collect();
-        if !seqs.is_empty() {
-            resume_accepted = true;
-            acked_batches = seqs;
-            active_sync_id = rid.clone();
-            for r in pg.query(
-                "SELECT key FROM ingest_stage WHERE origin_host = $1 AND sync_id = $2",
-                &[&origin_host, rid],
-            )? {
-                staged_keys.insert(r.get(0));
-            }
-        }
-    }
-    summary.sync_id = active_sync_id.clone();
-    summary.resume_accepted = resume_accepted;
-
-    // 1-RTT merkle short-circuit: compare `tree_digest` per project.
+    // 1-RTT merkle short-circuit: compare `tree_digest` per project and side digests
+    // BEFORE checking `already_committed` so edits arriving after a dropped `COMMIT_ACK`
+    // are never skipped!
     let stored_projects: HashMap<String, String> = pg
         .query(
             "SELECT name, tree_digest FROM projects WHERE origin_host = $1",
@@ -201,6 +142,78 @@ pub fn serve_sync_stream<S: Read + Write>(
     let unchanged_sessions =
         !hello.session_digest.is_empty() && stored_sess_digest == hello.session_digest;
 
+    // Check `sync_state` for 1-RTT recovery of dropped COMMIT_ACK, ONLY when every
+    // project and side digest still matches what was committed!
+    let last_committed: Option<String> = pg
+        .query_opt(
+            "SELECT last_committed_sync_id FROM sync_state WHERE origin_host = $1",
+            &[&origin_host],
+        )?
+        .map(|r| r.get(0));
+
+    let all_projects_match =
+        unchanged_projects.len() == hello.projects.len() && removed_projects.is_empty();
+    let side_matches =
+        hello.memory_digest == stored_mem_digest && hello.session_digest == stored_sess_digest;
+
+    let same_as_last_committed = hello
+        .resume_sync_id
+        .as_deref()
+        .is_some_and(|rid| !rid.is_empty() && last_committed.as_deref() == Some(rid));
+
+    if same_as_last_committed && all_projects_match && side_matches {
+        let rid = hello.resume_sync_id.clone().unwrap_or_default();
+        summary.sync_id = rid;
+        summary.already_committed = true;
+        let ack = HelloAck {
+            accepted: true,
+            already_committed: true,
+            resume_accepted: false,
+            acked_batches: Vec::new(),
+            unchanged_projects: hello.projects.iter().map(|p| p.name.clone()).collect(),
+            unchanged_memory: true,
+            unchanged_sessions: true,
+            removed_projects: Vec::new(),
+            max_batch_bytes: TARGET_BATCH_BYTES,
+            message: String::new(),
+        };
+        write_msg(stream, &SyncMsg::HelloAck(ack))?;
+        return Ok(summary);
+    }
+
+    // Check `UNLOGGED ingest_stage` for resume of an interrupted sync (skipping
+    // resume if `rid` was already committed previously and digests moved since).
+    let mut active_sync_id = hello.sync_id.clone();
+    let mut resume_accepted = false;
+    let mut acked_batches: Vec<u32> = Vec::new();
+    let mut staged_keys: HashSet<String> = HashSet::new();
+    if let Some(ref rid) = hello.resume_sync_id
+        && !rid.is_empty()
+        && !same_as_last_committed
+    {
+        let seqs: Vec<u32> = pg
+            .query(
+                "SELECT DISTINCT batch_seq FROM ingest_stage WHERE origin_host = $1 AND sync_id = $2 ORDER BY batch_seq",
+                &[&origin_host, rid],
+            )?
+            .into_iter()
+            .map(|r| r.get::<_, i32>(0) as u32)
+            .collect();
+        if !seqs.is_empty() {
+            resume_accepted = true;
+            acked_batches = seqs;
+            active_sync_id = rid.clone();
+            for r in pg.query(
+                "SELECT key FROM ingest_stage WHERE origin_host = $1 AND sync_id = $2",
+                &[&origin_host, rid],
+            )? {
+                staged_keys.insert(r.get(0));
+            }
+        }
+    }
+    summary.sync_id = active_sync_id.clone();
+    summary.resume_accepted = resume_accepted;
+
     let ack = HelloAck {
         accepted: true,
         already_committed: false,
@@ -235,6 +248,9 @@ pub fn serve_sync_stream<S: Read + Write>(
                 }
                 let final_part = part.final_part;
                 let proj_key = part.project.clone();
+                if part.part == 0 {
+                    pending_manifests.remove(&proj_key);
+                }
                 let acc = pending_manifests
                     .entry(proj_key.clone())
                     .or_insert_with(|| Manifest {
@@ -428,6 +444,12 @@ fn compute_want(
         want_blobs.push(k.clone());
     }
 
+    let cut = if pg.cfg.default_chunking() {
+        String::new()
+    } else {
+        format!("@{}x{}", pg.cfg.chunks.max_lines, pg.cfg.chunks.max_bytes)
+    };
+
     let mut want_chunks = Vec::new();
     for f in &manifest.files {
         if !f.wants_chunks || f.content_key.is_empty() {
@@ -438,7 +460,8 @@ fn compute_want(
             continue;
         }
         let ns_id = model::namespaced_entity_id(origin_host, &f.entity_id);
-        if staged_keys.contains(&format!("chunks:{ns_id}")) {
+        let expected_ck = format!("{}{cut}|{CHUNK_META_VERSION}", f.content_key);
+        if has_complete_staged_chunks(staged_keys, &ns_id, &expected_ck) {
             continue;
         }
         want_chunks.push(f.entity_id.clone());
@@ -448,9 +471,10 @@ fn compute_want(
     // handled above with fleet-wide cross-host donor dedup).
     if manifest.project.is_empty() {
         for e in &manifest.entities {
-            if e.wants_chunks && !is_pasted_id(&e.id) && e.corpus != "pasted" {
+            if e.wants_chunks && !is_forbidden_remote_entity(&e.corpus, &e.id) {
                 let ns_id = model::namespaced_entity_id(origin_host, &e.id);
-                if !staged_keys.contains(&format!("chunks:{ns_id}")) {
+                let expected_ck = format!("{}|{CHUNK_META_VERSION}", e.content_key);
+                if !has_complete_staged_chunks(staged_keys, &ns_id, &expected_ck) {
                     want_chunks.push(e.id.clone());
                 }
             }
@@ -481,13 +505,15 @@ pub fn stage_batch(
 ) -> Result<u64> {
     let items = batch.unpack().context("unpacking BLOB_BATCH")?;
 
-    // Defense-in-depth: forbid `#pasted` / `corpus == "pasted"` from ever entering ingest_stage.
+    // Defense-in-depth: forbid `#pasted` and hub-global corpora (`work`/`concept`/`friction`)
+    // from ever entering ingest_stage.
     for item in &items {
         if let BatchItem::Chunks(entry) = item
-            && (entry.corpus == "pasted" || is_pasted_id(&entry.entity_id))
+            && is_forbidden_remote_entity(&entry.corpus, &entry.entity_id)
         {
             bail!(
-                "refused pasted content on index.sync/v1 ({})",
+                "refused forbidden remote corpus/entity on index.sync/v1 ({}: {})",
+                entry.corpus,
                 entry.entity_id
             );
         }
@@ -622,48 +648,70 @@ fn commit_project(
         ..Default::default()
     };
 
-    // Load staged items for `(origin_host, sync_id)` needed by this commit.
+    // Load staged items for `(origin_host, sync_id)` needed by this commit,
+    // strictly matching `(ns_id, expected_chunk_key)` and assembling multi-part
+    // split chunk entries when present.
     let mut staged_blobs: HashMap<String, (String, Vec<u8>)> = HashMap::new();
-    let mut staged_chunks: HashMap<String, WireChunkEntry> = HashMap::new();
+    let mut staged_chunks: HashMap<(String, String), WireChunkEntry> = HashMap::new();
     let mut consumed_stage_keys: Vec<String> = Vec::new();
 
     if let Some(m) = manifest {
-        let mut wanted_keys: Vec<String> = Vec::new();
+        let cut = if cfg.default_chunking() {
+            String::new()
+        } else {
+            format!("@{}x{}", cfg.chunks.max_lines, cfg.chunks.max_bytes)
+        };
+        let mut wanted_blob_keys: Vec<String> = Vec::new();
+        let mut wanted_chunk_pairs: HashSet<(String, String)> = HashSet::new();
         for f in &m.files {
             if !f.content_key.is_empty() {
-                wanted_keys.push(format!("blob:{}", f.content_key));
+                wanted_blob_keys.push(format!("blob:{}", f.content_key));
+                let ns_id = model::namespaced_entity_id(origin_host, &f.entity_id);
+                let expected_ck = format!("{}{cut}|{CHUNK_META_VERSION}", f.content_key);
+                wanted_chunk_pairs.insert((ns_id, expected_ck));
             }
-            let ns_id = model::namespaced_entity_id(origin_host, &f.entity_id);
-            wanted_keys.push(format!("chunks:{ns_id}"));
         }
         for e in &m.entities {
-            if e.wants_chunks {
+            if e.wants_chunks && !is_forbidden_remote_entity(&e.corpus, &e.id) {
                 let ns_id = model::namespaced_entity_id(origin_host, &e.id);
-                wanted_keys.push(format!("chunks:{ns_id}"));
+                let expected_ck = format!("{}|{CHUNK_META_VERSION}", e.content_key);
+                wanted_chunk_pairs.insert((ns_id, expected_ck));
             }
         }
-        wanted_keys.sort();
-        wanted_keys.dedup();
+        wanted_blob_keys.sort();
+        wanted_blob_keys.dedup();
 
-        if !wanted_keys.is_empty() {
+        if !wanted_blob_keys.is_empty() || !wanted_chunk_pairs.is_empty() {
+            let mut chunk_parts: HashMap<(String, String), Vec<WireChunkEntry>> = HashMap::new();
             for r in tx.query(
                 "SELECT key, payload FROM ingest_stage
-                 WHERE origin_host = $1 AND sync_id = $2 AND key = ANY($3)",
-                &[&origin_host, &commit.sync_id, &wanted_keys],
+                 WHERE origin_host = $1 AND sync_id = $2
+                   AND (key = ANY($3) OR starts_with(key, 'chunks:'))",
+                &[&origin_host, &commit.sync_id, &wanted_blob_keys],
             )? {
                 let key: String = r.get(0);
                 let payload: Vec<u8> = r.get(1);
-                consumed_stage_keys.push(key.clone());
                 if let Some(ck) = key.strip_prefix("blob:") {
+                    consumed_stage_keys.push(key.clone());
                     if payload.len() >= 64 {
                         let sha = String::from_utf8_lossy(&payload[..64]).into_owned();
                         let body = payload[64..].to_vec();
                         staged_blobs.insert(ck.to_string(), (sha, body));
                     }
-                } else if let Some(ns_id) = key.strip_prefix("chunks:")
+                } else if key.starts_with("chunks:")
                     && let Ok(entry) = serde_json::from_slice::<WireChunkEntry>(&payload)
                 {
-                    staged_chunks.insert(ns_id.to_string(), entry);
+                    let ns_id = model::namespaced_entity_id(origin_host, &entry.entity_id);
+                    let pair = (ns_id, entry.chunk_key.clone());
+                    if wanted_chunk_pairs.contains(&pair) {
+                        consumed_stage_keys.push(key);
+                        chunk_parts.entry(pair).or_default().push(entry);
+                    }
+                }
+            }
+            for (pair, mut parts) in chunk_parts {
+                if let Some(assembled) = assemble_staged_chunks(&mut parts) {
+                    staged_chunks.insert(pair, assembled);
                 }
             }
         }
@@ -727,8 +775,9 @@ fn commit_project(
         let mut kids: HashMap<String, Vec<(f64, String)>> = HashMap::new();
         let mut clean_entities: Vec<&WireEntity> = Vec::with_capacity(m.entities.len());
         for e in &m.entities {
-            // Hard server-side defense against `#pasted`.
-            if e.corpus == "pasted" || is_pasted_id(&e.id) {
+            // Hard server-side defense against `#pasted` and hub-global corpora
+            // (`work`, `concept`, `friction`), which are un-namespaced hub tables.
+            if is_forbidden_remote_entity(&e.corpus, &e.id) {
                 continue;
             }
             clean_entities.push(e);
@@ -1133,50 +1182,56 @@ fn commit_project(
                          reason = excluded.reason, queued_at = now()
                      RETURNING entity_id
                  )
-                 SELECT id, new_ck, (SELECT count(*) FROM q) FROM up WHERE old_ck <> new_ck"
+                 SELECT id, new_ck, (old_ck <> new_ck) AS needs_rechunk, (SELECT count(*) FROM q) FROM up"
             );
             let out = tx.query(&sql, &[])?;
+            let mut up_ids: HashSet<String> = HashSet::with_capacity(out.len());
             for r in &out {
-                rechunk.push((r.get(0), r.get(1)));
-            }
-            ack.queued_for_embed += match out.first() {
-                Some(r) => r.get::<_, i64>(2) as usize,
-                None => tx
-                    .query_one(
-                        "SELECT count(*) FROM embed_queue q JOIN stage_remote_entities s ON s.id = q.entity_id",
-                        &[],
-                    )?
-                    .get::<_, i64>(0) as usize,
-            };
-
-            // Rewrite labels for changed entities.
-            let ids: Vec<String> = changed.iter().map(|r| r.id.clone()).collect();
-            tx.execute("DELETE FROM labels WHERE entity_id = ANY($1)", &[&ids])?;
-            let mut lbuf = String::new();
-            for r in &changed {
-                for l in &r.labels {
-                    let w = l.weight.to_string();
-                    copy_row(
-                        &mut lbuf,
-                        &[
-                            &r.id,
-                            &l.label,
-                            &l.norm,
-                            &l.compact,
-                            &l.kind,
-                            &l.origin,
-                            &w,
-                            &l.evidence,
-                        ],
-                    );
+                let id: String = r.get(0);
+                let new_ck: String = r.get(1);
+                let needs_rechunk: bool = r.get(2);
+                up_ids.insert(id.clone());
+                if needs_rechunk {
+                    rechunk.push((id, new_ck));
                 }
             }
-            copy_in(
-                &mut tx,
-                "labels",
-                "entity_id, label, norm, compact, kind, origin, weight, evidence",
-                &lbuf,
-            )?;
+            ack.queued_for_embed += out.first().map_or(0, |r| r.get::<_, i64>(3) as usize);
+
+            // Rewrite labels ONLY for entity IDs actually returned by `up` (those
+            // passing `WHERE entities.origin_host = excluded.origin_host`) so a
+            // remote manifest can never touch hub-local or other-host labels.
+            if !up_ids.is_empty() {
+                let ids: Vec<String> = up_ids.iter().cloned().collect();
+                tx.execute("DELETE FROM labels WHERE entity_id = ANY($1)", &[&ids])?;
+                let mut lbuf = String::new();
+                for r in &changed {
+                    if !up_ids.contains(&r.id) {
+                        continue;
+                    }
+                    for l in &r.labels {
+                        let w = l.weight.to_string();
+                        copy_row(
+                            &mut lbuf,
+                            &[
+                                &r.id,
+                                &l.label,
+                                &l.norm,
+                                &l.compact,
+                                &l.kind,
+                                &l.origin,
+                                &w,
+                                &l.evidence,
+                            ],
+                        );
+                    }
+                }
+                copy_in(
+                    &mut tx,
+                    "labels",
+                    "entity_id, label, norm, compact, kind, origin, weight, evidence",
+                    &lbuf,
+                )?;
+            }
         }
 
         // Write chunks for rechunked entities: staged -> fleet donor clone -> blobs re-cut.
@@ -1194,7 +1249,10 @@ fn commit_project(
                 let Some(row) = by_id.get(id.as_str()) else {
                     continue;
                 };
-                if let Some(entry) = staged_chunks.get(id) {
+                if let Some(entry) = staged_chunks.get(&(id.clone(), ck.clone()))
+                    && entry.chunk_key == row.chunk_key
+                    && entry.content_key == row.content_key
+                {
                     for ch in &entry.chunks {
                         let ord_s = ch.ord.to_string();
                         let a_s = ch.line_start.to_string();
@@ -1320,7 +1378,8 @@ fn commit_project(
             let mut ebuf = String::new();
             let mut seen_edges: HashSet<(String, String, String)> = HashSet::new();
             for e in &m.edges {
-                if is_pasted_id(&e.src) || is_pasted_id(&e.dst) {
+                if is_forbidden_remote_entity("", &e.src) || is_forbidden_remote_entity("", &e.dst)
+                {
                     continue;
                 }
                 let src = model::namespaced_entity_id(origin_host, &e.src);
@@ -1563,4 +1622,75 @@ pub fn compute_project_tree_digest(
         let _ = write!(s, "{b:02x}");
     }
     s
+}
+
+/// Server-side defense-in-depth gate: blocks `#pasted` blocks/entities and
+/// hub-global un-namespaced corpora (`work`, `concept`, `friction`).
+fn is_forbidden_remote_entity(corpus: &str, id: &str) -> bool {
+    matches!(corpus, "pasted" | "work" | "concept" | "friction")
+        || is_pasted_id(id)
+        || id.starts_with("work:")
+        || id.starts_with("concept:")
+        || id.starts_with("friction:")
+}
+
+/// Checks whether `staged_keys` already holds a complete chunk set for
+/// `(ns_id, chunk_key)` (either a single-part `chunks:<ns_id>:<chunk_key>`
+/// key or every part `0..total` of a split multi-part chunk entry).
+fn has_complete_staged_chunks(staged_keys: &HashSet<String>, ns_id: &str, chunk_key: &str) -> bool {
+    let exact = format!("chunks:{ns_id}:{chunk_key}");
+    if staged_keys.contains(&exact) {
+        return true;
+    }
+    let part0_prefix = format!("{exact}:p0/");
+    for k in staged_keys {
+        if let Some(rest) = k.strip_prefix(&part0_prefix)
+            && let Ok(total) = rest.parse::<u32>()
+            && total > 1
+            && (1..total).all(|i| staged_keys.contains(&format!("{exact}:p{i}/{total}")))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates and merges staged `WireChunkEntry` parts for a single `(ns_id, chunk_key)`.
+/// Returns `None` if a multi-part chunk entry is missing any part.
+fn assemble_staged_chunks(parts: &mut [WireChunkEntry]) -> Option<WireChunkEntry> {
+    if parts.is_empty() {
+        return None;
+    }
+    if let Some(single) = parts.iter().find(|p| p.total_parts <= 1) {
+        return Some(single.clone());
+    }
+    let total = parts[0].total_parts;
+    if total == 0 {
+        return None;
+    }
+    let mut by_part: BTreeMap<u32, &WireChunkEntry> = BTreeMap::new();
+    for p in parts.iter() {
+        if p.total_parts == total && p.part < total {
+            by_part.entry(p.part).or_insert(p);
+        }
+    }
+    if by_part.len() != total as usize {
+        return None;
+    }
+    let first = by_part.get(&0)?;
+    let mut all_chunks = Vec::new();
+    for i in 0..total {
+        all_chunks.extend(by_part.get(&i)?.chunks.iter().cloned());
+    }
+    all_chunks.sort_by_key(|c| c.ord);
+    all_chunks.dedup_by_key(|c| c.ord);
+    Some(WireChunkEntry {
+        entity_id: first.entity_id.clone(),
+        content_key: first.content_key.clone(),
+        chunk_key: first.chunk_key.clone(),
+        corpus: first.corpus.clone(),
+        chunks: all_chunks,
+        part: 0,
+        total_parts: 1,
+    })
 }

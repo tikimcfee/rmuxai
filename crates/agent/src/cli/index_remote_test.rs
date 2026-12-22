@@ -1508,3 +1508,105 @@ fn dp_index_sync_v1_end_to_end_over_loopback_quic_data_sock() {
     drop(leaf_d);
     drop(hub_d);
 }
+
+/// Regression test for Defect #3: verifies `agent index watch`'s `data.sock`
+/// listener never busy-spins or deadlocks on `IndexSyncListenerGuard::drop`
+/// when `data.sock` is stale on disk OR refuses `listen` with `ok: false`,
+/// and still wakes cleanly via `BusDirWatcher` when `data.sock` is recreated.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_index_sync_listener_stale_sock_and_refusal_clean_shutdown() {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::os::unix::net::UnixListener;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bus_dir = tmp.path().join("bus");
+    std::fs::create_dir_all(&bus_dir).unwrap();
+    let data_sock = agent_bus::dp::data_socket_path(&bus_dir);
+    let watch_sock = tmp.path().join("watch.sock");
+
+    // 1. Stale `data.sock` on disk (bind + drop without unlinking -> ECONNREFUSED).
+    {
+        let _stale = UnixListener::bind(&data_sock).unwrap();
+    }
+    assert!(data_sock.exists(), "stale data.sock should remain on disk");
+
+    let guard1 = crate::cli::index::start_index_sync_listener(
+        bus_dir.clone(),
+        "postgresql:///unused".into(),
+        "idx".into(),
+        Config::default(),
+        watch_sock.clone(),
+    )
+    .expect("start listener guard 1");
+
+    // Dropping the guard while `data.sock` is stale must NOT deadlock `h.join()`.
+    let (done1_tx, done1_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        drop(guard1);
+        let _ = done1_tx.send(());
+    });
+    done1_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("IndexSyncListenerGuard::drop deadlocked on stale data.sock!");
+
+    // 2. Start listener while `data.sock` is stale, then replace it with a live
+    //    socket that refuses `listen` (`{"ok":false,"code":"refused"}\n`).
+    //    Listener must wake via BusDirWatcher, see the refusal, park WITHOUT
+    //    re-hammering the socket, and shut down cleanly on Drop!
+    let guard2 = crate::cli::index::start_index_sync_listener(
+        bus_dir.clone(),
+        "postgresql:///unused".into(),
+        "idx".into(),
+        Config::default(),
+        watch_sock,
+    )
+    .expect("start listener guard 2");
+
+    std::fs::remove_file(&data_sock).unwrap();
+    let listener = UnixListener::bind(&data_sock).unwrap();
+    let (accepted_tx, accepted_rx) = mpsc::channel();
+    let srv = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().expect("accept recreated data.sock");
+        sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut line = String::new();
+        let mut reader = BufReader::new(sock.try_clone().unwrap());
+        reader.read_line(&mut line).unwrap();
+        let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(req["op"], "listen");
+        assert_eq!(
+            req["capability"],
+            agent_index::sync_wire::CAPABILITY_INDEX_SYNC_V1
+        );
+        sock.write_all(b"{\"ok\":false,\"code\":\"refused\",\"message\":\"duplicate\"}\n")
+            .unwrap();
+        drop(sock);
+        let _ = accepted_tx.send(());
+        listener
+    });
+
+    accepted_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("listener did not wake and connect after data.sock recreation");
+    let listener = srv.join().unwrap();
+
+    // Dropping the guard after `ack_ok == false` refusal must exit immediately
+    // (proving it parked on BusDirWatcher + stop_fd rather than spinning!).
+    let (done2_tx, done2_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        drop(guard2);
+        let _ = done2_tx.send(());
+    });
+    done2_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("IndexSyncListenerGuard::drop deadlocked after listen refusal!");
+
+    // Verify the refused listener did NOT hammer the socket with repeat connections.
+    listener.set_nonblocking(true).unwrap();
+    match listener.accept() {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        other => panic!("refused listener hammered data.sock unexpectedly: {other:?}"),
+    }
+}

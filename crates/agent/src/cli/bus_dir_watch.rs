@@ -229,7 +229,7 @@ impl BusDirWatcher {
     }
 
     /// Drains queued events, returning whether one is worth waking for.
-    fn drain_relevant(&mut self, revents: libc::c_short) -> bool {
+    pub(crate) fn drain_relevant(&mut self, revents: libc::c_short) -> bool {
         if revents == 0 {
             return false;
         }

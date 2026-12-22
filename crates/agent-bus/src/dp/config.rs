@@ -49,10 +49,10 @@ pub const DEFAULT_MAX_ACK_DELAY: Duration = Duration::from_millis(5);
 /// Default ACK frequency extension reordering threshold (Phase 1c A/B knob).
 pub const DEFAULT_REORDERING_THRESHOLD: u32 = 5;
 
-/// Desktop / hub flow-control budgets.
+/// Desktop / hub flow-control budgets (`PLAN.md §2.3`).
 pub const DESKTOP_RECEIVE_WINDOW: u32 = 16 * 1024 * 1024;
 pub const DESKTOP_STREAM_RECEIVE_WINDOW: u32 = 1024 * 1024;
-pub const DESKTOP_DATAGRAM_RECEIVE_BUFFER: usize = 512 * 1024;
+pub const DESKTOP_DATAGRAM_RECEIVE_BUFFER: usize = 256 * 1024;
 
 /// Tight-RAM edge device overrides (`edge_profile = true`).
 pub const EDGE_RECEIVE_WINDOW: u32 = 4 * 1024 * 1024;

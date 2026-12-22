@@ -188,6 +188,7 @@ struct PeerConnCounters {
     pending_opens: usize,
     active_streams: usize,
     awaiting_first_stream: bool,
+    awaiting_first_gen: u64,
     closing: bool,
 }
 
@@ -197,6 +198,7 @@ struct PeerConn {
     conn: quinn::Connection,
     channels: Arc<ChannelMux>,
     counters: Mutex<PeerConnCounters>,
+    awaiting_first_notify: Notify,
     endpoint: Arc<DpEndpointInner>,
 }
 
@@ -210,7 +212,8 @@ impl PeerConn {
         endpoint: Arc<DpEndpointInner>,
     ) -> Arc<Self> {
         let host_key = host.to_ascii_lowercase();
-        Arc::new(Self {
+        let initial_gen = u64::from(awaiting_first_stream);
+        let peer = Arc::new(Self {
             host,
             host_key,
             conn,
@@ -219,10 +222,16 @@ impl PeerConn {
                 pending_opens,
                 active_streams: 0,
                 awaiting_first_stream,
+                awaiting_first_gen: initial_gen,
                 closing: false,
             }),
+            awaiting_first_notify: Notify::new(),
             endpoint,
-        })
+        });
+        if awaiting_first_stream {
+            spawn_awaiting_first_stream_watchdog(Arc::clone(&peer), initial_gen);
+        }
+        peer
     }
 
     fn try_begin_open(self: &Arc<Self>) -> Option<PendingOpenGuard> {
@@ -238,28 +247,49 @@ impl PeerConn {
         })
     }
 
-    fn mark_awaiting_inbound(&self) -> bool {
-        let mut st = self.counters.lock().unwrap_or_else(|e| e.into_inner());
-        if st.closing || self.conn.close_reason().is_some() {
-            return false;
-        }
-        st.awaiting_first_stream = true;
+    fn mark_awaiting_inbound(self: &Arc<Self>) -> bool {
+        let epoch = {
+            let mut st = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closing || self.conn.close_reason().is_some() {
+                return false;
+            }
+            st.awaiting_first_stream = true;
+            st.awaiting_first_gen = st.awaiting_first_gen.wrapping_add(1);
+            st.awaiting_first_gen
+        };
+        self.awaiting_first_notify.notify_waiters();
+        spawn_awaiting_first_stream_watchdog(Arc::clone(self), epoch);
         true
     }
 
     fn accept_inbound_stream(self: &Arc<Self>) -> Option<ActiveStreamGuard> {
-        let mut st = self.counters.lock().unwrap_or_else(|e| e.into_inner());
-        if st.closing {
-            return None;
+        let cleared_awaiting = {
+            let mut st = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closing {
+                return None;
+            }
+            let was = st.awaiting_first_stream;
+            st.awaiting_first_stream = false;
+            st.active_streams += 1;
+            was
+        };
+        if cleared_awaiting {
+            self.awaiting_first_notify.notify_waiters();
         }
-        st.awaiting_first_stream = false;
-        st.active_streams += 1;
-        drop(st);
-        self.endpoint.record_stream_started(true, &self.host);
         Some(ActiveStreamGuard {
             peer: Arc::clone(self),
-            inbound: true,
+            _service_slot: None,
         })
+    }
+
+    fn mark_superseded(&self) {
+        {
+            let mut st = self.counters.lock().unwrap_or_else(|e| e.into_inner());
+            st.awaiting_first_stream = false;
+            st.awaiting_first_gen = st.awaiting_first_gen.wrapping_add(1);
+        }
+        self.awaiting_first_notify.notify_waiters();
+        self.maybe_close_idle();
     }
 
     fn maybe_close_idle(&self) {
@@ -277,6 +307,7 @@ impl PeerConn {
             }
         };
         if should_close {
+            self.awaiting_first_notify.notify_waiters();
             self.endpoint
                 .evict_peer_conn(&self.host_key, self.conn.stable_id());
             self.conn.close(VarInt::from_u32(ERR_CONN_IDLE), b"idle");
@@ -290,6 +321,7 @@ impl PeerConn {
             st.closing = true;
             st.awaiting_first_stream = false;
         }
+        self.awaiting_first_notify.notify_waiters();
         self.endpoint
             .evict_peer_conn(&self.host_key, self.conn.stable_id());
         self.conn.close(VarInt::from_u32(code), reason);
@@ -303,7 +335,24 @@ struct PendingOpenGuard {
 }
 
 impl PendingOpenGuard {
-    fn promote_to_outbound_stream(mut self) -> ActiveStreamGuard {
+    fn promote_to_outbound_service_stream(mut self) -> ActiveStreamGuard {
+        self.active = false;
+        {
+            let mut st = self.peer.counters.lock().unwrap_or_else(|e| e.into_inner());
+            st.pending_opens = st.pending_opens.saturating_sub(1);
+            st.active_streams += 1;
+        }
+        let slot = self
+            .peer
+            .endpoint
+            .acquire_outbound_service_slot(&self.peer.host);
+        ActiveStreamGuard {
+            peer: Arc::clone(&self.peer),
+            _service_slot: Some(slot),
+        }
+    }
+
+    fn promote_to_outbound_channel_stream(mut self) -> ActiveStreamGuard {
         self.active = false;
         {
             let mut st = self.peer.counters.lock().unwrap_or_else(|e| e.into_inner());
@@ -312,10 +361,11 @@ impl PendingOpenGuard {
         }
         self.peer
             .endpoint
-            .record_stream_started(false, &self.peer.host);
+            .streams_opened_total
+            .fetch_add(1, Ordering::Relaxed);
         ActiveStreamGuard {
             peer: Arc::clone(&self.peer),
-            inbound: false,
+            _service_slot: None,
         }
     }
 }
@@ -334,20 +384,31 @@ impl Drop for PendingOpenGuard {
     }
 }
 
+struct ServiceStreamSlotGuard {
+    endpoint: Arc<DpEndpointInner>,
+    inbound: bool,
+    peer_host: String,
+}
+
+impl Drop for ServiceStreamSlotGuard {
+    fn drop(&mut self) {
+        self.endpoint
+            .record_stream_ended(self.inbound, &self.peer_host);
+    }
+}
+
 /// RAII guard holding one active QUIC stream against event-driven idle close (`J9`).
 ///
 /// Must stay alive until `bridge_stream` returns (after `SendStream::stopped()`
 /// resolves) so `Connection::close()` can never race ahead of unacknowledged `FIN` bytes.
 pub struct ActiveStreamGuard {
     peer: Arc<PeerConn>,
-    inbound: bool,
+    _service_slot: Option<ServiceStreamSlotGuard>,
 }
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
-        self.peer
-            .endpoint
-            .record_stream_ended(self.inbound, &self.peer.host);
+        self._service_slot.take();
         {
             let mut st = self.peer.counters.lock().unwrap_or_else(|e| e.into_inner());
             st.active_streams = st.active_streams.saturating_sub(1);
@@ -422,6 +483,79 @@ impl Drop for ChannelSlotGuard {
 }
 
 type InboundWaiter = oneshot::Sender<(Arc<PeerConn>, PendingOpenGuard)>;
+type OutboundDialOutcome = Option<Result<Arc<PeerConn>, String>>;
+
+struct OutboundDialEntry {
+    id: u64,
+    rx: watch::Receiver<OutboundDialOutcome>,
+}
+
+struct OutboundDialGuard {
+    inner: Arc<DpEndpointInner>,
+    host_key: String,
+    id: u64,
+    tx: Option<watch::Sender<OutboundDialOutcome>>,
+}
+
+impl OutboundDialGuard {
+    fn finish_err(mut self, err: String) {
+        {
+            let mut dials = self
+                .inner
+                .outbound_dials
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if dials.get(&self.host_key).is_some_and(|e| e.id == self.id) {
+                dials.remove(&self.host_key);
+            }
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(Err(err)));
+        }
+    }
+
+    fn finish_ok(mut self, peer: Arc<PeerConn>) {
+        let new_id = peer.conn.stable_id();
+        let old = {
+            let mut peers = self.inner.peers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut dials = self
+                .inner
+                .outbound_dials
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if dials.get(&self.host_key).is_some_and(|e| e.id == self.id) {
+                dials.remove(&self.host_key);
+            }
+            peers.insert(peer.host_key.clone(), Arc::clone(&peer))
+        };
+        if let Some(prev) = old
+            && prev.conn.stable_id() != new_id
+        {
+            prev.mark_superseded();
+        }
+        self.inner.conn_change_notify.notify_waiters();
+        spawn_peer_loops(Arc::clone(&peer));
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(Ok(peer)));
+        }
+    }
+}
+
+impl Drop for OutboundDialGuard {
+    fn drop(&mut self) {
+        if self.tx.is_some() {
+            let mut dials = self
+                .inner
+                .outbound_dials
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if dials.get(&self.host_key).is_some_and(|e| e.id == self.id) {
+                dials.remove(&self.host_key);
+            }
+            self.tx.take();
+        }
+    }
+}
 
 struct DpEndpointInner {
     own_host: String,
@@ -430,6 +564,8 @@ struct DpEndpointInner {
     endpoint: quinn::Endpoint,
     listen_addr: Option<SocketAddr>,
     peers: Mutex<HashMap<String, Arc<PeerConn>>>,
+    outbound_dials: Mutex<HashMap<String, OutboundDialEntry>>,
+    next_dial_id: AtomicU64,
     peer_addrs: RwLock<HashMap<String, String>>,
     inbound_waiters: Mutex<HashMap<String, Vec<InboundWaiter>>>,
     udp_failed: RwLock<HashMap<String, String>>,
@@ -492,6 +628,7 @@ impl DpEndpointInner {
         acc.active_total += 1;
         *acc.by_caller.entry(caller_key.clone()).or_insert(0) += 1;
         drop(acc);
+        self.streams_opened_total.fetch_add(1, Ordering::Relaxed);
         Ok(ChannelSlotGuard {
             endpoint: Arc::clone(self),
             caller_key,
@@ -527,15 +664,16 @@ impl DpEndpointInner {
             sink.on_channel_close(caller, capability, mode, reason, duration);
         }
     }
-    fn record_stream_started(&self, inbound: bool, peer_host: &str) {
+    fn acquire_outbound_service_slot(self: &Arc<Self>, peer_host: &str) -> ServiceStreamSlotGuard {
         self.streams_opened_total.fetch_add(1, Ordering::Relaxed);
         let mut acc = self.accounting.lock().unwrap_or_else(|e| e.into_inner());
-        if inbound {
-            acc.active_in += 1;
-            *acc.by_caller.entry(peer_host.to_string()).or_insert(0) += 1;
-        } else {
-            acc.active_out += 1;
-            *acc.by_host.entry(peer_host.to_string()).or_insert(0) += 1;
+        acc.active_out += 1;
+        *acc.by_host.entry(peer_host.to_string()).or_insert(0) += 1;
+        drop(acc);
+        ServiceStreamSlotGuard {
+            endpoint: Arc::clone(self),
+            inbound: false,
+            peer_host: peer_host.to_string(),
         }
     }
 
@@ -560,11 +698,12 @@ impl DpEndpointInner {
         }
     }
 
-    fn check_inbound_caps(&self, verified_caller: &str) -> Result<(), StreamDialError> {
-        let acc = self.accounting.lock().unwrap_or_else(|e| e.into_inner());
-        // Note: `record_stream_started` already incremented `active_in` and `by_caller`
-        // for this stream, so check strictly `>`.
-        if acc.active_in > self.config.max_streams_per_host {
+    fn try_acquire_inbound_service_slot(
+        self: &Arc<Self>,
+        verified_caller: &str,
+    ) -> Result<ServiceStreamSlotGuard, StreamDialError> {
+        let mut acc = self.accounting.lock().unwrap_or_else(|e| e.into_inner());
+        if acc.active_in >= self.config.max_streams_per_host {
             return Err(StreamDialError::new(
                 StreamErrorCode::TooMany,
                 format!(
@@ -574,7 +713,7 @@ impl DpEndpointInner {
             ));
         }
         let caller_count = acc.by_caller.get(verified_caller).copied().unwrap_or(0);
-        if caller_count > self.config.max_streams_per_caller {
+        if caller_count >= self.config.max_streams_per_caller {
             return Err(StreamDialError::new(
                 StreamErrorCode::TooMany,
                 format!(
@@ -583,7 +722,17 @@ impl DpEndpointInner {
                 ),
             ));
         }
-        Ok(())
+        acc.active_in += 1;
+        *acc.by_caller
+            .entry(verified_caller.to_string())
+            .or_insert(0) += 1;
+        drop(acc);
+        self.streams_opened_total.fetch_add(1, Ordering::Relaxed);
+        Ok(ServiceStreamSlotGuard {
+            endpoint: Arc::clone(self),
+            inbound: true,
+            peer_host: verified_caller.to_string(),
+        })
     }
 
     fn evict_peer_conn(&self, host_key: &str, stable_id: usize) {
@@ -676,6 +825,8 @@ impl DpEndpoint {
             endpoint,
             listen_addr: listening.then_some(bound_addr),
             peers: Mutex::new(HashMap::new()),
+            outbound_dials: Mutex::new(HashMap::new()),
+            next_dial_id: AtomicU64::new(1),
             peer_addrs: RwLock::new(HashMap::new()),
             inbound_waiters: Mutex::new(HashMap::new()),
             udp_failed: RwLock::new(HashMap::new()),
@@ -768,27 +919,14 @@ impl DpEndpoint {
 
     /// Registers an ephemeral FD-bound listener on `data.sock` (ZERO `ttl_s` timers, `J9`).
     ///
-    /// On failure before ack, writes the JSON error reply to `listener_sock` before dropping it.
+    /// On failure before ack (including concurrent duplicate capability collision),
+    /// writes the JSON error reply to `listener_sock` before dropping it.
     pub async fn register_listener(
         &self,
         spec: ListenerSpec,
         listener_sock: UnixStream,
     ) -> Result<(), (&'static str, String)> {
         let shutdown_rx = self.inner.shutdown_tx.subscribe();
-        // Check duplicate/error cleanly so we can reply on `listener_sock` before dropping.
-        if let Some(existing) = self.inner.listeners.lookup_live(&spec.capability) {
-            let _ = existing;
-            let msg = format!(
-                "capability {} already has an active listener",
-                spec.capability
-            );
-            let reply = DpChannelOpenReply::err(STREAM_ERR_REFUSED, &msg);
-            if let Ok(mut bytes) = serde_json::to_vec(&reply) {
-                bytes.push(b'\n');
-                let _ = send_with_fds_async(&listener_sock, &bytes, &[]).await;
-            }
-            return Err((STREAM_ERR_REFUSED, msg));
-        }
         self.inner
             .listeners
             .register(spec, listener_sock, shutdown_rx)
@@ -904,34 +1042,77 @@ impl DpEndpoint {
             .canonical_host(host)
             .ok_or_else(|| anyhow::anyhow!("untrusted peer host {host:?}"))?;
         let host_key = canon.to_ascii_lowercase();
+        let deadline = tokio::time::Instant::now() + self.inner.config.connect_timeout;
 
-        // Reuse live connection if one already exists and mark it as awaiting
-        // an inbound stream so it doesn't idle-close before the hub opens.
-        if let Some(existing) = {
-            self.inner
-                .peers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&host_key)
-                .cloned()
-        } && existing.mark_awaiting_inbound()
-        {
-            return Ok(());
+        loop {
+            enum DialAction {
+                Reused,
+                Wait(watch::Receiver<OutboundDialOutcome>),
+                Lead(OutboundDialGuard),
+            }
+            let action = {
+                let peers = self.inner.peers.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(existing) = peers.get(&host_key).cloned()
+                    && existing.mark_awaiting_inbound()
+                {
+                    DialAction::Reused
+                } else {
+                    let mut dials = self
+                        .inner
+                        .outbound_dials
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(entry) = dials.get(&host_key) {
+                        DialAction::Wait(entry.rx.clone())
+                    } else {
+                        let id = self.inner.next_dial_id.fetch_add(1, Ordering::Relaxed);
+                        let (tx, rx) = watch::channel(None);
+                        dials.insert(host_key.clone(), OutboundDialEntry { id, rx });
+                        DialAction::Lead(OutboundDialGuard {
+                            inner: Arc::clone(&self.inner),
+                            host_key: host_key.clone(),
+                            id,
+                            tx: Some(tx),
+                        })
+                    }
+                }
+            };
+
+            match action {
+                DialAction::Reused => return Ok(()),
+                DialAction::Wait(mut rx) => {
+                    match wait_single_flight_dial(&mut rx, deadline).await {
+                        Ok(Some(peer)) => {
+                            if peer.mark_awaiting_inbound() {
+                                return Ok(());
+                            }
+                            continue;
+                        }
+                        Ok(None) => continue,
+                        Err(msg) => anyhow::bail!("{msg}"),
+                    }
+                }
+                DialAction::Lead(dial_guard) => {
+                    let remaining = deadline
+                        .saturating_duration_since(tokio::time::Instant::now())
+                        .max(Duration::from_millis(1));
+                    match connect_with_timeout(&self.inner, &canon, peer_addr, remaining).await {
+                        Ok(conn) => {
+                            self.inner.clear_udp_failure(&canon);
+                            let peer =
+                                PeerConn::new(canon, conn, false, 0, true, Arc::clone(&self.inner));
+                            dial_guard.finish_ok(peer);
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            dial_guard.finish_err(msg);
+                            return Err(e);
+                        }
+                    }
+                }
+            }
         }
-
-        let conn = connect_with_timeout(
-            &self.inner,
-            &canon,
-            peer_addr,
-            self.inner.config.connect_timeout,
-        )
-        .await?;
-
-        self.inner.clear_udp_failure(&canon);
-        let peer = PeerConn::new(canon, conn, false, 0, true, Arc::clone(&self.inner));
-        install_peer_conn(&self.inner, Arc::clone(&peer));
-        spawn_peer_loops(peer);
-        Ok(())
     }
 
     /// Opens an authenticated bidirectional stream to `host` for `service`,
@@ -1404,7 +1585,92 @@ impl DpEndpoint {
         host_key: &str,
         peer_addr: Option<&str>,
     ) -> Result<(Arc<PeerConn>, PendingOpenGuard), String> {
-        // 1. Reuse existing live PeerConn if available.
+        // 1 & 2. Reuse existing live PeerConn or single-flight outbound dial when
+        // `peer_addr` is supplied (leaf -> hub), coalescing concurrent cold-start
+        // callers per `host_key` onto one QUIC handshake.
+        if let Some(addr) = peer_addr {
+            let deadline = tokio::time::Instant::now() + self.inner.config.connect_timeout;
+            loop {
+                enum AcquireAction {
+                    Reused(Arc<PeerConn>, PendingOpenGuard),
+                    Wait(watch::Receiver<OutboundDialOutcome>),
+                    Lead(OutboundDialGuard),
+                }
+                let action = {
+                    let peers = self.inner.peers.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(existing) = peers.get(host_key).cloned()
+                        && let Some(guard) = existing.try_begin_open()
+                    {
+                        AcquireAction::Reused(existing, guard)
+                    } else {
+                        let mut dials = self
+                            .inner
+                            .outbound_dials
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        if let Some(entry) = dials.get(host_key) {
+                            AcquireAction::Wait(entry.rx.clone())
+                        } else {
+                            let id = self.inner.next_dial_id.fetch_add(1, Ordering::Relaxed);
+                            let (tx, rx) = watch::channel(None);
+                            dials.insert(host_key.to_string(), OutboundDialEntry { id, rx });
+                            AcquireAction::Lead(OutboundDialGuard {
+                                inner: Arc::clone(&self.inner),
+                                host_key: host_key.to_string(),
+                                id,
+                                tx: Some(tx),
+                            })
+                        }
+                    }
+                };
+
+                match action {
+                    AcquireAction::Reused(existing, guard) => return Ok((existing, guard)),
+                    AcquireAction::Wait(mut rx) => {
+                        match wait_single_flight_dial(&mut rx, deadline).await {
+                            Ok(Some(peer)) => {
+                                if let Some(guard) = peer.try_begin_open() {
+                                    return Ok((peer, guard));
+                                }
+                                continue;
+                            }
+                            Ok(None) => continue,
+                            Err(msg) => return Err(msg),
+                        }
+                    }
+                    AcquireAction::Lead(dial_guard) => {
+                        let remaining = deadline
+                            .saturating_duration_since(tokio::time::Instant::now())
+                            .max(Duration::from_millis(1));
+                        match connect_with_timeout(&self.inner, canon_host, addr, remaining).await {
+                            Ok(conn) => {
+                                let peer = PeerConn::new(
+                                    canon_host.to_string(),
+                                    conn,
+                                    false,
+                                    1,
+                                    false,
+                                    Arc::clone(&self.inner),
+                                );
+                                let guard = PendingOpenGuard {
+                                    peer: Arc::clone(&peer),
+                                    active: true,
+                                };
+                                dial_guard.finish_ok(Arc::clone(&peer));
+                                return Ok((peer, guard));
+                            }
+                            Err(e) => {
+                                let msg = e.to_string();
+                                dial_guard.finish_err(msg.clone());
+                                return Err(msg);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1 (hub -> leaf): Reuse existing live PeerConn if available.
         if let Some(existing) = {
             self.inner
                 .peers
@@ -1415,33 +1681,6 @@ impl DpEndpoint {
         } && let Some(guard) = existing.try_begin_open()
         {
             return Ok((existing, guard));
-        }
-
-        // 2. Direct outbound dial when `peer_addr` is supplied (leaf -> hub).
-        if let Some(addr) = peer_addr {
-            let conn = connect_with_timeout(
-                &self.inner,
-                canon_host,
-                addr,
-                self.inner.config.connect_timeout,
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-            let peer = PeerConn::new(
-                canon_host.to_string(),
-                conn,
-                false,
-                1,
-                false,
-                Arc::clone(&self.inner),
-            );
-            let guard = PendingOpenGuard {
-                peer: Arc::clone(&peer),
-                active: true,
-            };
-            install_peer_conn(&self.inner, Arc::clone(&peer));
-            spawn_peer_loops(Arc::clone(&peer));
-            return Ok((peer, guard));
         }
 
         // 3. Hub -> leaf outbound-only wakeup via event-driven inbound waiter + nudge (`I6`).
@@ -1548,7 +1787,7 @@ async fn open_channel_on_peer(
         .map_err(|e| OpenChannelOnPeerErr::ConnectionLost(e.to_string()))?;
 
     let _ = send.set_priority(priority);
-    let active_guard = pending_guard.promote_to_outbound_stream();
+    let active_guard = pending_guard.promote_to_outbound_channel_stream();
 
     let preamble_timeout = peer.endpoint.config.connect_timeout;
     let res = tokio::time::timeout(preamble_timeout, async {
@@ -1608,7 +1847,7 @@ async fn open_stream_on_peer(
         .map_err(|e| OpenOnPeerErr::ConnectionLost(e.to_string()))?;
 
     let _ = send.set_priority(priority);
-    let active_guard = pending_guard.promote_to_outbound_stream();
+    let active_guard = pending_guard.promote_to_outbound_service_stream();
 
     let preamble_timeout = peer.endpoint.config.connect_timeout;
     let res = tokio::time::timeout(preamble_timeout, async {
@@ -1707,14 +1946,73 @@ async fn resolve_peer_addr(
         .ok_or_else(|| anyhow::anyhow!("no socket addresses resolved for {peer_addr}"))
 }
 
+async fn wait_single_flight_dial(
+    rx: &mut watch::Receiver<OutboundDialOutcome>,
+    deadline: tokio::time::Instant,
+) -> Result<Option<Arc<PeerConn>>, String> {
+    loop {
+        if let Some(outcome) = rx.borrow_and_update().clone() {
+            return outcome.map(Some);
+        }
+        match tokio::time::timeout_at(deadline, rx.changed()).await {
+            Ok(Ok(())) => continue,
+            Ok(Err(_)) => return Ok(None),
+            Err(_) => {
+                return Err("timed out waiting for in-flight QUIC dial".to_string());
+            }
+        }
+    }
+}
+
+fn spawn_awaiting_first_stream_watchdog(peer: Arc<PeerConn>, epoch: u64) {
+    let timeout = peer.endpoint.config.connect_timeout;
+    let mut shutdown_rx = peer.endpoint.shutdown_tx.subscribe();
+    tokio::spawn(async move {
+        let timer = tokio::time::sleep(timeout);
+        tokio::pin!(timer);
+        loop {
+            let notified = peer.awaiting_first_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let st = peer.counters.lock().unwrap_or_else(|e| e.into_inner());
+                if !st.awaiting_first_stream || st.awaiting_first_gen != epoch || st.closing {
+                    return;
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => return,
+                _ = peer.conn.closed() => return,
+                _ = &mut notified => continue,
+                _ = &mut timer => break,
+            }
+        }
+        let cleared = {
+            let mut st = peer.counters.lock().unwrap_or_else(|e| e.into_inner());
+            if st.awaiting_first_stream && st.awaiting_first_gen == epoch {
+                st.awaiting_first_stream = false;
+                true
+            } else {
+                false
+            }
+        };
+        if cleared {
+            peer.maybe_close_idle();
+        }
+    });
+}
+
 fn install_peer_conn(inner: &DpEndpointInner, peer: Arc<PeerConn>) {
+    let new_id = peer.conn.stable_id();
     let old = {
         let mut peers = inner.peers.lock().unwrap_or_else(|e| e.into_inner());
         peers.insert(peer.host_key.clone(), peer)
     };
-    if let Some(prev) = old {
-        prev.conn
-            .close(VarInt::from_u32(ERR_CONN_IDLE), b"replaced");
+    if let Some(prev) = old
+        && prev.conn.stable_id() != new_id
+    {
+        prev.mark_superseded();
     }
     inner.conn_change_notify.notify_waiters();
 }
@@ -1935,15 +2233,21 @@ async fn handle_inbound_bi_stream(
         }
     };
 
-    if let Err(err) = peer.endpoint.check_inbound_caps(&verified_caller) {
-        let reply = err.to_open_reply();
-        let _ = write_open_reply(&mut send, &reply).await;
-        let _ = send.finish();
-        let _ = send.stopped().await;
-        let _ = recv.stop(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
-        drop(guard);
-        return;
-    }
+    let _service_slot = match peer
+        .endpoint
+        .try_acquire_inbound_service_slot(&verified_caller)
+    {
+        Ok(slot) => slot,
+        Err(err) => {
+            let reply = err.to_open_reply();
+            let _ = write_open_reply(&mut send, &reply).await;
+            let _ = send.finish();
+            let _ = send.stopped().await;
+            let _ = recv.stop(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
+            drop(guard);
+            return;
+        }
+    };
 
     let resolver = peer
         .endpoint

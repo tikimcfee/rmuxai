@@ -350,6 +350,20 @@ pub async fn bridge_stream(
                     Ok(None) => {
                         // Our `FIN` and all preceding bytes have been acknowledged by peer.
                     }
+                    Err(quinn::StoppedError::ConnectionLost(ref conn_err))
+                        if role == BridgeRole::Caller && is_peer_idle_close(conn_err) =>
+                    {
+                        // Row 1 race (`I4`): Target's `send.stopped()` resolved once our
+                        // QUIC stack ACKed its `FIN`, and dropping its last stream guard
+                        // immediately sent `CONNECTION_CLOSE(ERR_CONN_IDLE)` while
+                        // already-received `DataRecvd` bytes (e.g. `ERROR restart\n`) still
+                        // sit in `recv` or `q2l_buf`. Stop sending and drain `recv` +
+                        // `q2l_buf` to `local`; abort with `ConnectionLost` only if
+                        // `recv.read()` itself returns `ReadError::ConnectionLost`.
+                        peer_stopped_send = true;
+                        l2q_buf.clear();
+                        l2q_off = 0;
+                    }
                     Err(_) => {
                         // Row 5: QUIC connection lost.
                         send.reset(ERR_BRIDGE_ERROR);
@@ -375,6 +389,16 @@ pub async fn bridge_stream(
                             let _ = recv.stop(VarInt::from_u32(ERR_CLIENT_CLOSED));
                             break BridgeExitReason::RemoteReset;
                         }
+                        peer_stopped_send = true;
+                        send_stopped_done = true;
+                        l2q_buf.clear();
+                        l2q_off = 0;
+                    }
+                    Err(WriteError::ConnectionLost(ref conn_err))
+                        if role == BridgeRole::Caller && is_peer_idle_close(conn_err) =>
+                    {
+                        // Row 1 race (`I4`): peer closed idle after sending FIN; drain
+                        // `recv` + `q2l_buf` to `local` instead of aborting prematurely.
                         peer_stopped_send = true;
                         send_stopped_done = true;
                         l2q_buf.clear();
@@ -556,18 +580,19 @@ pub async fn bridge_stream(
         }
     };
 
-    // Epilogue: on every graceful `FIN` path, await `send.stopped()` BEFORE
-    // returning so the caller cannot drop the active-stream count or call
-    // `Connection::close()` while final `FIN` bytes are still unacknowledged.
+    // Epilogue: on every graceful `FIN` path, send `STOP_SENDING(ERR_TARGET_CLOSED)`
+    // (when target is fully closed) before awaiting `send.stopped()` so the peer
+    // learns immediately and `Connection::close()` cannot drop the STOP_SENDING
+    // frame or race ahead of unacknowledged `FIN` bytes.
     if matches!(
         reason,
         BridgeExitReason::Eof | BridgeExitReason::LocalClose | BridgeExitReason::LocalDrainedReset
     ) {
-        if send.is_finished() && !send_stopped_done {
-            let _ = (&mut send_stopped).await;
-        }
         if role == BridgeRole::Target && local_peer_closed && !remote_fin {
             let _ = recv.stop(VarInt::from_u32(ERR_TARGET_CLOSED));
+        }
+        if send.is_finished() && !send_stopped_done {
+            let _ = (&mut send_stopped).await;
         }
     }
 
@@ -580,6 +605,15 @@ pub async fn bridge_stream(
         bytes_local_to_quic,
         bytes_quic_to_local,
     }
+}
+
+/// True when `err` is the peer's graceful `ApplicationClosed(ERR_CONN_IDLE)` close.
+fn is_peer_idle_close(err: &quinn::ConnectionError) -> bool {
+    matches!(
+        err,
+        quinn::ConnectionError::ApplicationClosed(ac)
+            if ac.error_code == VarInt::from_u32(ERR_CONN_IDLE)
+    )
 }
 
 fn configure_local_socket(sock: &UnixStream) -> io::Result<bool> {

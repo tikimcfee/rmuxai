@@ -39,9 +39,10 @@ use crate::remote::is_pasted_id;
 use crate::roots::{self, Project};
 use crate::sync_wire::{
     BandwidthPacer, BatchItem, BlobBatch, Codec, DEFAULT_BANDWIDTH_CAP_BPS, Hello,
-    MAX_INFLIGHT_BATCHES, Manifest, ManifestFile, ProjectCommit, SCRUB_VERSION, SyncMsg,
-    TARGET_BATCH_BYTES, WireAlias, WireChunk, WireChunkEntry, WireDangling, WireEdge, WireEntity,
-    WireLabel, WireProjectSummary, WireRoot, new_sync_id, read_msg, sha256_hex, write_msg,
+    MAX_INFLIGHT_BATCHES, MAX_SINGLE_BATCH_UNCOMPRESSED, MAX_WIRE_FRAME, Manifest, ManifestFile,
+    ProjectCommit, SCRUB_VERSION, SyncMsg, TARGET_BATCH_BYTES, WireAlias, WireChunk,
+    WireChunkEntry, WireDangling, WireEdge, WireEntity, WireLabel, WireProjectSummary, WireRoot,
+    encode_batch_items, new_sync_id, read_msg, sha256_hex, write_msg,
 };
 
 /// Optional per-repo opt-out marker file placed in a project's root directory.
@@ -397,6 +398,8 @@ pub fn prepare_project(
                             chunk_key: format!("{}{cut}|{CHUNK_META_VERSION}", e.content_key),
                             corpus,
                             chunks: wire_chunks,
+                            part: 0,
+                            total_parts: 1,
                         },
                     );
                 }
@@ -596,6 +599,13 @@ pub fn prepare_side(
             note.title = title;
             note.seed = seed;
             note.body = body;
+            for ch in &mut note.chunks {
+                let (clean_heading, dh) = scrub_text_drop_pasted(&ch.heading);
+                let (clean_text, dt) = scrub_text_drop_pasted(&ch.text);
+                out.pasted_blocks_dropped += dh + dt;
+                ch.heading = clean_heading;
+                ch.text = clean_text;
+            }
             note.key = sha256_hex(
                 format!(
                     "{}\0{}\0{}\0{}\0{}",
@@ -620,14 +630,18 @@ pub fn prepare_side(
             }
             let (title, d1) = scrub_text_drop_pasted(&note.title);
             let (seed, d2) = scrub_text_drop_pasted(&note.seed);
-            out.pasted_blocks_dropped += d1 + d2;
+            let (body, d3) = scrub_text_drop_pasted(&note.body);
+            out.pasted_blocks_dropped += d1 + d2 + d3;
             note.title = title;
             note.seed = seed;
-            // Scrub every chunk and strip any `#pasted` markers.
+            note.body = body;
+            // Scrub every chunk's heading and text and strip any `#pasted` markers.
             for ch in &mut note.chunks {
-                let (clean, dp) = scrub_text_drop_pasted(&ch.text);
-                out.pasted_blocks_dropped += dp;
-                ch.text = clean;
+                let (clean_heading, dh) = scrub_text_drop_pasted(&ch.heading);
+                let (clean_text, dt) = scrub_text_drop_pasted(&ch.text);
+                out.pasted_blocks_dropped += dh + dt;
+                ch.heading = clean_heading;
+                ch.text = clean_text;
             }
             note.key = sha256_hex(
                 format!(
@@ -669,27 +683,33 @@ pub fn prepare_side(
                     } else {
                         meta = serde_json::json!({"corpus": note.corpus});
                     }
+                    let (heading, _) = scrub_text_drop_pasted(&ch.heading);
+                    let (text, _) = scrub_text_drop_pasted(&ch.text);
                     WireChunk {
                         ord: i as i32,
                         line_start: ch.line_start as i32,
                         line_end: ch.line_end as i32,
-                        heading: ch.heading.clone(),
-                        text: ch.text.clone(),
+                        heading,
+                        text,
                         meta,
                     }
                 })
                 .collect()
         } else if !note.body.trim().is_empty() {
-            chunk_text(&note.body, true, &cfg.chunks)
+            let (clean_body, _) = scrub_text_drop_pasted(&note.body);
+            chunk_text(&clean_body, true, &cfg.chunks)
                 .into_iter()
                 .enumerate()
-                .map(|(i, ch)| WireChunk {
-                    ord: i as i32,
-                    line_start: ch.line_start as i32,
-                    line_end: ch.line_end as i32,
-                    heading: ch.heading,
-                    text: ch.text,
-                    meta: serde_json::json!({"corpus": note.corpus, "headings": ch.path}),
+                .map(|(i, ch)| {
+                    let (heading, _) = scrub_text_drop_pasted(&ch.heading);
+                    WireChunk {
+                        ord: i as i32,
+                        line_start: ch.line_start as i32,
+                        line_end: ch.line_end as i32,
+                        heading,
+                        text: ch.text,
+                        meta: serde_json::json!({"corpus": note.corpus, "headings": ch.path}),
+                    }
                 })
                 .collect()
         } else {
@@ -706,6 +726,8 @@ pub fn prepare_side(
                     chunk_key: format!("{}|{CHUNK_META_VERSION}", note.key),
                     corpus: note.corpus.clone(),
                     chunks: wire_chunks,
+                    part: 0,
+                    total_parts: 1,
                 },
             );
         }
@@ -741,8 +763,197 @@ pub fn prepare_side(
     out
 }
 
+/// Splits a [`Manifest`] into `<= max_part_bytes` JSON parts (`part = 0, 1, ...`,
+/// `final_part = true` on the last part) per `PLAN.md §4.4C` so large repositories
+/// never exceed `MAX_WIRE_FRAME` (`4 MiB`).
+pub fn split_manifest_parts(manifest: &Manifest, max_part_bytes: usize) -> Result<Vec<Manifest>> {
+    let limit = if max_part_bytes == 0 {
+        TARGET_BATCH_BYTES
+    } else {
+        max_part_bytes.min(MAX_WIRE_FRAME.saturating_sub(64))
+    };
+
+    let full_len = serde_json::to_vec(manifest)?.len();
+    if full_len <= limit {
+        let mut single = manifest.clone();
+        single.part = 0;
+        single.final_part = true;
+        return Ok(vec![single]);
+    }
+
+    let make_empty = |part: u32| Manifest {
+        sync_id: manifest.sync_id.clone(),
+        project: manifest.project.clone(),
+        tree_digest: manifest.tree_digest.clone(),
+        part,
+        final_part: false,
+        files: Vec::new(),
+        entities: Vec::new(),
+        edges: Vec::new(),
+        aliases: Vec::new(),
+        dangling: Vec::new(),
+    };
+    let base_overhead = serde_json::to_vec(&make_empty(999_999))?.len() + 16;
+
+    let mut parts: Vec<Manifest> = Vec::new();
+    let mut cur = make_empty(0);
+    let mut cur_bytes = base_overhead;
+    let mut cur_items = 0usize;
+
+    let flush_cur = |parts: &mut Vec<Manifest>,
+                     cur: &mut Manifest,
+                     cur_bytes: &mut usize,
+                     cur_items: &mut usize| {
+        let next_part = (parts.len() + 1) as u32;
+        let done = std::mem::replace(cur, make_empty(next_part));
+        parts.push(done);
+        *cur_bytes = base_overhead;
+        *cur_items = 0;
+    };
+
+    macro_rules! push_items {
+        ($src:expr, $field:ident) => {
+            for item in $src {
+                let item_bytes = serde_json::to_vec(item)?.len() + 1;
+                if cur_items > 0 && cur_bytes + item_bytes > limit {
+                    flush_cur(&mut parts, &mut cur, &mut cur_bytes, &mut cur_items);
+                }
+                cur.$field.push(item.clone());
+                cur_bytes += item_bytes;
+                cur_items += 1;
+            }
+        };
+    }
+
+    push_items!(&manifest.files, files);
+    push_items!(&manifest.entities, entities);
+    push_items!(&manifest.edges, edges);
+    push_items!(&manifest.aliases, aliases);
+    push_items!(&manifest.dangling, dangling);
+
+    if cur_items > 0 || parts.is_empty() {
+        parts.push(cur);
+    }
+    if let Some(last) = parts.last_mut() {
+        last.final_part = true;
+    }
+    Ok(parts)
+}
+
+/// Splits any oversized `WireChunkEntry` (e.g. a large session transcript whose
+/// chunks exceed `TARGET_BATCH_BYTES` or `MAX_SINGLE_BATCH_UNCOMPRESSED`) across
+/// multiple numbered parts (`part = 0..total_parts`) so `BlobBatch::pack` never
+/// exceeds `MAX_SINGLE_BATCH_UNCOMPRESSED`.
+fn split_chunk_entry(entry: &WireChunkEntry, max_item_bytes: usize) -> Result<Vec<WireChunkEntry>> {
+    let target = max_item_bytes.min(MAX_SINGLE_BATCH_UNCOMPRESSED.saturating_sub(64));
+    let single_max_text = (target / 2).clamp(32 * 1024, MAX_SINGLE_BATCH_UNCOMPRESSED / 4);
+
+    // Ensure no single chunk's text by itself can blow `MAX_SINGLE_BATCH_UNCOMPRESSED`.
+    let mut normalized_chunks: Vec<WireChunk> = Vec::with_capacity(entry.chunks.len());
+    let mut split_any_chunk = false;
+    for ch in &entry.chunks {
+        if serde_json::to_vec(ch)?.len() <= single_max_text {
+            normalized_chunks.push(ch.clone());
+            continue;
+        }
+        split_any_chunk = true;
+        let mut rest = ch.text.as_str();
+        while !rest.is_empty() {
+            let cut = if rest.len() <= single_max_text / 2 {
+                rest.len()
+            } else {
+                let mut idx = single_max_text / 2;
+                while idx > 0 && !rest.is_char_boundary(idx) {
+                    idx -= 1;
+                }
+                if idx == 0 {
+                    rest.chars().next().map_or(rest.len(), char::len_utf8)
+                } else {
+                    idx
+                }
+            };
+            let (head, tail) = rest.split_at(cut);
+            normalized_chunks.push(WireChunk {
+                ord: normalized_chunks.len() as i32,
+                line_start: ch.line_start,
+                line_end: ch.line_end,
+                heading: ch.heading.clone(),
+                text: head.to_string(),
+                meta: ch.meta.clone(),
+            });
+            rest = tail;
+        }
+    }
+    if split_any_chunk {
+        for (i, ch) in normalized_chunks.iter_mut().enumerate() {
+            ch.ord = i as i32;
+        }
+    }
+
+    let mut whole = entry.clone();
+    whole.chunks = normalized_chunks;
+    whole.part = 0;
+    whole.total_parts = 1;
+    let whole_encoded = encode_batch_items(&[BatchItem::Chunks(whole.clone())])?.len();
+    if whole_encoded <= target {
+        return Ok(vec![whole]);
+    }
+
+    let make_shell = |part: u32, total_parts: u32| WireChunkEntry {
+        entity_id: whole.entity_id.clone(),
+        content_key: whole.content_key.clone(),
+        chunk_key: whole.chunk_key.clone(),
+        corpus: whole.corpus.clone(),
+        chunks: Vec::new(),
+        part,
+        total_parts,
+    };
+    let shell_overhead =
+        encode_batch_items(&[BatchItem::Chunks(make_shell(999_999, 999_999))])?.len() + 16;
+
+    let mut parts: Vec<WireChunkEntry> = Vec::new();
+    let mut cur_chunks: Vec<WireChunk> = Vec::new();
+    let mut cur_bytes = shell_overhead;
+
+    for ch in whole.chunks {
+        let ch_bytes = serde_json::to_vec(&ch)?.len() + 1;
+        if !cur_chunks.is_empty() && cur_bytes + ch_bytes > target {
+            let mut part_entry = make_shell(parts.len() as u32, 0);
+            part_entry.chunks = std::mem::take(&mut cur_chunks);
+            parts.push(part_entry);
+            cur_bytes = shell_overhead;
+        }
+        cur_chunks.push(ch);
+        cur_bytes += ch_bytes;
+    }
+    if !cur_chunks.is_empty() || parts.is_empty() {
+        let mut part_entry = make_shell(parts.len() as u32, 0);
+        part_entry.chunks = cur_chunks;
+        parts.push(part_entry);
+    }
+    let total = parts.len() as u32;
+    for (i, p) in parts.iter_mut().enumerate() {
+        p.part = i as u32;
+        p.total_parts = total;
+    }
+    Ok(parts)
+}
+
+fn exact_batch_item_bytes(item: &BatchItem) -> Result<usize> {
+    match item {
+        BatchItem::Blob {
+            content_key,
+            sha256,
+            bytes,
+        } => Ok(1 + 2 + content_key.len() + 2 + sha256.len() + 4 + bytes.len()),
+        BatchItem::Chunks(entry) => Ok(1 + 4 + serde_json::to_vec(entry)?.len()),
+    }
+}
+
 /// Packs wanted blobs and chunks for a project into `<= 256 KiB` uncompressed
-/// `BlobBatch`es with deterministic `batch_seq` ordering.
+/// `BlobBatch`es with deterministic `batch_seq` ordering, splitting any oversized
+/// `WireChunkEntry` safely across batches so `MAX_SINGLE_BATCH_UNCOMPRESSED` (`2 MiB`)
+/// is never exceeded.
 pub fn pack_wanted_batches(
     sync_id: &str,
     project: &str,
@@ -752,7 +963,7 @@ pub fn pack_wanted_batches(
     codec: Codec,
     start_seq: u32,
 ) -> Result<(Vec<BlobBatch>, usize, usize)> {
-    let mut items: Vec<BatchItem> = Vec::new();
+    let mut items: Vec<(BatchItem, usize)> = Vec::new();
     let mut blobs_count = 0usize;
     let mut chunks_count = 0usize;
 
@@ -762,11 +973,13 @@ pub fn pack_wanted_batches(
     for ck in want_blobs {
         if let Some(bytes) = blobs.get(&ck) {
             blobs_count += 1;
-            items.push(BatchItem::Blob {
+            let item = BatchItem::Blob {
                 content_key: ck,
                 sha256: sha256_hex(bytes),
                 bytes: bytes.clone(),
-            });
+            };
+            let sz = exact_batch_item_bytes(&item)?;
+            items.push((item, sz));
         }
     }
 
@@ -775,23 +988,30 @@ pub fn pack_wanted_batches(
     want_chunks.dedup();
     for eid in want_chunks {
         if let Some(entry) = chunks.get(&eid) {
-            chunks_count += entry.chunks.len();
-            items.push(BatchItem::Chunks(entry.clone()));
+            let parts = split_chunk_entry(entry, TARGET_BATCH_BYTES)?;
+            for part_entry in parts {
+                chunks_count += part_entry.chunks.len();
+                let item = BatchItem::Chunks(part_entry);
+                let sz = exact_batch_item_bytes(&item)?;
+                items.push((item, sz));
+            }
         }
     }
 
     let mut batches = Vec::new();
     let mut cur: Vec<BatchItem> = Vec::new();
-    let mut cur_bytes = 0usize;
+    let mut cur_bytes = 4usize; // 4-byte item count header in `encode_batch_items`.
     let mut seq = start_seq;
 
-    for item in items {
-        let item_bytes = item.approx_bytes();
-        if !cur.is_empty() && cur_bytes + item_bytes > TARGET_BATCH_BYTES {
+    for (item, item_bytes) in items {
+        if !cur.is_empty()
+            && (cur_bytes + item_bytes > TARGET_BATCH_BYTES
+                || cur_bytes + item_bytes > MAX_SINGLE_BATCH_UNCOMPRESSED)
+        {
             batches.push(BlobBatch::pack(sync_id, project, seq, &cur, codec)?);
             seq += 1;
             cur.clear();
-            cur_bytes = 0;
+            cur_bytes = 4;
         }
         cur_bytes += item_bytes;
         cur.push(item);
@@ -989,7 +1209,9 @@ pub fn push_over_stream<S: Read + Write>(
                        is_final: bool,
                        prune_missing: bool|
      -> Result<()> {
-        report.wire_bytes_sent += write_msg(stream, &SyncMsg::Manifest(manifest.clone()))?;
+        for part in split_manifest_parts(manifest, TARGET_BATCH_BYTES)? {
+            report.wire_bytes_sent += write_msg(stream, &SyncMsg::Manifest(part))?;
+        }
         let want = match read_msg(stream)? {
             Some(SyncMsg::Want(w)) => w,
             Some(SyncMsg::Error(e)) => bail!("hub error on MANIFEST ({}): {}", e.code, e.message),

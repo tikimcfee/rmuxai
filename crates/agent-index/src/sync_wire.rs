@@ -439,6 +439,12 @@ pub struct WireChunkEntry {
     pub chunk_key: String,
     pub corpus: String,
     pub chunks: Vec<WireChunk>,
+    /// Zero-based part index when a large entity's chunks are split across batches.
+    #[serde(default)]
+    pub part: u32,
+    /// Total parts for this entity (`0` or `1` = single unsplit entry).
+    #[serde(default)]
+    pub total_parts: u32,
 }
 
 /// One item inside a `0x05 BLOB_BATCH` payload.
@@ -454,12 +460,22 @@ pub enum BatchItem {
 
 impl BatchItem {
     /// Logical staging key (paired with `(origin_host, sync_id, batch_seq)` in `ingest_stage`).
+    ///
+    /// Chunk items include `chunk_key` (and part suffix when split across batches) so a
+    /// file edited between an interrupted stage and resume can never match stale v1 chunks.
     pub fn stage_key(&self, origin_host: &str) -> String {
         match self {
             BatchItem::Blob { content_key, .. } => format!("blob:{content_key}"),
             BatchItem::Chunks(c) => {
                 let ns_id = crate::model::namespaced_entity_id(origin_host, &c.entity_id);
-                format!("chunks:{ns_id}")
+                if c.total_parts > 1 {
+                    format!(
+                        "chunks:{ns_id}:{}:p{}/{}",
+                        c.chunk_key, c.part, c.total_parts
+                    )
+                } else {
+                    format!("chunks:{ns_id}:{}", c.chunk_key)
+                }
             }
         }
     }
@@ -992,6 +1008,8 @@ mod tests {
                     text: "pub fn hi() {}".into(),
                     meta: serde_json::json!({"corpus": "code"}),
                 }],
+                part: 0,
+                total_parts: 1,
             }),
         ];
         let batch = BlobBatch::pack("s1", "alpha", 0, &items, Codec::Lz4).unwrap();

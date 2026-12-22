@@ -664,7 +664,20 @@ pub async fn run_split_channel_data_fd_pump(
     let mut dgram_queue: VecDeque<(Vec<u8>, Instant)> =
         VecDeque::with_capacity(MAX_PENDING_DATAGRAMS);
 
+    struct PendingOutboundUni {
+        wire: Vec<u8>,
+        enqueued_at: Instant,
+        prev_age: u16,
+    }
+    type OpenUniFuture = std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<quinn::SendStream, quinn::ConnectionError>>
+                + Send,
+        >,
+    >;
     let mut outbound_uni: Option<ActiveOutboundUni> = None;
+    let mut pending_outbound_uni: Option<PendingOutboundUni> = None;
+    let mut open_uni_fut: Option<OpenUniFuture> = None;
     let mut active_inbound_uni: Option<ActiveInboundUni> = None;
     let mut highest_inbound_uni_id: Option<u64> = None;
     let mut last_tx_queue_age_ms: u16 = 0;
@@ -698,10 +711,14 @@ pub async fn run_split_channel_data_fd_pump(
         let want_data_write = outbox.has_pending();
         let want_data_read = outbound_uni
             .as_ref()
-            .is_none_or(|u| u.pending_len() < MAX_OUTBOUND_UNI_BUF_BYTES);
+            .is_none_or(|u| u.pending_len() < MAX_OUTBOUND_UNI_BUF_BYTES)
+            && pending_outbound_uni
+                .as_ref()
+                .is_none_or(|p| p.wire.len() < MAX_OUTBOUND_UNI_BUF_BYTES);
         let want_uni_write = outbound_uni
             .as_ref()
             .is_some_and(ActiveOutboundUni::has_bytes);
+        let want_open_uni = open_uni_fut.is_some();
         let outbound_stopped_fut = outbound_uni.as_ref().map(|u| u.send.stopped());
         let want_uni_stopped = outbound_stopped_fut.is_some();
         let want_dgram_wait = !dgram_queue.is_empty();
@@ -719,6 +736,37 @@ pub async fn run_split_channel_data_fd_pump(
             res = data_fd.writable(), if want_data_write => {
                 if res.is_err() || outbox.flush_tokio_unix(&data_fd).is_err() {
                     break;
+                }
+            }
+
+            // 1b. Drive pending `conn.open_uni()` concurrently so exhausted peer
+            //     `max_concurrent_uni_streams` can NEVER freeze inbound pumping or
+            //     deadlock cancellation when `ctrl_fd` closes.
+            open_res = async {
+                match open_uni_fut.as_mut() {
+                    Some(fut) => fut.await,
+                    None => std::future::pending().await,
+                }
+            }, if want_open_uni => {
+                open_uni_fut = None;
+                match open_res {
+                    Ok(mut send) => {
+                        if let Some(pending) = pending_outbound_uni.take() {
+                            let _ = send.set_priority(uni_priority);
+                            outbound_uni = Some(ActiveOutboundUni::new(
+                                send,
+                                pending.wire,
+                                pending.enqueued_at,
+                            ));
+                            if pending.prev_age > 0 {
+                                last_tx_queue_age_ms = pending.prev_age;
+                            }
+                            maybe_emit_telemetry(&conn, &mut telemetry, &mut outbox, last_tx_queue_age_ms, false, false);
+                        } else {
+                            let _ = send.reset(VarInt::from_u32(ERR_SUPERSEDED));
+                        }
+                    }
+                    Err(_) => break,
                 }
             }
 
@@ -975,23 +1023,19 @@ pub async fn run_split_channel_data_fd_pump(
                                     } else {
                                         0
                                     };
-                                    match conn.open_uni().await {
-                                        Ok(send) => {
-                                            let _ = send.set_priority(uni_priority);
-                                            let mut wire = Vec::with_capacity(6 + payload.len());
-                                            wire.extend_from_slice(&channel_id.to_le_bytes());
-                                            wire.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-                                            wire.extend_from_slice(&payload);
-                                            outbound_uni = Some(ActiveOutboundUni::new(send, wire, now));
-                                            if prev_age > 0 {
-                                                last_tx_queue_age_ms = prev_age;
-                                            }
-                                            maybe_emit_telemetry(&conn, &mut telemetry, &mut outbox, last_tx_queue_age_ms, false, false);
-                                        }
-                                        Err(_) => {
-                                            closed = true;
-                                            break;
-                                        }
+                                    let mut wire = Vec::with_capacity(6 + payload.len());
+                                    wire.extend_from_slice(&channel_id.to_le_bytes());
+                                    wire.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                                    wire.extend_from_slice(&payload);
+                                    pending_outbound_uni = Some(PendingOutboundUni {
+                                        wire,
+                                        enqueued_at: now,
+                                        prev_age,
+                                    });
+                                    if open_uni_fut.is_none() {
+                                        let c = conn.clone();
+                                        open_uni_fut =
+                                            Some(Box::pin(async move { c.open_uni().await }));
                                     }
                                 }
                                 DataFrame::StreamAppend(payload) => {
@@ -1006,16 +1050,30 @@ pub async fn run_split_channel_data_fd_pump(
                                             .min(u128::from(u16::MAX)) as u16;
                                         last_tx_queue_age_ms = age;
                                         maybe_emit_telemetry(&conn, &mut telemetry, &mut outbox, age, false, false);
+                                    } else if let Some(p) = pending_outbound_uni.as_mut() {
+                                        p.wire
+                                            .extend_from_slice(&(payload.len() as u32).to_le_bytes());
+                                        p.wire.extend_from_slice(&payload);
                                     }
                                 }
                                 DataFrame::StreamReset {
-                                    stream_id: _,
+                                    stream_id,
                                     error_code,
                                 } => {
-                                    if let Some(mut inbound) = active_inbound_uni.take() {
+                                    // `stream_id == 0`: cancel active inbound AND/OR outbound;
+                                    // `stream_id == 1`: inbound only; `stream_id == 2`: outbound only.
+                                    let cancel_in = stream_id != 2;
+                                    let cancel_out = stream_id != 1;
+                                    if cancel_in && let Some(mut inbound) = active_inbound_uni.take() {
                                         let _ = inbound.recv.stop(VarInt::from_u32(error_code));
-                                    } else if let Some(mut outbound) = outbound_uni.take() {
-                                        outbound.send.reset(error_code);
+                                    }
+                                    if cancel_out {
+                                        if let Some(mut outbound) = outbound_uni.take() {
+                                            outbound.send.reset(error_code);
+                                        }
+                                        if pending_outbound_uni.take().is_some() {
+                                            open_uni_fut = None;
+                                        }
                                     }
                                 }
                                 DataFrame::PathTelemetry(_) => {}
@@ -1264,23 +1322,32 @@ impl ListenerRegistry {
             deliver_tx,
         });
 
-        {
+        let duplicate_msg = {
             let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = map.get(&spec.capability) {
                 if existing.is_fd_closed() {
                     existing.closed.store(true, Ordering::Release);
                     map.remove(&spec.capability);
+                    map.insert(spec.capability.clone(), Arc::clone(&entry));
+                    None
                 } else {
-                    return Err((
-                        STREAM_ERR_REFUSED,
-                        format!(
-                            "capability {} already has an active listener",
-                            spec.capability
-                        ),
-                    ));
+                    Some(format!(
+                        "capability {} already has an active listener",
+                        spec.capability
+                    ))
                 }
+            } else {
+                map.insert(spec.capability.clone(), Arc::clone(&entry));
+                None
             }
-            map.insert(spec.capability.clone(), Arc::clone(&entry));
+        };
+        if let Some(msg) = duplicate_msg {
+            let reply = crate::dp::preamble::DpChannelOpenReply::err(STREAM_ERR_REFUSED, &msg);
+            if let Ok(mut bytes) = serde_json::to_vec(&reply) {
+                bytes.push(b'\n');
+                let _ = send_with_fds_async(&sock_arc, &bytes, &[]).await;
+            }
+            return Err((STREAM_ERR_REFUSED, msg));
         }
 
         // Write listen OK line directly before spawning the FD watcher task.

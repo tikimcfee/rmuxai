@@ -328,12 +328,14 @@ fn read_exact_eintr<R: Read>(reader: &mut R, mut buf: &mut [u8]) -> io::Result<(
 ///
 /// Invariants:
 /// 1. At most **1 in-progress frame** (`active`) is currently mid-write; it is NEVER truncated or
-///    evicted once its first byte has entered the kernel socket buffer.
-/// 2. At most **1 pending data frame** (`pending`) waits behind `active`; pushing a newer
-///    latest-wins frame overwrites `pending` cleanly (incrementing `evicted_count`) without
-///    touching `active`.
+///    evicted once its first byte has entered the kernel socket buffer. Promoted `OP_STREAM_RESET`,
+///    `OP_PATH_TELEMETRY`, and `OP_DATAGRAM` frames at `offset == 0` are NEVER evicted by stream
+///    control operations.
+/// 2. Uni-stream (`pending_stream`) and datagram (`pending_datagram`) lanes each have their own
+///    1-slot pending buffer so pushing a datagram can NEVER overwrite a queued `StreamNew` /
+///    `StreamAppend` frame (and vice versa).
 /// 3. `0x04 STREAM_RESET` (`pending_reset`) is queued in its own slot and emitted strictly AFTER
-///    `active` finishes and strictly BEFORE any subsequent `pending` frame — never injected
+///    `active` finishes and strictly BEFORE any subsequent `pending_stream` frame — never injected
 ///    mid-frame!
 /// 4. `0x05 PATH_TELEMETRY` (`pending_telemetry`) keeps only the latest piggybacked snapshot
 ///    in its own 29-byte slot so telemetry never evicts a queued media/state frame and vice versa.
@@ -342,7 +344,9 @@ pub struct DataFrameOutbox {
     active: Option<(Vec<u8>, usize)>,
     pending_reset: Option<Vec<u8>>,
     pending_telemetry: Option<Vec<u8>>,
-    pending: Option<Vec<u8>>,
+    pending_datagram: Option<Vec<u8>>,
+    pending_stream: Option<Vec<u8>>,
+    last_promoted_datagram: bool,
     evicted_count: u64,
 }
 
@@ -354,7 +358,9 @@ impl DataFrameOutbox {
             active: None,
             pending_reset: None,
             pending_telemetry: None,
-            pending: None,
+            pending_datagram: None,
+            pending_stream: None,
+            last_promoted_datagram: false,
             evicted_count: 0,
         }
     }
@@ -371,32 +377,45 @@ impl DataFrameOutbox {
         self.active.is_some()
             || self.pending_reset.is_some()
             || self.pending_telemetry.is_some()
-            || self.pending.is_some()
+            || self.pending_datagram.is_some()
+            || self.pending_stream.is_some()
     }
 
-    /// Whether the evictable data slot (`pending`) is currently empty (used to apply
-    /// backpressure on `StreamAppend` of the same active GOP while still allowing newer
-    /// `StreamNew` or `Datagram` frames to preempt).
+    /// Whether the evictable uni-stream data slot (`pending_stream`) is currently empty (used to
+    /// apply backpressure on `StreamAppend` of the same active GOP while still allowing newer
+    /// `StreamNew` or `Datagram` frames to proceed independently).
     #[must_use]
     pub fn pending_data_is_empty(&self) -> bool {
-        self.pending.is_none()
+        self.pending_stream.is_none()
+    }
+
+    /// True ONLY when `active` has not written a single byte yet (`offset == 0`) AND holds an
+    /// evictable uni-stream payload (`OP_STREAM_NEW` or `OP_STREAM_APPEND`). Never evicts
+    /// `OP_STREAM_RESET`, `OP_PATH_TELEMETRY`, or `OP_DATAGRAM`.
+    fn active_is_evictable_stream_frame(&self) -> bool {
+        self.active.as_ref().is_some_and(|(buf, off)| {
+            *off == 0 && matches!(buf.first().copied(), Some(OP_STREAM_NEW | OP_STREAM_APPEND))
+        })
     }
 
     /// Enqueue a `DataFrame` following the `I10` `1+1` partial-write contract.
     ///
-    /// - If `active` has `offset == 0` (no bytes entered the kernel socket buffer yet),
-    ///   `StreamReset` or a superseding `StreamNew` evicts `active` immediately instead of
-    ///   flushing a cancelled frame first.
-    /// - `StreamAppend` never overwrites an unstarted `StreamNew` waiting in `pending`.
+    /// - If `active` has `offset == 0` and holds an evictable uni-stream frame (`StreamNew` /
+    ///   `StreamAppend`), `StreamReset` or a superseding `StreamNew` evicts `active` immediately
+    ///   instead of flushing a cancelled frame first. Promoted `StreamReset`, `PathTelemetry`, and
+    ///   `Datagram` frames are NEVER evicted at `offset == 0`.
+    /// - `StreamAppend` never overwrites an unstarted `StreamNew` waiting in `pending_stream`.
+    /// - `Datagram` uses its own dedicated 1-slot `pending_datagram` buffer so it can never
+    ///   overwrite queued `StreamNew` / `StreamAppend` frames.
     pub fn push(&mut self, frame: &DataFrame) -> Result<(), DataFrameError> {
         let wire = frame.encode_wire()?;
         match frame {
             DataFrame::StreamReset { .. } => {
-                if self.active.as_ref().is_some_and(|(_, off)| *off == 0) {
+                if self.active_is_evictable_stream_frame() {
                     self.active = None;
                     self.evicted_count += 1;
                 }
-                if self.pending.take().is_some() {
+                if self.pending_stream.take().is_some() {
                     self.evicted_count += 1;
                 }
                 self.pending_reset = Some(wire);
@@ -405,7 +424,8 @@ impl DataFrameOutbox {
                 if self.active.is_none()
                     && self.pending_reset.is_none()
                     && self.pending_telemetry.is_none()
-                    && self.pending.is_none()
+                    && self.pending_datagram.is_none()
+                    && self.pending_stream.is_none()
                 {
                     self.active = Some((wire, 0));
                 } else {
@@ -413,16 +433,20 @@ impl DataFrameOutbox {
                 }
             }
             DataFrame::StreamNew(_) => {
-                if self.active.as_ref().is_some_and(|(_, off)| *off == 0) {
+                if self.active_is_evictable_stream_frame() {
                     self.active = None;
                     self.evicted_count += 1;
                 }
                 if self.active.is_none()
                     && self.pending_reset.is_none()
                     && self.pending_telemetry.is_none()
+                    && self.pending_datagram.is_none()
                 {
+                    if self.pending_stream.take().is_some() {
+                        self.evicted_count += 1;
+                    }
                     self.active = Some((wire, 0));
-                } else if self.pending.replace(wire).is_some() {
+                } else if self.pending_stream.replace(wire).is_some() {
                     self.evicted_count += 1;
                 }
             }
@@ -430,16 +454,18 @@ impl DataFrameOutbox {
                 if self.active.is_none()
                     && self.pending_reset.is_none()
                     && self.pending_telemetry.is_none()
+                    && self.pending_datagram.is_none()
+                    && self.pending_stream.is_none()
                 {
                     self.active = Some((wire, 0));
                 } else if self
-                    .pending
+                    .pending_stream
                     .as_ref()
                     .is_some_and(|buf| buf.first().copied() == Some(OP_STREAM_NEW))
                 {
                     // Never let an append overwrite an unstarted StreamNew header.
                     self.evicted_count += 1;
-                } else if self.pending.replace(wire).is_some() {
+                } else if self.pending_stream.replace(wire).is_some() {
                     self.evicted_count += 1;
                 }
             }
@@ -447,9 +473,11 @@ impl DataFrameOutbox {
                 if self.active.is_none()
                     && self.pending_reset.is_none()
                     && self.pending_telemetry.is_none()
+                    && self.pending_datagram.is_none()
+                    && self.pending_stream.is_none()
                 {
                     self.active = Some((wire, 0));
-                } else if self.pending.replace(wire).is_some() {
+                } else if self.pending_datagram.replace(wire).is_some() {
                     self.evicted_count += 1;
                 }
             }
@@ -463,16 +491,29 @@ impl DataFrameOutbox {
         }
         if let Some(reset) = self.pending_reset.take() {
             self.active = Some((reset, 0));
-            true
-        } else if let Some(telem) = self.pending_telemetry.take() {
-            self.active = Some((telem, 0));
-            true
-        } else if let Some(next) = self.pending.take() {
-            self.active = Some((next, 0));
-            true
-        } else {
-            false
+            return true;
         }
+        if let Some(telem) = self.pending_telemetry.take() {
+            self.active = Some((telem, 0));
+            return true;
+        }
+        let take_dgram = match (
+            self.pending_datagram.is_some(),
+            self.pending_stream.is_some(),
+        ) {
+            (true, true) => !self.last_promoted_datagram,
+            (true, false) => true,
+            (false, true) => false,
+            (false, false) => return false,
+        };
+        if take_dgram {
+            self.last_promoted_datagram = true;
+            self.active = self.pending_datagram.take().map(|b| (b, 0));
+        } else {
+            self.last_promoted_datagram = false;
+            self.active = self.pending_stream.take().map(|b| (b, 0));
+        }
+        self.active.is_some()
     }
 
     /// Flush as many bytes as a generic non-blocking `Write` accepts.
