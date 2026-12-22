@@ -3800,14 +3800,7 @@ mod tests {
 
         // 1. Leaf -> hub bidirectional echo over QUIC Data Plane.
         {
-            let mut s = UnixStream::connect(&leaf_sock).unwrap();
-            s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
-            s.write_all(b"{\"op\":\"dial\",\"host\":\"hub\",\"service\":\"echo\"}\n")
-                .unwrap();
-            let mut r = BufReader::new(s);
-            let rep = read_json_line(&mut r);
-            assert_eq!(rep["ok"], true, "echo dial reply = {rep}");
-            let mut s = r.into_inner();
+            let mut s = dial_stream_sock(&leaf_sock, "hub", "echo");
             s.write_all(b"hello-over-quic").unwrap();
             s.shutdown(Shutdown::Write).unwrap();
             let mut got = Vec::new();
@@ -3823,15 +3816,10 @@ mod tests {
         );
 
         // 2. `ERROR restart\n` FIN drain (`I4`): target writes error line and closes immediately.
+        // Uses `dial_stream_sock` (exact 1-byte header read, zero `BufReader` over-read) so
+        // bytes coalesced immediately behind `{"ok":true}\n` are never discarded.
         {
-            let mut s = UnixStream::connect(&leaf_sock).unwrap();
-            s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
-            s.write_all(b"{\"op\":\"dial\",\"host\":\"hub\",\"service\":\"restart_err\"}\n")
-                .unwrap();
-            let mut r = BufReader::new(s);
-            let rep = read_json_line(&mut r);
-            assert_eq!(rep["ok"], true, "restart_err dial reply = {rep}");
-            let mut s = r.into_inner();
+            let mut s = dial_stream_sock(&leaf_sock, "hub", "restart_err");
             let mut drained = Vec::new();
             s.read_to_end(&mut drained).unwrap();
             assert_eq!(
@@ -4054,14 +4042,7 @@ mod tests {
         // Hub dials idle leaf over `stream.sock`: triggers Zenoh `OP_DP_NUDGE` ->
         // leaf dials hub -> event-driven inbound await completes -> QUIC echo flows!
         {
-            let mut s = UnixStream::connect(&hub_sock).unwrap();
-            s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
-            s.write_all(b"{\"op\":\"dial\",\"host\":\"leaf\",\"service\":\"echo\"}\n")
-                .unwrap();
-            let mut r = BufReader::new(s);
-            let rep = read_json_line(&mut r);
-            assert_eq!(rep["ok"], true, "hub->leaf dial reply = {rep}");
-            let mut s = r.into_inner();
+            let mut s = dial_stream_sock(&hub_sock, "leaf", "echo");
             s.write_all(b"hub-to-leaf-via-nudge").unwrap();
             s.shutdown(Shutdown::Write).unwrap();
             let mut got = Vec::new();
@@ -4558,14 +4539,7 @@ mod tests {
         // Dial 1: UDP blackhole hits bounded 250ms timeout -> transparent Zenoh fallback (`B3`, `J8`).
         let t0 = std::time::Instant::now();
         {
-            let mut s = UnixStream::connect(&leaf_sock).unwrap();
-            s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
-            s.write_all(b"{\"op\":\"dial\",\"host\":\"hub\",\"service\":\"echo\"}\n")
-                .unwrap();
-            let mut r = BufReader::new(s);
-            let rep = read_json_line(&mut r);
-            assert_eq!(rep["ok"], true, "fallback dial 1 reply = {rep}");
-            let mut s = r.into_inner();
+            let mut s = dial_stream_sock(&leaf_sock, "hub", "echo");
             s.write_all(b"fallback-1").unwrap();
             s.shutdown(Shutdown::Write).unwrap();
             let mut got = Vec::new();
@@ -4587,14 +4561,7 @@ mod tests {
 
         // Dial 2: cached `udp_failed` avoids a second UDP timeout and increments fallback counter.
         {
-            let mut s = UnixStream::connect(&leaf_sock).unwrap();
-            s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
-            s.write_all(b"{\"op\":\"dial\",\"host\":\"hub\",\"service\":\"echo\"}\n")
-                .unwrap();
-            let mut r = BufReader::new(s);
-            let rep = read_json_line(&mut r);
-            assert_eq!(rep["ok"], true, "fallback dial 2 reply = {rep}");
-            let mut s = r.into_inner();
+            let mut s = dial_stream_sock(&leaf_sock, "hub", "echo");
             s.write_all(b"fallback-2").unwrap();
             s.shutdown(Shutdown::Write).unwrap();
             let mut got = Vec::new();
