@@ -468,6 +468,14 @@ pub struct BusDataPlaneStatus {
     pub active_streams: usize,
     pub active_streams_in: usize,
     pub active_streams_out: usize,
+    #[serde(default)]
+    pub active_channels: usize,
+    #[serde(default)]
+    pub active_channels_in: usize,
+    #[serde(default)]
+    pub active_channels_out: usize,
+    #[serde(default)]
+    pub active_listeners: usize,
     pub streams_opened_total: u64,
     pub fallback_count: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -485,6 +493,10 @@ impl BusDataPlaneStatus {
             active_streams: stats.active_streams_in + stats.active_streams_out,
             active_streams_in: stats.active_streams_in,
             active_streams_out: stats.active_streams_out,
+            active_channels: stats.active_channels_in + stats.active_channels_out,
+            active_channels_in: stats.active_channels_in,
+            active_channels_out: stats.active_channels_out,
+            active_listeners: stats.active_listeners,
             streams_opened_total: stats.streams_opened_total,
             fallback_count: stats.fallback_zenoh_total,
             udp_failed_peers: stats.udp_failed_peers,
@@ -4277,8 +4289,14 @@ pub(crate) fn format_data_plane_status(dp: &BusDataPlaneStatus) -> String {
             "streams: {} ({} in, {} out)",
             dp.active_streams, dp.active_streams_in, dp.active_streams_out
         ),
-        format!("fallbacks: {}", dp.fallback_count),
     ];
+    if dp.active_channels > 0 || dp.active_listeners > 0 {
+        parts.push(format!(
+            "channels: {} ({} in, {} out); listeners: {}",
+            dp.active_channels, dp.active_channels_in, dp.active_channels_out, dp.active_listeners
+        ));
+    }
+    parts.push(format!("fallbacks: {}", dp.fallback_count));
     if !dp.udp_failed_peers.is_empty() {
         let failed: Vec<String> = dp
             .udp_failed_peers

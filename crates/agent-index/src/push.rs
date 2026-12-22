@@ -1445,6 +1445,7 @@ pub fn push_over_stream<S: Read + Write>(
         projects: project_metas.iter().map(|p| p.summary.clone()).collect(),
         memory_digest: prepared_side.memory_digest.clone(),
         session_digest: prepared_side.session_digest.clone(),
+        dry_run: opts.dry_run,
     };
     report.wire_bytes_sent += write_msg(stream, &SyncMsg::Hello(hello))?;
 

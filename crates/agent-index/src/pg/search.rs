@@ -557,22 +557,35 @@ pub fn fused_sql(
         }
     }
     // Pins: an identifier's definitions, exact name first, else ignoring case.
+    // A project whose name matches ignoring case always qualifies alongside
+    // case-sensitive exact hits (and ranks first) without suppressing other
+    // case-insensitive matches when `exact_cs` is empty (e.g. query `CASCADE`).
     let exact = |name: &str, cmp: &str, extra: &str| {
         format!(
-            "{name} AS (SELECT e.id, row_number() OVER (ORDER BY CASE e.kind WHEN 'symbol' THEN 0 WHEN 'file' THEN 1 ELSE 2 END, \
-             e.importance DESC, e.id) AS r FROM entities e WHERE $7 <> '' AND {cmp} \
+            "{name} AS (SELECT e.id, e.kind, e.importance FROM entities e WHERE $7 <> '' AND {cmp} \
              AND e.kind IN ('symbol', 'file', 'dir', 'project') AND e.file_kind <> 'impl' AND {f}{extra})"
         )
     };
     ctes.push(exact("exact_cs", "e.name = $7", ""));
     ctes.push(exact(
+        "exact_proj_ci",
+        "e.kind = 'project' AND lower(e.name) = lower($7) AND e.name <> $7",
+        "",
+    ));
+    ctes.push(exact(
         "exact_ci",
         "lower(e.name) = lower($7)",
-        " AND NOT EXISTS (SELECT 1 FROM exact_cs)",
+        " AND NOT EXISTS (SELECT 1 FROM exact_cs) AND e.kind <> 'project'",
     ));
-    ctes.push(
-        format!("exact AS (SELECT id, r FROM exact_cs WHERE r <= {el} UNION ALL SELECT id, r FROM exact_ci WHERE r <= {el})", el = s.exact_limit),
-    );
+    ctes.push(format!(
+        "exact_all AS (SELECT id, kind, importance FROM exact_cs \
+         UNION ALL SELECT id, kind, importance FROM exact_proj_ci \
+         UNION ALL SELECT id, kind, importance FROM exact_ci), \
+         exact_ranked AS (SELECT id, row_number() OVER (ORDER BY CASE kind WHEN 'project' THEN 0 WHEN 'symbol' THEN 1 WHEN 'file' THEN 2 ELSE 3 END, \
+         importance DESC, id) AS r FROM exact_all), \
+         exact AS (SELECT id, r FROM exact_ranked WHERE r <= {el})",
+        el = s.exact_limit
+    ));
     // A rare identifier no definition answers to: the few files holding it.
     ctes.push(format!(
         "rare_ch AS (SELECT c.entity_id AS id, max(ts_rank_cd(c.tsv_simple, rq.q, {norm}))::float8 AS s \
@@ -1915,6 +1928,11 @@ fn search_entities(
         }
     }
     // v1's pins and tiers.
+    // Only lexical/exact/label/rare matches (never dense `semantic*` lists, which
+    // return `list_depth` caller-project rows for every query regardless of topic)
+    // establish a nearer tier that suppresses pins in other projects. A `project`
+    // entity matching the query name stays pinned unless the caller's own project
+    // has a tier-0 exact match.
     let tier = |id: &str| -> u8 {
         let p = model::project_of_id(id);
         if !o.caller_project.is_empty() && p == o.caller_project {
@@ -1925,15 +1943,33 @@ fn search_entities(
             2
         }
     };
+    let has_lexical = |id: &str| -> bool {
+        cands.get(id).is_some_and(|c| {
+            c.lists.iter().any(|(name, _, _)| {
+                let base = name.rsplit_once(": ").map_or(name.as_str(), |(_, t)| t);
+                !base.starts_with("semantic")
+            })
+        })
+    };
     let best_tier = exact
         .iter()
         .chain(pinned.iter())
         .chain(rare.iter())
-        .chain(score.keys())
+        .chain(score.keys().filter(|id| has_lexical(id)))
         .map(|id| tier(id))
         .min()
         .unwrap_or(2);
-    let pin_counts = |id: &str| tier(id) <= best_tier;
+    let exact_project_pin_ok = !exact.iter().any(|id| tier(id) == 0);
+    let exact_project_ids: HashSet<String> = if exact_project_pin_ok {
+        exact
+            .iter()
+            .filter(|id| cands.get(*id).is_some_and(|c| c.kind == "project"))
+            .cloned()
+            .collect()
+    } else {
+        HashSet::new()
+    };
+    let pin_counts = |id: &str| tier(id) <= best_tier || exact_project_ids.contains(id);
     // The entities a pin put up (`Hit::pinned`): a rare identifier's files,
     // a name's definitions, a whole-query label's entities.
     let mut pinned_ids: HashSet<String> = HashSet::new();
@@ -1957,7 +1993,14 @@ fn search_entities(
             continue;
         }
         pinned_ids.insert(id.clone());
-        *score.entry(id.clone()).or_insert(0.0) += pri.pin_exact - i as f64 * 0.001;
+        // A project entity whose own name matches the query ranks ahead of a
+        // nested dir or symbol with the same name (even across origins).
+        let proj_bonus = if cands.get(id).is_some_and(|c| c.kind == "project") {
+            0.5
+        } else {
+            0.0
+        };
+        *score.entry(id.clone()).or_insert(0.0) += pri.pin_exact + proj_bonus - i as f64 * 0.001;
         explain
             .entry(id.clone())
             .or_default()
@@ -2234,6 +2277,74 @@ fn search_entities(
         .iter()
         .filter_map(|(id, (k, _))| part_text.get(k).map(|t| (id.clone(), t.clone())))
         .collect();
+    // Unboosted global score (global non-`here` RRF + kind/test/importance priors,
+    // no `own_project`/`dependency`/`local_host` boost), used only to keep strong
+    // cross-project / remote hits from being starved out of the reranker pool when
+    // `local_lists` is active.
+    let named_other = if local && !o.caller_project.is_empty() {
+        super::cross::named_projects(&o.query, &full_names, &o.caller_project)
+    } else {
+        Vec::new()
+    };
+    let global_scores: HashMap<String, f64> = if local && keys.len() < 2 && rerank.is_some() {
+        let rrf_k = cfg.search.rrf_k;
+        cands
+            .iter()
+            .filter_map(|(id, e)| {
+                if sunk.contains(&e.project) {
+                    return None;
+                }
+                let mut gs: f64 = e
+                    .lists
+                    .iter()
+                    .filter(|(name, _, _)| !name.ends_with(" here"))
+                    .map(|(name, r, _)| cfg.list_weight(name) / (rrf_k + *r as f64))
+                    .sum();
+                if gs <= 0.0 {
+                    return None;
+                }
+                if o.kind.is_empty() && e.kind == "section" {
+                    gs += pri.section;
+                }
+                if e.importance > 0.0 && ctx.max_imp > 0.0 {
+                    gs += pri.importance * (1.0 + e.importance).ln() / (1.0 + ctx.max_imp).ln();
+                }
+                let out_of_way = e.rel.split('/').any(files::is_out_of_the_way);
+                if out_of_way && !under_targets {
+                    gs += pri.out_of_the_way;
+                }
+                if !e.rel.is_empty() && !asks_tests {
+                    if e.kind != "dir" && files::is_fixture(&e.rel) {
+                        gs += pri.fixture;
+                    } else if files::is_test(&e.rel) || files::is_fixture(&format!("{}/x", e.rel)) {
+                        gs += pri.test;
+                    }
+                }
+                let boost = cfg.corpus_boost(&e.corpus);
+                if boost != 1.0 && gs > 0.0 {
+                    gs *= boost;
+                }
+                Some((id.clone(), gs))
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    // When `local_lists` is active and the query did not name another project,
+    // preserve `cfg.priors.own_project` (3×) on the caller's own project during
+    // rerank sorting (never on dependencies, so a large dependency cannot shadow
+    // unrelated repos). Real in-project matches (e.g. 0.40 × 3 = 1.20) stay #1,
+    // while genuine cross-project/remote matches (0.85–0.99) still easily beat
+    // weak cwd hits (0.01 × 3 = 0.03).
+    let rerank_near: HashMap<String, f64> =
+        if !global_scores.is_empty() && named_other.is_empty() && !o.caller_project.is_empty() {
+            let mut m = HashMap::new();
+            m.insert(o.caller_project.clone(), cfg.priors.own_project.max(1.0));
+            m
+        } else {
+            HashMap::new()
+        };
+
     // The reranker, on each corpus's top candidates; each one's score.
     let mut rerank_of: HashMap<String, f64> = HashMap::new();
     let rerank_info = rerank.map(|rc| {
@@ -2264,6 +2375,8 @@ fn search_entities(
                 .iter()
                 .all(|c| CRAWLED.contains(&c.as_str()))
                 .then_some(flat_pool),
+            (!global_scores.is_empty()).then_some(&global_scores),
+            (!rerank_near.is_empty()).then_some(&rerank_near),
         );
         lap(&mut ms, "rerank");
         info
@@ -2387,6 +2500,8 @@ fn apply_rerank(
     explain: &mut HashMap<String, Vec<String>>,
     rerank_of: &mut HashMap<String, f64>,
     pool: Option<usize>,
+    global_scores: Option<&HashMap<String, f64>>,
+    rerank_near: Option<&HashMap<String, f64>>,
 ) -> RerankInfo {
     let cfg = &pg.cfg.reranker;
     let mut info = RerankInfo {
@@ -2394,22 +2509,85 @@ fn apply_rerank(
         ..Default::default()
     };
     // Each corpus's top places (indexes into order), pins left out; one
-    // pool of `pool` across corpora for a flat search.
+    // pool of `pool` across corpora for a flat search. When `local_lists`
+    // boosted the caller's project (`global_scores` is Some), keep the full
+    // `budget` of boosted candidates and append up to `min(budget / 2, 12)`
+    // top unboosted global candidates into the same reranker batch so strong
+    // cross-project and remote hits are never starved out of the reranker.
     let mut by_corpus: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    for (i, (id, _)) in order.iter().enumerate() {
-        let corpus = match pool {
-            Some(_) => "flat",
-            None => cands.get(id).map(|c| c.corpus.as_str()).unwrap_or("code"),
-        };
-        let depth = pool.unwrap_or_else(|| cfg.depth.get(corpus).copied().unwrap_or(0));
-        let n = seen.entry(corpus.to_string()).or_insert(0);
-        if *n >= depth {
-            continue;
+    if let Some(gscores) = global_scores {
+        let mut all_by_corpus: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (i, (id, _)) in order.iter().enumerate() {
+            let corpus = match pool {
+                Some(_) => "flat",
+                None => cands.get(id).map(|c| c.corpus.as_str()).unwrap_or("code"),
+            };
+            all_by_corpus.entry(corpus.to_string()).or_default().push(i);
         }
-        *n += 1;
-        if !pins.contains(id) {
-            by_corpus.entry(corpus.to_string()).or_default().push(i);
+        for (corpus, idxs) in all_by_corpus {
+            let depth = pool.unwrap_or_else(|| cfg.depth.get(&corpus).copied().unwrap_or(0));
+            if depth == 0 {
+                continue;
+            }
+            let non_pinned: Vec<usize> = idxs
+                .iter()
+                .copied()
+                .filter(|&i| !pins.contains(&order[i].0))
+                .collect();
+            let pinned_in_top = idxs
+                .iter()
+                .take(depth)
+                .filter(|&&i| pins.contains(&order[i].0))
+                .count();
+            let budget = depth.saturating_sub(pinned_in_top);
+            if budget == 0 || non_pinned.is_empty() {
+                continue;
+            }
+            // Keep all `budget` boosted candidates (zero eviction of cwd hits),
+            // and append up to `global_extra` top unboosted global candidates
+            // into the same reranker batch so strong cross-project/remote hits
+            // are always judged by the reranker alongside cwd candidates.
+            let global_extra = (budget / 2).clamp(1, 12);
+            let mut chosen: Vec<usize> =
+                Vec::with_capacity((budget + global_extra).min(non_pinned.len()));
+            let mut picked: HashSet<usize> =
+                HashSet::with_capacity((budget + global_extra).min(non_pinned.len()));
+            for &i in non_pinned.iter().take(budget) {
+                picked.insert(i);
+                chosen.push(i);
+            }
+            let mut by_global: Vec<(usize, f64)> = non_pinned
+                .iter()
+                .copied()
+                .filter(|i| !picked.contains(i))
+                .filter_map(|i| gscores.get(&order[i].0).copied().map(|gs| (i, gs)))
+                .collect();
+            by_global.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            for (i, _) in by_global.into_iter().take(global_extra) {
+                picked.insert(i);
+                chosen.push(i);
+            }
+            chosen.sort_unstable();
+            if !chosen.is_empty() {
+                by_corpus.insert(corpus, chosen);
+            }
+        }
+    } else {
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        for (i, (id, _)) in order.iter().enumerate() {
+            let corpus = match pool {
+                Some(_) => "flat",
+                None => cands.get(id).map(|c| c.corpus.as_str()).unwrap_or("code"),
+            };
+            let depth = pool.unwrap_or_else(|| cfg.depth.get(corpus).copied().unwrap_or(0));
+            let n = seen.entry(corpus.to_string()).or_insert(0);
+            if *n >= depth {
+                continue;
+            }
+            *n += 1;
+            if !pins.contains(id) {
+                by_corpus.entry(corpus.to_string()).or_default().push(i);
+            }
         }
     }
     info.depth = match pool {
@@ -2448,18 +2626,39 @@ fn apply_rerank(
                 for &s in &scores {
                     info.top = Some(info.top.map_or(s, |t: f64| t.max(s)));
                 }
-                // The slots' entities, best score first (ties by fused place).
-                let mut ranked: Vec<(usize, f64)> = slots.iter().copied().zip(scores).collect();
-                ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-                let moved: Vec<(String, f64)> =
-                    ranked.iter().map(|(i, _)| order[*i].clone()).collect();
-                for (k, (&slot, (id_score, (_, s)))) in
+                // The slots' entities, best effective rerank score first (ties by fused place).
+                // Raw reranker probability is preserved in `rerank_of` and `--explain`.
+                let mut ranked: Vec<(usize, f64, f64, f64)> = slots
+                    .iter()
+                    .copied()
+                    .zip(scores)
+                    .map(|(i, raw)| {
+                        let mult = rerank_near
+                            .and_then(|near| {
+                                cands.get(&order[i].0).and_then(|c| near.get(&c.project))
+                            })
+                            .copied()
+                            .unwrap_or(1.0);
+                        (i, raw, raw * mult, mult)
+                    })
+                    .collect();
+                ranked.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
+                let moved: Vec<(String, f64)> = ranked
+                    .iter()
+                    .map(|(i, _, _, _)| order[*i].clone())
+                    .collect();
+                for (k, (&slot, (id_score, (_, s, _, mult)))) in
                     slots.iter().zip(moved.into_iter().zip(&ranked)).enumerate()
                 {
+                    let note = if *mult > 1.0 {
+                        format!("rerank #{} ({s:.3}, own project ×{mult})", k + 1)
+                    } else {
+                        format!("rerank #{} ({s:.3})", k + 1)
+                    };
                     explain
                         .entry(id_score.0.clone())
                         .or_default()
-                        .insert(0, format!("rerank #{} ({s:.3})", k + 1));
+                        .insert(0, note);
                     rerank_of.insert(id_score.0.clone(), *s);
                     order[slot] = id_score;
                 }

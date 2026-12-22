@@ -3611,3 +3611,35 @@ fn serve_bus_data_plane_status_hub_leaf_and_disabled() {
         });
     }
 }
+
+#[test]
+fn format_data_plane_status_includes_channels_and_listeners_when_active() {
+    let idle = BusDataPlaneStatus {
+        enabled: true,
+        listening: true,
+        listen_addr: "[::]:7423".into(),
+        active_conns: 1,
+        active_streams: 2,
+        active_streams_in: 1,
+        active_streams_out: 1,
+        ..Default::default()
+    };
+    let idle_s = format_data_plane_status(&idle);
+    assert!(
+        !idle_s.contains("channels:"),
+        "idle channels/listeners should stay compact: {idle_s}"
+    );
+
+    let active = BusDataPlaneStatus {
+        active_channels: 3,
+        active_channels_in: 2,
+        active_channels_out: 1,
+        active_listeners: 4,
+        ..idle
+    };
+    let active_s = format_data_plane_status(&active);
+    assert!(
+        active_s.contains("channels: 3 (2 in, 1 out); listeners: 4"),
+        "expected channel & listener counts in status: {active_s}"
+    );
+}

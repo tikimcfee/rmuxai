@@ -165,11 +165,15 @@ pub fn serve_sync_stream_with_limits<S: Read + Write>(
         }
     }
 
-    // Opportunistically expire staged rows older than 24 h.
-    let _ = pg.execute(
-        "DELETE FROM ingest_stage WHERE created_at < now() - interval '24 hours'",
-        &[],
-    );
+    let dry_run = hello.dry_run;
+    // Opportunistically expire staged rows older than 24 h (skipped on dry-run
+    // so previews remain strictly read-only on Postgres).
+    if !dry_run {
+        let _ = pg.execute(
+            "DELETE FROM ingest_stage WHERE created_at < now() - interval '24 hours'",
+            &[],
+        );
+    }
 
     let mut summary = IngestSummary {
         origin_host: origin_host.to_string(),
@@ -493,11 +497,24 @@ pub fn serve_sync_stream_with_limits<S: Read + Write>(
                         &staged_blob_shas,
                         &acc.manifest,
                     )?;
-                    last_donor_hits.insert(proj_key, want.donor_hits);
+                    if dry_run {
+                        // Release dry-run manifest immediately after WANT so large
+                        // whole-host previews never hit the 64 MiB cumulative pending cap
+                        // or retain manifests in hub RAM.
+                        if let Some(p) = pending_manifests.remove(&proj_key) {
+                            total_pending_bytes = total_pending_bytes.saturating_sub(p.total_bytes);
+                        }
+                    } else {
+                        last_donor_hits.insert(proj_key, want.donor_hits);
+                    }
                     write_msg(stream, &SyncMsg::Want(want))?;
                 }
             }
             SyncMsg::BlobBatch(batch) => {
+                if dry_run {
+                    let _ = send_err(stream, "bad_request", "dry-run session is read-only");
+                    bail!("unexpected BLOB_BATCH on dry-run session from {origin_host}");
+                }
                 if batch.header.sync_id != active_sync_id {
                     let _ = send_err(stream, "bad_request", "batch sync_id mismatch");
                     bail!("batch sync_id mismatch from {origin_host}");
@@ -536,6 +553,10 @@ pub fn serve_sync_stream_with_limits<S: Read + Write>(
                 }
             }
             SyncMsg::ProjectCommit(commit) => {
+                if dry_run {
+                    let _ = send_err(stream, "bad_request", "dry-run session is read-only");
+                    bail!("unexpected PROJECT_COMMIT on dry-run session from {origin_host}");
+                }
                 if commit.sync_id != active_sync_id {
                     let _ = send_err(stream, "bad_request", "commit sync_id mismatch");
                     bail!("commit sync_id mismatch from {origin_host}");

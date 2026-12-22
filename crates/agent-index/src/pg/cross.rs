@@ -38,27 +38,33 @@ pub fn compares(terms: &[String]) -> bool {
 }
 
 /// The projects other than `caller` the query names: a term equal to a
-/// project's name, ignoring case (`web-app` as `web-app` or `webapp`).
+/// project's name (or bare display name after `<origin_host>/`), ignoring
+/// case (`web-app` as `web-app` or `webapp`).
 pub fn named_projects(query: &str, projects: &[String], caller: &str) -> Vec<String> {
     let q = query.to_lowercase();
     let words: Vec<&str> = q
         .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-' || c == '.'))
         .filter(|w| !w.is_empty())
         .collect();
+    let matches_name = |raw: &str| {
+        let n = raw.to_lowercase();
+        let compact: String = n.chars().filter(|c| c.is_alphanumeric()).collect();
+        words.iter().any(|w| {
+            *w == n
+                || (compact.len() >= 4
+                    && w.chars()
+                        .filter(|c| c.is_alphanumeric())
+                        .collect::<String>()
+                        == compact)
+        })
+    };
     let mut out: Vec<String> = projects
         .iter()
         .filter(|p| p.as_str() != caller)
         .filter(|p| {
-            let n = p.to_lowercase();
-            let compact: String = n.chars().filter(|c| c.is_alphanumeric()).collect();
-            words.iter().any(|w| {
-                *w == n
-                    || (compact.len() >= 4
-                        && w.chars()
-                            .filter(|c| c.is_alphanumeric())
-                            .collect::<String>()
-                            == compact)
-            })
+            matches_name(p)
+                || p.rsplit_once('/')
+                    .is_some_and(|(_, bare)| !bare.is_empty() && matches_name(bare))
         })
         .cloned()
         .collect();
@@ -462,6 +468,16 @@ mod tests {
             s(&["web-app"])
         );
         assert!(named_projects("alphabet soup", &projects, "").is_empty());
+        // Remote host-prefixed projects match their bare display name after `/`.
+        let remote_projects = s(&["rmuxai", "laptop-2/Cascade", "laptop-2/web-app"]);
+        assert_eq!(
+            named_projects("cascade offline dictionary", &remote_projects, "rmuxai"),
+            s(&["laptop-2/Cascade"])
+        );
+        assert_eq!(
+            named_projects("webapp notes", &remote_projects, "rmuxai"),
+            s(&["laptop-2/web-app"])
+        );
     }
 
     #[test]

@@ -243,6 +243,11 @@ pub struct Hello {
     pub memory_digest: String,
     #[serde(default)]
     pub session_digest: String,
+    /// When true, this session is a read-only `--dry-run` preview: the hub
+    /// answers `HELLO_ACK` and per-project/side `WANT` without mutating state
+    /// and releases each manifest immediately after sending `WANT`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]

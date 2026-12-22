@@ -1531,6 +1531,7 @@ fn multipart_manifest_splitting_and_oversized_chunk_entry_guard() {
                 projects: Vec::new(),
                 memory_digest: String::new(),
                 session_digest: "sess-digest-huge".into(),
+                dry_run: false,
             };
             write_msg(&mut cli, &SyncMsg::Hello(hello)).unwrap();
             let Some(SyncMsg::HelloAck(ack)) = read_msg(&mut cli).unwrap() else {
@@ -1895,6 +1896,7 @@ fn side_corpus_scrubs_heading_and_body_and_ingest_protects_hub_labels() {
                 projects: Vec::new(),
                 memory_digest: "m1".into(),
                 session_digest: String::new(),
+                dry_run: false,
             }),
         )
         .unwrap();
@@ -2344,6 +2346,7 @@ fn i8_origin_host_equals_project_name_zero_collision_and_delete_isolation() {
                         String::new()
                     },
                     session_digest: String::new(),
+                    dry_run: false,
                 }),
             )
             .unwrap();
@@ -3873,5 +3876,169 @@ fn test_push_dry_run_whole_host_and_single_project() {
         row_count(),
         rows_after_push,
         "beta must still exist on hub after dry-run"
+    );
+}
+
+#[test]
+fn test_bare_remote_resolve_and_case_insensitive_project_pin() {
+    let Some(t) = throwaway("bare_remote_pin") else {
+        return;
+    };
+    let pg = &t.0;
+
+    // 1. Seed two hub-local projects: `otherlocal` containing a lowercase dir `cascade`
+    //    (so `exact_cs` matches a local lowercase dir, like qmk_firmware), and `callerapp`
+    //    (an unrelated repo, like rmuxai), plus remote project `laptop-2/Cascade` whose
+    //    name is capitalized `Cascade`.
+    let hub_tmp = tempfile::tempdir().unwrap();
+    let hub_root = hub_tmp.path().join("dev");
+    let local_dir = hub_root.join("otherlocal");
+    std::fs::create_dir_all(local_dir.join("keyboards/cascade")).unwrap();
+    std::fs::write(
+        local_dir.join("keyboards/cascade/readme.md"),
+        "# cascade keyboard\nLayout notes.\n",
+    )
+    .unwrap();
+    std::fs::write(local_dir.join("main.rs"), "pub fn entry() {}\n").unwrap();
+    let caller_dir = hub_root.join("callerapp");
+    std::fs::create_dir_all(&caller_dir).unwrap();
+    std::fs::write(caller_dir.join("lib.rs"), "pub fn unrelated() {}\n").unwrap();
+    let hub_db = tempfile::tempdir().unwrap();
+    let mut hub_ix = Index::open(&hub_db.path().join("index.db")).unwrap();
+    add_root(&hub_ix, &hub_root, "full").unwrap();
+    crawl(&mut hub_ix, &CrawlOptions::default()).unwrap();
+    super::pg::sync::sync(&hub_ix.conn, pg, false).unwrap();
+
+    // Push remote project `Cascade` from `laptop-2`.
+    let edge_tmp = tempfile::tempdir().unwrap();
+    let edge_root = edge_tmp.path().join("dev");
+    let cascade_dir = edge_root.join("Cascade");
+    std::fs::create_dir_all(&cascade_dir).unwrap();
+    std::fs::write(
+        cascade_dir.join("README.md"),
+        "# Cascade\nOffline dictionary app with tappable spans.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cascade_dir.join("CascadeApp.swift"),
+        "struct CascadeApp {}\n",
+    )
+    .unwrap();
+    let edge_db = tempfile::tempdir().unwrap();
+    let mut edge_ix = Index::open(&edge_db.path().join("index.db")).unwrap();
+    add_root(&edge_ix, &edge_root, "full").unwrap();
+    crawl(&mut edge_ix, &CrawlOptions::default()).unwrap();
+    let push_opts = PushOptions {
+        hub_host: "hub".into(),
+        bandwidth_cap_bps: 0,
+        run_crawl: false,
+        data_dir: edge_db.path().to_path_buf(),
+        ..Default::default()
+    };
+    let (rep, ing) = sync_pair(
+        pg,
+        "laptop-2",
+        &mut edge_ix,
+        &Config::default(),
+        &push_opts,
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    assert_eq!(rep.projects_pushed, 1, "rep={rep:?} ing={ing:?}");
+
+    // 2. Unambiguous bare remote resolution: `Cascade` and `Cascade:README.md`.
+    let r_proj = super::pg::view::resolve_id(pg, "Cascade")
+        .unwrap()
+        .expect("bare Cascade must resolve");
+    assert_eq!(r_proj.id, "laptop-2/Cascade");
+    let r_file = super::pg::view::resolve_id(pg, "Cascade:README.md")
+        .unwrap()
+        .expect("bare Cascade:README.md must resolve");
+    assert_eq!(r_file.id, "laptop-2/Cascade:README.md");
+
+    // 3. Searching lowercase "cascade" AND uppercase "CASCADE" (both globally and
+    //    from inside unrelated `callerapp`) must pin `laptop-2/Cascade` first, and
+    //    uppercase "CASCADE" must still retain `otherlocal:keyboards/cascade` as a
+    //    case-insensitive pin rather than suppressing `exact_ci`.
+    for (caller, query) in [("", "cascade"), ("callerapp", "cascade"), ("", "CASCADE")] {
+        let res = search(
+            pg,
+            &SearchOptions {
+                query: query.into(),
+                caller_project: caller.into(),
+                local_host: "workstation".into(),
+                ..Default::default()
+            },
+            None,
+            Lexical::Fts,
+            None,
+        )
+        .unwrap();
+        assert!(
+            !res.hits.is_empty(),
+            "caller={caller:?} query={query:?} expected hits"
+        );
+        assert_eq!(
+            res.hits[0].id,
+            "laptop-2/Cascade",
+            "caller={caller:?} query={query:?} project Cascade must rank #1 ahead of nested lowercase dir; got {:?}",
+            res.hits
+                .iter()
+                .take(4)
+                .map(|h| (&h.id, h.score, h.pinned))
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            res.hits[0].pinned,
+            "caller={caller:?} query={query:?} project Cascade must be pinned"
+        );
+        if query == "CASCADE" {
+            assert!(
+                res.hits
+                    .iter()
+                    .any(|h| h.id == "otherlocal:keyboards/cascade" && h.pinned),
+                "uppercase CASCADE must keep otherlocal:keyboards/cascade pinned too: {:?}",
+                res.hits
+                    .iter()
+                    .map(|h| (&h.id, h.pinned))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+
+    // 3b. Local path precedence in `resolve()`: an existing local dir matching a
+    //     remote project name resolves locally instead of resolving to the remote
+    //     project or bailing on remote ambiguity.
+    let local_clash = hub_root.join("otherlocal/Cascade");
+    std::fs::create_dir_all(&local_clash).unwrap();
+    let local_res = super::pg::view::resolve(pg, "Cascade", &hub_root.join("otherlocal")).unwrap();
+    assert_eq!(
+        local_res.id, "otherlocal",
+        "existing local path must win over remote bare project name"
+    );
+
+    // 4. Push a second remote host `phone` with its own `Cascade` project:
+    //    bare `Cascade` must now report an ambiguity error naming both hosts.
+    let edge2_db = tempfile::tempdir().unwrap();
+    let mut edge2_ix = Index::open(&edge2_db.path().join("index.db")).unwrap();
+    add_root(&edge2_ix, &edge_root, "full").unwrap();
+    crawl(&mut edge2_ix, &CrawlOptions::default()).unwrap();
+    let push_opts2 = PushOptions {
+        data_dir: edge2_db.path().to_path_buf(),
+        ..push_opts
+    };
+    let (rep2, _) = sync_pair(
+        pg,
+        "phone",
+        &mut edge2_ix,
+        &Config::default(),
+        &push_opts2,
+        Arc::new(Mutex::new(Vec::new())),
+    );
+    assert_eq!(rep2.projects_pushed, 1);
+    let err = super::pg::view::resolve_id(pg, "Cascade").unwrap_err();
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("laptop-2/Cascade") && msg.contains("phone/Cascade"),
+        "expected ambiguity error naming both hosts, got: {msg}"
     );
 }

@@ -2051,12 +2051,16 @@ async fn data_sock_ephemeral_adhoc_reliable_stream_and_fd_close_unregisters() {
 
     // 2. Spawn listener accept handler (receives 1 SCM_RIGHTS FD + 1-line JSON notice).
     let (accepted_tx, accepted_rx) = oneshot::channel::<serde_json::Value>();
+    let (live_tx, live_rx) = oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let listener_handle = tokio::task::spawn_blocking(move || {
         let mut notice_buf = [0u8; 4096];
         let (n, mut ch_fd) = recv_one_fd_blocking(&listen_sock, &mut notice_buf).unwrap();
         let line = notice_buf[..n].split(|&b| b == b'\n').next().unwrap();
         let notice: serde_json::Value = serde_json::from_slice(line).unwrap();
         let _ = accepted_tx.send(notice);
+        let _ = live_tx.send(());
+        let _ = release_rx.recv_timeout(TEST_TIMEOUT);
 
         ch_fd.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
         let mut buf = [0u8; 4096];
@@ -2072,7 +2076,7 @@ async fn data_sock_ephemeral_adhoc_reliable_stream_and_fd_close_unregisters() {
 
     // 3. Open `adhoc/tester/echo/v1` from leaf's data.sock using Stage's exact in-place JSON shape!
     let leaf_path_open = leaf_data_path.clone();
-    let echoed = tokio::task::spawn_blocking(move || {
+    let open_handle = tokio::task::spawn_blocking(move || {
         let mut s = StdUnixStream::connect(&leaf_path_open).unwrap();
         s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
         // Pipeline payload immediately after open line? Wait: send open line, read reply bytewise, then stream!
@@ -2093,9 +2097,26 @@ async fn data_sock_ephemeral_adhoc_reliable_stream_and_fd_close_unregisters() {
         let mut out = Vec::new();
         s.read_to_end(&mut out).unwrap();
         out
-    })
-    .await
-    .unwrap();
+    });
+
+    // Verify live active channel counts while the channel is genuinely open (zero sleeps!).
+    tokio::time::timeout(TEST_TIMEOUT, live_rx)
+        .await
+        .expect("channel live barrier")
+        .unwrap();
+    assert_eq!(
+        hub_ep.stats().active_channels_in,
+        1,
+        "hub active_channels_in must be 1 while channel is open"
+    );
+    assert_eq!(
+        leaf_ep.stats().active_channels_out,
+        1,
+        "leaf active_channels_out must be 1 while channel is open"
+    );
+    let _ = release_tx.send(());
+
+    let echoed = open_handle.await.unwrap();
     assert_eq!(echoed, b"SECRET_ECHO_PAYLOAD_12345");
 
     let notice = tokio::time::timeout(TEST_TIMEOUT, accepted_rx)
@@ -2107,6 +2128,11 @@ async fn data_sock_ephemeral_adhoc_reliable_stream_and_fd_close_unregisters() {
     assert_eq!(notice["mode"], "reliable_stream");
 
     let listen_sock = listener_handle.await.unwrap();
+    assert_eq!(
+        hub_ep.stats().active_listeners,
+        1,
+        "listener must be counted while listen_sock is held"
+    );
     let audit_events = tokio::time::timeout(TEST_TIMEOUT, audit.wait_count(2))
         .await
         .expect("audit open+close timeout");
@@ -2147,6 +2173,9 @@ async fn data_sock_ephemeral_adhoc_reliable_stream_and_fd_close_unregisters() {
     tokio::time::timeout(TEST_TIMEOUT, leaf_ep.wait_all_connections_closed())
         .await
         .expect("leaf connection idle close");
+    assert_eq!(hub_ep.stats().active_listeners, 0);
+    assert_eq!(hub_ep.stats().active_channels_in, 0);
+    assert_eq!(leaf_ep.stats().active_channels_out, 0);
 
     leaf_srv.shutdown().await;
     hub_srv.shutdown().await;

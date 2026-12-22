@@ -97,6 +97,12 @@ pub struct DpStats {
     pub active_connections: usize,
     pub active_streams_in: usize,
     pub active_streams_out: usize,
+    #[serde(default)]
+    pub active_channels_in: usize,
+    #[serde(default)]
+    pub active_channels_out: usize,
+    #[serde(default)]
+    pub active_listeners: usize,
     pub streams_opened_total: u64,
     pub fallback_zenoh_total: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -280,6 +286,7 @@ impl PeerConn {
         Some(ActiveStreamGuard {
             peer: Arc::clone(self),
             _service_slot: None,
+            _outbound_channel_slot: None,
         })
     }
 
@@ -350,6 +357,7 @@ impl PendingOpenGuard {
         ActiveStreamGuard {
             peer: Arc::clone(&self.peer),
             _service_slot: Some(slot),
+            _outbound_channel_slot: None,
         }
     }
 
@@ -364,9 +372,11 @@ impl PendingOpenGuard {
             .endpoint
             .streams_opened_total
             .fetch_add(1, Ordering::Relaxed);
+        let ch_slot = self.peer.endpoint.acquire_outbound_channel_slot();
         ActiveStreamGuard {
             peer: Arc::clone(&self.peer),
             _service_slot: None,
+            _outbound_channel_slot: Some(ch_slot),
         }
     }
 }
@@ -405,11 +415,13 @@ impl Drop for ServiceStreamSlotGuard {
 pub struct ActiveStreamGuard {
     peer: Arc<PeerConn>,
     _service_slot: Option<ServiceStreamSlotGuard>,
+    _outbound_channel_slot: Option<OutboundChannelSlotGuard>,
 }
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
         self._service_slot.take();
+        self._outbound_channel_slot.take();
         {
             let mut st = self.peer.counters.lock().unwrap_or_else(|e| e.into_inner());
             st.active_streams = st.active_streams.saturating_sub(1);
@@ -438,6 +450,7 @@ impl StreamAccounting {
 
 struct ChannelAccounting {
     active_total: usize,
+    active_out: usize,
     by_caller: HashMap<String, usize>,
     adhoc_by_caller: HashMap<String, usize>,
 }
@@ -446,9 +459,25 @@ impl ChannelAccounting {
     fn new() -> Self {
         Self {
             active_total: 0,
+            active_out: 0,
             by_caller: HashMap::new(),
             adhoc_by_caller: HashMap::new(),
         }
+    }
+}
+
+struct OutboundChannelSlotGuard {
+    endpoint: Arc<DpEndpointInner>,
+}
+
+impl Drop for OutboundChannelSlotGuard {
+    fn drop(&mut self) {
+        let mut acc = self
+            .endpoint
+            .channel_accounting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        acc.active_out = acc.active_out.saturating_sub(1);
     }
 }
 
@@ -665,6 +694,18 @@ impl DpEndpointInner {
             sink.on_channel_close(caller, capability, mode, reason, duration);
         }
     }
+    fn acquire_outbound_channel_slot(self: &Arc<Self>) -> OutboundChannelSlotGuard {
+        let mut acc = self
+            .channel_accounting
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        acc.active_out += 1;
+        drop(acc);
+        OutboundChannelSlotGuard {
+            endpoint: Arc::clone(self),
+        }
+    }
+
     fn acquire_outbound_service_slot(self: &Arc<Self>, peer_host: &str) -> ServiceStreamSlotGuard {
         self.streams_opened_total.fetch_add(1, Ordering::Relaxed);
         let mut acc = self.accounting.lock().unwrap_or_else(|e| e.into_inner());
@@ -968,6 +1009,15 @@ impl DpEndpoint {
                 (name, v.clone())
             })
             .collect();
+        let (active_channels_in, active_channels_out) = {
+            let ch = self
+                .inner
+                .channel_accounting
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            (ch.active_total, ch.active_out)
+        };
+        let active_listeners = self.inner.listeners.len();
         DpStats {
             listening: self.inner.listen_addr.is_some(),
             listen_addr: self
@@ -978,6 +1028,9 @@ impl DpEndpoint {
             active_connections,
             active_streams_in: acc.active_in,
             active_streams_out: acc.active_out,
+            active_channels_in,
+            active_channels_out,
+            active_listeners,
             streams_opened_total: self.inner.streams_opened_total.load(Ordering::Relaxed),
             fallback_zenoh_total: self.inner.fallback_zenoh_total.load(Ordering::Relaxed),
             udp_failed_peers,

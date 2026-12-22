@@ -184,12 +184,40 @@ pub fn entity_at_path_for_origin(pg: &Pg, path: &str, origin_host: &str) -> Resu
         .map(|r| r.get(0)))
 }
 
-/// An id or an old id (following renames), from the database alone: never
-/// a path, never the filesystem. None when neither names an entity. What
-/// another host's ask is resolved by (`agent index show ID@HOST`): a path
-/// would be canonicalized on this host, and its error would say whether it
-/// exists here.
-pub fn resolve_id(pg: &Pg, arg: &str) -> Result<Option<Resolved>> {
+/// Resolves an unambiguous bare remote project or entity id (`Cascade` ->
+/// `laptop-2/Cascade`, `Cascade:README.md` -> `laptop-2/Cascade:README.md`)
+/// when `arg` has no `/` before any `:` and no local entity or path matched.
+/// Joins through the small distinct `projects.origin_host` set so Postgres uses
+/// `entities_pkey` point lookups (~0.09 ms) instead of scanning all entities.
+fn resolve_bare_remote_id(pg: &Pg, arg: &str) -> Result<Option<Resolved>> {
+    let head = arg.split_once(':').map_or(arg, |(p, _)| p);
+    if head.is_empty() || head.contains('/') {
+        return Ok(None);
+    }
+    let rows = pg.query(
+        "SELECT e.id FROM (SELECT DISTINCT origin_host FROM projects WHERE origin_host <> '') h \
+         JOIN entities e ON e.id = h.origin_host || '/' || $1 \
+         ORDER BY e.id LIMIT 3",
+        &[&arg],
+    )?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let matches: Vec<String> = rows.into_iter().map(|r| r.get(0)).collect();
+    if matches.len() == 1 {
+        return Ok(Some(Resolved {
+            id: matches.into_iter().next().expect("one match"),
+            alias_of: None,
+            nearest_of: None,
+        }));
+    }
+    bail!(
+        "{arg} matches multiple remote hosts ({}): qualify as HOST/{arg}",
+        matches.join(", ")
+    );
+}
+
+fn resolve_exact_or_alias(pg: &Pg, arg: &str) -> Result<Option<Resolved>> {
     if get(pg, arg)?.is_some() {
         return Ok(Some(Resolved {
             id: arg.to_string(),
@@ -204,9 +232,22 @@ pub fn resolve_id(pg: &Pg, arg: &str) -> Result<Option<Resolved>> {
     }))
 }
 
-/// v1's resolve: an id, an old id, or a path (canonicalized against `cwd`).
+/// An id, old id (following renames), or unambiguous bare remote id, from the
+/// database alone: never a path, never the filesystem. None when neither names
+/// an entity. What another host's ask is resolved by (`agent index show ID@HOST`):
+/// a path would be canonicalized on this host, and its error would say whether
+/// it exists here.
+pub fn resolve_id(pg: &Pg, arg: &str) -> Result<Option<Resolved>> {
+    if let Some(r) = resolve_exact_or_alias(pg, arg)? {
+        return Ok(Some(r));
+    }
+    resolve_bare_remote_id(pg, arg)
+}
+
+/// v1's resolve: an exact id/alias, a local path (canonicalized against `cwd`),
+/// or (when no local path exists) an unambiguous bare remote project/entity id.
 pub fn resolve(pg: &Pg, arg: &str, cwd: &Path) -> Result<Resolved> {
-    if let Some(r) = resolve_id(pg, arg)? {
+    if let Some(r) = resolve_exact_or_alias(pg, arg)? {
         return Ok(r);
     }
     let looks_like_id = model::looks_like_entity_id(arg);
@@ -218,10 +259,15 @@ pub fn resolve(pg: &Pg, arg: &str, cwd: &Path) -> Result<Resolved> {
     };
     let canon = match std::fs::canonicalize(&abs) {
         Ok(p) => p,
-        Err(_) if looks_like_id => {
-            bail!("no entity {arg} in the index: agent index search finds ids")
+        Err(e) => {
+            if let Some(r) = resolve_bare_remote_id(pg, arg)? {
+                return Ok(r);
+            }
+            if looks_like_id {
+                bail!("no entity {arg} in the index: agent index search finds ids");
+            }
+            bail!("{}: {e}", abs.display());
         }
-        Err(e) => bail!("{}: {e}", abs.display()),
     };
     let path = normalize(&canon);
     if let Some(id) = entity_at_path(pg, &path)? {
