@@ -21,13 +21,13 @@ Examples:
   agent index push --bandwidth-cap 4194304 --json
 
 Flags:
-      --bandwidth-cap bytes   Bandwidth cap in bytes/sec for blob streaming (default: 4194304 = 4 MiB/s; 0: uncapped)
-      --config string         The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)
-  -h, --help                  help for push
-      --hub string            Target hub host to push to (default: [sync].hub, else the bus host serving an index)
-      --json                  Print the push report as JSON
-      --no-crawl              Skip running a local crawl first and push the current ledger state
-      --project string        Push only this project (default: all discovered projects not opted out)
+      --bandwidth-cap int   Bandwidth cap in bytes/sec for blob streaming (default: 4194304 = 4 MiB/s; 0: uncapped)
+      --config string       The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)
+  -h, --help                help for push
+      --hub string          Target hub host to push to (default: [sync].hub, else the bus host serving an index)
+      --json                Print the push report as JSON
+      --no-crawl            Skip running a local crawl first and push the current ledger state
+      --project string      Push only this project (default: all discovered projects not opted out)
 
 Global Flags:
       --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)

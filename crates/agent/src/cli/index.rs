@@ -3283,7 +3283,7 @@ pub struct PushArgs {
     pub project: String,
     #[arg(
         long = "bandwidth-cap",
-        value_name = "bytes",
+        value_name = "int",
         value_parser = flags::parse_int,
         help = "Bandwidth cap in bytes/sec for blob streaming (default: 4194304 = 4 MiB/s; 0: uncapped)"
     )]
