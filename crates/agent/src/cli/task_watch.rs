@@ -238,6 +238,16 @@ pub(crate) fn run_task_watch_with_ready(
     run_task_watch_inner(ctx, opts, Some(ready))
 }
 
+fn connect_verified_control_sock(sock_path: &std::path::Path) -> std::io::Result<UnixStream> {
+    rmux_ipc::check_socket_parent(sock_path, rmux_ipc::current_euid())?;
+    let stream = UnixStream::connect(sock_path)?;
+    if let Err(err) = rmux_ipc::verify_peer_euid(&stream) {
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        return Err(err);
+    }
+    Ok(stream)
+}
+
 fn run_task_watch_inner(
     ctx: &Ctx,
     opts: &TaskWatchOptions,
@@ -249,7 +259,7 @@ fn run_task_watch_inner(
 
     // Prefer local `control.sock` when available; otherwise fall back to `bus.sock`.
     let sock_path = control_socket_path(std::path::Path::new(&ctx.cfg().bus_dir()));
-    if let Ok(stream) = UnixStream::connect(&sock_path) {
+    if let Ok(stream) = connect_verified_control_sock(&sock_path) {
         return run_over_control_sock(ctx, opts, stream, &interrupts, deadline, &mut state, ready);
     }
 
@@ -1275,7 +1285,7 @@ pub(crate) fn follow_task_changes(
     cancel: libc::c_int,
     on: &mut dyn FnMut(TaskChange) -> bool,
 ) -> anyhow::Result<()> {
-    if let Ok(stream) = UnixStream::connect(control_sock) {
+    if let Ok(stream) = connect_verified_control_sock(control_sock) {
         return follow_over_control_sock(stream, cancel, on);
     }
     follow_over_bus_sock(connect, cancel, on)

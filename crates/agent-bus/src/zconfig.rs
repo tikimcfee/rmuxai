@@ -70,33 +70,13 @@ pub fn local_socket(dir: &Path) -> PathBuf {
 
 /// OS `sockaddr_un.sun_path` buffer size in bytes (including trailing NUL):
 /// 108 on Linux, 104 on macOS.
-pub fn sun_path_size() -> usize {
-    // SAFETY: zeroed sockaddr_un is only inspected for its fixed-size `sun_path` array length.
-    let un: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    un.sun_path.len()
-}
-
-/// Maximum usable Unix socket path length in bytes (excluding trailing NUL):
-/// 107 on Linux (`sun_path` 108), 103 on macOS (`sun_path` 104).
-pub fn max_socket_path_len() -> usize {
-    sun_path_size().saturating_sub(1)
-}
+pub use rmux_ipc::{max_socket_path_len, sun_path_size};
 
 /// Checks up front that Unix socket `path` fits within `sockaddr_un.sun_path`
 /// so callers fail fast with the exact path, OS limit, and fix hint instead of
 /// an opaque `SUN_LEN` or OS bind error (frictions #80, #101).
 pub fn check_socket_path_len(path: &Path) -> anyhow::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
-    let len = path.as_os_str().as_bytes().len();
-    let sun_path = sun_path_size();
-    let max = max_socket_path_len();
-    if len > max {
-        anyhow::bail!(
-            "Unix socket path {} is {len} bytes, over this OS's {max}-byte Unix socket limit (sun_path is {sun_path} bytes incl. NUL: 108 on Linux, 104 on macOS; use a shorter data dir or --dir)",
-            path.display()
-        );
-    }
-    Ok(())
+    rmux_ipc::check_socket_path_len(path).map_err(anyhow::Error::from)
 }
 
 /// Checks up front that `<dir>/bus.sock` fits within `sockaddr_un.sun_path`.

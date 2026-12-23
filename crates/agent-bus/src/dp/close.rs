@@ -694,54 +694,6 @@ fn shutdown_local_write(fd: RawFd) {
     let _ = unsafe { libc::shutdown(fd, libc::SHUT_WR) };
 }
 
-/// Distinguishes a peer's full `close()` (read side closed too -> `EPIPE`/`ECONNRESET`
-/// on 0-byte send / `EV_EOF` on kqueue `EVFILT_WRITE`) from a write-side half-close
-/// (`shutdown(SHUT_WR)`).
-pub(crate) fn is_local_peer_write_closed_fd(fd: RawFd) -> bool {
-    if let Err(e) = send_nonblocking_nosigpipe_fd(fd, &[])
-        && matches!(
-            e.kind(),
-            io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
-        )
-    {
-        return true;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::fd::{FromRawFd, OwnedFd};
-        // SAFETY: scratch kqueue fd for a 0-timeout EVFILT_WRITE EV_EOF probe.
-        let kq_raw = unsafe { libc::kqueue() };
-        if kq_raw < 0 {
-            return false;
-        }
-        // SAFETY: freshly created owned kqueue fd.
-        let probe_kq = unsafe { OwnedFd::from_raw_fd(kq_raw) };
-        let add = libc::kevent {
-            ident: fd as usize,
-            filter: libc::EVFILT_WRITE,
-            flags: libc::EV_ADD | libc::EV_ONESHOT,
-            fflags: 0,
-            data: 0,
-            udata: std::ptr::null_mut(),
-        };
-        let mut out = libc::kevent {
-            ident: 0,
-            filter: 0,
-            flags: 0,
-            fflags: 0,
-            data: 0,
-            udata: std::ptr::null_mut(),
-        };
-        let zero = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: valid kevent structs on owned probe kqueue fd.
-        let rc = unsafe { libc::kevent(probe_kq.as_raw_fd(), &add, 1, &mut out, 1, &zero) };
-        rc > 0 && (out.flags & libc::EV_EOF) != 0
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        false
-    }
-}
+/// Distinguishes a peer's full `close()` (read side closed too) from a
+/// write-side half-close (`shutdown(SHUT_WR)`).
+pub(crate) use rmux_ipc::is_peer_write_closed_fd as is_local_peer_write_closed_fd;

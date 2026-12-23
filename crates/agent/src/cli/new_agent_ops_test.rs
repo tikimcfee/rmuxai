@@ -614,6 +614,28 @@ fn op_spawn_person_only_gate_runs_first_before_routing_and_decode() {
             },
             "mismatch",
         ),
+        (
+            "h2",
+            SpawnRequest {
+                name: "w1".into(),
+                host: Some("h2".into()),
+                backend: "claude".into(),
+                trust_workspace: true,
+                ..Default::default()
+            },
+            "local-only",
+        ),
+        (
+            "h2",
+            SpawnRequest {
+                name: "w1".into(),
+                host: Some("h2".into()),
+                backend: "claude".into(),
+                skip_permissions: true,
+                ..Default::default()
+            },
+            "local-only",
+        ),
     ];
     for (target, req, want_sub) in bad_cases {
         let resp = client.call(ControlOp::Rpc {

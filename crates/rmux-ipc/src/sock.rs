@@ -142,8 +142,14 @@ pub fn read_exact_eintr<R: Read>(reader: &mut R, mut buf: &mut [u8]) -> io::Resu
 }
 
 /// Polls `fd` for `events` until `deadline` (or indefinitely if `deadline` is
-/// `None`). Returns `Err(ErrorKind::TimedOut)` if `deadline` expires.
-fn poll_until(fd: RawFd, events: libc::c_short, deadline: Option<Instant>) -> io::Result<()> {
+/// `None`), optionally waking early if `stop_fd` becomes readable. Returns
+/// `Ok(true)` when `fd` is ready and `Ok(false)` when `stop_fd` fired.
+fn poll_until_or_stop(
+    fd: RawFd,
+    events: libc::c_short,
+    deadline: Option<Instant>,
+    stop_fd: Option<RawFd>,
+) -> io::Result<bool> {
     loop {
         let timeout_ms: libc::c_int = match deadline {
             None => -1,
@@ -164,13 +170,21 @@ fn poll_until(fd: RawFd, events: libc::c_short, deadline: Option<Instant>) -> io
                 }
             }
         };
-        let mut pfd = libc::pollfd {
-            fd,
-            events,
-            revents: 0,
-        };
-        // SAFETY: `pfd` references an open socket descriptor for this call.
-        let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+        let mut pfds = [
+            libc::pollfd {
+                fd,
+                events,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: stop_fd.unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds: libc::nfds_t = if stop_fd.is_some() { 2 } else { 1 };
+        // SAFETY: `pfds[..nfds]` references open descriptors for this call.
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == ErrorKind::Interrupted {
@@ -181,14 +195,22 @@ fn poll_until(fd: RawFd, events: libc::c_short, deadline: Option<Instant>) -> io
         if rc == 0 {
             return Err(io::Error::new(ErrorKind::TimedOut, "socket I/O timed out"));
         }
-        if (pfd.revents & libc::POLLNVAL) != 0 {
+        if stop_fd.is_some() && pfds[1].revents != 0 {
+            return Ok(false);
+        }
+        if (pfds[0].revents & libc::POLLNVAL) != 0 {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 "invalid socket descriptor in poll",
             ));
         }
-        return Ok(());
+        return Ok(true);
     }
+}
+
+fn poll_until(fd: RawFd, events: libc::c_short, deadline: Option<Instant>) -> io::Result<()> {
+    let _ = poll_until_or_stop(fd, events, deadline, None)?;
+    Ok(())
 }
 
 /// Writes all bytes of `buf` to `stream` under a single wall-clock `deadline`,
@@ -231,6 +253,20 @@ pub fn read_line_exact_deadline(
     max_len: usize,
     deadline: Instant,
 ) -> io::Result<Vec<u8>> {
+    match read_line_exact_deadline_or_stop(stream, max_len, deadline, None)? {
+        Some(line) => Ok(line),
+        None => unreachable!("stop_fd is None"),
+    }
+}
+
+/// Like [`read_line_exact_deadline`], waking immediately and returning
+/// `Ok(None)` if `stop_fd` becomes readable while waiting for bytes.
+pub fn read_line_exact_deadline_or_stop(
+    stream: &UnixStream,
+    max_len: usize,
+    deadline: Instant,
+    stop_fd: Option<RawFd>,
+) -> io::Result<Option<Vec<u8>>> {
     if max_len == 0 {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
@@ -250,7 +286,7 @@ pub fn read_line_exact_deadline(
                 if line.last() == Some(&b'\r') {
                     line.pop();
                 }
-                return Ok(line);
+                return Ok(Some(line));
             }
             if line.len() + 1 >= max_len {
                 return Err(io::Error::new(
@@ -270,7 +306,9 @@ pub fn read_line_exact_deadline(
                 continue;
             }
             if err.kind() == ErrorKind::WouldBlock {
-                poll_until(fd, libc::POLLIN, Some(deadline))?;
+                if !poll_until_or_stop(fd, libc::POLLIN, Some(deadline), stop_fd)? {
+                    return Ok(None);
+                }
                 continue;
             }
             return Err(err);

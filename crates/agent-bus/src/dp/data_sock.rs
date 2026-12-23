@@ -20,10 +20,11 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
 use tokio::io::Interest;
 use tokio::net::UnixStream;
 use tokio::sync::watch;
+
+pub use agent_dp_wire::{DATA_SOCKET_FILE, DataSockReq, data_socket_path};
 
 use crate::contract::STREAM_ERR_BAD_REQUEST;
 use crate::dp::channel::ListenerSpec;
@@ -32,51 +33,8 @@ use crate::dp::ipc::{
     PrivateSocketGuard, bind_private_unix_socket, run_private_accept_loop, send_with_fds_async,
 };
 use crate::dp::preamble::{
-    DataChannelFraming, DataChannelMode, DpChannelOpenReply, DpChannelOpenReq, MAX_PREAMBLE_LINE,
-    validate_capability,
+    DataChannelMode, DpChannelOpenReply, DpChannelOpenReq, MAX_PREAMBLE_LINE, validate_capability,
 };
-
-/// Socket filename inside `<bus_dir>/` for Fleet Data Plane channels.
-pub const DATA_SOCKET_FILE: &str = "data.sock";
-
-/// Returns `<bus_dir>/data.sock`.
-pub fn data_socket_path(bus_dir: &Path) -> PathBuf {
-    bus_dir.join(DATA_SOCKET_FILE)
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-enum DataSockReq {
-    Listen {
-        capability: String,
-        #[serde(default)]
-        modes: Vec<DataChannelMode>,
-        #[serde(default)]
-        paired_control: Option<bool>,
-        #[serde(default)]
-        max_channels: Option<usize>,
-        #[serde(default)]
-        allow_hosts: Option<Vec<String>>,
-        #[serde(default)]
-        meta: Option<serde_json::Value>,
-    },
-    Open {
-        host: String,
-        capability: String,
-        #[serde(default)]
-        mode: DataChannelMode,
-        #[serde(default)]
-        paired_control: bool,
-        #[serde(default)]
-        framing: DataChannelFraming,
-        #[serde(default)]
-        max_bandwidth_bps: Option<u64>,
-        #[serde(default)]
-        max_msg_bytes: Option<u32>,
-        #[serde(default)]
-        meta: Option<serde_json::Value>,
-    },
-}
 
 /// Async `<bus_dir>/data.sock` server running inside `agent-busd`.
 pub struct DataSockServer {

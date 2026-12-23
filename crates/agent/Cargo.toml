@@ -28,6 +28,8 @@ agent-termd.workspace = true
 agent-fleet.workspace = true
 agent-service.workspace = true
 agent-wire.workspace = true
+agent-dp-wire = { workspace = true, features = ["client"] }
+rmux-ipc.workspace = true
 agent-bus.workspace = true
 agent-backend.workspace = true
 agent-transcript.workspace = true

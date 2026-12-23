@@ -629,26 +629,7 @@ fn connect_stream_sock_verified_with_stop(
 }
 
 fn set_nosigpipe(sock: &UnixStream) -> io::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        let on: libc::c_int = 1;
-        // SAFETY: valid sockopt on owned UnixStream fd.
-        let rc = unsafe {
-            libc::setsockopt(
-                sock.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_NOSIGPIPE,
-                (&raw const on).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = sock;
-    Ok(())
+    rmux_ipc::configure_nosigpipe_fd(sock.as_raw_fd())
 }
 
 fn write_all_nosigpipe_with_stop(

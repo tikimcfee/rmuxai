@@ -4892,7 +4892,7 @@ mod tests {
             assert_eq!(
                 next_frame(),
                 DataFrame::StreamReset {
-                    stream_id: agent_bus::dp::RESET_INBOUND,
+                    direction: agent_bus::dp::ResetDirection::Inbound,
                     error_code: ERR_SUPERSEDED,
                 }
             );

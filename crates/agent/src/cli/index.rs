@@ -630,7 +630,6 @@ pub(crate) fn run_index_sync_listener_loop(
     hub_host: &str,
     stop_rd: &std::os::unix::net::UnixStream,
 ) {
-    use std::io::{Read as _, Write as _};
     use std::os::fd::AsRawFd as _;
     use std::os::unix::net::UnixStream;
     use std::sync::Arc;
@@ -759,99 +758,35 @@ pub(crate) fn run_index_sync_listener_loop(
         let _ = watcher.refresh(bus_dir);
         watcher.drain_events(libc::POLLIN);
 
-        let Ok(mut listen_sock) = UnixStream::connect(&data_sock) else {
-            if !wait_for_data_sock(&mut watcher, true) {
-                return;
-            }
-            continue;
-        };
-        let _ = listen_sock.set_read_timeout(Some(Duration::from_secs(10)));
-        let _ = listen_sock.set_write_timeout(Some(Duration::from_secs(10)));
-        let req = serde_json::json!({
-            "op": "listen",
-            "capability": agent_index::sync_wire::CAPABILITY_INDEX_SYNC_V1,
-            "modes": ["reliable_stream"],
-            "paired_control": false,
-        });
-        let mut line = serde_json::to_vec(&req).unwrap_or_default();
-        line.push(b'\n');
-        if listen_sock.write_all(&line).is_err() {
-            if !wait_for_data_sock(&mut watcher, true) {
-                return;
-            }
-            continue;
-        }
-        // Read 1-line JSON listen ack byte-by-byte while supervising `stop_fd`.
-        let mut ack_buf = Vec::with_capacity(256);
-        let mut b = [0u8; 1];
-        let mut ack_ok = false;
-        let ack_deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let rem_ms = ack_deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .as_millis()
-                .min(i32::MAX as u128) as i32;
-            if rem_ms == 0 {
-                break;
-            }
-            let (sock_revents, stop) = poll_two(listen_sock.as_raw_fd(), stop_fd, rem_ms);
-            if stop {
-                return;
-            }
-            if sock_revents == 0 {
-                break;
-            }
-            match listen_sock.read(&mut b) {
-                Ok(0) | Err(_) => break,
-                Ok(_) if b[0] == b'\n' => {
-                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&ack_buf) {
-                        ack_ok = v.get("ok").and_then(|x| x.as_bool()) == Some(true);
-                    }
-                    break;
+        let listen_params =
+            agent_dp_wire::DataListenParams::reliable(agent_index::sync_wire::CAPABILITY_INDEX_SYNC_V1);
+        let listener = match agent_dp_wire::DataSockListener::register_or_stop(
+            &data_sock,
+            listen_params,
+            Duration::from_secs(10),
+            Some(stop_fd),
+        ) {
+            Ok(Some(l)) => l,
+            Ok(None) => return,
+            Err(_) => {
+                if !wait_for_data_sock(&mut watcher, true) {
+                    return;
                 }
-                Ok(_) => {
-                    if ack_buf.len() >= 4096 {
-                        break;
-                    }
-                    ack_buf.push(b[0]);
-                }
-            }
-        }
-        if !ack_ok {
-            drop(listen_sock);
-            if !wait_for_data_sock(&mut watcher, true) {
-                return;
-            }
-            continue;
-        }
-        // Clear read timeout while awaiting accepted channels (poll_two supervises shutdown).
-        let _ = listen_sock.set_read_timeout(None);
-
-        let mut notice_buf = [0u8; 4096];
-        loop {
-            let (sock_revents, stop) = poll_two(listen_sock.as_raw_fd(), stop_fd, -1);
-            if stop {
-                return;
-            }
-            if (sock_revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) == 0 {
                 continue;
             }
-            let (n, mut ch_fd) =
-                match agent_bus::dp::recv_one_fd_blocking(&listen_sock, &mut notice_buf) {
-                    Ok(pair) => pair,
-                    Err(_) => break,
-                };
-            let notice_line = &notice_buf[..n];
-            let notice_trimmed = notice_line
-                .iter()
-                .position(|&c| c == b'\n')
-                .map(|i| &notice_line[..i])
-                .unwrap_or(notice_line);
-            let Ok(notice) =
-                serde_json::from_slice::<agent_bus::dp::ListenerAcceptNotice>(notice_trimmed)
-            else {
+        };
+
+        loop {
+            let (notice, mut fds) = match listener.accept_or_stop(stop_fd) {
+                Ok(Some(pair)) => pair,
+                Ok(None) => return,
+                Err(agent_dp_wire::AcceptError::BadDelivery(_)) => continue,
+                Err(agent_dp_wire::AcceptError::BusClosed(_)) => break,
+            };
+            let Some(fd) = fds.pop() else {
                 continue;
             };
+            let mut ch_fd = UnixStream::from(fd);
             let acquired = active_ingest.fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
                 (c < MAX_CONCURRENT_INGEST).then_some(c + 1)
             });

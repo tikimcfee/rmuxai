@@ -6,6 +6,11 @@ use std::fmt;
 use agent_base::gostd::strconv::quote;
 use serde::{Deserialize, Deserializer, Serialize};
 
+pub use agent_dp_wire::{
+    STREAM_ERR_BAD_REQUEST, STREAM_ERR_BUS_DOWN, STREAM_ERR_HOST_OFFLINE, STREAM_ERR_LOCAL,
+    STREAM_ERR_NO_HOST, STREAM_ERR_NOT_FOUND, STREAM_ERR_NOT_READY, STREAM_ERR_REFUSED,
+    STREAM_ERR_TIMEOUT, STREAM_ERR_TOO_MANY, StreamOpenReply, StreamSockReq,
+};
 pub use agent_wire::actions::*;
 pub use agent_wire::tasks::*;
 pub use agent_wire::{
@@ -37,7 +42,6 @@ pub const SUBJECT_ROOT: &str = "rmux";
 // are re-exported above.
 pub const OP_STATUS: &str = "status";
 pub const OP_CAPTURE: &str = "capture";
-pub const OP_SEND: &str = "send";
 pub const OP_KEYS: &str = "keys";
 /// A host's roster (`agent roster`): read-only.
 pub const OP_ROSTER: &str = "roster";
@@ -280,17 +284,7 @@ pub const MAX_STREAMS_PER_HOST: usize = 64;
 /// Maximum simultaneous incoming streams a single peer caller may hold on one target host.
 pub const MAX_STREAMS_PER_CALLER: usize = 16;
 
-/// Error codes returned on `stream.sock` dial replies and remote `stream/open` replies.
-pub const STREAM_ERR_NO_HOST: &str = "no_host";
-pub const STREAM_ERR_HOST_OFFLINE: &str = "host_offline";
-pub const STREAM_ERR_NOT_READY: &str = "not_ready";
-pub const STREAM_ERR_LOCAL: &str = "local";
-pub const STREAM_ERR_REFUSED: &str = "refused";
-pub const STREAM_ERR_NOT_FOUND: &str = "not_found";
-pub const STREAM_ERR_TOO_MANY: &str = "too_many";
-pub const STREAM_ERR_BUS_DOWN: &str = "bus_down";
-pub const STREAM_ERR_TIMEOUT: &str = "timeout";
-pub const STREAM_ERR_BAD_REQUEST: &str = "bad_request";
+// `STREAM_ERR_*` constants live in `agent_dp_wire` and are re-exported above.
 
 /// The query key `caller` uses to open a generic byte stream on `target`:
 /// `rmux/<target>/stream/open/<caller>`. The ACL binds `<caller>` to the link's
@@ -370,16 +364,7 @@ pub fn subject_stream_data(target: &str, caller: &str, id: &str, dir: &str) -> S
 /// Validates a generic stream service name (`1..=128` printable non-whitespace ASCII bytes).
 /// Specific service allowlists (such as `"termd/<ns>"`) apply stricter rules on top.
 pub fn validate_stream_service(service: &str) -> anyhow::Result<()> {
-    let ok = !service.is_empty()
-        && service.len() <= 128
-        && service.bytes().all(|b| b.is_ascii_graphic());
-    if !ok {
-        anyhow::bail!(
-            "invalid stream service {}: must be 1 to 128 printable non-whitespace ASCII bytes",
-            quote(service)
-        );
-    }
-    Ok(())
+    agent_dp_wire::validate_stream_service(service).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// The host a host-level key names (`rmux/<host>/<what>`: session, changed, alive), or
@@ -451,10 +436,6 @@ pub(crate) fn is_zero_i64(n: &i64) -> bool {
 }
 
 pub(crate) fn is_zero_u16(n: &u16) -> bool {
-    *n == 0
-}
-
-pub(crate) fn is_zero_u32(n: &u32) -> bool {
     *n == 0
 }
 
@@ -589,94 +570,9 @@ impl PartialEq for CaptureResponse {
 
 impl Eq for CaptureResponse {}
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SendRequest {
-    #[serde(default, deserialize_with = "null_default")]
-    pub agent: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub message: String,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub now: bool,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub from: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub urgency: String,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub replace: bool,
-    #[serde(default, skip_serializing_if = "is_zero_i64")]
-    pub supersede: i64,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub topic: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SendResponse {
-    #[serde(default, deserialize_with = "null_default")]
-    pub status: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub detail: String,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub held: bool,
-    #[serde(default, skip_serializing_if = "is_zero_i64")]
-    pub held_count: i64,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub held_until: String,
-    #[serde(default, skip_serializing_if = "is_zero_i64")]
-    pub typed: i64,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub input_blocked: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub unchecked: String,
-    #[serde(default, skip_serializing_if = "is_zero_i64")]
-    pub message_id: i64,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub superseded_ids: Vec<i64>,
-    #[serde(default, skip_serializing_if = "is_zero_i64")]
-    pub already_delivered_id: i64,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub already_delivered_via: String,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub interrupted: bool,
-}
-
-// `RespondRequest`, `DeliverResponse`, and `RESPONSE_*` live in `agent_wire::actions`
-// and are re-exported at the top of this module.
+// `SendRequest`, `SendResponse`, `RespondRequest`, `DeliverResponse`, and
+// `RESPONSE_*` live in `agent_wire::actions` and are re-exported at the top of
+// this module.
 
 /// Asks a host to type into a managed agent's terminal (`agent`, with `text`
 /// and/or a special `key`), or, with `terminal`, into any g3d-termd terminal
@@ -1300,64 +1196,8 @@ pub struct StreamOpenRequest {
     pub init_window: u32,
 }
 
-/// The one-line JSON request a local client writes to `<bus_dir>/stream.sock`.
-/// The server answers `dial` and `probe` with one [`StreamOpenReply`] line
-/// (without `init_window`) and `watch_links` with NDJSON [`crate::LinkFeedEvent`]s.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum StreamSockReq {
-    Dial {
-        host: String,
-        service: String,
-    },
-    WatchLinks,
-    Probe {
-        #[serde(default)]
-        reason: String,
-    },
-}
-
-/// Reply payload for `rmux/<target>/stream/open/<caller>`, and the reply line
-/// `<bus_dir>/stream.sock` writes for a `dial` or `probe` [`StreamSockReq`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StreamOpenReply {
-    #[serde(default)]
-    pub ok: bool,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    pub init_window: u32,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub code: String,
-    #[serde(
-        default,
-        deserialize_with = "null_default",
-        skip_serializing_if = "String::is_empty"
-    )]
-    pub message: String,
-}
-
-impl StreamOpenReply {
-    pub fn ok(init_window: u32) -> Self {
-        Self {
-            ok: true,
-            init_window,
-            code: String::new(),
-            message: String::new(),
-        }
-    }
-
-    pub fn err(code: impl Into<String>, message: impl Into<String>) -> Self {
-        Self {
-            ok: false,
-            init_window: 0,
-            code: code.into(),
-            message: message.into(),
-        }
-    }
-}
+// `StreamSockReq` and `StreamOpenReply` live in `agent_dp_wire` and are
+// re-exported at the top of this module.
 
 /// Active byte-stream counts reported by `agent bus status`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

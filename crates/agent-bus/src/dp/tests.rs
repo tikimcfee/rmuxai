@@ -30,8 +30,7 @@ use crate::dp::config::{
     PRIO_TRANSCRIPT, peer_dp_addr, priority_for_service,
 };
 use crate::dp::data_frame::{
-    DataFrame, DataFrameOutbox, RESET_BOTH, RESET_INBOUND, RESET_OUTBOUND, read_data_frame,
-    write_data_frame,
+    DataFrame, DataFrameOutbox, ResetDirection, read_data_frame, write_data_frame,
 };
 use crate::dp::endpoint::{
     DpDialOutcome, DpDialParams, DpEndpoint, DpOpenError, ResolvedTarget, nudge_sender_fn,
@@ -1738,15 +1737,15 @@ fn data_frame_wire_layout_exact_match_i10_outbox_i8_bucket_and_m5_telemetry() {
         DataFrame::StreamNew(vec![0xAA; 32]),
         DataFrame::StreamAppend(vec![0xBB; 17]),
         DataFrame::StreamReset {
-            stream_id: RESET_INBOUND,
+            direction: ResetDirection::Inbound,
             error_code: 0x0001,
         },
         DataFrame::StreamReset {
-            stream_id: RESET_OUTBOUND,
+            direction: ResetDirection::Outbound,
             error_code: 0x0002,
         },
         DataFrame::StreamReset {
-            stream_id: RESET_BOTH,
+            direction: ResetDirection::Both,
             error_code: 0x0003,
         },
         DataFrame::PathTelemetry(telemetry),
@@ -1818,7 +1817,7 @@ fn data_frame_wire_layout_exact_match_i10_outbox_i8_bucket_and_m5_telemetry() {
     let f2 = DataFrame::StreamAppend(vec![0x22; 12]);
     let f3 = DataFrame::StreamAppend(vec![0x33; 12]);
     let rst = DataFrame::StreamReset {
-        stream_id: 0,
+        direction: ResetDirection::Both,
         error_code: 7,
     };
     let pt = DataFrame::PathTelemetry(telemetry);
@@ -2405,7 +2404,7 @@ async fn data_sock_split_ctrl_data_fd_datagrams_i8_latest_wins_reset_and_telemet
         assert_eq!(
             next_non_telem(&mut data_fd),
             DataFrame::StreamReset {
-                stream_id: RESET_INBOUND,
+                direction: ResetDirection::Inbound,
                 error_code: ERR_SUPERSEDED,
             }
         );
@@ -2420,7 +2419,7 @@ async fn data_sock_split_ctrl_data_fd_datagrams_i8_latest_wins_reset_and_telemet
         write_data_frame(
             &mut data_fd,
             &DataFrame::StreamReset {
-                stream_id: RESET_INBOUND,
+                direction: ResetDirection::Inbound,
                 error_code: 0x0042,
             },
         )
@@ -2517,13 +2516,13 @@ async fn data_sock_split_ctrl_data_fd_datagrams_i8_latest_wins_reset_and_telemet
             match read_data_frame(&mut data_fd).unwrap() {
                 DataFrame::PathTelemetry(_) => continue,
                 DataFrame::StreamReset {
-                    stream_id,
+                    direction,
                     error_code,
-                } => break (stream_id, error_code),
+                } => break (direction, error_code),
                 other => panic!("unexpected frame waiting for STOP_SENDING: {other:?}"),
             }
         };
-        assert_eq!(got_stop, (RESET_OUTBOUND, 0x0042));
+        assert_eq!(got_stop, (ResetDirection::Outbound, 0x0042));
 
         // 5. Close ctrl_fd -> must tear down data_fd as well (`J1`).
         drop(ctrl_fd);
@@ -2780,7 +2779,7 @@ fn data_frame_outbox_preserves_promoted_reset_telemetry_and_separates_datagrams(
     // superseding `StreamNew`!
     let mut outbox = DataFrameOutbox::new();
     let reset = DataFrame::StreamReset {
-        stream_id: 0,
+        direction: ResetDirection::Both,
         error_code: ERR_SUPERSEDED,
     };
     outbox.push(&reset).unwrap();
@@ -3458,7 +3457,7 @@ async fn split_channel_stream_reset_zero_cancels_outbound_while_inbound_active()
         write_data_frame(
             &mut app_wr2,
             &DataFrame::StreamReset {
-                stream_id: 0,
+                direction: ResetDirection::Both,
                 error_code: 0x0099,
             },
         )
@@ -4045,11 +4044,11 @@ fn i14_outbox_outbound_reset_preserves_queued_inbound_stream_frames() {
     let in_new = DataFrame::StreamNew(b"inbound-gop-1".to_vec());
     let in_append = DataFrame::StreamAppend(b"inbound-p-frame".to_vec());
     let out_reset = DataFrame::StreamReset {
-        stream_id: RESET_OUTBOUND,
+        direction: ResetDirection::Outbound,
         error_code: 0x0042,
     };
     let in_reset = DataFrame::StreamReset {
-        stream_id: RESET_INBOUND,
+        direction: ResetDirection::Inbound,
         error_code: ERR_SUPERSEDED,
     };
 
@@ -4262,7 +4261,7 @@ async fn m5_oversized_stream_new_cancels_prior_outbound_uni_and_inbound_protocol
     assert_eq!(
         got_out_rst,
         DataFrame::StreamReset {
-            stream_id: RESET_OUTBOUND,
+            direction: ResetDirection::Outbound,
             error_code: ERR_BRIDGE_ERROR,
         }
     );
@@ -4294,7 +4293,7 @@ async fn m5_oversized_stream_new_cancels_prior_outbound_uni_and_inbound_protocol
     assert_eq!(
         got_in_rst,
         DataFrame::StreamReset {
-            stream_id: RESET_INBOUND,
+            direction: ResetDirection::Inbound,
             error_code: ERR_BRIDGE_ERROR,
         }
     );

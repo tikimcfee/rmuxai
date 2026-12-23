@@ -3217,6 +3217,13 @@ fn run_control_spawn_pipeline(
         .or(env_host)
         .unwrap_or_else(|| shared.own_host.clone());
     let is_local = target_host.eq_ignore_ascii_case(&shared.own_host);
+    if !is_local && (spawn_req.trust_workspace || spawn_req.skip_permissions) {
+        return err_line(
+            false,
+            "trust_workspace and skip_permissions are local-only and cannot be set for remote spawns"
+                .to_string(),
+        );
+    }
 
     // 5. Reserve `(target_host, name)` and a bus-wide spawn slot (immediate error).
     let slot_guard = match shared

@@ -383,6 +383,8 @@ fn spawn_as(
         cwd: (!cwd.is_empty()).then(|| cwd.clone()),
         task_id: (!task_id.is_empty()).then(|| task_id.clone()),
         message: (!task_content.is_empty()).then(|| task_content.clone()),
+        trust_workspace: args.trust_workspace,
+        skip_permissions: args.skip_permissions,
     };
     agent_wire::validate_spawn(&wire_check).map_err(|e| anyhow::anyhow!("{e}"))?;
 
@@ -622,6 +624,11 @@ pub(crate) fn exec_control_spawn(
         return Err(anyhow::anyhow!(err));
     }
     if !target_host.eq_ignore_ascii_case(own_host) {
+        if req.trust_workspace || req.skip_permissions {
+            anyhow::bail!(
+                "trust_workspace and skip_permissions are local-only and cannot be set for remote spawns"
+            );
+        }
         let bus_req = SpawnRequest {
             agent: req.name.clone(),
             backend: req.backend.clone(),
@@ -709,6 +716,8 @@ pub(crate) fn exec_control_spawn(
         name: req.name.clone(),
         backend: req.backend.clone(),
         task_content: req.message.clone().unwrap_or_default(),
+        skip_permissions: req.skip_permissions,
+        trust_workspace: req.trust_workspace,
         spawned_by: String::new(),
         cwd,
         model: resolved.model,
@@ -875,6 +884,8 @@ fn run_remote_spawn(
         cwd: (!args.cwd.is_empty()).then(|| args.cwd.clone()),
         task_id: (!task_id.is_empty()).then(|| task_id.clone()),
         message: None,
+        trust_workspace: false,
+        skip_permissions: false,
     };
     agent_wire::validate_spawn(&wire_check).map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut req = SpawnRequest {

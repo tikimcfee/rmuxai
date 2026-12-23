@@ -13,8 +13,10 @@ test-seams = []
 
 [dependencies]
 agent-base.workspace = true
+agent-dp-wire = { workspace = true, features = ["serde"] }
 agent-wire.workspace = true
 agent-roster.workspace = true
+rmux-ipc.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 jiff.workspace = true

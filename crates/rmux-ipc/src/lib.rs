@@ -50,8 +50,8 @@ pub use server::{
 #[cfg(unix)]
 pub use sock::{
     configure_nosigpipe_fd, configure_nosigpipe_if_connected_fd, is_peer_write_closed_fd,
-    read_exact_eintr, read_line_exact_deadline, read_line_with_fds_deadline, send_nosigpipe_fd,
-    write_all_deadline,
+    read_exact_eintr, read_line_exact_deadline, read_line_exact_deadline_or_stop,
+    read_line_with_fds_deadline, send_nosigpipe_fd, write_all_deadline,
 };
 
 /// Cached hostname of the local machine (`gethostname(2)` on Unix, falling back to `HOSTNAME`).

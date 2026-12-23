@@ -65,7 +65,6 @@
 //! `WIN` arrives (only hangs if the remote service has also stopped reading).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fmt;
 use std::io;
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -76,7 +75,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
 use zenoh::Wait;
 use zenoh::matching::MatchingListener;
 use zenoh::pubsub::{Publisher, Subscriber};
@@ -90,11 +88,8 @@ use crate::client::{
 use crate::contract::{
     MAX_STREAMS_PER_CALLER, MAX_STREAMS_PER_HOST, OP_STREAM, PROBE_REASON_MANUAL,
     PROBE_REASON_NETWORK, PROBE_REASON_WAKE, ProbeRequest, SERVES_DP, STREAM_CHUNK_MAX,
-    STREAM_DIR_C2S, STREAM_DIR_S2C, STREAM_ERR_BAD_REQUEST, STREAM_ERR_BUS_DOWN,
-    STREAM_ERR_HOST_OFFLINE, STREAM_ERR_LOCAL, STREAM_ERR_NO_HOST, STREAM_ERR_NOT_FOUND,
-    STREAM_ERR_NOT_READY, STREAM_ERR_REFUSED, STREAM_ERR_TIMEOUT, STREAM_ERR_TOO_MANY,
-    STREAM_WIN_THRESHOLD, STREAM_WINDOW, StreamCounts, StreamOpenReply, StreamOpenRequest,
-    host_of_key, serves_dp_key, stream_open_caller_of, stream_token_parts, subject_alive,
+    STREAM_DIR_C2S, STREAM_DIR_S2C, STREAM_WIN_THRESHOLD, STREAM_WINDOW, StreamCounts,
+    StreamOpenReply, StreamOpenRequest, host_of_key, serves_dp_key, stream_open_caller_of, stream_token_parts, subject_alive,
     subject_local, subject_serves, subject_stream_data, subject_stream_open,
     subject_stream_open_any_caller, subject_stream_token, validate_host, validate_stream_id,
     validate_stream_service,
@@ -284,97 +279,7 @@ impl StreamFrame {
     }
 }
 
-/// Machine-readable error code for `stream.sock` dial replies and remote
-/// `stream/open` replies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StreamErrorCode {
-    NoHost,
-    HostOffline,
-    NotReady,
-    Local,
-    Refused,
-    NotFound,
-    TooMany,
-    BusDown,
-    Timeout,
-    BadRequest,
-}
-
-impl StreamErrorCode {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::NoHost => STREAM_ERR_NO_HOST,
-            Self::HostOffline => STREAM_ERR_HOST_OFFLINE,
-            Self::NotReady => STREAM_ERR_NOT_READY,
-            Self::Local => STREAM_ERR_LOCAL,
-            Self::Refused => STREAM_ERR_REFUSED,
-            Self::NotFound => STREAM_ERR_NOT_FOUND,
-            Self::TooMany => STREAM_ERR_TOO_MANY,
-            Self::BusDown => STREAM_ERR_BUS_DOWN,
-            Self::Timeout => STREAM_ERR_TIMEOUT,
-            Self::BadRequest => STREAM_ERR_BAD_REQUEST,
-        }
-    }
-
-    pub fn parse(s: &str) -> Self {
-        match s {
-            STREAM_ERR_NO_HOST => Self::NoHost,
-            STREAM_ERR_HOST_OFFLINE => Self::HostOffline,
-            STREAM_ERR_NOT_READY => Self::NotReady,
-            STREAM_ERR_LOCAL => Self::Local,
-            STREAM_ERR_REFUSED => Self::Refused,
-            STREAM_ERR_NOT_FOUND => Self::NotFound,
-            STREAM_ERR_TOO_MANY => Self::TooMany,
-            STREAM_ERR_BUS_DOWN => Self::BusDown,
-            STREAM_ERR_TIMEOUT => Self::Timeout,
-            STREAM_ERR_BAD_REQUEST => Self::BadRequest,
-            _ => Self::Refused,
-        }
-    }
-}
-
-impl fmt::Display for StreamErrorCode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// Structured failure returned when dialing or opening a bus byte stream.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{code}: {message}")]
-pub struct StreamDialError {
-    pub code: StreamErrorCode,
-    pub message: String,
-}
-
-impl StreamDialError {
-    pub fn new(code: StreamErrorCode, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
-    }
-
-    pub fn to_open_reply(&self) -> StreamOpenReply {
-        StreamOpenReply::err(self.code.as_str(), self.message.clone())
-    }
-}
-
-/// One event emitted on the `watch_links` NDJSON stream.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "ev", rename_all = "snake_case")]
-pub enum LinkFeedEvent {
-    Bus {
-        up: bool,
-    },
-    Link {
-        host: String,
-        up: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        reason: Option<String>,
-        ver: u64,
-    },
-}
+pub use agent_dp_wire::{LinkFeedEvent, StreamDialError, StreamErrorCode};
 
 /// Optional audit callback invoked once when a served stream closes (reason and
 /// open duration). Never receives stream payload bytes.

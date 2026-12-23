@@ -30,9 +30,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use quinn::{ReadError, VarInt, WriteError};
-use serde::{Deserialize, Serialize};
 use tokio::net::UnixStream;
 use tokio::sync::{Notify, mpsc, oneshot, watch};
+
+pub use agent_dp_wire::ListenerAcceptNotice;
 
 use crate::contract::{STREAM_ERR_BAD_REQUEST, STREAM_ERR_REFUSED, STREAM_ERR_TOO_MANY};
 use crate::dp::close::{ERR_BRIDGE_ERROR, ExplicitSendStream, is_local_peer_write_closed_fd};
@@ -41,14 +42,12 @@ use crate::dp::config::{
     priority_for_uni_stream,
 };
 use crate::dp::data_frame::{
-    DataFrame, DataFrameOutbox, DataFrameReadStep, DataFrameReaderState, MAX_DATA_FRAME_PAYLOAD,
-    PathTelemetry, RESET_BOTH, RESET_INBOUND, RESET_OUTBOUND, TELEMETRY_FLAG_CONGESTED,
-    TELEMETRY_FLAG_MTU_CHANGED, TELEMETRY_FLAG_STALLED_50MS,
+    DataFrame, DataFrameOutbox, DataFrameOutboxTokioExt as _, DataFrameReadStep,
+    DataFrameReaderState, MAX_DATA_FRAME_PAYLOAD, PathTelemetry, ResetDirection,
+    TELEMETRY_FLAG_CONGESTED, TELEMETRY_FLAG_MTU_CHANGED, TELEMETRY_FLAG_STALLED_50MS,
 };
 use crate::dp::ipc::send_with_fds_async;
-use crate::dp::preamble::{
-    DataChannelFraming, DataChannelMode, DpChannelOpenReq, is_adhoc_capability,
-};
+use crate::dp::preamble::{DataChannelMode, DpChannelOpenReq, is_adhoc_capability};
 
 /// QUIC uni-stream reset / stop-sending error code when a newer `0x02 STREAM_NEW`
 /// supersedes a prior in-flight `latest_wins` uni-stream (matches Stage `ERR_STALE_GOP`).
@@ -848,7 +847,7 @@ pub async fn run_split_channel_data_fd_pump(
                         if let Some(mut old) = active_inbound_uni.take() {
                             let _ = old.recv.stop(VarInt::from_u32(ERR_SUPERSEDED));
                             let _ = outbox.push(&DataFrame::StreamReset {
-                                stream_id: RESET_INBOUND,
+                                direction: ResetDirection::Inbound,
                                 error_code: ERR_SUPERSEDED,
                             });
                         }
@@ -892,14 +891,14 @@ pub async fn run_split_channel_data_fd_pump(
                     InboundUniReadEvent::Eof => {
                         active_inbound_uni = None;
                         let _ = outbox.push(&DataFrame::StreamReset {
-                            stream_id: RESET_INBOUND,
+                            direction: ResetDirection::Inbound,
                             error_code: ERR_BRIDGE_ERROR,
                         });
                     }
                     InboundUniReadEvent::Reset(err_code) => {
                         active_inbound_uni = None;
                         let _ = outbox.push(&DataFrame::StreamReset {
-                            stream_id: RESET_INBOUND,
+                            direction: ResetDirection::Inbound,
                             error_code: err_code,
                         });
                     }
@@ -907,7 +906,7 @@ pub async fn run_split_channel_data_fd_pump(
                     InboundUniReadEvent::ProtocolError => {
                         active_inbound_uni = None;
                         let _ = outbox.push(&DataFrame::StreamReset {
-                            stream_id: RESET_INBOUND,
+                            direction: ResetDirection::Inbound,
                             error_code: ERR_BRIDGE_ERROR,
                         });
                     }
@@ -954,7 +953,7 @@ pub async fn run_split_channel_data_fd_pump(
                             u.send.reset(err_code);
                         }
                         let _ = outbox.push(&DataFrame::StreamReset {
-                            stream_id: RESET_OUTBOUND,
+                            direction: ResetDirection::Outbound,
                             error_code: err_code,
                         });
                     }
@@ -981,7 +980,7 @@ pub async fn run_split_channel_data_fd_pump(
                             u.send.reset(err_code);
                         }
                         let _ = outbox.push(&DataFrame::StreamReset {
-                            stream_id: RESET_OUTBOUND,
+                            direction: ResetDirection::Outbound,
                             error_code: err_code,
                         });
                     }
@@ -1181,7 +1180,7 @@ pub async fn run_split_channel_data_fd_pump(
                                         pending_outbound_uni = None;
                                         open_uni_fut = None;
                                         let _ = outbox.push(&DataFrame::StreamReset {
-                                            stream_id: RESET_OUTBOUND,
+                                            direction: ResetDirection::Outbound,
                                             error_code: ERR_BRIDGE_ERROR,
                                         });
                                         continue;
@@ -1229,20 +1228,13 @@ pub async fn run_split_channel_data_fd_pump(
                                     }
                                 }
                                 DataFrame::StreamReset {
-                                    stream_id,
+                                    direction,
                                     error_code,
                                 } => {
-                                    let (cancel_in, cancel_out) = match stream_id {
-                                        RESET_BOTH => (true, true),
-                                        RESET_INBOUND => (true, false),
-                                        RESET_OUTBOUND => (false, true),
-                                        other => {
-                                            tracing::debug!(
-                                                stream_id = other,
-                                                "ignoring STREAM_RESET with unknown direction selector"
-                                            );
-                                            (false, false)
-                                        }
+                                    let (cancel_in, cancel_out) = match direction {
+                                        ResetDirection::Both => (true, true),
+                                        ResetDirection::Inbound => (true, false),
+                                        ResetDirection::Outbound => (false, true),
                                     };
                                     if cancel_in && let Some(mut inbound) = active_inbound_uni.take() {
                                         let _ = inbound.recv.stop(VarInt::from_u32(error_code));
@@ -1315,20 +1307,7 @@ pub struct ListenerSpec {
     pub meta: Option<serde_json::Value>,
 }
 
-/// 1-line JSON notification sent over a listener's `data.sock` FD alongside 1 or 2
-/// `SCM_RIGHTS` FDs whenever a remote (or local) channel is accepted.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ListenerAcceptNotice {
-    pub caller: String,
-    pub capability: String,
-    pub channel_id: u16,
-    pub mode: DataChannelMode,
-    pub paired_control: bool,
-    pub framing: DataChannelFraming,
-    pub max_datagram_payload: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub meta: Option<serde_json::Value>,
-}
+// `ListenerAcceptNotice` lives canonically in `agent_dp_wire` and is re-exported above.
 
 struct ListenerDelivery {
     json_line: Vec<u8>,

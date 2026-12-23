@@ -1,236 +1,18 @@
-//! One-line JSON bi-stream preamble for `rmux-dp/1` (`J1`, Checklist #4).
+//! One-line JSON bi-stream preamble I/O for `rmux-dp/1` (`J1`, Checklist #4).
 //!
-//! Because every QUIC connection is mutually authenticated to a verified fleet
-//! host, each bidirectional stream carries a single newline-terminated JSON
-//! request (`{"service":"..."}\n`, `<= 4096 B`) followed by a single
-//! newline-terminated [`StreamOpenReply`] (`<= 4096 B`), after which raw
-//! stream bytes flow immediately in both directions.
+//! All wire structs, enums, error-code sets, and validators live canonically in
+//! [`agent_dp_wire::envelope`] and are re-exported here; this module provides
+//! only the async `quinn` stream readers/writers.
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-use crate::contract::{
-    STREAM_ERR_BAD_REQUEST, STREAM_ERR_BUS_DOWN, STREAM_ERR_HOST_OFFLINE, STREAM_ERR_NO_HOST,
-    STREAM_ERR_NOT_FOUND, STREAM_ERR_NOT_READY, STREAM_ERR_REFUSED, STREAM_ERR_TIMEOUT,
-    STREAM_ERR_TOO_MANY, StreamOpenReply, validate_stream_service,
+pub use agent_dp_wire::{
+    DP_ERROR_CODES, DataChannelFraming, DataChannelMode, DpChannelOpenReply, DpChannelOpenReq,
+    DpStreamOpenReq, MAX_PREAMBLE_LINE, is_adhoc_capability, is_valid_dp_error_code,
+    normalize_dp_error_code, validate_capability,
 };
-use crate::stream::StreamErrorCode;
 
-/// Maximum byte length (including trailing `\n`) of a preamble request or reply line.
-pub const MAX_PREAMBLE_LINE: usize = 4096;
-
-/// The exact 9 `stream.sock` remote error codes permitted on `rmux-dp/1` replies.
-pub const DP_ERROR_CODES: [&str; 9] = [
-    STREAM_ERR_NO_HOST,
-    STREAM_ERR_HOST_OFFLINE,
-    STREAM_ERR_NOT_READY,
-    STREAM_ERR_BUS_DOWN,
-    STREAM_ERR_TIMEOUT,
-    STREAM_ERR_REFUSED,
-    STREAM_ERR_NOT_FOUND,
-    STREAM_ERR_TOO_MANY,
-    STREAM_ERR_BAD_REQUEST,
-];
-
-/// Returns `true` iff `code` is one of the 9 exact remote `stream.sock` error codes.
-pub fn is_valid_dp_error_code(code: &str) -> bool {
-    DP_ERROR_CODES.contains(&code)
-}
-
-/// Parses a remote error code from a `StreamOpenReply`, mapping any unknown or
-/// local-only code safely to [`StreamErrorCode::Refused`].
-pub fn normalize_dp_error_code(code: &str) -> StreamErrorCode {
-    if is_valid_dp_error_code(code) {
-        StreamErrorCode::parse(code)
-    } else {
-        StreamErrorCode::Refused
-    }
-}
-
-/// First JSON line written by the bi-stream initiator on `rmux-dp/1` for
-/// Phase 1 `stream.sock` services (`{"service":"..."}\n`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DpStreamOpenReq {
-    pub service: String,
-}
-
-/// Transport mode of a `data.sock` channel (`PLAN.md §4.1`, Phase 2a/3a/3b).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DataChannelMode {
-    #[default]
-    ReliableStream,
-    Datagram,
-    LatestWins,
-}
-
-impl DataChannelMode {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::ReliableStream => "reliable_stream",
-            Self::Datagram => "datagram",
-            Self::LatestWins => "latest_wins",
-        }
-    }
-}
-
-/// Wire framing hint for `reliable_stream` data channels.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DataChannelFraming {
-    #[default]
-    Raw,
-    LenU32,
-}
-
-impl DataChannelFraming {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Raw => "raw",
-            Self::LenU32 => "len_u32",
-        }
-    }
-}
-
-/// Validates a `data.sock` capability string (e.g., `adhoc/<agent>/<proto>/v<n>`,
-/// `index.sync/v1`, `stage.tiles/v1`, `stage.video/v1`, `stage.state/v1`).
-pub fn validate_capability(capability: &str) -> Result<(), String> {
-    if capability.is_empty() || capability.len() > 128 {
-        return Err("capability must be 1 to 128 bytes".to_string());
-    }
-    if capability.starts_with('/') || capability.ends_with('/') {
-        return Err(format!(
-            "invalid capability {capability:?}: must not start or end with '/'"
-        ));
-    }
-    let mut seg_count = 0usize;
-    for seg in capability.split('/') {
-        seg_count += 1;
-        if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(format!(
-                "invalid capability {capability:?}: empty or dot path segment"
-            ));
-        }
-        if !seg
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        {
-            return Err(format!(
-                "invalid capability {capability:?}: segments may only contain [A-Za-z0-9._-]"
-            ));
-        }
-    }
-    if capability.starts_with("adhoc/") && seg_count < 3 {
-        return Err(format!(
-            "invalid adhoc capability {capability:?}: expected adhoc/<agent>/<proto>[/v<n>]"
-        ));
-    }
-    Ok(())
-}
-
-/// Returns `true` when `capability` belongs to the ephemeral `adhoc/*` namespace.
-#[must_use]
-pub fn is_adhoc_capability(capability: &str) -> bool {
-    capability.starts_with("adhoc/")
-}
-
-fn is_zero_u16(v: &u16) -> bool {
-    *v == 0
-}
-
-/// First JSON line written by the bi-stream initiator on `rmux-dp/1` for
-/// Phase 2a/3a/3b `data.sock` channels (`<= 4096 B`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DpChannelOpenReq {
-    pub capability: String,
-    #[serde(default)]
-    pub mode: DataChannelMode,
-    #[serde(default)]
-    pub paired_control: bool,
-    #[serde(default)]
-    pub framing: DataChannelFraming,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_bandwidth_bps: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_msg_bytes: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub meta: Option<serde_json::Value>,
-}
-
-impl DpChannelOpenReq {
-    /// Whether this channel delivers split `(ctrl_fd, data_fd)` FDs with binary
-    /// `0x01..=0x05` framing on `data_fd` (`paired_control == true`, `datagram`,
-    /// or `latest_wins`), vs an in-place/single-FD `reliable_stream`.
-    #[must_use]
-    pub const fn uses_split_fds(&self) -> bool {
-        self.paired_control
-            || matches!(
-                self.mode,
-                DataChannelMode::Datagram | DataChannelMode::LatestWins
-            )
-    }
-}
-
-/// Target reply on the same QUIC bi-stream for [`DpChannelOpenReq`] (`<= 4096 B`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct DpChannelOpenReply {
-    pub ok: bool,
-    #[serde(default, skip_serializing_if = "is_zero_u16")]
-    pub channel_id: u16,
-    #[serde(default, skip_serializing_if = "is_zero_u16")]
-    pub max_datagram_payload: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mode: Option<DataChannelMode>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub paired_control: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub meta: Option<serde_json::Value>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub code: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub message: String,
-}
-
-impl DpChannelOpenReply {
-    pub fn ok(
-        channel_id: u16,
-        max_datagram_payload: u16,
-        mode: DataChannelMode,
-        paired_control: bool,
-        meta: Option<serde_json::Value>,
-    ) -> Self {
-        Self {
-            ok: true,
-            channel_id,
-            max_datagram_payload,
-            mode: Some(mode),
-            paired_control,
-            meta,
-            code: String::new(),
-            message: String::new(),
-        }
-    }
-
-    pub fn err(code: impl Into<String>, message: impl Into<String>) -> Self {
-        let code_str = code.into();
-        let normalized = if is_valid_dp_error_code(&code_str) {
-            code_str
-        } else {
-            STREAM_ERR_REFUSED.to_string()
-        };
-        Self {
-            ok: false,
-            channel_id: 0,
-            max_datagram_payload: 0,
-            mode: None,
-            paired_control: false,
-            meta: None,
-            code: normalized,
-            message: message.into(),
-        }
-    }
-}
+use crate::contract::{STREAM_ERR_REFUSED, StreamOpenReply, validate_stream_service};
 
 /// Dispatched inbound bi-stream preamble (backward-compatible across Phase 1
 /// `{"service":...}` and Phase 2/3 `{"capability":...}`).
@@ -284,8 +66,7 @@ pub async fn write_open_req(
 }
 
 /// Reads and validates the 1-line JSON open request from `recv`, returning the
-/// parsed request alongside any pipelined application bytes that arrived after
-/// the terminating `\n`.
+/// parsed request alongside any pipelined application bytes after `\n`.
 pub async fn read_open_req(
     recv: &mut quinn::RecvStream,
 ) -> Result<(DpStreamOpenReq, Vec<u8>), PreambleError> {
@@ -300,7 +81,7 @@ pub async fn read_open_req(
 
 /// Reads and dispatches either a Phase 1 `{"service":"..."}` request or a
 /// Phase 2/3 `{"capability":"...",...}` data-channel open request on the same
-/// QUIC bi-stream (100% backward-compatible with Phase 1!).
+/// QUIC bi-stream (100% backward-compatible with Phase 1).
 pub async fn read_inbound_open_req(
     recv: &mut quinn::RecvStream,
 ) -> Result<(DpInboundOpenReq, Vec<u8>), PreambleError> {
@@ -385,9 +166,6 @@ pub async fn read_channel_open_reply(
 }
 
 /// Writes the 1-line JSON [`StreamOpenReply`] (`<= 4096 B`) to `send`.
-///
-/// Clears `init_window` (not used on QUIC) and ensures error replies carry one
-/// of the 9 exact remote error codes.
 pub async fn write_open_reply(
     send: &mut quinn::SendStream,
     reply: &StreamOpenReply,

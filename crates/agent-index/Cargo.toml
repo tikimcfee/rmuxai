@@ -12,6 +12,7 @@ publish.workspace = true
 agent-transcript.workspace = true
 agent-dream.workspace = true
 # Version control (git is its one backend): file lists, keys, history.
+agent-dp-wire = { workspace = true, features = ["client"] }
 agent-source.workspace = true
 anyhow.workspace = true
 jiff.workspace = true

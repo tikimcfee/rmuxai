@@ -20,8 +20,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use rmux_ipc::{
-    check_socket_parent, current_euid, read_line_exact_deadline, read_line_with_fds_deadline,
-    verify_peer_euid, write_all_deadline,
+    check_socket_parent, current_euid, read_line_exact_deadline, read_line_exact_deadline_or_stop,
+    read_line_with_fds_deadline, verify_peer_euid, write_all_deadline,
 };
 
 use crate::envelope::{
@@ -402,6 +402,20 @@ impl DataSockListener {
         params: DataListenParams,
         timeout: Duration,
     ) -> Result<Self, DataSockError> {
+        match Self::register_or_stop(socket_path, params, timeout, None)? {
+            Some(listener) => Ok(listener),
+            None => unreachable!("stop_fd is None"),
+        }
+    }
+
+    /// Like [`Self::register`], returning `Ok(None)` immediately if `stop_fd`
+    /// becomes readable while waiting for the registration ack.
+    pub fn register_or_stop(
+        socket_path: &Path,
+        params: DataListenParams,
+        timeout: Duration,
+        stop_fd: Option<RawFd>,
+    ) -> Result<Option<Self>, DataSockError> {
         let capability = params.capability.trim().to_string();
         validate_capability(&capability).map_err(DataSockError::InvalidRequest)?;
         let deadline = Instant::now() + timeout;
@@ -417,7 +431,11 @@ impl DataSockListener {
         let line = encode_json_line(&req)?;
         write_all_deadline(&stream, &line, deadline)?;
 
-        let ack_bytes = read_line_exact_deadline(&stream, MAX_PREAMBLE_LINE, deadline)?;
+        let Some(ack_bytes) =
+            read_line_exact_deadline_or_stop(&stream, MAX_PREAMBLE_LINE, deadline, stop_fd)?
+        else {
+            return Ok(None);
+        };
         let ack: DpChannelOpenReply = serde_json::from_slice(&ack_bytes)
             .map_err(|e| DataSockError::Json(e.to_string()))?;
         if !ack.ok {
@@ -426,11 +444,11 @@ impl DataSockListener {
                 message: ack.message,
             });
         }
-        Ok(Self {
+        Ok(Some(Self {
             stream,
             capability,
             paired_control: params.paired_control,
-        })
+        }))
     }
 
     #[must_use]

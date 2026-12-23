@@ -842,79 +842,37 @@ fn read_exact_or_eof<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<bool> {
 // Blocking `<bus_dir>/data.sock` dial helper (Tokio-free, in-place upgrade)
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Deserialize)]
-struct DataSockReply {
-    ok: bool,
-    #[serde(default)]
-    code: String,
-    #[serde(default)]
-    message: String,
-}
-
 /// Opens a `reliable_stream` (`framing: "len_u32"`) channel for
 /// [`CAPABILITY_INDEX_SYNC_V1`] to `hub_host` over `<bus_dir>/data.sock`.
 ///
-/// Uses the in-place upgrade path of `data.sock` (`paired_control: false`,
-/// zero `SCM_RIGHTS` required on the caller side) and stays 100% Tokio-free.
+/// Delegates to [`agent_dp_wire::DataSockClient::open_reliable_with`], enforcing
+/// `O_NOFOLLOW` `0700` parent checks, kernel peer-UID verification, a single
+/// total wall-clock `timeout` across write + reply, zero over-reading past `\n`,
+/// and zero leaked socket timeouts on the returned stream.
 pub fn open_data_sock_sync_channel(
     data_sock: &Path,
     hub_host: &str,
     bandwidth_cap_bps: Option<u64>,
     timeout: Duration,
 ) -> Result<UnixStream> {
-    let mut stream = UnixStream::connect(data_sock).with_context(|| {
-        format!(
-            "connecting to {} (is `agent bus run` / `agent-busd` running with data plane enabled?)",
-            data_sock.display()
-        )
-    })?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-
-    let req = serde_json::json!({
-        "op": "open",
-        "host": hub_host,
-        "capability": CAPABILITY_INDEX_SYNC_V1,
-        "mode": "reliable_stream",
-        "paired_control": false,
-        "framing": "len_u32",
-        "max_bandwidth_bps": bandwidth_cap_bps.filter(|&b| b > 0).map(|b| b.saturating_mul(8)),
-    });
-    let mut line = serde_json::to_vec(&req)?;
-    line.push(b'\n');
-    stream
-        .write_all(&line)
-        .context("writing data.sock open request")?;
-    stream.flush()?;
-
-    // Read the 1-line JSON reply byte-by-byte so zero pipelined stream bytes are consumed.
-    let mut reply_buf = Vec::with_capacity(256);
-    let mut byte = [0u8; 1];
-    loop {
-        match stream.read(&mut byte) {
-            Ok(0) => bail!("data.sock closed before open reply"),
-            Ok(_) => {
-                if byte[0] == b'\n' {
-                    break;
-                }
-                if reply_buf.len() >= 4096 {
-                    bail!("data.sock open reply exceeded 4096 bytes");
-                }
-                reply_buf.push(byte[0]);
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e).context("reading data.sock open reply"),
-        }
-    }
-    let reply: DataSockReply =
-        serde_json::from_slice(&reply_buf).context("parsing data.sock open reply")?;
-    if !reply.ok {
-        bail!(
-            "opening {CAPABILITY_INDEX_SYNC_V1} to {hub_host} failed ({}): {}",
-            reply.code,
-            reply.message
-        );
-    }
+    let mut params = agent_dp_wire::DataOpenParams::reliable(hub_host, CAPABILITY_INDEX_SYNC_V1);
+    params.framing = agent_dp_wire::DataChannelFraming::LenU32;
+    params.max_bandwidth_bps = bandwidth_cap_bps
+        .filter(|&b| b > 0)
+        .map(|b| b.saturating_mul(8));
+    let (stream, _reply) =
+        agent_dp_wire::DataSockClient::open_reliable_with(data_sock, params, timeout).map_err(
+            |e| match e {
+                agent_dp_wire::DataSockError::Connect { path, source } => anyhow::anyhow!(
+                    "connecting to {} (is `agent bus run` / `agent-busd` running with data plane enabled?): {source}",
+                    path.display()
+                ),
+                agent_dp_wire::DataSockError::Rejected { code, message } => anyhow::anyhow!(
+                    "opening {CAPABILITY_INDEX_SYNC_V1} to {hub_host} failed ({code}): {message}"
+                ),
+                other => anyhow::anyhow!("{other}"),
+            },
+        )?;
     Ok(stream)
 }
 
