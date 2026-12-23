@@ -230,6 +230,106 @@ fn seen_reads_output() {
         Seen::Unreadable,
         "empty, but not its own output"
     );
+    assert_eq!(
+        seen(&disc("rg foo_bar | wc -l"), "3\n", 10),
+        Seen::Unreadable,
+        "wc output isn't readable files"
+    );
+    // Line-preserving pipes (cut, grep -v, sort, tail +N, sed): non-empty
+    // stdout still names real matched files; empty stdout stays unreadable.
+    for cmd in [
+        "rg foo_bar | cut -c1-140 | head -20",
+        "rg foo_bar | grep -v _test.rs | head -20",
+        "rg foo_bar | sort -u | head -20",
+        "rg foo_bar | tail -n +5",
+        "rg foo_bar | sed -n '1,20p'",
+        "rg foo_bar | rg -v test",
+        "rg -l foo_bar | grep -v b.rs",
+    ] {
+        let d = disc(cmd);
+        assert!(!d.direct, "{cmd} is filtered, not direct");
+        assert!(d.readable_files, "{cmd} should still read files");
+        assert_eq!(seen(&d, "", 10), Seen::Unreadable, "{cmd} empty");
+        assert_eq!(
+            seen(&d, "src/a.rs:3:foo_bar\n", 10),
+            Seen::Files(vec![abs("src/a.rs")]),
+            "{cmd} non-empty"
+        );
+    }
+    assert_eq!(
+        seen(
+            &disc("rg foo_bar | cut -d: -f1 | sort -u"),
+            "src/a.rs\nsrc/b.rs\n",
+            10
+        ),
+        Seen::Files(vec![abs("src/a.rs"), abs("src/b.rs")]),
+        "alone pipeline allows bare paths from cut -d: -f1"
+    );
+    // Batched commands: `path:...` lines still read, while bare filenames from
+    // `ls` or other commands are ignored (and redirected / bare-only searches
+    // stay unreadable).
+    assert_eq!(
+        seen(
+            &disc("rg -n foo_bar src/ | head; cat docs/x.md"),
+            "src/a.rs:3:foo_bar\njust prose\n",
+            10
+        ),
+        Seen::Files(vec![abs("src/a.rs")])
+    );
+    assert_eq!(
+        seen(
+            &disc("sed -n 1,5p src/b.rs; rg -n foo_bar src/ | cut -c1-120"),
+            "fn hi() {}\nsrc/a.rs:3:foo_bar\n",
+            10
+        ),
+        Seen::Files(vec![abs("src/a.rs")])
+    );
+    assert_eq!(
+        seen(&disc("rg foo_bar; ls"), "src/a.rs\n", 10),
+        Seen::Unreadable,
+        "bare ls filename is not taken for an rg match"
+    );
+    assert_eq!(
+        seen(
+            &disc("rg foo_bar; ls"),
+            "src/a.rs:3:foo_bar\nsrc/b.rs\n",
+            10
+        ),
+        Seen::Files(vec![abs("src/a.rs")]),
+        "only colon-prefixed match lines count when batched"
+    );
+    assert_eq!(
+        seen(&disc("rg -l foo_bar; ls"), "src/a.rs\n", 10),
+        Seen::Unreadable,
+        "bare-only search batched with another command stays unreadable"
+    );
+    assert_eq!(
+        seen(
+            &disc("rg foo_bar > out.txt; ls"),
+            "src/a.rs:3:foo_bar\n",
+            10
+        ),
+        Seen::Unreadable,
+        "redirected search output cannot be read from stdout"
+    );
+    assert_eq!(
+        seen(
+            &disc("rg foo_bar | head -5 > out.txt; cat docs/x.md"),
+            "src/a.rs:3:foo_bar\n",
+            10
+        ),
+        Seen::Unreadable,
+        "redirected pipeline output cannot be read from stdout"
+    );
+    assert_eq!(
+        seen(
+            &disc("rg -l foo_bar | xargs grep baz"),
+            "src/a.rs:1:baz\n",
+            10
+        ),
+        Seen::Unreadable,
+        "xargs pipe output is not this search's"
+    );
     // A relative `cd` that leads nowhere was already applied (the payload's
     // directory is after it): the search runs where the payload says.
     let in_src = format!("{cwd}/src");
@@ -334,6 +434,101 @@ fn same(p: &str) -> String {
 }
 
 #[test]
+fn grep_tool_discovery_and_seen() {
+    let (t, cwd) = tree();
+    let root = std::fs::canonicalize(t.path()).unwrap();
+    let abs = |p: &str| root.join(p).to_string_lossy().into_owned();
+
+    // Skips empty words, single files, and missing paths.
+    assert!(grep_discovery("pub fn", "", &cwd).is_none());
+    assert!(grep_discovery("foo_bar", "src/a.rs", &cwd).is_none());
+    assert!(grep_discovery("foo_bar", "does/not/exist", &cwd).is_none());
+
+    let d = grep_discovery("foo_bar", "src", &cwd).unwrap();
+    assert_eq!(d.tool, "Grep");
+    assert_eq!(d.roots, vec![abs("src")]);
+
+    // files_with_matches resolves both cwd-relative and path-relative names.
+    assert_eq!(
+        seen_grep(
+            &d,
+            "files_with_matches",
+            &["src/a.rs".into(), "b.rs".into()],
+            "",
+            0,
+            10,
+        ),
+        Seen::Files(vec![abs("src/a.rs"), abs("src/b.rs")])
+    );
+    // content mode parses path:line:text lines.
+    assert_eq!(
+        seen_grep(
+            &d,
+            "content",
+            &[],
+            "src/a.rs:4:let foo_bar = 1;\nsrc/b.rs:9:foo_bar()\n",
+            0,
+            10,
+        ),
+        Seen::Files(vec![abs("src/a.rs"), abs("src/b.rs")])
+    );
+    // count mode parses path:count lines.
+    assert_eq!(
+        seen_grep(&d, "count", &[], "src/a.rs:3\nsrc/b.rs:1\n", 0, 10),
+        Seen::Files(vec![abs("src/a.rs"), abs("src/b.rs")])
+    );
+    // Empty responses in known modes -> Empty (unless offset > 0).
+    assert_eq!(
+        seen_grep(&d, "files_with_matches", &[], "", 0, 10),
+        Seen::Empty
+    );
+    assert_eq!(
+        seen_grep(&d, "content", &[], "No files found\n", 0, 10),
+        Seen::Empty
+    );
+    assert_eq!(
+        seen_grep(&d, "content", &[], "", 20, 10),
+        Seen::Unreadable,
+        "offset past end is not empty"
+    );
+    assert_eq!(
+        seen_grep(&d, "", &[], "", 0, 10),
+        Seen::Unreadable,
+        "unknown mode is unreadable"
+    );
+}
+
+#[test]
+fn rust_symbol_and_cargo_workspace_detection() {
+    assert_eq!(rust_symbol("apply_rerank"), Some("apply_rerank"));
+    assert_eq!(rust_symbol("Fingerprint::key"), Some("Fingerprint::key"));
+    assert_eq!(rust_symbol("held_messages"), Some("held_messages"));
+    assert_eq!(rust_symbol("agent_index::qlog"), None);
+    assert_eq!(rust_symbol("A::B::C"), None);
+    assert_eq!(rust_symbol("AGENTS.md"), None);
+    assert_eq!(rust_symbol("foo-bar"), None);
+    assert_eq!(rust_symbol("held messages"), None);
+    assert_eq!(rust_symbol("123abc"), None);
+    assert_eq!(rust_symbol("struct"), None);
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let rust_repo = root.join("rust_repo");
+    std::fs::create_dir_all(rust_repo.join(".git")).unwrap();
+    std::fs::create_dir_all(rust_repo.join("crates/a/src")).unwrap();
+    std::fs::write(rust_repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+    assert!(in_cargo_workspace(&rust_repo.join("crates/a/src")));
+    assert!(in_cargo_workspace(&rust_repo));
+
+    // A non-Rust git repo stops at its own `.git` even if an ancestor has Cargo.toml.
+    let nested_js = rust_repo.join("sub_js");
+    std::fs::create_dir_all(nested_js.join(".git")).unwrap();
+    std::fs::create_dir_all(nested_js.join("src")).unwrap();
+    assert!(!in_cargo_workspace(&nested_js.join("src")));
+    assert!(!in_cargo_workspace(root));
+}
+
+#[test]
 fn compare_and_hint() {
     let r = result(&[
         ("/r/a.rs", "Held messages. More text."),
@@ -345,41 +540,73 @@ fn compare_and_hint() {
     assert_eq!(c.index_files, vec!["/r/a.rs", "/r/c.rs"]);
     assert_eq!(c.overlap, 1);
     assert_eq!(c.index_only, vec!["/r/c.rs"]);
-    let h = hint(&r, &c, &found, "held", 3, same).unwrap();
+    let h = hint(&r, &c, &found, "held", 3, None, same).unwrap();
     assert!(h.contains("- /r/c.rs"), "{h}");
+    assert!(h.contains("agent index brief \"held\""), "{h}");
+    assert!(!h.contains("agent code inspect"), "{h}");
     assert!(
         !h.contains("/r/a.rs"),
         "a file the search listed isn't repeated: {h}"
     );
+    // Rust symbol in a Cargo workspace routes to agent code inspect + brief.
+    let h_code = hint(
+        &r,
+        &c,
+        &found,
+        "held_messages",
+        3,
+        Some("held_messages"),
+        same,
+    )
+    .unwrap();
+    assert!(
+        h_code.contains("agent code inspect \"held_messages\"")
+            && h_code.contains("agent index brief \"held_messages\""),
+        "{h_code}"
+    );
     // Paths are said as the agent's work tree has them.
-    let h = hint(&r, &c, &found, "held", 3, |p| p.replace("/r/", "/wt/")).unwrap();
+    let h = hint(&r, &c, &found, "held", 3, None, |p| {
+        p.replace("/r/", "/wt/")
+    })
+    .unwrap();
     assert!(h.contains("- /wt/c.rs"), "{h}");
     // The search found nothing: the answer is worth saying.
     let none = compare(&r, &[], 5);
-    assert!(hint(&r, &none, &Seen::Empty, "held", 3, same).is_ok());
+    assert!(hint(&r, &none, &Seen::Empty, "held", 3, None, same).is_ok());
     // Output that can't say what it found isn't taken for empty.
     assert_eq!(
-        hint(&r, &none, &Seen::Unreadable, "held", 3, same),
+        hint(&r, &none, &Seen::Unreadable, "held", 3, None, same),
         Err("disagrees")
     );
     // Disagreeing entirely, or adding nothing, says nothing.
     let other = files(&["/r/zzz.rs"]);
     assert_eq!(
-        hint(&r, &compare(&r, other.files(), 5), &other, "held", 3, same),
+        hint(
+            &r,
+            &compare(&r, other.files(), 5),
+            &other,
+            "held",
+            3,
+            None,
+            same
+        ),
         Err("disagrees")
     );
     let all = files(&["/r/a.rs", "/r/c.rs"]);
     let ca = compare(&r, all.files(), 5);
-    assert_eq!(hint(&r, &ca, &all, "held", 3, same), Err("adds nothing"));
+    assert_eq!(
+        hint(&r, &ca, &all, "held", 3, None, same),
+        Err("adds nothing")
+    );
     // A hit the reranker scored low isn't said, unless a pin put it up.
     let mut low = r.clone();
     low.hits[1].rerank = Some(0.05);
     assert_eq!(
-        hint(&low, &c, &found, "held", 3, same),
+        hint(&low, &c, &found, "held", 3, None, same),
         Err("below the bar")
     );
     low.hits[1].pinned = true;
-    assert!(hint(&low, &c, &found, "held", 3, same).is_ok());
+    assert!(hint(&low, &c, &found, "held", 3, None, same).is_ok());
     // A directory or project never counts: a search can't name one.
     let mut dirs = result(&[("/r", ""), ("/r/c.rs", "")]);
     dirs.hits[0].kind = "dir".into();
@@ -393,7 +620,7 @@ fn compare_and_hint() {
     docs.hits[0].file_kind = "doc".into();
     docs.hits[1].kind = "section".into();
     let dc = compare(&docs, &[], 5);
-    let h = hint(&docs, &dc, &Seen::Empty, "q", 3, same).unwrap();
+    let h = hint(&docs, &dc, &Seen::Empty, "q", 3, None, same).unwrap();
     assert!(
         h.contains("/r/a.md") && !h.contains("/r/b.md") && h.contains("/r/c.rs"),
         "{h}"
@@ -410,7 +637,7 @@ fn compare_and_hint() {
         hits: vec![w.clone()],
         ..Default::default()
     }]);
-    let h = hint(&with_work, &ca, &all, "held", 3, same).unwrap();
+    let h = hint(&with_work, &ca, &all, "held", 3, None, same).unwrap();
     assert!(
         h.contains("work:hub-t296 [DONE:note] capture --raw dropped colours"),
         "{h}"
@@ -418,7 +645,7 @@ fn compare_and_hint() {
     w.title = "[OPEN:report] capture --raw dropped colours".into();
     with_work.groups.as_mut().unwrap()[0].hits = vec![w];
     assert_eq!(
-        hint(&with_work, &ca, &all, "held", 3, same),
+        hint(&with_work, &ca, &all, "held", 3, None, same),
         Err("adds nothing")
     );
 }

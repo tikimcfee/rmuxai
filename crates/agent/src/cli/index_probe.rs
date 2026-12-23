@@ -1,7 +1,7 @@
 //! The hook's probe (`agent_index::probe`, docs/INDEX-V2.md, "Probes"): on
-//! a Claude agent's PostToolUse of Bash that ran a text search over a tree,
-//! ask the warm index server the same words, log both sides to the query
-//! log, and hand the agent a few lines of what the index ranks that the
+//! a Claude agent's PostToolUse of Bash or Grep that ran a text search over
+//! a tree, ask the warm index server the same words, log both sides to the
+//! query log, and hand the agent a few lines of what the index ranks that the
 //! search didn't name. Only the warm server is asked (never a cold search
 //! from a hook); a probe that panics or fails leaves the hook's output as it
 //! was, and a failure goes to the hook's error log.
@@ -45,26 +45,39 @@ struct Payload {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct ToolInput {
+    // Bash
     command: String,
     /// Run in the background: the call returns before the search printed.
     run_in_background: bool,
+    // Grep
+    pattern: String,
+    path: String,
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct ToolResponse {
+    // Bash
     stdout: String,
     /// Stopped before it finished: its output is part of it.
     interrupted: bool,
+    // Grep
+    mode: String,
+    filenames: Vec<String>,
+    content: String,
+    #[serde(rename = "appliedOffset")]
+    applied_offset: usize,
 }
 
-/// The hook's output for a PostToolUse of Bash that searched a tree (its
-/// additionalContext), when the index adds something; None otherwise, and
-/// for every other event. `owner` is the agent whose session it is. Never
+/// The hook's output for a PostToolUse of Bash or Grep that searched a tree
+/// (its additionalContext), when the index adds something; None otherwise,
+/// and for every other event. `owner` is the agent whose session it is. Never
 /// panics out: a panic is caught and reported as an error.
-pub(crate) fn post_bash(ctx: &Ctx, payload: &[u8], owner: &str) -> anyhow::Result<Option<Vec<u8>>> {
-    // Cheap first: most hook events aren't a Bash PostToolUse.
-    if !holds(payload, b"\"PostToolUse\"") || !holds(payload, b"\"Bash\"") {
+pub(crate) fn post_tool(ctx: &Ctx, payload: &[u8], owner: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    // Cheap first: most hook events aren't a Bash or Grep PostToolUse.
+    if !holds(payload, b"\"PostToolUse\"")
+        || (!holds(payload, b"\"Bash\"") && !holds(payload, b"\"Grep\""))
+    {
         return Ok(None);
     }
     let probe = std::panic::AssertUnwindSafe(|| -> anyhow::Result<Option<Vec<u8>>> {
@@ -112,28 +125,49 @@ fn run(
     host: &str,
 ) -> Option<Outcome> {
     let p: Payload = agent_base::gostd::json::from_slice(payload).ok()?;
-    if p.hook_event_name != "PostToolUse"
-        || p.tool_name != "Bash"
-        || p.session_id.is_empty()
-        || p.tool_input.run_in_background
-    {
+    if p.hook_event_name != "PostToolUse" || p.session_id.is_empty() {
         return None;
     }
     let cwd = std::fs::canonicalize(&p.cwd)
         .map(|c| c.to_string_lossy().into_owned())
         .unwrap_or_else(|_| p.cwd.clone());
-    let d = probe::discovery(&p.tool_input.command, &cwd)?;
+    let (d, seen) = match p.tool_name.as_str() {
+        "Bash" => {
+            if p.tool_input.run_in_background {
+                return None;
+            }
+            let d = probe::discovery(&p.tool_input.command, &cwd)?;
+            let seen = if p.tool_response.interrupted {
+                Seen::Unreadable
+            } else {
+                probe::seen(&d, &p.tool_response.stdout, MAX_FOUND)
+            };
+            (d, seen)
+        }
+        "Grep" => {
+            let d = probe::grep_discovery(&p.tool_input.pattern, &p.tool_input.path, &cwd)?;
+            let seen = if p.tool_response.interrupted {
+                Seen::Unreadable
+            } else {
+                probe::seen_grep(
+                    &d,
+                    &p.tool_response.mode,
+                    &p.tool_response.filenames,
+                    &p.tool_response.content,
+                    p.tool_response.applied_offset,
+                    MAX_FOUND,
+                )
+            };
+            (d, seen)
+        }
+        _ => return None,
+    };
     // A pattern shaped like a secret is never logged or asked.
     if agent_index::summarize::scrub_hit(&d.pattern, &[]) {
         return None;
     }
     let t0 = Instant::now();
     let query = probe::words(&d.pattern).join(" ");
-    let seen = if p.tool_response.interrupted {
-        Seen::Unreadable
-    } else {
-        probe::seen(&d, &p.tool_response.stdout, MAX_FOUND)
-    };
     // The index holds main checkouts: a search of a work tree asks and
     // compares as its main checkout, and hears the work tree's paths back;
     // each file found is read as its own checkout's.
@@ -180,15 +214,20 @@ fn run(
         found_sample: found.iter().take(5).cloned().collect(),
         ..Default::default()
     };
+    let ask_cwd = d.roots.first().unwrap_or(&d.cwd);
+    let rust_symbol = probe::in_cargo_workspace(Path::new(ask_cwd))
+        .then(|| probe::rust_symbol(&query))
+        .flatten();
     let mut ask = Ask {
         cfg,
         socket,
         log,
         session: &p.session_id,
-        cwd: d.roots.first().unwrap_or(&d.cwd),
+        cwd: ask_cwd,
         seen: &seen,
         found: &found,
         query: &query,
+        rust_symbol,
         checkout: checkout.as_ref(),
         stale: Vec::new(),
     };
@@ -212,6 +251,7 @@ struct Ask<'a> {
     seen: &'a Seen,
     found: &'a [String],
     query: &'a str,
+    rust_symbol: Option<&'a str>,
     checkout: Option<&'a Checkout>,
     stale: Vec<String>,
 }
@@ -292,7 +332,7 @@ impl Ask<'_> {
         let checkout = self.checkout;
         let shown = |s: &str| checkout.map_or_else(|| s.to_string(), |c| c.to_worktree(s));
         let max = self.cfg.probe.max_files.max(1);
-        let text = match probe::hint(&r, &c, self.seen, self.query, max, shown) {
+        let text = match probe::hint(&r, &c, self.seen, self.query, max, self.rust_symbol, shown) {
             Ok(t) => t,
             Err(why) => {
                 pr.quiet = why.into();

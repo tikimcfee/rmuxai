@@ -248,3 +248,137 @@ fn background_and_interrupted_calls_dont_say_empty() {
         ("unreadable", "unreadable output")
     );
 }
+
+fn grep_payload(cwd: &str, pattern: &str, path: Option<&str>, resp: serde_json::Value) -> Vec<u8> {
+    let mut input = serde_json::json!({ "pattern": pattern });
+    if let Some(p) = path {
+        input["path"] = serde_json::Value::String(p.into());
+    }
+    serde_json::to_vec(&serde_json::json!({
+        "session_id": "s-grep",
+        "transcript_path": "/x.jsonl",
+        "cwd": cwd,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Grep",
+        "tool_input": input,
+        "tool_response": resp,
+        "tool_use_id": "toolu_02",
+        "agent_id": null,
+        "agent_type": "Explore"
+    }))
+    .unwrap()
+}
+
+#[test]
+fn probes_native_grep_and_filtered_bash_with_code_hint() {
+    let e = env();
+    // Mark repo as a Cargo workspace so single-identifier hints route to agent code.
+    std::fs::write(e.root.join("repo/Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
+    let cfg = Config::default();
+
+    // 1. Native Grep (files_with_matches) hints missed file and routes to agent code inspect.
+    let srv = e.serve(answer(
+        vec![hit(&e.file("src/a.rs"), 0.9), hit(&e.file("src/c.rs"), 0.8)],
+        0.9,
+    ));
+    let p = grep_payload(
+        &e.repo(),
+        "foo_bar",
+        None,
+        serde_json::json!({
+            "mode": "files_with_matches",
+            "filenames": ["src/a.rs"],
+            "numFiles": 1
+        }),
+    );
+    let o = e.run(&cfg, &p).unwrap();
+    let req = srv.join().unwrap();
+    assert_eq!(req.query, "foo_bar");
+    let out: serde_json::Value = serde_json::from_slice(&o.output.unwrap()).unwrap();
+    let text = out["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(text.contains(&e.file("src/c.rs")), "{text}");
+    assert!(text.contains("agent code inspect \"foo_bar\""), "{text}");
+    assert!(text.contains("agent index brief \"foo_bar\""), "{text}");
+    let pr = e.last().probe.unwrap();
+    assert_eq!(
+        (pr.tool.as_str(), pr.seen.as_str(), pr.found, pr.overlap),
+        ("Grep", "files", 1, 1)
+    );
+    assert!(pr.hinted && pr.answered);
+
+    // 2. Native Grep on a single file or secret pattern is skipped.
+    assert!(
+        e.run(
+            &cfg,
+            &grep_payload(
+                &e.repo(),
+                "foo_bar",
+                Some("src/a.rs"),
+                serde_json::json!({"mode": "content", "content": "src/a.rs:1:x"}),
+            )
+        )
+        .is_none()
+    );
+    assert!(
+        e.run(
+            &cfg,
+            &grep_payload(
+                &e.repo(),
+                "sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                None,
+                serde_json::json!({"mode": "files_with_matches", "filenames": []}),
+            )
+        )
+        .is_none()
+    );
+
+    // 3. Native Grep in content mode (multi-word query -> brief only, no code inspect).
+    std::fs::remove_file(&e.socket).unwrap();
+    let srv = e.serve(answer(
+        vec![hit(&e.file("src/a.rs"), 0.9), hit(&e.file("src/c.rs"), 0.8)],
+        0.9,
+    ));
+    let p = grep_payload(
+        &e.repo(),
+        "held messages",
+        Some("src"),
+        serde_json::json!({
+            "mode": "content",
+            "numFiles": 0,
+            "filenames": [],
+            "content": "src/a.rs:2:// held messages\n",
+            "numLines": 1
+        }),
+    );
+    let o = e.run(&cfg, &p).unwrap();
+    srv.join().unwrap();
+    let out: serde_json::Value = serde_json::from_slice(&o.output.unwrap()).unwrap();
+    let text = out["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        text.contains("agent index brief \"held messages\""),
+        "{text}"
+    );
+    assert!(!text.contains("agent code inspect"), "{text}");
+
+    // 4. Bash rg piped through `cut -c1-140 | head -20` now gets answered & hinted.
+    std::fs::remove_file(&e.socket).unwrap();
+    let srv = e.serve(answer(
+        vec![hit(&e.file("src/a.rs"), 0.9), hit(&e.file("src/c.rs"), 0.8)],
+        0.9,
+    ));
+    let p = payload(
+        &e.repo(),
+        "rg -n baz_qux src/ | cut -c1-140 | head -20",
+        "src/a.rs:5:let baz_qux = 1;\n",
+    );
+    let o = e.run(&cfg, &p).unwrap();
+    srv.join().unwrap();
+    assert!(o.output.is_some());
+    let pr = e.last().probe.unwrap();
+    assert!(pr.hinted && pr.answered);
+    assert_eq!((pr.seen.as_str(), pr.found, pr.overlap), ("files", 1, 1));
+}

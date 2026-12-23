@@ -303,7 +303,7 @@ fn report_hook(ctx: &Ctx, payload: &[u8], at: Time) -> (Option<Vec<u8>>, anyhow:
     // agent owns, never over the service's own output, and not after the
     // report failed. A probe's failure is recorded like the report's.
     if out.is_none() && res.is_ok() && !hs.owner.is_empty() && !hs.spawn_hooked {
-        match super::index_probe::post_bash(ctx, payload, &hs.owner) {
+        match super::index_probe::post_tool(ctx, payload, &hs.owner) {
             Ok(o) => out = o,
             Err(e) => res = Err(e.context("the index probe")),
         }

@@ -1,10 +1,10 @@
 //! Probes (docs/INDEX-V2.md, "Probes"): what an agent's own text search
-//! (`rg`, `grep -r`, `git grep`, `fd`, `find -name`) found, set beside what
-//! the index answers for the same words. The hook (`agent hook`, on a
-//! Claude agent's PostToolUse of Bash) runs the probe: it logs both sides
-//! (`qlog::Probe`), so `agent index gaps` can list what text search found
-//! and the index missed, and, when the index adds something worth it, says
-//! so in a few lines.
+//! (`rg`, `grep -r`, `git grep`, `fd`, `find -name`, or Claude's `Grep` tool)
+//! found, set beside what the index answers for the same words. The hook
+//! (`agent hook`, on a Claude agent's PostToolUse of Bash or Grep) runs the
+//! probe: it logs both sides (`qlog::Probe`), so `agent index gaps` can list
+//! what text search found and the index missed, and, when the index adds
+//! something worth it, says so in a few lines.
 //!
 //! Everything here is pure (the file system is only read): a command line,
 //! a search's output and an answer. The hook does the asking. Anything the
@@ -20,7 +20,7 @@ use crate::query::{Hit, SearchResult};
 /// A text search an agent ran over a tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Discovery {
-    /// rg, grep, git-grep, fd or find.
+    /// rg, grep, git-grep, fd, find or Grep.
     pub tool: String,
     /// The pattern as given.
     pub pattern: String,
@@ -34,12 +34,31 @@ pub struct Discovery {
     /// redirection, an option (`-c`, `-o`, `-q`, `-h`, `--json`) or another
     /// command's output could change them.
     pub direct: bool,
+    /// Whether non-empty stdout can still be scanned for matched file paths
+    /// (e.g. piped through line filters like `cut`/`grep -v`/`sort`, or
+    /// batched alongside another command). False when stdout was redirected
+    /// away, piped to an arbitrary command (`wc`, `xargs`), or an option
+    /// dropped/inverted file names (`-q`, `-h`, `-c`, `-L`, `--json`, `-0`).
+    pub readable_files: bool,
+    /// Whether bare file paths (lines without `:`) in stdout belong to this
+    /// search. True when no other printing command shares stdout; false in
+    /// batched commands (`rg foo; ls`) so another command's bare filenames
+    /// aren't taken for search hits.
+    pub bare_paths: bool,
 }
 
 /// Commands that print nothing a search's output could be taken for:
 /// another command beside a search makes its output not its own.
 const QUIET: &[&str] = &[
     "cd", "pushd", "popd", "export", "unset", "set", "true", ":", "echo",
+];
+
+/// Pipeline stages that preserve or filter search lines without replacing
+/// them with unrelated commands' output: non-empty stdout still names files
+/// the search matched, while empty stdout stays unreadable unless `direct`.
+const LINE_FILTERS: &[&str] = &[
+    "head", "tail", "cat", "less", "grep", "egrep", "fgrep", "rg", "cut", "sort", "uniq", "sed",
+    "awk", "tr", "tee",
 ];
 
 /// The first text search in a shell command line that searches a tree: a
@@ -128,7 +147,13 @@ pub fn discovery(cmd: &str, cwd: &str) -> Option<Discovery> {
                 w.first().is_none_or(|h| QUIET.contains(&h.as_str()))
             }
         });
-        c.direct &= alone && !seg.redirected && passthrough(&segs[i + 1..=end]);
+        let flags_ok = c.direct;
+        let bare_only = c.bare_paths;
+        let pipe = &segs[i + 1..=end];
+        c.direct = flags_ok && alone && !seg.redirected && passthrough(pipe);
+        let pipe_ok = flags_ok && !seg.redirected && line_preserving_pipe(pipe);
+        c.readable_files = pipe_ok && (alone || !bare_only);
+        c.bare_paths = c.readable_files && alone;
         let canon = |p: PathBuf| {
             std::fs::canonicalize(&p)
                 .unwrap_or(p)
@@ -144,6 +169,40 @@ pub fn discovery(cmd: &str, cwd: &str) -> Option<Discovery> {
         return Some(c);
     }
     None
+}
+
+/// A native `Grep` tool call over a tree: returns None when the pattern has
+/// no words to ask, or `path` is given and isn't a directory (a single file
+/// or missing path, matching `rg`).
+pub fn grep_discovery(pattern: &str, path: &str, cwd: &str) -> Option<Discovery> {
+    if words(pattern).is_empty() {
+        return None;
+    }
+    let cwd_path = Path::new(cwd);
+    let root = if path.is_empty() {
+        cwd_path.to_path_buf()
+    } else {
+        let r = resolve(cwd_path, path);
+        if !r.is_dir() {
+            return None;
+        }
+        r
+    };
+    let canon = |p: PathBuf| {
+        std::fs::canonicalize(&p)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .into_owned()
+    };
+    Some(Discovery {
+        tool: "Grep".into(),
+        pattern: pattern.into(),
+        cwd: canon(cwd_path.to_path_buf()),
+        roots: vec![canon(root)],
+        direct: true,
+        readable_files: true,
+        bare_paths: true,
+    })
 }
 
 /// A command's words past leading assignments and plain wrappers
@@ -172,6 +231,17 @@ fn passthrough(pipe: &[Segment]) -> bool {
             .is_some_and(|w| matches!(w.as_str(), "head" | "tail" | "cat" | "less"))
             && !seg.words.iter().any(|w| w.starts_with('+'));
         ok && !seg.redirected
+    })
+}
+
+/// Whether the pipeline stages preserve or filter lines without redirecting
+/// stdout away or running arbitrary commands (`wc`, `xargs`, ...).
+fn line_preserving_pipe(pipe: &[Segment]) -> bool {
+    pipe.iter().all(|seg| {
+        let cmd = command_words(&seg.words)
+            .first()
+            .map(|h| h.rsplit('/').next().unwrap_or(h));
+        cmd.is_some_and(|w| LINE_FILTERS.contains(&w)) && !seg.redirected
     })
 }
 
@@ -316,14 +386,94 @@ impl Seen {
 /// What a search found, from its stdout: up to `max` files (absolute, in
 /// order, each once), as `path:line:text`, `path:text` or a bare path
 /// (`-l`, `fd`, `find`) name them; only names that exist as files count,
-/// so text that happens to hold a colon isn't taken for one.
+/// so text that happens to hold a colon isn't taken for one. Empty stdout
+/// counts as `Empty` only when `d.direct` is true; non-empty stdout is
+/// parsed whenever `d.readable_files` is true (with bare paths allowed only
+/// when `d.bare_paths` is true).
 pub fn seen(d: &Discovery, stdout: &str, max: usize) -> Seen {
-    if !d.direct {
+    if stdout.trim().is_empty() {
+        return if d.direct {
+            Seen::Empty
+        } else {
+            Seen::Unreadable
+        };
+    }
+    if !d.readable_files {
         return Seen::Unreadable;
     }
-    if stdout.trim().is_empty() {
-        return Seen::Empty;
+    let out = seen_lines(stdout, &[d.cwd.as_str()], max, d.bare_paths);
+    if out.is_empty() {
+        Seen::Unreadable
+    } else {
+        Seen::Files(out)
     }
+}
+
+/// What a native `Grep` tool call found from its structured `tool_response`:
+/// `filenames` when populated, else lines parsed from `content`, else `Empty`
+/// when a known mode returned nothing with no offset applied.
+pub fn seen_grep(
+    d: &Discovery,
+    mode: &str,
+    filenames: &[String],
+    content: &str,
+    applied_offset: usize,
+    max: usize,
+) -> Seen {
+    let mut dirs: Vec<&str> = vec![d.cwd.as_str()];
+    if let Some(root) = d.roots.first()
+        && root != &d.cwd
+    {
+        dirs.push(root.as_str());
+    }
+    if !filenames.is_empty() {
+        let mut uniq = BTreeSet::new();
+        let mut out = Vec::new();
+        for name in filenames {
+            if out.len() >= max {
+                break;
+            }
+            if let Some(p) = existing_file_in(name.trim(), &dirs)
+                && uniq.insert(p.clone())
+            {
+                out.push(p);
+            }
+        }
+        return if out.is_empty() {
+            Seen::Unreadable
+        } else {
+            Seen::Files(out)
+        };
+    }
+    let trimmed = content.trim();
+    if !trimmed.is_empty() {
+        if trimmed.eq_ignore_ascii_case("no files found")
+            || trimmed.eq_ignore_ascii_case("no matches found")
+        {
+            return if applied_offset == 0 {
+                Seen::Empty
+            } else {
+                Seen::Unreadable
+            };
+        }
+        let out = seen_lines(content, &dirs, max, true);
+        return if out.is_empty() {
+            Seen::Unreadable
+        } else {
+            Seen::Files(out)
+        };
+    }
+    if applied_offset == 0 && matches!(mode, "files_with_matches" | "content" | "count") {
+        Seen::Empty
+    } else {
+        Seen::Unreadable
+    }
+}
+
+/// Extracts up to `max` unique existing files (canonical, in order) named by
+/// lines in `stdout`, resolving relative paths against each directory in
+/// `dirs` in order. When `bare_ok` is false, only `path:...` lines count.
+pub fn seen_lines(stdout: &str, dirs: &[&str], max: usize, bare_ok: bool) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for line in stdout.lines().take(MAX_LINES) {
@@ -334,18 +484,14 @@ pub fn seen(d: &Discovery, stdout: &str, max: usize) -> Seen {
         if line.is_empty() || line == "--" {
             continue;
         }
-        let Some(p) = line_file(line, &d.cwd) else {
+        let Some(p) = line_file_in(line, dirs, bare_ok) else {
             continue;
         };
         if seen.insert(p.clone()) {
             out.push(p);
         }
     }
-    if out.is_empty() {
-        Seen::Unreadable
-    } else {
-        Seen::Files(out)
-    }
+    out
 }
 
 /// A path's longest possible length: no prefix past it is tried.
@@ -355,23 +501,24 @@ const MAX_LINES: usize = 2000;
 /// At most this many `:`-ended prefixes of a line are tried as a file.
 const MAX_PREFIXES: usize = 4;
 
-fn line_file(line: &str, cwd: &str) -> Option<String> {
-    let cwd = Path::new(cwd);
-    // A file, as its canonical path (links and `..` resolved, as the
-    // index keeps them).
-    let is_file = |p: &str| -> Option<String> {
-        if p.is_empty() {
-            return None;
+fn existing_file_in(p: &str, dirs: &[&str]) -> Option<String> {
+    if p.is_empty() {
+        return None;
+    }
+    for dir in dirs {
+        let abs = resolve(Path::new(dir), p);
+        if abs.is_file() {
+            let canon = std::fs::canonicalize(&abs).unwrap_or(abs);
+            return Some(canon.to_string_lossy().into_owned());
         }
-        let abs = resolve(cwd, p);
-        if !abs.is_file() {
-            return None;
-        }
-        let canon = std::fs::canonicalize(&abs).unwrap_or(abs);
-        Some(canon.to_string_lossy().into_owned())
-    };
-    if line.len() <= PATH_MAX
-        && let Some(f) = is_file(line)
+    }
+    None
+}
+
+fn line_file_in(line: &str, dirs: &[&str], bare_ok: bool) -> Option<String> {
+    if bare_ok
+        && line.len() <= PATH_MAX
+        && let Some(f) = existing_file_in(line, dirs)
     {
         return Some(f);
     }
@@ -381,7 +528,7 @@ fn line_file(line: &str, cwd: &str) -> Option<String> {
         if i > PATH_MAX {
             break;
         }
-        if let Some(f) = is_file(&line[..i]) {
+        if let Some(f) = existing_file_in(&line[..i], dirs) {
             return Some(f);
         }
     }
@@ -524,6 +671,46 @@ pub fn compare(r: &SearchResult, found: &[String], depth: usize) -> Compared {
     c
 }
 
+/// Whether `dir` sits inside a Cargo project/workspace (a `Cargo.toml` in
+/// `dir` or an ancestor, stopping after the enclosing git checkout root).
+pub fn in_cargo_workspace(dir: &Path) -> bool {
+    let mut at = Some(dir);
+    while let Some(d) = at {
+        if d.join("Cargo.toml").is_file() {
+            return true;
+        }
+        if d.join(".git").exists() {
+            return false;
+        }
+        at = d.parent();
+    }
+    false
+}
+
+/// A single Rust identifier (`apply_rerank`, `ProbeStats`) or `Type::member`
+/// path (`Fingerprint::key`) suitable for `agent code inspect`.
+pub fn rust_symbol(query: &str) -> Option<&str> {
+    let q = query.trim();
+    if q.is_empty() || q.contains(char::is_whitespace) {
+        return None;
+    }
+    let is_ident = |s: &str| {
+        let mut cs = s.chars();
+        cs.next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !KEYWORDS.contains(&s)
+    };
+    match q.split_once("::") {
+        None => is_ident(q).then_some(q),
+        Some((container, member)) => (!member.contains("::")
+            && is_ident(container)
+            && container.starts_with(|c: char| c.is_ascii_uppercase())
+            && is_ident(member))
+        .then_some(q),
+    }
+}
+
 /// The few lines the agent reads after its search, or why there are none.
 ///
 /// File lines: up to `max` of the answer's files the search didn't name,
@@ -533,13 +720,15 @@ pub fn compare(r: &SearchResult, found: &[String], depth: usize) -> Compared {
 /// search usually asked for exact text, where rg is right). A history line:
 /// the first closed task or report the reranker scored
 /// [`HISTORY_MIN_RERANK`] or more. `path` writes a path as the agent should
-/// read it (its work tree's).
+/// read it (its work tree's). When `rust_symbol` is `Some`, the footer also
+/// routes to `agent code inspect` for compiler-exact def/callers/refs.
 pub fn hint(
     r: &SearchResult,
     c: &Compared,
     seen: &Seen,
     query: &str,
     max: usize,
+    rust_symbol: Option<&str>,
     path: impl Fn(&str) -> String,
 ) -> Result<String, &'static str> {
     let files_ok = !c.index_only.is_empty() && (*seen == Seen::Empty || c.overlap > 0);
@@ -608,9 +797,15 @@ pub fn hint(
         out.push_str("\nSeen before (closed work):\n");
         out.push_str(&h);
     }
-    out.push_str(&format!(
-        "\nMore: agent index search \"{query}\" (meaning and history; rg stays right for exact text)."
-    ));
+    if let Some(sym) = rust_symbol {
+        out.push_str(&format!(
+            "\nMore: agent code inspect \"{sym}\" (def/callers/refs) or agent index brief \"{query}\" (context/history)."
+        ));
+    } else {
+        out.push_str(&format!(
+            "\nMore: agent index brief \"{query}\" (context and history; rg stays right for exact text)."
+        ));
+    }
     Ok(out)
 }
 
@@ -1015,6 +1210,7 @@ fn grep_like(tool: Tool, args: &[String], dir: &Path) -> Option<Discovery> {
     let mut paths: Vec<String> = Vec::new();
     let mut recursive = tool != Tool::Grep;
     let mut direct = true;
+    let mut bare_only = false;
     let mut operands_only = false;
     let mut i = 0;
     while i < args.len() {
@@ -1050,6 +1246,7 @@ fn grep_like(tool: Tool, args: &[String], dir: &Path) -> Option<Discovery> {
                 "file" | "files" => return None,
                 "recursive" | "dereference-recursive" => recursive = true,
                 "directories" if value == Some("recurse") => recursive = true,
+                "files-with-matches" | "name-only" => bare_only = true,
                 "count"
                 | "count-matches"
                 | "only-matching"
@@ -1074,6 +1271,9 @@ fn grep_like(tool: Tool, args: &[String], dir: &Path) -> Option<Discovery> {
         for (k, &f) in flags.iter().enumerate() {
             if tool == Tool::Grep && (f == 'r' || f == 'R') {
                 recursive = true;
+            }
+            if f == 'l' {
+                bare_only = true;
             }
             // Options that change the lines: counts, only-matching, quiet,
             // no file names, NUL separators, rg's --replace.
@@ -1133,6 +1333,8 @@ fn grep_like(tool: Tool, args: &[String], dir: &Path) -> Option<Discovery> {
         cwd: String::new(),
         roots: paths,
         direct,
+        readable_files: direct,
+        bare_paths: bare_only,
     })
 }
 
@@ -1202,6 +1404,8 @@ fn fd(args: &[String]) -> Option<Discovery> {
         cwd: String::new(),
         roots,
         direct,
+        readable_files: direct,
+        bare_paths: true,
     })
 }
 
@@ -1246,6 +1450,8 @@ fn find(args: &[String]) -> Option<Discovery> {
         cwd: String::new(),
         roots,
         direct,
+        readable_files: direct,
+        bare_paths: true,
     })
 }
 

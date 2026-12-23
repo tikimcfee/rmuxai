@@ -362,22 +362,24 @@ a subagent). A probe sets each such search beside the index's answer for
 the same words, so the agent hears what the index knows at the moment it
 looks, and the index hears what text search finds that it doesn't.
 
-**Where it runs.** `agent hook`, on a PostToolUse of Bash in a session an
-agent owns (its Task subagents' calls fire the same hook, under the same
-session), after the service's own handling, only when that printed
+**Where it runs.** `agent hook`, on a PostToolUse of Bash or Grep in a
+session an agent owns (its Task subagents' calls fire the same hook, under
+the same session), after the service's own handling, only when that printed
 nothing and recorded its report. A session a person started never sees
 a probe's output. It needs the pg store (`[store]`) and the query log (`[log]`):
 without either there is no probe. A panic or a failure in it is caught,
 written to the hook's error log, and changes nothing else.
 
-**What counts as a search.** `agent_index::probe::discovery` reads the
-command line: the first command that runs `rg`, `git grep` (also
+**What counts as a search.** For Bash, `agent_index::probe::discovery` reads
+the command line: the first command that runs `rg`, `git grep` (also
 `git -C DIR grep`), `grep` with `-r`/`-R`/`-d recurse`, `fd`, or
 `find` with `-name`/`-iname` (or a `-path` that isn't negated or pruned),
-on its own or at the head of a pipe. Not a filter fed by a pipe
-(`ps | grep x`, `cmd |& rg x`, a pipe continued on the next line), a
-capture (`$(...)`, backticks, `<(...)`), a subshell (`(rg x) > f`), a
-search whose words run on past a `$(`, a background call or a heredoc's
+on its own or at the head of a pipe. For Claude's native `Grep` tool,
+`agent_index::probe::grep_discovery` reads `pattern` and optional directory
+`path` (skipping single-file or missing paths, matching `rg`). Not a filter
+fed by a pipe (`ps | grep x`, `cmd |& rg x`, a pipe continued on the next
+line), a capture (`$(...)`, backticks, `<(...)`), a subshell (`(rg x) > f`),
+a search whose words run on past a `$(`, a background call or a heredoc's
 text or a comment; not `rg` or
 `git grep` whose paths are all files; not a pattern file (`-f`), a
 pattern holding a variable, or an extension-only name (`*.toml`). A
@@ -393,15 +395,20 @@ keywords (`fn`, `pub`, `struct`, ...) and anything under three characters
 dropped, at most eight words. A pattern the scrub would redact (a key or
 token shape) is never probed or logged.
 
-**What it found** (`probe::seen`): `files` (the names in its stdout,
-`path:line:`, `path:` or a bare path, kept when they exist, canonical; at
-most 2,000 lines and four `:` prefixes a line are read), `empty` (its own
-output was empty), or `unreadable` (a pipe other than head, tail, cat or
-less (`tail +N` aside), stdout sent to a file or onto stderr (`> f`,
-`&> f`, `>&2`), an option that changes the lines (`-c`, `-o`, `-q`, `-h`,
-rg's `-I`, `--json`), another command on the line that prints, an
-interrupted call, or text that names no file). An unreadable probe is
-logged without asking the index.
+**What it found** (`probe::seen` / `probe::seen_grep`): `files` (the names
+in its stdout or `Grep` `filenames`/`content`, `path:line:`, `path:` or a
+bare path, kept when they exist, canonical; at most 2,000 lines and four
+`:` prefixes a line are read), `empty` (its own unmodified output was empty,
+or a known `Grep` mode returned nothing with no offset), or `unreadable`.
+For Bash, non-empty stdout is still scanned when piped through line filters
+(`head`, `tail`, `cat`, `less`, `grep`, `rg`, `cut`, `sort`, `uniq`, `sed`,
+`awk`, `tr`, `tee`) or batched alongside other commands (requiring a `path:`
+prefix when batched so another command's bare filenames aren't taken for
+hits); empty stdout counts as `empty` only when unmodified (`direct`).
+Redirected stdout (`> f`, `&> f`, `>&2`), non-line pipes (`wc`, `xargs`),
+options that drop or invert file names (`-c`, `-o`, `-q`, `-h`, rg's `-I`,
+`-L`, `--json`, `-0`), interrupted calls, and text naming no file stay
+`unreadable` and are logged without asking the index.
 
 **Work trees.** The index holds main checkouts. A search of a linked
 work tree (what it searched: its path operands, else its directory; the
@@ -427,7 +434,10 @@ where rg is right: logged, not said). A history line: the first closed
 task or report (`[DONE...`) the reranker scored 0.5 or more, which may
 stand alone. Nothing when the answer is weak (`remote::miss`), the
 session already had a hint for these words (checked before asking), or
-had `max_per_session` hints. Dedupe and the cap read the query log's last
+had `max_per_session` hints. The hint footer points to `agent code inspect`
+plus `agent index brief` when the query is a single Rust identifier or
+`Type::member` inside a Cargo workspace, and to `agent index brief`
+otherwise. Dedupe and the cap read the query log's last
 512 KB: best effort (the log is the host's, so a long session's early
 hints can scroll out, and two searches at once can both hint).
 
