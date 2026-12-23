@@ -23,6 +23,8 @@ agent-transcript = { path = "crates/agent-transcript" }
 agent-discovery = { path = "crates/agent-discovery" }
 agent-backend = { path = "crates/agent-backend" }
 agent-wire = { path = "crates/agent-wire" }
+rmux-ipc = { path = "crates/rmux-ipc" }
+agent-dp-wire = { path = "crates/agent-dp-wire" }
 agent-bus = { path = "crates/agent-bus" }
 agent-service = { path = "crates/agent-service" }
 agent-fleet = { path = "crates/agent-fleet" }

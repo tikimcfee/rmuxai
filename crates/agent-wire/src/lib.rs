@@ -5,7 +5,7 @@
 //! or TLS), mirroring `g3d-wire`.
 
 pub mod actions;
-mod base64;
+pub mod base64;
 pub mod control;
 pub mod events;
 pub mod fleet;
@@ -24,12 +24,12 @@ pub use actions::{
     CleanupRequest, CleanupResponse, DEFAULT_READ_FILE_BYTES, DeliverResponse, LogsRequest,
     LogsResponse, MAX_LOGS_REPLY, MAX_READ_FILE_BYTES, MAX_READ_FILE_PATH_BYTES,
     MAX_TRANSCRIPT_REPLY, OP_CLEANUP, OP_FLEET, OP_LOGS, OP_MANAGE, OP_READ_FILE, OP_RESPOND,
-    OP_RESUME, OP_REVIVE, OP_STAGE, OP_TASKS, OP_TRANSCRIPT, RESPONSE_APPROVE,
+    OP_RESUME, OP_REVIVE, OP_SEND, OP_STAGE, OP_TASKS, OP_TRANSCRIPT, RESPONSE_APPROVE,
     RESPONSE_APPROVE_ALWAYS, RESPONSE_DELIVER, RESPONSE_DENY, RESPONSE_TEXT, ReadFileRequest,
     ReadFileResponse, RespondRequest, RespondResponse, ResumeRequest, ResumeResponse,
     ReviveRequest, ReviveResponse, STAGE_ACTIONS, STAGE_CLOSE, STAGE_ERROR, STAGE_INPUT_FULL,
-    STAGE_LIST, STAGE_NO_TERMINAL, STAGE_NOT_STAGED, STAGE_STAGE, STAGE_UNANSWERED, StageRequest,
-    StageResponse, StagedInfo, StagedTerminalInfo,
+    STAGE_LIST, STAGE_NO_TERMINAL, STAGE_NOT_STAGED, STAGE_STAGE, STAGE_UNANSWERED, SendRequest,
+    SendResponse, StageRequest, StageResponse, StagedInfo, StagedTerminalInfo,
 };
 pub use control::{
     CAP_READ_FILE, CAP_ROSTER, CONTROL_CLOSE_SLOW_SUBSCRIBER, CONTROL_CLOSE_TOO_MANY_CONNECTIONS,

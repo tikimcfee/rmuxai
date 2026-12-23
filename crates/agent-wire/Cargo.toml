@@ -10,6 +10,12 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# Opt-in system clock / local-timezone helpers (`Time::now`, `Time::now_utc`,
+# `Time::local`). Disabled by default so wire/display clients stay zero-I/O.
+clock = ["jiff/tz-system"]
+
 [dependencies]
 jiff = { version = "1.0", default-features = false, features = ["std", "serde"] }
 serde.workspace = true

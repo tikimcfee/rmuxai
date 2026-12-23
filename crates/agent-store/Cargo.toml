@@ -12,6 +12,7 @@ publish.workspace = true
 test-seams = []
 
 [dependencies]
+agent-wire = { workspace = true, features = ["clock"] }
 anyhow.workspace = true
 jiff.workspace = true
 rusqlite.workspace = true

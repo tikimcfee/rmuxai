@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::serde_helpers::null_default;
+use crate::serde_helpers::{is_false, null_default};
 
 /// Op name for spawning an agent (over `control.sock` as a person-only op, and
 /// over the peer-to-peer Zenoh bus RPC).
@@ -41,6 +41,14 @@ pub struct SpawnRequest {
     pub task_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Local-only (`target == own_host`): pre-trust the workspace folder on
+    /// spawn. Refused by `control.sock` when targeting a remote host.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub trust_workspace: bool,
+    /// Local-only (`target == own_host`): skip permission prompts on spawn.
+    /// Refused by `control.sock` when targeting a remote host.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skip_permissions: bool,
 }
 
 /// Reply payload for `control.sock` [`OP_SPAWN`] on success (errors return
@@ -219,6 +227,8 @@ mod tests {
             cwd: Some("~/dev/app".into()),
             task_id: Some("hub-t1".into()),
             message: Some("inspect tests".into()),
+            trust_workspace: false,
+            skip_permissions: false,
         };
         let back_full: SpawnRequest =
             serde_json::from_str(&serde_json::to_string(&full).unwrap()).unwrap();

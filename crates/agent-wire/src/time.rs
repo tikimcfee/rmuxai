@@ -1,5 +1,9 @@
-//! Go's `time.Time` on the wire: RFC 3339 with nanoseconds, zero value
-//! `0001-01-01T00:00:00Z`.
+//! Go's `time.Time` on the wire and in the SQLite store: RFC 3339 with
+//! nanoseconds, zero value `0001-01-01T00:00:00Z`.
+//!
+//! System clock and local timezone helpers (`Time::now`, `Time::now_utc`,
+//! `Time::local`) are gated behind the opt-in `clock` feature so zero-I/O
+//! display/wire clients link `jiff` without `tz-system`.
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -59,6 +63,27 @@ impl Default for Time {
     }
 }
 
+/// A timestamp Go's RFC 3339 parser refuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParseError(pub String);
+
+impl fmt::Display for ParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "parsing time {:?} as \"2006-01-02T15:04:05Z07:00\": cannot parse",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for ParseError {}
+
+/// For `#[serde(skip_serializing_if = ...)]`: Go's `omitzero` on a time.
+pub fn is_zero(t: &Time) -> bool {
+    t.is_zero()
+}
+
 impl Time {
     /// Go's zero time, `0001-01-01T00:00:00Z`.
     pub fn zero() -> Self {
@@ -66,6 +91,22 @@ impl Time {
             ts: zero_timestamp(),
             offset: Offset::UTC,
         }
+    }
+
+    /// `time.Now()`: now, in the local zone's offset.
+    #[cfg(feature = "clock")]
+    pub fn now() -> Self {
+        let z = jiff::ZonedDateTime::now();
+        Self {
+            ts: z.timestamp(),
+            offset: z.offset(),
+        }
+    }
+
+    /// Current UTC instant.
+    #[cfg(feature = "clock")]
+    pub fn now_utc() -> Self {
+        Self::from_utc(Timestamp::now())
     }
 
     /// Construct from a `jiff::Timestamp` in UTC.
@@ -91,8 +132,7 @@ impl Time {
         self.offset
     }
 
-    /// Construct from another `Time`'s instant and offset (helper when bridging
-    /// `agent_store::Time` / `agent_wire::Time`).
+    /// Return the same instant formatted in `offset`.
     pub fn with_offset(self, offset: Offset) -> Self {
         Self {
             ts: self.ts,
@@ -125,6 +165,11 @@ impl Time {
         self.ts == zero_timestamp()
     }
 
+    /// `t.Equal(u)`.
+    pub fn equal(&self, other: &Self) -> bool {
+        self == other
+    }
+
     /// `t.After(u)`.
     pub fn after(&self, other: &Self) -> bool {
         self > other
@@ -143,31 +188,41 @@ impl Time {
         }
     }
 
+    /// `t.Local()`.
+    #[cfg(feature = "clock")]
+    pub fn local(&self) -> Self {
+        let z = self.ts.to_zoned_datetime(jiff::tz::TimeZone::system());
+        Self {
+            ts: self.ts,
+            offset: z.offset(),
+        }
+    }
+
+    /// `t.Truncate(time.Second)` for whole seconds.
+    pub fn truncate_seconds(&self) -> Self {
+        let secs = self.ts.as_nanosecond().div_euclid(1_000_000_000) as i64;
+        Self {
+            ts: Timestamp::from_second(secs).unwrap_or(self.ts),
+            offset: self.offset,
+        }
+    }
+
     /// `t.Format(time.RFC3339)` — whole seconds, in the time's own offset.
     pub fn format_rfc3339(&self) -> String {
-        use std::fmt::Write;
-        let dt = self.offset.to_datetime(self.ts);
-        let mut s = String::with_capacity(25);
-        let year = dt.year();
-        if year < 0 {
-            s.push('-');
-        }
-        let _ = write!(
-            s,
-            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-            year.unsigned_abs(),
-            dt.month(),
-            dt.day(),
-            dt.hour(),
-            dt.minute(),
-            dt.second()
-        );
-        push_offset(&mut s, self.offset.seconds());
-        s
+        self.format(Frac::None)
     }
 
     /// `t.Format(time.RFC3339Nano)`.
     pub fn format_rfc3339_nano(&self) -> String {
+        self.format(Frac::Nano)
+    }
+
+    /// `t.Format("2006-01-02T15:04:05.000Z07:00")` (milliseconds, truncated).
+    pub fn format_millis(&self) -> String {
+        self.format(Frac::Millis)
+    }
+
+    fn format(&self, frac: Frac) -> String {
         use std::fmt::Write;
         let dt = self.offset.to_datetime(self.ts);
         let mut s = String::with_capacity(35);
@@ -185,14 +240,22 @@ impl Time {
             dt.minute(),
             dt.second()
         );
-        let nanos = dt.subsec_nanosecond().unsigned_abs() % 1_000_000_000;
-        if nanos != 0 {
-            let mut digits = format!("{nanos:09}");
-            while digits.ends_with('0') {
-                digits.pop();
+        let nanos = (dt.subsec_nanosecond().unsigned_abs() % 1_000_000_000) as u64;
+        match frac {
+            Frac::None => {}
+            Frac::Millis => {
+                let _ = write!(s, ".{:03}", nanos / 1_000_000);
             }
-            s.push('.');
-            s.push_str(&digits);
+            Frac::Nano => {
+                if nanos != 0 {
+                    let mut digits = format!("{nanos:09}");
+                    while digits.ends_with('0') {
+                        digits.pop();
+                    }
+                    s.push('.');
+                    s.push_str(&digits);
+                }
+            }
         }
         push_offset(&mut s, self.offset.seconds());
         s
@@ -207,12 +270,26 @@ impl Time {
         }
     }
 
-    /// `time.Parse(time.RFC3339, s)` (accepting fractional seconds).
-    pub fn parse_rfc3339(s: &str) -> Result<Self, String> {
-        parse_rfc3339_bytes(s.as_bytes()).ok_or_else(|| {
-            format!("parsing time {s:?} as \"2006-01-02T15:04:05Z07:00\": cannot parse")
-        })
+    /// `time.Parse(time.RFC3339, s)` (accepting any number of fractional digits, keeping nine).
+    pub fn parse_rfc3339(s: &str) -> Result<Self, ParseError> {
+        parse_rfc3339_bytes(s.as_bytes()).ok_or_else(|| ParseError(s.to_string()))
     }
+
+    /// Stored timestamp parser: returns [`Self::zero`] for anything that doesn't parse.
+    pub fn parse_or_zero(s: &str) -> Self {
+        Self::parse_rfc3339(s).unwrap_or_default()
+    }
+
+    /// Nanoseconds since the Unix epoch (`t.UnixNano()`).
+    pub fn unix_nano(&self) -> i64 {
+        i64::try_from(self.ts.as_nanosecond()).unwrap_or(i64::MIN)
+    }
+}
+
+enum Frac {
+    None,
+    Millis,
+    Nano,
 }
 
 fn push_offset(s: &mut String, offset_secs: i32) {
@@ -417,7 +494,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rfc3339_wire_bytes_match_recorded_go_values() {
+    fn rfc3339_wire_bytes_and_millis_match_go() {
         let cases = [
             "0001-01-01T00:00:00Z",
             "2026-12-21T21:30:00Z",
@@ -435,11 +512,40 @@ mod tests {
             assert_eq!(back.format_rfc3339_nano(), raw);
         }
         assert!(Time::zero().is_zero());
+        assert!(is_zero(&Time::zero()));
+        assert_eq!(Time::zero().format_rfc3339(), "0001-01-01T00:00:00Z");
         assert_eq!(Time::zero().format_rfc3339_nano(), "0001-01-01T00:00:00Z");
         assert_eq!(Time::zero().format_or_empty(), "");
+
+        let t = Time::date_utc(2026, 10, 24, 14, 0, 5, 120_000_900);
+        assert_eq!(t.format_millis(), "2026-10-24T14:00:05.120Z");
+        assert_eq!(t.truncate_seconds().format_rfc3339_nano(), "2026-10-24T14:00:05Z");
+
         let a = Time::parse_rfc3339("2026-12-21T21:30:00Z").unwrap();
         let b = Time::parse_rfc3339("2026-12-21T15:30:00-06:00").unwrap();
-        assert_eq!(a, b);
+        assert!(a.equal(&b));
         assert_eq!(b.utc().format_rfc3339_nano(), "2026-12-21T21:30:00Z");
+
+        for bad in [
+            "",
+            "x",
+            "2026-10-24",
+            "2026-10-24 14:00:00Z",
+            "2026-02-30T00:00:00Z",
+            "2026-10-24T14:00:00",
+            "2026-10-24T14:00:00+0600",
+            "2026-10-24T24:00:00Z",
+        ] {
+            assert!(Time::parse_rfc3339(bad).is_err(), "{bad:?} parsed");
+            assert!(Time::parse_or_zero(bad).is_zero());
+        }
+    }
+
+    #[cfg(feature = "clock")]
+    #[test]
+    fn clock_now_is_non_zero() {
+        assert!(!Time::now().is_zero());
+        assert!(!Time::now_utc().is_zero());
+        assert!(!Time::now_utc().local().is_zero());
     }
 }

@@ -2435,6 +2435,7 @@ mod tests {
                     cwd: Some("~/dev".into()),
                     task_id: Some("h1-t42".into()),
                     message: Some("please review".into()),
+                    ..Default::default()
                 }),
             },
         ];
@@ -2763,6 +2764,7 @@ mod tests {
             cwd: None,
             task_id: None,
             message: None,
+            ..Default::default()
         };
         let offer = manager_spawn(&valid);
         let cmd = offer.command().expect("valid spawn should be Ready");

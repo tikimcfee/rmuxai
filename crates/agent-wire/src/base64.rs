@@ -3,7 +3,7 @@
 
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-pub(crate) fn encode(input: &[u8]) -> String {
+pub fn encode(input: &[u8]) -> String {
     let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = u32::from(chunk[0]);
@@ -45,7 +45,7 @@ fn b64_val(b: u8) -> Option<u8> {
     }
 }
 
-pub(crate) fn decode(input: &str) -> Result<Vec<u8>, &'static str> {
+pub fn decode(input: &str) -> Result<Vec<u8>, &'static str> {
     let bytes = input.as_bytes();
     if !bytes.len().is_multiple_of(4) {
         return Err("invalid length");
@@ -85,4 +85,18 @@ pub(crate) fn decode(input: &str) -> Result<Vec<u8>, &'static str> {
         }
     }
     Ok(out)
+}
+
+/// Decodes standard base64 `input`, rejecting inputs that would decode to more
+/// than `max_bytes` bytes before allocating the full output buffer.
+pub fn decode_bounded(input: &str, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
+    let max_b64 = max_bytes.div_ceil(3).saturating_mul(4);
+    if input.len() > max_b64 {
+        return Err("payload exceeds maximum size");
+    }
+    let bytes = decode(input)?;
+    if bytes.len() > max_bytes {
+        return Err("payload exceeds maximum size");
+    }
+    Ok(bytes)
 }

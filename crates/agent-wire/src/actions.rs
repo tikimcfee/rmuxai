@@ -12,6 +12,7 @@ use crate::validate::WireError;
 
 // Canonical bus RPC op names shared between wire types, `agent-bus`, and
 // `agent-manager-core`.
+pub const OP_SEND: &str = "send";
 pub const OP_RESPOND: &str = "respond";
 pub const OP_LOGS: &str = "logs";
 pub const OP_RESUME: &str = "resume";
@@ -34,6 +35,96 @@ pub const OP_REVIVE: &str = "revive";
 pub const OP_TRANSCRIPT: &str = "transcript";
 /// Bounded regular-file read on a bus host (`ReadFileRequest` -> `ReadFileResponse`).
 pub const OP_READ_FILE: &str = "read_file";
+
+// ---------------------------------------------------------------------------
+// Send (`OP_SEND`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendRequest {
+    #[serde(default, deserialize_with = "null_default")]
+    pub agent: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub message: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub now: bool,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub from: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub urgency: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replace: bool,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub supersede: i64,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub topic: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendResponse {
+    #[serde(default, deserialize_with = "null_default")]
+    pub status: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub held: bool,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub held_count: i64,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub held_until: String,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub typed: i64,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub input_blocked: String,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub unchecked: String,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub message_id: i64,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub superseded_ids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub already_delivered_id: i64,
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub already_delivered_via: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub interrupted: bool,
+}
 
 // ---------------------------------------------------------------------------
 // Respond (`OP_RESPOND`: approve / deny / deliver)
@@ -555,23 +646,17 @@ impl ReadFileResponse {
                 self.size, self.max_bytes
             )));
         }
-        let ceiling = MAX_READ_FILE_BYTES as usize;
-        let max_b64 = ceiling.div_ceil(3) * 4;
-        if self.content_base64.len() > max_b64 {
-            return Err(WireError(format!(
-                "read_file payload exceeds maximum size of {} bytes",
-                MAX_READ_FILE_BYTES
-            )));
-        }
-        let bytes = crate::base64::decode(&self.content_base64)
-            .map_err(|e| WireError(format!("read_file content is not valid base64: {e}")))?;
-        if bytes.len() > ceiling {
-            return Err(WireError(format!(
-                "read_file payload ({} bytes) exceeds maximum size of {} bytes",
-                bytes.len(),
-                MAX_READ_FILE_BYTES
-            )));
-        }
-        Ok(bytes)
+        crate::base64::decode_bounded(&self.content_base64, MAX_READ_FILE_BYTES as usize).map_err(
+            |e| {
+                if e == "payload exceeds maximum size" {
+                    WireError(format!(
+                        "read_file payload exceeds maximum size of {} bytes",
+                        MAX_READ_FILE_BYTES
+                    ))
+                } else {
+                    WireError(format!("read_file content is not valid base64: {e}"))
+                }
+            },
+        )
     }
 }
