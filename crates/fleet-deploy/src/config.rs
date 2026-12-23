@@ -64,6 +64,12 @@ pub struct PackageConfig {
     /// Optional command run on an endpoint to report its installed version.
     #[serde(default)]
     pub version_cmd: Option<String>,
+    /// Optional minimum semver (e.g. `"1.6.3"`) for non-git packages (`repo`
+    /// omitted): `status`/`plan`/`push` compare `extract_semver(installed)`
+    /// against this floor and skip updates when already satisfied unless
+    /// `--force` is passed.
+    #[serde(default)]
+    pub min_version: Option<String>,
     /// Packages that must deploy before this package when deploying multiple
     /// packages in one run (e.g. `["agy"]` before `rmuxai`).
     #[serde(default)]
@@ -410,6 +416,15 @@ pub fn validate_config(cfg: &DeployConfig) -> Result<()> {
     // Validate package definitions and dependency graph.
     for (pkg_name, pkg) in &cfg.packages {
         validate_identifier(pkg_name, "package name")?;
+        if let Some(mv) = &pkg.min_version {
+            parse_semver(mv).with_context(|| format!("package {pkg_name:?} min_version"))?;
+            if pkg.repo.is_some() {
+                bail!("package {pkg_name:?} cannot set both repo and min_version");
+            }
+            if pkg.version_cmd.is_none() {
+                bail!("package {pkg_name:?} sets min_version without version_cmd");
+            }
+        }
         for dep in &pkg.depends_on {
             if !cfg.packages.contains_key(dep) {
                 bail!("package {pkg_name:?} depends_on unknown package {dep:?}");
@@ -477,6 +492,11 @@ pub fn validate_config(cfg: &DeployConfig) -> Result<()> {
             }
             match binding.strategy {
                 Strategy::Push => {
+                    if pkg.min_version.is_some() {
+                        bail!(
+                            "endpoint {ep_name:?} package {pkg_name:?} uses push strategy, which does not support package min_version"
+                        );
+                    }
                     let target = binding
                         .target
                         .as_deref()
@@ -922,5 +942,67 @@ mod tests {
         ))
         .unwrap();
         assert!(validate_endpoint_ssh_dests(&bad_cfg, &map).is_err());
+    }
+
+    #[test]
+    fn validate_package_min_version() {
+        let ok_cfg: DeployConfig = toml::from_str(
+            r#"
+            [packages.agy]
+            version_cmd = "agy --version"
+            min_version = "1.6.3"
+            "#,
+        )
+        .unwrap();
+        validate_config(&ok_cfg).unwrap();
+
+        let bad_cfg: DeployConfig = toml::from_str(
+            r#"
+            [packages.agy]
+            version_cmd = "agy --version"
+            min_version = "not-a-semver"
+            "#,
+        )
+        .unwrap();
+        assert!(validate_config(&bad_cfg).is_err());
+
+        let with_repo: DeployConfig = toml::from_str(
+            r#"
+            [packages.agy]
+            repo = "~/dev/agy"
+            version_cmd = "agy --version"
+            min_version = "1.6.3"
+            "#,
+        )
+        .unwrap();
+        assert!(validate_config(&with_repo).is_err());
+
+        let no_vcmd: DeployConfig = toml::from_str(
+            r#"
+            [packages.agy]
+            min_version = "1.6.3"
+            "#,
+        )
+        .unwrap();
+        assert!(validate_config(&no_vcmd).is_err());
+
+        let on_push: DeployConfig = toml::from_str(
+            r#"
+            [packages.agy]
+            version_cmd = "agy --version"
+            min_version = "1.6.3"
+            [packages.agy.builds.host]
+            cmd = "true"
+            outputs = [{ src = "a", dst = "a" }]
+            [endpoints.hub]
+            transport = "local"
+            target = "host"
+            bin_dir = "~/.local/bin"
+            [endpoints.hub.packages.agy]
+            strategy = "push"
+            "#,
+        )
+        .unwrap();
+        assert!(validate_config(&on_push).is_err());
     }
 }

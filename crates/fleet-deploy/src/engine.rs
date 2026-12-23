@@ -261,6 +261,12 @@ fn resolve_rev(
     rev: Option<&str>,
 ) -> Result<Option<RevInfo>> {
     let Some(repo) = pkg.repo.as_deref() else {
+        // Non-git packages with an explicit semver `min_version` floor ignore
+        // `--rev` so multi-package `--rev` runs don't stamp an unrelated git
+        // SHA onto them or bypass their floor.
+        if pkg.min_version.is_some() {
+            return Ok(None);
+        }
         return Ok(rev.map(|r| RevInfo {
             full: r.to_string(),
             short: r.to_string(),
@@ -470,10 +476,26 @@ fn installed_version(
         .run_on_target(target, &direct_mode(target), cmd, None)
         .ok()?;
     if out.success() {
-        first_line(&out.stdout)
+        parse_version_output(&out.stdout)
     } else {
         None
     }
+}
+
+/// Extracts a single-line version representation from `stdout`. When `stdout`
+/// is a valid JSON object (including multi-line pretty-printed JSON from
+/// `--version --json`), compacts it onto one line so downstream matchers and
+/// tables preserve the full document; otherwise returns the first non-empty
+/// line.
+fn parse_version_output(stdout: &str) -> Option<String> {
+    let trimmed = stdout.trim();
+    if trimmed.starts_with('{')
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+        && val.is_object()
+    {
+        return serde_json::to_string(&val).ok();
+    }
+    first_line(stdout)
 }
 
 fn render_cmd(sel: &Selection<'_>, pair: &Pair<'_>) -> Result<String> {
@@ -662,6 +684,20 @@ pub fn status(cfg: &DeployConfig, runner: &dyn Runner, filter: &Filter) -> Resul
                                 DriftState::Outdated,
                                 Some(format!("installed version lacks {}", rev.short)),
                             ),
+                            (None, Some(v)) => match pair.pkg.min_version.as_deref() {
+                                Some(mv) if version_satisfies_min_version(v, mv) => {
+                                    (DriftState::UpToDate, Some(format!("min {mv}")))
+                                }
+                                Some(mv) => (
+                                    DriftState::Outdated,
+                                    Some(format!("installed version < {mv}")),
+                                ),
+                                None => (DriftState::Unknown, None),
+                            },
+                            (None, None) => match pair.pkg.min_version.as_deref() {
+                                Some(mv) => (DriftState::Unknown, Some(format!("need >= {mv}"))),
+                                None => (DriftState::Unknown, None),
+                            },
                             _ => (DriftState::Unknown, None),
                         }
                     }
@@ -850,9 +886,9 @@ fn plan_with(
             Strategy::RemoteBuild | Strategy::Command => {
                 if !force
                     && !pending_post
-                    && let Some(rev) = sel.rev(pair.pkg_name)
+                    && has_desired_version(sel, &pair)
                     && installed_version(runner, target, pair.pkg)
-                        .is_some_and(|v| version_matches_rev(&v, rev))
+                        .is_some_and(|v| is_command_package_up_to_date(sel, &pair, &v))
                 {
                     item.action = ActionKind::SkipUpToDate;
                     items.push(item);
@@ -1082,9 +1118,9 @@ fn apply_pair(
         Strategy::RemoteBuild => {
             let pending_post = is_post_install_pending(runner, target, pair);
             if !opts.force
-                && let Some(rev) = sel.rev(pair.pkg_name)
+                && has_desired_version(sel, pair)
                 && installed_version(runner, target, pair.pkg)
-                    .is_some_and(|v| version_matches_rev(&v, rev))
+                    .is_some_and(|v| is_command_package_up_to_date(sel, pair, &v))
             {
                 if pending_post {
                     run_post_install_and_clear_marker(sel, runner, opts, pair, entry)?;
@@ -1112,9 +1148,9 @@ fn apply_pair(
         Strategy::Command => {
             let pending_post = is_post_install_pending(runner, target, pair);
             if !opts.force
-                && let Some(rev) = sel.rev(pair.pkg_name)
+                && has_desired_version(sel, pair)
                 && installed_version(runner, target, pair.pkg)
-                    .is_some_and(|v| version_matches_rev(&v, rev))
+                    .is_some_and(|v| is_command_package_up_to_date(sel, pair, &v))
             {
                 if pending_post {
                     run_post_install_and_clear_marker(sel, runner, opts, pair, entry)?;
@@ -1262,13 +1298,13 @@ fn verify_or_recover_up_to_date(
         let out = runner.run_on_target(target, &mode, cmd, None)?;
         entry.actions_taken.push(format!("health: {cmd}"));
         if out.success() {
-            entry.version_after = first_line(&out.stdout);
+            entry.version_after = parse_version_output(&out.stdout);
         } else {
             health_err = Some(format!("health check failed: {}", failure_text(&out)));
         }
     }
     if entry.version_after.is_none() && health_err.is_none() {
-        entry.version_after = current_ver;
+        entry.version_after = current_ver.clone();
     }
 
     if (health_err.is_some() || version_stale) && post.restart_cmd.is_some() && !opts.no_restart {
@@ -1284,9 +1320,23 @@ fn verify_or_recover_up_to_date(
             if !out.success() {
                 bail!("health check failed: {}", failure_text(&out));
             }
-            entry.version_after = first_line(&out.stdout);
+            entry.version_after = parse_version_output(&out.stdout);
         } else {
             entry.version_after = installed_version(runner, target, pair.pkg);
+        }
+        let check_ver = if post.health_cmd.as_deref() == pair.pkg.version_cmd.as_deref() {
+            entry.version_after.clone()
+        } else {
+            installed_version(runner, target, pair.pkg)
+        };
+        if let Some(rev) = sel.rev(pair.pkg_name)
+            && let Some(after) = check_ver.as_deref()
+            && running_version_shows_other_rev(after, rev)
+        {
+            bail!(
+                "installed version {after:?} still does not match clean {} after restart; rebuild from a clean tree",
+                rev.short
+            );
         }
         if post.install_check {
             run_install_check(sel, runner, target, entry)?;
@@ -1297,41 +1347,230 @@ fn verify_or_recover_up_to_date(
     if let Some(err) = health_err {
         bail!("{err}");
     }
+    if version_stale
+        && let Some(rev) = sel.rev(pair.pkg_name)
+        && let Some(ver) = current_ver.as_deref()
+        && version_is_dirty(ver)
+    {
+        bail!(
+            "installed version {ver:?} reports a dirty build (expected clean {}); rebuild from a clean tree",
+            rev.short
+        );
+    }
     Ok(DeployOutcome::UpToDate)
 }
 
-/// True when `version_line` contains a hex token (`7..=40` hex chars) that is a
-/// prefix of `rev.full` (case-insensitive) — handling `git rev-parse --short`
-/// growing to 8+ chars while a binary truncates its printed hash to 7 chars.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RevToken {
+    hex: String,
+    from_g_prefix: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct JsonVersionInfo {
+    version: Option<String>,
+    build_revision: Option<String>,
+    has_build_revision_field: bool,
+    /// True when `local_changes` is not explicitly `false` (or when
+    /// `build_revision` itself carries a dirty suffix).
+    dirty_or_unverified: bool,
+    /// True when `local_changes` is explicitly truthy/malformed or
+    /// `build_revision` carries a dirty suffix.
+    explicitly_dirty: bool,
+}
+
+fn parse_json_version(version_line: &str) -> Option<JsonVersionInfo> {
+    let trimmed = version_line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let obj = val.as_object()?;
+    let version = obj
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let raw_rev = obj
+        .get("build_revision")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let has_build_revision_field = raw_rev.is_some();
+    let rev_has_dirty = raw_rev.is_some_and(has_dirty_suffix);
+    let build_revision = raw_rev
+        .filter(|s| !has_dirty_suffix(s))
+        .filter(|s| (7..=40).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|s| s.to_ascii_lowercase());
+    let lc_val = obj.get("local_changes");
+    let lc_explicit_clean = lc_val == Some(&serde_json::Value::Bool(false));
+    let lc_explicit_dirty = lc_val.is_some_and(|v| v != &serde_json::Value::Bool(false));
+    let explicitly_dirty = rev_has_dirty || lc_explicit_dirty;
+    let dirty_or_unverified = explicitly_dirty || !lc_explicit_clean;
+    Some(JsonVersionInfo {
+        version,
+        build_revision,
+        has_build_revision_field,
+        dirty_or_unverified,
+        explicitly_dirty,
+    })
+}
+
+fn has_dirty_suffix(word: &str) -> bool {
+    let lower = word.to_ascii_lowercase();
+    lower.ends_with("-dirty") || lower.ends_with("+dirty") || lower.ends_with(".dirty")
+}
+
+fn word_holds_version_or_rev(word: &str) -> bool {
+    let bytes = word.as_bytes();
+    let looks_like_version = bytes.first().is_some_and(u8::is_ascii_digit)
+        || (bytes.len() >= 2 && matches!(bytes[0], b'v' | b'V') && bytes[1].is_ascii_digit());
+    if looks_like_version {
+        return true;
+    }
+    let mut cursor = 0usize;
+    for tok in word.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let preceded_by_hyphen = cursor > 0 && bytes[cursor - 1] == b'-';
+        cursor += tok.len() + 1;
+        if (7..=40).contains(&tok.len()) && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return true;
+        }
+        if preceded_by_hyphen
+            && let Some(rest) = tok.strip_prefix(['g', 'G'])
+            && (7..=40).contains(&rest.len())
+            && rest.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn line_has_dirty_marker(version_line: &str) -> bool {
+    version_line.split_whitespace().any(|raw_word| {
+        let trimmed = raw_word
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '+' | '.'));
+        if trimmed.is_empty() {
+            return false;
+        }
+        trimmed.eq_ignore_ascii_case("dirty")
+            || (has_dirty_suffix(trimmed) && word_holds_version_or_rev(trimmed))
+    })
+}
+
+fn version_is_dirty(version_line: &str) -> bool {
+    if let Some(json) = parse_json_version(version_line) {
+        return json.explicitly_dirty
+            || (json.has_build_revision_field && json.dirty_or_unverified);
+    }
+    line_has_dirty_marker(version_line)
+}
+
+/// Extracts candidate git-commit hex tokens (`7..=40` hex chars) from a plain
+/// version line, stripping an optional `git describe` `-g<hex>` / `-G<hex>`
+/// prefix (e.g. `v0.1.0-10-gae754c39` -> `ae754c39`).
+fn extract_plain_rev_tokens(version_line: &str) -> Vec<RevToken> {
+    let mut out = Vec::new();
+    for raw_word in version_line.split_whitespace() {
+        let word = raw_word
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '-' | '+' | '.'));
+        if word.is_empty() {
+            continue;
+        }
+        let mut cursor = 0usize;
+        for tok in word.split(|c: char| !c.is_ascii_alphanumeric()) {
+            let preceded_by_hyphen = cursor > 0 && word.as_bytes()[cursor - 1] == b'-';
+            cursor += tok.len() + 1;
+            if (7..=40).contains(&tok.len()) && tok.bytes().all(|b| b.is_ascii_hexdigit()) {
+                out.push(RevToken {
+                    hex: tok.to_ascii_lowercase(),
+                    from_g_prefix: false,
+                });
+            } else if preceded_by_hyphen
+                && let Some(rest) = tok.strip_prefix(['g', 'G'])
+                && (7..=40).contains(&rest.len())
+                && rest.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                out.push(RevToken {
+                    hex: rest.to_ascii_lowercase(),
+                    from_g_prefix: true,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn has_desired_version(sel: &Selection<'_>, pair: &Pair<'_>) -> bool {
+    sel.rev(pair.pkg_name).is_some() || pair.pkg.min_version.is_some()
+}
+
+fn is_command_package_up_to_date(sel: &Selection<'_>, pair: &Pair<'_>, installed: &str) -> bool {
+    if let Some(rev) = sel.rev(pair.pkg_name) {
+        version_matches_rev(installed, rev)
+    } else if let Some(mv) = pair.pkg.min_version.as_deref() {
+        version_satisfies_min_version(installed, mv)
+    } else {
+        false
+    }
+}
+
+/// True when `version_line` reports a semver `>= min_version` (supporting both
+/// plain text via [`config::extract_semver`] and structured `--version --json`).
+fn version_satisfies_min_version(version_line: &str, min_version: &str) -> bool {
+    let Ok(req) = config::parse_semver(min_version) else {
+        return false;
+    };
+    let installed = if let Some(json) = parse_json_version(version_line) {
+        json.version.as_deref().and_then(config::extract_semver)
+    } else {
+        config::extract_semver(version_line)
+    };
+    installed.is_some_and(|v| v >= req)
+}
+
+/// True when `version_line` matches clean commit `rev.full` (supporting
+/// `--version --json`, bare short/full hashes, and `git describe` tokens like
+/// `v0.1.0-10-gae754c39`), while rejecting dirty builds (`-dirty`, `+dirty`,
+/// `.dirty`, `(dirty)`, or JSON `local_changes != false`).
 fn version_matches_rev(version_line: &str, rev: &RevInfo) -> bool {
     let full = rev.full.to_ascii_lowercase();
     let full_is_hex = full.len() >= 7 && full.bytes().all(|b| b.is_ascii_hexdigit());
+    if let Some(json) = parse_json_version(version_line) {
+        if json.dirty_or_unverified {
+            return false;
+        }
+        return json
+            .build_revision
+            .is_some_and(|b| full_is_hex && full.starts_with(&b));
+    }
+    if line_has_dirty_marker(version_line) {
+        return false;
+    }
     if !full_is_hex {
         return version_line.contains(rev.short.as_str());
     }
-    version_line
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| {
-            (7..=40).contains(&tok.len())
-                && tok.bytes().all(|b| b.is_ascii_hexdigit())
-                && full.starts_with(&tok.to_ascii_lowercase())
-        })
+    extract_plain_rev_tokens(version_line)
+        .into_iter()
+        .any(|tok| full.starts_with(&tok.hex))
 }
 
-/// True when `version_line` does NOT match `rev` and embeds a git-commit-like
-/// hex token (`7..=40` hex chars containing at least one `a-f` letter so
-/// decimal dates/build numbers like `20261218` never false-positive).
+/// True when `version_line` does NOT match clean `rev` and embeds either a
+/// dirty build marker, a `git describe` `-g<hex>` token, or a hex commit token
+/// (`7..=40` hex chars containing at least one `a-f` letter so decimal dates
+/// like `20261218` never false-positive).
 fn running_version_shows_other_rev(version_line: &str, rev: &RevInfo) -> bool {
     if version_matches_rev(version_line, rev) {
         return false;
     }
-    version_line
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| {
-            (7..=40).contains(&tok.len())
-                && tok.bytes().all(|b| b.is_ascii_hexdigit())
-                && tok.bytes().any(|b| matches!(b, b'a'..=b'f' | b'A'..=b'F'))
-        })
+    if let Some(json) = parse_json_version(version_line) {
+        return json.has_build_revision_field || json.explicitly_dirty;
+    }
+    if line_has_dirty_marker(version_line) {
+        return true;
+    }
+    extract_plain_rev_tokens(version_line)
+        .into_iter()
+        .any(|tok| tok.from_g_prefix || tok.hex.bytes().any(|b| matches!(b, b'a'..=b'f')))
 }
 
 fn run_install_check(
@@ -1398,10 +1637,39 @@ fn post_install(
         if !out.success() {
             bail!("health check failed: {}", failure_text(&out));
         }
-        entry.version_after = first_line(&out.stdout);
+        entry.version_after = parse_version_output(&out.stdout);
     }
+    let mut checked_version: Option<String> = None;
     if entry.version_after.is_none() {
-        entry.version_after = installed_version(runner, target, pair.pkg);
+        checked_version = installed_version(runner, target, pair.pkg);
+        entry.version_after = checked_version.clone();
+    }
+    let need_version_check = pair.pkg.min_version.is_some() || sel.rev(pair.pkg_name).is_some();
+    if need_version_check && checked_version.is_none() {
+        checked_version = if post.health_cmd.as_deref() == pair.pkg.version_cmd.as_deref() {
+            entry.version_after.clone()
+        } else {
+            installed_version(runner, target, pair.pkg)
+        };
+    }
+    if let Some(mv) = pair.pkg.min_version.as_deref()
+        && !checked_version
+            .as_deref()
+            .is_some_and(|v| version_satisfies_min_version(v, mv))
+    {
+        bail!(
+            "after deploy, installed version {:?} still does not satisfy min_version {mv}",
+            checked_version
+        );
+    }
+    if let Some(rev) = sel.rev(pair.pkg_name)
+        && let Some(after) = checked_version.as_deref()
+        && version_is_dirty(after)
+    {
+        bail!(
+            "deployed binary reports a dirty build ({after:?}; expected clean {}); rebuild from a clean tree",
+            rev.short
+        );
     }
 
     if post.install_check {
@@ -1532,5 +1800,141 @@ mod tests {
             stderr: "warn: x".into(),
         };
         assert!(check_verify_json(&noisy).is_err());
+    }
+
+    fn rev(full: &str) -> RevInfo {
+        RevInfo {
+            full: full.to_string(),
+            short: full[..8.min(full.len())].to_string(),
+            head: None,
+        }
+    }
+
+    #[test]
+    fn version_matches_git_describe_dirty_and_json() {
+        let target = rev("ae754c39deadbeef0123456789abcdef01234567");
+
+        // Plain bare hash & git describe leading 'g' (t588).
+        assert!(version_matches_rev(
+            "ae754c39 main 2026-12-23 12:00",
+            &target
+        ));
+        assert!(version_matches_rev(
+            "v0.1.0-10-gae754c39 main 2026-12-23 12:01",
+            &target
+        ));
+        assert!(version_matches_rev(
+            "v0.1.0-0-GAE754C39 main 2026-12-23",
+            &target
+        ));
+        assert!(!running_version_shows_other_rev(
+            "v0.1.0-10-gae754c39 main 2026-12-23 12:01",
+            &target
+        ));
+
+        // Different git-describe rev — even all-numeric — flags stale; standalone g<digits> does not.
+        assert!(!version_matches_rev(
+            "v0.1.0-10-g1234567 main 2026-12-23",
+            &target
+        ));
+        assert!(running_version_shows_other_rev(
+            "v0.1.0-10-g1234567 main 2026-12-23",
+            &target
+        ));
+        assert!(!running_version_shows_other_rev(
+            "stage 0.1.0 g20261223",
+            &target
+        ));
+
+        // Dirty builds (all forms) must never match clean HEAD and must flag stale.
+        for dirty in [
+            "agent 0.2.0 ae754c3-dirty 2026-12-23T15:09:34Z",
+            "v0.1.0-10-gae754c39-dirty main 2026-12-23 12:01",
+            "g3d-termd 0.1.0 ae754c39+dirty",
+            "tool 0.1.0-dirty ae754c39",
+            "tool 0.2.0+ae754c3.dirty",
+            "tool ae754c39 (dirty)",
+            "tool ae754c39 dirty",
+        ] {
+            assert!(
+                !version_matches_rev(dirty, &target),
+                "dirty matched: {dirty}"
+            );
+            assert!(
+                running_version_shows_other_rev(dirty, &target),
+                "dirty not stale: {dirty}"
+            );
+        }
+
+        // Structured --version --json contract (fail-closed on missing/malformed local_changes).
+        let clean_json = r#"{"version":"0.1.0","build_revision":"ae754c39deadbeef0123456789abcdef01234567","local_changes":false}"#;
+        let pretty_json = "{\n  \"version\": \"0.1.0\",\n  \"build_revision\": \"ae754c39deadbeef0123456789abcdef01234567\",\n  \"local_changes\": false\n}\n";
+        let dirty_json = r#"{"version":"0.1.0","build_revision":"ae754c39deadbeef0123456789abcdef01234567","local_changes":true}"#;
+        let missing_lc_json =
+            r#"{"version":"0.1.0","build_revision":"ae754c39deadbeef0123456789abcdef01234567"}"#;
+        let str_lc_json = r#"{"version":"0.1.0","build_revision":"ae754c39deadbeef0123456789abcdef01234567","local_changes":"true"}"#;
+        let dirty_rev_json =
+            r#"{"version":"0.1.0","build_revision":"ae754c39-dirty","local_changes":false}"#;
+        let other_json = r#"{"version":"0.1.0","build_revision":"1234567890123456789012345678901234567890","local_changes":false}"#;
+        assert!(version_matches_rev(clean_json, &target));
+        assert!(!running_version_shows_other_rev(clean_json, &target));
+        let compacted = parse_version_output(pretty_json).unwrap();
+        assert!(version_matches_rev(&compacted, &target));
+        for stale in [
+            dirty_json,
+            missing_lc_json,
+            str_lc_json,
+            dirty_rev_json,
+            other_json,
+        ] {
+            assert!(
+                !version_matches_rev(stale, &target),
+                "stale matched: {stale}"
+            );
+            assert!(
+                running_version_shows_other_rev(stale, &target),
+                "stale not flagged: {stale}"
+            );
+        }
+
+        // Branch names ending in -dirty must not trip dirty-build detection (only version/rev tokens).
+        assert!(version_matches_rev(
+            "v0.1.0-10-gae754c39 fix-dirty 2026-12-23",
+            &target
+        ));
+        assert!(!running_version_shows_other_rev(
+            "v0.1.0-10-gae754c39 fix-dirty 2026-12-23",
+            &target
+        ));
+
+        // Plain decimal build dates must not false-positive as another commit.
+        assert!(!running_version_shows_other_rev(
+            "stage 0.1.0 20261218",
+            &target
+        ));
+    }
+
+    #[test]
+    fn min_version_matches_plain_and_json() {
+        assert!(version_satisfies_min_version("1.6.3", "1.6.3"));
+        assert!(version_satisfies_min_version("agy 1.7.0", "1.6.3"));
+        assert!(!version_satisfies_min_version("1.6.2", "1.6.3"));
+        assert!(version_satisfies_min_version(
+            r#"{"version":"1.6.3","build_revision":"ae754c39","local_changes":false}"#,
+            "1.6.3"
+        ));
+        assert!(version_satisfies_min_version(
+            r#"{"version":"agy 1.6.3"}"#,
+            "1.6.3"
+        ));
+        assert!(!version_satisfies_min_version(
+            r#"{"version":"1.6.1"}"#,
+            "1.6.3"
+        ));
+        assert!(!version_satisfies_min_version(
+            r#"{"schema": 2.0, "status": "ok"}"#,
+            "1.6.3"
+        ));
+        assert!(!version_satisfies_min_version("unknown", "1.6.3"));
     }
 }

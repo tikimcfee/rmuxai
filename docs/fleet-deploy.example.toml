@@ -22,6 +22,8 @@ ssh_connect_timeout_secs = 15
 
 [packages.agy]
 version_cmd = "agy --version"
+# Optional floor for non-git packages: skips `agy update` when installed >= min_version (unless `--force`).
+min_version = "1.6.0"
 
 [packages.rmuxai]
 repo = "~/dev/rmuxai"

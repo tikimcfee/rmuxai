@@ -1733,3 +1733,422 @@ health_cmd = "agent --version"
         e_p.error
     );
 }
+
+#[test]
+fn command_package_min_version_skips_when_met_and_applies_when_below_or_forced() {
+    let cfg: DeployConfig = toml::from_str(
+        r#"
+[defaults]
+bus_ssh_json = "/nonexistent/ssh.json"
+
+[packages.agy]
+version_cmd = "agy --version"
+min_version = "1.6.3"
+
+[endpoints.hub]
+transport = "local"
+bin_dir = "~/.local/bin"
+
+[endpoints.hub.packages.agy]
+strategy = "command"
+run_on = "endpoint"
+cmd = "agy update"
+
+[endpoints.laptop]
+transport = "ssh"
+ssh = "laptop-alias"
+
+[endpoints.laptop.packages.agy]
+strategy = "command"
+run_on = "endpoint"
+cmd = "agy update"
+"#,
+    )
+    .unwrap();
+    validate_config(&cfg).unwrap();
+
+    let r = MockRunner::with(|place, cmd, state| {
+        if cmd == "agy --version" {
+            let v = state
+                .get(place)
+                .cloned()
+                .unwrap_or_else(|| if place == "hub" { "1.6.3" } else { "1.6.2" }.into());
+            return Some(out(0, &format!("{v}\n"), ""));
+        }
+        if cmd == "agy update" {
+            state.insert(place.to_string(), "1.6.3".into());
+            return Some(out(0, "updated\n", ""));
+        }
+        None
+    });
+
+    let st = engine::status(&cfg, &r, &Filter::default()).unwrap();
+    let hub_st = st.entries.iter().find(|e| e.endpoint == "hub").unwrap();
+    let lap_st = st.entries.iter().find(|e| e.endpoint == "laptop").unwrap();
+    assert_eq!(hub_st.drift, DriftState::UpToDate);
+    assert_eq!(hub_st.detail.as_deref(), Some("min 1.6.3"));
+    assert_eq!(lap_st.drift, DriftState::Outdated);
+    assert_eq!(lap_st.detail.as_deref(), Some("installed version < 1.6.3"));
+
+    let pl = engine::plan(&cfg, &r, &Filter::default()).unwrap();
+    assert_eq!(
+        pl.items
+            .iter()
+            .find(|i| i.endpoint == "hub")
+            .unwrap()
+            .action,
+        ActionKind::SkipUpToDate
+    );
+    assert_eq!(
+        pl.items
+            .iter()
+            .find(|i| i.endpoint == "laptop")
+            .unwrap()
+            .action,
+        ActionKind::Apply
+    );
+
+    let rep = engine::deploy(
+        &cfg,
+        &r,
+        &DeployOptions {
+            apply: true,
+            ..DeployOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(entry(&rep, "hub", "agy").outcome, DeployOutcome::UpToDate);
+    assert_eq!(
+        entry(&rep, "laptop", "agy").outcome,
+        DeployOutcome::Deployed
+    );
+    assert_eq!(r.count("agy update"), 1);
+
+    // --rev on a multi-package run must NOT override a repo-less min_version package.
+    let rev_filter = Filter {
+        rev: Some(FULL.to_string()),
+        ..Filter::default()
+    };
+    let st_rev = engine::status(&cfg, &r, &rev_filter).unwrap();
+    assert_eq!(
+        st_rev
+            .entries
+            .iter()
+            .find(|e| e.endpoint == "hub")
+            .unwrap()
+            .drift,
+        DriftState::UpToDate
+    );
+    assert!(
+        st_rev
+            .entries
+            .iter()
+            .find(|e| e.endpoint == "hub")
+            .unwrap()
+            .desired_rev
+            .is_none()
+    );
+    let pl_rev = engine::plan(&cfg, &r, &rev_filter).unwrap();
+    assert_eq!(
+        pl_rev
+            .items
+            .iter()
+            .find(|i| i.endpoint == "hub")
+            .unwrap()
+            .action,
+        ActionKind::SkipUpToDate
+    );
+
+    // If the update command exits 0 without reaching min_version, deploy MUST fail.
+    let stuck_runner = MockRunner::with(|_, cmd, _| {
+        if cmd == "agy --version" {
+            return Some(out(0, "1.6.2\n", ""));
+        }
+        if cmd == "agy update" {
+            return Some(out(0, "already up to date\n", ""));
+        }
+        None
+    });
+    let stuck = engine::deploy(
+        &cfg,
+        &stuck_runner,
+        &DeployOptions {
+            apply: true,
+            filter: filter(&["hub"], &["agy"]),
+            ..DeployOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(entry(&stuck, "hub", "agy").outcome, DeployOutcome::Failed);
+    assert!(
+        entry(&stuck, "hub", "agy")
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("min_version 1.6.3"))
+    );
+
+    // --force still runs `agy update` even when min_version is already met.
+    let forced = engine::deploy(
+        &cfg,
+        &r,
+        &DeployOptions {
+            apply: true,
+            force: true,
+            filter: filter(&["hub"], &["agy"]),
+            ..DeployOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        entry(&forced, "hub", "agy").outcome,
+        DeployOutcome::Deployed
+    );
+    assert_eq!(r.count("agy update"), 2);
+}
+
+#[test]
+fn git_describe_and_dirty_version_end_to_end() {
+    let cfg: DeployConfig = toml::from_str(
+        r#"
+[defaults]
+bus_ssh_json = "/nonexistent/ssh.json"
+
+[packages.stage]
+repo = "/tmp/stage-repo"
+version_cmd = "g3d-stage --installed"
+
+[endpoints.hub]
+transport = "local"
+
+[endpoints.hub.packages.stage]
+strategy = "command"
+run_on = "endpoint"
+cmd = "cargo glyph install"
+"#,
+    )
+    .unwrap();
+    validate_config(&cfg).unwrap();
+
+    // Clean git-describe output with leading 'g' (t588) is UpToDate.
+    let clean_runner = MockRunner::with(|_, cmd, _| {
+        if cmd == "g3d-stage --installed" {
+            return Some(out(0, &format!("v0.1.0-10-g{SHORT} main 2026-12-23\n"), ""));
+        }
+        None
+    });
+    let st = engine::status(&cfg, &clean_runner, &Filter::default()).unwrap();
+    assert_eq!(st.entries[0].drift, DriftState::UpToDate);
+    let pl = engine::plan(&cfg, &clean_runner, &Filter::default()).unwrap();
+    assert_eq!(pl.items[0].action, ActionKind::SkipUpToDate);
+
+    // Dirty git-describe output must be Outdated and trigger install.
+    let dirty_runner = MockRunner::with(|_, cmd, state| {
+        if cmd == "g3d-stage --installed" {
+            let line = if state.contains_key("installed") {
+                format!("v0.1.0-10-g{SHORT} main 2026-12-23\n")
+            } else {
+                format!("v0.1.0-10-g{SHORT}-dirty main 2026-12-23\n")
+            };
+            return Some(out(0, &line, ""));
+        }
+        if cmd == "cargo glyph install" {
+            state.insert("installed".into(), "1".into());
+            return Some(out(0, "ok\n", ""));
+        }
+        None
+    });
+    let st_dirty = engine::status(&cfg, &dirty_runner, &Filter::default()).unwrap();
+    assert_eq!(st_dirty.entries[0].drift, DriftState::Outdated);
+    let rep_dirty = engine::deploy(
+        &cfg,
+        &dirty_runner,
+        &DeployOptions {
+            apply: true,
+            ..DeployOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        entry(&rep_dirty, "hub", "stage").outcome,
+        DeployOutcome::Deployed
+    );
+    assert_eq!(dirty_runner.count("cargo glyph install"), 1);
+
+    // Pretty-printed --version --json is compacted cleanly and matched.
+    let pretty_runner = MockRunner::with(|_, cmd, _| {
+        if cmd == "g3d-stage --installed" {
+            return Some(out(
+                0,
+                &format!(
+                    "{{\n  \"version\": \"0.1.0\",\n  \"build_revision\": \"{FULL}\",\n  \"local_changes\": false\n}}\n"
+                ),
+                "",
+            ));
+        }
+        None
+    });
+    let st_pretty = engine::status(&cfg, &pretty_runner, &Filter::default()).unwrap();
+    assert_eq!(st_pretty.entries[0].drift, DriftState::UpToDate);
+}
+
+#[test]
+fn push_with_dirty_binary_fails_instead_of_looping_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let built = dir.path().join("bin/agent");
+    std::fs::create_dir_all(built.parent().unwrap()).unwrap();
+    std::fs::write(&built, b"dirty-bin").unwrap();
+    let sha = sha256_file(&built).unwrap();
+
+    let cfg: DeployConfig = toml::from_str(&format!(
+        r#"
+[defaults]
+bus_ssh_json = "/nonexistent/ssh.json"
+
+[packages.rmuxai]
+repo = "{repo}"
+version_cmd = "agent --version"
+
+[packages.rmuxai.builds.host]
+cmd = "true"
+outputs = [{{ src = "bin/agent", dst = "agent", mode = "0755" }}]
+
+[endpoints.hub]
+transport = "local"
+target = "host"
+bin_dir = "~/.local/bin"
+
+[endpoints.hub.packages.rmuxai]
+strategy = "push"
+
+[endpoints.hub.packages.rmuxai.post_install]
+restart_cmd = "agent bus restart"
+health_cmd = "agent --version"
+"#,
+        repo = dir.path().display(),
+    ))
+    .unwrap();
+    validate_config(&cfg).unwrap();
+
+    let r = MockRunner::with(|_, cmd, _| {
+        if cmd == "agent --version" {
+            return Some(out(0, &format!("agent 0.2.0 {SHORT}-dirty\n"), ""));
+        }
+        None
+    });
+    r.put_file("hub", "~/.local/bin/agent", &sha);
+
+    // When hashes already match remote and the binary on disk itself is dirty,
+    // restart cannot cure it: deploy MUST fail loudly instead of reporting Deployed.
+    let rep = engine::deploy(
+        &cfg,
+        &r,
+        &DeployOptions {
+            apply: true,
+            skip_build: true,
+            ..DeployOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(entry(&rep, "hub", "rmuxai").outcome, DeployOutcome::Failed);
+    assert!(
+        entry(&rep, "hub", "rmuxai")
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("rebuild from a clean tree")),
+        "unexpected error: {:?}",
+        entry(&rep, "hub", "rmuxai").error
+    );
+}
+
+#[test]
+fn post_install_version_checks_use_version_cmd_not_health_cmd() {
+    let cfg: DeployConfig = toml::from_str(
+        r#"
+[defaults]
+bus_ssh_json = "/nonexistent/ssh.json"
+
+[packages.agy]
+version_cmd = "agy --version"
+min_version = "1.6.3"
+
+[packages.stage]
+repo = "/tmp/stage-repo"
+version_cmd = "g3d-stage --installed"
+
+[endpoints.hub]
+transport = "local"
+
+[endpoints.hub.packages.agy]
+strategy = "command"
+run_on = "endpoint"
+cmd = "agy update"
+
+[endpoints.hub.packages.agy.post_install]
+health_cmd = "echo ok"
+
+[endpoints.hub.packages.stage]
+strategy = "command"
+run_on = "endpoint"
+cmd = "cargo glyph install"
+
+[endpoints.hub.packages.stage.post_install]
+health_cmd = "echo 0 dirty files"
+"#,
+    )
+    .unwrap();
+    validate_config(&cfg).unwrap();
+
+    let r = MockRunner::with(|_, cmd, state| {
+        if cmd == "agy --version" {
+            let v = if state.contains_key("agy") {
+                "1.6.3\n"
+            } else {
+                "1.6.2\n"
+            };
+            return Some(out(0, v, ""));
+        }
+        if cmd == "agy update" {
+            state.insert("agy".into(), "1".into());
+            return Some(out(0, "updated\n", ""));
+        }
+        if cmd == "echo ok" {
+            return Some(out(0, "ok\n", ""));
+        }
+        if cmd == "g3d-stage --installed" {
+            let v = if state.contains_key("stage") {
+                format!("v0.1.0-10-g{SHORT} main 2026-12-23\n")
+            } else {
+                "v0.1.0-0-gdeadbee main 2026-12-20\n".to_string()
+            };
+            return Some(out(0, &v, ""));
+        }
+        if cmd == "cargo glyph install" {
+            state.insert("stage".into(), "1".into());
+            return Some(out(0, "installed\n", ""));
+        }
+        if cmd == "echo 0 dirty files" {
+            return Some(out(0, "0 dirty files\n", ""));
+        }
+        None
+    });
+
+    let rep = engine::deploy(
+        &cfg,
+        &r,
+        &DeployOptions {
+            apply: true,
+            ..DeployOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(entry(&rep, "hub", "agy").outcome, DeployOutcome::Deployed);
+    assert_eq!(
+        entry(&rep, "hub", "agy").version_after.as_deref(),
+        Some("ok")
+    );
+    assert_eq!(entry(&rep, "hub", "stage").outcome, DeployOutcome::Deployed);
+    assert_eq!(
+        entry(&rep, "hub", "stage").version_after.as_deref(),
+        Some("0 dirty files")
+    );
+}
