@@ -122,14 +122,19 @@ pub fn inspect_text(r: &InspectResult) -> String {
 /// Formats an [`OutlineResult`] as a compact, indented symbol skeleton.
 pub fn outline_text(r: &OutlineResult) -> String {
     let mut o = String::new();
+    let count_label = if r.truncated {
+        format!("{} of {} files", r.files.len(), r.total_files)
+    } else {
+        format!(
+            "{} file{}",
+            r.files.len(),
+            if r.files.len() == 1 { "" } else { "s" }
+        )
+    };
     let _ = writeln!(
         o,
-        "{}  ({} file{}, {} ms via {})",
-        r.handle,
-        r.files.len(),
-        if r.files.len() == 1 { "" } else { "s" },
-        r.ms,
-        r.backend
+        "{}  ({}, {} ms via {})",
+        r.handle, count_label, r.ms, r.backend
     );
     for f in &r.files {
         let _ = writeln!(o, "\n{}  ({} lines)", f.path, f.lines);
@@ -138,6 +143,15 @@ pub fn outline_text(r: &OutlineResult) -> String {
         } else {
             write_outline_items(&mut o, &f.items, 1);
         }
+    }
+    if r.truncated {
+        let _ = writeln!(
+            o,
+            "\n... truncated: showing {} of {} Rust files (narrow the path or pass --max-files {}).",
+            r.files.len(),
+            r.total_files,
+            r.total_files
+        );
     }
     o
 }
@@ -242,13 +256,22 @@ pub fn refs_text(r: &RefsResult) -> String {
 /// Formats a [`DiagResult`].
 pub fn diag_text(r: &DiagResult) -> String {
     let mut o = String::new();
+    let lsp_only = r.backend != "cargo";
+    let mode_tag = if lsp_only { ", LSP-only" } else { "" };
     let _ = writeln!(
         o,
-        "{}  ({} errors, {} warnings, {} ms via {})",
+        "{}  ({} errors, {} warnings, {} ms via {}{mode_tag})",
         r.handle, r.errors, r.warnings, r.ms, r.backend
     );
     if r.diagnostics.is_empty() {
-        let _ = writeln!(o, "  clean: no diagnostics.");
+        if lsp_only {
+            let _ = writeln!(
+                o,
+                "  clean: no LSP diagnostics (run without --lsp for full cargo check)."
+            );
+        } else {
+            let _ = writeln!(o, "  clean: no diagnostics.");
+        }
         return o;
     }
     for d in &r.diagnostics {

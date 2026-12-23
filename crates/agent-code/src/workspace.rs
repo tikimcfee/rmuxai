@@ -166,13 +166,24 @@ pub fn parse_target(raw: &str, cwd: &Path, root: &Path, prefer_root: bool) -> Re
         bail!("empty target");
     }
 
-    // Handle URI forms: sym://proj/rel#sym, sym://proj/rel:L42, slice://proj/rel:L10-L20
-    if let Some(rest) = trimmed
-        .strip_prefix("sym://")
-        .or_else(|| trimmed.strip_prefix("slice://"))
-        && let Some((_, after_proj)) = rest.split_once('/')
-    {
-        return parse_target(after_proj, cwd, root, prefer_root);
+    // Handle URI forms: sym:// and slice:// always carry workspace-root-relative
+    // paths (prefer_root = true); outline:// and diag:// fail clearly instead of
+    // searching workspace symbols.
+    if let Some(handle) = crate::handles::parse_handle(trimmed) {
+        return match handle {
+            crate::handles::Handle::Sym { target, .. }
+            | crate::handles::Handle::Slice { target, .. } => {
+                parse_target(&target, cwd, root, true)
+            }
+            crate::handles::Handle::Outline { .. } => {
+                bail!(
+                    "outline:// handle {trimmed:?} is for `agent code outline`, not symbol lookup"
+                )
+            }
+            crate::handles::Handle::Diag { .. } => {
+                bail!("diag:// handle {trimmed:?} is for `agent code diag`, not symbol lookup")
+            }
+        };
     }
 
     // `file#symbol` form

@@ -261,17 +261,79 @@ impl LspClient {
         Ok(())
     }
 
+    /// Queries `rust-analyzer/analyzerStatus` to distinguish an already-loaded
+    /// workspace (`Loaded`), a cold/busy server (`Loading` — including timeouts
+    /// or transient cancellations while switching workspaces), and a server
+    /// that does not implement the extension (`Unsupported` on `-32601`).
+    fn probe_analyzer_status(&self, timeout: Duration) -> AnalyzerProbe {
+        match self.request("rust-analyzer/analyzerStatus", json!({}), timeout) {
+            Ok(v) => match v.as_str() {
+                Some(s) if analyzer_status_is_loaded(s) => AnalyzerProbe::Loaded,
+                Some(_) => AnalyzerProbe::Loading,
+                None => AnalyzerProbe::Unsupported,
+            },
+            Err(e) if is_method_not_found(&e) => AnalyzerProbe::Unsupported,
+            Err(_) => AnalyzerProbe::Loading,
+        }
+    }
+
     /// Event-driven readiness wait.
     pub fn wait_ready(&self, max_wait: Duration) -> Result<()> {
         let deadline = Instant::now() + max_wait;
         let (lock, cv) = &*self.state;
-        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        // On `lspmux`, distinguish an already-warm `rust-analyzer` from a cold
+        // instance still loading Cargo metadata by probing `analyzerStatus` once.
+        let mut cold_lspmux = false;
+        let mut probe_supported = false;
+        if self.backend == BackendKind::Lspmux {
+            {
+                let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if st.closed {
+                    bail!("LSP server exited during initialization");
+                }
+                if is_settled(&st) {
+                    return Ok(());
+                }
+            }
+            let probe_timeout = Duration::from_secs(2).min(max_wait);
+            match self.probe_analyzer_status(probe_timeout) {
+                AnalyzerProbe::Loaded => {
+                    probe_supported = true;
+                    let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.closed {
+                        bail!("LSP server exited during initialization");
+                    }
+                    if is_settled(&st)
+                        || (st.quiescent != Some(false) && st.active_progress.is_empty())
+                    {
+                        return Ok(());
+                    }
+                }
+                AnalyzerProbe::Loading => {
+                    probe_supported = true;
+                    let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if st.closed {
+                        bail!("LSP server exited during initialization");
+                    }
+                    if is_settled(&st) {
+                        return Ok(());
+                    }
+                    if has_rust_manifest(&self.root) {
+                        cold_lspmux = true;
+                    }
+                }
+                AnalyzerProbe::Unsupported => {}
+            }
+        }
 
         let initial_window = match self.backend {
             BackendKind::Direct => max_wait,
+            BackendKind::Lspmux if cold_lspmux => max_wait,
             BackendKind::Lspmux => Duration::from_millis(25),
         };
         let initial_deadline = Instant::now() + initial_window;
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
 
         loop {
             if st.closed {
@@ -285,13 +347,16 @@ impl LspClient {
                 return Ok(());
             }
             if self.backend == BackendKind::Lspmux
+                && !cold_lspmux
                 && !st.seen_busy
                 && st.quiescent.is_none()
                 && now >= initial_deadline
             {
                 return Ok(());
             }
-            let target = if self.backend == BackendKind::Lspmux && !st.seen_busy {
+            let target = if cold_lspmux && st.quiescent.is_none() && st.active_progress.is_empty() {
+                (now + Duration::from_millis(250)).min(deadline)
+            } else if self.backend == BackendKind::Lspmux && !cold_lspmux && !st.seen_busy {
                 initial_deadline.min(deadline)
             } else {
                 deadline
@@ -299,6 +364,33 @@ impl LspClient {
             let rem = target.saturating_duration_since(now);
             let (guard, _) = cv.wait_timeout(st, rem).unwrap_or_else(|e| e.into_inner());
             st = guard;
+
+            // If we attached to a cold `lspmux` mid-warmup without seeing `$/progress`,
+            // periodically re-check `analyzerStatus` until workspaces are loaded.
+            if cold_lspmux
+                && probe_supported
+                && !st.closed
+                && !is_settled(&st)
+                && st.quiescent.is_none()
+                && st.active_progress.is_empty()
+            {
+                let rem_total = deadline.saturating_duration_since(Instant::now());
+                if rem_total.is_zero() {
+                    return Ok(());
+                }
+                drop(st);
+                let probe = self.probe_analyzer_status(Duration::from_millis(500).min(rem_total));
+                st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if st.closed {
+                    bail!("LSP server exited during initialization");
+                }
+                if probe == AnalyzerProbe::Loaded
+                    && st.quiescent != Some(false)
+                    && st.active_progress.is_empty()
+                {
+                    return Ok(());
+                }
+            }
         }
     }
 
@@ -588,8 +680,8 @@ impl LspClient {
     }
 
     /// Retries cleanly on `rust-analyzer`'s transient `ContentModified` (-32801)
-    /// response while re-indexing settles, waiting on the `Condvar` until
-    /// settled or the bounded backoff deadline expires.
+    /// and `ServerCancelled` (-32802) responses while re-indexing settles, waiting
+    /// on the `Condvar` until settled or the bounded backoff deadline expires.
     fn request_retry(&self, method: &str, params: Value) -> Result<Value> {
         let deadline = Instant::now() + self.timeout;
         for attempt in 0..5 {
@@ -599,14 +691,16 @@ impl LspClient {
             }
             match self.request(method, params.clone(), rem) {
                 Ok(v) => return Ok(v),
-                Err(e) if is_content_modified(&e) && attempt < 4 => {
+                Err(e) if is_transient_lsp_retryable(&e) && attempt < 4 => {
                     let wait = Duration::from_millis(50 << attempt).min(rem);
                     let wait_deadline = Instant::now() + wait;
                     let (lock, cv) = &*self.state;
                     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    // Reset quiescent flag so we wait for the next settle signal
-                    // or bounded backoff deadline rather than waking on `quiescent: false`.
+                    // Reset both `quiescent` and `seen_busy` so `is_settled` cannot
+                    // immediately return true from prior progress; wait until a fresh
+                    // settle signal arrives or the bounded backoff deadline expires.
                     st.quiescent = None;
+                    st.seen_busy = false;
                     while !st.closed && !is_settled(&st) {
                         let now = Instant::now();
                         if now >= wait_deadline {
@@ -737,9 +831,29 @@ fn is_settled(st: &SharedState) -> bool {
     st.seen_busy && st.quiescent.is_none() && st.active_progress.is_empty()
 }
 
-fn is_content_modified(e: &anyhow::Error) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnalyzerProbe {
+    Loaded,
+    Loading,
+    Unsupported,
+}
+
+fn analyzer_status_is_loaded(status: &str) -> bool {
+    status.contains("Loaded ") && !status.contains("No workspaces") && !status.contains("Loaded 0 ")
+}
+
+fn has_rust_manifest(root: &Path) -> bool {
+    root.join("Cargo.toml").is_file() || root.join("rust-project.json").is_file()
+}
+
+fn is_transient_lsp_retryable(e: &anyhow::Error) -> bool {
     let s = format!("{e:#}");
-    s.contains("-32801") || s.contains("content modified")
+    let lower = s.to_ascii_lowercase();
+    s.contains("-32801")
+        || s.contains("-32802")
+        || lower.contains("content modified")
+        || lower.contains("server cancelled")
+        || lower.contains("request cancelled")
 }
 
 fn is_method_not_found(e: &anyhow::Error) -> bool {
@@ -1252,5 +1366,38 @@ mod tests {
             "Drop deadlocked or took too long: {:?}",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn analyzer_status_loaded_distinguishes_cold_and_warm() {
+        assert!(!analyzer_status_is_loaded(
+            "No workspaces\n\nAnalysis:\nVersion:\n1.98.1"
+        ));
+        assert!(!analyzer_status_is_loaded(
+            "Workspaces:\nLoaded 0 packages across 0 workspaces."
+        ));
+        assert!(analyzer_status_is_loaded(
+            "Workspaces:\nLoaded 407 packages across 1 workspace."
+        ));
+        assert!(analyzer_status_is_loaded(
+            "Workspaces:\nLoaded 1 package across 1 workspace."
+        ));
+    }
+
+    #[test]
+    fn transient_lsp_retry_classifies_32801_and_32802_only() {
+        assert!(is_transient_lsp_retryable(&anyhow!(
+            "LSP error -32801: content modified"
+        )));
+        assert!(is_transient_lsp_retryable(&anyhow!(
+            "LSP error -32802: server cancelled"
+        )));
+        assert!(is_transient_lsp_retryable(&anyhow!("Request cancelled")));
+        assert!(!is_transient_lsp_retryable(&anyhow!(
+            "LSP error -32601: Method not found"
+        )));
+        assert!(!is_transient_lsp_retryable(&anyhow!(
+            "LSP error -32603: internal error"
+        )));
     }
 }

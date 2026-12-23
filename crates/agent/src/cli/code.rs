@@ -310,11 +310,14 @@ const DIAG_DOC: Doc = Doc {
     use_line: "diag [path]",
     short: "Structured, deduplicated compiler errors and warnings",
     long: r#"Diag returns compact, deduplicated compiler errors and warnings with exact
-path:line:col locations, codes, labels, and help suggestions.
+path:line:col locations, codes, labels, and help suggestions. Exits 1 when
+errors are found and 0 otherwise.
 
 By default it runs `cargo check --message-format=json` scoped to `-p` or the
-nearest Cargo package for `path`. Pass `--lsp` on a single file for instant
-diagnostics from the warm rust-analyzer instance."#,
+nearest Cargo package for `path` (passing a file path filters output to that
+file; use `-p` for the whole package). Pass `--lsp` on a single file for fast
+rust-analyzer diagnostics (note: LSP-only checks miss some rustc errors; run
+without `--lsp` for the full compiler verdict)."#,
     example: r#"  agent code diag -p agent-code
   agent code diag crates/agent-code/src/lsp.rs --lsp
   agent code diag --errors-only --json"#,
@@ -364,10 +367,17 @@ fn run_diag(ctx: &Ctx, args: &DiagArgs) -> anyhow::Result<()> {
         args.lsp,
     )?;
     if args.json {
-        ctx.print_json(&res)
+        ctx.print_json(&res)?;
     } else {
-        ctx.write_out(&format::diag_text(&res))
+        ctx.write_out(&format::diag_text(&res))?;
     }
+    if res.errors > 0 {
+        return Err(anyhow::Error::new(crate::cli::exit::ExitError::silent(
+            1,
+            anyhow::anyhow!("{} compiler error(s)", res.errors),
+        )));
+    }
+    Ok(())
 }
 
 // `agent code mcp`
@@ -410,4 +420,45 @@ fn run_mcp(_ctx: &Ctx, args: &McpArgs) -> anyhow::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     mcp::serve_stdio(stdin.lock(), stdout.lock(), root, mode, timeout)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::exit;
+
+    #[test]
+    fn diag_exits_1_silently_when_compiler_errors_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"broken_diag_cli\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn bad() -> i32 { \"nope\" }\n",
+        )
+        .unwrap();
+
+        let (ctx, out, _err) = Ctx::for_test();
+        let args = DiagArgs {
+            root: dir.path().to_string_lossy().into_owned(),
+            package: String::new(),
+            all_targets: false,
+            errors_only: false,
+            lsp: false,
+            direct: false,
+            timeout: 30,
+            json: true,
+            args: Vec::new(),
+        };
+        let err = run_diag(&ctx, &args).expect_err("expected exit 1 on compiler errors");
+        assert_eq!(exit::exit_code(&err), 1);
+        assert!(exit::is_silent(&err));
+        let printed = out.contents();
+        let parsed: serde_json::Value = serde_json::from_str(&printed).expect("valid JSON stdout");
+        assert!(parsed["errors"].as_u64().unwrap_or(0) >= 1, "{printed}");
+    }
 }

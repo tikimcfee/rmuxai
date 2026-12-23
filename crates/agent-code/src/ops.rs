@@ -165,6 +165,8 @@ pub struct OutlineResult {
     pub project: String,
     pub backend: String,
     pub files: Vec<FileOutline>,
+    pub total_files: usize,
+    pub truncated: bool,
     pub ms: u64,
 }
 
@@ -451,14 +453,29 @@ pub fn outline(
     let t0 = Instant::now();
     let prefer_root = opts.root.is_some();
     let probe_root = resolve_workspace_root(opts, None)?;
-    let target_path = if path_raw.trim().is_empty() || path_raw == "." {
-        if prefer_root {
+    let (normalized_path, from_handle): (String, bool) = match handles::parse_handle(path_raw) {
+        Some(handles::Handle::Outline { rel, .. }) => (rel, true),
+        Some(handles::Handle::Sym { target, .. } | handles::Handle::Slice { target, .. }) => {
+            (handles::target_file_part(&target).to_string(), true)
+        }
+        Some(handles::Handle::Diag { .. }) => {
+            bail!("diag:// handle {path_raw:?} is for `agent code diag`, not `outline`")
+        }
+        None => (path_raw.to_string(), false),
+    };
+    let target_path = if normalized_path.trim().is_empty() || normalized_path == "." {
+        if prefer_root || from_handle {
             probe_root.clone()
         } else {
             opts.cwd.clone()
         }
     } else {
-        resolve_existing_path(path_raw, &opts.cwd, &probe_root, prefer_root)?
+        resolve_existing_path(
+            &normalized_path,
+            &opts.cwd,
+            &probe_root,
+            prefer_root || from_handle,
+        )?
     };
     let root = resolve_workspace_root(opts, Some(&target_path))?;
     let project = handles::project_name(&root);
@@ -493,6 +510,8 @@ pub fn outline(
                 lines,
                 items,
             }],
+            total_files: 1,
+            truncated: false,
             ms: t0.elapsed().as_millis() as u64,
         });
     }
@@ -501,6 +520,8 @@ pub fn outline(
     collect_rust_files(&target_path, &mut rs_files);
     rs_files.sort();
     let cap = if max_files == 0 { 40 } else { max_files };
+    let total_files = rs_files.len();
+    let truncated = total_files > cap;
     rs_files.truncate(cap);
 
     let mut files = Vec::with_capacity(rs_files.len());
@@ -527,6 +548,8 @@ pub fn outline(
         project,
         backend: backend.into(),
         files,
+        total_files,
+        truncated,
         ms: t0.elapsed().as_millis() as u64,
     })
 }
@@ -787,22 +810,59 @@ pub fn diag(
     let t0 = Instant::now();
     let prefer_root = opts.root.is_some();
     let probe_root = resolve_workspace_root(opts, None)?;
+    let mut effective_pkg: Option<String> = package.filter(|s| !s.is_empty()).map(String::from);
     let target_path = match path_raw.filter(|s| !s.is_empty()) {
-        Some(raw) => Some(resolve_existing_path(
-            raw,
-            &opts.cwd,
-            &probe_root,
-            prefer_root,
-        )?),
+        Some(raw) => match handles::parse_handle(raw) {
+            Some(handles::Handle::Diag { scope, .. }) => {
+                if scope.is_empty() {
+                    None
+                } else {
+                    // Handles always carry workspace-root-relative paths; only
+                    // check `probe_root` so a same-named dir in `cwd` never shadows
+                    // a Cargo package name like `diag://proj/agent-code`.
+                    let candidate = probe_root.join(&scope);
+                    if candidate.exists() {
+                        Some(std::fs::canonicalize(&candidate).unwrap_or(candidate))
+                    } else if scope.contains('/') {
+                        bail!("path {scope:?} not found under {}", probe_root.display());
+                    } else if prefer_lsp_file {
+                        bail!(
+                            "diag:// scope {scope:?} is a package, not a file (omit --lsp to check Cargo package)"
+                        );
+                    } else if let Some(pkg) = &effective_pkg {
+                        bail!("conflicting package scopes: -p {pkg:?} and diag:// scope {scope:?}");
+                    } else {
+                        effective_pkg = Some(scope);
+                        None
+                    }
+                }
+            }
+            Some(handles::Handle::Outline { rel, .. }) => {
+                if rel.is_empty() {
+                    None
+                } else {
+                    Some(resolve_existing_path(&rel, &opts.cwd, &probe_root, true)?)
+                }
+            }
+            Some(handles::Handle::Sym { target, .. } | handles::Handle::Slice { target, .. }) => {
+                let file = handles::target_file_part(&target);
+                Some(resolve_existing_path(file, &opts.cwd, &probe_root, true)?)
+            }
+            None => Some(resolve_existing_path(
+                raw,
+                &opts.cwd,
+                &probe_root,
+                prefer_root,
+            )?),
+        },
         None => None,
     };
     let root = resolve_workspace_root(opts, target_path.as_deref())?;
     let project = handles::project_name(&root);
 
     let filter_rel = target_path.as_ref().map(|p| rel_path(&root, p));
-    let scope = package
-        .filter(|s| !s.is_empty())
-        .map(String::from)
+    let scope = effective_pkg
+        .clone()
         .or_else(|| filter_rel.clone())
         .unwrap_or_default();
     let handle = handles::diag_handle(&project, &scope);
@@ -839,8 +899,8 @@ pub fn diag(
         });
     }
 
-    let inferred_pkg = if package.is_some_and(|s| !s.is_empty()) {
-        package.map(String::from)
+    let inferred_pkg = if effective_pkg.is_some() {
+        effective_pkg
     } else {
         target_path
             .as_deref()
@@ -886,16 +946,17 @@ fn resolve_symbol_lsp(
             Ok(enrich_from_doc_symbols(path, *line, chosen_col, &syms))
         }
         Target::FileRange {
-            path, start_line, ..
+            path,
+            start_line,
+            end_line,
         } => {
             let syms = client.document_symbols(path).unwrap_or_default();
-            let chosen_col = pick_col_on_line(path, *start_line, &syms);
-            Ok(enrich_from_doc_symbols(
-                path,
-                *start_line,
-                chosen_col,
-                &syms,
-            ))
+            if let Some(found) = first_doc_symbol_in_range(&syms, *start_line, *end_line) {
+                return Ok(resolved_from_doc_symbol(path, found));
+            }
+            let code_line = first_code_line_in_range(path, *start_line, *end_line);
+            let chosen_col = pick_col_on_line(path, code_line, &syms);
+            Ok(enrich_from_doc_symbols(path, code_line, chosen_col, &syms))
         }
         Target::FileSymbol { path, symbol } => {
             let syms = client.document_symbols(path).unwrap_or_default();
@@ -1319,11 +1380,32 @@ fn to_candidates(root: &Path, project: &str, rest: Vec<WorkspaceSymbol>) -> Vec<
 }
 
 fn resolve_symbol_ast_only(root: &Path, target: &Target) -> Result<ResolvedSymbol> {
-    let (path, line, col) = match target {
-        Target::FileLine { path, line, col } => (path, *line, *col),
+    let (path, line, col, cached_items) = match target {
+        Target::FileLine { path, line, col } => (path, *line, *col, None),
         Target::FileRange {
-            path, start_line, ..
-        } => (path, *start_line, None),
+            path,
+            start_line,
+            end_line,
+        } => {
+            let items = ast::outline_file(path)?;
+            if let Some(found) = first_outline_item_in_range(&items, *start_line, *end_line) {
+                return Ok(ResolvedSymbol {
+                    path: path.clone(),
+                    sel_line: found.sel_line,
+                    sel_col: found.sel_col,
+                    start_line: found.start_line,
+                    end_line: found.end_line,
+                    name: found.name.clone(),
+                    kind: found.kind.clone(),
+                    signature: found.signature.clone(),
+                    members: found.children.clone(),
+                    others: Vec::new(),
+                });
+            }
+            let code_line = first_code_line_in_range(path, *start_line, *end_line);
+            let chosen_col = pick_col_on_line(path, code_line, &[]);
+            (path, code_line, Some(chosen_col), Some(items))
+        }
         Target::FileSymbol { path, symbol } => {
             let items = ast::outline_file(path)?;
             let found = ast::find_symbol_in_outline(&items, symbol)
@@ -1348,7 +1430,10 @@ fn resolve_symbol_ast_only(root: &Path, target: &Target) -> Result<ResolvedSymbo
             )
         }
     };
-    let items = ast::outline_file(path)?;
+    let items = match cached_items {
+        Some(v) => v,
+        None => ast::outline_file(path)?,
+    };
     if let Some(found) = deepest_enclosing_outline(&items, line)
         && found.sel_line == line
     {
@@ -1550,6 +1635,100 @@ fn read_signature_at(path: &Path, sel_line: u32, end_line: u32) -> String {
     extract_sig_from_lines(&lines, sel_line, end_line)
 }
 
+fn first_doc_symbol_in_range(
+    syms: &[DocSymbol],
+    start_line: u32,
+    end_line: u32,
+) -> Option<&DocSymbol> {
+    let mut best: Option<&DocSymbol> = None;
+    for s in syms {
+        if s.sel_line >= start_line && s.sel_line <= end_line {
+            if best.is_none_or(|b| s.sel_line < b.sel_line) {
+                best = Some(s);
+            }
+        } else if s.start_line <= end_line
+            && s.end_line >= start_line
+            && let Some(child) = first_doc_symbol_in_range(&s.children, start_line, end_line)
+            && best.is_none_or(|b| child.sel_line < b.sel_line)
+        {
+            best = Some(child);
+        }
+    }
+    best
+}
+
+fn first_outline_item_in_range(
+    items: &[OutlineItem],
+    start_line: u32,
+    end_line: u32,
+) -> Option<&OutlineItem> {
+    let mut best: Option<&OutlineItem> = None;
+    for it in items {
+        if it.sel_line >= start_line && it.sel_line <= end_line {
+            if best.is_none_or(|b| it.sel_line < b.sel_line) {
+                best = Some(it);
+            }
+        } else if it.start_line <= end_line
+            && it.end_line >= start_line
+            && let Some(child) = first_outline_item_in_range(&it.children, start_line, end_line)
+            && best.is_none_or(|b| child.sel_line < b.sel_line)
+        {
+            best = Some(child);
+        }
+    }
+    best
+}
+
+fn first_code_line_in_range(path: &Path, start_line: u32, end_line: u32) -> u32 {
+    let Ok(src) = std::fs::read_to_string(path) else {
+        return start_line;
+    };
+    let lines: Vec<&str> = src.lines().collect();
+    for ln in start_line..=end_line {
+        let Some(l) = lines.get(ln.saturating_sub(1) as usize) else {
+            break;
+        };
+        let t = l.trim();
+        if t.is_empty()
+            || t.starts_with("//")
+            || t.starts_with("/*")
+            || t.starts_with('*')
+            || t.starts_with("#[")
+            || t.starts_with("#![")
+        {
+            continue;
+        }
+        return ln;
+    }
+    start_line
+}
+
+fn strip_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_str = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        if in_str {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_str = false;
+            }
+            i += 1;
+        } else if bytes[i] == b'"' {
+            in_str = true;
+            i += 1;
+        } else if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            return &line[..i];
+        } else {
+            i += 1;
+        }
+    }
+    line
+}
+
 fn pick_col_on_line(path: &Path, line: u32, syms: &[DocSymbol]) -> u32 {
     if let Some(s) = deepest_doc_symbol_at_line(syms, line)
         && s.sel_line == line
@@ -1562,12 +1741,22 @@ fn pick_col_on_line(path: &Path, line: u32, syms: &[DocSymbol]) -> u32 {
     let Some(l) = src.lines().nth(line.saturating_sub(1) as usize) else {
         return 1;
     };
+    let trimmed = l.trim();
+    if trimmed.starts_with("//")
+        || trimmed.starts_with("/*")
+        || trimmed.starts_with('*')
+        || trimmed.starts_with("#[")
+        || trimmed.starts_with("#![")
+    {
+        return 1;
+    }
+    let code_only = strip_line_comment(l);
     const KEYWORDS: &[&str] = &[
         "pub", "crate", "super", "self", "fn", "async", "unsafe", "const", "static", "struct",
         "enum", "trait", "impl", "mod", "type", "use", "let", "mut", "ref", "return", "match",
         "if", "else", "for", "while", "loop", "in", "where", "as", "extern", "dyn", "move",
     ];
-    let chars: Vec<char> = l.chars().collect();
+    let chars: Vec<char> = code_only.chars().collect();
     let mut i = 0;
     while i < chars.len() {
         if chars[i].is_alphabetic() || chars[i] == '_' {

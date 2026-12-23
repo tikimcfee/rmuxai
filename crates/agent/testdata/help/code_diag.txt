@@ -1,9 +1,12 @@
 Diag returns compact, deduplicated compiler errors and warnings with exact
-path:line:col locations, codes, labels, and help suggestions.
+path:line:col locations, codes, labels, and help suggestions. Exits 1 when
+errors are found and 0 otherwise.
 
 By default it runs `cargo check --message-format=json` scoped to `-p` or the
-nearest Cargo package for `path`. Pass `--lsp` on a single file for instant
-diagnostics from the warm rust-analyzer instance.
+nearest Cargo package for `path` (passing a file path filters output to that
+file; use `-p` for the whole package). Pass `--lsp` on a single file for fast
+rust-analyzer diagnostics (note: LSP-only checks miss some rustc errors; run
+without `--lsp` for the full compiler verdict).
 
 Usage:
   agent code diag [path] [flags]
