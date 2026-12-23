@@ -1412,6 +1412,7 @@ impl Client {
                 state_events: None,
                 suspended: None,
                 last_created_at: None,
+                pace_hz: None,
             }),
         ) {
             Ok(s) => s,
@@ -1474,7 +1475,8 @@ impl Client {
             } else {
                 g3d_wire::frame::DEFAULT_MAX_FRAME
             };
-            let chunk_max = (1usize << 20).min((max_frame.saturating_sub(1024) / 6).max(4));
+            let chunk_max =
+                g3d_wire::paste::chunk_budget(max_frame, g3d_wire::paste::PASTE_CHUNK_MAX);
             let has_stream = c.welcome.features.iter().any(|f| f == "paste_stream");
 
             if !has_stream || clean.len() <= chunk_max {
@@ -1490,16 +1492,10 @@ impl Client {
                 return Ok(());
             }
 
-            let mut rest = clean.as_str();
+            let mut chunks = g3d_wire::paste::chunk_iter(&clean, chunk_max);
             let mut first = true;
-            while !rest.is_empty() {
-                let mut cut = rest.floor_char_boundary(rest.len().min(chunk_max));
-                if cut == 0 {
-                    cut = rest.chars().next().map_or(rest.len(), char::len_utf8);
-                }
-                let piece = &rest[..cut];
-                rest = &rest[cut..];
-                let more = !rest.is_empty();
+            while let Some(piece) = chunks.next() {
+                let more = chunks.has_more();
                 let allow_unsafe = first.then_some(true);
                 first = false;
                 request_raw(

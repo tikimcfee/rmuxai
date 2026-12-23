@@ -81,6 +81,7 @@ fn await_screen(
             state_events: None,
             suspended: None,
             last_created_at: None,
+            pace_hz: None,
         }))
         .unwrap_or_else(|e| panic!("subscribing to {session} for {desc}: {e:#}"));
     let _ = conn.take_backlog();

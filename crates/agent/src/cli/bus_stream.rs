@@ -3003,6 +3003,7 @@ mod tests {
                 state_events: None,
                 suspended: None,
                 last_created_at: None,
+                pace_hz: None,
             }))
             .expect("g3d Op::Subscribe");
 

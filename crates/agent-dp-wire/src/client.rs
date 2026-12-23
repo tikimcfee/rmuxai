@@ -275,8 +275,8 @@ impl DataSockClient {
         write_all_deadline(&stream, &line, deadline)?;
 
         let reply_bytes = read_line_exact_deadline(&stream, MAX_PREAMBLE_LINE, deadline)?;
-        let reply: DpChannelOpenReply = serde_json::from_slice(&reply_bytes)
-            .map_err(|e| DataSockError::Json(e.to_string()))?;
+        let reply: DpChannelOpenReply =
+            serde_json::from_slice(&reply_bytes).map_err(|e| DataSockError::Json(e.to_string()))?;
         if !reply.ok {
             return Err(DataSockError::Rejected {
                 code: reply.code,
@@ -333,8 +333,8 @@ impl DataSockClient {
 
         let (reply_bytes, mut fds) =
             read_line_with_fds_deadline(&stream, MAX_PREAMBLE_LINE, 2, Some(deadline))?;
-        let reply: DpChannelOpenReply = serde_json::from_slice(&reply_bytes)
-            .map_err(|e| DataSockError::Json(e.to_string()))?;
+        let reply: DpChannelOpenReply =
+            serde_json::from_slice(&reply_bytes).map_err(|e| DataSockError::Json(e.to_string()))?;
         if !reply.ok {
             return Err(DataSockError::Rejected {
                 code: reply.code,
@@ -436,8 +436,8 @@ impl DataSockListener {
         else {
             return Ok(None);
         };
-        let ack: DpChannelOpenReply = serde_json::from_slice(&ack_bytes)
-            .map_err(|e| DataSockError::Json(e.to_string()))?;
+        let ack: DpChannelOpenReply =
+            serde_json::from_slice(&ack_bytes).map_err(|e| DataSockError::Json(e.to_string()))?;
         if !ack.ok {
             return Err(DataSockError::Rejected {
                 code: ack.code,
@@ -676,7 +676,10 @@ impl StreamSockClient {
     }
 
     /// Opens a `watch_links` NDJSON feed over `<bus_dir>/stream.sock`.
-    pub fn watch_links(socket_path: &Path, timeout: Duration) -> Result<UnixStream, StreamSockError> {
+    pub fn watch_links(
+        socket_path: &Path,
+        timeout: Duration,
+    ) -> Result<UnixStream, StreamSockError> {
         let deadline = Instant::now() + timeout;
         let stream = connect_verified_socket(socket_path).map_err(map_connect_err_stream)?;
         let line = encode_json_line(&StreamSockReq::WatchLinks).map_err(map_connect_err_stream)?;
@@ -770,7 +773,13 @@ mod tests {
                 read_line_exact_deadline(&s1, 4096, Instant::now() + Duration::from_secs(2))
                     .unwrap();
             let req1: DataSockReq = serde_json::from_slice(&line1).unwrap();
-            assert!(matches!(req1, DataSockReq::Open { paired_control: false, .. }));
+            assert!(matches!(
+                req1,
+                DataSockReq::Open {
+                    paired_control: false,
+                    ..
+                }
+            ));
             let mut resp1 = serde_json::to_vec(&DpChannelOpenReply::ok(
                 2,
                 0,
@@ -789,7 +798,13 @@ mod tests {
                 read_line_exact_deadline(&s2, 4096, Instant::now() + Duration::from_secs(2))
                     .unwrap();
             let req2: DataSockReq = serde_json::from_slice(&line2).unwrap();
-            assert!(matches!(req2, DataSockReq::Open { paired_control: true, .. }));
+            assert!(matches!(
+                req2,
+                DataSockReq::Open {
+                    paired_control: true,
+                    ..
+                }
+            ));
             let (mut ctrl_srv, ctrl_cli) = UnixStream::pair().unwrap();
             let (mut data_srv, data_cli) = UnixStream::pair().unwrap();
             let mut resp2 = serde_json::to_vec(&DpChannelOpenReply::ok(
@@ -848,9 +863,8 @@ mod tests {
 
         let server = thread::spawn(move || {
             let (mut s, _) = listener_srv.accept().unwrap();
-            let line =
-                read_line_exact_deadline(&s, 4096, Instant::now() + Duration::from_secs(2))
-                    .unwrap();
+            let line = read_line_exact_deadline(&s, 4096, Instant::now() + Duration::from_secs(2))
+                .unwrap();
             let req: DataSockReq = serde_json::from_slice(&line).unwrap();
             assert!(matches!(req, DataSockReq::Listen { .. }));
             s.write_all(b"{\"ok\":true}\n").unwrap();
@@ -896,11 +910,7 @@ mod tests {
 
         // Triggering stop_fd must wake accept_or_stop immediately with Ok(None).
         stop.signal();
-        assert!(
-            reg.accept_or_stop(stop.read_fd())
-                .expect("stop")
-                .is_none()
-        );
+        assert!(reg.accept_or_stop(stop.read_fd()).expect("stop").is_none());
         drop(reg);
         server.join().unwrap();
     }
@@ -913,9 +923,8 @@ mod tests {
 
         let server = thread::spawn(move || {
             let (mut s1, _) = listener.accept().unwrap();
-            let l1 =
-                read_line_exact_deadline(&s1, 4096, Instant::now() + Duration::from_secs(2))
-                    .unwrap();
+            let l1 = read_line_exact_deadline(&s1, 4096, Instant::now() + Duration::from_secs(2))
+                .unwrap();
             assert!(matches!(
                 serde_json::from_slice::<StreamSockReq>(&l1).unwrap(),
                 StreamSockReq::Dial { .. }
@@ -923,9 +932,8 @@ mod tests {
             s1.write_all(b"{\"ok\":true}\nBYTES").unwrap();
 
             let (mut s2, _) = listener.accept().unwrap();
-            let _ =
-                read_line_exact_deadline(&s2, 4096, Instant::now() + Duration::from_secs(2))
-                    .unwrap();
+            let _ = read_line_exact_deadline(&s2, 4096, Instant::now() + Duration::from_secs(2))
+                .unwrap();
             s2.write_all(b"{\"ok\":false,\"code\":\"host_offline\",\"message\":\"down\"}\n")
                 .unwrap();
         });

@@ -40,9 +40,9 @@ agent-os-service = { path = "crates/agent-os-service" }
 
 # The termd client and protocol, from g3d-termd (public), pinned by commit. To work against a
 # local checkout: [patch."https://github.com/tikimcfee/g3d-termd"] in .cargo/config.toml.
-# termd main at protocol 1.10 (1.9 plus state_table/EVENT state, suspend, error.ended, g3d --fd live/pre-live exits & capabilities).
-g3d = { git = "https://github.com/tikimcfee/g3d-termd", rev = "fecc271aaf1117bdcc4ed68ffa6465e6f639ba29" }
-g3d-wire = { git = "https://github.com/tikimcfee/g3d-termd", rev = "fecc271aaf1117bdcc4ed68ffa6465e6f639ba29" }
+# termd main at protocol 1.16 (1.10 plus FRAME_ACK/set_pace, g3d-wire pure helpers, and g3d `cli` feature gate).
+g3d = { git = "https://github.com/tikimcfee/g3d-termd", rev = "92c2da547b78290f9153c39d4c6a06b6acbaf2f2", default-features = false }
+g3d-wire = { git = "https://github.com/tikimcfee/g3d-termd", rev = "92c2da547b78290f9153c39d4c6a06b6acbaf2f2" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }

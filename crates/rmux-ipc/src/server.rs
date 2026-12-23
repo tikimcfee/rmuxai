@@ -172,9 +172,8 @@ pub fn bind_atomic_unix_socket(
 
     cleanup_stale_temp_sockets(dir, &file_name);
     let tmp_path = temp_socket_path(dir, &file_name)?;
-    let listener = UnixListener::bind(&tmp_path).map_err(|e| {
-        io::Error::new(e.kind(), format!("listening on {}: {e}", path.display()))
-    })?;
+    let listener = UnixListener::bind(&tmp_path)
+        .map_err(|e| io::Error::new(e.kind(), format!("listening on {}: {e}", path.display())))?;
     let meta = fs::symlink_metadata(&tmp_path)?;
     let mut file = SocketFile {
         path: tmp_path.clone(),
@@ -940,7 +939,10 @@ mod tests {
 
         drop(listener);
         drop(guard);
-        assert!(!sock_path.exists(), "SocketFile drop must unlink owned socket");
+        assert!(
+            !sock_path.exists(),
+            "SocketFile drop must unlink owned socket"
+        );
     }
 
     #[test]

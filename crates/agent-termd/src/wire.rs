@@ -160,39 +160,6 @@ pub(crate) fn client_err_to_anyhow(err: g3d::ClientError) -> anyhow::Error {
 /// How long a request waits for its reply (the connection's read timeout).
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn op_name(op: &g3d_wire::Op) -> &'static str {
-    use g3d_wire::Op;
-    match op {
-        Op::Create(_) => "create",
-        Op::List => "list",
-        Op::Kill(_) => "kill",
-        Op::Subscribe(_) => "subscribe",
-        Op::Unsubscribe(_) => "unsubscribe",
-        Op::Take(_) => "take",
-        Op::Resize(_) => "resize",
-        Op::Repaint(_) => "repaint",
-        Op::View(_) => "view",
-        Op::Capture(_) => "capture",
-        Op::Ping => "ping",
-        Op::Stop => "stop",
-        Op::Upgrade(_) => "upgrade",
-        Op::Status => "status",
-        Op::StatusFollow(_) => "status_follow",
-        Op::StatusUnfollow => "status_unfollow",
-        Op::Env(_) => "env",
-        Op::Key(_) => "key",
-        Op::Paste(_) => "paste",
-        Op::Mouse(_) => "mouse",
-        Op::TerminalsFollow => "terminals_follow",
-        Op::TerminalsUnfollow => "terminals_unfollow",
-        Op::Release(_) => "release",
-        Op::Viewport(_) => "viewport",
-        Op::Sync(_) => "sync",
-        Op::Suspend(_) => "suspend",
-        Op::SetLabel(_) => "set_label",
-    }
-}
-
 /// Maps a request's error, saying Go's `termd: no reply to <op> in 30s` when
 /// the connection's timeout ran out rather than the OS's EAGAIN text.
 fn request_err(op: &str, err: g3d::ClientError) -> anyhow::Error {
@@ -209,7 +176,7 @@ fn request_err(op: &str, err: g3d::ClientError) -> anyhow::Error {
 
 /// Sends `op` on `c` and returns its reply's JSON payload (Go's `Conn.Request`).
 pub(crate) fn request_raw(c: &mut g3d::Client, op: g3d_wire::Op) -> Result<Vec<u8>> {
-    let name = op_name(&op);
+    let name = op.name();
     c.request_raw(op).map_err(|e| request_err(name, e))
 }
 
@@ -218,7 +185,7 @@ pub(crate) fn request<T: serde::de::DeserializeOwned>(
     c: &mut g3d::Client,
     op: g3d_wire::Op,
 ) -> Result<T> {
-    let name = op_name(&op);
+    let name = op.name();
     c.request(op).map_err(|e| request_err(name, e))
 }
 
@@ -375,124 +342,53 @@ fn clean_path(path: &Path) -> PathBuf {
 }
 
 /// Opens `dir` with `O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC` and verifies
-/// via `fstat` on the open descriptor that it is a real directory owned by the
-/// current uid with no group/other permission bits. Missing directories return
-/// an `io::Error` with `ErrorKind::NotFound`; symlinks, wrong file types,
-/// foreign owners, or permissive modes wrap [`UnsafeSocketError`].
+/// via `fstat` (plus ancestor verification via [`rmux_ipc::check_socket_dir`])
+/// that it is a real directory owned by the current uid with no group/other
+/// permission bits. Missing directories return an `io::Error` with
+/// `ErrorKind::NotFound`; symlinks, wrong file types, foreign owners, or
+/// permissive modes wrap [`UnsafeSocketError`].
 pub fn check_socket_dir(dir: &Path) -> Result<()> {
     if dir.as_os_str().is_empty() || dir.to_string_lossy().trim().is_empty() {
         return Err(UnsafeSocketError("empty socket directory".to_owned()).into());
     }
-    let clean = clean_path(dir);
 
     #[cfg(unix)]
     {
-        use rustix::fs::{Mode, OFlags, fstat, open};
-        let fd = match open(
-            &clean,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(fd) => fd,
-            Err(rustix::io::Errno::NOENT) => {
-                return Err(io::Error::from_raw_os_error(libc::ENOENT).into());
-            }
-            Err(e) => {
-                return Err(UnsafeSocketError(format!(
-                    "open socket directory {}: {}",
-                    clean.display(),
-                    io::Error::from(e)
-                ))
-                .into());
-            }
-        };
-
-        let st = fstat(&fd).map_err(|e| {
-            UnsafeSocketError(format!(
-                "fstat socket directory {}: {}",
-                clean.display(),
-                io::Error::from(e)
-            ))
-        })?;
-        let raw_mode = st.st_mode as libc::mode_t;
-        if (raw_mode & libc::S_IFMT) != libc::S_IFDIR {
-            return Err(UnsafeSocketError(format!(
-                "socket directory {} is not a real directory (mode {raw_mode:#o})",
-                clean.display()
-            ))
-            .into());
+        match rmux_ipc::check_socket_dir(dir, rmux_ipc::current_uid()) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(e.into()),
+            Err(e) => Err(UnsafeSocketError(e.to_string()).into()),
         }
-        let uid = rustix::process::getuid().as_raw();
-        if st.st_uid != uid {
-            return Err(UnsafeSocketError(format!(
-                "socket directory {} is owned by uid {}, want {uid}",
-                clean.display(),
-                st.st_uid
-            ))
-            .into());
-        }
-        let perm = raw_mode & 0o777;
-        if perm & 0o077 != 0 {
-            return Err(UnsafeSocketError(format!(
-                "socket directory {} has unsafe mode {perm:04o} (group/other access must be 0)",
-                clean.display()
-            ))
-            .into());
-        }
-        Ok(())
     }
 
     #[cfg(not(unix))]
     {
-        let _ = clean;
         Err(UnsafeSocketError(format!("termd is unsupported on {}", std::env::consts::OS)).into())
     }
 }
 
 /// Verifies kernel peer credentials on `sock` against the current process UID.
 pub fn verify_peer_creds(sock: &UnixStream) -> Result<()> {
-    let uid = rustix::process::getuid().as_raw();
-    verify_peer_creds_for_uid(sock, uid)
+    #[cfg(unix)]
+    {
+        verify_peer_creds_for_uid(sock, rmux_ipc::current_uid())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = sock;
+        Err(UnsafeSocketError(format!("termd is unsupported on {}", std::env::consts::OS)).into())
+    }
 }
 
 /// Verifies kernel peer credentials on `sock` against `want_uid`.
 pub fn verify_peer_creds_for_uid(sock: &UnixStream, want_uid: u32) -> Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
-        let cred = rustix::net::sockopt::socket_peercred(sock)
-            .map_err(|e| UnsafeSocketError(format!("termd peercred: {}", io::Error::from(e))))?;
-        let got = cred.uid.as_raw();
-        if got != want_uid {
-            return Err(
-                UnsafeSocketError(format!("socket peer uid is {got}, want {want_uid}")).into(),
-            );
-        }
-        Ok(())
+        rmux_ipc::verify_peer_uid(sock, want_uid)
+            .map_err(|e| UnsafeSocketError(format!("termd peercred: {e}")).into())
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::fd::AsRawFd;
-        let mut uid: libc::uid_t = 0;
-        let mut gid: libc::gid_t = 0;
-        // SAFETY: `sock` is an open connected Unix stream socket fd and `uid`/`gid` are valid out-pointers.
-        let rc = unsafe { libc::getpeereid(sock.as_raw_fd(), &mut uid, &mut gid) };
-        if rc != 0 {
-            return Err(UnsafeSocketError(format!(
-                "termd peercred: {}",
-                io::Error::last_os_error()
-            ))
-            .into());
-        }
-        if uid != want_uid {
-            return Err(
-                UnsafeSocketError(format!("socket peer uid is {uid}, want {want_uid}")).into(),
-            );
-        }
-        Ok(())
-    }
-
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(unix))]
     {
         let _ = (sock, want_uid);
         Err(UnsafeSocketError(format!("termd is unsupported on {}", std::env::consts::OS)).into())

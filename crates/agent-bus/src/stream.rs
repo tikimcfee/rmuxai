@@ -89,10 +89,10 @@ use crate::contract::{
     MAX_STREAMS_PER_CALLER, MAX_STREAMS_PER_HOST, OP_STREAM, PROBE_REASON_MANUAL,
     PROBE_REASON_NETWORK, PROBE_REASON_WAKE, ProbeRequest, SERVES_DP, STREAM_CHUNK_MAX,
     STREAM_DIR_C2S, STREAM_DIR_S2C, STREAM_WIN_THRESHOLD, STREAM_WINDOW, StreamCounts,
-    StreamOpenReply, StreamOpenRequest, host_of_key, serves_dp_key, stream_open_caller_of, stream_token_parts, subject_alive,
-    subject_local, subject_serves, subject_stream_data, subject_stream_open,
-    subject_stream_open_any_caller, subject_stream_token, validate_host, validate_stream_id,
-    validate_stream_service,
+    StreamOpenReply, StreamOpenRequest, host_of_key, serves_dp_key, stream_open_caller_of,
+    stream_token_parts, subject_alive, subject_local, subject_serves, subject_stream_data,
+    subject_stream_open, subject_stream_open_any_caller, subject_stream_token, validate_host,
+    validate_stream_id, validate_stream_service,
 };
 use crate::identity::{canonical_host, load_peers};
 use crate::runtime::{CancelFn, Context, ContextError, block_on};

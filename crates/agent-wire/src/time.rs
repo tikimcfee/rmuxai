@@ -519,7 +519,10 @@ mod tests {
 
         let t = Time::date_utc(2026, 10, 24, 14, 0, 5, 120_000_900);
         assert_eq!(t.format_millis(), "2026-10-24T14:00:05.120Z");
-        assert_eq!(t.truncate_seconds().format_rfc3339_nano(), "2026-10-24T14:00:05Z");
+        assert_eq!(
+            t.truncate_seconds().format_rfc3339_nano(),
+            "2026-10-24T14:00:05Z"
+        );
 
         let a = Time::parse_rfc3339("2026-12-21T21:30:00Z").unwrap();
         let b = Time::parse_rfc3339("2026-12-21T15:30:00-06:00").unwrap();

@@ -581,6 +581,7 @@ impl TestClient {
                 state_events: None,
                 suspended: None,
                 last_created_at: None,
+                pace_hz: None,
             }))
             .map_err(|e| anyhow::anyhow!("subscribe {session:?}: {e}"))?;
         let deadline = std::time::Instant::now() + timeout;

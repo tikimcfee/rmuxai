@@ -789,8 +789,12 @@ mod tests {
                 error_code: 1,
             })
             .unwrap();
-        outbox.push(&DataFrame::StreamNew(b"fresh".to_vec())).unwrap();
-        outbox.push(&DataFrame::Datagram(b"audio".to_vec())).unwrap();
+        outbox
+            .push(&DataFrame::StreamNew(b"fresh".to_vec()))
+            .unwrap();
+        outbox
+            .push(&DataFrame::Datagram(b"audio".to_vec()))
+            .unwrap();
 
         // Drain everything and verify exact frame integrity + ordering.
         w.budget = 1024;

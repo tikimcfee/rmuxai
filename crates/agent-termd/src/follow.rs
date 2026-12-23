@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::io;
 use std::net::Shutdown;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -203,15 +203,7 @@ impl SessionActivityWatch {
     /// Drains queued wake bytes BEFORE clearing `pending` so no concurrent
     /// wakeup from the reader thread can be lost.
     pub fn drain(&self) {
-        let mut buf = [0u8; 64];
-        loop {
-            // SAFETY: non-blocking read from our owned wake pipe.
-            let n =
-                unsafe { libc::read(self.wake_rd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
-            if n <= 0 {
-                break;
-            }
-        }
+        rmux_ipc::drain_fd(self.wake_rd.as_raw_fd());
         self.pending.store(false, Ordering::SeqCst);
     }
 }
@@ -239,27 +231,9 @@ pub fn watch_session_activity_with(
     session: &str,
     reply_timeout: Duration,
 ) -> Result<SessionActivityWatch> {
-    let mut fds = [0 as RawFd; 2];
-    // SAFETY: valid 2-element fd array for pipe(2).
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error()).context("creating session activity wake pipe");
-    }
-    // SAFETY: freshly created owned pipe fds.
-    let wake_rd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-    let wake_wr = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-    for fd in [wake_rd.as_raw_fd(), wake_wr.as_raw_fd()] {
-        // SAFETY: setting FD_CLOEXEC and O_NONBLOCK on our owned pipe fds.
-        unsafe {
-            let fl = libc::fcntl(fd, libc::F_GETFD);
-            if fl >= 0 {
-                let _ = libc::fcntl(fd, libc::F_SETFD, fl | libc::FD_CLOEXEC);
-            }
-            let st = libc::fcntl(fd, libc::F_GETFL);
-            if st >= 0 {
-                let _ = libc::fcntl(fd, libc::F_SETFL, st | libc::O_NONBLOCK);
-            }
-        }
-    }
+    let (wake_rd, wake_wr) = rmux_ipc::SelfPipe::new()
+        .context("creating session activity wake pipe")?
+        .into_parts();
 
     let mut client = dial_namespace(ns)?;
     client.set_read_timeout(Some(reply_timeout))?;
@@ -279,6 +253,7 @@ pub fn watch_session_activity_with(
             state_events: None,
             suspended: None,
             last_created_at: None,
+            pace_hz: None,
         }))
         .context("subscribing to session activity")?;
     let stopper = client
@@ -294,11 +269,7 @@ pub fn watch_session_activity_with(
         .spawn(move || {
             let poke = || {
                 if !pending_bg.swap(true, Ordering::SeqCst) {
-                    let b = [1u8];
-                    // SAFETY: non-blocking 1-byte write to owned wake pipe.
-                    unsafe {
-                        let _ = libc::write(wake_wr.as_raw_fd(), b.as_ptr().cast(), 1);
-                    }
+                    rmux_ipc::signal_fd(wake_wr.as_raw_fd());
                 }
             };
             loop {

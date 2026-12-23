@@ -185,14 +185,14 @@ impl KeyEvent {
 }
 
 /// Parses a `g3d` key chord (`"Enter"`, `"Escape"`, `"ctrl+c"`, `"shift+enter"`,
-/// `"alt+left"`, `"1"`) via `g3d::chord::parse` for `g3d-termd`'s `"key"` op.
+/// `"alt+left"`, `"1"`) via `g3d_wire::chord::parse` for `g3d-termd`'s `"key"` op.
 /// Returns `None` when `raw` is not a recognized chord, allowing callers to
 /// fall back to literal bytes.
 pub fn parse_special_key(raw: &str) -> Option<KeyEvent> {
     if raw.is_empty() {
         return None;
     }
-    let parsed = g3d::chord::parse(raw).ok()?;
+    let parsed = g3d_wire::chord::parse(raw).ok()?;
     Some(KeyEvent {
         code: parsed.code,
         key: parsed.key,

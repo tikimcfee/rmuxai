@@ -78,6 +78,7 @@ fn subscribe(c: &mut Client, id: &str, mode: Mode, role: Role) -> SubscribeReply
         state_events: None,
         suspended: None,
         last_created_at: None,
+        pace_hz: None,
     }))
     .expect("subscribe")
 }

@@ -70,9 +70,7 @@ pub fn resolve_auto_pick(
 
     if !want.is_empty()
         && let Some(e) = roster.entries.iter().find(|e| {
-            is_agent_entry(e)
-                && e.available
-                && e.tasks.iter().any(|t| t.eq_ignore_ascii_case(want))
+            is_agent_entry(e) && e.available && e.tasks.iter().any(|t| t.eq_ignore_ascii_case(want))
         })
     {
         return Some((e.harness.clone(), e.model.clone(), e.effort.clone()));

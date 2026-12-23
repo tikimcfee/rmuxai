@@ -1531,8 +1531,11 @@ fn test_index_sync_listener_stale_sock_and_refusal_clean_shutdown() {
     let tmp = tempfile::tempdir().unwrap();
     let bus_dir = tmp.path().join("bus");
     std::fs::create_dir_all(&bus_dir).unwrap();
-    std::fs::set_permissions(&bus_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-        .unwrap();
+    std::fs::set_permissions(
+        &bus_dir,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
     let data_sock = agent_bus::dp::data_socket_path(&bus_dir);
     let watch_sock = tmp.path().join("watch.sock");
 
@@ -1681,8 +1684,11 @@ fn test_index_sync_listener_concurrent_workers_no_head_of_line_blocking() {
     let tmp = tempfile::tempdir().unwrap();
     let bus_dir = tmp.path().join("bus");
     std::fs::create_dir_all(&bus_dir).unwrap();
-    std::fs::set_permissions(&bus_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
-        .unwrap();
+    std::fs::set_permissions(
+        &bus_dir,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .unwrap();
     let data_sock = agent_bus::dp::data_socket_path(&bus_dir);
     let watch_sock = tmp.path().join("watch.sock");
 

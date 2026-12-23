@@ -329,7 +329,7 @@ fn check_socket_leaf_fd(clean: &Path, expected_uid: u32) -> io::Result<()> {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
             format!(
-                "socket directory {} has unsafe mode {perm:04o} (group/other bits must be 0)",
+                "socket directory {} has unsafe mode {perm:04o} (group/other access must be 0)",
                 clean.display()
             ),
         ));

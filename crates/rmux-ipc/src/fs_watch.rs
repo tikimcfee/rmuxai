@@ -293,8 +293,16 @@ fn kqueue_register_read(kq_fd: RawFd, fd: RawFd) -> io::Result<()> {
         udata: std::ptr::null_mut(),
     };
     // SAFETY: `kq_fd` is valid and `change` points to 1 initialized `kevent`.
-    if unsafe { libc::kevent(kq_fd, &raw const change, 1, std::ptr::null_mut(), 0, std::ptr::null()) }
-        < 0
+    if unsafe {
+        libc::kevent(
+            kq_fd,
+            &raw const change,
+            1,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+        )
+    } < 0
     {
         return Err(io::Error::last_os_error());
     }
@@ -347,7 +355,14 @@ fn kqueue_register_vnode(kq_fd: RawFd, fd: RawFd) -> bool {
     };
     // SAFETY: `kq_fd` is valid and `change` points to 1 initialized `kevent`.
     unsafe {
-        libc::kevent(kq_fd, &raw const change, 1, std::ptr::null_mut(), 0, std::ptr::null()) >= 0
+        libc::kevent(
+            kq_fd,
+            &raw const change,
+            1,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+        ) >= 0
     }
 }
 
@@ -1970,10 +1985,8 @@ mod tests {
 
     impl Scratch {
         fn new(tag: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "rmux-ipc-fsw-{tag}-{}",
-                std::process::id()
-            ));
+            let path =
+                std::env::temp_dir().join(format!("rmux-ipc-fsw-{tag}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&path);
             fs::DirBuilder::new()
                 .recursive(true)
