@@ -86,6 +86,10 @@ pub struct Mapping {
     pub exact: bool,
 }
 
+fn is_zero_i64(n: &i64) -> bool {
+    *n == 0
+}
+
 /// One result.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Hit {
@@ -143,6 +147,18 @@ pub struct Hit {
     /// The host this entity originated from (`""` for hub-local rows).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub origin_host: String,
+    /// Best-matching excerpt from `idx.chunks` for this query (pg store).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub snippet: String,
+    /// 1-indexed start line of `snippet` inside the source file/session (0 if unknown).
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub snippet_start: i64,
+    /// 1-indexed end line of `snippet` inside the source file/session (0 if unknown).
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub snippet_end: i64,
+    /// Section or turn heading of the matched chunk, when available.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub snippet_heading: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -636,6 +652,7 @@ fn search_files(
                 pinned: false,
                 rerank: None,
                 origin_host: String::new(),
+                ..Default::default()
             }
         };
         hits.push(Hit {
@@ -1065,6 +1082,7 @@ fn search_entities(
             pinned: false,
             rerank: None,
             origin_host: String::new(),
+            ..Default::default()
         });
         if hits.len() >= limit {
             break;

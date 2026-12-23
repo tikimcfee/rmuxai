@@ -169,6 +169,7 @@ index config
 index serve
 index embed
 index search
+index brief
 index show
 index tree
 index related

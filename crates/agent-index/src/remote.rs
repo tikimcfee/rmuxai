@@ -1132,6 +1132,7 @@ mod tests {
             pinned: false,
             rerank: None,
             origin_host: String::new(),
+            ..Default::default()
         }
     }
 

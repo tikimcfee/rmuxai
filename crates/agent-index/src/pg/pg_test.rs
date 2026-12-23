@@ -1826,6 +1826,7 @@ fn hit(id: &str, kind: &str, path: &Path) -> crate::query::Hit {
         pinned: false,
         rerank: None,
         origin_host: String::new(),
+        ..Default::default()
     }
 }
 
@@ -2227,4 +2228,375 @@ fn model_tables_and_chunk_lists() {
         count("SELECT count(*) FROM vec_cards_qwen3_8 WHERE entity_id LIKE 'alpha:src/lib.rs%'"),
         0
     );
+}
+
+/// Slice 2: grouped search populates chunk snippets + line ranges, deduplicates
+/// prose file+section pairs, filters hits below `[reranker].min_score`, and
+/// batches multiple corpora into a single reranker HTTP call.
+#[test]
+fn slice2_snippets_prose_dedup_min_score_and_batched_rerank() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let Some(t) = throwaway("slice2") else { return };
+    let pg = &t.0;
+    let (_dir, ix) = fixture();
+    super::sync::sync(&ix.conn, pg, false).unwrap();
+
+    // 1. Snippets + prose file/section dedup on grouped search (no reranker).
+    let g = super::search::search_grouped(
+        pg,
+        &opts("guide deliver_held"),
+        None,
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    let groups = g.groups.as_ref().expect("grouped");
+    let code = groups.iter().find(|x| x.corpus == "code").unwrap();
+    assert!(
+        code.hits
+            .iter()
+            .any(|h| !h.snippet.is_empty() && h.snippet_start > 0),
+        "expected matched chunk snippet + line_start on code hits: {:#?}",
+        code.hits
+    );
+    let prose = groups.iter().find(|x| x.corpus == "prose").unwrap();
+    let guide_hits: Vec<&str> = prose
+        .hits
+        .iter()
+        .filter(|h| crate::model::file_of(&h.id) == "beta:docs/GUIDE.md")
+        .map(|h| h.id.as_str())
+        .collect();
+    assert!(
+        !guide_hits.is_empty(),
+        "expected beta:docs/GUIDE.md in prose hits: {:#?}",
+        prose.hits
+    );
+    assert!(
+        !(guide_hits.contains(&"beta:docs/GUIDE.md")
+            && guide_hits.iter().any(|id| id.contains('#'))),
+        "prose group should not duplicate whole file + #section: {guide_hits:?}"
+    );
+
+    // 2. Reranker min_score filtering + batched HTTP call count.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = Arc::clone(&calls);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for s in listener.incoming().flatten() {
+            let calls_c = Arc::clone(&calls_srv);
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut w = s;
+                loop {
+                    let mut len = 0usize;
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    loop {
+                        let mut h = String::new();
+                        r.read_line(&mut h).unwrap();
+                        if h.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; len];
+                    r.read_exact(&mut body).unwrap();
+                    calls_c.fetch_add(1, Ordering::Relaxed);
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let n = v["documents"].as_array().unwrap().len();
+                    let data: Vec<_> = (0..n)
+                        .map(|i| serde_json::json!({"index": i, "score": 0.04}))
+                        .collect();
+                    let out = serde_json::json!({"data": data}).to_string();
+                    let _ = write!(
+                        w,
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{out}",
+                        out.len()
+                    );
+                }
+            });
+        }
+    });
+
+    let mut cfg = crate::config::Config::default();
+    cfg.reranker.enabled = true;
+    cfg.reranker.endpoint = format!("http://{addr}");
+    cfg.reranker.min_score = 0.15;
+    cfg.reranker.flat_depth = 6;
+    let pg2 = Pg::connect_with(&Pg::from_env().unwrap().0, &pg.schema, cfg.clone()).unwrap();
+    let rc = super::rerank::Client::new(&cfg.reranker);
+    let mut o = opts("deliver message guide");
+    o.corpora = vec!["code".into(), "prose".into()];
+    let filtered =
+        super::search::search_grouped(&pg2, &o, None, Default::default(), Some(&rc)).unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 1, "one batched rerank call");
+    let mut saw_below_bar_note = false;
+    for grp in filtered.groups.as_ref().unwrap() {
+        let non_pinned: Vec<_> = grp.hits.iter().filter(|h| !h.pinned).collect();
+        assert!(
+            non_pinned.is_empty(),
+            "expected all 0.04 hits filtered in {}: {:#?}",
+            grp.corpus,
+            non_pinned
+        );
+        if grp.hits.is_empty() && grp.candidates > 0 {
+            assert!(
+                grp.note
+                    .as_deref()
+                    .is_some_and(|n| n.contains("nothing strong here")),
+                "expected below-bar note, got: {:?}",
+                grp.note
+            );
+            saw_below_bar_note = true;
+        }
+    }
+    assert!(
+        saw_below_bar_note,
+        "expected at least one group to emit the below-bar note: {:#?}",
+        filtered.groups
+    );
+}
+
+/// Regression tests for Slice 2 fresh-eyes fixes:
+/// 1. `select_diverse` compacts reranked non-dominant hits ahead of unreranked
+///    dominant-project overflow (never leaving unreranked overflow ahead of
+///    reranked hits in flat or grouped results).
+/// 2. `search_grouped` filters and cross-corpus re-orders `r.hits` before
+///    truncating to `limit`.
+/// 3. `session` and `#pasted` chunks preserve turn numbers (no rendered line
+///    offset inflation) and `#pasted` joins its own chunks, not the parent
+///    session's.
+#[test]
+fn slice2_diverse_compaction_and_session_pasted_snippets() {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    let Some(t) = throwaway("slice2_fix") else {
+        return;
+    };
+    let pg = &t.0;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("dev");
+    // Build a dominant project (`flood`, 12 files) and a target project (`needle`, 2 files)
+    // all matching `quasar_token`, where the reranker scores `needle` high (0.95)
+    // and `flood` low (0.05).
+    for i in 0..12 {
+        write(
+            &root,
+            &format!("flood/src/f{i:02}.rs"),
+            &format!(
+                "//! quasar_token flood file {i}\npub fn quasar_token_f{i}() -> usize {{ {i} }}\n"
+            ),
+        );
+    }
+    write(
+        &root,
+        "flood/Cargo.toml",
+        "[package]\nname = \"flood\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &root,
+        "needle/src/real.rs",
+        "//! quasar_token needle implementation\npub fn quasar_token_real() -> usize { 42 }\n",
+    );
+    write(
+        &root,
+        "needle/Cargo.toml",
+        "[package]\nname = \"needle\"\nversion = \"0.1.0\"\n",
+    );
+    let mut ix = crate::Index::open(&dir.path().join("ix.db")).unwrap();
+    crate::roots::add_root(&ix, &root, "full").unwrap();
+    crawl(&mut ix, &CrawlOptions::default()).unwrap();
+    super::sync::sync(&ix.conn, pg, false).unwrap();
+
+    // Fake reranker: score `needle` docs 0.95, everything else 0.05.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for s in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut w = s;
+                loop {
+                    let mut len = 0usize;
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    loop {
+                        let mut h = String::new();
+                        r.read_line(&mut h).unwrap();
+                        if h.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; len];
+                    r.read_exact(&mut body).unwrap();
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let docs = v["documents"].as_array().unwrap();
+                    let data: Vec<_> = docs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, d)| {
+                            let sc = if d.as_str().unwrap_or("").contains("needle") {
+                                0.95
+                            } else {
+                                0.05
+                            };
+                            serde_json::json!({"index": i, "score": sc})
+                        })
+                        .collect();
+                    let out = serde_json::json!({"data": data}).to_string();
+                    let _ = write!(
+                        w,
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{out}",
+                        out.len()
+                    );
+                }
+            });
+        }
+    });
+
+    // flat_depth = 6 -> diversity cap = 4 for `flood`, pulling `needle` into the
+    // reranker batch from past slot 4 and compacting all 6 reranked items to
+    // order[0..6] ahead of unreranked `flood` overflow.
+    let mut cfg = crate::config::Config::default();
+    cfg.reranker.enabled = true;
+    cfg.reranker.endpoint = format!("http://{addr}");
+    cfg.reranker.flat_depth = 6;
+    cfg.reranker.min_score = 0.15;
+    let pg2 = Pg::connect_with(&Pg::from_env().unwrap().0, &pg.schema, cfg.clone()).unwrap();
+    let rc = super::rerank::Client::new(&cfg.reranker);
+
+    let flat = super::search::search(
+        &pg2,
+        &SearchOptions {
+            limit: 6,
+            ..opts("quasar_token")
+        },
+        None,
+        Default::default(),
+        Some(&rc),
+    )
+    .unwrap();
+    assert_eq!(flat.hits[0].project, "needle", "{:#?}", flat.hits);
+    assert!(
+        flat.hits.iter().all(|h| h.rerank.is_some()),
+        "no unreranked overflow may sit ahead of reranked hits in top 6: {:#?}",
+        flat.hits
+    );
+
+    let grouped = super::search::search_grouped(
+        &pg2,
+        &SearchOptions {
+            limit: 4,
+            ..opts("quasar_token")
+        },
+        None,
+        Default::default(),
+        Some(&rc),
+    )
+    .unwrap();
+    assert!(
+        !grouped.hits.is_empty() && grouped.hits.iter().all(|h| h.project == "needle"),
+        "{:#?}",
+        grouped.hits
+    );
+    assert_eq!(grouped.hits[0].rank, 1);
+
+    // Insert a synthetic session + `#pasted` entity with multi-line chunks on
+    // turn range 3..5 so we verify: (a) session turn range stays 3..5 (never
+    // inflated by line offset), (b) `#pasted` pulls its OWN chunk, not the
+    // parent session's, and (c) default grouped search keeps a chunk-only
+    // lexical match on `#pasted`.
+    let sess_id = "session:claude:test-sess-1";
+    let pasted_id = "session:claude:test-sess-1#pasted";
+    let sess_path = dir.path().join("test-sess-1.jsonl");
+    std::fs::write(&sess_path, "{}\n").unwrap();
+    let sess_path_s = sess_path.to_string_lossy().into_owned();
+    let sess_chunk_text = "line0\nline1\nline2\nline3\nline4\nsession_turn_needle_word\n";
+    let pasted_chunk_text = "paste0\npaste1\npaste2\nquibblepaste77\n";
+    let mut c = pg.client();
+    c.execute(
+        "INSERT INTO entities (id, kind, project, name, path, title, seed, corpus, content_key)
+         VALUES ($1, 'session', 'needle', 'test-sess-1', $2, 'Session title', 'session_turn_needle_word', 'session', 'k1'),
+                ($3, 'pasted', 'needle', 'test-sess-1#pasted', $2, 'Pasted into: Session', 'first pasted block', 'pasted', 'k2')",
+        &[&sess_id, &sess_path_s, &pasted_id],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO chunks (entity_id, ord, line_start, line_end, heading, text, meta)
+         VALUES ($1, 0, 3, 5, 'turns 3..5', $2, '{\"corpus\":\"session\"}'::jsonb),
+                ($3, 0, 7, 7, 'turns 7..7', $4, '{\"corpus\":\"pasted\"}'::jsonb)",
+        &[&sess_id, &sess_chunk_text, &pasted_id, &pasted_chunk_text],
+    )
+    .unwrap();
+    drop(c);
+
+    let sr = super::search::search_grouped(
+        pg,
+        &opts("session_turn_needle_word"),
+        None,
+        Default::default(),
+        None,
+    )
+    .unwrap();
+    let sess_grp = sr
+        .groups
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|g| g.corpus == "session")
+        .unwrap();
+    let sh = sess_grp
+        .hits
+        .iter()
+        .find(|h| h.id == sess_id)
+        .expect("session hit");
+    assert_eq!((sh.snippet_start, sh.snippet_end), (3, 5), "{sh:#?}");
+    let (rendered, _) = crate::view::render_search(
+        &crate::query::SearchResult {
+            hits: vec![sh.clone()],
+            ..sr.clone()
+        },
+        0,
+        false,
+    );
+    assert!(
+        !rendered.contains(".jsonl:3") && rendered.contains("[turns 3..5]"),
+        "session path must not append fake :line: {rendered}"
+    );
+
+    let pr =
+        super::search::search_grouped(pg, &opts("quibblepaste77"), None, Default::default(), None)
+            .unwrap();
+    let pasted_grp = pr
+        .groups
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|g| g.corpus == "pasted")
+        .expect("pasted group should keep chunk-only lexical match");
+    let ph = pasted_grp
+        .hits
+        .iter()
+        .find(|h| h.id == pasted_id)
+        .expect("pasted hit");
+    assert!(
+        ph.snippet.contains("quibblepaste77"),
+        "pasted hit must join its own chunk, not parent session: {ph:#?}"
+    );
+    assert_eq!((ph.snippet_start, ph.snippet_end), (7, 7), "{ph:#?}");
 }

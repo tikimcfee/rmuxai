@@ -900,8 +900,16 @@ pub fn render_search(r: &SearchResult, budget: usize, explain: bool) -> (String,
         } else {
             h.path.clone()
         };
-        let path = if h.line > 0 {
+        let path = if raw_path.is_empty() {
+            String::new()
+        } else if h.line > 0 {
             format!("{raw_path}:{}", h.line)
+        } else if h.snippet_start > 0 && !matches!(h.corpus.as_str(), "session" | "pasted") {
+            if h.snippet_end > h.snippet_start {
+                format!("{raw_path}:{}-{}", h.snippet_start, h.snippet_end)
+            } else {
+                format!("{raw_path}:{}", h.snippet_start)
+            }
         } else {
             raw_path
         };
@@ -921,7 +929,20 @@ pub fn render_search(r: &SearchResult, budget: usize, explain: bool) -> (String,
             },
             stale_note(h)
         );
-        let text = if h.summary.is_empty() {
+        let prefer_snippet =
+            (h.corpus == "session" || h.summary.is_empty()) && !h.snippet.is_empty();
+        let text = if prefer_snippet {
+            let s = if short {
+                crate::extract::clip(&h.snippet, 180)
+            } else {
+                h.snippet.clone()
+            };
+            if !h.snippet_heading.is_empty() && !s.starts_with(&h.snippet_heading) {
+                format!("[{}] {s}", h.snippet_heading)
+            } else {
+                s
+            }
+        } else if h.summary.is_empty() {
             if h.title != h.id && !h.id.ends_with(&h.title) {
                 h.title.clone()
             } else {
@@ -934,6 +955,19 @@ pub fn render_search(r: &SearchResult, budget: usize, explain: bool) -> (String,
         };
         if !text.is_empty() {
             let _ = writeln!(b, "   {text}");
+        }
+        if !prefer_snippet
+            && (!short || h.summary.chars().count() < 80)
+            && !h.snippet.is_empty()
+            && !snippet_duplicates(&h.summary, &h.snippet)
+        {
+            let max_snip = if short { 120 } else { 200 };
+            let excerpt = crate::extract::clip(&h.snippet, max_snip);
+            if !h.snippet_heading.is_empty() {
+                let _ = writeln!(b, "   excerpt [{}]: {excerpt}", h.snippet_heading);
+            } else {
+                let _ = writeln!(b, "   excerpt: {excerpt}");
+            }
         }
         if !h.why.is_empty() {
             let why = if short {
@@ -982,4 +1016,27 @@ pub fn render_search(r: &SearchResult, budget: usize, explain: bool) -> (String,
     }
     o.push_str(&body);
     (o, left)
+}
+
+fn snippet_duplicates(summary: &str, snippet: &str) -> bool {
+    let norm = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase()
+    };
+    let a = norm(summary);
+    let b = norm(snippet);
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    let probe: String = b.chars().take(48).collect();
+    if probe.len() >= 16 && a.contains(&probe) {
+        return true;
+    }
+    let a_probe: String = a.chars().take(48).collect();
+    a_probe.len() >= 16 && b.contains(&a_probe)
 }

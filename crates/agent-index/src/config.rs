@@ -936,6 +936,10 @@ pub struct Reranker {
     /// A flat search (one list across corpora: `--kind file`, and the
     /// `hits` of a grouped one) reranks its top this many as one pool.
     pub flat_depth: usize,
+    /// Grouped-search relevance floor when the reranker answers: hits below
+    /// this score (unless pinned) are suppressed instead of filling a group
+    /// with low-relevance noise. Set `0.0` to disable filtering.
+    pub min_score: f64,
 }
 
 impl Default for Reranker {
@@ -950,6 +954,7 @@ impl Default for Reranker {
             max_tokens_per_doc: 512,
             keep_pins: true,
             flat_depth: 50,
+            min_score: 0.15,
             depth: [
                 ("code", 50),
                 ("prose", 20),
@@ -1113,6 +1118,9 @@ impl Config {
         }
         if !(0.0..=1.0).contains(&s.trigram_threshold) {
             bail!("search.trigram_threshold must be between 0 and 1");
+        }
+        if !self.reranker.min_score.is_finite() || !(0.0..=1.0).contains(&self.reranker.min_score) {
+            bail!("reranker.min_score must be between 0 and 1");
         }
         if !["", "auto", "fts", "bm25", "both"].contains(&s.lexical.as_str()) {
             bail!(
@@ -1314,6 +1322,11 @@ impl Config {
             }
             if self.cross == Cross::default() {
                 m.remove("cross");
+            }
+            if self.reranker.min_score == Reranker::default().min_score
+                && let Some(r) = m.get_mut("reranker").and_then(|r| r.as_object_mut())
+            {
+                r.remove("min_score");
             }
             if let Some(e) = m.get_mut("embedder").and_then(|e| e.as_object_mut()) {
                 for k in EMBEDDER_NOT_FINGERPRINTED {

@@ -90,6 +90,8 @@ mod dream_steps;
 mod focus_client;
 mod handoff;
 pub mod history;
+// `agent index brief` — deterministic Context Compiler bridging index + code.
+mod index_brief;
 // `agent index search` across hosts, and the bus's `index` op.
 mod index_remote;
 // The hook's probe of an agent's own text search (agent_index::probe).

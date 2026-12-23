@@ -32,6 +32,9 @@ pub enum LspMode {
     /// spawning `rust-analyzer` directly if unavailable or if `lspmux` fails.
     #[default]
     Auto,
+    /// Connect strictly via `lspmux`; fail instead of spawning a cold direct
+    /// `rust-analyzer` process.
+    Lspmux,
     /// Always spawn `rust-analyzer` directly (isolated; ideal for tests).
     Direct,
     /// Never spawn an LSP server (syntax/cargo/git only).
@@ -143,6 +146,12 @@ impl LspClient {
                     return Ok(client);
                 }
                 Self::spawn_backend(&root, BackendKind::Direct, timeout)
+            }
+            LspMode::Lspmux => {
+                if !lspmux_reachable() {
+                    bail!("lspmux is not reachable");
+                }
+                Self::spawn_backend(&root, BackendKind::Lspmux, timeout)
             }
             LspMode::Direct => Self::spawn_backend(&root, BackendKind::Direct, timeout),
             LspMode::Off => unreachable!(),

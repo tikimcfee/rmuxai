@@ -1,0 +1,43 @@
+Brief compiles a deterministic task-startup context packet in four sections
+instead of a raw search listing:
+
+  1. Code Anchors      — live sym:// and slice:// handles grounded via
+                         agent-code (warm lspmux/rust-analyzer + ast-grep)
+                         with signatures, caller/ref counts, and matched excerpts
+  2. Decisions & Docs  — deduplicated docs and memory notes above the reranker
+                         floor with exact path:line and matched excerpts
+  3. History & Work    — matching tasks/friction, recent git commits touching
+                         the top anchors, and matched session turn excerpts
+  4. Next Calls        — copy-paste agent code commands for the top anchors
+
+Runs over the warm index server when up (cold otherwise), uses warm lspmux
+for Rust identifier grounding when reachable (never spawning cold rust-analyzer
+unless --direct is passed), and fits the output to --budget tokens.
+
+Usage:
+  agent index brief <QUERY>... [flags]
+
+Examples:
+  agent index brief "reranker flat_depth"
+  agent index brief "why did we build data.sock QUIC"
+  agent index brief "terminal resize double pop" --project glyph3d-rs --budget 1000
+  agent index brief "Fingerprint::key" --json
+
+Flags:
+      --budget int       Fit the brief to this many tokens (0: no limit) (default 1200)
+      --cold             pg store: search in this process even when agent index serve is up
+      --config string    The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)
+      --direct           Spawn rust-analyzer directly instead of connecting via lspmux
+  -h, --help             help for brief
+      --json             Print the compiled brief packet as JSON
+      --no-git           Skip recent git commit history for top files
+      --no-lsp           Skip LSP grounding (use ast-grep + git + index only)
+      --origin string    pg store: only entities synced from this origin host
+      --project string   Restrict retrieval to one project
+      --under string     Restrict retrieval to entities at or under this path
+
+Global Flags:
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
+      --termd-ns string         g3d-termd namespace (default: agents; never default)

@@ -72,6 +72,7 @@ pub fn def() -> Def {
             serve_def(),
             embed_def(),
             search_def(),
+            super::index_brief::brief_def(),
             show_def(),
             tree_def(),
             related_def(),
@@ -1459,7 +1460,7 @@ fn pg_store(store: &str, config: &str) -> anyhow::Result<Option<Pg>> {
 }
 
 /// The configuration: `--config` when given, else as Config::load finds it.
-fn load_config(config: &str) -> anyhow::Result<agent_index::config::Loaded> {
+pub(crate) fn load_config(config: &str) -> anyhow::Result<agent_index::config::Loaded> {
     let given = (!config.is_empty()).then(|| Path::new(config));
     agent_index::config::Config::load(given)
 }
@@ -1939,7 +1940,7 @@ fn cwd() -> anyhow::Result<PathBuf> {
 }
 
 /// A path argument against the current directory, canonical.
-fn abs_dir(arg: &str) -> anyhow::Result<PathBuf> {
+pub(crate) fn abs_dir(arg: &str) -> anyhow::Result<PathBuf> {
     let p = Path::new(arg);
     let p = if p.is_absolute() {
         p.to_path_buf()
@@ -1951,7 +1952,7 @@ fn abs_dir(arg: &str) -> anyhow::Result<PathBuf> {
 
 /// The project the caller works in: the deepest whose directory holds the
 /// current directory.
-fn caller_project(ix: &Index) -> String {
+pub(crate) fn caller_project(ix: &Index) -> String {
     let Ok(cwd) = cwd() else { return String::new() };
     let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
     let cwd = cwd.to_string_lossy().into_owned();
@@ -4390,7 +4391,7 @@ fn check_embedder(cfg: &agent_index::config::Config) -> anyhow::Result<()> {
 }
 
 /// The current directory, canonical, as a string.
-fn cwd_string() -> String {
+pub(crate) fn cwd_string() -> String {
     let Ok(cwd) = cwd() else { return String::new() };
     std::fs::canonicalize(&cwd)
         .unwrap_or(cwd)

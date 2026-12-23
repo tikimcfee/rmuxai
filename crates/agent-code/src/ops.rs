@@ -139,6 +139,8 @@ pub struct InspectResult {
     pub implementations: Vec<RefSite>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub callers: Vec<RefSite>,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub total_callers: usize,
     pub total_refs: usize,
     pub references: Vec<RefSite>,
     pub diagnostics: Vec<Diagnostic>,
@@ -146,6 +148,10 @@ pub struct InspectResult {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub other_candidates: Vec<CandidateMatch>,
     pub ms: u64,
+}
+
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
 }
 
 /// One file's outline inside an [`OutlineResult`].
@@ -294,109 +300,120 @@ pub fn inspect(
     };
     let project = handles::project_name(&root);
 
-    let (backend_name, mut resolved, hover, impls, callers, total_refs, references, diagnostics) =
-        if opts.lsp != LspMode::Off {
-            let client = session.client(&root)?;
-            let backend = client.backend().as_str().to_string();
-            let mut res = resolve_symbol_lsp(client, &root, &project, &target)?;
+    let (
+        backend_name,
+        mut resolved,
+        hover,
+        impls,
+        callers,
+        total_callers,
+        total_refs,
+        references,
+        diagnostics,
+    ) = if opts.lsp != LspMode::Off {
+        let client = session.client(&root)?;
+        let backend = client.backend().as_str().to_string();
+        let mut res = resolve_symbol_lsp(client, &root, &project, &target)?;
 
-            // Jump to canonical definition if the user pointed at a call-site.
-            if matches!(target, Target::FileLine { .. })
-                && let Ok(defs) = client.definitions(&res.path, res.sel_line, res.sel_col)
-                && let Some(def) = defs.first()
-                && (def.path != res.path || def.start_line != res.sel_line)
-                && def.path.starts_with(&root)
-            {
-                let def_syms = client.document_symbols(&def.path).unwrap_or_default();
-                let mut refreshed =
-                    enrich_from_doc_symbols(&def.path, def.start_line, def.start_col, &def_syms);
-                refreshed.others = res.others;
-                res = refreshed;
+        // Jump to canonical definition if the user pointed at a call-site.
+        if matches!(target, Target::FileLine { .. })
+            && let Ok(defs) = client.definitions(&res.path, res.sel_line, res.sel_col)
+            && let Some(def) = defs.first()
+            && (def.path != res.path || def.start_line != res.sel_line)
+            && def.path.starts_with(&root)
+        {
+            let def_syms = client.document_symbols(&def.path).unwrap_or_default();
+            let mut refreshed =
+                enrich_from_doc_symbols(&def.path, def.start_line, def.start_col, &def_syms);
+            refreshed.others = res.others;
+            res = refreshed;
+        }
+
+        let hover = client
+            .hover(&res.path, res.sel_line, res.sel_col)
+            .ok()
+            .flatten();
+        let raw_impls = client
+            .implementations(&res.path, res.sel_line, res.sel_col)
+            .unwrap_or_default();
+        let mut seen_impls = HashSet::new();
+        let impls = raw_impls
+            .into_iter()
+            .filter(|l| !(l.path == res.path && l.start_line == res.sel_line))
+            .filter(|l| seen_impls.insert((l.path.clone(), l.start_line)))
+            .take(15)
+            .map(|l| to_ref_site(&root, &l.path, l.start_line, l.start_col, String::new()))
+            .collect::<Vec<_>>();
+
+        let raw_calls = client
+            .incoming_calls(&res.path, res.sel_line, res.sel_col)
+            .unwrap_or_default();
+        let total_callers = raw_calls.len();
+        let callers = raw_calls
+            .into_iter()
+            .take(iopts.max_refs)
+            .map(|c| to_ref_site(&root, &c.path, c.line, c.col, c.name))
+            .collect::<Vec<_>>();
+
+        let raw_refs = client
+            .references(&res.path, res.sel_line, res.sel_col, false)
+            .unwrap_or_default();
+        let mut dedup_refs: Vec<crate::lsp::Location> = Vec::new();
+        let mut seen_refs = HashSet::new();
+        for r in raw_refs {
+            if r.path == res.path && r.start_line == res.sel_line && r.start_col == res.sel_col {
+                continue;
             }
-
-            let hover = client
-                .hover(&res.path, res.sel_line, res.sel_col)
-                .ok()
-                .flatten();
-            let raw_impls = client
-                .implementations(&res.path, res.sel_line, res.sel_col)
-                .unwrap_or_default();
-            let mut seen_impls = HashSet::new();
-            let impls = raw_impls
-                .into_iter()
-                .filter(|l| !(l.path == res.path && l.start_line == res.sel_line))
-                .filter(|l| seen_impls.insert((l.path.clone(), l.start_line)))
-                .take(15)
-                .map(|l| to_ref_site(&root, &l.path, l.start_line, l.start_col, String::new()))
-                .collect::<Vec<_>>();
-
-            let raw_calls = client
-                .incoming_calls(&res.path, res.sel_line, res.sel_col)
-                .unwrap_or_default();
-            let callers = raw_calls
-                .into_iter()
-                .take(iopts.max_refs)
-                .map(|c| to_ref_site(&root, &c.path, c.line, c.col, c.name))
-                .collect::<Vec<_>>();
-
-            let raw_refs = client
-                .references(&res.path, res.sel_line, res.sel_col, false)
-                .unwrap_or_default();
-            let mut dedup_refs: Vec<crate::lsp::Location> = Vec::new();
-            let mut seen_refs = HashSet::new();
-            for r in raw_refs {
-                if r.path == res.path && r.start_line == res.sel_line && r.start_col == res.sel_col
-                {
-                    continue;
-                }
-                if seen_refs.insert((r.path.clone(), r.start_line, r.start_col)) {
-                    dedup_refs.push(r);
-                }
+            if seen_refs.insert((r.path.clone(), r.start_line, r.start_col)) {
+                dedup_refs.push(r);
             }
-            let total_refs = dedup_refs.len();
-            let references = dedup_refs
-                .into_iter()
-                .take(iopts.max_refs)
-                .map(|l| to_ref_site(&root, &l.path, l.start_line, l.start_col, String::new()))
-                .collect::<Vec<_>>();
+        }
+        let total_refs = dedup_refs.len();
+        let references = dedup_refs
+            .into_iter()
+            .take(iopts.max_refs)
+            .map(|l| to_ref_site(&root, &l.path, l.start_line, l.start_col, String::new()))
+            .collect::<Vec<_>>();
 
-            let diagnostics = if iopts.include_diag {
-                let rel = rel_path(&root, &res.path);
-                let raw = client.file_diagnostics(&res.path).unwrap_or_default();
-                let mut d = diag::from_lsp_diagnostics(&rel, &raw, true);
-                d.sort_by_key(|x| {
-                    let in_span = x.line >= res.start_line && x.line <= res.end_line;
-                    (!in_span, x.severity != "error", x.line)
-                });
-                d.truncate(10);
-                d
-            } else {
-                Vec::new()
-            };
-
-            (
-                backend,
-                res,
-                hover,
-                impls,
-                callers,
-                total_refs,
-                references,
-                diagnostics,
-            )
+        let diagnostics = if iopts.include_diag {
+            let rel = rel_path(&root, &res.path);
+            let raw = client.file_diagnostics(&res.path).unwrap_or_default();
+            let mut d = diag::from_lsp_diagnostics(&rel, &raw, true);
+            d.sort_by_key(|x| {
+                let in_span = x.line >= res.start_line && x.line <= res.end_line;
+                (!in_span, x.severity != "error", x.line)
+            });
+            d.truncate(10);
+            d
         } else {
-            let res = resolve_symbol_ast_only(&root, &target)?;
-            (
-                "ast-only".to_string(),
-                res,
-                None,
-                Vec::new(),
-                Vec::new(),
-                0,
-                Vec::new(),
-                Vec::new(),
-            )
+            Vec::new()
         };
+
+        (
+            backend,
+            res,
+            hover,
+            impls,
+            callers,
+            total_callers,
+            total_refs,
+            references,
+            diagnostics,
+        )
+    } else {
+        let res = resolve_symbol_ast_only(&root, &target)?;
+        (
+            "ast-only".to_string(),
+            res,
+            None,
+            Vec::new(),
+            Vec::new(),
+            0,
+            0,
+            Vec::new(),
+            Vec::new(),
+        )
+    };
 
     if resolved.signature.is_empty() {
         resolved.signature =
@@ -434,6 +451,7 @@ pub fn inspect(
         members: resolved.members,
         implementations: impls,
         callers,
+        total_callers,
         total_refs,
         references,
         diagnostics,

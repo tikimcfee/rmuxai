@@ -48,6 +48,7 @@ Available Commands:
   serve       Keep the pg store's search warm: a process on a Unix socket
   embed       Embed the index's entities, so search ranks by meaning as well as words
   search      Search the index: ranked entities with their paths and summaries
+  brief       Compile a grounded, token-budgeted task brief from the index and Rust code lens
   show        Show one entity: where it sits, its summary, children, edges and symbols
   tree        Print a map of a project or directory, with one-line summaries
   related     List an entity's neighbors by edge: dependencies, docs, tests, co-changes

@@ -123,6 +123,7 @@ pub const READS: &[&str] = &[
     "index root list",
     "index skip list",
     "index search",
+    "index brief",
     "index show",
     "index tree",
     "index related",

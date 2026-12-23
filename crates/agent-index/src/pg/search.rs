@@ -1005,7 +1005,7 @@ pub fn search(
     if o.kind == "file" || FILE_KINDS.contains(&o.kind.as_str()) {
         return search_files(pg, o, embed, lexical, rerank);
     }
-    search_entities(pg, o, embed, lexical, rerank)
+    search_entities(pg, o, embed, lexical, rerank, None)
 }
 
 /// A grouped search (docs/INDEX-V2.md, "Corpora, composed"): one answer per
@@ -1069,15 +1069,44 @@ pub fn search_grouped(
     let group_limit = |cs: &[String]| cs.iter().map(|c| group_len(c)).sum::<usize>();
     let mut out: Option<SearchResult> = None;
     let mut by_corpus: BTreeMap<String, (Vec<Hit>, usize)> = BTreeMap::new();
+    // Memoize query embeddings across the crawled and side passes so the same
+    // `(model, query)` pair is embedded once per grouped search instead of twice.
+    let embed_cache: std::cell::RefCell<HashMap<(String, String), Vec<f32>>> =
+        std::cell::RefCell::new(HashMap::new());
+    let memo_embed = |model: &str, text: &str| -> Result<Vec<f32>> {
+        let key = (model.to_string(), text.to_string());
+        if let Some(v) = embed_cache.borrow().get(&key) {
+            return Ok(v.clone());
+        }
+        let f = embed.expect("memo_embed used only when embed is Some");
+        let v = f(model, text)?;
+        embed_cache.borrow_mut().insert(key, v.clone());
+        Ok(v)
+    };
+    let cached_embed: Option<QueryEmbed> = embed.map(|_| &memo_embed as QueryEmbed);
     if !crawled.is_empty() {
-        // Deep enough for both groups and the flat list; the order is the
-        // flat search's, so its first `limit` are what a flat search gives.
+        // Deep enough for both groups and the flat list; cap per corpus when
+        // searching multiple crawled corpora so prose cannot starve code (or
+        // vice versa) out of the reranker pool or final selection.
+        let crawled_caps: Option<HashMap<String, usize>> = (crawled.len() > 1).then(|| {
+            crawled
+                .iter()
+                .map(|c| (c.clone(), (2 * group_len(c)).max(limit)))
+                .collect()
+        });
         let o2 = SearchOptions {
             corpora: crawled.clone(),
             limit: limit.max(2 * group_limit(&crawled)),
             ..o.clone()
         };
-        let mut r = search_entities(pg, &o2, embed, lexical, rerank)?;
+        let r = search_entities(
+            pg,
+            &o2,
+            cached_embed,
+            lexical,
+            rerank,
+            crawled_caps.as_ref(),
+        )?;
         for h in &r.hits {
             by_corpus
                 .entry(h.corpus.clone())
@@ -1085,16 +1114,20 @@ pub fn search_grouped(
                 .0
                 .push(h.clone());
         }
-        r.hits.truncate(limit);
         out = Some(r);
     }
     if !side.is_empty() {
+        let side_caps: Option<HashMap<String, usize>> = (side.len() > 1).then(|| {
+            side.iter()
+                .map(|c| (c.clone(), (2 * group_len(c)).max(6)))
+                .collect()
+        });
         let o2 = SearchOptions {
             corpora: side.clone(),
             limit: 2 * group_limit(&side),
             ..o.clone()
         };
-        let r = search_entities(pg, &o2, embed, lexical, rerank)?;
+        let r = search_entities(pg, &o2, cached_embed, lexical, rerank, side_caps.as_ref())?;
         for h in &r.hits {
             by_corpus
                 .entry(h.corpus.clone())
@@ -1133,6 +1166,15 @@ pub fn search_grouped(
         }
     }
     let mut r = out.expect("a corpus at least");
+    let rerank_ok = r
+        .rerank
+        .as_ref()
+        .is_some_and(|ri| ri.ok && ri.error.is_none());
+    let min_score = if rerank_ok {
+        cfg.reranker.min_score
+    } else {
+        0.0
+    };
     for (hits, n) in by_corpus.values_mut() {
         *n = hits.len();
     }
@@ -1140,19 +1182,58 @@ pub fn search_grouped(
     for c in &asked {
         let budget = cfg.corpus_group(c).1;
         let (mut hits, n) = by_corpus.remove(c).unwrap_or_default();
+        let mut best_dropped: Option<f64> = None;
+        let group_reranked = hits.iter().any(|h| h.rerank.is_some());
+        if min_score > 0.0 && group_reranked {
+            hits.retain(|h| {
+                if h.pinned {
+                    return true;
+                }
+                match h.rerank {
+                    Some(s) if s >= min_score => true,
+                    Some(s) => {
+                        best_dropped = Some(best_dropped.map_or(s, |b| b.max(s)));
+                        false
+                    }
+                    // Never let unreranked tail candidates (past `flat_depth` /
+                    // corpus `depth`) leak in above or after filtered reranked hits.
+                    None => false,
+                }
+            });
+        }
+        if c == "prose" {
+            dedup_prose_file_and_sections(&mut hits);
+        }
+        // What was pasted into sessions is not reranked by default, so on a
+        // default grouped search require a lexical match (card or chunk, never
+        // dense-only drift) before truncation/ranking, and hide when empty.
+        if c == "pasted" && o.corpora.is_empty() {
+            hits.retain(|h| h.pinned || h.rerank.is_some() || has_lexical_hit(h));
+            if hits.is_empty() {
+                continue;
+            }
+        }
         hits.truncate(group_len(c));
         for (i, h) in hits.iter_mut().enumerate() {
             h.rank = i + 1;
         }
-        // What was pasted into sessions shows only when something matched
-        // (or the caller asked for it): every other search stays as it was,
-        // its groups' shares of the budget too.
-        if c == "pasted" && hits.is_empty() && o.corpora.is_empty() {
-            continue;
-        }
-        let note = hits
-            .is_empty()
-            .then(|| format!("nothing good here: no {c} matched"));
+        let note = if hits.is_empty() {
+            match best_dropped {
+                Some(best) => {
+                    let b_str = if format!("{best:.2}") == format!("{min_score:.2}") {
+                        format!("{best:.3}")
+                    } else {
+                        format!("{best:.2}")
+                    };
+                    Some(format!(
+                        "nothing strong here (best {c} rerank {b_str} < {min_score:.2})"
+                    ))
+                }
+                None => Some(format!("nothing good here: no {c} matched")),
+            }
+        } else {
+            None
+        };
         groups.push(crate::query::Group {
             corpus: c.clone(),
             hits,
@@ -1161,8 +1242,60 @@ pub fn search_grouped(
             note,
         });
     }
+    if r.hits.iter().any(|h| h.rerank.is_some()) {
+        if min_score > 0.0 {
+            r.hits
+                .retain(|h| h.pinned || h.rerank.is_some_and(|s| s >= min_score));
+        }
+        // Re-order combined crawled hits (`code` + `prose`) by cross-encoder
+        // score (with the same bounded own-project tie-breaker when present)
+        // before truncating to `limit`, so per-corpus reranking cannot leave a
+        // low-scoring prose hit ahead of a high-scoring code hit.
+        let own_mult = cfg.priors.own_project.clamp(1.0, 1.25);
+        let keep_pins = cfg.reranker.keep_pins;
+        let is_sunk = |h: &Hit| {
+            h.explain
+                .iter()
+                .any(|e| e == "archived project: after the others")
+        };
+        r.hits.sort_by(|a, b| {
+            is_sunk(a)
+                .cmp(&is_sunk(b))
+                .then_with(|| (keep_pins && b.pinned).cmp(&(keep_pins && a.pinned)))
+                .then_with(|| {
+                    let eff = |h: &Hit| -> f64 {
+                        let base = h.rerank.unwrap_or(-1.0);
+                        if base > 0.0
+                            && h.explain
+                                .iter()
+                                .any(|e| e.starts_with("rerank #") && e.contains("own project ×"))
+                        {
+                            base * own_mult
+                        } else {
+                            base
+                        }
+                    };
+                    eff(b).total_cmp(&eff(a))
+                })
+                .then_with(|| b.score.total_cmp(&a.score))
+        });
+    }
+    r.hits.truncate(limit);
+    for (i, h) in r.hits.iter_mut().enumerate() {
+        h.rank = i + 1;
+    }
     r.groups = Some(groups);
     Ok(r)
+}
+
+fn has_lexical_hit(h: &Hit) -> bool {
+    if !h.matched.is_empty() {
+        return true;
+    }
+    h.explain.iter().any(|e| {
+        let base = e.rsplit_once(": ").map_or(e.as_str(), |(_, t)| t);
+        base.contains(" #") && !base.starts_with("semantic") && !base.starts_with("rerank ")
+    })
 }
 
 /// Details of the hits, by id.
@@ -1230,6 +1363,189 @@ fn details(pg: &Pg, ids: &[String]) -> Result<HashMap<String, Detail>> {
         .collect())
 }
 
+/// In grouped `prose` results, when both a whole document (`proj:doc.md`) and
+/// a specific `#section` of that same document appear, keep the `#section` (in
+/// the higher slot) and drop the redundant whole-file wrapper.
+fn dedup_prose_file_and_sections(hits: &mut Vec<Hit>) {
+    let mut out: Vec<Hit> = Vec::with_capacity(hits.len());
+    let mut file_pos: HashMap<String, usize> = HashMap::new();
+    let mut has_section: HashSet<String> = HashSet::new();
+    for h in std::mem::take(hits) {
+        let fid = model::file_of(&h.id).to_string();
+        if h.kind == "file" && has_section.contains(&fid) {
+            continue;
+        }
+        if h.kind == "section"
+            && let Some(pos) = file_pos.remove(&fid)
+        {
+            out[pos] = h;
+            has_section.insert(fid);
+            continue;
+        }
+        if h.kind == "file" {
+            file_pos.insert(fid, out.len());
+        } else if h.kind == "section" {
+            has_section.insert(fid);
+        }
+        out.push(h);
+    }
+    *hits = out;
+}
+
+struct MatchedChunk {
+    snippet: String,
+    line_start: i64,
+    line_end: i64,
+    heading: String,
+}
+
+/// Fetches the best-matching chunk per entity id (for the final chosen hits),
+/// narrowing each chunk to the exact matching line window and compact excerpt.
+fn best_chunks(pg: &Pg, ids: &[String], terms: &[String]) -> Result<HashMap<String, MatchedChunk>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows = pg.query(
+        "WITH q AS (
+            SELECT tsq_or(plainto_tsquery('simple', t)) AS s,
+                   tsq_or(plainto_tsquery('english', t)) AS e
+            FROM unnest($2::text[]) AS t
+         )
+         SELECT e.id, e.corpus, c.line_start, c.line_end, c.heading, c.text
+         FROM entities e
+         CROSS JOIN q
+         JOIN LATERAL (
+            SELECT c.line_start, c.line_end, c.heading, c.text
+            FROM chunks c
+            WHERE c.entity_id = CASE
+                    WHEN e.kind IN ('symbol', 'section') THEN split_part(e.id, '#', 1)
+                    ELSE e.id
+                  END
+              AND (e.kind NOT IN ('symbol', 'section')
+                   OR e.line <= 0
+                   OR (e.line BETWEEN c.line_start AND c.line_end))
+            ORDER BY greatest(ts_rank_cd(c.tsv_simple, q.s), ts_rank_cd(c.tsv_en, q.e)) DESC, c.ord
+            LIMIT 1
+         ) c ON true
+         WHERE e.id = ANY($1)",
+        &[&ids, &terms],
+    )?;
+    let mut out = HashMap::with_capacity(rows.len());
+    for r in rows {
+        let id: String = r.get(0);
+        let corpus: String = r.get(1);
+        let chunk_start: i32 = r.get(2);
+        let chunk_end: i32 = r.get(3);
+        let heading: String = r.get(4);
+        let text: String = r.get(5);
+        // Session and pasted chunks store turn numbers in `line_start..line_end`,
+        // not file line numbers — preserve the turn range instead of adding a
+        // rendered text line offset.
+        let is_turns = matches!(corpus.as_str(), "session" | "pasted");
+        let (snippet, line_start, line_end) = compact_snippet(
+            &text,
+            i64::from(chunk_start),
+            i64::from(chunk_end),
+            terms,
+            240,
+            is_turns,
+        );
+        if !snippet.is_empty() {
+            out.insert(
+                id,
+                MatchedChunk {
+                    snippet,
+                    line_start,
+                    line_end,
+                    heading: heading.trim().to_string(),
+                },
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// Extracts a compact 1-3 line excerpt centered on the line inside `text` that
+/// matches the most query terms, returning `(excerpt, start_line, end_line)`.
+fn compact_snippet(
+    text: &str,
+    chunk_start: i64,
+    chunk_end: i64,
+    terms: &[String],
+    max_chars: usize,
+    is_turns: bool,
+) -> (String, i64, i64) {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() {
+        return (String::new(), 0, 0);
+    }
+    let lowered_terms: Vec<String> = terms
+        .iter()
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| t.len() >= 2)
+        .collect();
+    let mut best_idx = 0usize;
+    let mut best_hits = 0usize;
+    if !lowered_terms.is_empty() {
+        for (idx, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let low = trimmed.to_ascii_lowercase();
+            let hits = lowered_terms
+                .iter()
+                .filter(|t| low.contains(t.as_str()))
+                .count();
+            if hits > best_hits {
+                best_hits = hits;
+                best_idx = idx;
+            }
+        }
+    }
+    // If no literal term hit, start at the first non-blank line.
+    if best_hits == 0 {
+        best_idx = lines.iter().position(|l| !l.trim().is_empty()).unwrap_or(0);
+    }
+    // Collect up to 3 compact lines starting at `best_idx` (or 1 line before if
+    // `best_idx` is short and preceded by a non-blank context line).
+    let mut parts: Vec<String> = Vec::new();
+    let mut start_idx = best_idx;
+    let mut end_idx = best_idx;
+    let mut len = 0usize;
+    for (offset, raw) in lines[best_idx..].iter().take(4).enumerate() {
+        let cleaned = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+        if cleaned.is_empty() {
+            if !parts.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if parts.is_empty() {
+            start_idx = best_idx + offset;
+        } else if len + cleaned.chars().count() + 3 > max_chars {
+            break;
+        }
+        len += cleaned.chars().count() + 3;
+        end_idx = best_idx + offset;
+        parts.push(cleaned);
+        if parts.len() >= 3 || len >= max_chars {
+            break;
+        }
+    }
+    let joined = crate::extract::clip(&parts.join(" | "), max_chars);
+    let (s_line, e_line) = if is_turns {
+        (chunk_start, chunk_end.max(chunk_start))
+    } else if chunk_start > 0 {
+        let s = chunk_start + start_idx as i64;
+        let e = (chunk_start + end_idx as i64).min(chunk_end.max(s));
+        (s, e)
+    } else {
+        (0, 0)
+    };
+    (joined, s_line, e_line)
+}
+
 /// v1's `--kind file`: every kind searched, a symbol or section counting for
 /// its file, one row per file.
 fn search_files(
@@ -1249,7 +1565,7 @@ fn search_files(
         limit: limit * pg.cfg.search.files_depth_factor,
         ..o.clone()
     };
-    let mut r = search_entities(pg, &inner, embed, lexical, rerank)?;
+    let mut r = search_entities(pg, &inner, embed, lexical, rerank, None)?;
     let t0 = Instant::now();
     let capped = pg.cfg.cross.top_cap > 0 && r.cross.as_ref().is_some_and(|c| c.spans.len() >= 2);
     let file_ids: Vec<String> = r
@@ -1308,6 +1624,10 @@ fn search_files(
                 pinned: h.pinned,
                 rerank: h.rerank,
                 origin_host: d.origin_host.clone(),
+                snippet: h.snippet,
+                snippet_start: h.snippet_start,
+                snippet_end: h.snippet_end,
+                snippet_heading: h.snippet_heading,
             }
         };
         hits.push(Hit {
@@ -1602,6 +1922,7 @@ fn search_entities(
     embed: Option<QueryEmbed>,
     lexical: Lexical,
     rerank: Option<&super::rerank::Client>,
+    grouped_caps: Option<&HashMap<String, usize>>,
 ) -> Result<SearchResult> {
     let terms = names::query_terms(&o.query);
     if terms.is_empty() {
@@ -1681,13 +2002,20 @@ fn search_entities(
         soften(&mut near);
         info.softened = true;
     }
+    // Scope `HERE` local lists strictly to the caller's own project (never
+    // every depended-on workspace), so a large dependency like `makepad`
+    // cannot flood the local lists with thousands of unrelated files.
     let mut local = cfg.search.local_lists
-        && !near.is_empty()
+        && !o.caller_project.is_empty()
+        && near.contains_key(&o.caller_project)
         && o.project.is_empty()
         && o.scope.is_empty()
         && !info.softened;
-    let mut near_names: Vec<String> = near.keys().cloned().collect();
-    near_names.sort();
+    let mut near_names: Vec<String> = if local {
+        vec![o.caller_project.clone()]
+    } else {
+        Vec::new()
+    };
     lap(&mut ms, "context");
     let mapping = label_matches(pg, &o.query, o)?;
     lap(&mut ms, "labels");
@@ -2331,18 +2659,29 @@ fn search_entities(
         HashMap::new()
     };
     // When `local_lists` is active and the query did not name another project,
-    // preserve `cfg.priors.own_project` (3×) on the caller's own project during
-    // rerank sorting (never on dependencies, so a large dependency cannot shadow
-    // unrelated repos). Real in-project matches (e.g. 0.40 × 3 = 1.20) stay #1,
-    // while genuine cross-project/remote matches (0.85–0.99) still easily beat
-    // weak cwd hits (0.01 × 3 = 0.03).
+    // apply a gentle own-project tie-breaker (capped at 1.25×) during rerank
+    // sorting so genuine cwd matches stay #1 without letting a mediocre cwd hit
+    // (0.35) outrank a near-exact cross-project match (0.99).
     let rerank_near: HashMap<String, f64> =
         if !global_scores.is_empty() && named_other.is_empty() && !o.caller_project.is_empty() {
             let mut m = HashMap::new();
-            m.insert(o.caller_project.clone(), cfg.priors.own_project.max(1.0));
+            m.insert(
+                o.caller_project.clone(),
+                cfg.priors.own_project.clamp(1.0, 1.25),
+            );
             m
         } else {
             HashMap::new()
+        };
+
+    // Pre-rerank per-project diversity cap for unscoped cross-project pools:
+    // prevent any single large non-caller repo from taking every reranker slot
+    // before the cross-encoder gets to judge other repos on equal footing.
+    let max_per_project: Option<usize> =
+        if o.project.is_empty() && o.under.is_empty() && o.scope.is_empty() && keys.len() < 2 {
+            Some((flat_pool / 3).clamp(4, 8))
+        } else {
+            None
         };
 
     // The reranker, on each corpus's top candidates; each one's score.
@@ -2369,14 +2708,17 @@ fn search_entities(
             &pins,
             &mut explain,
             &mut rerank_of,
-            // The crawled corpora rerank as one pool (a flat answer); the
-            // side corpora each their own top.
-            corpora
-                .iter()
-                .all(|c| CRAWLED.contains(&c.as_str()))
+            // Flat searches rerank crawled corpora as one shared pool; multi-corpus
+            // grouped searches rerank each corpus in its own slots (capped at
+            // `flat_pool` for crawled corpora) in a single batched `/score` call so
+            // prose never starves code or vice versa.
+            (grouped_caps.is_none() && corpora.iter().all(|c| CRAWLED.contains(&c.as_str())))
                 .then_some(flat_pool),
+            flat_pool,
             (!global_scores.is_empty()).then_some(&global_scores),
             (!rerank_near.is_empty()).then_some(&rerank_near),
+            &o.caller_project,
+            max_per_project,
         );
         lap(&mut ms, "rerank");
         info
@@ -2384,13 +2726,23 @@ fn search_entities(
     // A pool the slots filled may hold an archived candidate, which the
     // reranker may have moved up: down again.
     sink(&mut order, &cands, &sunk);
-    // At most two results per file, plus cross-device dedup for identical
+    // At most `per_file` results per file, plus cross-device dedup for identical
     // `(display_project, rel, file_content_key)` across devices while keeping
     // diverged branches/edits distinct (`2b-4`).
     let mut per_file: HashMap<String, usize> = HashMap::new();
+    let mut per_corpus: HashMap<String, usize> = HashMap::new();
     let mut seen_cross_device: HashSet<(String, String, String, String, String)> = HashSet::new();
     let mut chosen: Vec<(String, f64)> = Vec::new();
     for (id, s) in order {
+        let corpus_name = cands.get(&id).map(|c| c.corpus.as_str()).unwrap_or("");
+        if let Some(caps) = grouped_caps {
+            let Some(&cap) = caps.get(corpus_name) else {
+                continue;
+            };
+            if per_corpus.get(corpus_name).copied().unwrap_or(0) >= cap {
+                continue;
+            }
+        }
         if has_multi_origin
             && origin_filter.is_none()
             && let Some(c) = cands.get(&id)
@@ -2417,8 +2769,18 @@ fn search_entities(
             continue;
         }
         *n += 1;
+        if grouped_caps.is_some() {
+            *per_corpus.entry(corpus_name.to_string()).or_insert(0) += 1;
+        }
         chosen.push((id, s));
-        if chosen.len() >= limit {
+        if let Some(caps) = grouped_caps {
+            if caps
+                .iter()
+                .all(|(c, &cap)| per_corpus.get(c).copied().unwrap_or(0) >= cap)
+            {
+                break;
+            }
+        } else if chosen.len() >= limit {
             break;
         }
     }
@@ -2426,6 +2788,7 @@ fn search_entities(
     lap(&mut ms, "fuse and priors");
     let ids: Vec<String> = chosen.iter().map(|(i, _)| i.clone()).collect();
     let det = details(pg, &ids)?;
+    let snippets = best_chunks(pg, &ids, &content).unwrap_or_default();
     let mut hits = Vec::new();
     for (id, s) in chosen {
         let Some(d) = det.get(&id) else { continue };
@@ -2439,6 +2802,7 @@ fn search_entities(
         if sunk.contains(&e.project) {
             ex.push("archived project: after the others".into());
         }
+        let snip = snippets.get(&id);
         hits.push(Hit {
             rank: hits.len() + 1,
             id: id.clone(),
@@ -2463,6 +2827,10 @@ fn search_entities(
             pinned: pinned_ids.contains(&id),
             rerank: rerank_of.get(&id).copied(),
             origin_host: d.origin_host.clone(),
+            snippet: snip.map(|c| c.snippet.clone()).unwrap_or_default(),
+            snippet_start: snip.map_or(0, |c| c.line_start),
+            snippet_end: snip.map_or(0, |c| c.line_end),
+            snippet_heading: snip.map(|c| c.heading.clone()).unwrap_or_default(),
         });
     }
     lap(&mut ms, "results");
@@ -2500,62 +2868,105 @@ fn apply_rerank(
     explain: &mut HashMap<String, Vec<String>>,
     rerank_of: &mut HashMap<String, f64>,
     pool: Option<usize>,
+    crawled_cap: usize,
     global_scores: Option<&HashMap<String, f64>>,
     rerank_near: Option<&HashMap<String, f64>>,
+    caller_project: &str,
+    max_per_project: Option<usize>,
 ) -> RerankInfo {
     let cfg = &pg.cfg.reranker;
     let mut info = RerankInfo {
         model: cfg.model.clone(),
         ..Default::default()
     };
+    let select_diverse = |non_pinned: &[usize], budget: usize| -> Vec<usize> {
+        let Some(cap) = max_per_project else {
+            return non_pinned.iter().copied().take(budget).collect();
+        };
+        let mut chosen = Vec::with_capacity(budget.min(non_pinned.len()));
+        let mut overflow = Vec::new();
+        let mut per_proj: HashMap<&str, usize> = HashMap::new();
+        for &i in non_pinned {
+            let proj = cands
+                .get(&order[i].0)
+                .map(|c| c.project.as_str())
+                .unwrap_or("");
+            if !proj.is_empty() && proj != caller_project {
+                let n = per_proj.entry(proj).or_insert(0);
+                if *n >= cap {
+                    overflow.push(i);
+                    continue;
+                }
+                *n += 1;
+            }
+            chosen.push(i);
+            if chosen.len() >= budget {
+                break;
+            }
+        }
+        for i in overflow {
+            if chosen.len() >= budget {
+                break;
+            }
+            chosen.push(i);
+        }
+        chosen
+    };
     // Each corpus's top places (indexes into order), pins left out; one
     // pool of `pool` across corpora for a flat search. When `local_lists`
     // boosted the caller's project (`global_scores` is Some), keep the full
-    // `budget` of boosted candidates and append up to `min(budget / 2, 12)`
-    // top unboosted global candidates into the same reranker batch so strong
-    // cross-project and remote hits are never starved out of the reranker.
-    let mut by_corpus: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    if let Some(gscores) = global_scores {
-        let mut all_by_corpus: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for (i, (id, _)) in order.iter().enumerate() {
-            let corpus = match pool {
-                Some(_) => "flat",
-                None => cands.get(id).map(|c| c.corpus.as_str()).unwrap_or("code"),
-            };
-            all_by_corpus.entry(corpus.to_string()).or_default().push(i);
+    // `budget` of boosted candidates (with per-project diversity cap on
+    // non-caller projects) and append up to `min(budget / 2, 12)` top
+    // unboosted global candidates into the same reranker batch.
+    // Each corpus maps to `(chosen_slots, target_slots)` where `chosen_slots`
+    // are the candidates selected for reranking (potentially non-contiguous
+    // when `select_diverse` skips dominant-project overflow) and `target_slots`
+    // are the corpus's top `chosen_slots.len()` non-pinned indices in `order`.
+    // Writing reranked candidates into `target_slots` (and moving displaced
+    // unreranked overflow into vacated slots) guarantees every reranked item
+    // ranks ahead of every unreranked overflow item.
+    let mut by_corpus: BTreeMap<String, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
+    let effective_depth = |corpus: &str| -> usize {
+        pool.unwrap_or_else(|| {
+            let d = cfg.depth.get(corpus).copied().unwrap_or(0);
+            if CRAWLED.contains(&corpus) && crawled_cap > 0 {
+                d.min(crawled_cap)
+            } else {
+                d
+            }
+        })
+    };
+    let mut all_by_corpus: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (i, (id, _)) in order.iter().enumerate() {
+        let corpus = match pool {
+            Some(_) => "flat",
+            None => cands.get(id).map(|c| c.corpus.as_str()).unwrap_or("code"),
+        };
+        all_by_corpus.entry(corpus.to_string()).or_default().push(i);
+    }
+    for (corpus, idxs) in all_by_corpus {
+        let depth = effective_depth(&corpus);
+        if depth == 0 {
+            continue;
         }
-        for (corpus, idxs) in all_by_corpus {
-            let depth = pool.unwrap_or_else(|| cfg.depth.get(&corpus).copied().unwrap_or(0));
-            if depth == 0 {
-                continue;
-            }
-            let non_pinned: Vec<usize> = idxs
-                .iter()
-                .copied()
-                .filter(|&i| !pins.contains(&order[i].0))
-                .collect();
-            let pinned_in_top = idxs
-                .iter()
-                .take(depth)
-                .filter(|&&i| pins.contains(&order[i].0))
-                .count();
-            let budget = depth.saturating_sub(pinned_in_top);
-            if budget == 0 || non_pinned.is_empty() {
-                continue;
-            }
-            // Keep all `budget` boosted candidates (zero eviction of cwd hits),
-            // and append up to `global_extra` top unboosted global candidates
-            // into the same reranker batch so strong cross-project/remote hits
-            // are always judged by the reranker alongside cwd candidates.
+        let non_pinned: Vec<usize> = idxs
+            .iter()
+            .copied()
+            .filter(|&i| !pins.contains(&order[i].0))
+            .collect();
+        let pinned_in_top = idxs
+            .iter()
+            .take(depth)
+            .filter(|&&i| pins.contains(&order[i].0))
+            .count();
+        let budget = depth.saturating_sub(pinned_in_top);
+        if budget == 0 || non_pinned.is_empty() {
+            continue;
+        }
+        let mut chosen = select_diverse(&non_pinned, budget);
+        if let Some(gscores) = global_scores {
             let global_extra = (budget / 2).clamp(1, 12);
-            let mut chosen: Vec<usize> =
-                Vec::with_capacity((budget + global_extra).min(non_pinned.len()));
-            let mut picked: HashSet<usize> =
-                HashSet::with_capacity((budget + global_extra).min(non_pinned.len()));
-            for &i in non_pinned.iter().take(budget) {
-                picked.insert(i);
-                chosen.push(i);
-            }
+            let mut picked: HashSet<usize> = chosen.iter().copied().collect();
             let mut by_global: Vec<(usize, f64)> = non_pinned
                 .iter()
                 .copied()
@@ -2563,65 +2974,66 @@ fn apply_rerank(
                 .filter_map(|i| gscores.get(&order[i].0).copied().map(|gs| (i, gs)))
                 .collect();
             by_global.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            for (i, _) in by_global.into_iter().take(global_extra) {
-                picked.insert(i);
-                chosen.push(i);
-            }
-            chosen.sort_unstable();
-            if !chosen.is_empty() {
-                by_corpus.insert(corpus, chosen);
+            let global_order: Vec<usize> = by_global.into_iter().map(|(i, _)| i).collect();
+            for i in select_diverse(&global_order, global_extra) {
+                if picked.insert(i) {
+                    chosen.push(i);
+                }
             }
         }
-    } else {
-        let mut seen: HashMap<String, usize> = HashMap::new();
-        for (i, (id, _)) in order.iter().enumerate() {
-            let corpus = match pool {
-                Some(_) => "flat",
-                None => cands.get(id).map(|c| c.corpus.as_str()).unwrap_or("code"),
-            };
-            let depth = pool.unwrap_or_else(|| cfg.depth.get(corpus).copied().unwrap_or(0));
-            let n = seen.entry(corpus.to_string()).or_insert(0);
-            if *n >= depth {
-                continue;
-            }
-            *n += 1;
-            if !pins.contains(id) {
-                by_corpus.entry(corpus.to_string()).or_default().push(i);
-            }
+        chosen.sort_unstable();
+        if !chosen.is_empty() {
+            let target_slots: Vec<usize> = non_pinned.iter().copied().take(chosen.len()).collect();
+            by_corpus.insert(corpus, (chosen, target_slots));
         }
     }
     info.depth = match pool {
         Some(d) => [("flat".to_string(), d)].into(),
-        None => cfg.depth.clone(),
+        None => cfg
+            .depth
+            .iter()
+            .map(|(c, &d)| {
+                let eff = if CRAWLED.contains(&c.as_str()) && crawled_cap > 0 {
+                    d.min(crawled_cap)
+                } else {
+                    d
+                };
+                (c.clone(), eff)
+            })
+            .collect(),
     };
     let t0 = Instant::now();
-    // Each slot scored against its own query (a caller's part, else the
-    // whole query): one call per query.
-    let result = (|| -> Result<Vec<(Vec<usize>, Vec<f64>)>> {
-        let mut out = Vec::new();
-        for slots in by_corpus.values() {
-            let mut by_query: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    // Batch all candidates across corpora that share the same query into ONE
+    // SQL text fetch + ONE reranker HTTP `/score` call (collapses 4 serial
+    // side-corpus round-trips into 1 while keeping per-corpus slot sorting).
+    type CorpusRerank = (Vec<usize>, Vec<usize>, Vec<f64>);
+    let result = (|| -> Result<Vec<CorpusRerank>> {
+        let mut by_query: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (slots, _) in by_corpus.values() {
             for &i in slots {
                 let q = query_of.get(&order[i].0).map_or(query, String::as_str);
                 by_query.entry(q).or_default().push(i);
             }
-            let mut scores: HashMap<usize, f64> = HashMap::new();
-            for (q, qs) in &by_query {
-                let ids: Vec<String> = qs.iter().map(|&i| order[i].0.clone()).collect();
-                let docs = super::rerank::texts(pg, &ids, terms)?;
-                for (&i, s) in qs.iter().zip(rc.score(q, &docs)?) {
-                    scores.insert(i, s);
-                }
+        }
+        let mut scores: HashMap<usize, f64> = HashMap::new();
+        for (q, qs) in &by_query {
+            let ids: Vec<String> = qs.iter().map(|&i| order[i].0.clone()).collect();
+            let docs = super::rerank::texts(pg, &ids, terms)?;
+            for (&i, s) in qs.iter().zip(rc.score(q, &docs)?) {
+                scores.insert(i, s);
             }
+        }
+        let mut out = Vec::with_capacity(by_corpus.len());
+        for (slots, target_slots) in by_corpus.values() {
             let s: Vec<f64> = slots.iter().map(|i| scores[i]).collect();
-            out.push((slots.clone(), s));
+            out.push((slots.clone(), target_slots.clone(), s));
         }
         Ok(out)
     })();
     info.ms = round1(t0.elapsed().as_secs_f64() * 1000.0);
     match result {
         Ok(scored) => {
-            for (slots, scores) in scored {
+            for (slots, target_slots, scores) in scored {
                 info.scored += slots.len();
                 for &s in &scores {
                     info.top = Some(info.top.map_or(s, |t: f64| t.max(s)));
@@ -2647,8 +3059,23 @@ fn apply_rerank(
                     .iter()
                     .map(|(i, _, _, _)| order[*i].clone())
                     .collect();
-                for (k, (&slot, (id_score, (_, s, _, mult)))) in
-                    slots.iter().zip(moved.into_iter().zip(&ranked)).enumerate()
+                let chosen_set: HashSet<usize> = slots.iter().copied().collect();
+                let target_set: HashSet<usize> = target_slots.iter().copied().collect();
+                let displaced: Vec<(String, f64)> = target_slots
+                    .iter()
+                    .filter(|i| !chosen_set.contains(i))
+                    .map(|&i| order[i].clone())
+                    .collect();
+                let vacated: Vec<usize> = slots
+                    .iter()
+                    .copied()
+                    .filter(|i| !target_set.contains(i))
+                    .collect();
+                debug_assert_eq!(displaced.len(), vacated.len());
+                for (k, (&dst, (id_score, (_, s, _, mult)))) in target_slots
+                    .iter()
+                    .zip(moved.into_iter().zip(&ranked))
+                    .enumerate()
                 {
                     let note = if *mult > 1.0 {
                         format!("rerank #{} ({s:.3}, own project ×{mult})", k + 1)
@@ -2660,14 +3087,17 @@ fn apply_rerank(
                         .or_default()
                         .insert(0, note);
                     rerank_of.insert(id_score.0.clone(), *s);
-                    order[slot] = id_score;
+                    order[dst] = id_score;
+                }
+                for (dst, val) in vacated.into_iter().zip(displaced) {
+                    order[dst] = val;
                 }
             }
             info.ok = true;
         }
         Err(e) => {
             info.error = Some(format!("{e:#}"));
-            for slots in by_corpus.values() {
+            for (slots, _) in by_corpus.values() {
                 for &i in slots {
                     explain
                         .entry(order[i].0.clone())
