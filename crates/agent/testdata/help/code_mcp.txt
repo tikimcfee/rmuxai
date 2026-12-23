@@ -1,0 +1,23 @@
+Serves the five deterministic code-intelligence lenses as Model Context
+Protocol (MCP) tools over stdio (newline-delimited JSON-RPC 2.0), keeping
+one warm LSP connection per workspace across calls.
+
+Usage:
+  agent code mcp [flags]
+
+Examples:
+  agent code mcp
+  agent code mcp --root ~/dev/rmuxai
+
+Flags:
+      --direct        Spawn rust-analyzer directly instead of connecting via lspmux
+  -h, --help          help for mcp
+      --no-lsp        Run syntax/cargo/git only without LSP
+      --root string   Default workspace root directory
+      --timeout int   LSP request/startup timeout in seconds (default 30)
+
+Global Flags:
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
+      --termd-ns string         g3d-termd namespace (default: agents; never default)

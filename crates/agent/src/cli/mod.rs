@@ -214,7 +214,7 @@ commands! {
         deliver events transcript report
     }
     tools "Tools and state:" {
-        state stage index friction task dream run
+        state stage index code friction task dream run
         focus roster
     }
     host "Host and setup:" {

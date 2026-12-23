@@ -36,6 +36,7 @@ agent-manage.workspace = true
 agent-dream.workspace = true
 agent-roster.workspace = true
 agent-index.workspace = true
+agent-code.workspace = true
 agent-practice.workspace = true
 agent-source.workspace = true
 # termd's wire types, for attach, capture, and stream tests.

@@ -1,0 +1,29 @@
+Outline prints the structural skeleton of a Rust file or directory: modules,
+structs, enums, traits, impl blocks, functions, and methods with exact
+1-indexed line spans and signatures, omitting function bodies.
+
+For a single file, it prefers LSP documentSymbol when warm and falls back to
+ast-grep. For directories, it scans Rust files with ast-grep in milliseconds.
+
+Usage:
+  agent code outline [path] [flags]
+
+Examples:
+  agent code outline crates/agent-index/src/pg/rerank.rs
+  agent code outline crates/agent-code/src
+  agent code outline src/lib.rs --no-lsp --json
+
+Flags:
+      --direct          Spawn rust-analyzer directly instead of connecting via lspmux
+  -h, --help            help for outline
+      --json            Print the outline as JSON
+      --max-files int   Maximum Rust files to outline in a directory (default 40)
+      --no-lsp          Always use fast syntax-only ast-grep without LSP
+      --root string     Workspace root directory (default: auto-detected)
+      --timeout int     LSP request/startup timeout in seconds (default 30)
+
+Global Flags:
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
+      --termd-ns string         g3d-termd namespace (default: agents; never default)

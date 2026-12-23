@@ -28,6 +28,7 @@ dependencies = [
  "agent-buildinfo",
  "agent-bus",
  "agent-claudereg",
+ "agent-code",
  "agent-discovery",
  "agent-dream",
  "agent-fleet",
@@ -162,6 +163,17 @@ dependencies = [
  "anyhow",
  "jiff 1.0.3",
  "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "agent-code"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",

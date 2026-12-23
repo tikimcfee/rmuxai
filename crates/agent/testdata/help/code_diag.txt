@@ -1,0 +1,31 @@
+Diag returns compact, deduplicated compiler errors and warnings with exact
+path:line:col locations, codes, labels, and help suggestions.
+
+By default it runs `cargo check --message-format=json` scoped to `-p` or the
+nearest Cargo package for `path`. Pass `--lsp` on a single file for instant
+diagnostics from the warm rust-analyzer instance.
+
+Usage:
+  agent code diag [path] [flags]
+
+Examples:
+  agent code diag -p agent-code
+  agent code diag crates/agent-code/src/lsp.rs --lsp
+  agent code diag --errors-only --json
+
+Flags:
+      --all-targets      Check tests, examples, and benches too
+      --direct           Spawn rust-analyzer directly instead of connecting via lspmux
+      --errors-only      Show errors only (hide warnings)
+  -h, --help             help for diag
+      --json             Print diagnostics as JSON
+      --lsp              Query warm LSP diagnostics for a single file instead of cargo check
+  -p, --package string   Cargo package to check (-p)
+      --root string      Workspace root directory (default: auto-detected)
+      --timeout int      LSP request/startup timeout in seconds (default 30)
+
+Global Flags:
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
+      --termd-ns string         g3d-termd namespace (default: agents; never default)

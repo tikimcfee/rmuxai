@@ -1,0 +1,30 @@
+Slice extracts just the requested symbol body (including attached doc
+comments and attributes) or an explicit line range, returning a stable
+`slice://` handle and line-numbered source code.
+
+Targets: `file.rs:Symbol`, `file.rs:Type::method`, `file.rs:10-45`,
+`file.rs:42` (enclosing item), a bare workspace `Symbol`, or a `slice://`
+or `sym://` handle.
+
+Usage:
+  agent code slice <target> [flags]
+
+Examples:
+  agent code slice crates/agent-index/src/pg/rerank.rs:texts
+  agent code slice crates/agent-index/src/summarize.rs:Fingerprint::key
+  agent code slice crates/agent-code/src/handles.rs:1-40 --json
+
+Flags:
+      --context int   Extra lines of context above and below the slice
+      --direct        Spawn rust-analyzer directly instead of connecting via lspmux
+  -h, --help          help for slice
+      --json          Print the slice as JSON
+      --no-lsp        Resolve file targets via AST only without LSP
+      --root string   Workspace root directory (default: auto-detected)
+      --timeout int   LSP request/startup timeout in seconds (default 30)
+
+Global Flags:
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
+      --termd-ns string         g3d-termd namespace (default: agents; never default)

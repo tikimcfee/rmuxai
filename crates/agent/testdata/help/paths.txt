@@ -186,6 +186,13 @@ index alias
 index alias add
 index lexicon
 index lexicon import
+code
+code inspect
+code outline
+code slice
+code refs
+code diag
+code mcp
 practice
 practice status
 practice check

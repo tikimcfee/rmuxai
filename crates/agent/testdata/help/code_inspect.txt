@@ -1,0 +1,34 @@
+Inspect resolves a symbol (`Fingerprint::key`, `apply_rerank`), a file line
+(`path/file.rs:42` or `path/file.rs:42:10`), a file symbol (`file.rs:foo`),
+or a `sym://` handle and prints one compact multi-lens view:
+
+  1. Exact declaration, resolved type signature, and doc comment (LSP hover)
+  2. AST structure and trait implementations
+  3. Incoming callers and cross-crate references grouped by file
+  4. Live diagnostics touching the file/symbol
+  5. Recent git commits touching that symbol's line range
+
+Usage:
+  agent code inspect <target> [flags]
+
+Examples:
+  agent code inspect Fingerprint::key
+  agent code inspect crates/agent-index/src/pg/search.rs:apply_rerank
+  agent code inspect crates/agent-index/src/summarize.rs:1345 --json
+
+Flags:
+      --direct         Spawn rust-analyzer directly instead of connecting via lspmux
+  -h, --help           help for inspect
+      --json           Print the inspection result as JSON
+      --max-refs int   Maximum references/callers to display (default 25)
+      --no-diag        Skip LSP diagnostics
+      --no-git         Skip symbol-scoped git commit history
+      --no-lsp         Syntax-only mode (do not connect to lspmux or rust-analyzer)
+      --root string    Workspace root directory (default: auto-detected)
+      --timeout int    LSP request/startup timeout in seconds (default 30)
+
+Global Flags:
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
+      --termd-ns string         g3d-termd namespace (default: agents; never default)

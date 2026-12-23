@@ -1,0 +1,28 @@
+Refs queries rust-analyzer (via lspmux when available) for incoming call
+hierarchy callers, trait/type implementations, and cross-crate references
+for a symbol, file:line, or file:Symbol.
+
+Usage:
+  agent code refs <target> [flags]
+
+Examples:
+  agent code refs apply_rerank
+  agent code refs crates/agent-index/src/summarize.rs:Fingerprint::key --callers
+  agent code refs RpcClient --impls --json
+
+Flags:
+      --callers        Only show incoming call-hierarchy callers
+      --direct         Spawn rust-analyzer directly instead of connecting via lspmux
+  -h, --help           help for refs
+      --impls          Only show trait or type implementations
+      --include-decl   Include the declaration site in references
+      --json           Print references as JSON
+      --limit int      Maximum reference sites to return (default 60)
+      --root string    Workspace root directory (default: auto-detected)
+      --timeout int    LSP request/startup timeout in seconds (default 30)
+
+Global Flags:
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
+      --termd-ns string         g3d-termd namespace (default: agents; never default)

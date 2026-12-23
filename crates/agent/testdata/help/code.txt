@@ -1,0 +1,44 @@
+Code gives coding agents compiler-accurate and AST-accurate views of Rust
+workspaces without dumping whole files or relying on regex guesses.
+
+It connects to a shared warm rust-analyzer via lspmux when running (falling
+back to direct rust-analyzer otherwise), uses ast-grep for instant syntax
+outlines, cargo check --message-format=json (or LSP) for deduplicated
+compiler diagnostics, and git log -L for symbol-scoped commit history.
+
+Every command prints compact, token-budgeted text with stable context handles
+(sym://, outline://, slice://, diag://) and supports --json for tools and
+the Context Compiler. `agent code mcp` exposes the same five lenses over
+stdio as an MCP server reusing one warm LSP session.
+
+Usage:
+  agent code [flags]
+  agent code [command]
+
+Examples:
+  agent code inspect Fingerprint::key
+  agent code inspect crates/agent-index/src/summarize.rs:1345
+  agent code outline crates/agent-index/src/pg/search.rs
+  agent code slice crates/agent-index/src/pg/rerank.rs:texts
+  agent code refs apply_rerank
+  agent code diag -p agent-code
+  agent code mcp
+
+Available Commands:
+  inspect     4-in-1 symbol lens: definition/type, AST structure, callers/refs, diagnostics, history
+  outline     Progressive-disclosure symbol skeleton with exact line spans (no bodies)
+  slice       Read one symbol's exact body or an explicit line range with line numbers
+  refs        Compiler-exact callers, cross-crate references, and trait implementations
+  diag        Structured, deduplicated compiler errors and warnings
+  mcp         Run a stdio MCP server exposing code_inspect, code_outline, code_slice, code_refs, code_diag
+
+Flags:
+  -h, --help   help for code
+
+Global Flags:
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
+      --termd-ns string         g3d-termd namespace (default: agents; never default)
+
+Use "agent code [command] --help" for more information about a command.
