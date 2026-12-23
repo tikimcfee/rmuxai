@@ -319,16 +319,18 @@ pub fn send_with_fds(
 }
 
 fn send_with_fds_blocking_loop(
-    fd: RawFd,
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(unused_variables))] fd: RawFd,
     mut try_send: impl FnMut() -> io::Result<usize>,
 ) -> io::Result<usize> {
     loop {
         match try_send() {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            #[cfg(any(target_os = "macos", test))]
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                // On a blocking socket, `WouldBlock` arises from macOS XNU's
+                // On a blocking socket on macOS, `WouldBlock` arises from XNU's
                 // transient `EMSGSIZE` under backpressure; wait for `POLLOUT`
-                // and retry with the same ancillary FDs attached.
+                // and retry with the same ancillary FDs attached. Gated off on
+                // Linux so a caller's `SO_SNDTIMEO` is never swallowed.
                 // SAFETY: querying `O_NONBLOCK` on an open socket descriptor.
                 let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
                 if fl >= 0 && (fl & libc::O_NONBLOCK) == 0 {
@@ -541,6 +543,17 @@ mod tests {
 
     #[test]
     fn scm_rights_excess_fds_rejected_and_closed_without_touching_stdio() {
+        use std::time::Duration;
+
+        fn fd_stat_id(fd: RawFd) -> Option<(u64, u64)> {
+            // SAFETY: zeroed `libc::stat` filled by `fstat` on `fd`.
+            unsafe {
+                let mut st: libc::stat = std::mem::zeroed();
+                (libc::fstat(fd, &raw mut st) == 0).then_some((st.st_dev as u64, st.st_ino as u64))
+            }
+        }
+        let stdio_before = [fd_stat_id(0), fd_stat_id(1), fd_stat_id(2)];
+
         // Cross-platform (Linux + macOS): sending more FDs than `max_fds`
         // (including `max_fds = 0` and `max_fds = 1` where x86_64 CMSG_SPACE
         // padding fits 2 FDs) must return `InvalidData`, close every excess FD,
@@ -558,7 +571,7 @@ mod tests {
         // Drop sender's ends of the transferred sockets so only `y1..y3` remain;
         // once `recv_with_fds` rejects and closes all 3 received duplicates,
         // reading from `y1..y3` MUST hit immediate EOF (proving every excess FD
-        // was actually closed!).
+        // was actually closed; short read timeout prevents hangs on regression).
         drop((x1, x2, x3));
 
         let mut buf = [0u8; 16];
@@ -566,6 +579,8 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
 
         for (i, mut peer) in [y1, y2, y3].into_iter().enumerate() {
+            peer.set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set_read_timeout");
             let mut one = [0u8; 1];
             assert_eq!(
                 peer.read(&mut one).expect("peer read"),
@@ -577,6 +592,8 @@ mod tests {
         // Send 2 FDs into `max_fds = 1` (exercises Linux x86_64 CMSG_SPACE padding too).
         let (u1, mut v1) = UnixStream::pair().expect("u1");
         let (u2, mut v2) = UnixStream::pair().expect("u2");
+        v1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        v2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         assert_eq!(
             send_with_fds(&a, b"p2", &[u1.as_fd(), u2.as_fd()]).expect("send 2 fds"),
             2
@@ -591,6 +608,8 @@ mod tests {
         // Send 2 FDs into `max_fds = 0`.
         let (z1, mut w1) = UnixStream::pair().expect("z1");
         let (z2, mut w2) = UnixStream::pair().expect("z2");
+        w1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        w2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         assert_eq!(
             send_with_fds(&a, b"no", &[z1.as_fd(), z2.as_fd()]).expect("send 2 fds"),
             2
@@ -601,10 +620,11 @@ mod tests {
         assert_eq!(w1.read(&mut one).unwrap(), 0, "z1 leaked");
         assert_eq!(w2.read(&mut one).unwrap(), 0, "z2 leaked");
 
-        // Verify stdio descriptors 0..=2 were never touched (or remain valid if open).
-        // SAFETY: `F_GETFD` is read-only and safe on any descriptor number.
-        let std_ok = (0..=2).any(|fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0);
-        assert!(std_ok, "stdio descriptors must remain intact");
+        let stdio_after = [fd_stat_id(0), fd_stat_id(1), fd_stat_id(2)];
+        assert_eq!(
+            stdio_after, stdio_before,
+            "stdio descriptors 0..=2 must remain untouched"
+        );
     }
 
     #[test]

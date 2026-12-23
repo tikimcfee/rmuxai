@@ -891,16 +891,15 @@ pub fn run_accept_loop(
                             }
                         }
                     }
-                    // Only park waiting on a `ClientSlotGuard` drop if at least one
-                    // client slot is active; with zero active clients nothing could
-                    // ever signal `rearm_wr`.
-                    if state.active_clients.load(Ordering::Acquire) > 0 {
-                        state.accept_paused.store(true, Ordering::SeqCst);
-                        if state.rearm_seq.load(Ordering::SeqCst) != seq_before {
-                            state.accept_paused.store(false, Ordering::SeqCst);
-                        } else {
-                            listener_paused = true;
-                        }
+                    // Pause listening until either a `ClientSlotGuard` drops or
+                    // the owner calls `AcceptLoopHandle::rearm_if_paused()`,
+                    // preventing a 100% CPU spin when a pending connection hits
+                    // persistent descriptor exhaustion.
+                    state.accept_paused.store(true, Ordering::SeqCst);
+                    if state.rearm_seq.load(Ordering::SeqCst) != seq_before {
+                        state.accept_paused.store(false, Ordering::SeqCst);
+                    } else {
+                        listener_paused = true;
                     }
                     if !resource_warned {
                         handler.on_warn(&format!("accept descriptor exhaustion ({e})"));
@@ -919,6 +918,15 @@ pub fn run_accept_loop(
                 Err(e) => {
                     if state.shutdown.load(Ordering::Acquire) {
                         break;
+                    }
+                    // Pause until `ClientSlotGuard` drop or owner `rearm_if_paused()`
+                    // so persistent kernel resource errors (`ENOMEM`/`ENOBUFS`) do
+                    // not spin `poll -> accept -> error`.
+                    state.accept_paused.store(true, Ordering::SeqCst);
+                    if state.rearm_seq.load(Ordering::SeqCst) != seq_before {
+                        state.accept_paused.store(false, Ordering::SeqCst);
+                    } else {
+                        listener_paused = true;
                     }
                     if !resource_warned {
                         handler.on_warn(&format!("transient accept error ({e})"));

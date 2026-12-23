@@ -435,13 +435,16 @@ mod tests {
         let (mut p3_a, p3_b) = UnixStream::pair().expect("fd3");
 
         // Delivery 1 split across 3 separate send calls (FDs on chunk 1, '\n' on chunk 3),
-        // immediately followed by pipelined Delivery 2 with its own FD!
+        // immediately followed by pipelined Delivery 2 with its own FD.
+        // Return the sender's copies `(p1_b, p2_b, p3_b)` so they stay open until
+        // after the reader receives them (closing in-flight SCM_RIGHTS FDs early
+        // can trigger XNU's `unp_gc` on macOS).
         let writer = thread::spawn(move || {
             send_with_fds(&server, b"{\"seq\":1,", &[p1_b.as_fd(), p2_b.as_fd()]).expect("c1");
             send_with_fds(&server, b"\"ok\":true}", &[]).expect("c2");
             send_with_fds(&server, b"\n", &[]).expect("c3");
             send_with_fds(&server, b"{\"seq\":2,\"ok\":true}\n", &[p3_b.as_fd()]).expect("d2");
-            drop((p1_b, p2_b, p3_b));
+            (p1_b, p2_b, p3_b)
         });
 
         let dl = Some(Instant::now() + Duration::from_secs(2));
@@ -455,7 +458,7 @@ mod tests {
         assert_eq!(line2, br#"{"seq":2,"ok":true}"#);
         assert_eq!(fds2.len(), 1);
 
-        writer.join().expect("writer join");
+        let _sender_copies = writer.join().expect("writer join");
 
         // Verify all 3 received FDs map cleanly to their intended peer streams.
         let mut s2 = UnixStream::from(fds1.pop().unwrap());

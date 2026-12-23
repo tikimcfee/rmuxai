@@ -1854,7 +1854,10 @@ mod tests {
         let unsafe_bus = dir.path().join("bus");
         std::fs::create_dir(&unsafe_bus).expect("mkdir");
         let sock = unsafe_bus.join("dp.sock");
-        let _listener = StdUnixListener::bind(&sock).expect("bind dp.sock");
+        // Bind then drop the listener so the socket file stays on disk while any
+        // regression past `check_socket_parent` fails immediately with
+        // ECONNREFUSED instead of blocking in `recv`.
+        drop(StdUnixListener::bind(&sock).expect("bind dp.sock"));
         std::fs::set_permissions(&unsafe_bus, std::fs::Permissions::from_mode(0o755))
             .expect("chmod 0755");
 

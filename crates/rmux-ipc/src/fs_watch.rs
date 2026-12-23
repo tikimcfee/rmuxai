@@ -2089,16 +2089,21 @@ mod tests {
                 watcher.extra_file_watch.as_ref().map(|(_, id, _)| *id),
                 Some(new_log_id)
             );
-            // Drain setup events, then remove extra_file_watch via arm() by deleting
-            // log and confirm the resulting `IN_IGNORED` for the removed wd does
-            // not report `relevant = true`.
             watcher.drain_inotify();
-            fs::remove_file(&log).unwrap();
-            watcher.drain_inotify();
-            watcher.arm();
+
+            // Prove `IN_IGNORED` for a removed watch descriptor does NOT report a
+            // false `Changed`: watch a missing subdir (arming its ancestor), create
+            // the subdir, re-arm (calling `inotify_rm_watch` on the ancestor, which
+            // queues `IN_IGNORED` for that unowned wd), then drain and assert false.
+            let missing_sub = dir.0.join("late-dir");
+            let late_sock = missing_sub.join("bus.sock");
+            let (mut w2, _wake2) = SocketWatcher::new(late_sock, None).unwrap();
+            fs::create_dir(&missing_sub).unwrap();
+            w2.drain_inotify();
+            w2.arm();
             assert!(
-                !watcher.drain_inotify(),
-                "IN_IGNORED for removed watch must not trigger false Changed"
+                !w2.drain_inotify(),
+                "IN_IGNORED for removed ancestor watch must not trigger false Changed"
             );
         }
         #[cfg(target_os = "macos")]
