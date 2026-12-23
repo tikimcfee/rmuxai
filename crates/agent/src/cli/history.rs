@@ -112,6 +112,7 @@ pub const READS: &[&str] = &[
     "bus ops",
     "config",
     "config check",
+    "doctor",
     "bus status",
     "friction list",
     "friction show",
@@ -275,6 +276,7 @@ pub const DEPENDS: &[&str] = &[
     "hooks",
     "bus service",
     "bus ssh",
+    "doctor termd-service",
     "task artifacts",
     "task reconcile",
     "dream schedule",
@@ -327,6 +329,9 @@ pub fn run_reads(ctx: &Ctx, path: &str) -> bool {
                 "stage" => ctx.changed("list"),
                 "run" => ctx.changed("list") || ctx.changed("show"),
                 "hooks" | "bus service" | "dream schedule" => first == Some("status"),
+                "doctor termd-service" => {
+                    first.is_none() || first == Some("status") || ctx.bool_flag("dry-run")
+                }
                 // A host alone shows where ssh goes; a destination sets it.
                 "bus ssh" => args.len() < 2,
                 "task artifacts" => !ctx.changed("mark-cleaned"),

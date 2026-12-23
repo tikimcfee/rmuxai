@@ -461,3 +461,122 @@ fn run_saved_settings() {
         (&["fleet".to_string()][..], "")
     );
 }
+
+#[test]
+fn launchd_bus_and_resume_plans_render_and_parse_back() {
+    let dir = std::path::Path::new("/tmp/test-launchagents");
+    let resume = Some(Some(Resume::Names(vec![
+        "lead".into(),
+        "lead-build".into(),
+    ])));
+    let steps = plan_launchd_install(
+        dir,
+        501,
+        "/opt/rmuxai/bin/agent",
+        "/opt/rmuxai/bin:/opt/homebrew/bin:/usr/bin",
+        "/opt/rmuxai/bin",
+        &resume,
+        false,
+    )
+    .unwrap();
+    assert_eq!(steps.len(), 4);
+    let Step::Write(bus_path, bus_plist) = &steps[0] else {
+        panic!("expected bus plist write");
+    };
+    assert_eq!(bus_path, &dir.join("com.rmuxai.bus.plist"));
+    assert!(bus_plist.contains("<string>com.rmuxai.bus</string>"));
+    assert!(bus_plist.contains("<string>Aqua</string>"));
+    assert_eq!(
+        agent_os_service::parse_installed_binary(
+            agent_os_service::Platform::LaunchdAqua,
+            bus_plist
+        )
+        .as_deref(),
+        Some("/opt/rmuxai/bin/agent")
+    );
+
+    let Step::Write(res_path, res_plist) = &steps[1] else {
+        panic!("expected resume plist write");
+    };
+    assert_eq!(res_path, &dir.join("com.rmuxai.resume.plist"));
+    assert_eq!(
+        plist_resumes(res_plist),
+        Some(Resume::Names(vec!["lead".into(), "lead-build".into()]))
+    );
+
+    let all_plist = resume_plist_text(
+        dir,
+        "/opt/rmuxai/bin/agent",
+        "/usr/bin",
+        "/opt/rmuxai/bin",
+        &Resume::All,
+    )
+    .unwrap();
+    assert_eq!(plist_resumes(&all_plist), Some(Resume::All));
+    assert!(bus_plist.contains("<key>AbandonProcessGroup</key>\n\t<true/>"));
+    assert!(bus_plist.contains("/Logs/com.rmuxai.bus.err"));
+
+    let rm = plan_launchd_remove(dir, 501);
+    let rendered = format_steps(&rm);
+    assert!(rendered.contains("launchctl bootout gui/501/com.rmuxai.bus"));
+    assert!(rendered.contains("Would remove /tmp/test-launchagents/com.rmuxai.bus.plist"));
+}
+
+#[test]
+fn launchd_start_and_restart_lifecycle_reloads_plist() {
+    use agent_os_service::ServiceRunner;
+    use std::cell::RefCell;
+
+    struct ScriptedRunner {
+        loaded: RefCell<bool>,
+        calls: RefCell<Vec<Vec<String>>>,
+    }
+    impl ServiceRunner for ScriptedRunner {
+        fn run(&self, argv: &[String]) -> (bool, String) {
+            self.calls.borrow_mut().push(argv.to_vec());
+            match argv.get(1).map(String::as_str) {
+                Some("print") => {
+                    if *self.loaded.borrow() {
+                        (true, "state = running\n".into())
+                    } else {
+                        (false, "Could not find service".into())
+                    }
+                }
+                Some("bootout") => {
+                    *self.loaded.borrow_mut() = false;
+                    (true, String::new())
+                }
+                Some("bootstrap") => {
+                    *self.loaded.borrow_mut() = true;
+                    (true, String::new())
+                }
+                _ => (true, String::new()),
+            }
+        }
+    }
+
+    let plist = std::path::Path::new("/tmp/test-launchagents/com.rmuxai.bus.plist");
+    let r = ScriptedRunner {
+        loaded: RefCell::new(false),
+        calls: RefCell::new(Vec::new()),
+    };
+    start_launchd_with(501, "com.rmuxai.bus", plist, &r).unwrap();
+    assert!(*r.loaded.borrow());
+    assert!(
+        r.calls
+            .borrow()
+            .iter()
+            .any(|c| c.get(1).map(String::as_str) == Some("bootstrap"))
+    );
+
+    r.calls.borrow_mut().clear();
+    restart_launchd_with(501, "com.rmuxai.bus", plist, &r).unwrap();
+    let calls = r.calls.borrow();
+    let verbs: Vec<&str> = calls
+        .iter()
+        .filter_map(|c| c.get(1).map(String::as_str))
+        .collect();
+    // Restart on a loaded job must bootout + wait-via-print + bootstrap (not kickstart -k)
+    // so edited plist files on disk take effect.
+    assert_eq!(verbs, vec!["print", "bootout", "print", "bootstrap"]);
+}

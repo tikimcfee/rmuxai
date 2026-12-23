@@ -669,18 +669,19 @@ is about, not every checkout on the host.
 
 ### Schedule
 
-**built** (Linux; macOS later, as a launchd agent). `agent dream schedule
-daily HH:MM | every Nh` writes `rmuxai-dream.service` and `.timer` in
-`~/.config/systemd/user` (`agent_dream::schedule` renders them): the
-service runs this agent binary's `dream run` from the binary's directory
-with the caller's PATH, and the timer is persistent, so a dream missed
-while the machine was off runs once when it is back. Then it reloads
-systemd and enables the timer. It refuses with an empty dream scope, and
-with a path a unit would misread (whitespace, `%`, quotes). `off` disables
-the timer and removes both units; `status` (the default) says whether it is
-on, how often, and the next run (`systemctl --user list-timers`).
-`--dry-run` prints the units and commands. Turning it on is a person's
-call.
+**built** (Linux `systemd --user` and macOS `launchd` `Aqua` LaunchAgent via
+`agent-os-service`). `agent dream schedule daily HH:MM | every Nh` writes
+`rmuxai-dream.service` and `.timer` in `~/.config/systemd/user` on Linux, or
+`com.<prefix>.dream.plist` (with `StartCalendarInterval`) in
+`~/Library/LaunchAgents` on macOS: the service runs this agent binary's
+`dream run` from the binary's directory with the caller's PATH. On Linux, the
+timer is persistent so missed runs catch up when the machine returns; on macOS,
+install must run inside the `Aqua` GUI login session. It refuses with an empty
+dream scope or invalid directive values. `off` stops and removes the
+units/plist; `status` (the default) reports whether the schedule is installed
+and active/loaded (`systemctl --user list-timers` on Linux, `launchctl print`
+on macOS). `--dry-run` prints the units/plist and commands. Turning it on is a
+person's call.
 
 ### Later
 

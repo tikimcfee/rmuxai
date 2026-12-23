@@ -157,27 +157,42 @@ and `restart` save the settings (`bus/settings.json`), and a later `agent
 bus start` without flags uses them, so after a reboot the hub listens and
 peers may call the same ops as before.
 
-To have the bus come back by itself after a reboot (Linux):
+To have the bus come back by itself after a reboot (Linux `systemd --user` or
+macOS `Aqua` LaunchAgent):
 
 ```bash
-agent bus service install                    # a systemd user unit runs the bus from boot
-agent bus service install --resume lead,lead-build   # and resumes those agents after it
+agent bus service install                    # systemd unit (Linux) or LaunchAgent (macOS)
+agent bus service install --resume lead,lead-build   # and resumes those agents
 agent bus service status                     # what is installed and whether it runs
 agent bus service remove
+agent doctor                                 # read-only audit of bus, termd, desk, units, practice
 ```
 
-`service install` writes `rmuxai-bus.service` (in `~/.config/systemd/user`),
-which runs `agent bus run --saved`: the bus with its saved settings. With no
-bus running it starts at once; a bus already running in session `rmux-bus`
-is left alone, and `agent bus stop` then `agent bus start` hands it to the
-unit (or the next boot does). While the unit runs the bus, `bus status`,
-`start`, `stop`, `restart` and `rename` work as before, through systemctl
-instead of the session, and the bus's output is in the journal (`journalctl
---user -u rmuxai-bus`). `--resume a,b` (or `--resume-all`, for `agent resume
---all`) also writes `rmuxai-resume.service`, which runs once per boot after
-the bus and resumes those agents in that order; `--no-resume` removes it. The
-units start at boot only with linger on (`loginctl enable-linger`); `service
-status` says. `--dry-run` prints the units and commands and changes nothing.
+On Linux, `service install` writes `rmuxai-bus.service` in
+`~/.config/systemd/user`; on macOS, it writes `com.rmuxai.bus.plist` in
+`~/Library/LaunchAgents` (must run in the `Aqua` GUI session). Both run
+`agent bus run --saved` (the bus with its saved settings). With no bus running
+it starts at once; a bus already running in session `rmux-bus` is left alone,
+and `agent bus stop` then `agent bus start` hands it to the service (or the
+next boot/login does). While the service runs the bus, `bus status`, `start`,
+`stop`, `restart` and `rename` go through `systemctl --user` / `launchctl`
+instead of the session; Linux logs to the journal (`journalctl --user -u
+rmuxai-bus`) and macOS logs to `~/Library/Logs/com.rmuxai.bus.err`.
+`--resume a,b` (or `--resume-all`, for `agent resume --all`) writes
+`rmuxai-resume.service` (Linux: runs once per boot after the bus) or
+`com.rmuxai.resume.plist` (macOS: runs at `Aqua` GUI login, unordered against
+`com.rmuxai.bus`); `--no-resume` removes it. Linux units start at boot only
+with linger on (`loginctl enable-linger`). `--dry-run` prints the units/plists
+and commands and changes nothing.
+
+`agent doctor` runs a read-only live audit across the installed `agent` +
+`agent-busd` binaries, `config.json`, bus service + linger/Aqua state,
+`g3d-termd` socket/binary drift, `data.sock` + `g3d-desk` persistence,
+standing Linux user units, and practice status (`--json`, `--strict`). On
+macOS, `agent doctor termd-service <install|remove|status> --ns <agents|default>`
+manages `com.rmuxai.termd-<ns>.plist` in `~/Library/LaunchAgents` (refusing
+to overwrite a live ad-hoc daemon or boot out an active LaunchAgent without
+`--force`).
 
 Dropping a peer, or renaming a host:
 

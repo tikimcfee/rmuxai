@@ -1,18 +1,23 @@
-Version prints one line: the module version ("devel" unless built from a
-tag), the VCS revision ("-dirty" if built with uncommitted changes), the
-commit time, the Go version, and the platform. Builds without VCS info (e.g.
-go test, or outside the checkout) say "(no VCS info)". "agent --version"
-prints the same line.
+Version prints one line: the crate version, the VCS revision ("-dirty" if
+built with uncommitted changes), the commit time, the rustc version, and the
+platform. Builds without VCS info (outside a checkout) say "(no VCS info)".
+"agent --version" prints the same line.
+
+With --json, prints a single-line JSON object matching the cross-repo version
+contract (version, build_revision, local_changes, plus binary/toolchain info).
 
 Usage:
   agent version [flags]
 
 Examples:
   agent version
+  agent version --json
   agent --version
+  agent --version --json
 
 Flags:
   -h, --help   help for version
+      --json   Print build info as JSON
 
 Global Flags:
       --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)

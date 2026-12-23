@@ -1,6 +1,6 @@
-//! When dreams run: a recurrence ("daily 04:00", "every 6h") and the systemd
-//! user units that carry it out. Turning a schedule on is a person's call;
-//! this module only parses and renders.
+//! When dreams run: a recurrence (`"daily 04:00"`, `"every 6h"`) and its
+//! unit basename (`UNIT`). Service/timer/plist rendering lives in
+//! `agent-os-service`.
 
 use anyhow::{Result, bail};
 
@@ -62,43 +62,8 @@ impl Recurrence {
     }
 }
 
-/// The unit name both files share.
+/// The unit name both files share on Linux (`rmuxai-dream.service`/`.timer`).
 pub const UNIT: &str = "rmuxai-dream";
-
-/// The service unit: one `agent dream run`, with the PATH it was scheduled
-/// with (so it finds claude and git) and the agent binary's directory as
-/// its working directory.
-pub fn service_unit(agent_binary: &str, path_env: &str, workdir: &str) -> String {
-    format!(
-        "[Unit]\n\
-         Description=rmuxai dream (agent dream run)\n\
-         \n\
-         [Service]\n\
-         Type=oneshot\n\
-         WorkingDirectory={workdir}\n\
-         Environment=PATH={path_env}\n\
-         ExecStart={agent_binary} dream run\n"
-    )
-}
-
-/// The timer unit. Persistent: a dream missed while the machine was off runs
-/// once when it is back, however many were missed.
-pub fn timer_unit(r: &Recurrence) -> String {
-    format!(
-        "[Unit]\n\
-         Description=rmuxai dream, {}\n\
-         \n\
-         [Timer]\n\
-         OnCalendar={}\n\
-         Persistent=true\n\
-         RandomizedDelaySec=120\n\
-         \n\
-         [Install]\n\
-         WantedBy=timers.target\n",
-        r.describe(),
-        r.on_calendar()
-    )
-}
 
 #[cfg(test)]
 mod tests {
@@ -138,9 +103,6 @@ mod tests {
         );
         assert_eq!(Recurrence::EveryHours(6).on_calendar(), "*-*-* 00/6:00:00");
         assert_eq!(Recurrence::EveryHours(24).on_calendar(), "*-*-* 00:00:00");
-        let t = timer_unit(&Recurrence::EveryHours(6));
-        assert!(t.contains("Persistent=true") && t.contains("every 6 hours"));
-        let s = service_unit("/opt/agent", "/usr/bin", "/opt");
-        assert!(s.contains("ExecStart=/opt/agent dream run"));
+        assert_eq!(Recurrence::EveryHours(6).describe(), "every 6 hours");
     }
 }

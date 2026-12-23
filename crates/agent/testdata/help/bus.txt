@@ -60,7 +60,7 @@ Available Commands:
   reissue     Sign this host a new certificate, keeping its name and key
   restart     Restart the background bus with the settings it runs with
   ssh         Show or set a peer host's ssh destination
-  service     Run the bus from boot (systemd user units)
+  service     Run the bus from boot (systemd user units or macOS LaunchAgent)
   announce    Announce on the bus that this host's usage changed
   probe       Probe peer bus links and wake reconnect retries now
   ops         List the bus ops this build serves by default

@@ -220,7 +220,7 @@ commands! {
         focus roster
     }
     host "Host and setup:" {
-        practice bus config version
+        practice bus config doctor version
         hooks [hooks::hook_def] keys
     }
 }

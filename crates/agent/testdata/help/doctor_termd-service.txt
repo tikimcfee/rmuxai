@@ -1,0 +1,38 @@
+Manage macOS Aqua LaunchAgent plists for g3d-termd namespaces in
+~/Library/LaunchAgents/com.<prefix>.termd-<ns>.plist.
+
+  status    show whether the plist is installed, what binary it runs, and
+            whether launchd currently has it loaded (the default)
+  install   write the plist and bootstrap it in the Aqua GUI domain
+  remove    boot out and remove the plist
+
+Safety guards:
+  - install refuses if an ad-hoc g3d-termd already serves --ns (starting a
+    LaunchAgent over it would lose the holder lock and loop under KeepAlive).
+    Stop the existing daemon first (`g3d --ns <ns> stop`), then install.
+  - install (when already loaded) and remove both run `launchctl bootout` on
+    the foreground holder, which ends every terminal in --ns. Both refuse
+    unless --force is passed.
+
+--dry-run prints the plist and commands and changes nothing.
+
+Usage:
+  agent doctor termd-service <install | remove | status> [flags]
+
+Examples:
+  agent doctor termd-service status --ns agents
+  agent doctor termd-service install --ns agents --dry-run
+  agent doctor termd-service install --ns default
+  agent doctor termd-service remove --ns default --force
+
+Flags:
+      --dry-run     Print the plist and commands, and change nothing
+      --force       Confirm booting out an already-loaded LaunchAgent (ends terminals in --ns)
+  -h, --help        help for termd-service
+      --ns string   g3d-termd namespace (default: agents) (default "agents")
+
+Global Flags:
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
+      --termd-ns string         g3d-termd namespace (default: agents; never default)

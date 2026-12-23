@@ -1,18 +1,26 @@
-//! `agent bus service`: systemd user units that run this host's bus from
-//! boot, and optionally resume agents once it is up. New in the Rust build
-//! (no Go file); wired under `agent bus` by its group's def().
+//! `agent bus service`: cross-platform user service (`systemd --user` on Linux,
+//! `launchd` `Aqua` LaunchAgent on macOS) that runs this host's bus from boot
+//! and optionally resumes agents once it is up, built on `agent-os-service`.
 //!
-//! The bus unit runs `agent bus run --saved`: the settings `agent bus start`
-//! and `restart` save (bus/settings.json), so changing them never rewrites
-//! the unit. While the unit runs the bus, `agent bus start`, `stop`,
-//! `restart` and `rename` go through systemctl instead of the rmux-bus
-//! session.
+//! The bus service runs `agent bus run --saved`: the settings `agent bus start`
+//! and `restart` save (`bus/settings.json`), so changing them never rewrites
+//! the unit/plist. While the service runs the bus, `agent bus start`, `stop`,
+//! `restart` and `rename` go through `systemctl --user` / `launchctl` instead
+//! of the `rmux-bus` session.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, bail};
+use agent_os_service::{
+    KillMode, Platform, RestartPolicy, ServiceKind, ServiceRunner, ServiceSpec, ServiceTarget,
+    SystemRunner, UnitState, current_uid, execute_steps, launchctl_bootout,
+    launchctl_bootout_and_wait, launchctl_bootstrap, launchctl_kickstart, launchd_manager_name,
+    linger_enabled, macos_log_path, parse_installed_binary, parse_launchd_program_args,
+    query_unit_state, render_launchd_plist, render_systemd_service,
+};
+pub use agent_os_service::{Step, format_steps};
+use anyhow::bail;
 
 use super::bus::{BUS_START_TIMEOUT, bus_answers, bus_session, bus_set_up, query_bus};
 use super::bus_identity::{
@@ -24,37 +32,42 @@ use super::root::{Ctx, getenv};
 
 pub const DOC: Doc = Doc {
     use_line: "service <install | remove | status>",
-    short: "Run the bus from boot (systemd user units)",
-    long: r#"Service makes this host's bus come back by itself after a reboot: a
-systemd user unit, rmuxai-bus.service in ~/.config/systemd/user, that runs
-the bus with its saved settings (what agent bus start and restart save:
---listen and --remote-ops).
+    short: "Run the bus from boot (systemd user units or macOS LaunchAgent)",
+    long: r#"Service makes this host's bus come back by itself after a reboot: on Linux,
+a systemd user unit (rmuxai-bus.service in ~/.config/systemd/user); on macOS,
+an Aqua LaunchAgent plist (com.rmuxai.bus.plist in ~/Library/LaunchAgents)
+that runs the bus with its saved settings (what agent bus start and restart
+save: --listen and --remote-ops).
 
-  install   write the unit and enable it. With no bus running it starts
+  install   write the unit/plist and enable it. With no bus running it starts
             now. A bus running in session rmux-bus is left alone: stop it
-            and start it again to hand it to the unit (install says how),
-            or let the unit take over at the next boot.
-  remove    stop the bus if the unit runs it, and remove the units
+            and start it again to hand it to the service (install says how),
+            or let the service take over at the next boot.
+  remove    stop the bus if the service runs it, and remove the units/plists
   status    what is installed, what it runs, and whether it is running
             (the default)
 
-While the unit runs the bus, agent bus status, start, stop, restart and
-rename work as before: they start and stop the unit instead of a session.
-The bus's output is in the journal (journalctl --user -u rmuxai-bus).
+While the service runs the bus, agent bus status, start, stop, restart and
+rename work as before: they start and stop the service instead of a session.
+On Linux, the bus's output is in the journal (journalctl --user -u rmuxai-bus);
+on macOS, it logs to ~/Library/Logs/com.rmuxai.bus.err.
 
-install can also write rmuxai-resume.service, which runs once at boot,
-after the bus, and resumes agents the reboot ended:
+install can also write a resume service (rmuxai-resume.service on Linux,
+com.rmuxai.resume.plist on macOS). On Linux it runs once at boot after the bus
+and resumes agents the reboot ended; on macOS it runs at Aqua GUI login
+(unordered against com.rmuxai.bus):
 
   --resume a,b,c   those agents, in that order (parents before helpers)
   --resume-all     agent resume --all: every agent the reboot ended
-  --no-resume      remove the resume unit
+  --no-resume      remove the resume service
 
-With none of them, install leaves an installed resume unit as it is. The
-units run this agent binary with the PATH install was run with. They start
-at boot only if the user's systemd manager does: loginctl enable-linger.
+With none of them, install leaves an installed resume service as it is. The
+service runs this agent binary with the PATH install was run with. On Linux,
+units start at boot only if linger is on: loginctl enable-linger. On macOS,
+install must run in the Aqua GUI login session.
 
 --dry-run prints what install or remove would write and run, and changes
-nothing. Linux only for now."#,
+nothing."#,
     example: r#"  agent bus service install --dry-run
   agent bus service install --resume lead,lead-build
   agent bus service status
@@ -99,19 +112,27 @@ type ToolFn = Box<dyn Fn(&[String]) -> (bool, String)>;
 thread_local! {
     /// A test's unit directory, instead of the user's.
     static TEST_UNIT_DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
-    /// A test's stand-in for systemctl, loginctl and journalctl.
+    /// A test's stand-in for systemctl, loginctl, journalctl and launchctl.
     static TEST_TOOL: RefCell<Option<ToolFn>> = const { RefCell::new(None) };
 }
 
 /// Points this test thread at its own unit directory and stand-in tools.
-#[cfg(all(test, not(target_os = "macos")))] // its only user, FakeSystemd, needs systemd
+#[cfg(test)]
 pub fn set_test_units(dir: Option<PathBuf>, tool: Option<ToolFn>) {
     TEST_UNIT_DIR.with(|d| *d.borrow_mut() = dir);
     TEST_TOOL.with(|t| *t.borrow_mut() = tool);
 }
 
-/// Where systemd looks for the user's units.
-fn unit_dir() -> anyhow::Result<PathBuf> {
+struct ThreadToolRunner;
+
+impl ServiceRunner for ThreadToolRunner {
+    fn run(&self, argv: &[String]) -> (bool, String) {
+        tool(argv)
+    }
+}
+
+/// Where the user service manager looks for unit/plist files.
+pub(crate) fn unit_dir() -> anyhow::Result<PathBuf> {
     match TEST_UNIT_DIR.with(|d| d.borrow().clone()) {
         Some(dir) => Ok(dir),
         // A test without its own never reads the user's units.
@@ -127,41 +148,21 @@ fn tool(c: &[String]) -> (bool, String) {
     if let Some(res) = TEST_TOOL.with(|t| t.borrow().as_ref().map(|f| f(c))) {
         return res;
     }
-    // A test without a stand-in never reaches the user's systemd.
+    // A test without a stand-in never reaches the user's systemd/launchd.
     if cfg!(test) {
-        return (false, "no systemd in tests".to_string());
+        return (false, "no service manager in tests".to_string());
     }
-    match std::process::Command::new(&c[0]).args(&c[1..]).output() {
-        Err(e) => (false, format!("running {}: {e}", c[0])),
-        Ok(out) => {
-            let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_string();
-            if out.status.success() {
-                return (true, text(&out.stdout));
-            }
-            let err = text(&out.stderr);
-            (
-                false,
-                if err.is_empty() {
-                    text(&out.stdout)
-                } else {
-                    err
-                },
-            )
-        }
-    }
+    SystemRunner.run(c)
 }
 
 /// Runs a command that must succeed.
 fn must(c: &[String]) -> anyhow::Result<String> {
-    match tool(c) {
-        (true, out) => Ok(out),
-        (false, err) => bail!("{} failed: {err}", c.join(" ")),
-    }
+    agent_os_service::must_run(&ThreadToolRunner, c)
 }
 
-/// The first part of both units' names: "rmuxai", or RMUXAI_UNIT_PREFIX
+/// The first part of both services' names: "rmuxai", or RMUXAI_UNIT_PREFIX
 /// (letters, digits, "-" and "_"), for a second agent binary with its own
-/// data dir on the machine, and for tests against a real systemd.
+/// data dir on the machine, and for tests against a real service manager.
 pub fn unit_prefix() -> String {
     let p = getenv("RMUXAI_UNIT_PREFIX");
     let plain = !p.is_empty()
@@ -170,14 +171,36 @@ pub fn unit_prefix() -> String {
     if plain { p } else { "rmuxai".to_string() }
 }
 
-/// The unit that runs the bus.
+/// The Linux systemd unit that runs the bus (or macOS LaunchAgent label).
 pub fn bus_unit() -> String {
-    format!("{}-bus.service", unit_prefix())
+    if cfg!(target_os = "macos") {
+        bus_launchd_label()
+    } else {
+        format!("{}-bus.service", unit_prefix())
+    }
 }
 
-/// The unit that resumes agents at boot.
+/// The Linux systemd unit that resumes agents at boot (or macOS LaunchAgent label).
 pub fn resume_unit() -> String {
-    format!("{}-resume.service", unit_prefix())
+    if cfg!(target_os = "macos") {
+        resume_launchd_label()
+    } else {
+        format!("{}-resume.service", unit_prefix())
+    }
+}
+
+/// macOS LaunchAgent label for the bus (`com.rmuxai.bus`).
+pub fn bus_launchd_label() -> String {
+    format!("com.{}.bus", unit_prefix())
+}
+
+/// macOS LaunchAgent label for boot resume (`com.rmuxai.resume`).
+pub fn resume_launchd_label() -> String {
+    format!("com.{}.resume", unit_prefix())
+}
+
+fn service_file(platform: Platform, unit_or_label: &str) -> String {
+    platform.service_file_name(unit_or_label)
 }
 
 /// What the resume unit resumes.
@@ -189,33 +212,105 @@ pub enum Resume {
     Names(Vec<String>),
 }
 
-/// The bus unit. KillMode=process: stopping it signals only `agent bus run`,
-/// which shuts agent-busd down itself (and agent-busd exits when its parent
-/// is gone), so nothing else that ever lands in the unit's cgroup, a termd
-/// daemon above all, is killed with it.
-pub fn bus_unit_text(binary: &str, path_env: &str, workdir: &str) -> String {
-    format!(
-        "[Unit]\n\
-         Description=rmuxai agent bus (agent bus run)\n\
-         \n\
-         [Service]\n\
-         Type=simple\n\
-         WorkingDirectory={workdir}\n\
-         Environment=PATH={path_env}\n\
-         ExecStart={binary} bus run --saved\n\
-         Restart=on-failure\n\
-         RestartSec=5\n\
-         KillMode=process\n\
-         \n\
-         [Install]\n\
-         WantedBy=default.target\n"
-    )
+fn bus_service_spec(
+    label: &str,
+    binary: &str,
+    path_env: &str,
+    workdir: &str,
+    macos_agents_dir: Option<&Path>,
+) -> ServiceSpec {
+    let mut spec = ServiceSpec::new(
+        label,
+        "rmuxai agent bus (agent bus run)",
+        vec![
+            binary.to_string(),
+            "bus".into(),
+            "run".into(),
+            "--saved".into(),
+        ],
+    );
+    spec.kind = ServiceKind::Simple;
+    spec.workdir = Some(workdir.to_string());
+    spec.env.push(("PATH".into(), path_env.to_string()));
+    spec.restart = RestartPolicy::OnFailure { sec: 5 };
+    spec.kill_mode = Some(KillMode::Process);
+    spec.target = Some(ServiceTarget::Default);
+    spec.run_at_load = true;
+    if let Some(dir) = macos_agents_dir {
+        spec.session_type = Some("Aqua".into());
+        spec.stderr_path = Some(macos_log_path(dir, label).to_string_lossy().into_owned());
+    }
+    spec
 }
 
-/// The resume unit: once per boot, after the bus unit. Each agent is its own
-/// ExecStart with "-", so one that can't be resumed doesn't stop the rest.
-/// RemainAfterExit and KillMode=process keep what a resume started (a termd
-/// daemon, if none ran) alive after the unit is done.
+fn resume_service_spec(
+    label: &str,
+    binary: &str,
+    path_env: &str,
+    workdir: &str,
+    bus_unit: &str,
+    what: &Resume,
+    macos_agents_dir: Option<&Path>,
+) -> ServiceSpec {
+    let mut spec = ServiceSpec::new(
+        label,
+        "rmuxai: resume agents after a boot (agent resume)",
+        Vec::new(),
+    );
+    spec.after.push(bus_unit.to_string());
+    spec.wants.push(bus_unit.to_string());
+    spec.kind = ServiceKind::Oneshot {
+        remain_after_exit: true,
+    };
+    spec.kill_mode = Some(KillMode::Process);
+    spec.workdir = Some(workdir.to_string());
+    spec.env.push(("PATH".into(), path_env.to_string()));
+    spec.target = Some(ServiceTarget::Default);
+    spec.restart = RestartPolicy::No;
+    spec.run_at_load = true;
+    match what {
+        Resume::All => {
+            spec.argv = vec![binary.to_string(), "resume".into(), "--all".into()];
+            spec.ignore_exit_failure = true;
+        }
+        Resume::Names(names) => {
+            for n in names {
+                spec.extra_commands
+                    .push((vec![binary.to_string(), "resume".into(), n.clone()], true));
+            }
+        }
+    }
+    if let Some(dir) = macos_agents_dir {
+        spec.session_type = Some("Aqua".into());
+        spec.stderr_path = Some(macos_log_path(dir, label).to_string_lossy().into_owned());
+    }
+    spec
+}
+
+/// The Linux systemd bus unit text.
+pub fn bus_unit_text(binary: &str, path_env: &str, workdir: &str) -> String {
+    let spec = bus_service_spec(
+        &format!("{}-bus", unit_prefix()),
+        binary,
+        path_env,
+        workdir,
+        None,
+    );
+    render_systemd_service(&spec).expect("bus_unit_text expects pre-validated inputs")
+}
+
+/// The macOS launchd bus plist text.
+pub fn bus_plist_text(
+    dir: &Path,
+    binary: &str,
+    path_env: &str,
+    workdir: &str,
+) -> anyhow::Result<String> {
+    let spec = bus_service_spec(&bus_launchd_label(), binary, path_env, workdir, Some(dir));
+    render_launchd_plist(&spec)
+}
+
+/// The Linux systemd resume unit text.
 pub fn resume_unit_text(
     binary: &str,
     path_env: &str,
@@ -223,43 +318,45 @@ pub fn resume_unit_text(
     bus_unit: &str,
     what: &Resume,
 ) -> String {
-    let mut out = format!(
-        "[Unit]\n\
-         Description=rmuxai: resume agents after a boot (agent resume)\n\
-         After={bus_unit}\n\
-         Wants={bus_unit}\n\
-         \n\
-         [Service]\n\
-         Type=oneshot\n\
-         RemainAfterExit=yes\n\
-         KillMode=process\n\
-         WorkingDirectory={workdir}\n\
-         Environment=PATH={path_env}\n"
+    let spec = resume_service_spec(
+        &format!("{}-resume", unit_prefix()),
+        binary,
+        path_env,
+        workdir,
+        bus_unit,
+        what,
+        None,
     );
-    match what {
-        Resume::All => out.push_str(&format!("ExecStart=-{binary} resume --all\n")),
-        Resume::Names(names) => {
-            for n in names {
-                out.push_str(&format!("ExecStart=-{binary} resume {n}\n"));
-            }
-        }
-    }
-    out.push_str("\n[Install]\nWantedBy=default.target\n");
-    out
+    render_systemd_service(&spec).expect("resume_unit_text expects pre-validated inputs")
 }
 
-/// The binary a unit's first ExecStart runs.
+/// The macOS launchd resume plist text.
+pub fn resume_plist_text(
+    dir: &Path,
+    binary: &str,
+    path_env: &str,
+    workdir: &str,
+    what: &Resume,
+) -> anyhow::Result<String> {
+    let spec = resume_service_spec(
+        &resume_launchd_label(),
+        binary,
+        path_env,
+        workdir,
+        &bus_launchd_label(),
+        what,
+        Some(dir),
+    );
+    render_launchd_plist(&spec)
+}
+
+/// The binary a systemd unit's first ExecStart runs.
+#[cfg(test)]
 pub fn unit_binary(unit: &str) -> Option<String> {
-    unit.lines().find_map(|l| {
-        let cmd = l.strip_prefix("ExecStart=")?;
-        cmd.trim_start_matches('-')
-            .split_whitespace()
-            .next()
-            .map(str::to_string)
-    })
+    agent_os_service::parse_systemd_exec_binary(unit)
 }
 
-/// What a resume unit resumes, read back from its ExecStart lines.
+/// What a systemd resume unit resumes, read back from its ExecStart lines.
 pub fn unit_resumes(unit: &str) -> Option<Resume> {
     let mut names = Vec::new();
     for l in unit.lines() {
@@ -276,92 +373,106 @@ pub fn unit_resumes(unit: &str) -> Option<Resume> {
     (!names.is_empty()).then_some(Resume::Names(names))
 }
 
-/// One thing install or remove does, in order.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Step {
-    Write(PathBuf, String),
-    Remove(PathBuf),
-    /// A command; `true`: its failure is ignored (disabling a unit systemd
-    /// no longer knows).
-    Run(Vec<String>, bool),
-}
-
-/// The steps as --dry-run prints them.
-pub fn format_steps(steps: &[Step]) -> String {
-    let mut out = String::new();
-    for s in steps {
-        match s {
-            Step::Write(path, content) => {
-                out.push_str(&format!("Would write {}:\n", path.display()));
-                for l in content.lines() {
-                    out.push_str(&format!("  {l}\n"));
+/// What a macOS launchd resume plist resumes, read back from `ProgramArguments`.
+pub fn plist_resumes(plist: &str) -> Option<Resume> {
+    let args = parse_launchd_program_args(plist);
+    match args.as_slice() {
+        [_, cmd, arg] if cmd == "resume" && arg == "--all" => Some(Resume::All),
+        [_, cmd, arg] if cmd == "resume" => Some(Resume::Names(vec![arg.clone()])),
+        [sh, flag, script] if sh == "/bin/sh" && flag == "-c" => {
+            let mut names = Vec::new();
+            for part in script.split(';') {
+                let words: Vec<&str> = part
+                    .split_whitespace()
+                    .map(|w| w.trim_matches('\''))
+                    .collect();
+                if let Some(pos) = words.iter().position(|w| *w == "resume")
+                    && let Some(arg) = words.get(pos + 1)
+                {
+                    if *arg == "--all" {
+                        return Some(Resume::All);
+                    }
+                    names.push((*arg).to_string());
                 }
             }
-            Step::Remove(path) => out.push_str(&format!("Would remove {}\n", path.display())),
-            Step::Run(c, _) => out.push_str(&format!("Would run: {}\n", c.join(" "))),
+            (!names.is_empty()).then_some(Resume::Names(names))
         }
+        _ => None,
     }
-    out
+}
+
+fn installed_binary(platform: Platform, content: &str) -> Option<String> {
+    parse_installed_binary(platform, content)
 }
 
 fn carry_out(steps: &[Step]) -> anyhow::Result<()> {
-    for s in steps {
-        match s {
-            Step::Write(path, content) => {
-                if let Some(dir) = path.parent() {
-                    std::fs::create_dir_all(dir)
-                        .with_context(|| format!("creating {}", dir.display()))?;
-                }
-                std::fs::write(path, content)
-                    .with_context(|| format!("writing {}", path.display()))?;
-            }
-            Step::Remove(path) => match std::fs::remove_file(path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).with_context(|| format!("removing {}", path.display())),
-            },
-            Step::Run(c, tolerate) => {
-                if let Err(e) = must(c)
-                    && !tolerate
-                {
-                    return Err(e);
-                }
-            }
-        }
-    }
-    Ok(())
+    execute_steps(steps, &ThreadToolRunner)
 }
 
-/// The bus unit's name, if it is installed and runs this agent binary (and
+/// The bus unit/label's name in `dir`, if it is installed and runs this agent
+/// binary (and so this data dir's bus).
+pub(crate) fn own_unit_in(ctx: &Ctx, platform: Platform, dir: &Path) -> Option<String> {
+    let unit = bus_unit();
+    let path = dir.join(service_file(platform, &unit));
+    let text = std::fs::read_to_string(path).ok()?;
+    let binary = &ctx.cfg().agent_binary;
+    (!binary.is_empty() && installed_binary(platform, &text).as_deref() == Some(binary.as_str()))
+        .then_some(unit)
+}
+
+/// The bus unit/label's name, if it is installed and runs this agent binary (and
 /// so this data dir's bus). A unit for another binary isn't this one's.
 pub fn own_unit(ctx: &Ctx) -> Option<String> {
-    if cfg!(target_os = "macos") {
-        return None;
-    }
-    let unit = bus_unit();
-    let text = std::fs::read_to_string(unit_dir().ok()?.join(&unit)).ok()?;
-    let binary = &ctx.cfg().agent_binary;
-    (!binary.is_empty() && unit_binary(&text).as_deref() == Some(binary.as_str())).then_some(unit)
+    let platform = Platform::current()?;
+    let dir = unit_dir().ok()?;
+    own_unit_in(ctx, platform, &dir)
 }
 
-/// What systemd says of a unit: "active", "inactive", "failed",
-/// "activating", ..., or "unknown" if it can't be asked.
+/// What the service manager says of a unit/label: "active", "inactive", "failed",
+/// "not-loaded", ..., or "unknown" if it can't be asked.
 fn unit_state(unit: &str) -> String {
-    let (_, out) = tool(&systemctl(&["is-active", unit]));
-    match out.lines().next().map(str::trim) {
-        Some(w) if !w.is_empty() && !w.contains(' ') => w.to_string(),
-        _ => "unknown".to_string(),
-    }
+    let Some(platform) = Platform::current() else {
+        return "unknown".to_string();
+    };
+    query_unit_state(platform, unit, current_uid(), &ThreadToolRunner)
+        .as_label()
+        .to_string()
 }
 
-/// The unit that runs this data dir's bus right now, if one does.
+/// The unit/label that runs this data dir's bus right now using `runner`.
+pub(crate) fn running_unit_in(
+    ctx: &Ctx,
+    platform: Platform,
+    dir: &Path,
+    runner: &dyn ServiceRunner,
+) -> Option<String> {
+    let unit = own_unit_in(ctx, platform, dir)?;
+    (query_unit_state(platform, &unit, current_uid(), runner) == UnitState::Active).then_some(unit)
+}
+
+/// The unit/label that runs this data dir's bus right now, if one does.
 pub fn running_unit(ctx: &Ctx) -> Option<String> {
-    let unit = own_unit(ctx)?;
-    (unit_state(&unit) == "active").then_some(unit)
+    let platform = Platform::current()?;
+    let dir = unit_dir().ok()?;
+    running_unit_in(ctx, platform, &dir, &ThreadToolRunner)
 }
 
-/// The last lines the unit wrote to the journal, for an error.
+/// The last lines the unit wrote to the journal (or macOS stderr log), for an error.
 fn journal_tail(unit: &str) -> String {
+    if cfg!(target_os = "macos") {
+        let log_path = unit_dir()
+            .map(|d| macos_log_path(&d, unit))
+            .unwrap_or_else(|_| PathBuf::from(format!("/tmp/{unit}.err")));
+        if let Ok(text) = std::fs::read_to_string(&log_path) {
+            let lines: Vec<&str> = text.lines().collect();
+            let start = lines.len().saturating_sub(20);
+            let tail = lines[start..].join("\n");
+            if !tail.trim().is_empty() {
+                return tail;
+            }
+        }
+        return format!("(nothing read; see {})", log_path.display());
+    }
     let c: Vec<String> = [
         "journalctl",
         "--user",
@@ -390,7 +501,7 @@ fn wait_up(ctx: &Ctx, unit: &str, host: &str) -> anyhow::Result<()> {
         }
         let state = unit_state(unit);
         if start.elapsed() >= Duration::from_secs(2)
-            && matches!(state.as_str(), "failed" | "inactive")
+            && matches!(state.as_str(), "failed" | "inactive" | "not-loaded")
         {
             bail!(
                 "the bus exited under {unit} without coming up ({state}); its last output:\n{}",
@@ -408,48 +519,77 @@ fn wait_up(ctx: &Ctx, unit: &str, host: &str) -> anyhow::Result<()> {
     }
 }
 
-/// Starts the bus under its unit with s (saved first: the unit runs the
+/// Starts a macOS LaunchAgent job via `runner` (testable on any OS).
+pub(crate) fn start_launchd_with(
+    uid: u32,
+    unit: &str,
+    plist: &Path,
+    runner: &dyn ServiceRunner,
+) -> anyhow::Result<()> {
+    if query_unit_state(Platform::LaunchdAqua, unit, uid, runner) == UnitState::NotLoaded {
+        agent_os_service::must_run(runner, &launchctl_bootstrap(uid, plist))?;
+    } else {
+        agent_os_service::must_run(runner, &launchctl_kickstart(uid, unit, false))?;
+    }
+    Ok(())
+}
+
+/// Reloads and restarts a macOS LaunchAgent job via `runner` (testable on any OS).
+/// Uses `bootout` + wait-for-unload + `bootstrap` (not `kickstart -k`) so any
+/// edited plist on disk takes effect immediately without racing `EIO`.
+pub(crate) fn restart_launchd_with(
+    uid: u32,
+    unit: &str,
+    plist: &Path,
+    runner: &dyn ServiceRunner,
+) -> anyhow::Result<()> {
+    if query_unit_state(Platform::LaunchdAqua, unit, uid, runner) != UnitState::NotLoaded {
+        launchctl_bootout_and_wait(uid, unit, runner)?;
+    }
+    agent_os_service::must_run(runner, &launchctl_bootstrap(uid, plist))?;
+    Ok(())
+}
+
+/// Starts the bus under its service with s (saved first: the service runs the
 /// saved settings), and waits for it to answer as host.
 pub fn start(ctx: &Ctx, unit: &str, host: &str, s: &BusSettings) -> anyhow::Result<()> {
     save_bus_settings(ctx, s)?;
-    must(&systemctl(&["start", unit]))?;
+    if cfg!(target_os = "macos") {
+        let uid = current_uid();
+        let plist = unit_dir()?.join(service_file(Platform::LaunchdAqua, unit));
+        start_launchd_with(uid, unit, &plist, &ThreadToolRunner)?;
+    } else {
+        must(&systemctl(&["start", unit]))?;
+    }
     wait_up(ctx, unit, host)
 }
 
-/// Stops the bus under its unit; systemctl returns once it has exited.
+/// Stops the bus under its service.
 pub fn stop(unit: &str) -> anyhow::Result<()> {
-    must(&systemctl(&["stop", unit])).map(|_| ())
+    if cfg!(target_os = "macos") {
+        must(&launchctl_bootout(current_uid(), unit)).map(|_| ())
+    } else {
+        must(&systemctl(&["stop", unit])).map(|_| ())
+    }
 }
 
-/// Restarts the bus under its unit with s, and waits for it to answer.
+/// Restarts the bus under its service with s, and waits for it to answer.
 pub fn restart(ctx: &Ctx, unit: &str, host: &str, s: &BusSettings) -> anyhow::Result<()> {
     save_bus_settings(ctx, s)?;
-    must(&systemctl(&["restart", unit]))?;
+    if cfg!(target_os = "macos") {
+        let uid = current_uid();
+        let plist = unit_dir()?.join(service_file(Platform::LaunchdAqua, unit));
+        restart_launchd_with(uid, unit, &plist, &ThreadToolRunner)?;
+    } else {
+        must(&systemctl(&["restart", unit]))?;
+    }
     wait_up(ctx, unit, host)
 }
 
 /// Whether the user's systemd manager starts at boot (linger): None if it
 /// can't be told.
 fn linger() -> Option<bool> {
-    // SAFETY: getuid has no failure mode.
-    let uid = unsafe { libc::getuid() }.to_string();
-    let c: Vec<String> = [
-        "loginctl",
-        "show-user",
-        &uid,
-        "--property=Linger",
-        "--value",
-    ]
-    .map(String::from)
-    .to_vec();
-    match tool(&c) {
-        (true, out) => match out.trim() {
-            "yes" => Some(true),
-            "no" => Some(false),
-            _ => None,
-        },
-        _ => None,
-    }
+    linger_enabled(current_uid(), &ThreadToolRunner)
 }
 
 const LINGER_NOTE: &str = "Linger is off for this user, so the units start at login, not at boot: loginctl enable-linger\n";
@@ -479,9 +619,6 @@ fn resume_wanted(args: &ServiceArgs) -> anyhow::Result<Option<Option<Resume>>> {
     Ok(Some(Some(Resume::Names(args.resume.clone()))))
 }
 
-/// The settings the unit will run with: the running bus's, else the saved
-/// ones, else the defaults. The second value says which; the third is whether
-/// `remote_ops` came from the running bus, saved settings, or defaults.
 enum UnitSettingsOrigin {
     RunningBus,
     SavedFile,
@@ -527,22 +664,71 @@ pub fn unique_path(path: &str) -> String {
 }
 
 pub fn run_service(ctx: &Ctx, args: &ServiceArgs) -> anyhow::Result<()> {
-    if cfg!(target_os = "macos") {
-        bail!(
-            "agent bus service isn't supported on macOS yet (it writes systemd units); run agent bus start from a LaunchAgent yourself"
-        );
-    }
+    let Some(platform) = Platform::current() else {
+        bail!("agent bus service is only supported on Linux (systemd) and macOS (launchd)");
+    };
     let words: Vec<&str> = args.args.iter().map(String::as_str).collect();
     let dir = unit_dir()?;
     match words.as_slice() {
-        [] | ["status"] => status(ctx, &dir),
-        ["install"] => install(ctx, args, &dir),
-        ["remove"] => remove(ctx, args, &dir),
+        [] | ["status"] => status(ctx, platform, &dir),
+        ["install"] => install(ctx, platform, args, &dir),
+        ["remove"] => remove(ctx, platform, args, &dir),
         _ => bail!("agent bus service takes install, remove or status"),
     }
 }
 
-fn install(ctx: &Ctx, args: &ServiceArgs, dir: &Path) -> anyhow::Result<()> {
+/// Builds the install [`Step`] plan for macOS `launchd` `Aqua` (testable on any OS).
+pub fn plan_launchd_install(
+    dir: &Path,
+    uid: u32,
+    binary: &str,
+    path_env: &str,
+    workdir: &str,
+    resume: &Option<Option<Resume>>,
+    answering: bool,
+) -> anyhow::Result<Vec<Step>> {
+    let bus_label = bus_launchd_label();
+    let res_label = resume_launchd_label();
+    let bus_path = dir.join(service_file(Platform::LaunchdAqua, &bus_label));
+    let res_path = dir.join(service_file(Platform::LaunchdAqua, &res_label));
+    let bus_text = bus_plist_text(dir, binary, path_env, workdir)?;
+    let mut steps = vec![Step::Write(bus_path.clone(), bus_text)];
+    match resume {
+        Some(Some(what)) => {
+            steps.push(Step::Write(
+                res_path.clone(),
+                resume_plist_text(dir, binary, path_env, workdir, what)?,
+            ));
+        }
+        Some(None) => {
+            steps.push(Step::Run(launchctl_bootout(uid, &res_label), true));
+            steps.push(Step::Remove(res_path));
+        }
+        None => {}
+    }
+    if !answering {
+        steps.push(Step::LaunchdBootoutWait {
+            uid,
+            label: bus_label,
+        });
+        steps.push(Step::Run(launchctl_bootstrap(uid, &bus_path), false));
+    }
+    Ok(steps)
+}
+
+/// Builds the remove [`Step`] plan for macOS `launchd` `Aqua` (testable on any OS).
+pub fn plan_launchd_remove(dir: &Path, uid: u32) -> Vec<Step> {
+    let bus_label = bus_launchd_label();
+    let res_label = resume_launchd_label();
+    vec![
+        Step::Run(launchctl_bootout(uid, &bus_label), true),
+        Step::Run(launchctl_bootout(uid, &res_label), true),
+        Step::Remove(dir.join(service_file(Platform::LaunchdAqua, &bus_label))),
+        Step::Remove(dir.join(service_file(Platform::LaunchdAqua, &res_label))),
+    ]
+}
+
+fn install(ctx: &Ctx, platform: Platform, args: &ServiceArgs, dir: &Path) -> anyhow::Result<()> {
     let resume = resume_wanted(args)?;
     let cfg = ctx.cfg();
     if !bus_set_up(ctx) {
@@ -552,19 +738,39 @@ fn install(ctx: &Ctx, args: &ServiceArgs, dir: &Path) -> anyhow::Result<()> {
         );
     }
     let binary = cfg.agent_binary.clone();
-    unit_value("the agent binary's path", &binary)?;
     let path_env = unique_path(&getenv("PATH"));
-    unit_value("PATH", &path_env)?;
     let workdir = Path::new(&binary)
         .parent()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    unit_value("the agent binary's directory", &workdir)?;
+    match platform {
+        Platform::SystemdUser => {
+            unit_value("the agent binary's path", &binary)?;
+            unit_value("PATH", &path_env)?;
+            unit_value("the agent binary's directory", &workdir)?;
+        }
+        Platform::LaunchdAqua => {
+            agent_os_service::validate_plist_value("the agent binary's path", &binary)?;
+            agent_os_service::validate_plist_value("PATH", &path_env)?;
+            agent_os_service::validate_plist_value("the agent binary's directory", &workdir)?;
+            if !args.dry_run
+                && let Some(mgr) = launchd_manager_name(&ThreadToolRunner)
+                && mgr != "Aqua"
+            {
+                bail!(
+                    "macOS LaunchAgent install must run inside the Aqua GUI session (launchctl managername returned {mgr:?})"
+                );
+            }
+        }
+    }
 
     let (bus, res) = (bus_unit(), resume_unit());
-    let (bus_path, res_path) = (dir.join(&bus), dir.join(&res));
+    let bus_path = dir.join(service_file(platform, &bus));
+    let res_path = dir.join(service_file(platform, &res));
     let installed = std::fs::read_to_string(&bus_path).ok();
-    if let Some(other) = installed.as_deref().and_then(unit_binary)
+    if let Some(other) = installed
+        .as_deref()
+        .and_then(|t| installed_binary(platform, t))
         && other != binary
     {
         bail!(
@@ -596,39 +802,60 @@ fn install(ctx: &Ctx, args: &ServiceArgs, dir: &Path) -> anyhow::Result<()> {
     super::bus_identity::check_bus_settings_from(&settings, ops_source)?;
     let answering = query_bus(ctx, Duration::from_secs(2)).is_ok();
     let by_unit = running_unit(ctx).is_some();
-    let bus_text = bus_unit_text(&binary, &path_env, &workdir);
-    let changed = installed.as_deref() != Some(bus_text.as_str());
 
-    let mut steps = vec![Step::Write(bus_path, bus_text)];
-    match &resume {
-        Some(Some(what)) => steps.push(Step::Write(
-            res_path.clone(),
-            resume_unit_text(&binary, &path_env, &workdir, &bus, what),
-        )),
-        Some(None) => {
-            steps.push(Step::Run(systemctl(&["disable", "--now", &res]), true));
-            steps.push(Step::Remove(res_path.clone()));
+    let (steps, changed) = match platform {
+        Platform::SystemdUser => {
+            let bus_text = bus_unit_text(&binary, &path_env, &workdir);
+            let changed = installed.as_deref() != Some(bus_text.as_str());
+            let mut steps = vec![Step::Write(bus_path, bus_text)];
+            match &resume {
+                Some(Some(what)) => steps.push(Step::Write(
+                    res_path.clone(),
+                    resume_unit_text(&binary, &path_env, &workdir, &bus, what),
+                )),
+                Some(None) => {
+                    steps.push(Step::Run(systemctl(&["disable", "--now", &res]), true));
+                    steps.push(Step::Remove(res_path.clone()));
+                }
+                None => {}
+            }
+            steps.push(Step::Run(systemctl(&["daemon-reload"]), false));
+            let enable: &[&str] = if answering {
+                &["enable", &bus]
+            } else {
+                &["enable", "--now", &bus]
+            };
+            steps.push(Step::Run(systemctl(enable), false));
+            if matches!(resume, Some(Some(_))) {
+                steps.push(Step::Run(systemctl(&["enable", &res]), false));
+            }
+            (steps, changed)
         }
-        None => {}
-    }
-    steps.push(Step::Run(systemctl(&["daemon-reload"]), false));
-    // Started now only when no bus answers: a running one is never stopped
-    // by install.
-    let enable: &[&str] = if answering {
-        &["enable", &bus]
-    } else {
-        &["enable", "--now", &bus]
+        Platform::LaunchdAqua => {
+            let bus_text = bus_plist_text(dir, &binary, &path_env, &workdir)?;
+            let changed = installed.as_deref() != Some(bus_text.as_str());
+            let steps = plan_launchd_install(
+                dir,
+                current_uid(),
+                &binary,
+                &path_env,
+                &workdir,
+                &resume,
+                answering,
+            )?;
+            (steps, changed)
+        }
     };
-    steps.push(Step::Run(systemctl(enable), false));
-    if matches!(resume, Some(Some(_))) {
-        // Enabled, not started: it resumes at the next boot, not now.
-        steps.push(Step::Run(systemctl(&["enable", &res]), false));
-    }
 
     if args.dry_run {
         let mut out = format_steps(&steps);
         out.push_str(&format!("The bus would run with {settings} ({from}).\n"));
         return ctx.write_out(&out);
+    }
+    if platform == Platform::LaunchdAqua
+        && let Some(log_dir) = macos_log_path(dir, &bus).parent()
+    {
+        let _ = std::fs::create_dir_all(log_dir);
     }
     save_bus_settings(ctx, &settings)?;
     carry_out(&steps)?;
@@ -658,19 +885,26 @@ fn install(ctx: &Ctx, args: &ServiceArgs, dir: &Path) -> anyhow::Result<()> {
             out.push_str("A bus is running outside the unit, and the unit takes over at the next boot. To hand it over now: stop the bus where it runs, then agent bus start\n");
         }
     }
-    match std::fs::read_to_string(&res_path)
-        .ok()
-        .as_deref()
-        .and_then(unit_resumes)
-    {
-        Some(what) => out.push_str(&format!(
-            "{res}: at boot, after the bus, it resumes {}.\n",
-            describe_resume(&what)
-        )),
+    let res_read = std::fs::read_to_string(&res_path).ok();
+    let res_what = res_read.as_deref().and_then(|t| match platform {
+        Platform::SystemdUser => unit_resumes(t),
+        Platform::LaunchdAqua => plist_resumes(t),
+    });
+    match res_what {
+        Some(what) => {
+            let when = match platform {
+                Platform::SystemdUser => "at boot, after the bus",
+                Platform::LaunchdAqua => "at Aqua GUI login (unordered against the bus)",
+            };
+            out.push_str(&format!(
+                "{res}: {when}, it resumes {}.\n",
+                describe_resume(&what)
+            ));
+        }
         None if resume == Some(None) => out.push_str(&format!("Removed {res}.\n")),
         None => {}
     }
-    if linger() == Some(false) {
+    if platform == Platform::SystemdUser && linger() == Some(false) {
         out.push_str(LINGER_NOTE);
     }
     ctx.write_out(&out)
@@ -683,17 +917,20 @@ fn describe_resume(what: &Resume) -> String {
     }
 }
 
-fn remove(ctx: &Ctx, args: &ServiceArgs, dir: &Path) -> anyhow::Result<()> {
+fn remove(ctx: &Ctx, platform: Platform, args: &ServiceArgs, dir: &Path) -> anyhow::Result<()> {
     let (bus, res) = (bus_unit(), resume_unit());
-    let (bus_path, res_path) = (dir.join(&bus), dir.join(&res));
-    let steps = vec![
-        Step::Run(systemctl(&["disable", "--now", &bus]), true),
-        // --now: it stays "active (exited)" after its run; nothing runs in it.
-        Step::Run(systemctl(&["disable", "--now", &res]), true),
-        Step::Remove(bus_path.clone()),
-        Step::Remove(res_path.clone()),
-        Step::Run(systemctl(&["daemon-reload"]), false),
-    ];
+    let bus_path = dir.join(service_file(platform, &bus));
+    let res_path = dir.join(service_file(platform, &res));
+    let steps = match platform {
+        Platform::SystemdUser => vec![
+            Step::Run(systemctl(&["disable", "--now", &bus]), true),
+            Step::Run(systemctl(&["disable", "--now", &res]), true),
+            Step::Remove(bus_path.clone()),
+            Step::Remove(res_path.clone()),
+            Step::Run(systemctl(&["daemon-reload"]), false),
+        ],
+        Platform::LaunchdAqua => plan_launchd_remove(dir, current_uid()),
+    };
     if args.dry_run {
         return ctx.write_out(&format_steps(&steps));
     }
@@ -702,7 +939,9 @@ fn remove(ctx: &Ctx, args: &ServiceArgs, dir: &Path) -> anyhow::Result<()> {
         return ctx.write_out("No bus service is installed; nothing to remove.\n");
     }
     let binary = &ctx.cfg().agent_binary;
-    if let Some(other) = installed.as_deref().and_then(unit_binary)
+    if let Some(other) = installed
+        .as_deref()
+        .and_then(|t| installed_binary(platform, t))
         && &other != binary
     {
         bail!(
@@ -721,22 +960,22 @@ fn remove(ctx: &Ctx, args: &ServiceArgs, dir: &Path) -> anyhow::Result<()> {
     ctx.write_out(&out)
 }
 
-fn status(ctx: &Ctx, dir: &Path) -> anyhow::Result<()> {
+fn status(ctx: &Ctx, platform: Platform, dir: &Path) -> anyhow::Result<()> {
     let (bus, res) = (bus_unit(), resume_unit());
-    let bus_path = dir.join(&bus);
+    let bus_path = dir.join(service_file(platform, &bus));
     let Ok(text) = std::fs::read_to_string(&bus_path) else {
         return ctx.write_out(
             "No bus service is installed: the bus runs only when started (agent bus start). agent bus service install runs it from boot.\n",
         );
     };
-    let binary = unit_binary(&text).unwrap_or_default();
-    let enabled = tool(&systemctl(&["is-enabled", &bus])).1;
-    let enabled = enabled
-        .lines()
-        .next()
-        .unwrap_or("unknown")
-        .trim()
-        .to_string();
+    let binary = installed_binary(platform, &text).unwrap_or_default();
+    let enabled = match platform {
+        Platform::SystemdUser => {
+            let raw = tool(&systemctl(&["is-enabled", &bus])).1;
+            raw.lines().next().unwrap_or("unknown").trim().to_string()
+        }
+        Platform::LaunchdAqua => "launchd".to_string(),
+    };
     let mut out = format!(
         "{bus}: {}, {enabled} ({})\n  runs {binary} bus run --saved\n",
         unit_state(&bus),
@@ -756,16 +995,28 @@ fn status(ctx: &Ctx, dir: &Path) -> anyhow::Result<()> {
             out.push_str("  a bus is running outside the unit; to hand it over: stop it (agent bus stop), then agent bus start\n");
         }
     }
-    match std::fs::read_to_string(dir.join(&res))
-        .ok()
-        .as_deref()
-        .and_then(unit_resumes)
-    {
+    let res_path = dir.join(service_file(platform, &res));
+    let res_read = std::fs::read_to_string(&res_path).ok();
+    let res_what = res_read.as_deref().and_then(|t| match platform {
+        Platform::SystemdUser => unit_resumes(t),
+        Platform::LaunchdAqua => plist_resumes(t),
+    });
+    match res_what {
         Some(what) => {
-            let enabled = tool(&systemctl(&["is-enabled", &res])).1;
+            let enabled = match platform {
+                Platform::SystemdUser => {
+                    let raw = tool(&systemctl(&["is-enabled", &res])).1;
+                    raw.lines().next().unwrap_or("unknown").trim().to_string()
+                }
+                Platform::LaunchdAqua => "launchd".to_string(),
+            };
+            let when = match platform {
+                Platform::SystemdUser => "at boot",
+                Platform::LaunchdAqua => "at Aqua GUI login",
+            };
             out.push_str(&format!(
-                "{res}: {}; at boot it resumes {}\n",
-                enabled.lines().next().unwrap_or("unknown").trim(),
+                "{res}: {}; {when} it resumes {}\n",
+                enabled,
                 describe_resume(&what)
             ));
         }
@@ -773,10 +1024,12 @@ fn status(ctx: &Ctx, dir: &Path) -> anyhow::Result<()> {
             "{res}: not installed (agent bus service install --resume NAMES)\n"
         )),
     }
-    match linger() {
-        Some(true) => out.push_str("Linger is on: the units start at boot.\n"),
-        Some(false) => out.push_str(LINGER_NOTE),
-        None => {}
+    if platform == Platform::SystemdUser {
+        match linger() {
+            Some(true) => out.push_str("Linger is on: the units start at boot.\n"),
+            Some(false) => out.push_str(LINGER_NOTE),
+            None => {}
+        }
     }
     ctx.write_out(&out)
 }

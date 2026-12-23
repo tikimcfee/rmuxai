@@ -53,6 +53,7 @@ Host and setup:
   practice    Manage centralized agent rules, skills, and roles
   bus         Run and pair this host's agent bus
   config      Show effective settings from config.json, environment, flags, and defaults
+  doctor      Audit this host's agent, bus, termd, data plane, and OS services
   version     Print which build of agent this is
 
 Additional Commands:
@@ -62,6 +63,7 @@ Flags:
       --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
       --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
   -h, --help                    help for agent
+      --json                    With --version, print build info as JSON
   -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
       --termd-ns string         g3d-termd namespace (default: agents; never default)
       --version                 Print which build of agent this is

@@ -82,6 +82,8 @@ pub struct RootArgs {
     // cobra's own --version flag would take -v, which status uses for verbose.
     #[arg(long = "version", help = "Print which build of agent this is")]
     pub version: bool,
+    #[arg(long = "json", help = "With --version, print build info as JSON")]
+    pub json: bool,
     /// Words that aren't a command: refused by ROOT.args.
     #[arg(hide = true)]
     pub args: Vec<String>,
@@ -217,7 +219,13 @@ fn run_line(ctx: &mut Ctx, root: &Def, argv: &[String]) -> anyhow::Result<()> {
         return ctx.write_out(&help::render(&cmd));
     }
     if !cmd.has_parent() && matches.get_one::<bool>("version") == Some(&true) {
+        if matches.get_one::<bool>("json") == Some(&true) {
+            return ctx.write_out(&format!("{}\n", version::version_json()?));
+        }
         return ctx.write_out(&format!("{}\n", version::version_line()));
+    }
+    if !cmd.has_parent() && matches.get_one::<bool>("json") == Some(&true) {
+        anyhow::bail!("--json on root agent requires --version");
     }
     if !def.runnable() {
         return ctx.write_out(&help::render(&cmd));

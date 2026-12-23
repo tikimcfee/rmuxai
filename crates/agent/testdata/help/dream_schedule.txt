@@ -1,21 +1,21 @@
-Schedule runs agent dream run on a timer: a systemd user timer and service,
-rmuxai-dream.timer and rmuxai-dream.service in ~/.config/systemd/user.
+Schedule runs agent dream run on a schedule: on Linux, a systemd user
+timer and service (rmuxai-dream.timer and rmuxai-dream.service in
+~/.config/systemd/user); on macOS, a LaunchAgent plist
+(com.rmuxai.dream.plist in ~/Library/LaunchAgents).
 
   daily HH:MM   once a day at that local time
   every Nh      every N hours (1h to 24h), on the hour
-  off           stop the timer and remove both units
+  off           stop the schedule and remove its units/plist
   status        whether it's on, how often, and when it runs next (the
                 default)
 
-Turning it on writes both units, reloads systemd and enables the timer. The
-service runs this agent binary, from its directory, with the PATH schedule
-was run with (so a dream finds claude and git). It refuses while nothing is
-in the dream scope (agent dream scope add). A dream missed while the
-machine was off runs once when it's back. Schedule again to change the
-time.
+Turning it on writes the unit/plist, reloads the service manager and enables
+the schedule. The service runs this agent binary, from its directory, with
+the PATH schedule was run with (so a dream finds claude and git). It refuses
+while nothing is in the dream scope (agent dream scope add). Schedule again
+to change the time.
 
---dry-run prints the units and the systemctl commands, and changes nothing.
-Linux only for now.
+--dry-run prints the units/plist and commands, and changes nothing.
 
 Usage:
   agent dream schedule <daily HH:MM | every Nh | off | status> [flags]

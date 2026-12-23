@@ -34,6 +34,7 @@ agent-index = { path = "crates/agent-index" }
 agent-code = { path = "crates/agent-code" }
 agent-practice = { path = "crates/agent-practice" }
 agent-source = { path = "crates/agent-source" }
+agent-os-service = { path = "crates/agent-os-service" }
 
 # The termd client and protocol, from g3d-termd (public), pinned by commit. To work against a
 # local checkout: [patch."https://github.com/tikimcfee/g3d-termd"] in .cargo/config.toml.

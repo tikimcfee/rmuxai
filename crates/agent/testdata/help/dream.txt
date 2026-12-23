@@ -80,7 +80,7 @@ Available Commands:
   propose     Propose a change only a person may make (a dream's agent)
   proposals   List, accept and reject what dreams proposed (a person)
   memory      Read, write and check a memory directory, under a dream's guard
-  schedule    Run dreams on a timer (a systemd user timer)
+  schedule    Run dreams on a schedule (systemd user timer or macOS LaunchAgent)
 
 Flags:
   -h, --help   help for dream

@@ -34,6 +34,7 @@ dependencies = [
  "agent-fleet",
  "agent-index",
  "agent-manage",
+ "agent-os-service",
  "agent-practice",
  "agent-roster",
  "agent-service",
@@ -284,6 +285,16 @@ dependencies = [
  "jiff 1.0.3",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "agent-os-service"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde",
+ "tempfile",
 ]
 
 [[package]]

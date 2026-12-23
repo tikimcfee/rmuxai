@@ -147,6 +147,11 @@ fn opt_str_value(v: &Option<String>) -> serde_json::Value {
     }
 }
 
+pub(crate) fn config_health(ctx: &Ctx) -> (String, bool, Vec<String>) {
+    let report = build_report(ctx);
+    (report.path, report.exists, report.warnings)
+}
+
 fn build_report(ctx: &Ctx) -> ConfigReport {
     let cfg = ctx.cfg();
     let meta = &ctx.config_meta;

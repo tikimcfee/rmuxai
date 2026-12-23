@@ -133,3 +133,34 @@ fn schedule_dry_run_status_and_refusals() {
         "Dreams aren't scheduled; nothing to turn off.\n"
     );
 }
+
+#[test]
+fn launchd_dream_schedule_plans_render_cleanly() {
+    let dir = Path::new("/tmp/test-launchagents");
+    let r = Recurrence::EveryHours(6);
+    let steps = plan_on_launchd(
+        dir,
+        501,
+        "/opt/rmuxai/bin/agent",
+        "/opt/rmuxai/bin:/usr/bin",
+        &r,
+    )
+    .unwrap();
+    assert_eq!(steps.len(), 3);
+    let Step::Write(plist_path, plist) = &steps[0] else {
+        panic!("expected plist write step");
+    };
+    assert_eq!(plist_path, &dir.join("com.rmuxai.dream.plist"));
+    assert!(plist.contains("<key>StartCalendarInterval</key>"));
+    assert!(plist.contains("<integer>12</integer>"));
+    assert!(plist.contains("/Logs/com.rmuxai.dream.err"));
+    let rendered = format_steps(&steps);
+    assert!(rendered.contains("launchctl bootout gui/501/com.rmuxai.dream (wait until unloaded)"));
+    assert!(rendered.contains(
+        "Would run: launchctl bootstrap gui/501 /tmp/test-launchagents/com.rmuxai.dream.plist"
+    ));
+
+    let off = format_steps(&plan_off_launchd(dir, 501));
+    assert!(off.contains("Would run: launchctl bootout gui/501/com.rmuxai.dream"));
+    assert!(off.contains("Would remove /tmp/test-launchagents/com.rmuxai.dream.plist"));
+}

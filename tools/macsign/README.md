@@ -65,9 +65,19 @@ domain so it starts automatically on GUI login and never exits when idle:
    g3d --ns agents stop
    ```
 
-2. Render [`com.rmuxai.termd-agents.plist`](com.rmuxai.termd-agents.plist)
-   with your home path (`launchd` plists do not expand `~` or `$HOME`) and
-   bootstrap it into the GUI domain:
+2. Install the LaunchAgent via `agent doctor termd-service` (built on
+   `agent-os-service`, which generates the same plist with your resolved
+   `g3d-termd` path, `PATH`, and `~/Library/Logs/` log path, and refuses if
+   an ad-hoc daemon is still running):
+
+   ```bash
+   agent doctor termd-service install --ns agents --dry-run
+   agent doctor termd-service install --ns agents
+   ```
+
+   Or manually from the static template
+   [`com.rmuxai.termd-agents.plist`](com.rmuxai.termd-agents.plist) (`launchd`
+   plists do not expand `~` or `$HOME`):
 
    ```bash
    mkdir -p ~/Library/LaunchAgents

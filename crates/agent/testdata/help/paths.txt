@@ -68,6 +68,8 @@ bus probe
 bus ops
 config
 config check
+doctor
+doctor termd-service
 friction
 friction add
 friction +1
