@@ -203,14 +203,7 @@ fn dir_dev_ino(path: &Path) -> Option<(u64, u64)> {
         .map(|m| (m.dev(), m.ino()))
 }
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-))]
+#[cfg(target_os = "macos")]
 fn fd_dev_ino(fd: RawFd) -> Option<(u64, u64)> {
     // SAFETY: `libc::stat` is a plain C struct; zero-initialization and `fstat` on a valid fd are safe.
     unsafe {
@@ -250,14 +243,7 @@ fn inotify_rm_watch(inotify_fd: RawFd, wd: libc::c_int) {
     }
 }
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-))]
+#[cfg(target_os = "macos")]
 fn create_kqueue() -> io::Result<OwnedFd> {
     // SAFETY: `kqueue` takes no arguments.
     let raw = unsafe { libc::kqueue() };
@@ -275,14 +261,7 @@ fn create_kqueue() -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-))]
+#[cfg(target_os = "macos")]
 fn kqueue_register_read(kq_fd: RawFd, fd: RawFd) -> io::Result<()> {
     let change = libc::kevent {
         ident: fd as usize,
@@ -309,34 +288,17 @@ fn kqueue_register_read(kq_fd: RawFd, fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-))]
+#[cfg(target_os = "macos")]
 fn open_vnode(path: &Path) -> Option<OwnedFd> {
     let cpath = path_to_cstring(path)?;
-    #[cfg(target_os = "macos")]
     let flags = libc::O_EVTONLY | libc::O_CLOEXEC;
-    #[cfg(not(target_os = "macos"))]
-    let flags = libc::O_RDONLY | libc::O_CLOEXEC;
     // SAFETY: `cpath` is NUL-terminated.
     let fd = unsafe { libc::open(cpath.as_ptr(), flags) };
     // SAFETY: `fd >= 0` is a freshly opened owned descriptor.
     (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-))]
+#[cfg(target_os = "macos")]
 fn kqueue_register_vnode(kq_fd: RawFd, fd: RawFd) -> bool {
     let fflags = libc::NOTE_WRITE
         | libc::NOTE_EXTEND
@@ -432,8 +394,8 @@ pub struct BusDirWatcher {
     inotify_fd: Option<OwnedFd>,
     keep: EntryFilter,
     filtering: bool,
-    pub watch_ino: Option<(u64, u64)>,
-    pub watch_dead: bool,
+    watch_ino: Option<(u64, u64)>,
+    watch_dead: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -487,6 +449,12 @@ impl BusDirWatcher {
         }
     }
 
+    /// Re-checks `bus_dir`'s deepest existing ancestor inode and re-arms the
+    /// watcher whenever the watched directory died, changed inode, or appeared.
+    ///
+    /// Returns `true` when a new watch was armed — callers **must** re-check
+    /// the target path/directory before blocking so events racing watch
+    /// replacement are never missed.
     pub fn refresh(&mut self, bus_dir: &Path) -> bool {
         let cur_ino = Self::dir_ino(&nearest_existing_dir(bus_dir));
         if self.inotify_fd.is_none() || self.watch_dead || self.watch_ino != cur_ino {
@@ -525,10 +493,14 @@ impl BusDirWatcher {
         relevant
     }
 
+    /// Blocks until a relevant filesystem event arrives, `stop` is set, or
+    /// `wake_fd` becomes readable, draining `wake_fd` on wake.
     pub fn wait_or_wake(&mut self, wake_fd: RawFd, stop: &AtomicBool) {
         self.wait_or_wake_inner(wake_fd, stop, true);
     }
 
+    /// Like [`Self::wait_or_wake`], leaving `wake_fd` unread so callers sharing
+    /// a level-triggered wake pipe own draining it cleanly.
     pub fn wait_or_wake_nodrain(&mut self, wake_fd: RawFd, stop: &AtomicBool) {
         self.wait_or_wake_inner(wake_fd, stop, false);
     }
@@ -570,29 +542,15 @@ impl BusDirWatcher {
     }
 }
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-))]
+#[cfg(target_os = "macos")]
 pub struct BusDirWatcher {
     _dir_fd: Option<OwnedFd>,
     kq_fd: Option<OwnedFd>,
-    pub watch_ino: Option<(u64, u64)>,
-    pub watch_dead: bool,
+    watch_ino: Option<(u64, u64)>,
+    watch_dead: bool,
 }
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-))]
+#[cfg(target_os = "macos")]
 impl BusDirWatcher {
     pub fn open_entries(dir: &Path, _keep: fn(&[u8]) -> bool) -> Self {
         Self::open(dir)
@@ -629,6 +587,12 @@ impl BusDirWatcher {
         }
     }
 
+    /// Re-checks `bus_dir`'s deepest existing ancestor inode and re-arms the
+    /// watcher whenever the watched directory died, changed inode, or appeared.
+    ///
+    /// Returns `true` when a new watch was armed — callers **must** re-check
+    /// the target path/directory before blocking so events racing watch
+    /// replacement are never missed.
     pub fn refresh(&mut self, bus_dir: &Path) -> bool {
         let cur_ino = Self::dir_ino(&nearest_existing_dir(bus_dir));
         if self.kq_fd.is_none() || self.watch_dead || self.watch_ino != cur_ino {
@@ -693,10 +657,14 @@ impl BusDirWatcher {
         true
     }
 
+    /// Blocks until a relevant filesystem event arrives, `stop` is set, or
+    /// `wake_fd` becomes readable, draining `wake_fd` on wake.
     pub fn wait_or_wake(&mut self, wake_fd: RawFd, stop: &AtomicBool) {
         self.wait_or_wake_inner(wake_fd, stop, true);
     }
 
+    /// Like [`Self::wait_or_wake`], leaving `wake_fd` unread so callers sharing
+    /// a level-triggered wake pipe own draining it cleanly.
     pub fn wait_or_wake_nodrain(&mut self, wake_fd: RawFd, stop: &AtomicBool) {
         self.wait_or_wake_inner(wake_fd, stop, false);
     }
@@ -732,60 +700,8 @@ impl BusDirWatcher {
     }
 }
 
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-    ))
-))]
-pub struct BusDirWatcher;
-
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-    ))
-))]
-impl BusDirWatcher {
-    pub fn open(_bus_dir: &Path) -> Self {
-        Self
-    }
-    pub fn open_entries(_dir: &Path, _keep: fn(&[u8]) -> bool) -> Self {
-        Self
-    }
-    pub fn refresh(&mut self, _bus_dir: &Path) -> bool {
-        false
-    }
-    pub fn raw_fd(&self) -> Option<RawFd> {
-        None
-    }
-    pub fn drain_events(&mut self, _revents: libc::c_short) {}
-    pub fn drain_relevant(&mut self, _revents: libc::c_short) -> bool {
-        false
-    }
-    pub fn wait_or_wake(&mut self, wake_fd: RawFd, stop: &AtomicBool) {
-        if !stop.load(Ordering::SeqCst) {
-            poll_single_wake(wake_fd, true);
-        }
-    }
-    pub fn wait_or_wake_nodrain(&mut self, wake_fd: RawFd, stop: &AtomicBool) {
-        if !stop.load(Ordering::SeqCst) {
-            poll_single_wake(wake_fd, false);
-        }
-    }
-}
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+compile_error!("rmux-ipc::fs_watch supports Linux (inotify) and macOS (kqueue)");
 
 // ── SocketWatcher: shared fixed-point plan helper ────────────────────────────
 
@@ -889,18 +805,27 @@ impl SocketWatcher {
     }
 
     pub fn arm(&mut self) {
-        for _ in 0..MAX_SOCKET_ARM_PASSES {
+        self.arm_with_hook(|_| {});
+    }
+
+    pub(crate) fn arm_with_hook(&mut self, mut after_plan: impl FnMut(usize)) {
+        for pass in 0..MAX_SOCKET_ARM_PASSES {
             let plan =
                 collect_socket_watch_plan(&self.socket_dir_target, self.extra_file.as_deref());
+            after_plan(pass);
             if !self.apply_watch_plan(plan) {
                 break;
             }
         }
     }
 
+    /// Reconciles active inotify watches against `plan`, removing obsolete
+    /// watches **before** adding replacements so re-created paths at the same
+    /// location never collide with a stale `(dev, ino)` watch descriptor.
     fn apply_watch_plan(&mut self, plan: SocketWatchPlan) -> bool {
         const DIR_MASK: u32 = libc::IN_CREATE
             | libc::IN_MOVED_TO
+            | libc::IN_MOVED_FROM
             | libc::IN_ATTRIB
             | libc::IN_DELETE
             | libc::IN_DELETE_SELF
@@ -1047,9 +972,18 @@ impl SocketWatcher {
                 } else {
                     &[]
                 };
-                if (ev.mask & (libc::IN_Q_OVERFLOW | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF))
-                    != 0
-                {
+                let is_known_wd = self.dir_watches.iter().any(|(_, _, wd)| *wd == ev.wd)
+                    || self
+                        .extra_file_watch
+                        .as_ref()
+                        .is_some_and(|(_, _, wd)| *wd == ev.wd);
+                if (ev.mask & libc::IN_Q_OVERFLOW) != 0 {
+                    relevant = true;
+                } else if (ev.mask & libc::IN_IGNORED) != 0 {
+                    if is_known_wd {
+                        relevant = true;
+                    }
+                } else if (ev.mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF)) != 0 {
                     relevant = true;
                 } else if Some(ev.wd) == socket_dir_wd && !name.is_empty() {
                     if self.socket_name.as_deref().is_none_or(|s| s == name)
@@ -1062,7 +996,7 @@ impl SocketWatcher {
                     if self.extra_file_name.as_deref() == Some(name) {
                         relevant = true;
                     }
-                } else {
+                } else if is_known_wd {
                     relevant = true;
                 }
                 offset = next_offset;
@@ -1088,14 +1022,7 @@ impl SocketWatcher {
 
 // ── SocketWatcher: macOS / BSD (`kqueue` + `EVFILT_VNODE`) ───────────────────
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-))]
+#[cfg(target_os = "macos")]
 pub struct SocketWatcher {
     kq_fd: OwnedFd,
     wake_r: OwnedFd,
@@ -1104,14 +1031,7 @@ pub struct SocketWatcher {
     watches: Vec<((u64, u64), OwnedFd)>,
 }
 
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly",
-))]
+#[cfg(target_os = "macos")]
 impl SocketWatcher {
     pub fn new(socket_path: PathBuf, extra_file: Option<PathBuf>) -> io::Result<(Self, WatchWake)> {
         let (mut watcher, wake) = Self::new_unarmed(socket_path, extra_file)?;
@@ -1144,15 +1064,22 @@ impl SocketWatcher {
     }
 
     pub fn arm(&mut self) {
-        for _ in 0..MAX_SOCKET_ARM_PASSES {
+        self.arm_with_hook(|_| {});
+    }
+
+    pub(crate) fn arm_with_hook(&mut self, mut after_plan: impl FnMut(usize)) {
+        for pass in 0..MAX_SOCKET_ARM_PASSES {
             let plan =
                 collect_socket_watch_plan(&self.socket_dir_target, self.extra_file.as_deref());
+            after_plan(pass);
             if !self.apply_watch_plan(plan) {
                 break;
             }
         }
     }
 
+    /// Reconciles active kqueue vnode watches against `plan`, removing obsolete
+    /// watches before opening replacements so inode reuse stays clean.
     fn apply_watch_plan(&mut self, plan: SocketWatchPlan) -> bool {
         let mut want: Vec<(PathBuf, (u64, u64))> =
             Vec::with_capacity(plan.dirs.len() + usize::from(plan.extra_file.is_some()));
@@ -1526,31 +1453,31 @@ mod path_watch {
     }
 
     #[cfg(target_os = "linux")]
-    struct DirWatch {
-        dev_ino: (u64, u64),
-        wd: libc::c_int,
-        exact_names: Vec<Vec<u8>>,
-        watch_ancestor_create: bool,
+    pub(super) struct DirWatch {
+        pub(super) dev_ino: (u64, u64),
+        pub(super) wd: libc::c_int,
+        pub(super) exact_names: Vec<Vec<u8>>,
+        pub(super) watch_ancestor_create: bool,
     }
 
     #[cfg(target_os = "linux")]
-    struct FileWatch {
-        dev_ino: (u64, u64),
-        wd: libc::c_int,
+    pub(super) struct FileWatch {
+        pub(super) dev_ino: (u64, u64),
+        pub(super) wd: libc::c_int,
     }
 
     #[cfg(target_os = "linux")]
-    struct Backend {
-        inotify_fd: OwnedFd,
+    pub(super) struct Backend {
+        pub(super) inotify_fd: OwnedFd,
         stop_rd: OwnedFd,
         targets: Vec<PathBuf>,
-        dir_watches: Vec<DirWatch>,
-        file_watches: Vec<FileWatch>,
+        pub(super) dir_watches: Vec<DirWatch>,
+        pub(super) file_watches: Vec<FileWatch>,
     }
 
     #[cfg(target_os = "linux")]
     impl Backend {
-        fn new(paths: Vec<PathBuf>, stop_rd: OwnedFd) -> io::Result<Self> {
+        pub(super) fn new(paths: Vec<PathBuf>, stop_rd: OwnedFd) -> io::Result<Self> {
             let inotify_fd = create_inotify()?;
             Ok(Self {
                 inotify_fd,
@@ -1561,15 +1488,22 @@ mod path_watch {
             })
         }
 
-        fn arm(&mut self) {
-            for _ in 0..MAX_ARM_PASSES {
+        pub(super) fn arm(&mut self) {
+            self.arm_with_hook(|_| {});
+        }
+
+        pub(super) fn arm_with_hook(&mut self, mut after_plan: impl FnMut(usize)) {
+            for pass in 0..MAX_ARM_PASSES {
                 let plan = collect_watch_plan(&self.targets);
+                after_plan(pass);
                 if !self.apply_watch_plan(plan) {
                     break;
                 }
             }
         }
 
+        /// Reconciles active inotify watches against `plan`, removing obsolete
+        /// watches **before** adding replacements so re-created inodes stay clean.
         fn apply_watch_plan(&mut self, plan: WatchPlan) -> bool {
             const DIR_MASK: u32 = libc::IN_CLOSE_WRITE
                 | libc::IN_MOVED_TO
@@ -1691,7 +1625,7 @@ mod path_watch {
             }
         }
 
-        fn drain_inotify(&mut self) -> bool {
+        pub(super) fn drain_inotify(&mut self) -> bool {
             let mut buf = [0u8; 4096];
             let mut relevant = false;
             let mut overflow = false;
@@ -1722,6 +1656,23 @@ mod path_watch {
                 );
             }
 
+            self.finalize_inotify_batch(overflow, &ignored_wds, &mut rm_wds);
+            relevant
+        }
+
+        #[cfg(test)]
+        pub(super) fn process_raw_events(&mut self, data: &[u8]) -> bool {
+            let mut relevant = false;
+            let mut overflow = false;
+            let mut ignored_wds = Vec::new();
+            let mut rm_wds = Vec::new();
+            self.parse_inotify_bytes(
+                data,
+                &mut relevant,
+                &mut overflow,
+                &mut ignored_wds,
+                &mut rm_wds,
+            );
             self.finalize_inotify_batch(overflow, &ignored_wds, &mut rm_wds);
             relevant
         }
@@ -1828,44 +1779,23 @@ mod path_watch {
         }
     }
 
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-    ))]
-    struct VnodeWatch {
-        dev_ino: (u64, u64),
+    #[cfg(target_os = "macos")]
+    pub(super) struct VnodeWatch {
+        pub(super) dev_ino: (u64, u64),
         fd: OwnedFd,
     }
 
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-    ))]
-    struct Backend {
+    #[cfg(target_os = "macos")]
+    pub(super) struct Backend {
         kq_fd: OwnedFd,
         stop_rd: OwnedFd,
         targets: Vec<PathBuf>,
-        watches: Vec<VnodeWatch>,
+        pub(super) watches: Vec<VnodeWatch>,
     }
 
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-    ))]
+    #[cfg(target_os = "macos")]
     impl Backend {
-        fn new(paths: Vec<PathBuf>, stop_rd: OwnedFd) -> io::Result<Self> {
+        pub(super) fn new(paths: Vec<PathBuf>, stop_rd: OwnedFd) -> io::Result<Self> {
             let kq_fd = create_kqueue()?;
             kqueue_register_read(kq_fd.as_raw_fd(), stop_rd.as_raw_fd())?;
             Ok(Self {
@@ -1876,15 +1806,22 @@ mod path_watch {
             })
         }
 
-        fn arm(&mut self) {
-            for _ in 0..MAX_ARM_PASSES {
+        pub(super) fn arm(&mut self) {
+            self.arm_with_hook(|_| {});
+        }
+
+        pub(super) fn arm_with_hook(&mut self, mut after_plan: impl FnMut(usize)) {
+            for pass in 0..MAX_ARM_PASSES {
                 let plan = collect_watch_plan(&self.targets);
+                after_plan(pass);
                 if !self.apply_watch_plan(plan) {
                     break;
                 }
             }
         }
 
+        /// Reconciles active kqueue vnode watches against `plan`, removing
+        /// obsolete watches before opening replacements.
         fn apply_watch_plan(&mut self, plan: WatchPlan) -> bool {
             let WatchPlan {
                 dirs: wanted_dirs,
@@ -1977,6 +1914,7 @@ mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::DirBuilderExt;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
@@ -2003,6 +1941,18 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn poll_readable(fd: RawFd, timeout_ms: libc::c_int) -> bool {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to 1 valid `pollfd`.
+        let rc = unsafe { libc::poll(&raw mut pfd, 1, timeout_ms) };
+        rc > 0 && (pfd.revents & libc::POLLIN) != 0
+    }
+
     #[test]
     fn bus_dir_watcher_wakes_on_entry_create() {
         let dir = Scratch::new("busdir");
@@ -2023,6 +1973,182 @@ mod tests {
             .expect("BusDirWatcher must wake on file create");
         bg.join().unwrap();
         drop(wake);
+    }
+
+    #[test]
+    fn fs_watch_wakes_immediately_on_file_create_modify_move_and_explicit_wake() {
+        let dir = Scratch::new("sock-basic");
+        let sock = dir.0.join("termd-test.sock");
+        let moved = dir.0.join("termd-test.sock.old");
+        let log = dir.0.join("termd-test.log");
+        fs::write(&log, b"boot\n").unwrap();
+
+        let (mut watcher, wake) = SocketWatcher::new(sock.clone(), Some(log.clone())).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            for _ in 0..5 {
+                watcher.arm();
+                let ev = watcher.wait();
+                let stop = ev == WatchEvent::Closed;
+                let _ = tx.send(ev);
+                if stop {
+                    break;
+                }
+            }
+        });
+
+        // 1. Explicit wake via self-pipe.
+        wake.trigger();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WatchEvent::Woken
+        );
+
+        // 2. Creating the socket file wakes cleanly.
+        fs::write(&sock, b"").unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WatchEvent::Changed
+        );
+
+        // 3. Moving the socket away (`IN_MOVED_FROM` on Linux) wakes cleanly.
+        fs::rename(&sock, &moved).unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WatchEvent::Changed
+        );
+
+        // 4. Appending to the watched log file wakes cleanly.
+        use std::io::Write as _;
+        let mut f = fs::OpenOptions::new().append(true).open(&log).unwrap();
+        f.write_all(b"brain started\n").unwrap();
+        drop(f);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WatchEvent::Changed
+        );
+
+        // 5. Dropping the last `WatchWake` exits cleanly.
+        drop(wake);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WatchEvent::Closed
+        );
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn socket_watcher_arm_reaches_fixed_point_across_plan_to_register_create_and_replace() {
+        let dir = Scratch::new("sock-arm-fp");
+        let sub = dir.0.join("g3d");
+        let sock = sub.join("termd-ret.sock");
+        let log = sub.join("termd-ret.log");
+
+        let (mut watcher, _wake) =
+            SocketWatcher::new_unarmed(sock.clone(), Some(log.clone())).unwrap();
+        let mut passes = 0usize;
+        watcher.arm_with_hook(|pass| {
+            passes += 1;
+            if pass == 0 {
+                fs::create_dir(&sub).unwrap();
+            } else if pass == 1 {
+                fs::write(&log, b"boot\n").unwrap();
+            }
+        });
+        assert!(
+            passes >= 3,
+            "SocketWatcher fixed-point arm must re-plan after raced creates (passes={passes})"
+        );
+        let sub_id = dir_dev_ino(&sub).unwrap();
+        let log_id = file_dev_ino(&log).unwrap();
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(watcher.dir_watches.iter().any(|(_, id, _)| *id == sub_id));
+            assert_eq!(
+                watcher.extra_file_watch.as_ref().map(|(_, id, _)| *id),
+                Some(log_id)
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(watcher.watches.iter().any(|(id, _)| *id == sub_id));
+            assert!(watcher.watches.iter().any(|(id, _)| *id == log_id));
+        }
+
+        // Replacing `log` at the same path re-arms onto its new `(dev, ino)`
+        // without emitting a spurious `Changed` from the removed wd's `IN_IGNORED`.
+        let tmp_log = sub.join("termd-ret.log.new");
+        fs::write(&tmp_log, b"rotated\n").unwrap();
+        fs::rename(&tmp_log, &log).unwrap();
+        let new_log_id = file_dev_ino(&log).unwrap();
+        watcher.arm();
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                watcher.extra_file_watch.as_ref().map(|(_, id, _)| *id),
+                Some(new_log_id)
+            );
+            // Drain setup events, then remove extra_file_watch via arm() by deleting
+            // log and confirm the resulting `IN_IGNORED` for the removed wd does
+            // not report `relevant = true`.
+            watcher.drain_inotify();
+            fs::remove_file(&log).unwrap();
+            watcher.drain_inotify();
+            watcher.arm();
+            assert!(
+                !watcher.drain_inotify(),
+                "IN_IGNORED for removed watch must not trigger false Changed"
+            );
+        }
+        #[cfg(target_os = "macos")]
+        assert!(watcher.watches.iter().any(|(id, _)| *id == new_log_id));
+
+        fs::write(&sock, b"").unwrap();
+        assert_eq!(watcher.wait(), WatchEvent::Changed);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fs_watch_ignores_unrelated_sibling_files_in_socket_dir() {
+        let dir = Scratch::new("sibling-filter");
+        let sock = dir.0.join("mux.sock");
+        let unrelated = dir.0.join("bus.log");
+
+        let (mut watcher, wake) = SocketWatcher::new(sock.clone(), None).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            loop {
+                watcher.arm();
+                let ev = watcher.wait();
+                let stop = ev == WatchEvent::Closed;
+                let _ = tx.send(ev);
+                if stop {
+                    break;
+                }
+            }
+        });
+
+        fs::write(&unrelated, b"line 1\n").unwrap();
+        fs::remove_file(&unrelated).unwrap();
+        wake.trigger();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WatchEvent::Woken
+        );
+
+        fs::write(&sock, b"").unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WatchEvent::Changed
+        );
+
+        drop(wake);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WatchEvent::Closed
+        );
+        handle.join().unwrap();
     }
 
     #[test]
@@ -2049,5 +2175,514 @@ mod tests {
         rx.recv_timeout(Duration::from_secs(2))
             .expect("PathWatcher must detect atomic rename");
         drop(watcher);
+    }
+
+    #[test]
+    fn path_watcher_wakes_on_changes_to_files_over_the_content_snapshot_cap() {
+        let dir = Scratch::new("path-large");
+        let target = dir.0.join("libplugin.so");
+        let sibling = dir.0.join("libother.so");
+        let big = vec![0xA5_u8; 2 * 1024 * 1024];
+        fs::write(&target, &big).unwrap();
+        let old_ino = fs::metadata(&target).unwrap().ino();
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let target_cb = target.clone();
+        let (tx, rx) = mpsc::channel::<u64>();
+        let (watcher, snap) = PathWatcher::start_with_snapshot(
+            "test-path-watch-large",
+            vec![target.clone()],
+            Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::SeqCst);
+                let ino = fs::metadata(&target_cb).map(|m| m.ino()).unwrap_or(0);
+                let _ = tx.send(ino);
+            }),
+        )
+        .expect("path watcher should start");
+        assert_eq!(snap, vec![None]);
+
+        fs::write(&sibling, &big).unwrap();
+        fs::remove_file(&sibling).unwrap();
+
+        let staged = dir.0.join(".libplugin.so.new");
+        let mut next = big.clone();
+        next[0] = 0x5A;
+        fs::write(&staged, &next).unwrap();
+        let new_ino = fs::metadata(&staged).unwrap().ino();
+        assert_ne!(old_ino, new_ino);
+        fs::rename(&staged, &target).unwrap();
+        let first_wake_ino = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("atomic replace of a >1 MiB file must wake watcher");
+        assert_eq!(first_wake_ino, new_ino);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        while rx.try_recv().is_ok() {}
+
+        let before = wakes.load(Ordering::SeqCst);
+        {
+            use std::io::Write as _;
+            let mut f = fs::OpenOptions::new().append(true).open(&target).unwrap();
+            f.write_all(b"tail").unwrap();
+        }
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("in-place growth of a >1 MiB file must wake watcher");
+        assert!(wakes.load(Ordering::SeqCst) > before);
+        drop(watcher);
+    }
+
+    #[test]
+    fn path_watcher_emits_zero_idle_or_sibling_wakes_and_wakes_on_real_edit() {
+        let dir = Scratch::new("path-zero-idle");
+        let target = dir.0.join("wall_cells.wgsl");
+        let sibling = dir.0.join("unrelated.wgsl");
+        fs::write(&target, b"v1").unwrap();
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let target_cb = target.clone();
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let (watcher, snap) = PathWatcher::start_with_snapshot(
+            "test-path-watch",
+            vec![target.clone()],
+            Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::SeqCst);
+                let _ = tx.send(fs::read(&target_cb).unwrap_or_default());
+            }),
+        )
+        .expect("path watcher should start");
+        assert_eq!(snap, vec![Some(b"v1".to_vec())]);
+
+        // Ordering barrier (no wall-clock sleeps): perform sibling churn +
+        // identical-content atomic replace, then perform a real atomic edit to
+        // `v2`. If any earlier noise woke the watcher, the first channel item
+        // would carry `b"v1"` instead of `b"v2"`.
+        fs::write(&sibling, b"noise").unwrap();
+        fs::remove_file(&sibling).unwrap();
+        let identical = dir.0.join(".wall_cells.wgsl.same");
+        fs::write(&identical, b"v1").unwrap();
+        fs::rename(&identical, &target).unwrap();
+
+        let real_edit = dir.0.join(".wall_cells.wgsl.v2");
+        fs::write(&real_edit, b"v2").unwrap();
+        fs::rename(&real_edit, &target).unwrap();
+
+        let first_seen = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("real content change must wake watcher");
+        assert_eq!(
+            first_seen, b"v2",
+            "sibling churn or identical replace spuriously woke watcher before v2"
+        );
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+        drop(watcher);
+        while rx.try_recv().is_ok() {}
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        let wakes_after_drop = wakes.load(Ordering::SeqCst);
+        fs::write(&target, b"v3").unwrap();
+        assert_eq!(wakes.load(Ordering::SeqCst), wakes_after_drop);
+    }
+
+    #[test]
+    fn path_watcher_recovers_after_watched_dir_delete_and_recreate_while_fd_held() {
+        let dir = Scratch::new("dir-recreate-held-fd");
+        let sub = dir.0.join("sub");
+        let cfg = sub.join("config.toml");
+        fs::create_dir(&sub).unwrap();
+        fs::write(&cfg, b"v1").unwrap();
+        let old_sub_id = dir_dev_ino(&sub).unwrap();
+
+        let (stop_rd, _stop_wr) = SelfPipe::new().unwrap().into_parts();
+        let mut backend = path_watch::Backend::new(vec![cfg.clone()], stop_rd).unwrap();
+        backend.arm();
+
+        let _held_dir = fs::File::open(&sub).unwrap();
+        fs::remove_file(&cfg).unwrap();
+        fs::remove_dir(&sub).unwrap();
+        fs::create_dir(&sub).unwrap();
+        let new_sub_id = dir_dev_ino(&sub).unwrap();
+        assert_ne!(new_sub_id, old_sub_id);
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(poll_readable(backend.inotify_fd.as_raw_fd(), 1000));
+            assert!(backend.drain_inotify());
+            assert!(backend.dir_watches.iter().any(|d| d.dev_ino == old_sub_id));
+        }
+
+        backend.arm();
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!backend.dir_watches.iter().any(|d| d.dev_ino == old_sub_id));
+            assert!(backend.dir_watches.iter().any(|d| d.dev_ino == new_sub_id));
+            let _ = backend.drain_inotify();
+            fs::write(&cfg, b"v2").unwrap();
+            assert!(poll_readable(backend.inotify_fd.as_raw_fd(), 1000));
+            assert!(backend.drain_inotify());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(!backend.watches.iter().any(|w| w.dev_ino == old_sub_id));
+            assert!(backend.watches.iter().any(|w| w.dev_ino == new_sub_id));
+        }
+        drop(_held_dir);
+        drop(backend);
+
+        let sub2 = dir.0.join("sub2");
+        let moved_sub2 = dir.0.join("sub2.old");
+        let cfg2 = sub2.join("config.toml");
+        fs::create_dir(&sub2).unwrap();
+        fs::write(&cfg2, b"v1").unwrap();
+
+        let (tx, rx) = mpsc::channel::<()>();
+        let watcher = PathWatcher::start(
+            "test-dir-recreate",
+            vec![cfg2.clone()],
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .expect("path watcher should start");
+
+        let _held_dir2 = fs::File::open(&sub2).unwrap();
+        fs::rename(&sub2, &moved_sub2).unwrap();
+        fs::create_dir(&sub2).unwrap();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("renaming watched dir aside must wake watcher");
+        while rx.try_recv().is_ok() {}
+
+        fs::write(&cfg2, b"v2").unwrap();
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("writing file in recreated dir while old dir fd is held must wake watcher");
+
+        drop(_held_dir2);
+        drop(watcher);
+    }
+
+    #[test]
+    fn path_watcher_detects_dangling_symlink_creation_and_transient_target_unlink() {
+        let dir = Scratch::new("dangling-symlink");
+        let dotfiles = dir.0.join("dotfiles");
+        let cfg_dir = dir.0.join("cfg");
+        fs::create_dir(&dotfiles).unwrap();
+        fs::create_dir(&cfg_dir).unwrap();
+
+        let real_cfg = dotfiles.join("real.toml");
+        let link_cfg = cfg_dir.join("config.toml");
+        std::os::unix::fs::symlink(&real_cfg, &link_cfg).unwrap();
+
+        let (tx, rx) = mpsc::channel::<()>();
+        let watcher = PathWatcher::start(
+            "test-dangling-link",
+            vec![link_cfg.clone()],
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .expect("path watcher should start on dangling symlink");
+
+        fs::write(&real_cfg, b"v1").unwrap();
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("creating target of dangling symlink must wake watcher");
+        while rx.try_recv().is_ok() {}
+
+        fs::remove_file(&real_cfg).unwrap();
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("unlinking symlink target must wake watcher");
+        while rx.try_recv().is_ok() {}
+
+        fs::write(&real_cfg, b"v2").unwrap();
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("recreating transiently unlinked symlink target must wake watcher");
+
+        drop(watcher);
+    }
+
+    #[test]
+    fn path_watcher_detects_symlinked_parent_dir_retarget() {
+        let dir = Scratch::new("symlink-dir-retarget");
+        let v1 = dir.0.join("v1");
+        let v2 = dir.0.join("v2");
+        fs::create_dir(&v1).unwrap();
+        fs::create_dir(&v2).unwrap();
+        fs::write(v1.join("config.toml"), b"from-v1").unwrap();
+        fs::write(v2.join("config.toml"), b"from-v2").unwrap();
+
+        let link_dir = dir.0.join("cfg");
+        std::os::unix::fs::symlink(&v1, &link_dir).unwrap();
+        let watched = link_dir.join("config.toml");
+
+        let (tx, rx) = mpsc::channel::<()>();
+        let watcher = PathWatcher::start(
+            "test-dir-retarget",
+            vec![watched],
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .expect("path watcher should start through symlinked parent dir");
+
+        let staged = dir.0.join("cfg.new");
+        std::os::unix::fs::symlink(&v2, &staged).unwrap();
+        fs::rename(&staged, &link_dir).unwrap();
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("retargeting symlinked parent dir must wake watcher");
+        while rx.try_recv().is_ok() {}
+
+        fs::write(v2.join("config.toml"), b"from-v2-edit").unwrap();
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("edit inside retargeted parent dir must wake watcher");
+
+        drop(watcher);
+    }
+
+    #[test]
+    fn path_watcher_deduplicates_relative_and_symlinked_dirs_and_watches_canon_target() {
+        let dir = Scratch::new("dedup-rel-symlink");
+        let real_dir = dir.0.join("real");
+        let link_dir = dir.0.join("link");
+        fs::create_dir(&real_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+
+        let real_b = real_dir.join("b.toml");
+        let link_a = real_dir.join("a.toml");
+        fs::write(&real_b, b"v1").unwrap();
+        std::os::unix::fs::symlink("b.toml", &link_a).unwrap();
+
+        let cwd = std::env::current_dir().unwrap();
+        let mut rel_b = PathBuf::new();
+        for _ in 0..cwd.components().count() {
+            rel_b.push("..");
+        }
+        rel_b.push(real_b.strip_prefix("/").unwrap());
+        assert!(rel_b.is_relative());
+        assert!(rel_b.is_file());
+
+        let (stop_rd, _stop_wr) = SelfPipe::new().unwrap().into_parts();
+        let mut backend =
+            path_watch::Backend::new(vec![rel_b, link_dir.join("a.toml")], stop_rd).unwrap();
+        backend.arm();
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut wds: Vec<libc::c_int> = backend.dir_watches.iter().map(|d| d.wd).collect();
+            wds.sort_unstable();
+            let before = wds.len();
+            wds.dedup();
+            assert_eq!(wds.len(), before);
+
+            let real_id = dir_dev_ino(&real_dir).unwrap();
+            let matching: Vec<_> = backend
+                .dir_watches
+                .iter()
+                .filter(|d| d.dev_ino == real_id)
+                .collect();
+            assert_eq!(matching.len(), 1);
+            assert!(matching[0].exact_names.iter().any(|n| n == b"a.toml"));
+            assert!(matching[0].exact_names.iter().any(|n| n == b"b.toml"));
+            assert_eq!(backend.file_watches.len(), 1);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let mut ids: Vec<(u64, u64)> = backend.watches.iter().map(|w| w.dev_ino).collect();
+            ids.sort_unstable();
+            let before = ids.len();
+            ids.dedup();
+            assert_eq!(ids.len(), before);
+        }
+
+        let _held_b = fs::File::open(&real_b).unwrap();
+        let (tx, rx) = mpsc::channel::<()>();
+        let watcher = PathWatcher::start(
+            "test-symlink-dir-canon-name",
+            vec![link_dir.join("a.toml")],
+            Arc::new(move || {
+                let _ = tx.send(());
+            }),
+        )
+        .expect("path watcher should start");
+
+        let staged = real_dir.join(".b.toml.tmp");
+        fs::write(&staged, b"v2").unwrap();
+        fs::rename(&staged, &real_b).unwrap();
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("atomic replace of b.toml behind link_dir/a.toml must wake watcher");
+
+        drop(_held_b);
+        drop(watcher);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_path_watcher_in_move_self_removes_kernel_watch_without_leaking_wd() {
+        let dir = Scratch::new("move-self-wd");
+        let watched_dir = dir.0.join("watched");
+        let outside_dir = dir.0.join("outside");
+        fs::create_dir(&watched_dir).unwrap();
+        fs::create_dir(&outside_dir).unwrap();
+        let target = watched_dir.join("config.toml");
+        fs::write(&target, b"v1").unwrap();
+
+        let (stop_rd, _stop_wr) = SelfPipe::new().unwrap().into_parts();
+        let mut backend = path_watch::Backend::new(vec![target.clone()], stop_rd).unwrap();
+        backend.arm();
+        assert_eq!(backend.file_watches.len(), 1);
+        assert_eq!(backend.dir_watches.len(), 1);
+
+        let moved_file = outside_dir.join("config.toml.bak");
+        fs::rename(&target, &moved_file).unwrap();
+        assert!(poll_readable(backend.inotify_fd.as_raw_fd(), 1000));
+        assert!(backend.drain_inotify());
+        assert!(backend.file_watches.is_empty());
+        let _ = backend.drain_inotify();
+
+        fs::write(&moved_file, b"backup-edit").unwrap();
+        assert!(!poll_readable(backend.inotify_fd.as_raw_fd(), 80));
+
+        let moved_dir = outside_dir.join("watched.old");
+        fs::rename(&watched_dir, &moved_dir).unwrap();
+        assert!(poll_readable(backend.inotify_fd.as_raw_fd(), 1000));
+        assert!(backend.drain_inotify());
+        assert!(backend.dir_watches.is_empty());
+        let _ = backend.drain_inotify();
+
+        fs::write(moved_dir.join("noise.txt"), b"x").unwrap();
+        assert!(!poll_readable(backend.inotify_fd.as_raw_fd(), 80));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_path_watcher_in_q_overflow_resets_all_watches_and_rearms() {
+        let dir = Scratch::new("q-overflow");
+        let target = dir.0.join("config.toml");
+        fs::write(&target, b"v1").unwrap();
+
+        let (stop_rd, _stop_wr) = SelfPipe::new().unwrap().into_parts();
+        let mut backend = path_watch::Backend::new(vec![target.clone()], stop_rd).unwrap();
+        backend.arm();
+        assert_eq!(backend.dir_watches.len(), 1);
+        assert_eq!(backend.file_watches.len(), 1);
+
+        let ev = libc::inotify_event {
+            wd: -1,
+            mask: libc::IN_Q_OVERFLOW,
+            cookie: 0,
+            len: 0,
+        };
+        // SAFETY: `inotify_event` is a plain C struct.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&raw const ev).cast::<u8>(),
+                std::mem::size_of::<libc::inotify_event>(),
+            )
+        };
+        assert!(backend.process_raw_events(bytes));
+        assert!(backend.dir_watches.is_empty());
+        assert!(backend.file_watches.is_empty());
+        let _ = backend.drain_inotify();
+        fs::write(&target, b"during-reset").unwrap();
+        assert!(!poll_readable(backend.inotify_fd.as_raw_fd(), 60));
+
+        backend.arm();
+        assert_eq!(backend.dir_watches.len(), 1);
+        assert_eq!(backend.file_watches.len(), 1);
+        fs::write(&target, b"after-rearm").unwrap();
+        assert!(poll_readable(backend.inotify_fd.as_raw_fd(), 1000));
+        assert!(backend.drain_inotify());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_path_watcher_ancestor_dir_ignores_unrelated_close_and_delete() {
+        let dir = Scratch::new("ancestor-filter");
+        let missing_sub = dir.0.join("missing_sub");
+        let target = missing_sub.join("config.toml");
+        let unrelated = dir.0.join("unrelated.txt");
+        fs::write(&unrelated, b"init").unwrap();
+
+        let (stop_rd, _stop_wr) = SelfPipe::new().unwrap().into_parts();
+        let mut backend = path_watch::Backend::new(vec![target], stop_rd).unwrap();
+        backend.arm();
+        assert_eq!(backend.dir_watches.len(), 1);
+        assert!(backend.dir_watches[0].watch_ancestor_create);
+        assert!(backend.dir_watches[0].exact_names.is_empty());
+
+        fs::write(&unrelated, b"edited").unwrap();
+        fs::remove_file(&unrelated).unwrap();
+        assert!(poll_readable(backend.inotify_fd.as_raw_fd(), 1000));
+        assert!(!backend.drain_inotify());
+
+        fs::create_dir(&missing_sub).unwrap();
+        assert!(poll_readable(backend.inotify_fd.as_raw_fd(), 1000));
+        assert!(backend.drain_inotify());
+    }
+
+    #[test]
+    fn path_watcher_arm_reaches_fixed_point_across_plan_to_register_create() {
+        let dir = Scratch::new("arm-fixed-point");
+        let sub = dir.0.join("glyph3d");
+        let cfg = sub.join("config.toml");
+
+        let (stop_rd, _stop_wr) = SelfPipe::new().unwrap().into_parts();
+        let mut backend = path_watch::Backend::new(vec![cfg.clone()], stop_rd).unwrap();
+        let mut passes = 0usize;
+        backend.arm_with_hook(|pass| {
+            passes += 1;
+            if pass == 0 {
+                fs::create_dir(&sub).unwrap();
+            } else if pass == 1 {
+                fs::write(&cfg, b"v1").unwrap();
+            }
+        });
+        assert!(passes >= 3);
+        let sub_id = dir_dev_ino(&sub).unwrap();
+        let cfg_id = file_dev_ino(&cfg).unwrap();
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(backend.dir_watches.iter().any(|d| d.dev_ino == sub_id));
+            assert!(backend.file_watches.iter().any(|f| f.dev_ino == cfg_id));
+            let _ = backend.drain_inotify();
+            fs::write(&cfg, b"v2").unwrap();
+            assert!(poll_readable(backend.inotify_fd.as_raw_fd(), 1000));
+            assert!(backend.drain_inotify());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(backend.watches.iter().any(|w| w.dev_ino == sub_id));
+            assert!(backend.watches.iter().any(|w| w.dev_ino == cfg_id));
+        }
+
+        let sub2 = dir.0.join("glyph3d_b");
+        let cfg2 = sub2.join("config.toml");
+        let (stop_rd2, _stop_wr2) = SelfPipe::new().unwrap().into_parts();
+        let mut backend2 = path_watch::Backend::new(vec![cfg2.clone()], stop_rd2).unwrap();
+        backend2.arm();
+
+        fs::create_dir(&sub2).unwrap();
+        backend2.arm_with_hook(|pass| {
+            if pass == 0 {
+                fs::write(&cfg2, b"v1").unwrap();
+            }
+        });
+        let sub2_id = dir_dev_ino(&sub2).unwrap();
+        let cfg2_id = file_dev_ino(&cfg2).unwrap();
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(backend2.dir_watches.iter().any(|d| d.dev_ino == sub2_id));
+            assert!(backend2.file_watches.iter().any(|f| f.dev_ino == cfg2_id));
+            let _ = backend2.drain_inotify();
+            fs::write(&cfg2, b"v2").unwrap();
+            assert!(poll_readable(backend2.inotify_fd.as_raw_fd(), 1000));
+            assert!(backend2.drain_inotify());
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert!(backend2.watches.iter().any(|w| w.dev_ino == sub2_id));
+            assert!(backend2.watches.iter().any(|w| w.dev_ino == cfg2_id));
+        }
     }
 }

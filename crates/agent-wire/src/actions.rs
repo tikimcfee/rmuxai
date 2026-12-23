@@ -647,14 +647,13 @@ impl ReadFileResponse {
             )));
         }
         crate::base64::decode_bounded(&self.content_base64, MAX_READ_FILE_BYTES as usize).map_err(
-            |e| {
-                if e == "payload exceeds maximum size" {
-                    WireError(format!(
-                        "read_file payload exceeds maximum size of {} bytes",
-                        MAX_READ_FILE_BYTES
-                    ))
-                } else {
-                    WireError(format!("read_file content is not valid base64: {e}"))
+            |e| match e {
+                crate::base64::BoundedDecodeError::TooLarge => WireError(format!(
+                    "read_file payload exceeds maximum size of {} bytes",
+                    MAX_READ_FILE_BYTES
+                )),
+                crate::base64::BoundedDecodeError::InvalidBase64(reason) => {
+                    WireError(format!("read_file content is not valid base64: {reason}"))
                 }
             },
         )

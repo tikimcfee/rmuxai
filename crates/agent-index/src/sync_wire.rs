@@ -867,6 +867,14 @@ pub fn open_data_sock_sync_channel(
                     "connecting to {} (is `agent bus run` / `agent-busd` running with data plane enabled?): {source}",
                     path.display()
                 ),
+                agent_dp_wire::DataSockError::UnsafeParent { path, source }
+                    if source.kind() == io::ErrorKind::NotFound =>
+                {
+                    anyhow::anyhow!(
+                        "connecting to {} (is `agent bus run` / `agent-busd` running with data plane enabled?): {source}",
+                        path.display()
+                    )
+                }
                 agent_dp_wire::DataSockError::Rejected { code, message } => anyhow::anyhow!(
                     "opening {CAPABILITY_INDEX_SYNC_V1} to {hub_host} failed ({code}): {message}"
                 ),

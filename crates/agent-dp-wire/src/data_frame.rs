@@ -605,7 +605,7 @@ impl DataFrameOutbox {
 }
 
 /// Result of attempting to read one complete [`DataFrame`] non-blockingly.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum DataFrameReadStep {
     Frame(DataFrame),
     WouldBlock,
@@ -819,5 +819,100 @@ mod tests {
             read_data_frame(&mut cursor).unwrap(),
             DataFrame::StreamNew(b"fresh".to_vec())
         );
+    }
+
+    #[test]
+    fn stream_reset_golden_wire_bytes_pin_direction_and_error_code() {
+        let frame = DataFrame::StreamReset {
+            direction: ResetDirection::Inbound,
+            error_code: 7,
+        };
+        let wire = frame.encode_wire().unwrap();
+        assert_eq!(
+            wire,
+            vec![
+                0x04, // DataFrameOp::StreamReset
+                0x08, 0x00, 0x00, 0x00, // len = 8 LE
+                0x01, 0x00, 0x00, 0x00, // direction = ResetDirection::Inbound (1) LE
+                0x07, 0x00, 0x00, 0x00, // error_code = 7 LE
+            ]
+        );
+        let mut cursor = io::Cursor::new(&wire);
+        assert_eq!(read_data_frame(&mut cursor).unwrap(), frame);
+    }
+
+    #[test]
+    fn data_frame_reader_handles_partial_header_partial_payload_and_oversize() {
+        let wire = DataFrame::Datagram(b"hello-world".to_vec())
+            .encode_wire()
+            .unwrap();
+
+        // Feed 1 byte at a time across both header and payload boundaries.
+        let mut reader = DataFrameReader::new();
+        let mut pos = 0usize;
+        let mut decoded = None;
+        while pos < wire.len() {
+            let byte = wire[pos];
+            pos += 1;
+            let mut fed = false;
+            match reader.try_read_with(|dst| {
+                if fed {
+                    Err(io::Error::new(io::ErrorKind::WouldBlock, "wait"))
+                } else {
+                    fed = true;
+                    dst[0] = byte;
+                    Ok(1)
+                }
+            }) {
+                Ok(DataFrameReadStep::Frame(f)) => {
+                    decoded = Some(f);
+                    break;
+                }
+                Ok(DataFrameReadStep::WouldBlock) => {}
+                other => panic!("unexpected decode step at byte {pos}: {other:?}"),
+            }
+        }
+        assert_eq!(decoded, Some(DataFrame::Datagram(b"hello-world".to_vec())));
+
+        // Clean EOF at frame boundary returns Eof; mid-header EOF returns UnexpectedEof.
+        assert_eq!(
+            reader.try_read_with(|_| Ok(0)).unwrap(),
+            DataFrameReadStep::Eof
+        );
+        let mut mid = DataFrameReader::new();
+        let mut sent_one = false;
+        let err = mid
+            .try_read_with(|dst| {
+                if !sent_one {
+                    sent_one = true;
+                    dst[0] = DataFrameOp::Datagram as u8;
+                    Ok(1)
+                } else {
+                    Ok(0)
+                }
+            })
+            .expect_err("mid-header EOF must fail");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Oversize frame must be rejected cleanly with InvalidData / PayloadTooLarge.
+        let bad_hdr = [
+            DataFrameOp::Datagram as u8,
+            0xFF,
+            0xFF,
+            0xFF,
+            0x7F, // huge u32 len
+        ];
+        let mut off = 0usize;
+        let mut ov = DataFrameReader::new();
+        let err = ov
+            .try_read_with(|dst| {
+                let n = dst.len().min(bad_hdr.len() - off);
+                dst[..n].copy_from_slice(&bad_hdr[off..off + n]);
+                off += n;
+                Ok(n)
+            })
+            .expect_err("oversize must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("exceeds max"), "{err}");
     }
 }

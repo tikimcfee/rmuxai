@@ -440,7 +440,11 @@ pub async fn bridge_stream(
                 match res {
                     Ok(()) => {
                         match local.try_io(Interest::WRITABLE, || {
-                            send_nonblocking_nosigpipe_fd(local.as_raw_fd(), &q2l_buf[q2l_off..])
+                            rmux_ipc::send_nosigpipe_fd(
+                                local.as_raw_fd(),
+                                &q2l_buf[q2l_off..],
+                                true,
+                            )
                         }) {
                             Ok(0) => {
                                 q2l_buf.clear();
@@ -663,20 +667,6 @@ fn configure_local_socket(sock: &UnixStream) -> io::Result<bool> {
     #[cfg(not(target_os = "macos"))]
     let _ = sock;
     Ok(false)
-}
-
-fn send_nonblocking_nosigpipe_fd(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
-    #[cfg(target_os = "linux")]
-    let flags = libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT;
-    #[cfg(not(target_os = "linux"))]
-    let flags = libc::MSG_DONTWAIT;
-    // SAFETY: `fd` is an open connected Unix socket and `buf` is valid for `buf.len()` bytes.
-    let n = unsafe { libc::send(fd, buf.as_ptr().cast(), buf.len(), flags) };
-    if n < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(n as usize)
-    }
 }
 
 fn recv_nonblocking_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {

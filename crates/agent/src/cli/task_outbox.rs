@@ -12,11 +12,10 @@
 //! `outbox_appended` kick to `<bus_dir>/control.sock`.
 
 use std::fmt::Write as _;
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-use std::os::unix::net::UnixStream;
+use std::io::Read as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_bus::{OutboxAction, is_no_bus};
 use agent_store::{OUTBOX_ACK_REFUSED, Time};
@@ -169,11 +168,9 @@ pub(crate) fn short_unreachable_reason(err: &anyhow::Error) -> String {
 /// Never fails: if the bus is down, `OutboxWatcher` drains when it starts.
 pub(crate) fn kick_local_outbox_dir(bus_dir: &Path) {
     let sock_path = bus_dir.join(BUS_CONTROL_SOCKET_FILE);
-    let Ok(mut stream) = UnixStream::connect(&sock_path) else {
+    let Ok(stream) = super::task_watch::connect_verified_control_sock(&sock_path) else {
         return;
     };
-    let _ = stream.set_write_timeout(Some(OUTBOX_KICK_TIMEOUT));
-    let _ = stream.set_read_timeout(Some(OUTBOX_KICK_TIMEOUT));
     let req = ControlRequest {
         id: 1,
         op: ControlOp::Rpc {
@@ -186,15 +183,13 @@ pub(crate) fn kick_local_outbox_dir(bus_dir: &Path) {
         return;
     };
     line.push('\n');
-    if stream.write_all(line.as_bytes()).is_err() {
+    let deadline = Instant::now() + OUTBOX_KICK_TIMEOUT;
+    if rmux_ipc::write_all_deadline(&stream, line.as_bytes(), deadline).is_err() {
         return;
     }
-    let _ = stream.flush();
-    // Wait briefly for the control server's ack line so the kick is dispatched
-    // before the short-lived CLI process closes its socket.
-    let mut reader = BufReader::new(stream);
-    let mut resp = String::new();
-    let _ = reader.read_line(&mut resp);
+    // Wait briefly for the control server's ack line (bounded by one deadline
+    // and line cap) so the kick is dispatched before the short-lived CLI exits.
+    let _ = rmux_ipc::read_line_exact_deadline(&stream, 4096, deadline);
 }
 
 pub(crate) fn kick_local_outbox(ctx: &Ctx) {

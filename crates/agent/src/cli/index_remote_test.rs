@@ -1425,8 +1425,10 @@ fn dp_index_sync_v1_end_to_end_over_loopback_quic_data_sock() {
                             .unwrap();
                         }
                         SyncMsg::ProjectCommit(c) => {
-                            committed_digests.insert(c.project.clone(), c.tree_digest.clone());
-                            pokes.push(format!("{}/{}", notice.caller, c.project));
+                            if !c.project.is_empty() {
+                                committed_digests.insert(c.project.clone(), c.tree_digest.clone());
+                                pokes.push(format!("{}/{}", notice.caller, c.project));
+                            }
                             write_msg(
                                 &mut ch_fd,
                                 &SyncMsg::CommitAck(CommitAck {

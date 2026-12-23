@@ -238,7 +238,9 @@ pub(crate) fn run_task_watch_with_ready(
     run_task_watch_inner(ctx, opts, Some(ready))
 }
 
-fn connect_verified_control_sock(sock_path: &std::path::Path) -> std::io::Result<UnixStream> {
+pub(crate) fn connect_verified_control_sock(
+    sock_path: &std::path::Path,
+) -> std::io::Result<UnixStream> {
     rmux_ipc::check_socket_parent(sock_path, rmux_ipc::current_euid())?;
     let stream = UnixStream::connect(sock_path)?;
     if let Err(err) = rmux_ipc::verify_peer_euid(&stream) {
@@ -246,6 +248,18 @@ fn connect_verified_control_sock(sock_path: &std::path::Path) -> std::io::Result
         return Err(err);
     }
     Ok(stream)
+}
+
+fn log_control_sock_fallback_if_unexpected(sock_path: &std::path::Path, err: &std::io::Error) {
+    if !matches!(
+        err.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+    ) {
+        eprintln!(
+            "warning: skipping {} ({err}); falling back to bus.sock",
+            sock_path.display()
+        );
+    }
 }
 
 fn run_task_watch_inner(
@@ -259,8 +273,19 @@ fn run_task_watch_inner(
 
     // Prefer local `control.sock` when available; otherwise fall back to `bus.sock`.
     let sock_path = control_socket_path(std::path::Path::new(&ctx.cfg().bus_dir()));
-    if let Ok(stream) = connect_verified_control_sock(&sock_path) {
-        return run_over_control_sock(ctx, opts, stream, &interrupts, deadline, &mut state, ready);
+    match connect_verified_control_sock(&sock_path) {
+        Ok(stream) => {
+            return run_over_control_sock(
+                ctx,
+                opts,
+                stream,
+                &interrupts,
+                deadline,
+                &mut state,
+                ready,
+            );
+        }
+        Err(err) => log_control_sock_fallback_if_unexpected(&sock_path, &err),
     }
 
     run_over_bus_sock(ctx, opts, &interrupts, deadline, &mut state, ready)
@@ -1285,8 +1310,9 @@ pub(crate) fn follow_task_changes(
     cancel: libc::c_int,
     on: &mut dyn FnMut(TaskChange) -> bool,
 ) -> anyhow::Result<()> {
-    if let Ok(stream) = connect_verified_control_sock(control_sock) {
-        return follow_over_control_sock(stream, cancel, on);
+    match connect_verified_control_sock(control_sock) {
+        Ok(stream) => return follow_over_control_sock(stream, cancel, on),
+        Err(err) => log_control_sock_fallback_if_unexpected(control_sock, &err),
     }
     follow_over_bus_sock(connect, cancel, on)
 }
@@ -1520,5 +1546,28 @@ mod tests {
             line,
             "hub-t6: active -> done (rmuxai, v7, landed abcdef012345, installs 1/2)"
         );
+    }
+
+    #[test]
+    fn connect_verified_control_sock_rejects_unsafe_parent_dir() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unsafe_bus = dir.path().join("bus");
+        std::fs::create_dir(&unsafe_bus).expect("mkdir");
+        let sock = unsafe_bus.join("control.sock");
+        let _listener = UnixListener::bind(&sock).expect("bind");
+        std::fs::set_permissions(&unsafe_bus, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 0755");
+
+        let err = connect_verified_control_sock(&sock)
+            .expect_err("0755 control.sock parent must be rejected");
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied, "{err}");
+
+        // Tightening to 0700 lets same-UID peer verification succeed.
+        std::fs::set_permissions(&unsafe_bus, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700");
+        assert!(connect_verified_control_sock(&sock).is_ok());
     }
 }

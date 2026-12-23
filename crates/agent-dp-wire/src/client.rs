@@ -236,6 +236,12 @@ fn encode_json_line<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, DataSockE
 /// Hardened Tokio-free client for `<bus_dir>/data.sock`.
 pub struct DataSockClient;
 
+fn deadline_after(timeout: Duration) -> Instant {
+    Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(365 * 24 * 3600))
+}
+
 impl DataSockClient {
     /// Opens an in-place `reliable_stream` channel (`paired_control = false`)
     /// with full parameter control, returning the upgraded stream and parsed
@@ -259,7 +265,7 @@ impl DataSockClient {
             ));
         }
 
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         let stream = connect_verified_socket(socket_path)?;
         let req = DataSockReq::Open {
             host: params.host,
@@ -316,7 +322,7 @@ impl DataSockClient {
         }
         validate_capability(&params.capability).map_err(DataSockError::InvalidRequest)?;
 
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         let stream = connect_verified_socket(socket_path)?;
         let req = DataSockReq::Open {
             host: params.host,
@@ -418,7 +424,7 @@ impl DataSockListener {
     ) -> Result<Option<Self>, DataSockError> {
         let capability = params.capability.trim().to_string();
         validate_capability(&capability).map_err(DataSockError::InvalidRequest)?;
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         let stream = connect_verified_socket(socket_path)?;
         let req = DataSockReq::Listen {
             capability: capability.clone(),
@@ -469,14 +475,21 @@ impl DataSockListener {
     /// Blocks until `agent-busd` delivers the next incoming channel (`1` FD for
     /// `reliable_stream`, `2` FDs `[ctrl_fd, data_fd]` for split channels),
     /// cleanly handling multi-chunk `sendmsg` writes and pipelined deliveries.
-    pub fn accept(&self) -> Result<(ListenerAcceptNotice, Vec<OwnedFd>), AcceptError> {
+    pub fn accept(&mut self) -> Result<(ListenerAcceptNotice, Vec<OwnedFd>), AcceptError> {
+        self.accept_with_deadline(None)
+    }
+
+    fn accept_with_deadline(
+        &mut self,
+        deadline: Option<Instant>,
+    ) -> Result<(ListenerAcceptNotice, Vec<OwnedFd>), AcceptError> {
         let max_fds = match self.paired_control {
             Some(false) => 1,
             Some(true) | None => 2,
         };
         let (line, fds) =
-            read_line_with_fds_deadline(&self.stream, MAX_PREAMBLE_LINE, max_fds, None).map_err(
-                |e| match e.kind() {
+            read_line_with_fds_deadline(&self.stream, MAX_PREAMBLE_LINE, max_fds, deadline)
+                .map_err(|e| match e.kind() {
                     io::ErrorKind::InvalidData => AcceptError::BadDelivery(format!(
                         "malformed accept delivery on {}: {e}",
                         self.capability
@@ -485,18 +498,17 @@ impl DataSockListener {
                         "data.sock listener {} closed: {e}",
                         self.capability
                     )),
-                },
-            )?;
+                })?;
         self.parse_delivery(&line, fds)
     }
 
     /// Waits up to `timeout` using `poll(2)` for one incoming channel. Returns
     /// `Ok(None)` if `timeout` elapses before a delivery begins.
     pub fn accept_timeout(
-        &self,
+        &mut self,
         timeout: Duration,
     ) -> Result<Option<(ListenerAcceptNotice, Vec<OwnedFd>)>, AcceptError> {
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         loop {
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 return Ok(None);
@@ -522,17 +534,19 @@ impl DataSockListener {
                     self.capability
                 )));
             }
-            return self.accept().map(Some);
+            return self.accept_with_deadline(Some(deadline)).map(Some);
         }
     }
 
     /// Blocks in `poll(2)` waiting for either an incoming channel delivery OR
     /// `stop_fd` becoming readable (zero timers). Returns `Ok(None)` when
-    /// `stop_fd` fires.
+    /// `stop_fd` fires. Once `self.stream` becomes readable, the notice line
+    /// read is bounded so a half-delivered notice cannot block shutdown forever.
     pub fn accept_or_stop(
-        &self,
+        &mut self,
         stop_fd: RawFd,
     ) -> Result<Option<(ListenerAcceptNotice, Vec<OwnedFd>)>, AcceptError> {
+        const READ_AFTER_WAKE_TIMEOUT: Duration = Duration::from_secs(5);
         let mut fds = [
             libc::pollfd {
                 fd: self.stream.as_raw_fd(),
@@ -566,7 +580,9 @@ impl DataSockListener {
             if (fds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL))
                 != 0
             {
-                return self.accept().map(Some);
+                return self
+                    .accept_with_deadline(Some(deadline_after(READ_AFTER_WAKE_TIMEOUT)))
+                    .map(Some);
             }
         }
     }
@@ -654,7 +670,7 @@ impl StreamSockClient {
         }
         validate_stream_service(service).map_err(StreamSockError::InvalidRequest)?;
 
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         let stream = connect_verified_socket(socket_path).map_err(map_connect_err_stream)?;
         let req = StreamSockReq::Dial {
             host: host.to_string(),
@@ -680,7 +696,7 @@ impl StreamSockClient {
         socket_path: &Path,
         timeout: Duration,
     ) -> Result<UnixStream, StreamSockError> {
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         let stream = connect_verified_socket(socket_path).map_err(map_connect_err_stream)?;
         let line = encode_json_line(&StreamSockReq::WatchLinks).map_err(map_connect_err_stream)?;
         write_all_deadline(&stream, &line, deadline)?;
@@ -693,7 +709,7 @@ impl StreamSockClient {
         reason: &str,
         timeout: Duration,
     ) -> Result<StreamOpenReply, StreamSockError> {
-        let deadline = Instant::now() + timeout;
+        let deadline = deadline_after(timeout);
         let stream = connect_verified_socket(socket_path).map_err(map_connect_err_stream)?;
         let req = StreamSockReq::Probe {
             reason: reason.to_string(),
@@ -889,7 +905,7 @@ mod tests {
             let _ = read_line_exact_deadline(&s, 64, Instant::now() + Duration::from_secs(2));
         });
 
-        let reg = DataSockListener::register(
+        let mut reg = DataSockListener::register(
             &sock_path,
             DataListenParams::reliable("index.sync/v1"),
             Duration::from_secs(2),

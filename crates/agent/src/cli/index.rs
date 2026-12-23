@@ -760,7 +760,7 @@ pub(crate) fn run_index_sync_listener_loop(
 
         let listen_params =
             agent_dp_wire::DataListenParams::reliable(agent_index::sync_wire::CAPABILITY_INDEX_SYNC_V1);
-        let listener = match agent_dp_wire::DataSockListener::register_or_stop(
+        let mut listener = match agent_dp_wire::DataSockListener::register_or_stop(
             &data_sock,
             listen_params,
             Duration::from_secs(10),
@@ -768,7 +768,26 @@ pub(crate) fn run_index_sync_listener_loop(
         ) {
             Ok(Some(l)) => l,
             Ok(None) => return,
-            Err(_) => {
+            Err(e) => {
+                let is_not_running = matches!(
+                    &e,
+                    agent_dp_wire::DataSockError::Connect { source, .. }
+                        if matches!(
+                            source.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                        )
+                ) || matches!(
+                    &e,
+                    agent_dp_wire::DataSockError::UnsafeParent { source, .. }
+                        if source.kind() == std::io::ErrorKind::NotFound
+                );
+                if !is_not_running {
+                    eprintln!(
+                        "{} index.sync/v1 listener register failed on {}: {e}",
+                        jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.3f"),
+                        data_sock.display()
+                    );
+                }
                 if !wait_for_data_sock(&mut watcher, true) {
                     return;
                 }
@@ -780,7 +799,13 @@ pub(crate) fn run_index_sync_listener_loop(
             let (notice, mut fds) = match listener.accept_or_stop(stop_fd) {
                 Ok(Some(pair)) => pair,
                 Ok(None) => return,
-                Err(agent_dp_wire::AcceptError::BadDelivery(_)) => continue,
+                Err(agent_dp_wire::AcceptError::BadDelivery(msg)) => {
+                    eprintln!(
+                        "{} index.sync/v1 listener ignored malformed delivery: {msg}",
+                        jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S%.3f"),
+                    );
+                    continue;
+                }
                 Err(agent_dp_wire::AcceptError::BusClosed(_)) => break,
             };
             let Some(fd) = fds.pop() else {
@@ -3342,13 +3367,18 @@ fn run_push(ctx: &Ctx, a: &PushArgs) -> anyhow::Result<()> {
         Vec::new()
     };
 
+    let io_timeout = std::time::Duration::from_secs(60);
     let data_sock = agent_bus::dp::data_socket_path(Path::new(&ctx.cfg().bus_dir()));
     let mut stream = agent_index::sync_wire::open_data_sock_sync_channel(
         &data_sock,
         &hub,
         Some(bw_cap),
-        std::time::Duration::from_secs(60),
+        io_timeout,
     )?;
+    // Bound post-handshake stream I/O so a wedged hub ingest fails cleanly
+    // instead of blocking indefinitely while QUIC keep-alives hold the link up.
+    let _ = stream.set_read_timeout(Some(io_timeout));
+    let _ = stream.set_write_timeout(Some(io_timeout));
 
     let opts = agent_index::push::PushOptions {
         hub_host: hub.clone(),

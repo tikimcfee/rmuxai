@@ -87,16 +87,34 @@ pub fn decode(input: &str) -> Result<Vec<u8>, &'static str> {
     Ok(out)
 }
 
+/// Typed error returned by [`decode_bounded`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoundedDecodeError {
+    TooLarge,
+    InvalidBase64(&'static str),
+}
+
+impl std::fmt::Display for BoundedDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooLarge => f.write_str("payload exceeds maximum size"),
+            Self::InvalidBase64(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl std::error::Error for BoundedDecodeError {}
+
 /// Decodes standard base64 `input`, rejecting inputs that would decode to more
 /// than `max_bytes` bytes before allocating the full output buffer.
-pub fn decode_bounded(input: &str, max_bytes: usize) -> Result<Vec<u8>, &'static str> {
+pub fn decode_bounded(input: &str, max_bytes: usize) -> Result<Vec<u8>, BoundedDecodeError> {
     let max_b64 = max_bytes.div_ceil(3).saturating_mul(4);
     if input.len() > max_b64 {
-        return Err("payload exceeds maximum size");
+        return Err(BoundedDecodeError::TooLarge);
     }
-    let bytes = decode(input)?;
+    let bytes = decode(input).map_err(BoundedDecodeError::InvalidBase64)?;
     if bytes.len() > max_bytes {
-        return Err("payload exceeds maximum size");
+        return Err(BoundedDecodeError::TooLarge);
     }
     Ok(bytes)
 }

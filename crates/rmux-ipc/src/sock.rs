@@ -438,9 +438,7 @@ mod tests {
         // immediately followed by pipelined Delivery 2 with its own FD!
         let writer = thread::spawn(move || {
             send_with_fds(&server, b"{\"seq\":1,", &[p1_b.as_fd(), p2_b.as_fd()]).expect("c1");
-            thread::sleep(Duration::from_millis(10));
             send_with_fds(&server, b"\"ok\":true}", &[]).expect("c2");
-            thread::sleep(Duration::from_millis(10));
             send_with_fds(&server, b"\n", &[]).expect("c3");
             send_with_fds(&server, b"{\"seq\":2,\"ok\":true}\n", &[p3_b.as_fd()]).expect("d2");
             drop((p1_b, p2_b, p3_b));

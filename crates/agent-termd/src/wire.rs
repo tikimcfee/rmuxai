@@ -343,10 +343,11 @@ fn clean_path(path: &Path) -> PathBuf {
 
 /// Opens `dir` with `O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC` and verifies
 /// via `fstat` (plus ancestor verification via [`rmux_ipc::check_socket_dir`])
-/// that it is a real directory owned by the current uid with no group/other
-/// permission bits. Missing directories return an `io::Error` with
-/// `ErrorKind::NotFound`; symlinks, wrong file types, foreign owners, or
-/// permissive modes wrap [`UnsafeSocketError`].
+/// that it is a real directory owned by the current real UID (`getuid`, matching
+/// `g3d-termd`'s own UID convention) with no group/other permission bits.
+/// Missing directories return an `io::Error` with `ErrorKind::NotFound`;
+/// symlinks, wrong file types, foreign owners, or permissive modes wrap
+/// [`UnsafeSocketError`].
 pub fn check_socket_dir(dir: &Path) -> Result<()> {
     if dir.as_os_str().is_empty() || dir.to_string_lossy().trim().is_empty() {
         return Err(UnsafeSocketError("empty socket directory".to_owned()).into());

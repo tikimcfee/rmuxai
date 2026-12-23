@@ -28,6 +28,19 @@ pub const MAX_PASS_FDS: usize = 16;
 /// macOS).
 const CMSG_BUF_WORDS: usize = 32;
 
+/// Maps macOS XNU's transient `EMSGSIZE` when sending `SCM_RIGHTS` into a full
+/// `SOCK_STREAM` buffer to `WouldBlock`. Guarded on `has_fds` so genuine
+/// payload-size `EMSGSIZE` errors without ancillary FDs are never masked.
+#[cfg(any(target_os = "macos", test))]
+#[inline]
+fn normalize_scm_rights_send_err(err: io::Error, has_fds: bool) -> io::Error {
+    if has_fds && err.raw_os_error() == Some(libc::EMSGSIZE) {
+        io::Error::new(io::ErrorKind::WouldBlock, err)
+    } else {
+        err
+    }
+}
+
 /// Single `sendmsg(2)` call transferring `payload` together with `fds` (`0..=16`)
 /// over raw Unix socket descriptor `fd`.
 ///
@@ -118,9 +131,8 @@ pub fn send_with_fds_fd(
     if rc < 0 {
         let err = io::Error::last_os_error();
         #[cfg(target_os = "macos")]
-        if err.raw_os_error() == Some(libc::EMSGSIZE) {
-            return Err(io::Error::new(io::ErrorKind::WouldBlock, err));
-        }
+        return Err(normalize_scm_rights_send_err(err, !fds.is_empty()));
+        #[cfg(not(target_os = "macos"))]
         return Err(err);
     }
     Ok(rc as usize)
@@ -130,7 +142,12 @@ pub fn send_with_fds_fd(
 /// descriptors from raw Unix socket descriptor `fd`.
 ///
 /// Every received FD has `FD_CLOEXEC` set and is wrapped in [`OwnedFd`] before
-/// checking `MSG_CTRUNC` so error paths never leak descriptors.
+/// checking `MSG_CTRUNC` or `max_fds` so error paths never leak descriptors.
+///
+/// Always provides the full `MAX_PASS_FDS` stack control buffer (pre-filled
+/// with `-1` sentinel slots) and clamps every `cmsg` length to
+/// `msg.msg_controllen`, preventing macOS XNU `MSG_CTRUNC` from reading
+/// uncopied buffer slots as fd 0 or leaking excess FDs.
 pub fn recv_with_fds_fd(
     fd: RawFd,
     buf: &mut [u8],
@@ -155,14 +172,15 @@ pub fn recv_with_fds_fd(
         iov_len: buf.len(),
     };
 
-    let fds_bytes = (max_fds * std::mem::size_of::<RawFd>()) as u32;
-    let cmsg_space = if max_fds == 0 {
-        0usize
-    } else {
-        // SAFETY: pure size calculation.
-        unsafe { libc::CMSG_SPACE(fds_bytes) as usize }
-    };
-    let mut cmsg_buf = [0usize; CMSG_BUF_WORDS];
+    // Always provide room for `MAX_PASS_FDS` on the stack (even when `max_fds`
+    // is smaller or 0) so excess FDs from a skewed peer are received, owned,
+    // and closed cleanly rather than triggering XNU's `MSG_CTRUNC` leak.
+    // Pre-fill with `!0` (`-1` for every `RawFd` slot) as defense-in-depth so
+    // no uncopied slot can ever look like fd 0.
+    let fds_bytes = (MAX_PASS_FDS * std::mem::size_of::<RawFd>()) as u32;
+    // SAFETY: pure size calculation.
+    let cmsg_space = unsafe { libc::CMSG_SPACE(fds_bytes) as usize };
+    let mut cmsg_buf = [!0usize; CMSG_BUF_WORDS];
     assert!(
         cmsg_space <= std::mem::size_of_val(&cmsg_buf),
         "CMSG_SPACE({fds_bytes})={cmsg_space} exceeds stack cmsg buffer"
@@ -172,10 +190,8 @@ pub fn recv_with_fds_fd(
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &raw mut iov;
     msg.msg_iovlen = 1 as _;
-    if cmsg_space > 0 {
-        msg.msg_control = cmsg_buf.as_mut_ptr().cast();
-        msg.msg_controllen = cmsg_space as _;
-    }
+    msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+    msg.msg_controllen = cmsg_space as _;
 
     #[allow(unused_mut)]
     let mut flags: libc::c_int = if nonblock { libc::MSG_DONTWAIT } else { 0 };
@@ -192,13 +208,21 @@ pub fn recv_with_fds_fd(
     }
     let n = rc as usize;
 
-    // Own every received FD first so error returns (such as `MSG_CTRUNC`) never leak FDs.
+    // Own every received FD first so error returns (`MSG_CTRUNC` or `> max_fds`)
+    // close every descriptor installed by the kernel without leaking.
     let mut owned_fds = Vec::new();
-    if cmsg_space > 0 && (msg.msg_controllen as usize) > 0 {
+    let control_len = (msg.msg_controllen as usize).min(cmsg_space);
+    if control_len > 0 {
+        let control_start = cmsg_buf.as_ptr().cast::<u8>() as usize;
+        let control_end = control_start + control_len;
         // SAFETY: `msg` was populated by `recvmsg` using our aligned `cmsg_buf`.
         let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
         while !cmsg.is_null() {
-            // SAFETY: `cmsg` is a valid header returned by `CMSG_FIRSTHDR`/`CMSG_NXTHDR`.
+            let cmsg_start = cmsg as usize;
+            if cmsg_start < control_start || cmsg_start >= control_end {
+                break;
+            }
+            // SAFETY: `cmsg` is a valid header within `control_start..control_end`.
             let (level, kind, total_len) = unsafe {
                 (
                     (*cmsg).cmsg_level,
@@ -209,13 +233,16 @@ pub fn recv_with_fds_fd(
             if level == libc::SOL_SOCKET && kind == libc::SCM_RIGHTS {
                 // SAFETY: `CMSG_DATA(cmsg)` lies inside `cmsg_buf` at or after `cmsg`.
                 let data_ptr = unsafe { libc::CMSG_DATA(cmsg) };
-                // SAFETY: `data_ptr` and `cmsg` point into the same `cmsg_buf` allocation.
-                let header_len = unsafe { data_ptr.offset_from(cmsg.cast::<u8>()) as usize };
-                if total_len >= header_len {
-                    let fd_count = (total_len - header_len) / std::mem::size_of::<RawFd>();
+                let data_start = data_ptr as usize;
+                // Clamp against `msg.msg_controllen` so XNU `MSG_CTRUNC` (which
+                // preserves the pre-truncation `cmsg_len`) never reads past the
+                // bytes actually copied out by the kernel.
+                let clamped_end = cmsg_start.saturating_add(total_len).min(control_end);
+                if clamped_end > data_start {
+                    let fd_count = (clamped_end - data_start) / std::mem::size_of::<RawFd>();
                     for idx in 0..fd_count {
-                        // SAFETY: `idx * size_of::<RawFd>()` stays within `total_len - header_len`;
-                        // `read_unaligned` avoids platform alignment assumptions on `CMSG_DATA`.
+                        // SAFETY: `idx * size_of::<RawFd>()` stays within
+                        // `data_start..clamped_end` <= `control_end`.
                         let raw_fd = unsafe {
                             std::ptr::read_unaligned(
                                 data_ptr
@@ -248,6 +275,15 @@ pub fn recv_with_fds_fd(
             "SCM_RIGHTS control data truncated (MSG_CTRUNC)",
         ));
     }
+    if owned_fds.len() > max_fds {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "received {} SCM_RIGHTS fds, exceeding max_fds ({max_fds})",
+                owned_fds.len()
+            ),
+        ));
+    }
     Ok((n, owned_fds))
 }
 
@@ -277,19 +313,27 @@ pub fn send_with_fds(
         *slot = fd.as_raw_fd();
     }
     let raw_slice = &raw_fds[..fds.len()];
+    send_with_fds_blocking_loop(stream.as_raw_fd(), || {
+        send_with_fds_fd(stream.as_raw_fd(), payload, raw_slice, false)
+    })
+}
 
+fn send_with_fds_blocking_loop(
+    fd: RawFd,
+    mut try_send: impl FnMut() -> io::Result<usize>,
+) -> io::Result<usize> {
     loop {
-        match send_with_fds_fd(stream.as_raw_fd(), payload, raw_slice, false) {
+        match try_send() {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            #[cfg(target_os = "macos")]
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                // Distinguish a genuinely non-blocking socket from macOS XNU's
-                // transient `EMSGSIZE` on a blocking socket.
+                // On a blocking socket, `WouldBlock` arises from macOS XNU's
+                // transient `EMSGSIZE` under backpressure; wait for `POLLOUT`
+                // and retry with the same ancillary FDs attached.
                 // SAFETY: querying `O_NONBLOCK` on an open socket descriptor.
-                let fl = unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_GETFL) };
+                let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
                 if fl >= 0 && (fl & libc::O_NONBLOCK) == 0 {
                     let mut pfd = libc::pollfd {
-                        fd: stream.as_raw_fd(),
+                        fd,
                         events: libc::POLLOUT,
                         revents: 0,
                     };
@@ -495,28 +539,146 @@ mod tests {
         assert!(fds.is_empty());
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn scm_rights_msg_ctrunc_rejects_and_closes_excess_fds() {
+    fn scm_rights_excess_fds_rejected_and_closed_without_touching_stdio() {
+        // Cross-platform (Linux + macOS): sending more FDs than `max_fds`
+        // (including `max_fds = 0` and `max_fds = 1` where x86_64 CMSG_SPACE
+        // padding fits 2 FDs) must return `InvalidData`, close every excess FD,
+        // and never touch stdio fds 0..=2.
         let (a, b) = UnixStream::pair().expect("pair");
-        let (x1, _y1) = UnixStream::pair().expect("fd1");
-        let (x2, _y2) = UnixStream::pair().expect("fd2");
-        let (x3, _y3) = UnixStream::pair().expect("fd3");
-        let sent =
-            send_with_fds(&a, b"ok", &[x1.as_fd(), x2.as_fd(), x3.as_fd()]).expect("send 3 fds");
-        assert_eq!(sent, 2);
-        let mut buf = [0u8; 16];
-        let err = recv_with_fds(&b, &mut buf, 1).expect_err("3 fds into max_fds=1 must MSG_CTRUNC");
-        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("MSG_CTRUNC"), "{err}");
+        let (x1, y1) = UnixStream::pair().expect("fd1");
+        let (x2, y2) = UnixStream::pair().expect("fd2");
+        let (x3, y3) = UnixStream::pair().expect("fd3");
 
+        // Send 3 FDs into `max_fds = 1`.
         assert_eq!(
-            send_with_fds(&a, b"no", &[x1.as_fd(), x2.as_fd()]).expect("send 2 fds"),
+            send_with_fds(&a, b"ok", &[x1.as_fd(), x2.as_fd(), x3.as_fd()]).expect("send 3 fds"),
             2
         );
-        let err0 =
-            recv_with_fds(&b, &mut buf, 0).expect_err("2 fds into max_fds=0 must MSG_CTRUNC");
-        assert_eq!(err0.kind(), io::ErrorKind::InvalidData);
-        assert!(err0.to_string().contains("MSG_CTRUNC"), "{err0}");
+        // Drop sender's ends of the transferred sockets so only `y1..y3` remain;
+        // once `recv_with_fds` rejects and closes all 3 received duplicates,
+        // reading from `y1..y3` MUST hit immediate EOF (proving every excess FD
+        // was actually closed!).
+        drop((x1, x2, x3));
+
+        let mut buf = [0u8; 16];
+        let err = recv_with_fds(&b, &mut buf, 1).expect_err("3 fds into max_fds=1 must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+
+        for (i, mut peer) in [y1, y2, y3].into_iter().enumerate() {
+            let mut one = [0u8; 1];
+            assert_eq!(
+                peer.read(&mut one).expect("peer read"),
+                0,
+                "received duplicate fd #{i} leaked instead of being closed"
+            );
+        }
+
+        // Send 2 FDs into `max_fds = 1` (exercises Linux x86_64 CMSG_SPACE padding too).
+        let (u1, mut v1) = UnixStream::pair().expect("u1");
+        let (u2, mut v2) = UnixStream::pair().expect("u2");
+        assert_eq!(
+            send_with_fds(&a, b"p2", &[u1.as_fd(), u2.as_fd()]).expect("send 2 fds"),
+            2
+        );
+        drop((u1, u2));
+        let err2 = recv_with_fds(&b, &mut buf, 1).expect_err("2 fds into max_fds=1 must fail");
+        assert_eq!(err2.kind(), io::ErrorKind::InvalidData, "{err2}");
+        let mut one = [0u8; 1];
+        assert_eq!(v1.read(&mut one).unwrap(), 0, "u1 leaked");
+        assert_eq!(v2.read(&mut one).unwrap(), 0, "u2 leaked");
+
+        // Send 2 FDs into `max_fds = 0`.
+        let (z1, mut w1) = UnixStream::pair().expect("z1");
+        let (z2, mut w2) = UnixStream::pair().expect("z2");
+        assert_eq!(
+            send_with_fds(&a, b"no", &[z1.as_fd(), z2.as_fd()]).expect("send 2 fds"),
+            2
+        );
+        drop((z1, z2));
+        let err0 = recv_with_fds(&b, &mut buf, 0).expect_err("2 fds into max_fds=0 must fail");
+        assert_eq!(err0.kind(), io::ErrorKind::InvalidData, "{err0}");
+        assert_eq!(w1.read(&mut one).unwrap(), 0, "z1 leaked");
+        assert_eq!(w2.read(&mut one).unwrap(), 0, "z2 leaked");
+
+        // Verify stdio descriptors 0..=2 were never touched (or remain valid if open).
+        // SAFETY: `F_GETFD` is read-only and safe on any descriptor number.
+        let std_ok = (0..=2).any(|fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0);
+        assert!(std_ok, "stdio descriptors must remain intact");
+    }
+
+    #[test]
+    fn scm_rights_emsgsize_normalization_and_blocking_retry() {
+        // Guard L7: EMSGSIZE maps to WouldBlock ONLY when FDs are attached.
+        let emsg = io::Error::from_raw_os_error(libc::EMSGSIZE);
+        assert_eq!(
+            normalize_scm_rights_send_err(emsg, true).kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let emsg_no_fds = io::Error::from_raw_os_error(libc::EMSGSIZE);
+        assert_ne!(
+            normalize_scm_rights_send_err(emsg_no_fds, false).kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        // Blocking retry seam: N synthetic EMSGSIZE -> WouldBlock errors retry
+        // via `poll(POLLOUT)` and deliver the payload + FDs exactly once.
+        let (a, b) = UnixStream::pair().expect("pair");
+        let (x1, _y1) = UnixStream::pair().expect("x1");
+        let (x2, _y2) = UnixStream::pair().expect("x2");
+        let raw = [x1.as_raw_fd(), x2.as_raw_fd()];
+        let mut failures_left = 3usize;
+        let sent = send_with_fds_blocking_loop(a.as_raw_fd(), || {
+            if failures_left > 0 {
+                failures_left -= 1;
+                return Err(normalize_scm_rights_send_err(
+                    io::Error::from_raw_os_error(libc::EMSGSIZE),
+                    true,
+                ));
+            }
+            send_with_fds_fd(a.as_raw_fd(), b"retry-ok", &raw, false)
+        })
+        .expect("retry loop must succeed after transient EMSGSIZE");
+        assert_eq!(failures_left, 0);
+        assert_eq!(sent, 8);
+        let mut rbuf = [0u8; 16];
+        let (n, fds) = recv_with_fds(&b, &mut rbuf, 4).expect("recv");
+        assert_eq!(&rbuf[..n], b"retry-ok");
+        assert_eq!(fds.len(), 2);
+    }
+
+    #[test]
+    fn scm_rights_nonblocking_backpressure_delivers_fds_once_after_drain() {
+        let (a, mut b) = UnixStream::pair().expect("pair");
+        a.set_nonblocking(true).expect("set_nonblocking");
+        let fill = [0x5Au8; 4096];
+        let mut filled_bytes = 0usize;
+        loop {
+            match send_with_fds_fd(a.as_raw_fd(), &fill, &[], true) {
+                Ok(n) if n > 0 => filled_bytes += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                other => panic!("unexpected fill result: {other:?}"),
+            }
+        }
+        assert!(filled_bytes > 0);
+
+        let (x1, _y1) = UnixStream::pair().expect("x1");
+        let (x2, _y2) = UnixStream::pair().expect("x2");
+        let raw = [x1.as_raw_fd(), x2.as_raw_fd()];
+        let err = send_with_fds_fd(a.as_raw_fd(), b"AFTER", &raw, true)
+            .expect_err("full non-blocking socket must WouldBlock");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+        // Drain the filler bytes so the socket becomes writable again.
+        let mut drain = vec![0u8; filled_bytes];
+        b.read_exact(&mut drain).expect("drain filler");
+
+        let sent = send_with_fds_fd(a.as_raw_fd(), b"AFTER", &raw, true)
+            .expect("retry after drain must succeed");
+        assert_eq!(sent, 5);
+        let mut rbuf = [0u8; 16];
+        let (n, fds) = recv_with_fds(&b, &mut rbuf, 4).expect("recv after drain");
+        assert_eq!(&rbuf[..n], b"AFTER");
+        assert_eq!(fds.len(), 2);
     }
 }

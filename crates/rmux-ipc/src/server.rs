@@ -58,6 +58,34 @@ impl Drop for SocketFile {
 
 static TMP_SOCK_SEQ: AtomicU64 = AtomicU64::new(0);
 const COMPACT_TMP_PREFIX: &str = ".rs.";
+const LEGACY_COMPACT_TMP_PREFIX: &str = ".bs.";
+
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 || pid > libc::pid_t::MAX as u32 {
+        return false;
+    }
+    // SAFETY: `kill(pid, 0)` only checks process existence without sending a signal.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc == 0 {
+        return true;
+    }
+    io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+fn parse_temp_socket_pid(name: &str, named_prefix: &str) -> Option<u32> {
+    if let Some(rest) = name.strip_prefix(named_prefix) {
+        return rest.split('.').next()?.parse::<u32>().ok();
+    }
+    if let Some(rest) = name.strip_prefix(COMPACT_TMP_PREFIX) {
+        let mut parts = rest.split('.');
+        let first = parts.next()?;
+        // Compact format `.rs.<pid_hex>.<seq>`: only treat as PID when a `.seq` follows.
+        if parts.next().is_some() {
+            return u32::from_str_radix(first, 16).ok();
+        }
+    }
+    None
+}
 
 fn cleanup_stale_temp_sockets(dir: &Path, file_name: &str) {
     let named_prefix = format!(".{file_name}.");
@@ -67,7 +95,22 @@ fn cleanup_stale_temp_sockets(dir: &Path, file_name: &str) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !name.starts_with(&named_prefix) && !name.starts_with(COMPACT_TMP_PREFIX) {
+        if !name.starts_with(&named_prefix)
+            && !name.starts_with(COMPACT_TMP_PREFIX)
+            && !name.starts_with(LEGACY_COMPACT_TMP_PREFIX)
+        {
+            continue;
+        }
+        // Never unlink a temp socket owned by another live process (prevents a
+        // startup race between `bind` and `listen` across concurrent daemons).
+        if let Some(pid) = parse_temp_socket_pid(&name, &named_prefix) {
+            if pid_is_alive(pid) {
+                continue;
+            }
+            let p = entry.path();
+            if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_socket()) {
+                let _ = fs::remove_file(&p);
+            }
             continue;
         }
         let p = entry.path();
@@ -93,7 +136,7 @@ fn temp_socket_path(dir: &Path, file_name: &str) -> io::Result<PathBuf> {
     if check_socket_path_len(&named).is_ok() {
         return Ok(named);
     }
-    let compact = dir.join(format!("{COMPACT_TMP_PREFIX}{seq}"));
+    let compact = dir.join(format!("{COMPACT_TMP_PREFIX}{pid:x}.{seq}"));
     check_socket_path_len(&compact)?;
     Ok(compact)
 }
@@ -848,11 +891,16 @@ pub fn run_accept_loop(
                             }
                         }
                     }
-                    state.accept_paused.store(true, Ordering::SeqCst);
-                    if state.rearm_seq.load(Ordering::SeqCst) != seq_before {
-                        state.accept_paused.store(false, Ordering::SeqCst);
-                    } else {
-                        listener_paused = true;
+                    // Only park waiting on a `ClientSlotGuard` drop if at least one
+                    // client slot is active; with zero active clients nothing could
+                    // ever signal `rearm_wr`.
+                    if state.active_clients.load(Ordering::Acquire) > 0 {
+                        state.accept_paused.store(true, Ordering::SeqCst);
+                        if state.rearm_seq.load(Ordering::SeqCst) != seq_before {
+                            state.accept_paused.store(false, Ordering::SeqCst);
+                        } else {
+                            listener_paused = true;
+                        }
                     }
                     if !resource_warned {
                         handler.on_warn(&format!("accept descriptor exhaustion ({e})"));
@@ -871,12 +919,6 @@ pub fn run_accept_loop(
                 Err(e) => {
                     if state.shutdown.load(Ordering::Acquire) {
                         break;
-                    }
-                    state.accept_paused.store(true, Ordering::SeqCst);
-                    if state.rearm_seq.load(Ordering::SeqCst) != seq_before {
-                        state.accept_paused.store(false, Ordering::SeqCst);
-                    } else {
-                        listener_paused = true;
                     }
                     if !resource_warned {
                         handler.on_warn(&format!("transient accept error ({e})"));

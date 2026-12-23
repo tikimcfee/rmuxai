@@ -214,31 +214,23 @@ fn encode_frame(payload: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 /// Sends a length-prefixed frame with an optional `SCM_RIGHTS` FD over a
-/// blocking [`std::os::unix::net::UnixStream`] (for Tokio-free `agent bus run`).
+/// blocking [`std::os::unix::net::UnixStream`] (for Tokio-free `agent bus run`),
+/// inheriting `rmux-ipc`'s `SO_NOSIGPIPE`, partial-write looping, and macOS
+/// transient `EMSGSIZE` `POLLOUT` retry.
 pub fn send_fd_frame_blocking(
     sock: &StdUnixStream,
     payload: &[u8],
     fd: Option<RawFd>,
 ) -> io::Result<()> {
-    rmux_ipc::configure_nosigpipe_fd(sock.as_raw_fd())?;
     let framed = encode_frame(payload)?;
-    let mut off = 0usize;
-    let mut pass_fd = fd;
-    while off < framed.len() {
-        let fd_slice = pass_fd.as_slice();
-        match rmux_ipc::send_with_fds_fd(sock.as_raw_fd(), &framed[off..], fd_slice, false) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "dp.sock peer closed while sending frame",
-                ));
-            }
-            Ok(n) => {
-                off += n;
-                pass_fd = None;
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+    match fd {
+        Some(raw) => {
+            // SAFETY: caller guarantees `raw` is a live open descriptor for this call.
+            let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(raw) };
+            rmux_ipc::send_all_with_fds(sock, &framed, &[borrowed])?;
+        }
+        None => {
+            rmux_ipc::send_all_with_fds(sock, &framed, &[])?;
         }
     }
     Ok(())
@@ -421,7 +413,13 @@ pub async fn send_with_fds_async(
     fds: &[RawFd],
 ) -> io::Result<usize> {
     rmux_ipc::configure_nosigpipe_fd(sock.as_raw_fd())?;
-    if payload.is_empty() && fds.is_empty() {
+    if payload.is_empty() && !fds.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "SCM_RIGHTS requires at least 1 payload byte",
+        ));
+    }
+    if payload.is_empty() {
         return Ok(0);
     }
     let mut off = 0usize;
@@ -1377,6 +1375,23 @@ pub type DpAuditHandlerFn = Arc<dyn Fn(DpIpcAuditEvent) + Send + Sync>;
 /// one-shot `OP_DP_NUDGE` RPC (`leaf_host`, hub bound `dp_port`).
 pub type DpNudgeHandlerFn = Arc<dyn Fn(&str, u16) -> anyhow::Result<()> + Send + Sync>;
 
+/// Connects to `<bus_dir>/dp.sock` after verifying its `0700` owner-UID parent
+/// directory and kernel peer effective UID (A-B5).
+fn connect_verified_dp_sock(sock_path: &Path) -> anyhow::Result<StdUnixStream> {
+    rmux_ipc::check_socket_parent(sock_path, rmux_ipc::current_euid())
+        .map_err(|e| anyhow::anyhow!("unsafe dp.sock parent for {}: {e}", sock_path.display()))?;
+    let sock = StdUnixStream::connect(sock_path)
+        .map_err(|e| anyhow::anyhow!("connecting to {}: {e}", sock_path.display()))?;
+    if let Err(e) = rmux_ipc::verify_peer_euid(&sock) {
+        let _ = sock.shutdown(std::net::Shutdown::Both);
+        anyhow::bail!(
+            "dp.sock peer UID verification failed for {}: {e}",
+            sock_path.display()
+        );
+    }
+    Ok(sock)
+}
+
 /// Blocking, Tokio-free client for `<bus_dir>/dp.sock` used by `agent bus run`.
 pub struct DpIpcClient;
 
@@ -1387,8 +1402,7 @@ impl DpIpcClient {
         req: &DpIpcReq,
         fd: Option<RawFd>,
     ) -> anyhow::Result<DpIpcResp> {
-        let sock = StdUnixStream::connect(sock_path)
-            .map_err(|e| anyhow::anyhow!("connecting to {}: {e}", sock_path.display()))?;
+        let sock = connect_verified_dp_sock(sock_path)?;
         let payload = serde_json::to_vec(req)?;
         send_fd_frame_blocking(&sock, &payload, fd)?;
         let (resp_bytes, _resp_fd) = recv_fd_frame_blocking(&sock)?;
@@ -1483,8 +1497,7 @@ impl DpIpcClient {
     /// handshake. When this returns `Ok`, `agent-busd` has already installed
     /// this connection as its active [`TargetResolver`].
     pub fn connect_target_resolver(sock_path: &Path) -> anyhow::Result<StdUnixStream> {
-        let sock = StdUnixStream::connect(sock_path)
-            .map_err(|e| anyhow::anyhow!("connecting to {}: {e}", sock_path.display()))?;
+        let sock = connect_verified_dp_sock(sock_path)?;
         let reg_bytes = serde_json::to_vec(&DpIpcReq::RegisterTargetResolver)?;
         send_fd_frame_blocking(&sock, &reg_bytes, None)?;
         let (ack_bytes, _) = recv_fd_frame_blocking(&sock)?;
@@ -1674,8 +1687,7 @@ impl DpIpcClient {
     /// handshake. When this returns `Ok`, hub `agent-busd` has already
     /// installed this connection as its active [`NudgeSender`].
     pub fn connect_nudge_handler(sock_path: &Path) -> anyhow::Result<StdUnixStream> {
-        let sock = StdUnixStream::connect(sock_path)
-            .map_err(|e| anyhow::anyhow!("connecting to {}: {e}", sock_path.display()))?;
+        let sock = connect_verified_dp_sock(sock_path)?;
         let reg_bytes = serde_json::to_vec(&DpIpcReq::RegisterNudgeHandler)?;
         send_fd_frame_blocking(&sock, &reg_bytes, None)?;
         let (ack_bytes, _) = recv_fd_frame_blocking(&sock)?;
@@ -1741,8 +1753,7 @@ impl DpIpcClient {
     /// handshake. When this returns `Ok`, `agent-busd` has already installed
     /// this connection as its active metadata-only [`ChannelAuditSink`].
     pub fn connect_audit_handler(sock_path: &Path) -> anyhow::Result<StdUnixStream> {
-        let sock = StdUnixStream::connect(sock_path)
-            .map_err(|e| anyhow::anyhow!("connecting to {}: {e}", sock_path.display()))?;
+        let sock = connect_verified_dp_sock(sock_path)?;
         let reg_bytes = serde_json::to_vec(&DpIpcReq::RegisterAuditHandler)?;
         send_fd_frame_blocking(&sock, &reg_bytes, None)?;
         let (ack_bytes, _) = recv_fd_frame_blocking(&sock)?;
@@ -1829,4 +1840,47 @@ fn wait_readable_or_stop(sock_fd: RawFd, stop_wake_rd: RawFd, stop: &AtomicBool)
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::net::UnixListener as StdUnixListener;
+
+    #[test]
+    fn dp_ipc_client_rejects_unsafe_parent_dir_on_all_entry_points() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let unsafe_bus = dir.path().join("bus");
+        std::fs::create_dir(&unsafe_bus).expect("mkdir");
+        let sock = unsafe_bus.join("dp.sock");
+        let _listener = StdUnixListener::bind(&sock).expect("bind dp.sock");
+        std::fs::set_permissions(&unsafe_bus, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod 0755");
+
+        for (label, res) in [
+            (
+                "request",
+                DpIpcClient::request(&sock, &DpIpcReq::Status, None).map(|_| ()),
+            ),
+            (
+                "connect_target_resolver",
+                DpIpcClient::connect_target_resolver(&sock).map(|_| ()),
+            ),
+            (
+                "connect_nudge_handler",
+                DpIpcClient::connect_nudge_handler(&sock).map(|_| ()),
+            ),
+            (
+                "connect_audit_handler",
+                DpIpcClient::connect_audit_handler(&sock).map(|_| ()),
+            ),
+        ] {
+            let err = res.expect_err(&format!("{label} must reject 0755 parent"));
+            assert!(
+                err.to_string().contains("unsafe dp.sock parent"),
+                "{label}: {err}"
+            );
+        }
+    }
 }

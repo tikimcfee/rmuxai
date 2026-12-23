@@ -678,7 +678,7 @@ pub async fn run_split_channel_data_fd_pump(
     mut ch_cancel_rx: watch::Receiver<bool>,
     mut ep_shutdown_rx: watch::Receiver<bool>,
 ) {
-    let _ = configure_nosigpipe_unix(&data_fd);
+    let _ = rmux_ipc::configure_nosigpipe_fd(data_fd.as_raw_fd());
     let channel_id = params.channel_id;
     let uni_priority = priority_for_uni_stream(&params.capability);
     let max_msg_bytes = params
@@ -1268,29 +1268,6 @@ pub async fn run_split_channel_data_fd_pump(
     }
 }
 
-fn configure_nosigpipe_unix(sock: &UnixStream) -> io::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        let on: libc::c_int = 1;
-        // SAFETY: valid sockopt on open socket fd.
-        let rc = unsafe {
-            libc::setsockopt(
-                sock.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_NOSIGPIPE,
-                (&raw const on).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = sock;
-    Ok(())
-}
-
 // ---------------------------------------------------------------------------
 // Ephemeral FD-bound `ListenerRegistry` (ZERO `ttl_s` timers! `J9`)
 // ---------------------------------------------------------------------------
@@ -1467,7 +1444,7 @@ impl ListenerRegistry {
         listener_sock: UnixStream,
         mut shutdown_rx: watch::Receiver<bool>,
     ) -> Result<(), (&'static str, String)> {
-        let _ = configure_nosigpipe_unix(&listener_sock);
+        let _ = rmux_ipc::configure_nosigpipe_fd(listener_sock.as_raw_fd());
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (deliver_tx, mut deliver_rx) = mpsc::channel::<ListenerDelivery>(32);
         let sock_arc = Arc::new(listener_sock);
