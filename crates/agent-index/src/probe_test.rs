@@ -337,6 +337,10 @@ fn seen_reads_output() {
         "rg -n foo_bar src/ || rg -n baz_qux docs/",
         "rg -n foo_bar src/ && grep -rn baz_qux docs/",
         "rg -n foo_bar src/; git -C docs grep baz_qux",
+        "rg -n foo_bar src/; git --no-pager grep baz_qux",
+        "rg -n foo_bar src/; git -P -c color.ui=never -Cdocs grep baz_qux",
+        "rg -n foo_bar src/; if [ -d docs ]; then rg -n baz_qux docs/; fi",
+        "rg -n foo_bar src/ || ! rg -n baz_qux docs/",
     ] {
         assert_eq!(
             seen(&disc(cmd), "docs/x.md:1:baz_qux\n", 10),
@@ -344,6 +348,15 @@ fn seen_reads_output() {
             "second search's output must not leak into first: {cmd}"
         );
     }
+    // Non-search git commands beside `rg` still allow reading `rg`'s hits.
+    assert_eq!(
+        seen(
+            &disc("rg -n foo_bar src/; git log -S grep -1"),
+            "src/a.rs:3:foo_bar\n",
+            10
+        ),
+        Seen::Files(vec![abs("src/a.rs")])
+    );
     // Grouped or substituted pipeline stages drop trailing redirections/pipes,
     // so neither passthrough (`direct`) nor line_preserving_pipe trusts them.
     for cmd in [
@@ -351,6 +364,9 @@ fn seen_reads_output() {
         "rg -n foo_bar | (cut -c1-80) > out.txt; ls",
         "rg -n foo_bar | head -n $(cat n) > out.txt",
         "rg -n foo_bar | grep -v $(cat pat) | wc -l",
+        "rg -n foo_bar | $(cat cmd) > out.txt",
+        "rg -n foo_bar | `cat cmd` > out.txt",
+        "rg -n foo_bar | $(cat cmd) | wc -l",
     ] {
         let d = disc(cmd);
         assert!(!d.direct, "{cmd} must not be direct");

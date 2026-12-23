@@ -409,4 +409,24 @@ fn probes_native_grep_and_filtered_bash_with_code_hint() {
         .unwrap();
     assert!(o.output.is_none());
     assert_eq!(e.last().probe.unwrap().quiet, "unreadable output");
+
+    // 6. Cross-repo `git -C <other-cargo-repo> grep` from a non-Cargo cwd
+    // must NOT suggest bare `agent code inspect` (which runs in session cwd).
+    let notes = e.root.join("notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::remove_file(&e.socket).unwrap();
+    let srv = e.serve(answer(vec![hit(&e.file("src/c.rs"), 0.8)], 0.8));
+    let cmd = format!("git -C {} grep cross_repo_sym", e.repo());
+    let p = payload(&notes.to_string_lossy(), &cmd, "");
+    let o = e.run(&cfg, &p).unwrap();
+    srv.join().unwrap();
+    let out: serde_json::Value = serde_json::from_slice(&o.output.unwrap()).unwrap();
+    let text = out["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(!text.contains("agent code inspect"), "{text}");
+    assert!(
+        text.contains("agent index brief \"cross_repo_sym\""),
+        "{text}"
+    );
 }

@@ -227,7 +227,8 @@ fn command_words(words: &[String]) -> &[String] {
 
 /// Whether the commands a search's output is piped through leave its lines
 /// as they are: head, tail (not `+N`), cat or less, none redirected,
-/// grouped in a subshell, or cut by a command substitution.
+/// grouped in a subshell, cut by a command substitution, or detached by
+/// command substitution (`rg x | $(cat cmd)`).
 fn passthrough(pipe: &[Segment]) -> bool {
     pipe.iter().all(|seg| {
         // `tail -n +N` starts late: it can be empty when there were matches.
@@ -236,7 +237,7 @@ fn passthrough(pipe: &[Segment]) -> bool {
             .first()
             .is_some_and(|w| matches!(w.as_str(), "head" | "tail" | "cat" | "less"))
             && !seg.words.iter().any(|w| w.starts_with('+'));
-        ok && !seg.redirected && !seg.grouped && !seg.cut
+        ok && seg.piped_in && !seg.captured && !seg.redirected && !seg.grouped && !seg.cut
     })
 }
 
@@ -249,6 +250,8 @@ fn line_preserving_pipe(pipe: &[Segment]) -> bool {
             .first()
             .map(|h| h.rsplit('/').next().unwrap_or(h));
         cmd.is_some_and(|w| LINE_FILTERS.contains(&w))
+            && seg.piped_in
+            && !seg.captured
             && !seg.redirected
             && !seg.grouped
             && !seg.cut
@@ -256,31 +259,69 @@ fn line_preserving_pipe(pipe: &[Segment]) -> bool {
 }
 
 /// Whether a segment runs a `path:`-emitting search command (`rg`, `grep`,
-/// `egrep`, `fgrep`, or `git [... -C dir] grep`) whose stdout would mix with
-/// an earlier search in the same Bash call.
+/// `egrep`, `fgrep`, or `git [global-opts] grep`) whose stdout would mix
+/// with an earlier search in the same Bash call.
 fn is_path_search_segment(seg: &Segment) -> bool {
     if seg.captured || seg.piped_in {
         return false;
     }
-    let argv = command_words(&seg.words);
+    let mut argv = seg.words.as_slice();
+    loop {
+        let before = argv.len();
+        while let Some(first) = argv.first() {
+            if matches!(
+                first.as_str(),
+                "!" | "if" | "then" | "elif" | "else" | "do" | "while" | "until"
+            ) {
+                argv = &argv[1..];
+            } else {
+                break;
+            }
+        }
+        argv = command_words(argv);
+        if argv.len() == before {
+            break;
+        }
+    }
     let Some(head) = argv.first() else {
         return false;
     };
     let tool = head.rsplit('/').next().unwrap_or(head);
     match tool {
         "rg" | "grep" | "egrep" | "fgrep" => true,
-        "git" => {
-            let mut rest = &argv[1..];
-            while rest.first().map(String::as_str) == Some("-C") {
-                if rest.len() < 2 {
-                    return false;
-                }
-                rest = &rest[2..];
-            }
-            rest.first().map(String::as_str) == Some("grep")
-        }
+        "git" => git_subcommand(&argv[1..]) == Some("grep"),
         _ => false,
     }
+}
+
+/// The git subcommand past global options (`-C dir`, `-Cdir`, `-c k=v`,
+/// `--no-pager`, `-P`, `--git-dir dir`, ...).
+fn git_subcommand(args: &[String]) -> Option<&str> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if !a.starts_with('-') || a == "-" {
+            return Some(a);
+        }
+        if a == "--" {
+            return args.get(i + 1).map(String::as_str);
+        }
+        if matches!(
+            a,
+            "-C" | "-c"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--super-prefix"
+                | "--config-env"
+                | "--list-cmds"
+        ) {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    None
 }
 
 /// The words an index search is asked for a pattern: a regex's literal runs

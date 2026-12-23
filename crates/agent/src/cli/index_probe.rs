@@ -229,7 +229,7 @@ fn run(
     let ask_cwd = d.roots.first().unwrap_or(&d.cwd);
     let same_cargo_ws = d.tool != "fd"
         && d.tool != "find"
-        && probe::cargo_workspace_root(Path::new(&d.cwd)).is_some_and(|root| {
+        && probe::cargo_workspace_root(Path::new(&cwd)).is_some_and(|root| {
             probe::cargo_workspace_root(Path::new(ask_cwd)).as_ref() == Some(&root)
         });
     let rust_symbol = same_cargo_ws.then(|| probe::rust_symbol(&query)).flatten();
