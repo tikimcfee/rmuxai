@@ -80,6 +80,7 @@ pub fn language(name: &str) -> &'static str {
         "rb" => "ruby",
         "lua" => "lua",
         "zig" => "zig",
+        "blood" => "blood",
         "wgsl" => "wgsl",
         "glsl" | "metal" | "hlsl" | "vert" | "frag" => "shader",
         "md" | "markdown" => "markdown",

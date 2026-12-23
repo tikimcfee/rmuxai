@@ -924,6 +924,8 @@ pub fn render_search(r: &SearchResult, budget: usize, explain: bool) -> (String,
             if h.untracked { "  (untracked)" } else { "" },
             if h.archived {
                 "  (archived project: history only)"
+            } else if h.secondary {
+                "  (secondary project)"
             } else {
                 ""
             },

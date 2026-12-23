@@ -529,6 +529,13 @@ pub struct Search {
     /// otherwise (docs/INDEX-V2.md, "ParadeDB pg_search"). `--lexical` and
     /// `AGENT_INDEX_LEXICAL` override it for one search.
     pub lexical: String,
+    /// Secondary / reference projects, by name: third-party or dependency repos
+    /// that stay searchable in the same index, but rank after primary projects
+    /// on unscoped queries. A search that names one (`--project`, `--under`, a
+    /// caller working in it, or its name in the query) promotes it back to
+    /// primary automatically. Left out of the fingerprint while empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub secondary: Vec<String>,
     /// Archived projects, by name: kept for history, so the pg store's
     /// results from them come after every other project's, and each is
     /// marked archived. A search that names one (`--project`, `--under`, a
@@ -539,6 +546,11 @@ pub struct Search {
 }
 
 impl Search {
+    /// Whether `project` is secondary / reference.
+    pub fn is_secondary(&self, project: &str) -> bool {
+        self.secondary.iter().any(|p| p == project)
+    }
+
     /// Whether `project` is archived.
     pub fn is_archived(&self, project: &str) -> bool {
         self.archived.iter().any(|p| p == project)
@@ -549,6 +561,7 @@ impl Default for Search {
     fn default() -> Self {
         Search {
             lexical: String::new(),
+            secondary: Vec::new(),
             archived: Vec::new(),
             rrf_k: 60.0,
             limit: 10,

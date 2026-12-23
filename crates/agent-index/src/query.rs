@@ -121,6 +121,9 @@ pub struct Hit {
     /// indexed) or `gone` (its file was deleted); absent when current.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub stale: String,
+    /// Its project is secondary / reference (`[search].secondary`, the pg store).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub secondary: bool,
     /// Its project is archived (`[search].archived`, the pg store).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,

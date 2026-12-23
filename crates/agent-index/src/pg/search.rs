@@ -740,47 +740,167 @@ fn context(pg: &Pg, caller: &str) -> Result<Context> {
     })
 }
 
-/// The archived projects (`[search].archived`) this search ranks after the
-/// others: all but one it names, by `--project`, `--scope`, `--under`, the
-/// caller working in it, or its name in the query.
-fn sunk_projects(cfg: &crate::config::Config, o: &SearchOptions, ctx: &Context) -> HashSet<String> {
-    let query = o.query.to_lowercase();
+/// Whether a project name appears as a whole word/token in `query_lower` (so a
+/// short secondary name like `"pi"` matches `"pi roam plugin"` or `"pi/apps"`,
+/// never `"pipeline"`, `"api"`, `"compile"`, or `"snippet"`). Handles both bare
+/// names and origin-qualified `<host>/<project>` entries.
+fn query_mentions_project(query_lower: &str, project_lower: &str) -> bool {
+    if project_lower.is_empty() {
+        return false;
+    }
+    if project_lower.contains('/') {
+        let prefix = format!("{project_lower}/");
+        return query_lower
+            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-' || c == '.' || c == '/'))
+            .any(|tok| tok == project_lower || tok.starts_with(&prefix));
+    }
+    query_lower
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-' || c == '.'))
+        .any(|tok| tok == project_lower)
+}
+
+/// Projects from `list` that this search does NOT explicitly name (by
+/// `--project`, `--scope`, `--under`, the caller working in it, or as a
+/// word-bounded token in the query). Matches both bare project names and
+/// remote-synced `<origin>/<name>` display names.
+fn unnamed_projects(list: &[String], o: &SearchOptions, ctx: &Context) -> HashSet<String> {
+    if list.is_empty() {
+        return HashSet::new();
+    }
+    let query_lower = o.query.to_lowercase();
     let eff_origin = effective_origin(o);
-    cfg.search
-        .archived
-        .iter()
+    let matches_arg = |arg: &str, entry: &str| -> bool {
+        !arg.is_empty()
+            && (arg == entry || arg.rsplit_once('/').is_some_and(|(_, bare)| bare == entry))
+    };
+    list.iter()
         .filter(|p| {
             let under = ctx
                 .projects
                 .iter()
-                .find(|(name, _, oh)| {
-                    name == *p && eff_origin.as_deref().is_none_or(|want| oh == want)
+                .filter(|(name, _, oh)| {
+                    (name == *p || model::display_project(name, oh) == p.as_str())
+                        && eff_origin.as_deref().is_none_or(|want| oh == want)
                 })
-                .is_some_and(|(_, path, _)| {
-                    o.under == *path || o.under.starts_with(&format!("{path}/"))
-                });
-            let named = o.project == **p
-                || o.caller_project == **p
+                .any(|(_, path, _)| o.under == *path || o.under.starts_with(&format!("{path}/")));
+            let named = matches_arg(&o.project, p)
+                || matches_arg(&o.caller_project, p)
                 || o.scope.contains(&format!("\"{p}\""))
                 || under
-                || query.contains(&p.to_lowercase());
+                || query_mentions_project(&query_lower, &p.to_lowercase());
             !named
         })
         .cloned()
         .collect()
 }
 
-/// Moves the candidates of `sunk` projects after every other, each side
-/// keeping its order.
-fn sink(order: &mut Vec<(String, f64)>, cands: &HashMap<String, Cand>, sunk: &HashSet<String>) {
-    if sunk.is_empty() {
+fn project_matches_set(project: &str, origin_host: &str, set: &HashSet<String>) -> bool {
+    set.contains(project) || set.contains(model::display_project(project, origin_host))
+}
+
+fn project_matches_list(project: &str, origin_host: &str, list: &[String]) -> bool {
+    let disp = model::display_project(project, origin_host);
+    list.iter().any(|p| p == project || p == disp)
+}
+
+/// Whether a path lives inside a kept-out-of-the-way *directory* (`__archives/`,
+/// `archive/`, `old/`, `legacy/`, `deprecated/`, `attic/`). Checks only
+/// directory components (never filenames like `__init__.py` or `_layout.tsx`),
+/// and does not treat `__tests__` as out-of-the-way when `asks_tests` is true.
+fn is_out_of_the_way_path(rel: &str, kind: &str, asks_tests: bool) -> bool {
+    let dir_part = if kind == "dir" {
+        rel
+    } else {
+        rel.rsplit_once('/').map_or("", |(dirs, _)| dirs)
+    };
+    if dir_part.is_empty() {
+        return false;
+    }
+    dir_part.split('/').any(|c| {
+        if asks_tests && c.eq_ignore_ascii_case("__tests__") {
+            return false;
+        }
+        files::is_out_of_the_way(c)
+    })
+}
+
+/// Ranking band for a candidate:
+/// - `0`: primary active project/file
+/// - `1`: sunk `[search].secondary` (reference/dependency) project
+/// - `2`: sunk `[search].archived` project or `out_of_the_way` directory
+///   (`__archives/`, `archive/`, `old/`, `legacy/`, `deprecated/`, `attic/`)
+///   when `--under` did not target it
+fn candidate_band(
+    c: &Cand,
+    sunk_secondary: &HashSet<String>,
+    sunk_archived: &HashSet<String>,
+    sink_oow: bool,
+    asks_tests: bool,
+) -> u8 {
+    if project_matches_set(&c.project, &c.origin_host, sunk_archived)
+        || (sink_oow && is_out_of_the_way_path(&c.rel, &c.kind, asks_tests))
+    {
+        2
+    } else if project_matches_set(&c.project, &c.origin_host, sunk_secondary) {
+        1
+    } else {
+        0
+    }
+}
+
+struct RerankFloor<'a> {
+    scores: &'a HashMap<String, f64>,
+    corpora: &'a HashSet<&'a str>,
+    min_score: f64,
+    pins: &'a HashSet<String>,
+}
+
+/// Stable tier partition: primary (`0`), sunk secondary (`1`), sunk archived /
+/// out-of-the-way (`2`), and optionally below-rerank-floor or unreranked tail
+/// noise inside reranked corpora (`3`, so discarded primary noise/overflow
+/// never evicts strong secondary hits from `chosen` in grouped search),
+/// preserving relative order within each band.
+fn sink_tiers(
+    order: &mut Vec<(String, f64)>,
+    cands: &HashMap<String, Cand>,
+    sunk_secondary: &HashSet<String>,
+    sunk_archived: &HashSet<String>,
+    sink_oow: bool,
+    asks_tests: bool,
+    below_floor: Option<&RerankFloor<'_>>,
+) {
+    if sunk_secondary.is_empty() && sunk_archived.is_empty() && !sink_oow && below_floor.is_none() {
         return;
     }
-    let (mut kept, low): (Vec<_>, Vec<_>) = std::mem::take(order)
-        .into_iter()
-        .partition(|(id, _)| !cands.get(id).is_some_and(|c| sunk.contains(&c.project)));
-    kept.extend(low);
-    *order = kept;
+    let mut b0 = Vec::with_capacity(order.len());
+    let mut b1 = Vec::new();
+    let mut b2 = Vec::new();
+    let mut b3 = Vec::new();
+    for item in std::mem::take(order) {
+        if let Some(rf) = below_floor
+            && rf.min_score > 0.0
+            && !rf.pins.contains(&item.0)
+            && cands
+                .get(&item.0)
+                .is_some_and(|c| rf.corpora.contains(c.corpus.as_str()))
+            && rf.scores.get(&item.0).is_none_or(|&s| s < rf.min_score)
+        {
+            b3.push(item);
+            continue;
+        }
+        let band = cands.get(&item.0).map_or(0, |c| {
+            candidate_band(c, sunk_secondary, sunk_archived, sink_oow, asks_tests)
+        });
+        match band {
+            0 => b0.push(item),
+            1 => b1.push(item),
+            _ => b2.push(item),
+        }
+    }
+    b0.extend(b1);
+    b0.extend(b2);
+    b0.extend(b3);
+    *order = b0;
 }
 
 /// v1's stage 1: labels the query, or a run of its words, answers to. The
@@ -1005,7 +1125,7 @@ pub fn search(
     if o.kind == "file" || FILE_KINDS.contains(&o.kind.as_str()) {
         return search_files(pg, o, embed, lexical, rerank);
     }
-    search_entities(pg, o, embed, lexical, rerank, None)
+    search_entities(pg, o, embed, lexical, rerank, false, None)
 }
 
 /// A grouped search (docs/INDEX-V2.md, "Corpora, composed"): one answer per
@@ -1105,6 +1225,7 @@ pub fn search_grouped(
             cached_embed,
             lexical,
             rerank,
+            true,
             crawled_caps.as_ref(),
         )?;
         for h in &r.hits {
@@ -1127,7 +1248,15 @@ pub fn search_grouped(
             limit: 2 * group_limit(&side),
             ..o.clone()
         };
-        let r = search_entities(pg, &o2, cached_embed, lexical, rerank, side_caps.as_ref())?;
+        let r = search_entities(
+            pg,
+            &o2,
+            cached_embed,
+            lexical,
+            rerank,
+            true,
+            side_caps.as_ref(),
+        )?;
         for h in &r.hits {
             by_corpus
                 .entry(h.corpus.clone())
@@ -1253,14 +1382,24 @@ pub fn search_grouped(
         // low-scoring prose hit ahead of a high-scoring code hit.
         let own_mult = cfg.priors.own_project.clamp(1.0, 1.25);
         let keep_pins = cfg.reranker.keep_pins;
-        let is_sunk = |h: &Hit| {
-            h.explain
+        let hit_band = |h: &Hit| -> u8 {
+            if h.explain.iter().any(|e| {
+                e == "archived project: after the others" || e == "kept-out-of-the-way dir −"
+            }) {
+                2
+            } else if h
+                .explain
                 .iter()
-                .any(|e| e == "archived project: after the others")
+                .any(|e| e == "secondary project: after primary")
+            {
+                1
+            } else {
+                0
+            }
         };
         r.hits.sort_by(|a, b| {
-            is_sunk(a)
-                .cmp(&is_sunk(b))
+            hit_band(a)
+                .cmp(&hit_band(b))
                 .then_with(|| (keep_pins && b.pinned).cmp(&(keep_pins && a.pinned)))
                 .then_with(|| {
                     let eff = |h: &Hit| -> f64 {
@@ -1565,7 +1704,7 @@ fn search_files(
         limit: limit * pg.cfg.search.files_depth_factor,
         ..o.clone()
     };
-    let mut r = search_entities(pg, &inner, embed, lexical, rerank, None)?;
+    let mut r = search_entities(pg, &inner, embed, lexical, rerank, false, None)?;
     let t0 = Instant::now();
     let capped = pg.cfg.cross.top_cap > 0 && r.cross.as_ref().is_some_and(|c| c.spans.len() >= 2);
     let file_ids: Vec<String> = r
@@ -1617,6 +1756,7 @@ fn search_files(
                 score: h.score,
                 explain,
                 stale: String::new(),
+                secondary: h.secondary,
                 archived: h.archived,
                 blob: String::new(),
                 here: String::new(),
@@ -1922,6 +2062,7 @@ fn search_entities(
     embed: Option<QueryEmbed>,
     lexical: Lexical,
     rerank: Option<&super::rerank::Client>,
+    grouped: bool,
     grouped_caps: Option<&HashMap<String, usize>>,
 ) -> Result<SearchResult> {
     let terms = names::query_terms(&o.query);
@@ -2400,7 +2541,7 @@ fn search_entities(
             s += pri.importance * (1.0 + e.importance).ln() / (1.0 + ctx.max_imp).ln();
             ex.push(format!("importance {:.1} +", e.importance));
         }
-        let out_of_way = e.rel.split('/').any(files::is_out_of_the_way);
+        let out_of_way = is_out_of_the_way_path(&e.rel, &e.kind, asks_tests);
         if out_of_way && !under_targets {
             s += pri.out_of_the_way;
             ex.push("kept-out-of-the-way dir −".into());
@@ -2520,10 +2661,22 @@ fn search_entities(
         lap(&mut ms, "touched");
     }
     let mut order = by_score(&score);
-    // Archived projects after every other, so they take no place in the
-    // reranker's pool that another project's candidate could have.
-    let sunk = sunk_projects(cfg, o, &ctx);
-    sink(&mut order, &cands, &sunk);
+    // Partition into Primary -> Secondary -> Archived / out-of-the-way before
+    // the reranker pool is chosen, so primary active code fills reranker slots
+    // first unless a secondary/archived project or out-of-the-way dir was asked for.
+    let sunk_archived = unnamed_projects(&cfg.search.archived, o, &ctx);
+    let mut sunk_secondary = unnamed_projects(&cfg.search.secondary, o, &ctx);
+    sunk_secondary.retain(|p| !sunk_archived.contains(p));
+    let sink_oow = !under_targets;
+    sink_tiers(
+        &mut order,
+        &cands,
+        &sunk_secondary,
+        &sunk_archived,
+        sink_oow,
+        asks_tests,
+        None,
+    );
     // Each key's own candidates by their scores after the priors (a
     // project's tests and fixtures down, as in its own search).
     for ids in own.values_mut() {
@@ -2619,7 +2772,7 @@ fn search_entities(
         cands
             .iter()
             .filter_map(|(id, e)| {
-                if sunk.contains(&e.project) {
+                if candidate_band(e, &sunk_secondary, &sunk_archived, sink_oow, asks_tests) > 0 {
                     return None;
                 }
                 let mut gs: f64 = e
@@ -2636,10 +2789,6 @@ fn search_entities(
                 }
                 if e.importance > 0.0 && ctx.max_imp > 0.0 {
                     gs += pri.importance * (1.0 + e.importance).ln() / (1.0 + ctx.max_imp).ln();
-                }
-                let out_of_way = e.rel.split('/').any(files::is_out_of_the_way);
-                if out_of_way && !under_targets {
-                    gs += pri.out_of_the_way;
                 }
                 if !e.rel.is_empty() && !asks_tests {
                     if e.kind != "dir" && files::is_fixture(&e.rel) {
@@ -2723,9 +2872,36 @@ fn search_entities(
         lap(&mut ms, "rerank");
         info
     });
-    // A pool the slots filled may hold an archived candidate, which the
-    // reranker may have moved up: down again.
-    sink(&mut order, &cands, &sunk);
+    // A pool the slots filled may hold a secondary, archived, or out-of-the-way
+    // candidate that the reranker moved up: partition back into bands (keeping
+    // below-min_score AND unreranked tail items inside reranked corpora in
+    // band 3 on grouped searches so discarded primary noise/overflow never
+    // evicts strong secondary hits from `chosen` or bypasses `min_score`).
+    let reranked_corpora: HashSet<&str> = rerank_of
+        .keys()
+        .filter_map(|id| cands.get(id).map(|c| c.corpus.as_str()))
+        .collect();
+    let post_floor = (grouped
+        && rerank_info
+            .as_ref()
+            .is_some_and(|ri| ri.ok && ri.error.is_none())
+        && cfg.reranker.min_score > 0.0
+        && !reranked_corpora.is_empty())
+    .then_some(RerankFloor {
+        scores: &rerank_of,
+        corpora: &reranked_corpora,
+        min_score: cfg.reranker.min_score,
+        pins: &pinned_ids,
+    });
+    sink_tiers(
+        &mut order,
+        &cands,
+        &sunk_secondary,
+        &sunk_archived,
+        sink_oow,
+        asks_tests,
+        post_floor.as_ref(),
+    );
     // At most `per_file` results per file, plus cross-device dedup for identical
     // `(display_project, rel, file_content_key)` across devices while keeping
     // diverged branches/edits distinct (`2b-4`).
@@ -2799,10 +2975,21 @@ fn search_entities(
             matched.push(format!("label \"{}\"", m.label));
         }
         let mut ex = explain.remove(&id).unwrap_or_default();
-        if sunk.contains(&e.project) {
+        if project_matches_set(&e.project, &d.origin_host, &sunk_archived) {
             ex.push("archived project: after the others".into());
+        } else if project_matches_set(&e.project, &d.origin_host, &sunk_secondary) {
+            ex.push("secondary project: after primary".into());
+        }
+        if sink_oow
+            && is_out_of_the_way_path(&e.rel, &e.kind, asks_tests)
+            && !ex.iter().any(|s| s == "kept-out-of-the-way dir −")
+        {
+            ex.push("kept-out-of-the-way dir −".into());
         }
         let snip = snippets.get(&id);
+        let is_archived = project_matches_list(&e.project, &d.origin_host, &cfg.search.archived);
+        let is_secondary =
+            project_matches_list(&e.project, &d.origin_host, &cfg.search.secondary) && !is_archived;
         hits.push(Hit {
             rank: hits.len() + 1,
             id: id.clone(),
@@ -2821,7 +3008,8 @@ fn search_entities(
             score: (s * 10000.0).round() / 10000.0,
             explain: ex,
             stale: String::new(),
-            archived: cfg.search.is_archived(&e.project),
+            secondary: is_secondary,
+            archived: is_archived,
             blob: String::new(),
             here: String::new(),
             pinned: pinned_ids.contains(&id),

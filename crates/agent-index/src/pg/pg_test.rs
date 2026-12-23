@@ -2600,3 +2600,417 @@ fn slice2_diverse_compaction_and_session_pasted_snippets() {
     );
     assert_eq!((ph.snippet_start, ph.snippet_end), (7, 7), "{ph:#?}");
 }
+
+/// `[search].secondary` 3-band tiering + auto-promotion on mention/project +
+/// post-rerank sinking of `out_of_the_way` (`__archives/`) subdirectories +
+/// `.blood` source recognition.
+#[test]
+fn secondary_tier_auto_promotion_and_out_of_the_way_post_rerank_sink() {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    assert_eq!(
+        crate::files::file_kind("pkg/terminal/resize.blood"),
+        "source"
+    );
+
+    let Some(t) = throwaway("secondary") else {
+        return;
+    };
+    let pg = &t.0;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("dev");
+    write(
+        &root,
+        "liveapp/Cargo.toml",
+        "[package]\nname = \"liveapp\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &root,
+        "liveapp/src/resize.rs",
+        "//! zyx_resize primary terminal resize\npub fn zyx_resize_live() {}\n",
+    );
+    write(
+        &root,
+        "liveapp/__archives/old-exp/0001__zyx_resize.json",
+        "{\"name\": \"zyx_resize\", \"kind\": \"method\"}\n",
+    );
+    write(
+        &root,
+        "refdep/Cargo.toml",
+        "[package]\nname = \"refdep\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &root,
+        "refdep/src/resize.rs",
+        "//! zyx_resize reference dependency resize\npub fn zyx_resize_ref() {}\n",
+    );
+    write(
+        &root,
+        "oldrepo/Cargo.toml",
+        "[package]\nname = \"oldrepo\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &root,
+        "oldrepo/src/resize.rs",
+        "//! zyx_resize archived historical resize\npub fn zyx_resize_old() {}\n",
+    );
+
+    let mut ix = crate::Index::open(&dir.path().join("ix.db")).unwrap();
+    crate::roots::add_root(&ix, &root, "full").unwrap();
+    crawl(&mut ix, &CrawlOptions::default()).unwrap();
+    super::sync::sync(&ix.conn, pg, false).unwrap();
+
+    // Fake reranker deliberately scores archived + __archives + refdep HIGHER
+    // than liveapp, proving 3-band sinking overrides raw rerank scores when
+    // unscoped, while auto-promotion lets refdep win when named!
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for s in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut w = s;
+                loop {
+                    let mut len = 0usize;
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    loop {
+                        let mut h = String::new();
+                        r.read_line(&mut h).unwrap();
+                        if h.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; len];
+                    r.read_exact(&mut body).unwrap();
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let docs = v["documents"].as_array().unwrap();
+                    let data: Vec<_> = docs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, d)| {
+                            let txt = d.as_str().unwrap_or("");
+                            let sc = if txt.contains("__archives") || txt.contains("oldrepo") {
+                                0.99
+                            } else if txt.contains("refdep") {
+                                0.95
+                            } else {
+                                0.50
+                            };
+                            serde_json::json!({"index": i, "score": sc})
+                        })
+                        .collect();
+                    let out = serde_json::json!({"data": data}).to_string();
+                    let _ = write!(
+                        w,
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{out}",
+                        out.len()
+                    );
+                }
+            });
+        }
+    });
+
+    let mut cfg = crate::config::Config::parse(
+        "[search]\nsecondary = [\"refdep\"]\narchived = [\"oldrepo\"]\n",
+    )
+    .unwrap();
+    assert_ne!(
+        cfg.fingerprint(),
+        crate::config::Config::default().fingerprint()
+    );
+    cfg.reranker.enabled = true;
+    cfg.reranker.endpoint = format!("http://{addr}");
+    cfg.reranker.flat_depth = 20;
+    cfg.reranker.min_score = 0.15;
+    let pg2 = Pg::connect_with(&Pg::from_env().unwrap().0, &pg.schema, cfg.clone()).unwrap();
+    let rc = super::rerank::Client::new(&cfg.reranker);
+
+    // 1. Unscoped grouped search: liveapp/src (Band 0) > refdep (Band 1) >
+    //    oldrepo & liveapp/__archives (Band 2), even though the reranker
+    //    scored __archives & oldrepo 0.99 and refdep 0.95 vs liveapp 0.50!
+    let res = super::search::search_grouped(
+        &pg2,
+        &opts("zyx_resize"),
+        None,
+        Default::default(),
+        Some(&rc),
+    )
+    .unwrap();
+    let code = res
+        .groups
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|g| g.corpus == "code")
+        .unwrap();
+    let bands: Vec<u8> = code
+        .hits
+        .iter()
+        .map(|h| {
+            if h.archived || h.id.contains("__archives") {
+                2
+            } else if h.secondary {
+                1
+            } else {
+                0
+            }
+        })
+        .collect();
+    assert!(
+        bands.windows(2).all(|w| w[0] <= w[1]),
+        "expected non-decreasing bands [0..1..2], got {bands:?}: {:#?}",
+        code.hits
+    );
+    assert_eq!(
+        bands[0], 0,
+        "primary active code must rank #1: {:#?}",
+        code.hits
+    );
+    assert!(
+        code.hits
+            .iter()
+            .any(|h| h.project == "refdep" && h.secondary),
+        "secondary project must remain visible underneath primary: {:#?}",
+        code.hits
+    );
+    // And combined `r.hits` obeys the same 3-band order.
+    let flat_bands: Vec<u8> = res
+        .hits
+        .iter()
+        .map(|h| {
+            if h.archived || h.id.contains("__archives") {
+                2
+            } else if h.secondary {
+                1
+            } else {
+                0
+            }
+        })
+        .collect();
+    assert!(
+        flat_bands.windows(2).all(|w| w[0] <= w[1]),
+        "expected non-decreasing flat bands, got {flat_bands:?}: {:#?}",
+        res.hits
+    );
+
+    // 2. Naming `refdep` in the query promotes it automatically to Band 0
+    //    (still flagged `secondary: true`), so its 0.95 rerank beats liveapp 0.50!
+    let promoted = super::search::search_grouped(
+        &pg2,
+        &opts("refdep zyx_resize"),
+        None,
+        Default::default(),
+        Some(&rc),
+    )
+    .unwrap();
+    let p_code = promoted
+        .groups
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|g| g.corpus == "code")
+        .unwrap();
+    assert_eq!(
+        p_code.hits[0].project, "refdep",
+        "named secondary project should auto-promote to #1: {:#?}",
+        p_code.hits
+    );
+    assert!(p_code.hits[0].secondary);
+
+    // 3. Underscore-prefixed filenames (`__init__.py`) stay Band 0 Primary
+    //    (only directory components are treated as `out_of_the_way`).
+    write(
+        &root,
+        "liveapp/pkg/__init__.py",
+        "\"\"\"zyx_init_needle primary python init\"\"\"\ndef zyx_init_needle(): pass\n",
+    );
+    write(
+        &root,
+        "pi/Cargo.toml",
+        "[package]\nname = \"pi\"\nversion = \"0.1.0\"\n",
+    );
+    write(
+        &root,
+        "pi/src/pipeline.rs",
+        "//! zyx_init_needle pipeline helper in secondary pi\npub fn zyx_init_needle_pi() {}\n",
+    );
+    crawl(&mut ix, &CrawlOptions::default()).unwrap();
+    super::sync::sync(&ix.conn, pg, false).unwrap();
+
+    // Word-boundary auto-promotion: "pipeline" contains "pi" as a substring,
+    // so secondary project "pi" MUST NOT auto-promote on "pipeline zyx_init_needle";
+    // primary `liveapp/pkg/__init__.py` MUST beat secondary `pi`!
+    let mut cfg_pi =
+        crate::config::Config::parse("[search]\nsecondary = [\"pi\", \"refdep\"]\n").unwrap();
+    cfg_pi.reranker.enabled = true;
+    cfg_pi.reranker.endpoint = format!("http://{addr}");
+    cfg_pi.reranker.flat_depth = 20;
+    cfg_pi.reranker.min_score = 0.15;
+    let pg_pi = Pg::connect_with(&Pg::from_env().unwrap().0, &pg.schema, cfg_pi.clone()).unwrap();
+    let rc_pi = super::rerank::Client::new(&cfg_pi.reranker);
+    let pi_sub = super::search::search_grouped(
+        &pg_pi,
+        &opts("pipeline zyx_init_needle"),
+        None,
+        Default::default(),
+        Some(&rc_pi),
+    )
+    .unwrap();
+    let pi_code = pi_sub
+        .groups
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|g| g.corpus == "code")
+        .unwrap();
+    assert_eq!(
+        pi_code.hits[0].id, "liveapp:pkg/__init__.py",
+        "__init__.py must stay Band 0 primary ahead of secondary pi on substring 'pipeline': {:#?}",
+        pi_code.hits
+    );
+
+    // 4. Unreranked primary overflow + below-min_score primary noise MUST NOT
+    //    evict strong reranked secondary hits (both multi-corpus AND single
+    //    `--corpus code` grouped search).
+    for i in 0..10 {
+        write(
+            &root,
+            &format!("liveapp/src/noise_{i:02}.rs"),
+            &format!("//! zyx_overflow_q primary noise {i}\npub fn zyx_overflow_q_{i}() {{}}\n"),
+        );
+    }
+    write(
+        &root,
+        "refdep/src/good_match.rs",
+        "//! zyx_overflow_q strong refdep answer\npub fn zyx_overflow_q_ref() {}\n",
+    );
+    crawl(&mut ix, &CrawlOptions::default()).unwrap();
+    super::sync::sync(&ix.conn, pg, false).unwrap();
+
+    // Fake reranker where ALL primary noise scores 0.02 (< 0.15) and refdep scores 0.95.
+    let listener2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for s in listener2.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut w = s;
+                loop {
+                    let mut len = 0usize;
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    loop {
+                        let mut h = String::new();
+                        r.read_line(&mut h).unwrap();
+                        if h.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; len];
+                    r.read_exact(&mut body).unwrap();
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let docs = v["documents"].as_array().unwrap();
+                    let data: Vec<_> = docs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, d)| {
+                            let sc = if d.as_str().unwrap_or("").contains("refdep") {
+                                0.95
+                            } else {
+                                0.02
+                            };
+                            serde_json::json!({"index": i, "score": sc})
+                        })
+                        .collect();
+                    let out = serde_json::json!({"data": data}).to_string();
+                    let _ = write!(
+                        w,
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{out}",
+                        out.len()
+                    );
+                }
+            });
+        }
+    });
+    let mut cfg_ov = crate::config::Config::parse("[search]\nsecondary = [\"refdep\"]\n").unwrap();
+    cfg_ov.reranker.enabled = true;
+    cfg_ov.reranker.endpoint = format!("http://{addr2}");
+    cfg_ov.reranker.flat_depth = 8; // diversity cap 4 -> pulls refdep in, leaves primary overflow unreranked
+    cfg_ov.reranker.min_score = 0.15;
+    let pg_ov = Pg::connect_with(&Pg::from_env().unwrap().0, &pg.schema, cfg_ov.clone()).unwrap();
+    let rc_ov = super::rerank::Client::new(&cfg_ov.reranker);
+    for corpora in [vec![], vec!["code".to_string()]] {
+        let mut o = opts("zyx_overflow_q");
+        o.corpora = corpora.clone();
+        o.limit = 4;
+        let r = super::search::search_grouped(&pg_ov, &o, None, Default::default(), Some(&rc_ov))
+            .unwrap();
+        let cg = r
+            .groups
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|g| g.corpus == "code")
+            .unwrap();
+        assert!(
+            !cg.hits.is_empty() && cg.hits[0].project == "refdep" && cg.hits[0].secondary,
+            "strong reranked secondary hit must survive unreranked/weak primary overflow (corpora={corpora:?}): {:#?}",
+            cg.hits
+        );
+    }
+
+    // 5. Remote-origin synced project (`laptop/refdep`) also honors
+    //    `[search].secondary = ["refdep"]` (sinks to Band 1 and sets `secondary: true`).
+    let mut c = pg.client();
+    c.execute(
+        "INSERT INTO projects (name, path, is_git, depth, origin_host)
+         VALUES ('laptop/refdep', '/remote/dev/refdep', true, 'full', 'laptop')",
+        &[],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO entities (id, kind, project, rel, name, path, title, seed, corpus, content_key, origin_host, terms)
+         VALUES ('laptop/refdep:src/remote_res.rs', 'file', 'laptop/refdep', 'src/remote_res.rs', 'remote_res.rs', '/remote/dev/refdep/src/remote_res.rs', 'remote_res.rs', 'zyx_resize remote secondary', 'code', 'rem_k1', 'laptop', 'remote_res zyx_resize')",
+        &[],
+    )
+    .unwrap();
+    drop(c);
+    let rem_r = super::search::search_grouped(
+        &pg2,
+        &opts("zyx_resize"),
+        None,
+        Default::default(),
+        Some(&rc),
+    )
+    .unwrap();
+    let rem_code = rem_r
+        .groups
+        .as_ref()
+        .unwrap()
+        .iter()
+        .find(|g| g.corpus == "code")
+        .unwrap();
+    assert_eq!(
+        rem_code.hits[0].project, "liveapp",
+        "remote laptop/refdep must not jump into Band 0 over primary liveapp: {:#?}",
+        rem_code.hits
+    );
+    if let Some(rh) = rem_code
+        .hits
+        .iter()
+        .find(|h| h.id == "laptop/refdep:src/remote_res.rs")
+    {
+        assert!(rh.secondary, "remote laptop/refdep must set secondary=true");
+    }
+}

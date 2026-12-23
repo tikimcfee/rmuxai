@@ -158,6 +158,8 @@ pub struct CodeAnchor {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub excerpt: String,
     pub source: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub secondary: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rerank: Option<f64>,
 }
@@ -173,6 +175,8 @@ pub struct DocAnchor {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub heading: String,
     pub excerpt: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub secondary: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rerank: Option<f64>,
 }
@@ -379,6 +383,18 @@ fn compile_brief(
         }
     }
 
+    let secondary_projects: HashSet<&str> = code_hits
+        .iter()
+        .chain(prose_hits.iter())
+        .filter(|h| h.secondary)
+        .flat_map(|h| {
+            [
+                h.project.as_str(),
+                agent_index::model::display_project(&h.project, &h.origin_host),
+            ]
+        })
+        .collect();
+
     // Stage 2a: Resolve explicit Rust identifiers from the query via warm LSP.
     // Dedup by both handle and canonical `(abs_path, sel_line)` so documented
     // symbols (where rust-analyzer's `start_line` begins on `///` while
@@ -427,6 +443,7 @@ fn compile_brief(
                         ins.end_line,
                     );
                     let excerpt = ins.hover.as_deref().map(first_doc_line).unwrap_or_default();
+                    let is_secondary = secondary_projects.contains(ins.project.as_str());
                     code_anchors.push(CodeAnchor {
                         handle: ins.handle,
                         slice_handle: Some(sl_handle),
@@ -443,6 +460,7 @@ fn compile_brief(
                         refs_count: ins.total_refs,
                         excerpt,
                         source: "lsp-ident".into(),
+                        secondary: is_secondary,
                         rerank: None,
                     });
                     break;
@@ -466,7 +484,10 @@ fn compile_brief(
             ));
         }
     }
-    for h in code_hits.iter().take(6) {
+    for h in &code_hits {
+        if is_non_code_asset(h) {
+            continue;
+        }
         let p = Path::new(&h.path);
         let is_local_file = h.origin_host.is_empty() && p.is_file();
         let line_hint = if h.line > 0 {
@@ -510,6 +531,7 @@ fn compile_brief(
                         refs_count: 0,
                         excerpt,
                         source: "index".into(),
+                        secondary: h.secondary,
                         rerank: h.rerank,
                     },
                     line_hint,
@@ -573,6 +595,7 @@ fn compile_brief(
             line,
             heading: h.snippet_heading.clone(),
             excerpt,
+            secondary: h.secondary,
             rerank: h.rerank,
         });
     }
@@ -657,6 +680,47 @@ fn compile_brief(
     }
 }
 
+fn is_non_code_asset(h: &Hit) -> bool {
+    if h.kind != "file" {
+        return false;
+    }
+    if h.file_kind == "asset" {
+        return true;
+    }
+    let ext = Path::new(&h.path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "log"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "svg"
+            | "ico"
+            | "icns"
+            | "bmp"
+            | "pdf"
+            | "mp4"
+            | "mov"
+            | "webm"
+            | "mp3"
+            | "wav"
+            | "ogg"
+            | "flac"
+            | "ttf"
+            | "otf"
+            | "woff"
+            | "woff2"
+            | "wasm"
+            | "bin"
+    )
+}
+
 fn canon_path(path: &str) -> PathBuf {
     let p = Path::new(path);
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
@@ -694,6 +758,7 @@ fn ground_rust_hit(h: &Hit, path: &Path, line_hint: u32, end_hint: u32) -> (Code
                 refs_count: 0,
                 excerpt: best_hit_excerpt(h),
                 source: "index+ast".into(),
+                secondary: h.secondary,
                 rerank: h.rerank,
             },
             item.sel_line,
@@ -721,6 +786,7 @@ fn ground_rust_hit(h: &Hit, path: &Path, line_hint: u32, end_hint: u32) -> (Code
             refs_count: 0,
             excerpt: best_hit_excerpt(h),
             source: "index".into(),
+            secondary: h.secondary,
             rerank: h.rerank,
         },
         line_hint,
@@ -1182,6 +1248,9 @@ pub fn render_brief(p: &BriefPacket) -> String {
             if !a.origin_host.is_empty() {
                 meta.push(format!("origin {}", a.origin_host));
             }
+            if a.secondary {
+                meta.push("secondary".into());
+            }
             if a.start_line > 0 {
                 if a.end_line > a.start_line {
                     meta.push(format!("L{}-{}", a.start_line, a.end_line));
@@ -1231,10 +1300,18 @@ pub fn render_brief(p: &BriefPacket) -> String {
             } else {
                 d.path.clone()
             };
-            let rr = d
-                .rerank
-                .map(|s| format!("  (rerank {s:.2})"))
-                .unwrap_or_default();
+            let mut dmeta = Vec::new();
+            if d.secondary {
+                dmeta.push("secondary".to_string());
+            }
+            if let Some(s) = d.rerank {
+                dmeta.push(format!("rerank {s:.2}"));
+            }
+            let rr = if dmeta.is_empty() {
+                String::new()
+            } else {
+                format!("  ({})", dmeta.join(", "))
+            };
             let _ = writeln!(b, "- [{}] {loc}{rr}", d.corpus);
             if !d.excerpt.is_empty() {
                 let _ = writeln!(b, "  {}", agent_index::extract::clip(&d.excerpt, 180));
@@ -1530,6 +1607,97 @@ mod tests {
     }
 
     #[test]
+    fn brief_skips_binary_and_log_assets_and_labels_secondary() {
+        let res = SearchResult {
+            query: "approval".into(),
+            terms: vec!["approval".into()],
+            hits: vec![],
+            mapping: vec![],
+            absent: vec![],
+            candidates: 3,
+            ms: Default::default(),
+            config: None,
+            rerank: None,
+            groups: Some(vec![agent_index::query::Group {
+                corpus: "code".into(),
+                hits: vec![
+                    Hit {
+                        rank: 1,
+                        id: "notes:shots/approve.png".into(),
+                        corpus: "code".into(),
+                        kind: "file".into(),
+                        file_kind: "asset".into(),
+                        project: "notes".into(),
+                        path: "/tmp/approve.png".into(),
+                        rerank: Some(0.90),
+                        ..Default::default()
+                    },
+                    Hit {
+                        rank: 2,
+                        id: "notes:bench.log".into(),
+                        corpus: "code".into(),
+                        kind: "file".into(),
+                        file_kind: "data".into(),
+                        project: "notes".into(),
+                        path: "/tmp/bench.log".into(),
+                        rerank: Some(0.80),
+                        ..Default::default()
+                    },
+                    Hit {
+                        rank: 3,
+                        id: "dep:src/rules.ts".into(),
+                        corpus: "code".into(),
+                        kind: "file".into(),
+                        file_kind: "source".into(),
+                        project: "dep".into(),
+                        path: "/tmp/dep/src/rules.ts".into(),
+                        snippet: "export function approve() {}".into(),
+                        snippet_start: 1,
+                        snippet_end: 1,
+                        secondary: true,
+                        rerank: Some(0.70),
+                        ..Default::default()
+                    },
+                ],
+                candidates: 3,
+                budget: 500,
+                note: None,
+            }]),
+            lexical: None,
+            cross: None,
+            embedder: None,
+        };
+        let args = BriefArgs {
+            budget: 1200,
+            project: String::new(),
+            under: String::new(),
+            origin: String::new(),
+            no_lsp: true,
+            direct: false,
+            no_git: true,
+            cold: true,
+            config: String::new(),
+            json: false,
+            args: vec!["approval".into()],
+        };
+        let pkt = compile_brief(
+            &res,
+            "approval",
+            1200,
+            Path::new("/tmp"),
+            &args,
+            Instant::now(),
+        );
+        assert_eq!(pkt.code_anchors.len(), 1, "{:#?}", pkt.code_anchors);
+        assert_eq!(pkt.code_anchors[0].project, "dep");
+        assert!(pkt.code_anchors[0].secondary);
+        let rendered = render_brief(&pkt);
+        assert!(rendered.contains("secondary"), "{rendered}");
+        assert!(!rendered.contains("approve.png"), "{rendered}");
+        assert!(!rendered.contains("bench.log"), "{rendered}");
+    }
+
+    #[test]
     fn anchor_root_flag_adds_root_only_when_outside_cwd() {
         let dir = tempfile::tempdir().unwrap();
         let other = dir.path().join("other");
@@ -1569,6 +1737,7 @@ mod tests {
                 refs_count: 4,
                 excerpt: "A flat search reranks its top this many as one pool.".into(),
                 source: "lsp-ident".into(),
+                secondary: false,
                 rerank: None,
             }],
             decisions_docs: vec![DocAnchor {
@@ -1579,6 +1748,7 @@ mod tests {
                 line: 12,
                 heading: "depth".into(),
                 excerpt: "Measured at flat_depth 20.".into(),
+                secondary: false,
                 rerank: Some(0.82),
             }],
             work_items: vec![WorkAnchor {
