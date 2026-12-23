@@ -189,10 +189,11 @@ whose session runs that CLI, if any.
 Every session's report is recorded (agent sessions shows how each ended).
 An agent's session also gets the agent's report, as agent status reads it,
 and only there does hook print any of these: held messages for Claude's Stop,
-confined dream decisions for PreToolUse, and, after a Bash text search (rg,
-grep -r, git grep, fd, find -name), a few lines of what the index ranks for
-the same words when it adds something (a probe: [probe] in the index
-configuration; agent index usage and agent index gaps read what probes log).
+confined dream decisions for PreToolUse, and, after a Bash or Grep text
+search (rg, grep -r, git grep, fd, find -name, Grep), a few lines of what
+the index ranks for the same words when it adds something (a probe: [probe]
+in the index configuration; agent index usage and agent index gaps read what
+probes log).
 A session no agent owns, such as one a person started, sees output from it
 only when a subagent starts: the practice rules that name the subagent's type
 in "subagents", for the types Claude Code starts without CLAUDE.md.

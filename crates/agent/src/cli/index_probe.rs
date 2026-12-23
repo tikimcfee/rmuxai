@@ -52,6 +52,7 @@ struct ToolInput {
     // Grep
     pattern: String,
     path: String,
+    offset: usize,
 }
 
 #[derive(Deserialize, Default)]
@@ -65,6 +66,12 @@ struct ToolResponse {
     mode: String,
     filenames: Vec<String>,
     content: String,
+    #[serde(rename = "numFiles")]
+    num_files: usize,
+    #[serde(rename = "numLines")]
+    num_lines: usize,
+    #[serde(rename = "numMatches")]
+    num_matches: usize,
     #[serde(rename = "appliedOffset")]
     applied_offset: usize,
 }
@@ -151,10 +158,15 @@ fn run(
             } else {
                 probe::seen_grep(
                     &d,
-                    &p.tool_response.mode,
-                    &p.tool_response.filenames,
-                    &p.tool_response.content,
-                    p.tool_response.applied_offset,
+                    probe::GrepResponse {
+                        mode: &p.tool_response.mode,
+                        filenames: &p.tool_response.filenames,
+                        content: &p.tool_response.content,
+                        offset: p.tool_response.applied_offset.max(p.tool_input.offset),
+                        has_counts: p.tool_response.num_files > 0
+                            || p.tool_response.num_lines > 0
+                            || p.tool_response.num_matches > 0,
+                    },
                     MAX_FOUND,
                 )
             };
@@ -215,9 +227,12 @@ fn run(
         ..Default::default()
     };
     let ask_cwd = d.roots.first().unwrap_or(&d.cwd);
-    let rust_symbol = probe::in_cargo_workspace(Path::new(ask_cwd))
-        .then(|| probe::rust_symbol(&query))
-        .flatten();
+    let same_cargo_ws = d.tool != "fd"
+        && d.tool != "find"
+        && probe::cargo_workspace_root(Path::new(&d.cwd)).is_some_and(|root| {
+            probe::cargo_workspace_root(Path::new(ask_cwd)).as_ref() == Some(&root)
+        });
+    let rust_symbol = same_cargo_ws.then(|| probe::rust_symbol(&query)).flatten();
     let mut ask = Ask {
         cfg,
         socket,

@@ -330,6 +330,38 @@ fn seen_reads_output() {
         Seen::Unreadable,
         "xargs pipe output is not this search's"
     );
+    // Batched multi-search commands stay unreadable so the second search's
+    // hits aren't attributed to the first search.
+    for cmd in [
+        "rg -n foo_bar src/; rg -n baz_qux docs/",
+        "rg -n foo_bar src/ || rg -n baz_qux docs/",
+        "rg -n foo_bar src/ && grep -rn baz_qux docs/",
+        "rg -n foo_bar src/; git -C docs grep baz_qux",
+    ] {
+        assert_eq!(
+            seen(&disc(cmd), "docs/x.md:1:baz_qux\n", 10),
+            Seen::Unreadable,
+            "second search's output must not leak into first: {cmd}"
+        );
+    }
+    // Grouped or substituted pipeline stages drop trailing redirections/pipes,
+    // so neither passthrough (`direct`) nor line_preserving_pipe trusts them.
+    for cmd in [
+        "rg -n foo_bar | (head -20) > out.txt",
+        "rg -n foo_bar | (cut -c1-80) > out.txt; ls",
+        "rg -n foo_bar | head -n $(cat n) > out.txt",
+        "rg -n foo_bar | grep -v $(cat pat) | wc -l",
+    ] {
+        let d = disc(cmd);
+        assert!(!d.direct, "{cmd} must not be direct");
+        assert!(!d.readable_files, "{cmd} must not be readable_files");
+        assert_eq!(seen(&d, "", 10), Seen::Unreadable, "{cmd} empty");
+        assert_eq!(
+            seen(&d, "src/a.rs:1:foo_bar\n", 10),
+            Seen::Unreadable,
+            "{cmd} non-empty"
+        );
+    }
     // A relative `cd` that leads nowhere was already applied (the payload's
     // directory is after it): the search runs where the payload says.
     let in_src = format!("{cwd}/src");
@@ -437,6 +469,9 @@ fn same(p: &str) -> String {
 fn grep_tool_discovery_and_seen() {
     let (t, cwd) = tree();
     let root = std::fs::canonicalize(t.path()).unwrap();
+    // Place a same-named file at the repo root too so path-relative resolution
+    // under `src` proves it prefers `d.roots[0]` over `d.cwd`.
+    std::fs::write(root.join("b.rs"), "root copy").unwrap();
     let abs = |p: &str| root.join(p).to_string_lossy().into_owned();
 
     // Skips empty words, single files, and missing paths.
@@ -448,14 +483,17 @@ fn grep_tool_discovery_and_seen() {
     assert_eq!(d.tool, "Grep");
     assert_eq!(d.roots, vec![abs("src")]);
 
-    // files_with_matches resolves both cwd-relative and path-relative names.
+    // files_with_matches resolves path-relative names against root before cwd,
+    // while still resolving cwd-relative names via fallback.
+    let fnames = vec!["src/a.rs".to_string(), "b.rs".to_string()];
     assert_eq!(
         seen_grep(
             &d,
-            "files_with_matches",
-            &["src/a.rs".into(), "b.rs".into()],
-            "",
-            0,
+            GrepResponse {
+                mode: "files_with_matches",
+                filenames: &fnames,
+                ..Default::default()
+            },
             10,
         ),
         Seen::Files(vec![abs("src/a.rs"), abs("src/b.rs")])
@@ -464,35 +502,93 @@ fn grep_tool_discovery_and_seen() {
     assert_eq!(
         seen_grep(
             &d,
-            "content",
-            &[],
-            "src/a.rs:4:let foo_bar = 1;\nsrc/b.rs:9:foo_bar()\n",
-            0,
+            GrepResponse {
+                mode: "content",
+                content: "src/a.rs:4:let foo_bar = 1;\nb.rs:9:foo_bar()\n",
+                ..Default::default()
+            },
             10,
         ),
         Seen::Files(vec![abs("src/a.rs"), abs("src/b.rs")])
     );
     // count mode parses path:count lines.
     assert_eq!(
-        seen_grep(&d, "count", &[], "src/a.rs:3\nsrc/b.rs:1\n", 0, 10),
+        seen_grep(
+            &d,
+            GrepResponse {
+                mode: "count",
+                content: "src/a.rs:3\nsrc/b.rs:1\n",
+                ..Default::default()
+            },
+            10,
+        ),
         Seen::Files(vec![abs("src/a.rs"), abs("src/b.rs")])
     );
-    // Empty responses in known modes -> Empty (unless offset > 0).
+    // Empty responses in known modes -> Empty (unless offset > 0 or counts > 0).
     assert_eq!(
-        seen_grep(&d, "files_with_matches", &[], "", 0, 10),
+        seen_grep(
+            &d,
+            GrepResponse {
+                mode: "files_with_matches",
+                ..Default::default()
+            },
+            10,
+        ),
         Seen::Empty
     );
     assert_eq!(
-        seen_grep(&d, "content", &[], "No files found\n", 0, 10),
+        seen_grep(
+            &d,
+            GrepResponse {
+                mode: "content",
+                content: "No files found\n",
+                ..Default::default()
+            },
+            10,
+        ),
         Seen::Empty
     );
     assert_eq!(
-        seen_grep(&d, "content", &[], "", 20, 10),
+        seen_grep(
+            &d,
+            GrepResponse {
+                mode: "",
+                content: "No files found\n",
+                ..Default::default()
+            },
+            10,
+        ),
+        Seen::Unreadable,
+        "unknown mode sentinel is unreadable"
+    );
+    assert_eq!(
+        seen_grep(
+            &d,
+            GrepResponse {
+                mode: "content",
+                offset: 20,
+                ..Default::default()
+            },
+            10,
+        ),
         Seen::Unreadable,
         "offset past end is not empty"
     );
     assert_eq!(
-        seen_grep(&d, "", &[], "", 0, 10),
+        seen_grep(
+            &d,
+            GrepResponse {
+                mode: "files_with_matches",
+                has_counts: true,
+                ..Default::default()
+            },
+            10,
+        ),
+        Seen::Unreadable,
+        "non-zero counts with empty body is unreadable"
+    );
+    assert_eq!(
+        seen_grep(&d, GrepResponse::default(), 10),
         Seen::Unreadable,
         "unknown mode is unreadable"
     );
@@ -510,6 +606,10 @@ fn rust_symbol_and_cargo_workspace_detection() {
     assert_eq!(rust_symbol("held messages"), None);
     assert_eq!(rust_symbol("123abc"), None);
     assert_eq!(rust_symbol("struct"), None);
+    assert_eq!(rust_symbol("unsafe"), None);
+    assert_eq!(rust_symbol("match"), None);
+    assert_eq!(rust_symbol("Self"), None);
+    assert_eq!(rust_symbol("___"), None);
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -517,8 +617,13 @@ fn rust_symbol_and_cargo_workspace_detection() {
     std::fs::create_dir_all(rust_repo.join(".git")).unwrap();
     std::fs::create_dir_all(rust_repo.join("crates/a/src")).unwrap();
     std::fs::write(rust_repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+    std::fs::write(rust_repo.join("crates/a/Cargo.toml"), "[package]\n").unwrap();
+    assert_eq!(
+        cargo_workspace_root(&rust_repo.join("crates/a/src")),
+        Some(rust_repo.clone())
+    );
+    assert_eq!(cargo_workspace_root(&rust_repo), Some(rust_repo.clone()));
     assert!(in_cargo_workspace(&rust_repo.join("crates/a/src")));
-    assert!(in_cargo_workspace(&rust_repo));
 
     // A non-Rust git repo stops at its own `.git` even if an ancestor has Cargo.toml.
     let nested_js = rust_repo.join("sub_js");

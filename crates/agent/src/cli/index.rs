@@ -1000,7 +1000,7 @@ related: when, which agent from AGENT_NAME, the command, query and flags,
 the top five paths, the time taken and the configuration's fingerprint),
 and counts the calls by agent and command and by day, with each
 command's median and 90th percentile time. Probes (the hook's check of a
-Claude agent's own rg, grep -r, git grep, fd or find -name beside the
+Claude agent's own rg, grep -r, git grep, fd, find -name or Grep beside the
 index's answer for the same words; [probe] in the configuration) are
 tallied too: how often the answer held a file the search named, how
 often it held none (agent index gaps lists those), and hints shown. The log is
@@ -1268,7 +1268,7 @@ pub const GAPS: Doc = Doc {
     use_line: "gaps",
     short: "List the text searches that found files the index's answer missed",
     long: r#"Gaps lists the probes where an agent's own text search (rg, grep -r, git
-grep, fd, find -name) named files and the index's answer for the same
+grep, fd, find -name, Grep) named files and the index's answer for the same
 words held none of them: what text search finds that the index doesn't,
 the list to tune the index against. A probe is logged by the hook on a
 Claude agent's search (agent hook; [probe] in the index configuration):

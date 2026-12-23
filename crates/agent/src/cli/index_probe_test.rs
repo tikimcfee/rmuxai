@@ -381,4 +381,32 @@ fn probes_native_grep_and_filtered_bash_with_code_hint() {
     let pr = e.last().probe.unwrap();
     assert!(pr.hinted && pr.answered);
     assert_eq!((pr.seen.as_str(), pr.found, pr.overlap), ("files", 1, 1));
+
+    // 5. `fd` filename searches and cross-repo searches do not route to bare
+    // `agent code inspect`, and Grep input `offset` guards empty output.
+    std::fs::remove_file(&e.socket).unwrap();
+    let srv = e.serve(answer(vec![hit(&e.file("src/c.rs"), 0.8)], 0.8));
+    let p = payload(&e.repo(), "fd foo_file", "");
+    let o = e.run(&cfg, &p).unwrap();
+    srv.join().unwrap();
+    let out: serde_json::Value = serde_json::from_slice(&o.output.unwrap()).unwrap();
+    let text = out["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(!text.contains("agent code inspect"), "{text}");
+    assert!(text.contains("agent index brief \"foo_file\""), "{text}");
+
+    let mut offset_payload: serde_json::Value = serde_json::from_slice(&grep_payload(
+        &e.repo(),
+        "offset_probe",
+        None,
+        serde_json::json!({"mode": "files_with_matches", "filenames": [], "numFiles": 0}),
+    ))
+    .unwrap();
+    offset_payload["tool_input"]["offset"] = serde_json::json!(10);
+    let o = e
+        .run(&cfg, &serde_json::to_vec(&offset_payload).unwrap())
+        .unwrap();
+    assert!(o.output.is_none());
+    assert_eq!(e.last().probe.unwrap().quiet, "unreadable output");
 }

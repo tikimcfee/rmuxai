@@ -3,7 +3,7 @@ related: when, which agent from AGENT_NAME, the command, query and flags,
 the top five paths, the time taken and the configuration's fingerprint),
 and counts the calls by agent and command and by day, with each
 command's median and 90th percentile time. Probes (the hook's check of a
-Claude agent's own rg, grep -r, git grep, fd or find -name beside the
+Claude agent's own rg, grep -r, git grep, fd, find -name or Grep beside the
 index's answer for the same words; [probe] in the configuration) are
 tallied too: how often the answer held a file the search named, how
 often it held none (agent index gaps lists those), and hints shown. The log is

@@ -221,7 +221,7 @@ impl Default for Log {
 }
 
 /// `[probe]`: on a Claude agent's text search (rg, grep -r, git grep, fd,
-/// find -name), the hook asks the index the same words, logs both sides
+/// find -name, or Grep), the hook asks the index the same words, logs both sides
 /// (`agent index usage`, `agent index gaps`), and, with `hint`, tells the
 /// agent in a few lines what the index ranks that the search didn't list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

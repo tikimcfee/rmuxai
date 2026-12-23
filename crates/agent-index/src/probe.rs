@@ -36,9 +36,11 @@ pub struct Discovery {
     pub direct: bool,
     /// Whether non-empty stdout can still be scanned for matched file paths
     /// (e.g. piped through line filters like `cut`/`grep -v`/`sort`, or
-    /// batched alongside another command). False when stdout was redirected
-    /// away, piped to an arbitrary command (`wc`, `xargs`), or an option
-    /// dropped/inverted file names (`-q`, `-h`, `-c`, `-L`, `--json`, `-0`).
+    /// batched alongside non-search commands). False when stdout was
+    /// redirected away, piped to an arbitrary command (`wc`, `xargs`),
+    /// batched with another search command, or an option dropped/inverted
+    /// file names (`-q`, `-h`, `-c`, grep/git-grep `-L`, `--files-without-match`,
+    /// `--json`, `-0`).
     pub readable_files: bool,
     /// Whether bare file paths (lines without `:`) in stdout belong to this
     /// search. True when no other printing command shares stdout; false in
@@ -98,7 +100,7 @@ pub fn discovery(cmd: &str, cwd: &str) -> Option<Discovery> {
             }
             continue;
         }
-        let mut c = match tool {
+        let (mut c, bare_only) = match tool {
             "rg" => grep_like(Tool::Rg, &argv[1..], &dir)?,
             "grep" | "egrep" | "fgrep" => grep_like(Tool::Grep, &argv[1..], &dir)?,
             "git" => {
@@ -123,8 +125,8 @@ pub fn discovery(cmd: &str, cwd: &str) -> Option<Discovery> {
                 dir = at;
                 grep_like(Tool::GitGrep, &rest[1..], &dir)?
             }
-            "fd" | "fdfind" => fd(&argv[1..])?,
-            "find" => find(&argv[1..])?,
+            "fd" | "fdfind" => (fd(&argv[1..])?, true),
+            "find" => (find(&argv[1..])?, true),
             _ => continue,
         };
         // Only the first command that runs a search is read.
@@ -147,12 +149,15 @@ pub fn discovery(cmd: &str, cwd: &str) -> Option<Discovery> {
                 w.first().is_none_or(|h| QUIET.contains(&h.as_str()))
             }
         });
+        let other_search = segs
+            .iter()
+            .enumerate()
+            .any(|(k, s)| !(i..=end).contains(&k) && is_path_search_segment(s));
         let flags_ok = c.direct;
-        let bare_only = c.bare_paths;
         let pipe = &segs[i + 1..=end];
         c.direct = flags_ok && alone && !seg.redirected && passthrough(pipe);
         let pipe_ok = flags_ok && !seg.redirected && line_preserving_pipe(pipe);
-        c.readable_files = pipe_ok && (alone || !bare_only);
+        c.readable_files = pipe_ok && (alone || (!bare_only && !other_search));
         c.bare_paths = c.readable_files && alone;
         let canon = |p: PathBuf| {
             std::fs::canonicalize(&p)
@@ -221,7 +226,8 @@ fn command_words(words: &[String]) -> &[String] {
 }
 
 /// Whether the commands a search's output is piped through leave its lines
-/// as they are: head, tail (not `+N`), cat or less, none redirected.
+/// as they are: head, tail (not `+N`), cat or less, none redirected,
+/// grouped in a subshell, or cut by a command substitution.
 fn passthrough(pipe: &[Segment]) -> bool {
     pipe.iter().all(|seg| {
         // `tail -n +N` starts late: it can be empty when there were matches.
@@ -230,19 +236,51 @@ fn passthrough(pipe: &[Segment]) -> bool {
             .first()
             .is_some_and(|w| matches!(w.as_str(), "head" | "tail" | "cat" | "less"))
             && !seg.words.iter().any(|w| w.starts_with('+'));
-        ok && !seg.redirected
+        ok && !seg.redirected && !seg.grouped && !seg.cut
     })
 }
 
 /// Whether the pipeline stages preserve or filter lines without redirecting
-/// stdout away or running arbitrary commands (`wc`, `xargs`, ...).
+/// stdout away, entering a subshell/substitution whose trailing redirection
+/// or pipe is unseen, or running arbitrary commands (`wc`, `xargs`, ...).
 fn line_preserving_pipe(pipe: &[Segment]) -> bool {
     pipe.iter().all(|seg| {
         let cmd = command_words(&seg.words)
             .first()
             .map(|h| h.rsplit('/').next().unwrap_or(h));
-        cmd.is_some_and(|w| LINE_FILTERS.contains(&w)) && !seg.redirected
+        cmd.is_some_and(|w| LINE_FILTERS.contains(&w))
+            && !seg.redirected
+            && !seg.grouped
+            && !seg.cut
     })
+}
+
+/// Whether a segment runs a `path:`-emitting search command (`rg`, `grep`,
+/// `egrep`, `fgrep`, or `git [... -C dir] grep`) whose stdout would mix with
+/// an earlier search in the same Bash call.
+fn is_path_search_segment(seg: &Segment) -> bool {
+    if seg.captured || seg.piped_in {
+        return false;
+    }
+    let argv = command_words(&seg.words);
+    let Some(head) = argv.first() else {
+        return false;
+    };
+    let tool = head.rsplit('/').next().unwrap_or(head);
+    match tool {
+        "rg" | "grep" | "egrep" | "fgrep" => true,
+        "git" => {
+            let mut rest = &argv[1..];
+            while rest.first().map(String::as_str) == Some("-C") {
+                if rest.len() < 2 {
+                    return false;
+                }
+                rest = &rest[2..];
+            }
+            rest.first().map(String::as_str) == Some("grep")
+        }
+        _ => false,
+    }
 }
 
 /// The words an index search is asked for a pattern: a regex's literal runs
@@ -409,27 +447,36 @@ pub fn seen(d: &Discovery, stdout: &str, max: usize) -> Seen {
     }
 }
 
+/// Structured fields from Claude's `Grep` `PostToolUse` response (plus the
+/// request's `offset`, in case the response omits `appliedOffset`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GrepResponse<'a> {
+    pub mode: &'a str,
+    pub filenames: &'a [String],
+    pub content: &'a str,
+    pub offset: usize,
+    pub has_counts: bool,
+}
+
 /// What a native `Grep` tool call found from its structured `tool_response`:
 /// `filenames` when populated, else lines parsed from `content`, else `Empty`
-/// when a known mode returned nothing with no offset applied.
-pub fn seen_grep(
-    d: &Discovery,
-    mode: &str,
-    filenames: &[String],
-    content: &str,
-    applied_offset: usize,
-    max: usize,
-) -> Seen {
-    let mut dirs: Vec<&str> = vec![d.cwd.as_str()];
-    if let Some(root) = d.roots.first()
-        && root != &d.cwd
-    {
+/// when a known mode returned nothing with no offset or non-zero counts.
+/// Relative paths try `d.roots[0]` before `d.cwd` so path-relative results
+/// (`Grep(path="crates/foo")` returning `"Cargo.toml"`) resolve inside the
+/// searched directory rather than matching a same-named file in `cwd`.
+pub fn seen_grep(d: &Discovery, resp: GrepResponse<'_>, max: usize) -> Seen {
+    let mut dirs: Vec<&str> = Vec::with_capacity(2);
+    if let Some(root) = d.roots.first() {
         dirs.push(root.as_str());
     }
-    if !filenames.is_empty() {
+    if dirs.first().copied() != Some(d.cwd.as_str()) {
+        dirs.push(d.cwd.as_str());
+    }
+    let known_mode = matches!(resp.mode, "files_with_matches" | "content" | "count");
+    if !resp.filenames.is_empty() {
         let mut uniq = BTreeSet::new();
         let mut out = Vec::new();
-        for name in filenames {
+        for name in resp.filenames {
             if out.len() >= max {
                 break;
             }
@@ -445,25 +492,25 @@ pub fn seen_grep(
             Seen::Files(out)
         };
     }
-    let trimmed = content.trim();
+    let trimmed = resp.content.trim();
     if !trimmed.is_empty() {
         if trimmed.eq_ignore_ascii_case("no files found")
             || trimmed.eq_ignore_ascii_case("no matches found")
         {
-            return if applied_offset == 0 {
+            return if known_mode && resp.offset == 0 && !resp.has_counts {
                 Seen::Empty
             } else {
                 Seen::Unreadable
             };
         }
-        let out = seen_lines(content, &dirs, max, true);
+        let out = seen_lines(resp.content, &dirs, max, true);
         return if out.is_empty() {
             Seen::Unreadable
         } else {
             Seen::Files(out)
         };
     }
-    if applied_offset == 0 && matches!(mode, "files_with_matches" | "content" | "count") {
+    if known_mode && resp.offset == 0 && !resp.has_counts {
         Seen::Empty
     } else {
         Seen::Unreadable
@@ -671,21 +718,35 @@ pub fn compare(r: &SearchResult, found: &[String], depth: usize) -> Compared {
     c
 }
 
-/// Whether `dir` sits inside a Cargo project/workspace (a `Cargo.toml` in
-/// `dir` or an ancestor, stopping after the enclosing git checkout root).
-pub fn in_cargo_workspace(dir: &Path) -> bool {
+/// The enclosing Cargo workspace/package root for `dir` (the outermost
+/// directory up to the enclosing git checkout root that holds a `Cargo.toml`),
+/// or `None` when `dir` is not inside a Cargo project.
+pub fn cargo_workspace_root(dir: &Path) -> Option<PathBuf> {
+    let mut found = None;
     let mut at = Some(dir);
     while let Some(d) = at {
         if d.join("Cargo.toml").is_file() {
-            return true;
+            found = Some(d.to_path_buf());
         }
         if d.join(".git").exists() {
-            return false;
+            break;
         }
         at = d.parent();
     }
-    false
+    found
 }
+
+/// Whether `dir` sits inside a Cargo project/workspace.
+pub fn in_cargo_workspace(dir: &Path) -> bool {
+    cargo_workspace_root(dir).is_some()
+}
+
+/// Additional Rust reserved/contextual keywords not in `KEYWORDS` that are
+/// never useful targets for `agent code inspect`.
+const RUST_ONLY_KEYWORDS: &[&str] = &[
+    "Self", "as", "await", "box", "break", "continue", "dyn", "else", "extern", "false", "for",
+    "if", "in", "loop", "match", "move", "ref", "true", "try", "unsafe", "while", "yield",
+];
 
 /// A single Rust identifier (`apply_rerank`, `ProbeStats`) or `Type::member`
 /// path (`Fingerprint::key`) suitable for `agent code inspect`.
@@ -699,7 +760,9 @@ pub fn rust_symbol(query: &str) -> Option<&str> {
         cs.next()
             .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
             && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && s.chars().any(|c| c.is_ascii_alphabetic())
             && !KEYWORDS.contains(&s)
+            && !RUST_ONLY_KEYWORDS.contains(&s)
     };
     match q.split_once("::") {
         None => is_ident(q).then_some(q),
@@ -1138,9 +1201,11 @@ enum Tool {
 }
 
 /// rg, grep and git grep: options, a pattern (the first operand, or -e's),
-/// then paths. Short options are walked left to right: one that takes a
-/// value takes the rest of its word, else the next word.
-fn grep_like(tool: Tool, args: &[String], dir: &Path) -> Option<Discovery> {
+/// then paths. Returns `(discovery, bare_only)` where `bare_only` is true
+/// when `-l` / `--files-with-matches` / `--name-only` was given. Short
+/// options are walked left to right: one that takes a value takes the rest
+/// of its word, else the next word.
+fn grep_like(tool: Tool, args: &[String], dir: &Path) -> Option<(Discovery, bool)> {
     // Short options that take a value.
     let short_valued: &str = match tool {
         Tool::Rg => "ABCMEefgjmrTtd",
@@ -1327,15 +1392,18 @@ fn grep_like(tool: Tool, args: &[String], dir: &Path) -> Option<Discovery> {
         Tool::Grep => "grep",
         Tool::GitGrep => "git-grep",
     };
-    Some(Discovery {
-        tool: name.into(),
-        pattern,
-        cwd: String::new(),
-        roots: paths,
-        direct,
-        readable_files: direct,
-        bare_paths: bare_only,
-    })
+    Some((
+        Discovery {
+            tool: name.into(),
+            pattern,
+            cwd: String::new(),
+            roots: paths,
+            direct,
+            readable_files: direct,
+            bare_paths: direct,
+        },
+        bare_only,
+    ))
 }
 
 /// Whether a file-name pattern is an extension alone (`*.toml`, `.rs`):
@@ -1405,7 +1473,7 @@ fn fd(args: &[String]) -> Option<Discovery> {
         roots,
         direct,
         readable_files: direct,
-        bare_paths: true,
+        bare_paths: direct,
     })
 }
 
@@ -1451,7 +1519,7 @@ fn find(args: &[String]) -> Option<Discovery> {
         roots,
         direct,
         readable_files: direct,
-        bare_paths: true,
+        bare_paths: direct,
     })
 }
 

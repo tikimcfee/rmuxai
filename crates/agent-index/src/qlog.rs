@@ -67,7 +67,7 @@ pub struct Entry {
 /// answer for the same words. `query` holds the words asked.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct Probe {
-    /// rg, grep, git-grep, fd or find.
+    /// rg, grep, git-grep, fd, find or Grep.
     pub tool: String,
     /// The pattern as the agent gave it.
     pub pattern: String,

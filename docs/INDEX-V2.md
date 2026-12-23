@@ -374,9 +374,7 @@ written to the hook's error log, and changes nothing else.
 the command line: the first command that runs `rg`, `git grep` (also
 `git -C DIR grep`), `grep` with `-r`/`-R`/`-d recurse`, `fd`, or
 `find` with `-name`/`-iname` (or a `-path` that isn't negated or pruned),
-on its own or at the head of a pipe. For Claude's native `Grep` tool,
-`agent_index::probe::grep_discovery` reads `pattern` and optional directory
-`path` (skipping single-file or missing paths, matching `rg`). Not a filter
+on its own or at the head of a pipe. Not a filter
 fed by a pipe (`ps | grep x`, `cmd |& rg x`, a pipe continued on the next
 line), a capture (`$(...)`, backticks, `<(...)`), a subshell (`(rg x) > f`),
 a search whose words run on past a `$(`, a background call or a heredoc's
@@ -389,7 +387,10 @@ payload's directory may be after the command; `cd ..` can't be told
 apart and is applied), and a subshell's stays in it. A search of stdin
 (`< f`, `<<<`, a heredoc) gives no probe. Short options
 are read left to right, one that takes a value taking the rest of its
-word or the next. The pattern becomes words: a regex's literal runs,
+word or the next. For Claude's native `Grep` tool,
+`agent_index::probe::grep_discovery` reads `pattern` and optional directory
+`path` (skipping single-file or missing paths, matching `rg`). The pattern
+becomes words: a regex's literal runs,
 alternations split, character classes, counts and escapes dropped, code
 keywords (`fn`, `pub`, `struct`, ...) and anything under three characters
 dropped, at most eight words. A pattern the scrub would redact (a key or
@@ -399,16 +400,18 @@ token shape) is never probed or logged.
 in its stdout or `Grep` `filenames`/`content`, `path:line:`, `path:` or a
 bare path, kept when they exist, canonical; at most 2,000 lines and four
 `:` prefixes a line are read), `empty` (its own unmodified output was empty,
-or a known `Grep` mode returned nothing with no offset), or `unreadable`.
-For Bash, non-empty stdout is still scanned when piped through line filters
-(`head`, `tail`, `cat`, `less`, `grep`, `rg`, `cut`, `sort`, `uniq`, `sed`,
-`awk`, `tr`, `tee`) or batched alongside other commands (requiring a `path:`
-prefix when batched so another command's bare filenames aren't taken for
-hits); empty stdout counts as `empty` only when unmodified (`direct`).
-Redirected stdout (`> f`, `&> f`, `>&2`), non-line pipes (`wc`, `xargs`),
-options that drop or invert file names (`-c`, `-o`, `-q`, `-h`, rg's `-I`,
-`-L`, `--json`, `-0`), interrupted calls, and text naming no file stay
-`unreadable` and are logged without asking the index.
+or a known `Grep` mode returned nothing with no offset or counts), or
+`unreadable`. For Bash, non-empty stdout is still scanned when piped
+through line filters (`head`, `tail`, `cat`, `less`, `grep`, `rg`, `cut`,
+`sort`, `uniq`, `sed`, `awk`, `tr`, `tee`) or batched alongside non-search
+commands (requiring a `path:` prefix when batched so another command's bare
+filenames aren't taken for hits); empty stdout counts as `empty` only when
+unmodified (`direct`). Redirected stdout (`> f`, `&> f`, `>&2`), grouped or
+substituted pipeline stages, batched multi-search commands, non-line pipes
+(`wc`, `xargs`), options that drop or invert file names (`-c`, `-o`, `-q`,
+`-h`, rg's `-I`, grep/git-grep's `-L`, `--files-without-match`, `--json`,
+`-0`), interrupted calls, and text naming no file stay `unreadable` and are
+logged without asking the index.
 
 **Work trees.** The index holds main checkouts. A search of a linked
 work tree (what it searched: its path operands, else its directory; the
