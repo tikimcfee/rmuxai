@@ -742,12 +742,96 @@ fn collect_socket_watch_plan(
     }
 }
 
+/// Wake-pipe readiness observed in a single kernel wait iteration.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PollWakeInput {
+    None,
+    Signaled,
+    Eof,
+}
+
+/// Filesystem-event outcome observed in a single kernel wait iteration.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PollFsInput {
+    None,
+    Relevant,
+    /// Events matched no watched socket/file name, so the watcher checked watch
+    /// liveness and re-armed. If any stale watch was pruned or any new watch was
+    /// added, the caller must re-check the socket before sleeping again so an
+    /// event racing the watch transition is never lost.
+    #[cfg(any(target_os = "linux", test))]
+    Irrelevant {
+        watch_set_changed: bool,
+    },
+}
+
+/// Pure wait-loop decision for [`SocketWatcher::wait`] on both Linux and macOS.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WaitStep {
+    Return(WatchEvent),
+    Continue,
+}
+
+#[cfg(unix)]
+fn decide_wait_step(
+    poll_interrupted: bool,
+    poll_fatal: bool,
+    wake: PollWakeInput,
+    fs: PollFsInput,
+) -> WaitStep {
+    if poll_fatal {
+        return WaitStep::Return(WatchEvent::Closed);
+    }
+    if poll_interrupted {
+        return WaitStep::Continue;
+    }
+    match wake {
+        PollWakeInput::Eof => return WaitStep::Return(WatchEvent::Closed),
+        PollWakeInput::Signaled => return WaitStep::Return(WatchEvent::Woken),
+        PollWakeInput::None => {}
+    }
+    match fs {
+        PollFsInput::Relevant => WaitStep::Return(WatchEvent::Changed),
+        #[cfg(any(target_os = "linux", test))]
+        PollFsInput::Irrelevant {
+            watch_set_changed: true,
+        } => WaitStep::Return(WatchEvent::Changed),
+        #[cfg(any(target_os = "linux", test))]
+        PollFsInput::Irrelevant {
+            watch_set_changed: false,
+        } => WaitStep::Continue,
+        PollFsInput::None => WaitStep::Continue,
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DrainOutcome {
+    relevant: bool,
+    pruned_stale: bool,
+}
+
+#[cfg(all(target_os = "linux", test))]
+impl DrainOutcome {
+    fn any_change(self) -> bool {
+        self.relevant || self.pruned_stale
+    }
+}
+
 // ── SocketWatcher: Linux (`inotify` + `poll`) ────────────────────────────────
 
 #[cfg(target_os = "linux")]
 /// Kernel-event wait over one socket path's directory (plus an optional extra file): wakes on
 /// creation, replacement, `chmod` (the post-`listen` signal) or removal of that socket, on
 /// [`WatchWake::trigger`], or when every [`WatchWake`] is dropped. Zero timers.
+///
+/// Publishers racing a cold watcher must publish the socket atomically after `listen(2)`
+/// (bind a temp path and `rename(2)`, as [`crate::bind_atomic_unix_socket`] does) or
+/// `chmod(2)` after `listen(2)`: on Linux, plain `bind(2)` emits `IN_CREATE` before `listen(2)`,
+/// and `listen(2)` itself emits no filesystem event.
 pub struct SocketWatcher {
     inotify_fd: OwnedFd,
     wake_r: OwnedFd,
@@ -805,10 +889,15 @@ impl SocketWatcher {
     }
 
     pub fn arm(&mut self) {
-        self.arm_with_hook(|_| {});
+        let _ = self.arm_with_hook(|_| {});
     }
 
-    pub(crate) fn arm_with_hook(&mut self, mut after_plan: impl FnMut(usize)) {
+    fn arm_changed(&mut self) -> bool {
+        self.arm_with_hook(|_| {})
+    }
+
+    pub(crate) fn arm_with_hook(&mut self, mut after_plan: impl FnMut(usize)) -> bool {
+        let mut any_changed = false;
         for pass in 0..MAX_SOCKET_ARM_PASSES {
             let plan =
                 collect_socket_watch_plan(&self.socket_dir_target, self.extra_file.as_deref());
@@ -816,7 +905,9 @@ impl SocketWatcher {
             if !self.apply_watch_plan(plan) {
                 break;
             }
+            any_changed = true;
         }
+        any_changed
     }
 
     /// Reconciles active inotify watches against `plan`, removing obsolete
@@ -836,9 +927,9 @@ impl SocketWatcher {
         let mut changed = false;
 
         let old_watches = std::mem::take(&mut self.dir_watches);
-        for (path, dev_ino, wd) in old_watches {
-            if plan.dirs.iter().any(|(_, id)| *id == dev_ino) {
-                self.dir_watches.push((path, dev_ino, wd));
+        for (_path, dev_ino, wd) in old_watches {
+            if let Some((plan_path, _)) = plan.dirs.iter().find(|(_, id)| *id == dev_ino) {
+                self.dir_watches.push((plan_path.clone(), dev_ino, wd));
             } else {
                 inotify_rm_watch(self.inotify_fd.as_raw_fd(), wd);
                 changed = true;
@@ -897,28 +988,52 @@ impl SocketWatcher {
             // SAFETY: `fds` points to 2 valid `pollfd` entries.
             let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
             if rc < 0 {
-                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                    continue;
+                let interrupted = io::Error::last_os_error().kind() == io::ErrorKind::Interrupted;
+                match decide_wait_step(
+                    interrupted,
+                    !interrupted,
+                    PollWakeInput::None,
+                    PollFsInput::None,
+                ) {
+                    WaitStep::Return(ev) => return ev,
+                    WaitStep::Continue => continue,
                 }
-                return WatchEvent::Closed;
             }
-            if fds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+            let wake = if fds[1].revents
+                & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
+                != 0
             {
                 if drain_fd_eof(self.wake_r.as_raw_fd()) {
-                    return WatchEvent::Closed;
+                    PollWakeInput::Eof
+                } else {
+                    PollWakeInput::Signaled
                 }
-                return WatchEvent::Woken;
-            }
-            if fds[0].revents & (libc::POLLIN | libc::POLLERR) != 0 {
-                if self.drain_inotify() {
-                    return WatchEvent::Changed;
+            } else {
+                PollWakeInput::None
+            };
+            let fs = if wake == PollWakeInput::None
+                && fds[0].revents & (libc::POLLIN | libc::POLLERR) != 0
+            {
+                let outcome = self.drain_inotify();
+                if outcome.relevant {
+                    PollFsInput::Relevant
+                } else {
+                    let rearmed = self.arm_changed();
+                    PollFsInput::Irrelevant {
+                        watch_set_changed: outcome.pruned_stale || rearmed,
+                    }
                 }
-                self.arm();
+            } else {
+                PollFsInput::None
+            };
+            match decide_wait_step(false, false, wake, fs) {
+                WaitStep::Return(ev) => return ev,
+                WaitStep::Continue => {}
             }
         }
     }
 
-    fn drain_inotify(&mut self) -> bool {
+    fn drain_inotify(&mut self) -> DrainOutcome {
         let mut buf = [0u8; 4096];
         let socket_dir_wd = self
             .dir_watches
@@ -1002,12 +1117,14 @@ impl SocketWatcher {
                 offset = next_offset;
             }
         }
+        let mut pruned_stale = false;
         let prev_dirs = std::mem::take(&mut self.dir_watches);
         for (path, dev_ino, wd) in prev_dirs {
             if dir_dev_ino(&path) == Some(dev_ino) {
                 self.dir_watches.push((path, dev_ino, wd));
             } else {
                 inotify_rm_watch(self.inotify_fd.as_raw_fd(), wd);
+                pruned_stale = true;
             }
         }
         if let Some((ref path, dev_ino, wd)) = self.extra_file_watch
@@ -1015,14 +1132,26 @@ impl SocketWatcher {
         {
             inotify_rm_watch(self.inotify_fd.as_raw_fd(), wd);
             self.extra_file_watch = None;
+            pruned_stale = true;
         }
-        relevant
+        DrainOutcome {
+            relevant,
+            pruned_stale,
+        }
     }
 }
 
 // ── SocketWatcher: macOS / BSD (`kqueue` + `EVFILT_VNODE`) ───────────────────
 
 #[cfg(target_os = "macos")]
+/// Kernel-event wait over one socket path's directory (plus an optional extra file): wakes on
+/// creation, replacement, `chmod` (the post-`listen` signal) or removal of that socket, on
+/// [`WatchWake::trigger`], or when every [`WatchWake`] is dropped. Zero timers.
+///
+/// Publishers racing a cold watcher must publish the socket atomically after `listen(2)`
+/// (bind a temp path and `rename(2)`, as [`crate::bind_atomic_unix_socket`] does) or
+/// `chmod(2)` after `listen(2)`: plain `bind(2)` emits a directory change before `listen(2)`,
+/// and `listen(2)` itself emits no filesystem event.
 pub struct SocketWatcher {
     kq_fd: OwnedFd,
     wake_r: OwnedFd,
@@ -1132,10 +1261,16 @@ impl SocketWatcher {
                 )
             };
             if n < 0 {
-                if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                    continue;
+                let interrupted = io::Error::last_os_error().kind() == io::ErrorKind::Interrupted;
+                match decide_wait_step(
+                    interrupted,
+                    !interrupted,
+                    PollWakeInput::None,
+                    PollFsInput::None,
+                ) {
+                    WaitStep::Return(ev) => return ev,
+                    WaitStep::Continue => continue,
                 }
-                return WatchEvent::Closed;
             }
             let count = n as usize;
             let mut woke = false;
@@ -1157,14 +1292,21 @@ impl SocketWatcher {
                     }
                 }
             }
-            if closed {
-                return WatchEvent::Closed;
-            }
-            if woke {
-                return WatchEvent::Woken;
-            }
-            if changed {
-                return WatchEvent::Changed;
+            let wake = if closed {
+                PollWakeInput::Eof
+            } else if woke {
+                PollWakeInput::Signaled
+            } else {
+                PollWakeInput::None
+            };
+            let fs = if changed {
+                PollFsInput::Relevant
+            } else {
+                PollFsInput::None
+            };
+            match decide_wait_step(false, false, wake, fs) {
+                WaitStep::Return(ev) => return ev,
+                WaitStep::Continue => {}
             }
         }
     }
@@ -2099,10 +2241,10 @@ mod tests {
             let late_sock = missing_sub.join("bus.sock");
             let (mut w2, _wake2) = SocketWatcher::new(late_sock, None).unwrap();
             fs::create_dir(&missing_sub).unwrap();
-            w2.drain_inotify();
+            let _ = w2.drain_inotify();
             w2.arm();
             assert!(
-                !w2.drain_inotify(),
+                !w2.drain_inotify().any_change(),
                 "IN_IGNORED for removed ancestor watch must not trigger false Changed"
             );
         }
@@ -2111,6 +2253,144 @@ mod tests {
 
         fs::write(&sock, b"").unwrap();
         assert_eq!(watcher.wait(), WatchEvent::Changed);
+    }
+
+    /// Exhaustive check of `decide_wait_step` over every `(err, wake, fs)` combination:
+    /// EOF/fatal always returns `Closed`, explicit wake always returns `Woken` over FS
+    /// noise, and any relevant event or watch-set change returns `Changed` so a caller
+    /// never sleeps past a replaced directory or newly armed watch.
+    #[test]
+    fn socket_watcher_wait_step_always_returns_on_stop_wake_or_watch_transition() {
+        let wakes = [
+            PollWakeInput::None,
+            PollWakeInput::Signaled,
+            PollWakeInput::Eof,
+        ];
+        let fses = [
+            PollFsInput::None,
+            PollFsInput::Relevant,
+            PollFsInput::Irrelevant {
+                watch_set_changed: false,
+            },
+            PollFsInput::Irrelevant {
+                watch_set_changed: true,
+            },
+        ];
+
+        for interrupted in [false, true] {
+            for fatal in [false, true] {
+                for wake in wakes {
+                    for fs in fses {
+                        let step = decide_wait_step(interrupted, fatal, wake, fs);
+                        let expected = if fatal {
+                            WaitStep::Return(WatchEvent::Closed)
+                        } else if interrupted {
+                            WaitStep::Continue
+                        } else {
+                            match wake {
+                                PollWakeInput::Eof => WaitStep::Return(WatchEvent::Closed),
+                                PollWakeInput::Signaled => WaitStep::Return(WatchEvent::Woken),
+                                PollWakeInput::None => match fs {
+                                    PollFsInput::Relevant
+                                    | PollFsInput::Irrelevant {
+                                        watch_set_changed: true,
+                                    } => WaitStep::Return(WatchEvent::Changed),
+                                    PollFsInput::Irrelevant {
+                                        watch_set_changed: false,
+                                    }
+                                    | PollFsInput::None => WaitStep::Continue,
+                                },
+                            }
+                        };
+                        assert_eq!(
+                            step, expected,
+                            "mismatch for interrupted={interrupted} fatal={fatal} wake={wake:?} fs={fs:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Reproduces the lost-wakeup race where a watched symlinked socket directory is
+    /// atomically retargeted to a new directory (already containing the socket) while an
+    /// unrelated sibling event drains on the old inode. Neither directory emits an
+    /// `IN_MOVE_SELF` or `IN_CREATE` on the new watch; `SocketWatcher::wait` must return
+    /// `WatchEvent::Changed` immediately when stale-watch pruning / re-arming changes the
+    /// watch set rather than re-entering `poll()` forever.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn socket_watcher_wakes_when_watched_dir_target_changes_during_sibling_drain() {
+        use std::os::unix::fs::symlink;
+
+        let root = Scratch::new("dir-retarget-race");
+        let dir_a = root.0.join("dir-a");
+        let dir_b = root.0.join("dir-b");
+        let bus_link = root.0.join("bus");
+        let link_tmp = root.0.join("bus.tmp");
+        let sock = bus_link.join("data.sock");
+        fs::create_dir(&dir_a).unwrap();
+        fs::create_dir(&dir_b).unwrap();
+        symlink(&dir_a, &bus_link).unwrap();
+
+        let (mut watcher, wake) = SocketWatcher::new(sock.clone(), None).unwrap();
+        // Queue an irrelevant sibling event on `dir_a`'s watch descriptor.
+        fs::write(dir_a.join("unrelated.tmp"), b"noise").unwrap();
+        // Atomically retarget `bus` -> `dir_b` and publish `data.sock` inside `dir_b`.
+        // `dir_a`'s inode receives zero move/delete events, so `inotify_fd` holds ONLY
+        // the irrelevant sibling event for `unrelated.tmp`.
+        fs::write(dir_b.join("data.sock"), b"").unwrap();
+        symlink(&dir_b, &link_tmp).unwrap();
+        fs::rename(&link_tmp, &bus_link).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let ev = watcher.wait();
+            let _ = tx.send(ev);
+        });
+
+        let ev = rx.recv_timeout(Duration::from_secs(2));
+        if ev.is_err() {
+            drop(wake);
+            let _ = handle.join();
+            panic!(
+                "SocketWatcher::wait lost wakeup after watched directory target changed during sibling drain"
+            );
+        }
+        assert_eq!(ev.unwrap(), WatchEvent::Changed);
+        drop(wake);
+        handle.join().unwrap();
+    }
+
+    /// Pins `apply_watch_plan`'s cached-path refresh when an already-watched `(dev, ino)`
+    /// (initially watched for `extra_file`) also becomes `socket_dir_target` via symlink:
+    /// `drain_inotify` must recognize the relabeled directory as `socket_dir_wd` and wake
+    /// when the socket file is created there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn socket_watcher_sees_socket_when_socket_dir_becomes_alias_of_extra_dir() {
+        use std::os::unix::fs::symlink;
+
+        let root = Scratch::new("alias-dir");
+        let y = root.0.join("y");
+        fs::create_dir(&y).unwrap();
+        let bus = root.0.join("bus");
+
+        let (mut watcher, wake) =
+            SocketWatcher::new(bus.join("data.sock"), Some(y.join("cfg"))).unwrap();
+        symlink(&y, &bus).unwrap();
+        assert_eq!(watcher.wait(), WatchEvent::Changed);
+        watcher.arm();
+
+        fs::write(y.join("data.sock"), b"").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let _ = tx.send(watcher.wait());
+        });
+        let ev = rx.recv_timeout(Duration::from_secs(2));
+        drop(wake);
+        let _ = handle.join();
+        assert_eq!(ev.ok(), Some(WatchEvent::Changed));
     }
 
     #[cfg(target_os = "linux")]
