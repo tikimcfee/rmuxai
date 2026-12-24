@@ -22,7 +22,7 @@
 //!   root-owned sticky directory (`/tmp`, including macOS root-owned symlink
 //!   `/tmp -> private/tmp`).
 
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,6 +30,8 @@ use std::time::{Duration, SystemTime};
 
 #[cfg(unix)]
 use std::ffi::CString;
+#[cfg(unix)]
+use std::fs::File;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 #[cfg(unix)]
@@ -663,12 +665,152 @@ pub fn ensure_trusted_output_parent(dir: &Path, label: &str) -> Result<(), Strin
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Replaces `path` with `bytes` atomically: writes a sibling `<file>.tmp.<pid>.<seq>` created
-/// `0o600` with `O_CREAT | O_EXCL`, syncs it, renames it over `path`, then syncs the parent
-/// directory.
+/// Minimal filesystem I/O seam behind [`write_atomic_with`] and [`write_atomic`].
 ///
-/// Refuses to replace a symlink or a non-regular file at `path`.
-pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+/// Production callers use [`StdAtomicFs`] (via [`write_atomic`]); deterministic crash and
+/// fault-injection tests can supply a custom implementation (e.g. a virtual filesystem) so the
+/// exact production orchestration sequence (`check_replaceable` -> `create_new_private` ->
+/// `write_all` -> `sync_file` -> `close_file` -> `rename` -> `sync_dir`) and cleanup rules run
+/// unchanged.
+///
+/// Override [`next_tmp_name`](Self::next_tmp_name) in deterministic simulations to avoid
+/// PID/counter-dependent temp names across runs.
+pub trait AtomicFs {
+    /// Open handle returned by [`create_new_private`](Self::create_new_private).
+    type File;
+
+    /// Generates the sibling temp filename for `base_name`.
+    ///
+    /// Defaults to `<base_name>.tmp.<pid>.<seq>` using a process-global monotonic counter.
+    fn next_tmp_name(&mut self, base_name: &str) -> String {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        format!("{base_name}.tmp.{}.{seq}", std::process::id())
+    }
+
+    /// Succeeds when `path` is missing or a regular file; returns [`ErrorKind::InvalidInput`]
+    /// when `path` is a symlink or non-regular file that must not be replaced.
+    fn check_replaceable(&mut self, path: &Path) -> io::Result<()>;
+
+    /// Creates a brand-new private file at `tmp_path` (`O_CREAT | O_EXCL`, mode `0o600` on
+    /// Unix) and returns its open writable handle.
+    fn create_new_private(&mut self, tmp_path: &Path) -> io::Result<Self::File>;
+
+    /// Writes all of `bytes` to `file`.
+    fn write_all(&mut self, file: &mut Self::File, bytes: &[u8]) -> io::Result<()>;
+
+    /// Flushes `file` data and metadata to durable storage (`sync_all`).
+    fn sync_file(&mut self, file: &mut Self::File) -> io::Result<()>;
+
+    /// Closes `file` before renaming or cleaning up the temp path.
+    fn close_file(&mut self, file: Self::File) -> io::Result<()>;
+
+    /// Atomically renames `from` over `to`.
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()>;
+
+    /// Removes `path` (best-effort temp-file cleanup on write, sync, close, or rename failure).
+    fn remove_file(&mut self, path: &Path) -> io::Result<()>;
+
+    /// Flushes directory metadata for `dir` to durable storage after a rename.
+    ///
+    /// Implementations should propagate real I/O failures (such as `EIO`) and only treat
+    /// filesystems that do not support directory `fsync` (or write-only directories that cannot
+    /// be opened for reading) as `Ok(())`.
+    fn sync_dir(&mut self, dir: &Path) -> io::Result<()>;
+}
+
+/// Returns `true` only when a `sync_all()` error on a directory descriptor means the OS or
+/// filesystem literally does not support `fsync` on directories, never for real I/O errors
+/// such as `EIO` or `ENOSPC`.
+#[cfg(unix)]
+fn is_dir_sync_unsupported(err: &io::Error) -> bool {
+    err.kind() == ErrorKind::Unsupported
+        || matches!(
+            err.raw_os_error(),
+            Some(libc::EINVAL | libc::EROFS | libc::ENOSYS | libc::EOPNOTSUPP | libc::ENOTTY)
+        )
+}
+
+/// Filters the result of `File::sync_all()` on a directory descriptor: propagates real I/O
+/// failures while turning unsupported-filesystem errors into `Ok(())`.
+#[cfg(unix)]
+fn filter_dir_sync_result(res: io::Result<()>) -> io::Result<()> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(err) if is_dir_sync_unsupported(&err) => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Default [`AtomicFs`] backed by the operating system filesystem (`std::fs`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StdAtomicFs;
+
+impl AtomicFs for StdAtomicFs {
+    type File = std::fs::File;
+
+    fn check_replaceable(&mut self, path: &Path) -> io::Result<()> {
+        check_replaceable(path)
+    }
+
+    fn create_new_private(&mut self, tmp_path: &Path) -> io::Result<Self::File> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        opts.open(tmp_path)
+    }
+
+    fn write_all(&mut self, file: &mut Self::File, bytes: &[u8]) -> io::Result<()> {
+        file.write_all(bytes)
+    }
+
+    fn sync_file(&mut self, file: &mut Self::File) -> io::Result<()> {
+        file.sync_all()
+    }
+
+    fn close_file(&mut self, file: Self::File) -> io::Result<()> {
+        drop(file);
+        Ok(())
+    }
+
+    fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        fs::rename(from, to)
+    }
+
+    fn remove_file(&mut self, path: &Path) -> io::Result<()> {
+        fs::remove_file(path)
+    }
+
+    fn sync_dir(&mut self, dir: &Path) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            let file = match File::open(dir) {
+                Ok(file) => file,
+                // A write-only parent (e.g. 0o300 / 0o733 drop-box) allowed create+rename
+                // without read permission; cannot open it for directory fsync.
+                Err(err) if err.kind() == ErrorKind::PermissionDenied => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            filter_dir_sync_result(file.sync_all())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = dir;
+            Ok(())
+        }
+    }
+}
+
+/// Replaces `path` with `bytes` atomically using the given [`AtomicFs`]: validates `path`
+/// is replaceable, creates a private sibling temp file, writes all bytes, syncs and closes it,
+/// renames it over `path`, then syncs the parent directory (mapping bare relative filenames
+/// with an empty parent to `.`).
+///
+/// Cleans up the temp file if writing, syncing, closing, or renaming fails (never unlinking
+/// on `create_new_private` failure). Propagates real `sync_dir` I/O errors; note that a
+/// `"syncing parent directory ..."` error means `path` has already been replaced on disk, while
+/// parent-directory durability is uncertain.
+pub fn write_atomic_with<F: AtomicFs>(afs: &mut F, path: &Path, bytes: &[u8]) -> io::Result<()> {
     let base_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -679,33 +821,54 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
                 format!("invalid file path {}", path.display()),
             )
         })?;
-    check_replaceable(path)?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = path.with_file_name(format!("{base_name}.tmp.{}.{seq}", std::process::id()));
+    afs.check_replaceable(path)?;
+    let tmp_path = path.with_file_name(afs.next_tmp_name(base_name));
     let written = (|| {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        opts.mode(0o600);
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&tmp_path, path)
+        let mut file = afs.create_new_private(&tmp_path)?;
+        let write_sync = afs
+            .write_all(&mut file, bytes)
+            .and_then(|()| afs.sync_file(&mut file));
+        let close_res = afs.close_file(file);
+        if let Err(err) = write_sync.and(close_res) {
+            let _ = afs.remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = afs.rename(&tmp_path, path) {
+            let _ = afs.remove_file(&tmp_path);
+            return Err(err);
+        }
+        Ok(())
     })();
     if let Err(err) = written {
-        let _ = fs::remove_file(&tmp_path);
         return Err(io::Error::new(
             err.kind(),
             format!("writing {}: {err}", path.display()),
         ));
     }
-    #[cfg(unix)]
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
-        && let Ok(dir) = File::open(parent)
-    {
-        let _ = dir.sync_all();
-    }
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    afs.sync_dir(parent).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("syncing parent directory {}: {err}", parent.display()),
+        )
+    })?;
     Ok(())
+}
+
+/// Replaces `path` with `bytes` atomically: writes a sibling `<file>.tmp.<pid>.<seq>` created
+/// `0o600` with `O_CREAT | O_EXCL`, syncs it, renames it over `path`, then syncs the parent
+/// directory.
+///
+/// Refuses to replace a symlink or a non-regular file at `path`. Propagates real parent-directory
+/// `sync_all` I/O errors while ignoring filesystems where directory `fsync` is unsupported (or
+/// write-only parents that cannot be opened for reading). Note that a `"syncing parent directory"`
+/// error means `path` already holds the new bytes, while directory durability could not be
+/// confirmed.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_with(&mut StdAtomicFs, path, bytes)
 }
 
 /// Ok when `path` is missing or a regular file; [`ErrorKind::InvalidInput`] when it is a
@@ -909,5 +1072,373 @@ mod tests {
             ErrorKind::InvalidInput
         );
         assert_eq!(read_bounded(&link, 16).unwrap(), b"two");
+    }
+
+    #[test]
+    fn std_atomic_fs_sync_dir_propagates_open_error_for_missing_directory() {
+        let scratch = Scratch::new("sync-dir-missing");
+        let missing = scratch.0.join("does-not-exist");
+        let err = StdAtomicFs
+            .sync_dir(&missing)
+            .expect_err("opening missing parent dir must fail");
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn write_atomic_succeeds_in_write_only_0300_parent_directory() {
+        let scratch = Scratch::new("write-only-parent");
+        let wo = scratch.0.join("wo");
+        fs::create_dir(&wo).expect("mkdir wo");
+        let path = wo.join("state.json");
+        write_atomic(&path, b"old").expect("seed write");
+        fs::set_permissions(&wo, fs::Permissions::from_mode(0o300)).expect("chmod 0300");
+
+        let res = write_atomic(&path, b"new");
+        // Restore 0o700 before assertions so Scratch Drop always cleans up cleanly.
+        fs::set_permissions(&wo, fs::Permissions::from_mode(0o700)).expect("restore 0700");
+
+        res.expect("0o300 write-only parent must not fail after rename");
+        assert_eq!(read_bounded(&path, 16).unwrap(), b"new");
+    }
+
+    #[test]
+    fn filter_dir_sync_result_ignores_only_unsupported_errnos_and_propagates_io_errors() {
+        assert!(filter_dir_sync_result(Ok(())).is_ok());
+
+        for err in [
+            io::Error::new(ErrorKind::Unsupported, "dir fsync unsupported"),
+            io::Error::from_raw_os_error(libc::EINVAL),
+            io::Error::from_raw_os_error(libc::EROFS),
+            io::Error::from_raw_os_error(libc::ENOSYS),
+            io::Error::from_raw_os_error(libc::EOPNOTSUPP),
+            io::Error::from_raw_os_error(libc::ENOTTY),
+        ] {
+            assert!(
+                filter_dir_sync_result(Err(err)).is_ok(),
+                "expected unsupported dir sync error to be tolerated"
+            );
+        }
+
+        for (raw, label) in [
+            (libc::EIO, "EIO"),
+            (libc::ENOSPC, "ENOSPC"),
+            (libc::EACCES, "EACCES"),
+            (libc::ENOENT, "ENOENT"),
+        ] {
+            let err = filter_dir_sync_result(Err(io::Error::from_raw_os_error(raw)))
+                .expect_err("real dir sync error must propagate");
+            assert_eq!(
+                err.raw_os_error(),
+                Some(raw),
+                "expected {label} to propagate unchanged"
+            );
+        }
+        let other = filter_dir_sync_result(Err(io::Error::other("injected disk failure")))
+            .expect_err("other dir sync error must propagate");
+        assert_eq!(other.kind(), ErrorKind::Other);
+    }
+}
+
+#[cfg(test)]
+mod atomic_fs_tests {
+    use super::*;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum FsOp {
+        CheckReplaceable(PathBuf),
+        CreateNewPrivate(PathBuf),
+        WriteAll(PathBuf, Vec<u8>),
+        SyncFile(PathBuf),
+        CloseFile(PathBuf),
+        Rename(PathBuf, PathBuf),
+        RemoveFile(PathBuf),
+        SyncDir(PathBuf),
+    }
+
+    #[derive(Default)]
+    struct RecordingFs {
+        ops: Vec<FsOp>,
+        deterministic_tmp: Option<String>,
+        fail_check_replaceable: Option<io::Error>,
+        fail_create_new_private: Option<io::Error>,
+        fail_write_all: Option<io::Error>,
+        fail_sync_file: Option<io::Error>,
+        fail_close_file: Option<io::Error>,
+        fail_rename: Option<io::Error>,
+        fail_sync_dir: Option<io::Error>,
+    }
+
+    impl AtomicFs for RecordingFs {
+        type File = PathBuf;
+
+        fn next_tmp_name(&mut self, base_name: &str) -> String {
+            match &self.deterministic_tmp {
+                Some(suffix) => format!("{base_name}.{suffix}"),
+                None => {
+                    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    format!("{base_name}.tmp.{}.{seq}", std::process::id())
+                }
+            }
+        }
+
+        fn check_replaceable(&mut self, path: &Path) -> io::Result<()> {
+            self.ops.push(FsOp::CheckReplaceable(path.to_path_buf()));
+            match self.fail_check_replaceable.take() {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+
+        fn create_new_private(&mut self, tmp_path: &Path) -> io::Result<Self::File> {
+            self.ops
+                .push(FsOp::CreateNewPrivate(tmp_path.to_path_buf()));
+            match self.fail_create_new_private.take() {
+                Some(err) => Err(err),
+                None => Ok(tmp_path.to_path_buf()),
+            }
+        }
+
+        fn write_all(&mut self, file: &mut Self::File, bytes: &[u8]) -> io::Result<()> {
+            self.ops.push(FsOp::WriteAll(file.clone(), bytes.to_vec()));
+            match self.fail_write_all.take() {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+
+        fn sync_file(&mut self, file: &mut Self::File) -> io::Result<()> {
+            self.ops.push(FsOp::SyncFile(file.clone()));
+            match self.fail_sync_file.take() {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+
+        fn close_file(&mut self, file: Self::File) -> io::Result<()> {
+            self.ops.push(FsOp::CloseFile(file));
+            match self.fail_close_file.take() {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+
+        fn rename(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+            self.ops
+                .push(FsOp::Rename(from.to_path_buf(), to.to_path_buf()));
+            match self.fail_rename.take() {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+
+        fn remove_file(&mut self, path: &Path) -> io::Result<()> {
+            self.ops.push(FsOp::RemoveFile(path.to_path_buf()));
+            Ok(())
+        }
+
+        fn sync_dir(&mut self, dir: &Path) -> io::Result<()> {
+            self.ops.push(FsOp::SyncDir(dir.to_path_buf()));
+            match self.fail_sync_dir.take() {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        }
+    }
+
+    #[test]
+    fn write_atomic_with_runs_full_durable_sequence_in_order() {
+        let mut fs = RecordingFs::default();
+        let target = Path::new("/data/state.json");
+        write_atomic_with(&mut fs, target, b"payload").expect("write_atomic_with succeeds");
+
+        assert_eq!(fs.ops.len(), 7);
+        assert_eq!(fs.ops[0], FsOp::CheckReplaceable(target.to_path_buf()));
+
+        let tmp_path = match &fs.ops[1] {
+            FsOp::CreateNewPrivate(p) => {
+                assert_eq!(p.parent(), Some(Path::new("/data")));
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .expect("utf-8 tmp file name");
+                let expected_prefix = format!("state.json.tmp.{}.", std::process::id());
+                assert!(
+                    name.starts_with(&expected_prefix),
+                    "unexpected tmp filename {name}"
+                );
+                p.clone()
+            }
+            other => panic!("expected CreateNewPrivate, got {other:?}"),
+        };
+
+        assert_eq!(
+            fs.ops[2],
+            FsOp::WriteAll(tmp_path.clone(), b"payload".to_vec())
+        );
+        assert_eq!(fs.ops[3], FsOp::SyncFile(tmp_path.clone()));
+        assert_eq!(fs.ops[4], FsOp::CloseFile(tmp_path.clone()));
+        assert_eq!(fs.ops[5], FsOp::Rename(tmp_path, target.to_path_buf()));
+        assert_eq!(fs.ops[6], FsOp::SyncDir(PathBuf::from("/data")));
+    }
+
+    #[test]
+    fn write_atomic_with_never_removes_tmp_when_create_new_private_fails() {
+        let mut fs = RecordingFs {
+            deterministic_tmp: Some("tmp.det".to_owned()),
+            fail_create_new_private: Some(io::Error::new(ErrorKind::AlreadyExists, "exists")),
+            ..Default::default()
+        };
+        let target = Path::new("/data/state.json");
+        let err = write_atomic_with(&mut fs, target, b"payload")
+            .expect_err("create_new_private failure must propagate");
+
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs.ops,
+            vec![
+                FsOp::CheckReplaceable(target.to_path_buf()),
+                FsOp::CreateNewPrivate(PathBuf::from("/data/state.json.tmp.det")),
+            ]
+        );
+    }
+
+    #[test]
+    fn write_atomic_with_closes_and_removes_tmp_when_write_or_sync_fails() {
+        for fail_sync in [false, true] {
+            let mut fs = RecordingFs {
+                deterministic_tmp: Some("tmp.det".to_owned()),
+                fail_write_all: (!fail_sync)
+                    .then(|| io::Error::new(ErrorKind::StorageFull, "disk full")),
+                fail_sync_file: fail_sync.then(|| io::Error::other("simulated tmp fsync EIO")),
+                ..Default::default()
+            };
+            let target = Path::new("/data/state.json");
+            let err = write_atomic_with(&mut fs, target, b"payload")
+                .expect_err("write/sync failure must propagate");
+
+            let tmp = PathBuf::from("/data/state.json.tmp.det");
+            if fail_sync {
+                assert_eq!(err.kind(), ErrorKind::Other);
+                assert_eq!(
+                    fs.ops,
+                    vec![
+                        FsOp::CheckReplaceable(target.to_path_buf()),
+                        FsOp::CreateNewPrivate(tmp.clone()),
+                        FsOp::WriteAll(tmp.clone(), b"payload".to_vec()),
+                        FsOp::SyncFile(tmp.clone()),
+                        FsOp::CloseFile(tmp.clone()),
+                        FsOp::RemoveFile(tmp),
+                    ]
+                );
+            } else {
+                assert_eq!(err.kind(), ErrorKind::StorageFull);
+                assert_eq!(
+                    fs.ops,
+                    vec![
+                        FsOp::CheckReplaceable(target.to_path_buf()),
+                        FsOp::CreateNewPrivate(tmp.clone()),
+                        FsOp::WriteAll(tmp.clone(), b"payload".to_vec()),
+                        FsOp::CloseFile(tmp.clone()),
+                        FsOp::RemoveFile(tmp),
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn write_atomic_with_removes_tmp_and_skips_sync_dir_when_rename_fails() {
+        let mut fs = RecordingFs {
+            deterministic_tmp: Some("tmp.det".to_owned()),
+            fail_rename: Some(io::Error::new(ErrorKind::PermissionDenied, "rename denied")),
+            ..Default::default()
+        };
+        let target = Path::new("/data/state.json");
+        let err = write_atomic_with(&mut fs, target, b"payload")
+            .expect_err("rename failure must propagate");
+
+        let tmp = PathBuf::from("/data/state.json.tmp.det");
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("/data/state.json"));
+        assert_eq!(
+            fs.ops,
+            vec![
+                FsOp::CheckReplaceable(target.to_path_buf()),
+                FsOp::CreateNewPrivate(tmp.clone()),
+                FsOp::WriteAll(tmp.clone(), b"payload".to_vec()),
+                FsOp::SyncFile(tmp.clone()),
+                FsOp::CloseFile(tmp.clone()),
+                FsOp::Rename(tmp.clone(), target.to_path_buf()),
+                FsOp::RemoveFile(tmp),
+            ]
+        );
+    }
+
+    #[test]
+    fn write_atomic_with_propagates_sync_dir_io_error_without_removing_tmp() {
+        let mut fs = RecordingFs {
+            deterministic_tmp: Some("tmp.det".to_owned()),
+            fail_sync_dir: Some(io::Error::other("simulated dir EIO")),
+            ..Default::default()
+        };
+        let target = Path::new("/data/state.json");
+        let err = write_atomic_with(&mut fs, target, b"payload")
+            .expect_err("sync_dir I/O error must propagate");
+
+        assert_eq!(err.kind(), ErrorKind::Other);
+        assert!(err.to_string().contains("/data"));
+        assert!(err.to_string().contains("simulated dir EIO"));
+        assert_eq!(fs.ops.len(), 7);
+        assert_eq!(fs.ops[6], FsOp::SyncDir(PathBuf::from("/data")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_with_propagates_sync_dir_raw_eio() {
+        let raw_eio = io::Error::from_raw_os_error(libc::EIO);
+        let expected_kind = raw_eio.kind();
+        let mut fs = RecordingFs {
+            deterministic_tmp: Some("tmp.det".to_owned()),
+            fail_sync_dir: Some(raw_eio),
+            ..Default::default()
+        };
+        let target = Path::new("/data/state.json");
+        let err = write_atomic_with(&mut fs, target, b"payload")
+            .expect_err("sync_dir EIO must propagate");
+
+        assert_eq!(err.kind(), expected_kind);
+        assert!(err.to_string().contains("/data"));
+        assert_eq!(fs.ops.len(), 7);
+        assert_eq!(fs.ops[6], FsOp::SyncDir(PathBuf::from("/data")));
+    }
+
+    #[test]
+    fn write_atomic_with_syncs_current_dir_for_bare_relative_filename() {
+        let mut fs = RecordingFs {
+            deterministic_tmp: Some("tmp.det".to_owned()),
+            ..Default::default()
+        };
+        let target = Path::new("state.json");
+        write_atomic_with(&mut fs, target, b"payload").expect("bare filename succeeds");
+
+        assert_eq!(fs.ops.len(), 7);
+        assert_eq!(fs.ops[6], FsOp::SyncDir(PathBuf::from(".")));
+    }
+
+    #[test]
+    fn write_atomic_with_stops_immediately_when_check_replaceable_fails() {
+        let mut fs = RecordingFs {
+            fail_check_replaceable: Some(io::Error::new(
+                ErrorKind::InvalidInput,
+                "refusing to replace symlink",
+            )),
+            ..Default::default()
+        };
+        let target = Path::new("/data/link.json");
+        let err = write_atomic_with(&mut fs, target, b"payload")
+            .expect_err("check_replaceable failure must stop write");
+
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(fs.ops, vec![FsOp::CheckReplaceable(target.to_path_buf())]);
     }
 }

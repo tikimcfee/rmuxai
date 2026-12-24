@@ -23,8 +23,9 @@ pub use creds::{
     verify_peer_euid_fd, verify_peer_uid, verify_peer_uid_fd,
 };
 pub use dir::{
-    check_replaceable, ensure_private_dir, ensure_trusted_output_parent, read_bounded,
-    sweep_stale_tmp_files, verify_existing_private_dir, write_atomic,
+    AtomicFs, StdAtomicFs, check_replaceable, ensure_private_dir, ensure_trusted_output_parent,
+    read_bounded, sweep_stale_tmp_files, verify_existing_private_dir, write_atomic,
+    write_atomic_with,
 };
 #[cfg(unix)]
 pub use dir::{
