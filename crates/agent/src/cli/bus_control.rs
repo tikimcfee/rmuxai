@@ -61,9 +61,9 @@ use events::{LocalEventsHub, RemoteEventsHub};
 use focus::FocusRegistry;
 use spawn::SpawnTracker;
 
-#[allow(unused_imports)]
+#[cfg(test)]
 pub(crate) use peer_caller::PeerCaller;
-#[allow(unused_imports)]
+#[cfg(test)]
 pub(crate) use server::ControlStatusHandle;
 pub(crate) use server::{ControlServer, ControlServerConfig, OutboxKickFn};
 #[cfg(test)]

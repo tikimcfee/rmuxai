@@ -596,7 +596,7 @@ impl ControlConn {
             .focus
             .clear_owned_on_disconnect(session.conn_id, &session.owned_focus_clients);
         session.wait_rpc_workers();
-        drop(conn_wake_rd);
         drop(_on_stop);
+        drop(conn_wake_rd);
     }
 }
