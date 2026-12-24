@@ -10,7 +10,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -739,26 +738,13 @@ pub fn must_run(runner: &dyn ServiceRunner, argv: &[String]) -> Result<String> {
     }
 }
 
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// Atomically writes `content` to `path` (`<path>.tmp.<pid>.<seq>` -> rename)
-/// after creating parent directories.
+/// Atomically writes `content` to `path` (`<path>.tmp.<pid>.<seq>` -> rename,
+/// mode `0o644` under the process `umask`) after creating parent directories.
 pub fn write_atomic(path: &Path, content: &str) -> Result<()> {
-    if let Some(dir) = path.parent() {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
     }
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "unit".to_string());
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    fs::write(&tmp, content).with_context(|| format!("writing {}", tmp.display()))?;
-    if let Err(e) = fs::rename(&tmp, path) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("renaming {} to {}", tmp.display(), path.display()));
-    }
-    Ok(())
+    rmux_ipc::write_atomic_mode(path, content.as_bytes(), 0o644).map_err(anyhow::Error::from)
 }
 
 /// Executes an ordered list of [`Step`]s against the filesystem and `runner`.

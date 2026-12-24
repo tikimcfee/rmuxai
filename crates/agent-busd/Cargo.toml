@@ -14,6 +14,7 @@ path = "src/main.rs"
 agent-bus.workspace = true
 anyhow.workspace = true
 libc.workspace = true
+rmux-ipc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

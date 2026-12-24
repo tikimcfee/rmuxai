@@ -16,6 +16,7 @@ anyhow.workspace = true
 jiff.workspace = true
 memchr.workspace = true
 regex.workspace = true
+rmux-ipc.workspace = true
 serde.workspace = true
 sha2.workspace = true
 serde_json.workspace = true

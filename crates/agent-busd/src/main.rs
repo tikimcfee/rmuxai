@@ -1369,25 +1369,7 @@ fn write_links_file(dir: &Path, linked: usize) -> std::io::Result<()> {
 }
 
 fn write_atomic_file(dir: &Path, name: &str, data: &[u8]) -> std::io::Result<()> {
-    write_atomic_file_mode(dir, name, data, 0o644)
-}
-
-fn write_atomic_file_mode(dir: &Path, name: &str, data: &[u8], mode: u32) -> std::io::Result<()> {
-    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(mode)
-            .open(&tmp)?;
-        f.write_all(data)?;
-    }
-    if let Err(e) = std::fs::rename(&tmp, dir.join(name)) {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-    Ok(())
+    rmux_ipc::write_atomic_mode(&dir.join(name), data, 0o644)
 }
 
 fn report_err(dir: Option<&Path>, no_stdio: bool, err: &anyhow::Error) {
@@ -1395,7 +1377,7 @@ fn report_err(dir: Option<&Path>, no_stdio: bool, err: &anyhow::Error) {
     if no_stdio
         && let Some(dir) = dir
         && !dir.as_os_str().is_empty()
-        && write_atomic_file_mode(dir, BUSD_ERR_FILE, format!("{msg}\n").as_bytes(), 0o600).is_ok()
+        && rmux_ipc::write_atomic(&dir.join(BUSD_ERR_FILE), format!("{msg}\n").as_bytes()).is_ok()
     {
         return;
     }

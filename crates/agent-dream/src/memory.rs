@@ -852,20 +852,7 @@ pub fn remove(dir: &Path, file: &str, expect_version: &str, snapshot_dir: &Path)
 
 /// Writes `data` to `path` through a temporary file in the same dir and a rename.
 fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    let dir = path.parent().context("no parent dir")?;
-    let name = path.file_name().context("no file name")?.to_string_lossy();
-    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
-    let res = (|| -> Result<()> {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
-        fs::rename(&tmp, path)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    res.with_context(|| format!("writing {}", path.display()))
+    rmux_ipc::write_atomic_mode(path, data, 0o644).map_err(anyhow::Error::from)
 }
 
 /// Saves a prior version of `file` as `history/<file>.<n>`, n one past the last.

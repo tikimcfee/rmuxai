@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 libc.workspace = true
+rmux-ipc.workspace = true
 serde.workspace = true
 
 [dev-dependencies]

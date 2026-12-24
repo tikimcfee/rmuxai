@@ -149,6 +149,7 @@ dependencies = [
  "futures-util",
  "libc",
  "mimalloc",
+ "rmux-ipc",
  "serde",
  "serde_json",
  "tempfile",
@@ -219,6 +220,7 @@ dependencies = [
  "jiff 1.0.3",
  "memchr",
  "regex",
+ "rmux-ipc",
  "serde",
  "serde_json",
  "sha2",
@@ -309,6 +311,7 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "libc",
+ "rmux-ipc",
  "serde",
  "tempfile",
 ]
