@@ -420,6 +420,8 @@ agent task note hub-t1 "checkpoint note"
 agent task review hub-t1 --note "ready for review"
 agent task review hub-t1 --clear
 agent run --slot heavy --task hub-t1 --dir /srv/glyph3d-rs glyph3d-check
+agent task preflight hub-t1 --dir /srv/glyph3d-rs
+agent task preflight hub-t1 --dir /srv/glyph3d-rs --post-land
 agent task land-check --source glyph3d-rs --dir /srv/glyph3d-rs
 agent task done hub-t2 --resolution "documented in docs/TASKS.md" --outcome note
 agent task block hub-t3 --reason "waiting on upstream API"

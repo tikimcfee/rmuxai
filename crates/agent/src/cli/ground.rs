@@ -1,5 +1,5 @@
-//! `agent ground` — fast (`<1 s`), read-only multi-repo, pin-drift, fleet,
-//! task/artifact, handoff-claim, and dry-run disk-sweep grounding snapshot.
+//! `agent ground` — read-only multi-repo, pin-drift, fleet, task/artifact,
+//! handoff-claim, and dry-run disk-sweep grounding snapshot.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -12,8 +12,8 @@ use agent_bus::{
 use agent_fleet::fleet;
 use agent_fleet::ground::{
     DiskSweepSummary, FleetGroundSummary, GroundSnapshot, HandoffCheckInputs, PinCheckSummary,
-    TaskGroundSummary, detect_pin_drift, discover_repos, format_ground_text, inspect_repos,
-    run_disk_sweep_dry_run, verify_handoff_claims,
+    PinDrift, RepoGroundState, TaskGroundSummary, detect_pin_drift, discover_repos,
+    format_ground_text, inspect_repos, run_disk_sweep_dry_run, verify_handoff_claims,
 };
 
 use super::command::{ArgRule, Def, Doc};
@@ -23,14 +23,15 @@ use super::task_route::{
     call_task_op, local_holds_task_store, local_verified_host,
 };
 
-/// Tight per-peer RPC budget so `agent ground` stays under 1 second even when
+/// Tight per-RPC timeout so bus queries in `agent ground` degrade cleanly when
 /// a remote peer or task store is sleeping or offline.
 const GROUND_RPC_TIMEOUT: Duration = Duration::from_millis(450);
 
 pub const DOC: Doc = Doc {
     use_line: "ground",
-    short: "Fast read-only grounding snapshot across repos, Cargo pins, fleet, tasks, handoff, and disk",
-    long: r#"Ground collects one read-only snapshot in under a second, composing:
+    short: "Read-only grounding snapshot across repos, Cargo pins, fleet, tasks, handoff, and disk",
+    long: r#"Ground collects one read-only snapshot (with a 450 ms per-RPC timeout on
+remote bus queries), composing:
 
   1. Multi-repo git state via agent-source (origin/main SHA, branch,
      ahead/behind, dirty count, linked worktrees; fail-closed on git errors)
@@ -341,6 +342,57 @@ fn probe_installed_systemd_units_if_needed(_handoff_path: &Path) -> Option<BTree
     None
 }
 
+fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+/// Converts a panicked repo/pin inspection worker into explicit structured error
+/// entries (never silently dropping repos or claiming pins are clean).
+fn join_repos_and_pins_result(
+    res: std::thread::Result<(Vec<RepoGroundState>, Vec<PinDrift>, PinCheckSummary)>,
+    repo_dirs: &[PathBuf],
+) -> (Vec<RepoGroundState>, Vec<PinDrift>, PinCheckSummary) {
+    match res {
+        Ok(tuple) => tuple,
+        Err(payload) => {
+            let reason = format!(
+                "repo/pin inspection worker panicked: {}",
+                panic_payload_message(payload.as_ref())
+            );
+            let repos = if repo_dirs.is_empty() {
+                vec![RepoGroundState {
+                    name: "<repos>".to_string(),
+                    path: String::new(),
+                    error: Some(reason.clone()),
+                    ..Default::default()
+                }]
+            } else {
+                repo_dirs
+                    .iter()
+                    .map(|dir| RepoGroundState {
+                        name: dir
+                            .file_name()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| dir.display().to_string()),
+                        path: dir.display().to_string(),
+                        error: Some(reason.clone()),
+                        ..Default::default()
+                    })
+                    .collect()
+            };
+            let mut pin_summary = PinCheckSummary::default();
+            pin_summary.parse_errors.push(reason);
+            (repos, Vec::new(), pin_summary)
+        }
+    }
+}
+
 /// Collects the complete [`GroundSnapshot`], running repo inspection, fleet/task
 /// reads, and `disk-sweep` dry-run concurrently.
 pub(crate) fn gather_ground_snapshot(
@@ -385,11 +437,12 @@ pub(crate) fn gather_ground_snapshot(
             let fleet_bundle = gather_fleet_and_roster(ctx);
             let tasks = gather_tasks_graceful(ctx);
 
-            let repos_and_pins = h_repos
-                .join()
-                .unwrap_or_else(|_| (Vec::new(), Vec::new(), PinCheckSummary::default()));
-            let disk_sweep = h_sweep.join().unwrap_or_else(|_| {
-                DiskSweepSummary::unavailable("disk-sweep worker panicked".into())
+            let repos_and_pins = join_repos_and_pins_result(h_repos.join(), &repo_dirs);
+            let disk_sweep = h_sweep.join().unwrap_or_else(|payload| {
+                DiskSweepSummary::unavailable(format!(
+                    "disk-sweep worker panicked: {}",
+                    panic_payload_message(payload.as_ref())
+                ))
             });
             (repos_and_pins, fleet_bundle, tasks, disk_sweep)
         });
@@ -558,5 +611,33 @@ mod tests {
         assert_eq!(hc.leads.paths.len(), 1);
         assert_eq!(hc.leads.units.len(), 1);
         assert_eq!(hc.leads.units[0].unit, "missing-demo.service");
+    }
+
+    #[test]
+    fn outer_repo_worker_panic_becomes_structured_error_never_silent_empty() {
+        let handle = std::thread::spawn(
+            || -> (Vec<RepoGroundState>, Vec<PinDrift>, PinCheckSummary) {
+                panic!("simulated repo worker boom");
+            },
+        );
+        let dirs = vec![PathBuf::from("/tmp/example-repo")];
+        let (repos, drifts, summary) = join_repos_and_pins_result(handle.join(), &dirs);
+        assert!(drifts.is_empty());
+        assert_eq!(repos.len(), 1);
+        assert_eq!(repos[0].name, "example-repo");
+        assert!(
+            repos[0]
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("simulated repo worker boom")),
+            "expected structured panic error on repo: {repos:#?}"
+        );
+        assert!(
+            summary
+                .parse_errors
+                .iter()
+                .any(|e| e.contains("simulated repo worker boom")),
+            "expected panic surfaced in pin_summary.parse_errors: {summary:#?}"
+        );
     }
 }

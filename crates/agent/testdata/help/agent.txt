@@ -30,7 +30,7 @@ Agents:
 
 Talk and observe:
   fleet       Show the agents of this host and every linked peer, and what needs a look
-  ground      Fast read-only grounding snapshot across repos, Cargo pins, fleet, tasks, handoff, and disk
+  ground      Read-only grounding snapshot across repos, Cargo pins, fleet, tasks, handoff, and disk
   status      Show whether an agent is idle, processing, waiting, ...
   send        Send a message to an agent: typed in now, or held while it's busy
   wait        Block until agents reach a status (exit 2 on timeout)

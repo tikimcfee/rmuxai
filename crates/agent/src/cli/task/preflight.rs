@@ -228,16 +228,39 @@ fn is_short_task_id(tok: &str) -> bool {
     })
 }
 
+fn is_short_task_id_ci(tok: &str) -> bool {
+    tok.strip_prefix(['t', 'T']).is_some_and(|digits| {
+        !digits.is_empty()
+            && digits.len() <= 7
+            && !digits.starts_with('0')
+            && digits.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+/// English and technical prefixes that legitimately precede `-t<N>` in prose
+/// (e.g. `post-t650 cleanup`, `pre-t650 state`, `non-t12 path`, `flan-t5`, `x86-t1`).
+/// Rejected anyway inside trailer lines (`Task:`/`Resolves:`/`Fixes:`/`Closes:`/`Refs:`),
+/// `task=` assignments, or whenever a prefix matches a runtime-configured hostname.
+const ALLOWED_NON_HOST_PREFIXES: &[&str] = &[
+    "pre", "post", "non", "sub", "un", "re", "mid", "co", "anti", "ex", "pro", "de", "x86", "arm",
+    "flan", "gpt", "utf", "sha", "md", "crc", "iso", "rfc", "http", "tls", "ssh", "api", "sdk",
+    "cli", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9",
+];
+
+const STRICT_TRAILER_KEYS: &[&str] = &["task", "resolves", "fixes", "closes", "refs"];
+
 /// Validates a single token inside a commit's `Task:` or `Resolves:` trailer.
 ///
 /// Accepts strictly short IDs (`t<N>`) and explicitly rejects host-prefixed IDs
-/// (`<host>-t<N>`) so private hostnames never leak into public repo history.
+/// (`<host>-t<N>`, case-insensitive) so private hostnames never leak into public
+/// repo history.
 pub fn validate_trailer_token(tok: &str) -> Result<String, String> {
     let tok = tok.trim();
     if is_short_task_id(tok) {
         return Ok(tok.to_string());
     }
-    if let Some((host, num)) = tok.rsplit_once("-t")
+    let lower = tok.to_ascii_lowercase();
+    if let Some((host, num)) = lower.rsplit_once("-t")
         && !host.is_empty()
         && !num.is_empty()
         && !num.starts_with('0')
@@ -252,56 +275,140 @@ pub fn validate_trailer_token(tok: &str) -> Result<String, String> {
     ))
 }
 
-/// Verifies that a string contains no host-prefixed task IDs (`<host>-t<N>`)
-/// outside URLs, file paths, flags, emails, or short-ID ranges (`t10-t12`).
-pub fn find_host_prefixed_ids_in_text(text: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    for raw in text.split_whitespace() {
-        if raw.contains("://") || raw.contains('/') || raw.contains('@') {
-            continue;
-        }
-        let tok = raw.trim_matches(|c: char| {
-            matches!(
-                c,
-                '(' | ')'
-                    | '['
-                    | ']'
-                    | '{'
-                    | '}'
-                    | '<'
-                    | '>'
-                    | ','
-                    | '.'
-                    | ';'
-                    | ':'
-                    | '"'
-                    | '\''
-                    | '`'
-                    | '!'
-                    | '?'
-            )
-        });
-        if tok.is_empty() || tok.starts_with('-') {
-            continue;
-        }
-        if let Some((host, num)) = tok.rsplit_once("-t")
-            && !host.is_empty()
-            && !is_short_task_id(host)
-            && host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-            && host.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
-            && host.bytes().any(|b| b.is_ascii_alphabetic())
-            && !num.is_empty()
-            && num.len() <= 7
-            && !num.starts_with('0')
-            && num.bytes().all(|b| b.is_ascii_digit())
-            && !found.iter().any(|x| x == tok)
+/// Splits `s` into maximal runs of `[A-Za-z0-9_-]`.
+fn split_ident_runs(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len()
+            && !(bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
         {
-            found.push(tok.to_string());
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-' || bytes[i] == b'_')
+        {
+            i += 1;
+        }
+        if start < i {
+            out.push(&s[start..i]);
+        }
+    }
+    out
+}
+
+fn scan_candidate_token(
+    tok: &str,
+    known_hosts: &[String],
+    strict_context: bool,
+    found: &mut Vec<String>,
+) {
+    let tok = tok.trim_matches('-');
+    if tok.is_empty() {
+        return;
+    }
+    let segs: Vec<&str> = tok.split('-').collect();
+    if segs.len() < 2 {
+        return;
+    }
+    for i in 1..segs.len() {
+        if !is_short_task_id_ci(segs[i]) {
+            continue;
+        }
+        let prefix = segs[..i].join("-");
+        if prefix.is_empty()
+            || is_short_task_id_ci(&prefix)
+            || !prefix
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphanumeric())
+            || !prefix.bytes().any(|b| b.is_ascii_alphabetic())
+        {
+            continue;
+        }
+        let prefix_low = prefix.to_ascii_lowercase();
+        let is_known_host = known_hosts
+            .iter()
+            .any(|h| !h.is_empty() && h.eq_ignore_ascii_case(&prefix));
+        let is_allowlisted = ALLOWED_NON_HOST_PREFIXES.contains(&prefix_low.as_str());
+        if strict_context || is_known_host || !is_allowlisted {
+            let hit = format!("{prefix}-{}", segs[i]);
+            if !found.iter().any(|x| x.eq_ignore_ascii_case(&hit)) {
+                found.push(hit);
+            }
+            break;
+        }
+    }
+}
+
+/// Scans `text` for host-prefixed task IDs (`<host>-t<N>`) outside URLs, file
+/// paths, emails, CLI flags, and short-ID ranges (`t10-t12`), honoring both
+/// runtime-known hostnames and strict trailer / `task=` assignment context while
+/// permitting honest English/technical prefixes (`post-t650`, `pre-t650`,
+/// `non-t12`, `flan-t5`, `x86-t1`) in prose.
+pub fn find_host_prefixed_ids_in_text_with_hosts(
+    text: &str,
+    known_hosts: &[String],
+    strict_trailer_context: bool,
+) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let (line_strict, scan_part) = if strict_trailer_context {
+            (true, trimmed)
+        } else if let Some((head, rest)) = trimmed.split_once(':') {
+            let key = head.trim().to_ascii_lowercase();
+            if STRICT_TRAILER_KEYS.contains(&key.as_str()) {
+                (true, rest)
+            } else {
+                (false, trimmed)
+            }
+        } else {
+            (false, trimmed)
+        };
+
+        for raw in scan_part.split_whitespace() {
+            if raw.contains("://") || raw.contains('/') || raw.contains('@') {
+                continue;
+            }
+            // Skip CLI flags such as `--foo-t1` or `-t1` (even when backticked/quoted).
+            let stripped_delim =
+                raw.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '(' | '[' | '{'));
+            if stripped_delim.starts_with("--") {
+                continue;
+            }
+
+            // Detect `task=<rhs>` assignment context (case-insensitive) inside this word.
+            let lower_raw = raw.to_ascii_lowercase();
+            if let Some(pos) = lower_raw.find("task=") {
+                let rhs = &raw[pos + 5..];
+                for tok in split_ident_runs(rhs) {
+                    if !tok.starts_with("--") {
+                        scan_candidate_token(tok, known_hosts, true, &mut found);
+                    }
+                }
+                continue;
+            }
+
+            // Strip possessive `'s` / `'S` via non-ident boundary splitting (so `hub-t9's` -> `hub-t9`).
+            for tok in split_ident_runs(raw) {
+                if tok.starts_with("--") {
+                    continue;
+                }
+                scan_candidate_token(tok, known_hosts, line_strict, &mut found);
+            }
         }
     }
     found
+}
+
+/// Convenience wrapper over [`find_host_prefixed_ids_in_text_with_hosts`] with no
+/// runtime hostname list and default (non-trailer) context.
+#[cfg(test)]
+pub fn find_host_prefixed_ids_in_text(text: &str) -> Vec<String> {
+    find_host_prefixed_ids_in_text_with_hosts(text, &[], false)
 }
 
 /// Verifies that every outgoing commit carries a bottom `Task: t<N>` / `Resolves: t<N>`
@@ -309,10 +416,23 @@ pub fn find_host_prefixed_ids_in_text(text: &str) -> Vec<String> {
 /// a host-prefixed `<host>-t<N>` ID, that the commit listing was not truncated by
 /// the inspection cap, and that when `expected_short_id` is given, at least one
 /// outgoing commit references it.
+#[cfg(test)]
 pub fn check_outgoing_commit_trailers(
     commits: &[CommitMessage],
     expected_short_id: Option<&str>,
     exceeded_cap: bool,
+) -> PreflightCheck {
+    check_outgoing_commit_trailers_with_hosts(commits, expected_short_id, exceeded_cap, &[])
+}
+
+/// Like [`check_outgoing_commit_trailers`], also matching `known_hosts` (runtime
+/// local + configured trusted peer hostnames) even if a hostname collides with an
+/// allowlisted prefix.
+pub fn check_outgoing_commit_trailers_with_hosts(
+    commits: &[CommitMessage],
+    expected_short_id: Option<&str>,
+    exceeded_cap: bool,
+    known_hosts: &[String],
 ) -> PreflightCheck {
     const NAME: &str = "commit_trailers";
     if commits.is_empty() {
@@ -338,12 +458,12 @@ pub fn check_outgoing_commit_trailers(
         let mut commit_ids = Vec::new();
         let mut saw_task_trailer = false;
 
-        for hit in find_host_prefixed_ids_in_text(&c.subject) {
+        for hit in find_host_prefixed_ids_in_text_with_hosts(&c.subject, known_hosts, false) {
             problems.push(format!(
                 "{sha}: host-prefixed task id {hit:?} in commit subject is forbidden in public repo history"
             ));
         }
-        for hit in find_host_prefixed_ids_in_text(&c.body) {
+        for hit in find_host_prefixed_ids_in_text_with_hosts(&c.body, known_hosts, false) {
             problems.push(format!(
                 "{sha}: host-prefixed task id {hit:?} in commit body is forbidden in public repo history"
             ));
@@ -351,7 +471,7 @@ pub fn check_outgoing_commit_trailers(
 
         for (key, value) in &c.trailers {
             if !key.eq_ignore_ascii_case("task") && !key.eq_ignore_ascii_case("resolves") {
-                for hit in find_host_prefixed_ids_in_text(value) {
+                for hit in find_host_prefixed_ids_in_text_with_hosts(value, known_hosts, true) {
                     problems.push(format!(
                         "{sha}: host-prefixed task id {hit:?} in `{key}:` trailer is forbidden in public repo history"
                     ));
@@ -824,10 +944,16 @@ fn run_pre_land(ctx: &Ctx, args: &PreflightArgs) -> anyhow::Result<PreflightRepo
         PREFLIGHT_COMMIT_CAP,
     )?;
     let expected_short = extract_short_task_id(id);
-    checks.push(check_outgoing_commit_trailers(
+    let mut known_hosts = crate::cli::remote::trusted_hosts(ctx);
+    let local_host = ctx.cfg().host.trim();
+    if !local_host.is_empty() {
+        known_hosts.push(local_host.to_string());
+    }
+    checks.push(check_outgoing_commit_trailers_with_hosts(
         &commit_msgs.commits,
         expected_short.as_deref(),
         commit_msgs.exceeded_cap || range.exceeded_cap,
+        &known_hosts,
     ));
 
     // 4 & 5. Task head-ref matches HEAD + passing check badge at HEAD
@@ -875,6 +1001,13 @@ fn run_post_land(ctx: &Ctx, args: &PreflightArgs) -> anyhow::Result<PreflightRep
             Ok(detail) => {
                 if !detail.item.source.trim().is_empty() {
                     task_source_name = Some(detail.item.source.trim().to_string());
+                } else if let Some(ref_src) = detail
+                    .refs
+                    .iter()
+                    .find(|r| r.is_head && !r.source.trim().is_empty())
+                    .or_else(|| detail.refs.iter().find(|r| !r.source.trim().is_empty()))
+                {
+                    task_source_name = Some(ref_src.source.trim().to_string());
                 }
                 if detail.item.state == TaskState::Done && !detail.item.landed_rev.is_empty() {
                     task_landed_rev = Some(detail.item.landed_rev.clone());
@@ -912,7 +1045,8 @@ fn run_post_land(ctx: &Ctx, args: &PreflightArgs) -> anyhow::Result<PreflightRep
     // 1. Standing checkouts: --dir (if given) + registered source checkouts (scoped to task source if known).
     let mut checkout_dirs: Vec<(PathBuf, bool)> = Vec::new();
     let check_landed = task_landed_rev.is_some();
-    if !args.dir.trim().is_empty() {
+    let explicit_dir = !args.dir.trim().is_empty();
+    if explicit_dir {
         let p = PathBuf::from(args.dir.trim());
         checkout_dirs.push((p.clone(), check_landed));
         if let Ok(Some(primary)) = agent_source::worktree_of(&p) {
@@ -922,13 +1056,21 @@ fn run_post_land(ctx: &Ctx, args: &PreflightArgs) -> anyhow::Result<PreflightRep
     if let Ok(TaskReply::Config(cfg)) =
         call_task_op(ctx, &args.store, None, TaskAction::ConfigShow, None)
     {
-        for (src_name, dir) in cfg.sources {
-            if let Some(ref want) = task_source_name
-                && !src_name.eq_ignore_ascii_case(want)
-            {
-                continue;
-            }
-            checkout_dirs.push((PathBuf::from(dir), check_landed && task_source_name.is_some()));
+        let matching_sources: Vec<(String, String)> = cfg
+            .sources
+            .into_iter()
+            .filter(|(src_name, _)| {
+                task_source_name
+                    .as_deref()
+                    .is_none_or(|want| src_name.eq_ignore_ascii_case(want))
+            })
+            .collect();
+        let single_registered_target =
+            !explicit_dir && task_source_name.is_none() && matching_sources.len() == 1;
+        for (_, dir) in matching_sources {
+            let verify_here =
+                check_landed && (task_source_name.is_some() || single_registered_target);
+            checkout_dirs.push((PathBuf::from(dir), verify_here));
         }
     }
     if checkout_dirs.is_empty()
@@ -943,6 +1085,9 @@ fn run_post_land(ctx: &Ctx, args: &PreflightArgs) -> anyhow::Result<PreflightRep
     let mut first_head: Option<String> = None;
     let mut first_pub_line: Option<String> = None;
     let mut first_pub_tip: Option<String> = None;
+    let mut any_verified_landed_rev = false;
+    let mut inspected_for_landed: Vec<(PathBuf, String, Option<String>, Option<String>)> =
+        Vec::new();
 
     for (dir, verify_landed) in checkout_dirs {
         let canon = std::fs::canonicalize(&dir).unwrap_or(dir);
@@ -954,6 +1099,7 @@ fn run_post_land(ctx: &Ctx, args: &PreflightArgs) -> anyhow::Result<PreflightRep
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| canon.display().to_string());
         let expected_rev = if verify_landed {
+            any_verified_landed_rev = true;
             task_landed_rev.as_deref()
         } else {
             None
@@ -963,10 +1109,63 @@ fn run_post_land(ctx: &Ctx, args: &PreflightArgs) -> anyhow::Result<PreflightRep
         if first_dir.is_none() {
             first_dir = Some(canon.display().to_string());
             first_head = head;
-            first_pub_line = pub_line;
-            first_pub_tip = pub_tip;
+            first_pub_line = pub_line.clone();
+            first_pub_tip = pub_tip.clone();
         }
+        inspected_for_landed.push((canon, label, pub_line, pub_tip));
         checks.push(check);
+    }
+
+    // When `<id>` has a `landed_rev` and `task.source` is unset across multiple
+    // registered checkouts (and `--dir` wasn't passed), verify that at least one
+    // inspected checkout's local published line contains `landed_rev`.
+    if let Some(ref landed) = task_landed_rev
+        && !any_verified_landed_rev
+        && !inspected_for_landed.is_empty()
+    {
+        let mut contained_in: Option<(String, String)> = None;
+        let mut check_errors: Vec<String> = Vec::new();
+        for (canon, label, pub_line, pub_tip) in &inspected_for_landed {
+            let Some(tip) = pub_tip.as_deref() else {
+                continue;
+            };
+            match GitSource::open(canon).and_then(|g| g.contains(landed, tip)) {
+                Ok(true) => {
+                    contained_in = Some((
+                        label.clone(),
+                        pub_line
+                            .clone()
+                            .unwrap_or_else(|| "origin/main".to_string()),
+                    ));
+                    break;
+                }
+                Ok(false) => {}
+                Err(e) => check_errors.push(format!("{label}: {e:#}")),
+            }
+        }
+        if let Some((label, pub_line)) = contained_in {
+            checks.push(PreflightCheck::pass(
+                "landed_rev_containment",
+                format!(
+                    "landed_rev {} is contained in standing checkout {label} ({pub_line})",
+                    short_sha(landed, 12)
+                ),
+            ));
+        } else {
+            let err_suffix = if check_errors.is_empty() {
+                String::new()
+            } else {
+                format!(" (errors: {})", check_errors.join("; "))
+            };
+            checks.push(PreflightCheck::fail(
+                "landed_rev_containment",
+                format!(
+                    "landed_rev {} is not contained in any inspected standing checkout's local published line{err_suffix}",
+                    short_sha(landed, 12)
+                ),
+                Some("pass `--dir <DIR>` or run `git fetch origin && git pull --ff-only` in the target repo".to_string()),
+            ));
+        }
     }
 
     if seen.is_empty() {
@@ -1816,5 +2015,251 @@ mod tests {
                 && c.status == CheckStatus::Fail
                 && c.detail.contains("landed_rev")
         }));
+    }
+
+    #[test]
+    fn host_prefix_detector_catches_all_leak_forms_and_permits_honest_english_and_tech_prefixes() {
+        // Negative cases: honest English/technical prefixes, short-ID ranges, URLs, paths, emails, flags.
+        for clean in [
+            "post-t650 cleanup",
+            "pre-t650 state",
+            "non-t12 path",
+            "flan-t5 model benchmark",
+            "x86-t1 target",
+            "range t10-t12 covered",
+            "see https://example.invalid/org/hub-t9 for context",
+            "path docs/hub-t9/notes.md",
+            "ping hub-t9@node",
+            "run with --flag-t9 enabled",
+        ] {
+            let hits = find_host_prefixed_ids_in_text(clean);
+            assert!(
+                hits.is_empty(),
+                "honest text {clean:?} must NOT be flagged: {hits:?}"
+            );
+        }
+
+        // Positive cases: all delimiter/case/suffix/trailer/assignment leak forms.
+        for (dirty, expected_ci) in [
+            ("Refs:hub-t9", "hub-t9"),
+            ("task=hub-t9", "hub-t9"),
+            ("fixes #hub-t9", "hub-t9"),
+            ("see **hub-t9** now", "hub-t9"),
+            ("hub-t9's follow-up", "hub-t9"),
+            ("branch hub-t9-followup", "hub-t9"),
+            ("closes HUB-T9", "HUB-T9"),
+            ("Refs: post-t650", "post-t650"),
+            ("task=pre-t12", "pre-t12"),
+        ] {
+            let hits = find_host_prefixed_ids_in_text(dirty);
+            assert!(
+                hits.iter().any(|h| h.eq_ignore_ascii_case(expected_ci)),
+                "leak {dirty:?} must flag {expected_ci:?}, got {hits:?}"
+            );
+        }
+
+        // Runtime-configured hostname overrides allowlist even outside trailers.
+        let runtime_hosts = vec!["pre".to_string()];
+        let hits = find_host_prefixed_ids_in_text_with_hosts(
+            "check pre-t650 status",
+            &runtime_hosts,
+            false,
+        );
+        assert_eq!(hits, vec!["pre-t650".to_string()]);
+
+        // Case-insensitive host-prefixed trailer token rejection.
+        assert!(validate_trailer_token("HUB-T9").is_err());
+        assert!(validate_trailer_token("hub-t9").is_err());
+        assert_eq!(validate_trailer_token("t650").unwrap(), "t650");
+    }
+
+    #[test]
+    fn post_land_fails_closed_on_ahead_count_git_error() {
+        let mut env = store_env();
+        let cfg_path = agent_base::config::data_dir_config_path(&env.ctx.data_dir());
+        std::fs::write(&cfg_path, "{}\n").unwrap();
+        env.ctx.config_meta.exists = true;
+        env.ctx.config_meta.path = cfg_path;
+        env.ctx.config_meta.unknown_keys.clear();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("origin.git");
+        let work = tmp.path().join("standing");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        run_git(&bare, &["init", "--bare", "-b", "main"]);
+        run_git(&work, &["init", "-b", "main"]);
+        run_git(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        std::fs::write(work.join("c1.txt"), "c1\n").unwrap();
+        run_git(&work, &["add", "."]);
+        run_git(&work, &["commit", "-m", "c1"]);
+        run_git(&work, &["push", "-u", "origin", "main"]);
+        run_git(&work, &["remote", "set-head", "origin", "main"]);
+
+        // Add c2 -> c3 locally, then remove intermediate object c2 so `head()`,
+        // `published_default_line()`, and `status_porcelain()` all succeed while
+        // `count_between(origin/main, HEAD)` fails!
+        std::fs::write(work.join("c2.txt"), "c2\n").unwrap();
+        run_git(&work, &["add", "."]);
+        run_git(&work, &["commit", "-m", "c2"]);
+        let mid_sha = run_git(&work, &["rev-parse", "HEAD"]);
+        std::fs::write(work.join("c3.txt"), "c3\n").unwrap();
+        run_git(&work, &["add", "."]);
+        run_git(&work, &["commit", "-m", "c3"]);
+
+        let mid_obj = work
+            .join(".git/objects")
+            .join(&mid_sha[..2])
+            .join(&mid_sha[2..]);
+        let _ = std::fs::set_permissions(
+            &mid_obj,
+            std::os::unix::fs::PermissionsExt::from_mode(0o644),
+        );
+        std::fs::remove_file(&mid_obj).unwrap();
+
+        let args = PreflightArgs {
+            dir: work.display().to_string(),
+            post_land: true,
+            store: String::new(),
+            json: true,
+            args: Vec::new(),
+        };
+        let rep = run_post_land(&env.ctx, &args).unwrap();
+        assert!(!rep.ok, "ahead-count git failure must fail closed: {rep:#?}");
+        assert!(
+            rep.checks.iter().any(|c| {
+                c.name.starts_with("standing_checkout:")
+                    && c.status == CheckStatus::Fail
+                    && c.detail.contains("git rev-list ahead count failed")
+            }),
+            "expected ahead-count failure check: {rep:#?}"
+        );
+    }
+
+    #[test]
+    fn post_land_checks_landed_rev_containment_even_when_task_source_is_unset() {
+        let mut env = store_env();
+        let cfg_path = agent_base::config::data_dir_config_path(&env.ctx.data_dir());
+        std::fs::write(&cfg_path, "{}\n").unwrap();
+        env.ctx.config_meta.exists = true;
+        env.ctx.config_meta.path = cfg_path;
+        env.ctx.config_meta.unknown_keys.clear();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bare1 = tmp.path().join("r1.git");
+        let work1 = tmp.path().join("repo-one");
+        let bare2 = tmp.path().join("r2.git");
+        let work2 = tmp.path().join("repo-two");
+        for (bare, work) in [(&bare1, &work1), (&bare2, &work2)] {
+            std::fs::create_dir_all(bare).unwrap();
+            std::fs::create_dir_all(work).unwrap();
+            run_git(bare, &["init", "--bare", "-b", "main"]);
+            run_git(work, &["init", "-b", "main"]);
+            run_git(work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+            std::fs::write(work.join("README.md"), format!("{}\n", work.display())).unwrap();
+            run_git(work, &["add", "."]);
+            run_git(work, &["commit", "-m", "init"]);
+            run_git(work, &["push", "-u", "origin", "main"]);
+            run_git(work, &["remote", "set-head", "origin", "main"]);
+        }
+        let real_head1 = run_git(&work1, &["rev-parse", "HEAD"]);
+
+        // Register two sources in task config; create a task with NO `source` set.
+        let store = env.store();
+        store
+            .set_task_source("hub", "repo-one", work1.to_str().unwrap())
+            .unwrap();
+        store
+            .set_task_source("hub", "repo-two", work2.to_str().unwrap())
+            .unwrap();
+
+        let src_url = agent_source::normalize_remote(bare1.to_str().unwrap());
+        let create_done_with_rev = |rev: &str| {
+            let TaskReply::Item(created) = call_task_op(
+                &env.ctx,
+                "",
+                None,
+                TaskAction::Create(TaskCreateRequest {
+                    title: format!("No-source landed {rev}"),
+                    source: String::new(),
+                    ..Default::default()
+                }),
+                None,
+            )
+            .unwrap() else {
+                panic!("expected Item");
+            };
+            let _ = call_task_op(
+                &env.ctx,
+                "",
+                Some(&created.id),
+                TaskAction::Update(Box::new(TaskUpdateRequest {
+                    id: created.id.clone(),
+                    state: Some(TaskState::Done),
+                    resolution: Some("landed".into()),
+                    land_check: Some(agent_bus::TaskLandCheck {
+                        published_line: "origin/main".into(),
+                        published_tip: rev.to_string(),
+                        source_url: src_url.clone(),
+                        match_kind: agent_bus::LAND_MATCH_TRAILER.into(),
+                        landed_revision: rev.to_string(),
+                        ..Default::default()
+                    }),
+                    note: "landed".into(),
+                    ..Default::default()
+                })),
+                None,
+            )
+            .unwrap();
+            created.id
+        };
+
+        // 1. Missing landed_rev across registered sources with unset `task.source` -> MUST FAIL!
+        let missing_id = create_done_with_rev("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef");
+        let rep_missing = run_post_land(
+            &env.ctx,
+            &PreflightArgs {
+                dir: String::new(),
+                post_land: true,
+                store: String::new(),
+                json: true,
+                args: vec![missing_id],
+            },
+        )
+        .unwrap();
+        assert!(
+            !rep_missing.ok,
+            "missing landed_rev with unset task.source must fail: {rep_missing:#?}"
+        );
+        assert!(
+            rep_missing.checks.iter().any(|c| {
+                c.name == "landed_rev_containment" && c.status == CheckStatus::Fail
+            }),
+            "{rep_missing:#?}"
+        );
+
+        // 2. Real landed_rev present in one of the registered sources -> MUST PASS!
+        let present_id = create_done_with_rev(&real_head1);
+        let rep_present = run_post_land(
+            &env.ctx,
+            &PreflightArgs {
+                dir: String::new(),
+                post_land: true,
+                store: String::new(),
+                json: true,
+                args: vec![present_id],
+            },
+        )
+        .unwrap();
+        assert!(
+            rep_present.ok,
+            "present landed_rev with unset task.source should pass: {rep_present:#?}"
+        );
+        assert!(
+            rep_present.checks.iter().any(|c| {
+                c.name == "landed_rev_containment" && c.status == CheckStatus::Pass
+            }),
+            "{rep_present:#?}"
+        );
     }
 }

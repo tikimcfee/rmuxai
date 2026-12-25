@@ -41,13 +41,15 @@ pub struct PinCheckSummary {
 }
 
 /// Result of comparing a validated hex pin against an upstream repo's local `origin/main`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RevCompareOutcome {
     Current,
     Behind(usize),
     Ahead(usize),
     UnknownRev,
     Diverged,
+    /// Git comparison failed (corrupt object, timeout, unreadable repo, etc.).
+    Unchecked(String),
 }
 
 /// One `git = "...", rev = "..."` dependency entry extracted from a `Cargo.toml`.
@@ -614,6 +616,57 @@ fn canonical_repo_identity(url: &str) -> Option<RepoIdentity> {
     Some(RepoIdentity::Remote { host, path })
 }
 
+/// Compares a validated hex `pinned_rev` against `origin_main_sha` using `git`,
+/// failing closed into [`RevCompareOutcome::Unchecked`] on any git error or
+/// timeout (never silently mapping errors to `Diverged` or `Current`).
+pub fn compare_git_pin(
+    git: &GitSource,
+    pinned_rev: &str,
+    origin_main_sha: &str,
+) -> RevCompareOutcome {
+    let full_pin = match git.resolve_commit(pinned_rev) {
+        Ok(Some(sha)) => sha,
+        Ok(None) => return RevCompareOutcome::UnknownRev,
+        Err(e) => {
+            return RevCompareOutcome::Unchecked(format!("git resolve_commit failed: {e:#}"));
+        }
+    };
+    if full_pin.eq_ignore_ascii_case(origin_main_sha) {
+        return RevCompareOutcome::Current;
+    }
+    match git.contains(&full_pin, origin_main_sha) {
+        Ok(true) => match git.count_between(&full_pin, origin_main_sha) {
+            Ok(n) if n > 0 => return RevCompareOutcome::Behind(n),
+            Ok(_) => return RevCompareOutcome::Current,
+            Err(e) => {
+                return RevCompareOutcome::Unchecked(format!(
+                    "git count_between (behind) failed: {e:#}"
+                ));
+            }
+        },
+        Ok(false) => {}
+        Err(e) => {
+            return RevCompareOutcome::Unchecked(format!("git contains (behind) failed: {e:#}"));
+        }
+    }
+    match git.contains(origin_main_sha, &full_pin) {
+        Ok(true) => match git.count_between(origin_main_sha, &full_pin) {
+            Ok(n) if n > 0 => return RevCompareOutcome::Ahead(n),
+            Ok(_) => return RevCompareOutcome::Current,
+            Err(e) => {
+                return RevCompareOutcome::Unchecked(format!(
+                    "git count_between (ahead) failed: {e:#}"
+                ));
+            }
+        },
+        Ok(false) => {}
+        Err(e) => {
+            return RevCompareOutcome::Unchecked(format!("git contains (ahead) failed: {e:#}"));
+        }
+    }
+    RevCompareOutcome::Diverged
+}
+
 /// Computes cross-repo `Cargo.toml` pin lag, unchecked pin inventory, and stale adjacent
 /// SHA comments for `repos`.
 pub fn detect_pin_drift(repos: &[RepoGroundState]) -> (Vec<PinDrift>, PinCheckSummary) {
@@ -640,46 +693,24 @@ pub fn detect_pin_drift(repos: &[RepoGroundState]) -> (Vec<PinDrift>, PinCheckSu
         }
     }
 
-    let git_handles: BTreeMap<&str, GitSource> = repos
+    let git_handles: BTreeMap<&str, Result<GitSource, String>> = repos
         .iter()
-        .filter_map(|r| {
-            GitSource::open_with_timeout(Path::new(&r.path), GROUND_GIT_TIMEOUT)
-                .ok()
-                .map(|g| (r.path.as_str(), g))
+        .map(|r| {
+            let res = GitSource::open_with_timeout(Path::new(&r.path), GROUND_GIT_TIMEOUT)
+                .map_err(|e| format!("opening upstream git repo {}: {e:#}", r.name));
+            (r.path.as_str(), res)
         })
         .collect();
 
     compute_pin_drift_with(
         &manifests,
         repos,
-        |target_repo_path, pinned_rev, origin_main_sha| {
-            let Some(git) = git_handles.get(target_repo_path) else {
-                return RevCompareOutcome::UnknownRev;
-            };
-            let full_pin = match git.resolve_commit(pinned_rev) {
-                Ok(Some(sha)) => sha,
-                Ok(None) | Err(_) => return RevCompareOutcome::UnknownRev,
-            };
-            if full_pin.eq_ignore_ascii_case(origin_main_sha) {
-                return RevCompareOutcome::Current;
-            }
-            if git.contains(&full_pin, origin_main_sha).unwrap_or(false) {
-                let n = git.count_between(&full_pin, origin_main_sha).unwrap_or(0);
-                return if n > 0 {
-                    RevCompareOutcome::Behind(n)
-                } else {
-                    RevCompareOutcome::Current
-                };
-            }
-            if git.contains(origin_main_sha, &full_pin).unwrap_or(false) {
-                let n = git.count_between(origin_main_sha, &full_pin).unwrap_or(0);
-                return if n > 0 {
-                    RevCompareOutcome::Ahead(n)
-                } else {
-                    RevCompareOutcome::Current
-                };
-            }
-            RevCompareOutcome::Diverged
+        |target_repo_path, pinned_rev, origin_main_sha| match git_handles.get(target_repo_path) {
+            Some(Ok(git)) => compare_git_pin(git, pinned_rev, origin_main_sha),
+            Some(Err(err)) => RevCompareOutcome::Unchecked(err.clone()),
+            None => RevCompareOutcome::Unchecked(format!(
+                "upstream repo handle missing for {target_repo_path}"
+            )),
         },
     )
 }
@@ -811,7 +842,6 @@ where
                 continue;
             };
 
-            summary.compared_pins += 1;
             let pinned_l = pin.pinned_rev.to_ascii_lowercase();
             let om_l = om_sha.to_ascii_lowercase();
             let outcome = if om_l.starts_with(&pinned_l) || pinned_l.starts_with(&om_l) {
@@ -820,6 +850,39 @@ where
                 compare_rev(&target.path, &pin.pinned_rev, om_sha)
             };
 
+            if let RevCompareOutcome::Unchecked(reason) = outcome {
+                summary.unchecked_pins += 1;
+                summary.unchecked.push(UncheckedPin {
+                    consumer_repo: consumer_repo.clone(),
+                    manifest_path: pin.manifest_path.clone(),
+                    line: pin.line,
+                    dependency: pin.dependency.clone(),
+                    git_url: pin.git_url.clone(),
+                    pinned_rev: pin.pinned_rev.clone(),
+                    reason,
+                });
+                if !stale_comment_shas.is_empty() {
+                    drifts.push(PinDrift {
+                        consumer_repo: consumer_repo.clone(),
+                        manifest_path: pin.manifest_path,
+                        line: pin.line,
+                        dependency: pin.dependency,
+                        git_url: pin.git_url,
+                        pinned_rev: pin.pinned_rev,
+                        target_repo: Some(target.name.clone()),
+                        target_origin_main_sha: Some(om_sha.clone()),
+                        relation: PinRelation::Unchecked,
+                        commits_behind: None,
+                        commits_ahead: None,
+                        behind_origin_main: false,
+                        diverged: false,
+                        stale_comment_shas,
+                    });
+                }
+                continue;
+            }
+
+            summary.compared_pins += 1;
             let (relation, commits_behind, commits_ahead, behind_origin_main, diverged) =
                 match outcome {
                     RevCompareOutcome::Current => (PinRelation::Current, None, None, false, false),
@@ -833,6 +896,7 @@ where
                         (PinRelation::UnknownRev, None, None, false, false)
                     }
                     RevCompareOutcome::Diverged => (PinRelation::Diverged, None, None, false, true),
+                    RevCompareOutcome::Unchecked(_) => unreachable!("handled above"),
                 };
 
             if relation != PinRelation::Current || !stale_comment_shas.is_empty() {

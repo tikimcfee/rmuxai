@@ -1,4 +1,5 @@
-Ground collects one read-only snapshot in under a second, composing:
+Ground collects one read-only snapshot (with a 450 ms per-RPC timeout on
+remote bus queries), composing:
 
   1. Multi-repo git state via agent-source (origin/main SHA, branch,
      ahead/behind, dirty count, linked worktrees; fail-closed on git errors)

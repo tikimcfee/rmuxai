@@ -46,7 +46,7 @@ pub struct LinkedWorktreeState {
 }
 
 /// Read-only git state snapshot of one repository via `agent-source`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoGroundState {
     pub name: String,
     pub path: String,
@@ -594,14 +594,10 @@ pub fn inspect_one_repo(dir: &Path) -> RepoGroundState {
 
     let (origin_main_ref, origin_main_sha) = match git.published_default_line() {
         Ok(pl) => (Some(pl.name), Some(pl.tip)),
-        Err(_) => match git.line_tip("origin/main") {
-            Ok(Some(sha)) => (Some("origin/main".to_string()), Some(sha)),
-            Ok(None) => (None, None),
-            Err(e) => {
-                errors.push(format!("origin/main: {e:#}"));
-                (None, None)
-            }
-        },
+        Err(e) => {
+            errors.push(format!("published_default_line: {e:#}"));
+            (None, None)
+        }
     };
 
     let (ahead, behind) = match (&head_sha, &origin_main_sha) {
@@ -1498,5 +1494,356 @@ prunable gitdir file points to non-existent location
         assert!(summary.available);
         assert_eq!(summary.reclaimable_count, 1);
         assert!(orphan.exists(), "dry-run must never delete");
+    }
+
+    fn run_git_ok(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "tester")
+            .env("GIT_AUTHOR_EMAIL", "noreply@example.invalid")
+            .env("GIT_COMMITTER_NAME", "tester")
+            .env("GIT_COMMITTER_EMAIL", "noreply@example.invalid")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn detect_pin_drift_distinguishes_diverged_from_current_and_handles_git_errors_as_unchecked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("upstream.git");
+        let up = tmp.path().join("upstream");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&up).unwrap();
+        run_git_ok(&bare, &["init", "--bare", "-b", "main"]);
+        run_git_ok(&up, &["init", "-b", "main"]);
+        run_git_ok(&up, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        std::fs::write(up.join("f.txt"), "base\n").unwrap();
+        run_git_ok(&up, &["add", "."]);
+        run_git_ok(&up, &["commit", "-m", "base"]);
+
+        // Create diverged side branch commit (not an ancestor of main, nor descendant).
+        run_git_ok(&up, &["checkout", "-b", "side"]);
+        std::fs::write(up.join("side.txt"), "side\n").unwrap();
+        run_git_ok(&up, &["add", "."]);
+        run_git_ok(&up, &["commit", "-m", "side"]);
+        let side_sha = run_git_ok(&up, &["rev-parse", "HEAD"]);
+
+        // Advance main by 2 commits (c2 -> c3) and push origin/main.
+        run_git_ok(&up, &["checkout", "main"]);
+        std::fs::write(up.join("m2.txt"), "m2\n").unwrap();
+        run_git_ok(&up, &["add", "."]);
+        run_git_ok(&up, &["commit", "-m", "m2"]);
+        let mid_sha = run_git_ok(&up, &["rev-parse", "HEAD"]);
+        std::fs::write(up.join("m3.txt"), "m3\n").unwrap();
+        run_git_ok(&up, &["add", "."]);
+        run_git_ok(&up, &["commit", "-m", "m3"]);
+        let main_sha = run_git_ok(&up, &["rev-parse", "HEAD"]);
+        run_git_ok(&up, &["push", "-u", "origin", "main"]);
+        run_git_ok(&up, &["remote", "set-head", "origin", "main"]);
+
+        // 1. Diverged commit must classify as PinRelation::Diverged (NEVER Current).
+        let up_state = inspect_one_repo(&up);
+        assert!(up_state.error.is_none(), "{up_state:#?}");
+        let consumer_dir = tmp.path().join("consumer");
+        std::fs::create_dir_all(&consumer_dir).unwrap();
+        std::fs::write(
+            consumer_dir.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"c\"\nversion = \"0.1.0\"\n\n[dependencies]\nupstream = {{ git = \"{}\", rev = \"{side_sha}\" }}\n",
+                bare.display()
+            ),
+        )
+        .unwrap();
+        let consumer_state = RepoGroundState {
+            name: "consumer".into(),
+            path: consumer_dir.display().to_string(),
+            ..Default::default()
+        };
+        let (drifts, summary) = detect_pin_drift(&[up_state.clone(), consumer_state.clone()]);
+        assert_eq!(summary.compared_pins, 1);
+        assert_eq!(summary.unchecked_pins, 0);
+        assert_eq!(drifts.len(), 1);
+        assert_eq!(drifts[0].relation, PinRelation::Diverged);
+        assert!(drifts[0].diverged);
+
+        // 2. Corrupt intermediate commit object `mid_sha` in upstream:
+        //    `compare_git_pin` on `side_sha` vs `main_sha` must fail closed as
+        //    `RevCompareOutcome::Unchecked(...)`, NEVER `Diverged` or `Current`!
+        let mid_obj = up
+            .join(".git/objects")
+            .join(&mid_sha[..2])
+            .join(&mid_sha[2..]);
+        let _ = std::fs::set_permissions(
+            &mid_obj,
+            std::os::unix::fs::PermissionsExt::from_mode(0o644),
+        );
+        std::fs::remove_file(&mid_obj).unwrap();
+
+        let git = GitSource::open_with_timeout(&up, GROUND_GIT_TIMEOUT).unwrap();
+        let outcome = pins::compare_git_pin(&git, &side_sha, &main_sha);
+        assert!(
+            matches!(outcome, RevCompareOutcome::Unchecked(ref msg) if msg.contains("git contains")),
+            "git error must map to Unchecked(reason), got: {outcome:?}"
+        );
+
+        let (drifts_err, summary_err) = detect_pin_drift(&[up_state, consumer_state]);
+        assert!(drifts_err.is_empty());
+        assert_eq!(summary_err.compared_pins, 0);
+        assert_eq!(summary_err.unchecked_pins, 1);
+        assert_eq!(summary_err.unchecked.len(), 1);
+        assert!(
+            summary_err.unchecked[0].reason.contains("git contains"),
+            "{:#?}",
+            summary_err.unchecked
+        );
+    }
+
+    #[test]
+    fn inspect_one_repo_surfaces_published_line_and_ahead_behind_count_errors() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Dangling origin/HEAD -> published_default_line error MUST surface in RepoGroundState.error.
+        let bare1 = tmp.path().join("b1.git");
+        let r1 = tmp.path().join("r1");
+        std::fs::create_dir_all(&bare1).unwrap();
+        std::fs::create_dir_all(&r1).unwrap();
+        run_git_ok(&bare1, &["init", "--bare", "-b", "main"]);
+        run_git_ok(&r1, &["init", "-b", "main"]);
+        run_git_ok(&r1, &["remote", "add", "origin", bare1.to_str().unwrap()]);
+        std::fs::write(r1.join("a.txt"), "v1\n").unwrap();
+        run_git_ok(&r1, &["add", "."]);
+        run_git_ok(&r1, &["commit", "-m", "v1"]);
+        run_git_ok(&r1, &["push", "-u", "origin", "main"]);
+        run_git_ok(
+            &r1,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/gone",
+            ],
+        );
+        let st1 = inspect_one_repo(&r1);
+        assert!(st1.origin_main_sha.is_none());
+        assert!(
+            st1.error
+                .as_deref()
+                .is_some_and(|e| e.contains("published_default_line")),
+            "expected published_default_line error, got: {st1:#?}"
+        );
+
+        // 2. Corrupt intermediate commit between origin/main and HEAD -> ahead & behind
+        //    count_between calls fail while head(), published_default_line(), and status() succeed.
+        let bare2 = tmp.path().join("b2.git");
+        let r2 = tmp.path().join("r2");
+        std::fs::create_dir_all(&bare2).unwrap();
+        std::fs::create_dir_all(&r2).unwrap();
+        run_git_ok(&bare2, &["init", "--bare", "-b", "main"]);
+        run_git_ok(&r2, &["init", "-b", "main"]);
+        run_git_ok(&r2, &["remote", "add", "origin", bare2.to_str().unwrap()]);
+        std::fs::write(r2.join("a.txt"), "c1\n").unwrap();
+        run_git_ok(&r2, &["add", "."]);
+        run_git_ok(&r2, &["commit", "-m", "c1"]);
+        run_git_ok(&r2, &["push", "-u", "origin", "main"]);
+        run_git_ok(&r2, &["remote", "set-head", "origin", "main"]);
+
+        std::fs::write(r2.join("b.txt"), "c2\n").unwrap();
+        run_git_ok(&r2, &["add", "."]);
+        run_git_ok(&r2, &["commit", "-m", "c2"]);
+        let mid_sha = run_git_ok(&r2, &["rev-parse", "HEAD"]);
+        std::fs::write(r2.join("c.txt"), "c3\n").unwrap();
+        run_git_ok(&r2, &["add", "."]);
+        run_git_ok(&r2, &["commit", "-m", "c3"]);
+
+        let mid_obj = r2
+            .join(".git/objects")
+            .join(&mid_sha[..2])
+            .join(&mid_sha[2..]);
+        let _ = std::fs::set_permissions(
+            &mid_obj,
+            std::os::unix::fs::PermissionsExt::from_mode(0o644),
+        );
+        std::fs::remove_file(&mid_obj).unwrap();
+
+        let st2 = inspect_one_repo(&r2);
+        assert!(st2.head_sha.is_some(), "HEAD should still resolve");
+        assert!(
+            st2.origin_main_sha.is_some(),
+            "origin/main should still resolve"
+        );
+        assert!(
+            st2.ahead.is_none(),
+            "ahead count error must be None: {st2:#?}"
+        );
+        assert!(
+            st2.error
+                .as_deref()
+                .is_some_and(|e| e.contains("ahead count")),
+            "expected ahead count error: {st2:#?}"
+        );
+
+        // 3. Corrupt intermediate commit between HEAD and origin/main -> behind
+        //    count_between call fails while head(), published_default_line(), and status() succeed.
+        let bare3 = tmp.path().join("b3.git");
+        let r3 = tmp.path().join("r3");
+        std::fs::create_dir_all(&bare3).unwrap();
+        std::fs::create_dir_all(&r3).unwrap();
+        run_git_ok(&bare3, &["init", "--bare", "-b", "main"]);
+        run_git_ok(&r3, &["init", "-b", "main"]);
+        run_git_ok(&r3, &["remote", "add", "origin", bare3.to_str().unwrap()]);
+        std::fs::write(r3.join("a.txt"), "o1\n").unwrap();
+        run_git_ok(&r3, &["add", "."]);
+        run_git_ok(&r3, &["commit", "-m", "o1"]);
+        let o1_sha = run_git_ok(&r3, &["rev-parse", "HEAD"]);
+        std::fs::write(r3.join("b.txt"), "o2\n").unwrap();
+        run_git_ok(&r3, &["add", "."]);
+        run_git_ok(&r3, &["commit", "-m", "o2"]);
+        let o2_sha = run_git_ok(&r3, &["rev-parse", "HEAD"]);
+        std::fs::write(r3.join("c.txt"), "o3\n").unwrap();
+        run_git_ok(&r3, &["add", "."]);
+        run_git_ok(&r3, &["commit", "-m", "o3"]);
+        run_git_ok(&r3, &["push", "-u", "origin", "main"]);
+        run_git_ok(&r3, &["remote", "set-head", "origin", "main"]);
+        run_git_ok(&r3, &["reset", "--hard", &o1_sha]);
+
+        let o2_obj = r3
+            .join(".git/objects")
+            .join(&o2_sha[..2])
+            .join(&o2_sha[2..]);
+        let _ =
+            std::fs::set_permissions(&o2_obj, std::os::unix::fs::PermissionsExt::from_mode(0o644));
+        std::fs::remove_file(&o2_obj).unwrap();
+
+        let st3 = inspect_one_repo(&r3);
+        assert!(st3.head_sha.is_some());
+        assert!(st3.origin_main_sha.is_some());
+        assert!(
+            st3.behind.is_none(),
+            "behind count error must be None: {st3:#?}"
+        );
+        assert!(
+            st3.error
+                .as_deref()
+                .is_some_and(|e| e.contains("behind count")),
+            "expected behind count error: {st3:#?}"
+        );
+    }
+
+    #[test]
+    fn format_ground_text_guards_clean_lines_on_unchecked_parse_errors_and_handoff() {
+        let base = GroundSnapshot {
+            generated_at: "2026-12-25T12:00:00Z".into(),
+            elapsed_ms: 10,
+            repos: Vec::new(),
+            pin_drift: Vec::new(),
+            pin_summary: PinCheckSummary::default(),
+            fleet: FleetGroundSummary::unavailable("none".into()),
+            tasks: TaskGroundSummary::unavailable("none".into()),
+            handoff_claims: None,
+            disk_sweep: DiskSweepSummary::unavailable("none".into()),
+        };
+
+        // 1. 0 compared pins must NOT print "all compared pins match".
+        let text_zero = format_ground_text(&base);
+        assert!(
+            !text_zero.contains("all compared pins match"),
+            "0 compared pins must not claim clean: {text_zero}"
+        );
+
+        // 2. Compared > 0, 0 drifted, 0 unchecked, 0 parse errors -> prints match line.
+        let mut all_ok = base.clone();
+        all_ok.pin_summary.total_pins = 1;
+        all_ok.pin_summary.compared_pins = 1;
+        assert!(format_ground_text(&all_ok).contains("all compared pins match local origin/main"));
+
+        // 3. Unchecked > 0 -> must NOT print match line even when 0 drifted and compared > 0.
+        let mut with_unchecked = all_ok.clone();
+        with_unchecked.pin_summary.unchecked_pins = 1;
+        with_unchecked.pin_summary.unchecked.push(UncheckedPin {
+            consumer_repo: "app".into(),
+            manifest_path: "Cargo.toml".into(),
+            line: 5,
+            dependency: "dep".into(),
+            git_url: "https://example.invalid/o/dep".into(),
+            pinned_rev: "11111111".into(),
+            reason: "upstream repository not in inspected set".into(),
+        });
+        let text_unch = format_ground_text(&with_unchecked);
+        assert!(
+            !text_unch.contains("all compared pins match"),
+            "{text_unch}"
+        );
+        assert!(text_unch.contains("unchecked app:5 dep"), "{text_unch}");
+
+        // 4. Cargo.toml parse error -> surfaces in pin_summary.parse_errors AND text, never clean.
+        let (_, bad_summary) = compute_pin_drift_with(
+            &[(
+                "broken".into(),
+                "/work/broken/Cargo.toml".into(),
+                "[dependencies\ninvalid = {{{".into(),
+            )],
+            &[],
+            |_, _, _| RevCompareOutcome::Current,
+        );
+        assert_eq!(bad_summary.parse_errors.len(), 1);
+        let mut with_parse_err = all_ok.clone();
+        with_parse_err.pin_summary.parse_errors = bad_summary.parse_errors;
+        let text_parse = format_ground_text(&with_parse_err);
+        assert!(
+            !text_parse.contains("all compared pins match"),
+            "{text_parse}"
+        );
+        assert!(text_parse.contains("PARSE ERROR:"), "{text_parse}");
+
+        // 5. Handoff claims text guard: clean vs dirty vs error.
+        let mut hc_clean = base.clone();
+        hc_clean.handoff_claims = Some(HandoffClaimsSummary {
+            file: "HANDOFF.md".into(),
+            clean: true,
+            leads: agent_dream::claims::Leads::default(),
+            error: None,
+        });
+        assert!(format_ground_text(&hc_clean).contains("Handoff claims (HANDOFF.md): clean"));
+
+        let mut hc_dirty = base.clone();
+        hc_dirty.handoff_claims = Some(HandoffClaimsSummary {
+            file: "HANDOFF.md".into(),
+            clean: false,
+            leads: agent_dream::claims::Leads {
+                paths: vec![agent_dream::claims::PathLead {
+                    path: "HANDOFF.md".into(),
+                    line: 1,
+                    claimed: "~/gone".into(),
+                    project: None,
+                }],
+                ..Default::default()
+            },
+            error: None,
+        });
+        let text_dirty = format_ground_text(&hc_dirty);
+        assert!(
+            !text_dirty.contains("Handoff claims (HANDOFF.md): clean"),
+            "{text_dirty}"
+        );
+        assert!(text_dirty.contains("1 path lead(s)"), "{text_dirty}");
+
+        let mut hc_err = base;
+        hc_err.handoff_claims = Some(HandoffClaimsSummary {
+            file: "HANDOFF.md".into(),
+            clean: true,
+            leads: agent_dream::claims::Leads::default(),
+            error: Some("read failed".into()),
+        });
+        let text_err = format_ground_text(&hc_err);
+        assert!(!text_err.contains(": clean"), "{text_err}");
+        assert!(text_err.contains("ERROR read failed"), "{text_err}");
     }
 }

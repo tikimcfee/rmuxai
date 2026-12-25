@@ -866,25 +866,27 @@ agent code parity <base>..<head> [--repo DIR] [--json]
 agent code sprawl [--repo DIR] [--top N] [--threshold LOC] [--json]
 ```
 
-- **`agent ground`:** single bounded, read-only session-grounding snapshot
-  (`GroundSnapshot`) combining multi-repo git state (`origin/main` SHA, branch,
-  ahead/behind, dirty count, linked worktrees; fail-closed on git errors),
-  cross-repo `Cargo.toml` git-rev pin drift (`PinDrift` / `PinCheckSummary`,
-  distinguishing `behind`, `ahead`, `diverged`, `unknown_rev`, `invalid_rev`,
-  and `unchecked` pins plus stale adjacent SHA comments), live fleet + task +
-  uncleaned landed artifact counts (degrading gracefully when the bus is
-  unreachable), factual claim verification on `--handoff FILE`, and a
-  `disk-sweep` dry-run reclaimable summary.
+- **`agent ground`:** read-only session-grounding snapshot (`GroundSnapshot`,
+  with a 450 ms per-RPC timeout on remote bus queries) combining multi-repo git
+  state (`origin/main` SHA, branch, ahead/behind, dirty count, linked worktrees;
+  fail-closed on git errors), cross-repo `Cargo.toml` git-rev pin drift
+  (`PinDrift` / `PinCheckSummary`, distinguishing `behind`, `ahead`, `diverged`,
+  `unknown_rev`, `invalid_rev`, and `unchecked` pins plus stale adjacent SHA
+  comments), live fleet + task + uncleaned landed artifact counts (degrading
+  gracefully when the bus is unreachable), factual claim verification on
+  `--handoff FILE`, and a `disk-sweep` dry-run reclaimable summary.
 - **`agent task preflight`:** deterministic pre-land gate (`PreflightReport`,
   exiting 0 only when all checks pass) verifying clean tree, linear rebase on
   `origin/main` within the inspection cap, valid bottom `Task: t<N>` /
   `Resolves: t<N>` short-id trailers with zero `<host>-t<N>` leaks in commit
   subjects/bodies/trailers, matching task head ref, and passing check badge at
   `HEAD`. `--post-land` verifies standing checkouts are clean and ff-only
-  synced with local `origin/main` (reporting local ref age; read-only, no
-  fetch) and contain `landed_rev` when `<id>` is given, `agent config check` is
-  clean, and zero uncleaned landed artifacts remain. Standalone `push-scan`
-  remains its own separate tool call before pushing.
+  synced with local `origin/main` (reporting local tip commit age; read-only,
+  no fetch) and contain `landed_rev` when `<id>` is given (checking `--dir`,
+  the task's registered source, or across registered checkouts when
+  `task.source` is unset), `agent config check` is clean, and zero uncleaned
+  landed artifacts remain. Standalone `push-scan` remains its own separate tool
+  call before pushing.
 - **`agent code parity` / `agent code sprawl`:** deterministic Rust diff and
   sprawl analyzers (`ParityReport`, `SprawlReport`). `parity` compares test
   counts/added/removed/renamed/modified tests (including `#[ignore]` /
