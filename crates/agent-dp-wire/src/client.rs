@@ -308,6 +308,9 @@ impl DataSockClient {
     /// Opens a split `(ctrl_fd, data_fd)` channel (`paired_control = true`,
     /// `datagram` or `latest_wins`), accumulating the reply line + 2 `SCM_RIGHTS`
     /// FDs across arbitrary `SOCK_STREAM` chunks under one shared deadline.
+    ///
+    /// The handshake socket closes on return. busd keeps its own copies of the pair until then,
+    /// so a client that left it open would hide its later hangups from the remote side.
     pub fn open_split_with(
         socket_path: &Path,
         mut params: DataOpenParams,

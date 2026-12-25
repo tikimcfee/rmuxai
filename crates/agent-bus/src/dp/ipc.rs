@@ -24,7 +24,7 @@ use std::time::Duration;
 use base64::Engine as _;
 pub use rmux_ipc::MAX_PASS_FDS;
 use serde::{Deserialize, Serialize};
-use tokio::io::Interest;
+use tokio::io::{AsyncReadExt as _, Interest};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
@@ -456,6 +456,43 @@ pub async fn send_split_pair_async(
     data_fd: RawFd,
 ) -> io::Result<usize> {
     send_with_fds_async(sock, reply, &[ctrl_fd, data_fd]).await
+}
+
+/// Hands the caller its `(ctrl, data)` sockets, keeping our copies open until it has them.
+///
+/// macOS can flush a socket whose sender closed its copy while it was still in transit: it
+/// arrives dead, and the caller reads EOF at once. A caller closes `caller_sock` once it has
+/// the pair (so does its exit), so that close, or our own shutdown, is what ends the hold.
+/// Until then a hangup on either socket goes unseen here, because our copy keeps it open.
+pub(crate) async fn hand_over_split_pair(
+    mut caller_sock: UnixStream,
+    reply: &[u8],
+    ctrl_app: StdUnixStream,
+    data_app: StdUnixStream,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> io::Result<()> {
+    send_split_pair_async(
+        &caller_sock,
+        reply,
+        ctrl_app.as_raw_fd(),
+        data_app.as_raw_fd(),
+    )
+    .await?;
+    tokio::spawn(async move {
+        let _in_transit = (ctrl_app, data_app);
+        tokio::select! {
+            () = peer_closed(&mut caller_sock) => {}
+            _ = shutdown_rx.wait_for(|stop| *stop) => {}
+        }
+    });
+    Ok(())
+}
+
+/// Resolves when the other end of `sock` closes; anything it sends first is dropped. Reads
+/// through tokio's budget, so a client that never stops writing can't hold the worker.
+async fn peer_closed(sock: &mut UnixStream) {
+    let mut scratch = [0u8; 64];
+    while matches!(sock.read(&mut scratch).await, Ok(n) if n > 0) {}
 }
 
 /// Receives payload bytes and up to `max_fds` file descriptors from a blocking
@@ -1847,6 +1884,93 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::net::UnixListener as StdUnixListener;
+
+    /// The caller drops the pair while its handshake socket is still open. EOF on our ends must
+    /// wait for the handshake socket: seeing it sooner means our copies closed in transit.
+    #[tokio::test]
+    async fn split_pair_stays_open_here_until_the_caller_closes_its_handshake() {
+        let mut buf = [0u8; 16];
+        for stop_by_shutdown in [false, true] {
+            let (busd, caller) = StdUnixStream::pair().expect("handshake pair");
+            busd.set_nonblocking(true).expect("nonblocking");
+            let (ctrl_busd, ctrl_app) = StdUnixStream::pair().expect("ctrl pair");
+            let (data_busd, data_app) = StdUnixStream::pair().expect("data pair");
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let busd = UnixStream::from_std(busd).expect("tokio handshake");
+            hand_over_split_pair(busd, b"{}\n", ctrl_app, data_app, stop_rx)
+                .await
+                .expect("hand over");
+            let (n, ctrl, data) = recv_split_pair_blocking(&caller, &mut buf).expect("receive");
+            assert_eq!(&buf[..n], b"{}\n");
+            drop((ctrl, data));
+            // Let the holding task run: it must find no reason to let go yet.
+            tokio::task::yield_now().await;
+
+            let mut ends = Vec::new();
+            for mut end in [ctrl_busd, data_busd] {
+                end.set_nonblocking(true).expect("nonblocking");
+                // Asked of the kernel: a fresh tokio socket says `WouldBlock` without looking.
+                match std::io::Read::read(&mut end, &mut buf) {
+                    Err(e) => assert_eq!(e.kind(), io::ErrorKind::WouldBlock),
+                    Ok(n) => panic!("closed in transit: read {n} bytes"),
+                }
+                ends.push(UnixStream::from_std(end).expect("tokio end"));
+            }
+            let _still_open = if stop_by_shutdown {
+                stop_tx.send(true).expect("the hold is listening");
+                Some(caller)
+            } else {
+                drop(caller);
+                None
+            };
+            for end in &mut ends {
+                tokio::time::timeout(Duration::from_secs(5), peer_closed(end))
+                    .await
+                    .expect("the hold must end with the handshake or our shutdown");
+            }
+        }
+    }
+
+    /// A client that never stops writing must not keep the hold from yielding: one poll leaves
+    /// a full buffer partly unread, so our shutdown and the worker's other tasks get a turn.
+    #[tokio::test]
+    async fn one_poll_of_the_hold_stops_before_draining_a_full_handshake() {
+        let (busd, client) = StdUnixStream::pair().expect("handshake pair");
+        for (sock, opt) in [(&busd, libc::SO_RCVBUF), (&client, libc::SO_SNDBUF)] {
+            let bytes: libc::c_int = 256 * 1024;
+            // SAFETY: a live socket and a `c_int` that outlives the call.
+            let rc = unsafe {
+                libc::setsockopt(
+                    sock.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    opt,
+                    (&raw const bytes).cast(),
+                    size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+        }
+        client.set_nonblocking(true).expect("nonblocking");
+        let mut queued = 0;
+        while let Ok(n) = std::io::Write::write(&mut &client, &[0u8; 1024]) {
+            queued += n;
+        }
+        assert!(queued >= 64 * 1024, "only {queued} bytes queued");
+
+        busd.set_nonblocking(true).expect("nonblocking");
+        let mut busd = UnixStream::from_std(busd).expect("tokio handshake");
+        busd.readable().await.expect("readable");
+        {
+            let mut hold = std::pin::pin!(peer_closed(&mut busd));
+            let pending = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(hold.as_mut().poll(cx).is_pending())
+            });
+            assert!(pending.await, "the client is still connected");
+        }
+        let left = busd.into_std().expect("std handshake");
+        let n = std::io::Read::read(&mut &left, &mut [0u8; 64]).expect("bytes left unread");
+        assert!(n > 0, "one poll drained all {queued} bytes");
+    }
 
     #[test]
     fn dp_ipc_client_rejects_unsafe_parent_dir_on_all_entry_points() {

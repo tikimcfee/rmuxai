@@ -44,7 +44,7 @@ use crate::dp::close::{
     ERR_CONN_IDLE, ERR_PREAMBLE_REJECTED, ERR_SHUTDOWN, bridge_stream,
 };
 use crate::dp::config::{DpConfig, priority_for_capability, priority_for_service};
-use crate::dp::ipc::{send_split_pair_async, send_with_fds_async};
+use crate::dp::ipc::{hand_over_split_pair, send_with_fds_async};
 use crate::dp::preamble::{
     DataChannelMode, DpChannelOpenReply, DpChannelOpenReq, DpInboundOpenReq, MAX_PREAMBLE_LINE,
     PreambleError, is_adhoc_capability, read_channel_open_reply, read_inbound_open_req,
@@ -1589,11 +1589,12 @@ impl DpEndpoint {
         // inbound uni-stream wakes and delivers immediately!
         drop(pending_ch);
 
-        if send_split_pair_async(
-            &caller_sock,
+        if hand_over_split_pair(
+            caller_sock,
             &reply_line,
-            ctrl_app.as_raw_fd(),
-            data_app.as_raw_fd(),
+            ctrl_app,
+            data_app,
+            self.inner.shutdown_tx.subscribe(),
         )
         .await
         .is_err()
@@ -1604,9 +1605,6 @@ impl DpEndpoint {
             drop(active_guard);
             return Ok(());
         }
-        drop(ctrl_app);
-        drop(data_app);
-        drop(caller_sock);
 
         let ep_shutdown = self.inner.shutdown_tx.subscribe();
         let (ch_cancel_tx, ch_cancel_rx) = watch::channel(false);

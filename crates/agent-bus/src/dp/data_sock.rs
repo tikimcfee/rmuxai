@@ -15,6 +15,7 @@
 //!   - Split `paired_control = true` (or `datagram` / `latest_wins`): replies with
 //!     `{"ok":true,...}\n` + `[ctrl_fd, data_fd]` in ONE `SCM_RIGHTS` message
 //!     (matching `glyph-host::dial_data_socket_split` + `local-sock::recv_split_pair`!).
+//!     The client must then close this socket: busd holds its copies of the pair until it does.
 
 use std::io;
 use std::os::fd::AsRawFd;
