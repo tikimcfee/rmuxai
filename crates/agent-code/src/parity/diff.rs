@@ -1,12 +1,31 @@
 //! Pure diffing of tests, multisets, Cargo manifests/lockfiles, and pure-move classification.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
-use super::scan::{TestRecord, skip_quoted_string, try_skip_char_literal, try_skip_raw_string};
+use super::scan::{
+    ExternalModMount, TestRecord, skip_quoted_string, try_skip_char_literal, try_skip_raw_string,
+};
 use super::{
     ApiSurfaceDelta, ChangeKind, DepChange, DepEntry, DependencyDelta, ItemSetDelta, LockPackage,
     LockPackageChange, ModifiedTest, MoveAnalysis, RenamedTest, SafetyLintDelta, TestDelta,
 };
+
+fn attr_diff(bt: &TestRecord, ht: &TestRecord) -> (Vec<String>, Vec<String>) {
+    let attrs_added: Vec<String> = ht
+        .attrs
+        .iter()
+        .filter(|a| !bt.attrs.contains(a))
+        .cloned()
+        .collect();
+    let attrs_removed: Vec<String> = bt
+        .attrs
+        .iter()
+        .filter(|a| !ht.attrs.contains(a))
+        .cloned()
+        .collect();
+    (attrs_added, attrs_removed)
+}
 
 pub(super) fn diff_tests(base: &[TestRecord], head: &[TestRecord]) -> TestDelta {
     let mut head_by_qual: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
@@ -28,18 +47,7 @@ pub(super) fn diff_tests(base: &[TestRecord], head: &[TestRecord]) -> TestDelta 
             matched_head[hi] = true;
             let ht = &head[hi];
             let body_changed = bt.body_hash != ht.body_hash;
-            let attrs_added: Vec<String> = ht
-                .attrs
-                .iter()
-                .filter(|a| !bt.attrs.contains(a))
-                .cloned()
-                .collect();
-            let attrs_removed: Vec<String> = bt
-                .attrs
-                .iter()
-                .filter(|a| !ht.attrs.contains(a))
-                .cloned()
-                .collect();
+            let (attrs_added, attrs_removed) = attr_diff(bt, ht);
             if body_changed || !attrs_added.is_empty() || !attrs_removed.is_empty() {
                 modified.push(ModifiedTest {
                     name: bt.qualified.clone(),
@@ -53,7 +61,30 @@ pub(super) fn diff_tests(base: &[TestRecord], head: &[TestRecord]) -> TestDelta 
 
     let mut renamed = Vec::new();
 
-    // Pass 2: same bare name AND identical body hash (clean module move).
+    // Pass 2a: same bare name AND identical body hash AND identical attrs (clean module move).
+    for (bi, bt) in base.iter().enumerate() {
+        if matched_base[bi] {
+            continue;
+        }
+        if let Some(hi) = head.iter().enumerate().find_map(|(hi, ht)| {
+            (!matched_head[hi]
+                && ht.bare == bt.bare
+                && bt.body_hash != 0
+                && ht.body_hash == bt.body_hash
+                && ht.attrs == bt.attrs)
+                .then_some(hi)
+        }) {
+            matched_base[bi] = true;
+            matched_head[hi] = true;
+            renamed.push(RenamedTest {
+                from: bt.qualified.clone(),
+                to: head[hi].qualified.clone(),
+                same_body: true,
+            });
+        }
+    }
+
+    // Pass 2b: same bare name AND identical body hash, but changed attributes (`#[ignore]`, etc.).
     for (bi, bt) in base.iter().enumerate() {
         if matched_base[bi] {
             continue;
@@ -67,6 +98,35 @@ pub(super) fn diff_tests(base: &[TestRecord], head: &[TestRecord]) -> TestDelta 
         }) {
             matched_base[bi] = true;
             matched_head[hi] = true;
+            let ht = &head[hi];
+            let (attrs_added, attrs_removed) = attr_diff(bt, ht);
+            renamed.push(RenamedTest {
+                from: bt.qualified.clone(),
+                to: ht.qualified.clone(),
+                same_body: true,
+            });
+            if !attrs_added.is_empty() || !attrs_removed.is_empty() {
+                modified.push(ModifiedTest {
+                    name: ht.qualified.clone(),
+                    body_changed: false,
+                    attrs_added,
+                    attrs_removed,
+                });
+            }
+        }
+    }
+
+    // Pass 3a: identical non-zero body hash AND identical attrs (renamed test function).
+    for (bi, bt) in base.iter().enumerate() {
+        if matched_base[bi] || bt.body_hash == 0 {
+            continue;
+        }
+        if let Some(hi) = head.iter().enumerate().find_map(|(hi, ht)| {
+            (!matched_head[hi] && ht.body_hash == bt.body_hash && ht.attrs == bt.attrs)
+                .then_some(hi)
+        }) {
+            matched_base[bi] = true;
+            matched_head[hi] = true;
             renamed.push(RenamedTest {
                 from: bt.qualified.clone(),
                 to: head[hi].qualified.clone(),
@@ -75,7 +135,7 @@ pub(super) fn diff_tests(base: &[TestRecord], head: &[TestRecord]) -> TestDelta 
         }
     }
 
-    // Pass 3: identical non-zero body hash (renamed test function).
+    // Pass 3b: identical non-zero body hash with attribute drift.
     for (bi, bt) in base.iter().enumerate() {
         if matched_base[bi] || bt.body_hash == 0 {
             continue;
@@ -87,15 +147,25 @@ pub(super) fn diff_tests(base: &[TestRecord], head: &[TestRecord]) -> TestDelta 
         {
             matched_base[bi] = true;
             matched_head[hi] = true;
+            let ht = &head[hi];
+            let (attrs_added, attrs_removed) = attr_diff(bt, ht);
             renamed.push(RenamedTest {
                 from: bt.qualified.clone(),
-                to: head[hi].qualified.clone(),
+                to: ht.qualified.clone(),
                 same_body: true,
             });
+            if !attrs_added.is_empty() || !attrs_removed.is_empty() {
+                modified.push(ModifiedTest {
+                    name: ht.qualified.clone(),
+                    body_changed: false,
+                    attrs_added,
+                    attrs_removed,
+                });
+            }
         }
     }
 
-    // Pass 4: unique bare name move with edited body.
+    // Pass 4: unique bare name move with edited body (and optional attr drift).
     for (bi, bt) in base.iter().enumerate() {
         if matched_base[bi] {
             continue;
@@ -109,11 +179,21 @@ pub(super) fn diff_tests(base: &[TestRecord], head: &[TestRecord]) -> TestDelta 
             let hi = candidates[0];
             matched_base[bi] = true;
             matched_head[hi] = true;
+            let ht = &head[hi];
+            let (attrs_added, attrs_removed) = attr_diff(bt, ht);
             renamed.push(RenamedTest {
                 from: bt.qualified.clone(),
-                to: head[hi].qualified.clone(),
+                to: ht.qualified.clone(),
                 same_body: false,
             });
+            if !attrs_added.is_empty() || !attrs_removed.is_empty() {
+                modified.push(ModifiedTest {
+                    name: ht.qualified.clone(),
+                    body_changed: true,
+                    attrs_added,
+                    attrs_removed,
+                });
+            }
         }
     }
 
@@ -344,6 +424,7 @@ fn parse_cargo_toml_entries(src: &str) -> Result<BTreeMap<(String, String), Stri
         "build-dependencies",
         "features",
         "lints",
+        "lib",
     ] {
         if let Some(tbl) = root.get(sec).and_then(toml::Value::as_table) {
             collect_table(&mut out, sec, tbl);
@@ -356,7 +437,7 @@ fn parse_cargo_toml_entries(src: &str) -> Result<BTreeMap<(String, String), Stri
         if let Some(tbl) = ws.get("lints").and_then(toml::Value::as_table) {
             collect_table(&mut out, "workspace.lints", tbl);
         }
-        for key in ["members", "exclude"] {
+        for key in ["members", "default-members", "exclude"] {
             if let Some(v) = ws.get(key) {
                 out.insert(
                     ("workspace".to_string(), key.to_string()),
@@ -366,9 +447,22 @@ fn parse_cargo_toml_entries(src: &str) -> Result<BTreeMap<(String, String), Stri
         }
     }
     if let Some(pkg) = root.get("package").and_then(toml::Value::as_table) {
-        for key in ["autotests", "autobenches", "autobins", "autoexamples"] {
+        for key in [
+            "edition",
+            "autotests",
+            "autobenches",
+            "autobins",
+            "autoexamples",
+        ] {
             if let Some(v) = pkg.get(key) {
                 out.insert(("package".to_string(), key.to_string()), canonical_toml(v));
+            }
+        }
+    }
+    if let Some(profiles) = root.get("profile").and_then(toml::Value::as_table) {
+        for (prof_name, prof_val) in profiles {
+            if let Some(tbl) = prof_val.as_table() {
+                collect_table(&mut out, &format!("profile.{prof_name}"), tbl);
             }
         }
     }
@@ -391,15 +485,17 @@ fn parse_cargo_toml_entries(src: &str) -> Result<BTreeMap<(String, String), Stri
             }
         }
     }
-    if let Some(tests) = root.get("test").and_then(toml::Value::as_array) {
-        for (idx, t) in tests.iter().enumerate() {
-            let name = t
-                .as_table()
-                .and_then(|tb| tb.get("name"))
-                .and_then(toml::Value::as_str)
-                .map(ToString::to_string)
-                .unwrap_or_else(|| format!("#{idx}"));
-            out.insert(("test".to_string(), name), canonical_toml(t));
+    for array_sec in ["test", "bench"] {
+        if let Some(items) = root.get(array_sec).and_then(toml::Value::as_array) {
+            for (idx, t) in items.iter().enumerate() {
+                let name = t
+                    .as_table()
+                    .and_then(|tb| tb.get("name"))
+                    .and_then(toml::Value::as_str)
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| format!("#{idx}"));
+                out.insert((array_sec.to_string(), name), canonical_toml(t));
+            }
         }
     }
     Ok(out)
@@ -534,26 +630,97 @@ fn strip_rust_comments(src: &str) -> String {
     out
 }
 
+fn is_glue_use_prefix(trimmed: &str) -> bool {
+    if trimmed.starts_with("use ") || trimmed.starts_with("extern crate ") {
+        return true;
+    }
+    if let Some(after_pub) = trimmed.strip_prefix("pub") {
+        let rest = if let Some(r) = after_pub.strip_prefix('(') {
+            let Some((_, after_paren)) = r.split_once(')') else {
+                return false;
+            };
+            after_paren.trim_start()
+        } else if after_pub.starts_with(char::is_whitespace) {
+            after_pub.trim_start()
+        } else {
+            return false;
+        };
+        return rest.starts_with("use ") || rest.starts_with("extern crate ");
+    }
+    false
+}
+
+fn is_plain_mod_glue_line(trimmed: &str) -> bool {
+    let rest = if let Some(after_pub) = trimmed.strip_prefix("pub") {
+        if let Some(r) = after_pub.strip_prefix('(') {
+            let Some((_, after_paren)) = r.split_once(')') else {
+                return false;
+            };
+            after_paren.trim_start()
+        } else if after_pub.starts_with(char::is_whitespace) {
+            after_pub.trim_start()
+        } else {
+            return false;
+        }
+    } else {
+        trimmed
+    };
+    let Some(after_mod) = rest.strip_prefix("mod ") else {
+        return false;
+    };
+    let body = after_mod.trim();
+    let Some(name) = body
+        .strip_suffix(';')
+        .or_else(|| body.strip_suffix('{'))
+        .map(str::trim)
+    else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'#')
+}
+
+/// Extracts non-glue semantic body lines from comment-stripped Rust source.
+///
+/// Structural module/import glue (`use ...;`, `pub(...) use ...;`, `extern crate ...;`,
+/// `mod <name>;`, `mod <name> {`, standalone `{`/`}`, and `#[cfg(test)]`) is excluded so
+/// pure file splits and module renames achieve 0 unmatched body lines, while EVERY real
+/// statement, expression, signature, and attribute line is preserved verbatim.
 fn semantic_code_lines(src: &str) -> BTreeMap<String, usize> {
     let stripped = strip_rust_comments(src);
     let mut lines = BTreeMap::new();
+    let mut in_multiline_use = false;
+
     for raw in stripped.lines() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty()
-            || trimmed == "{"
+        let mut trimmed = raw.trim();
+        if in_multiline_use {
+            if let Some((_, tail)) = trimmed.split_once(';') {
+                in_multiline_use = false;
+                trimmed = tail.trim();
+            } else {
+                continue;
+            }
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_glue_use_prefix(trimmed) {
+            if let Some((_, tail)) = trimmed.split_once(';') {
+                trimmed = tail.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+            } else {
+                in_multiline_use = true;
+                continue;
+            }
+        }
+        if trimmed == "{"
             || trimmed == "}"
             || trimmed == "#[cfg(test)]"
-            || trimmed.starts_with("use ")
-            || trimmed.starts_with("pub use ")
-            || trimmed.starts_with("pub(crate) use ")
-            || trimmed.starts_with("pub(super) use ")
-            || (trimmed.starts_with("mod ") && (trimmed.ends_with(';') || trimmed.ends_with('{')))
-            || (trimmed.starts_with("pub mod ")
-                && (trimmed.ends_with(';') || trimmed.ends_with('{')))
-            || (trimmed.starts_with("pub(crate) mod ")
-                && (trimmed.ends_with(';') || trimmed.ends_with('{')))
-            || (trimmed.starts_with("pub(super) mod ")
-                && (trimmed.ends_with(';') || trimmed.ends_with('{')))
+            || is_plain_mod_glue_line(trimmed)
         {
             continue;
         }
@@ -562,15 +729,121 @@ fn semantic_code_lines(src: &str) -> BTreeMap<String, usize> {
     lines
 }
 
-pub(super) fn classify_move_vs_rewrite(
+fn expected_parent_files(path: &str) -> Vec<String> {
+    let p = Path::new(path);
+    let file_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if matches!(file_name, "lib.rs" | "main.rs" | "build.rs") {
+        return Vec::new();
+    }
+    let dir = if file_name == "mod.rs" {
+        p.parent().and_then(Path::parent)
+    } else {
+        p.parent()
+    };
+    let Some(dir) = dir else {
+        return Vec::new();
+    };
+    let mut parents = Vec::new();
+    if let Some(dir_name) = dir.file_name().and_then(|s| s.to_str())
+        && !dir_name.is_empty()
+        && let Some(grandparent) = dir.parent()
+    {
+        let sibling = grandparent.join(format!("{dir_name}.rs"));
+        let s = sibling.to_string_lossy().replace('\\', "/");
+        if !s.is_empty() {
+            parents.push(s);
+        }
+    }
+    for root_name in ["mod.rs", "lib.rs", "main.rs"] {
+        let cand = dir.join(root_name).to_string_lossy().replace('\\', "/");
+        if cand != path && !cand.is_empty() {
+            parents.push(cand);
+        }
+    }
+    parents
+}
+
+/// Checks external `mod <name>;` mount consistency between `base` and `head`:
+/// - Allows honest renames (`src/a.rs` + `src/a/tests.rs` -> `src/b.rs` + `src/b/tests.rs`)
+///   and inlining (`src/a/mod.rs` + `src/a/tests.rs` -> `src/a.rs`) because the old target
+///   file was deleted from its old path (`base_rs` has it, `head_rs` does not).
+/// - Flags any dropped `mod <name>;` (plain or `#[cfg(test)]`) whose target file either
+///   remains in `head_rs` unmounted OR was untouched on disk (absent from `base_rs`) and not
+///   mounted elsewhere in `head`.
+/// - Flags any newly added submodule file in `head_rs` whose parent file is present in
+///   `head_rs` yet fails to mount it.
+fn check_mod_mounts(
     base_rs: &BTreeMap<&str, &str>,
     head_rs: &BTreeMap<&str, &str>,
-    tests: &TestDelta,
-    safety: &SafetyLintDelta,
-    deps: &DependencyDelta,
-    api: &ApiSurfaceDelta,
-    test_mod_decls: &ItemSetDelta,
-) -> MoveAnalysis {
+    base_mounts: &[ExternalModMount],
+    head_mounts: &[ExternalModMount],
+) -> Vec<String> {
+    let head_mounted_paths: BTreeSet<&str> = head_mounts
+        .iter()
+        .flat_map(|m| m.candidate_paths.iter().map(String::as_str))
+        .collect();
+
+    let mut issues = Vec::new();
+
+    for m in base_mounts {
+        let still_mounted_same_target = m
+            .candidate_paths
+            .iter()
+            .any(|p| head_mounted_paths.contains(p.as_str()));
+        if still_mounted_same_target {
+            continue;
+        }
+        let target_deleted_or_moved = m
+            .candidate_paths
+            .iter()
+            .any(|p| base_rs.contains_key(p.as_str()) && !head_rs.contains_key(p.as_str()));
+        if target_deleted_or_moved {
+            continue;
+        }
+        let kind = if m.is_cfg_test { "#[cfg(test)] " } else { "" };
+        issues.push(format!(
+            "dropped {kind}mod `{}` in {}",
+            m.mod_name, m.parent_file
+        ));
+    }
+
+    for &q in head_rs.keys() {
+        if base_rs.contains_key(q) || head_mounted_paths.contains(q) {
+            continue;
+        }
+        let parent_present = expected_parent_files(q)
+            .iter()
+            .any(|p| head_rs.contains_key(p.as_str()));
+        if parent_present {
+            issues.push(format!("unmounted new Rust module `{q}`"));
+        }
+    }
+
+    issues.sort();
+    issues.dedup();
+    issues
+}
+
+pub(super) struct MoveCheckInputs<'a> {
+    pub(super) base_rs: &'a BTreeMap<&'a str, &'a str>,
+    pub(super) head_rs: &'a BTreeMap<&'a str, &'a str>,
+    pub(super) tests: &'a TestDelta,
+    pub(super) safety: &'a SafetyLintDelta,
+    pub(super) unsafe_bodies_neutral: bool,
+    pub(super) deps: &'a DependencyDelta,
+    pub(super) api: &'a ApiSurfaceDelta,
+    pub(super) base_mounts: &'a [ExternalModMount],
+    pub(super) head_mounts: &'a [ExternalModMount],
+}
+
+pub(super) fn classify_move_vs_rewrite(inp: &MoveCheckInputs<'_>) -> MoveAnalysis {
+    let base_rs = inp.base_rs;
+    let head_rs = inp.head_rs;
+    let tests = inp.tests;
+    let safety = inp.safety;
+    let deps = inp.deps;
+    let api = inp.api;
+
     if base_rs.is_empty() && head_rs.is_empty() {
         return MoveAnalysis {
             kind: ChangeKind::NoRustChanges,
@@ -625,28 +898,48 @@ pub(super) fn classify_move_vs_rewrite(
         .saturating_mul(100)
         .checked_div(denom)
         .map_or(0, |pct| pct.min(100)) as u8;
+    let unmatched_removed = removed_code_lines.saturating_sub(matched_moved_lines);
+    let unmatched_added = added_code_lines.saturating_sub(matched_moved_lines);
 
+    let mod_mount_issues = check_mod_mounts(base_rs, head_rs, inp.base_mounts, inp.head_mounts);
+    let zero_mod_mount_drift = mod_mount_issues.is_empty();
+    let zero_unmatched_body_lines = removed_code_lines > 0
+        && added_code_lines > 0
+        && unmatched_removed == 0
+        && unmatched_added == 0;
     let zero_test_drift = tests.delta == 0
         && tests.added.is_empty()
         && tests.removed.is_empty()
         && tests.modified.is_empty()
-        && test_mod_decls.removed.is_empty();
+        && tests.renamed.iter().all(|r| r.same_body);
+    let unsafe_code_guard_changed = safety
+        .added_lint_guards
+        .iter()
+        .chain(safety.removed_lint_guards.iter())
+        .any(|g| g.contains("unsafe_code"));
     let zero_safety_drift = safety.unsafe_usages.delta == 0
+        && inp.unsafe_bodies_neutral
         && safety.safety_comments.delta == 0
+        && !unsafe_code_guard_changed;
+    let zero_sleep_drift = safety.test_sleeps.delta == 0;
+    let zero_dep_drift = deps.is_empty();
+    let zero_pub_drift = api.pub_items.is_neutral();
+    let zero_attr_drift = api.serde_attrs.is_neutral()
+        && api.cfg_attrs.is_neutral()
         && safety.allow_attrs.delta == 0
         && safety.added_allows.is_empty()
         && safety.removed_allows.is_empty()
         && safety.expect_attrs.delta == 0
-        && safety.test_sleeps.delta == 0;
-    let zero_dep_drift = deps.is_empty();
-    let zero_pub_drift = api.pub_items.is_neutral();
-    let zero_attr_drift = api.serde_attrs.is_neutral() && api.cfg_attrs.is_neutral();
+        && safety.added_expects.is_empty()
+        && safety.removed_expects.is_empty()
+        && safety.added_lint_guards.is_empty()
+        && safety.removed_lint_guards.is_empty();
 
     let mut drift_reasons = Vec::new();
-    if !test_mod_decls.removed.is_empty() {
+    if !zero_mod_mount_drift {
         drift_reasons.push(format!(
-            "removed #[cfg(test)] mod declaration(s): {}",
-            test_mod_decls.removed.join(", ")
+            "module mount drift: {}",
+            mod_mount_issues.join(", ")
         ));
     }
     if tests.delta != 0 || !tests.added.is_empty() || !tests.removed.is_empty() {
@@ -654,12 +947,20 @@ pub(super) fn classify_move_vs_rewrite(
     }
     if !tests.modified.is_empty() {
         drift_reasons.push(format!(
-            "{} existing test(s) changed body or attributes",
+            "{} test(s) changed body or attributes",
             tests.modified.len()
         ));
     }
+    if tests.renamed.iter().any(|r| !r.same_body) {
+        drift_reasons.push("moved/renamed test(s) changed body".to_string());
+    }
     if !zero_safety_drift {
-        drift_reasons.push("safety/lint markers changed".to_string());
+        drift_reasons.push(
+            "unsafe bodies, SAFETY: comments, or unsafe_code lint guards changed".to_string(),
+        );
+    }
+    if !zero_sleep_drift {
+        drift_reasons.push(format!("test sleeps delta {:+}", safety.test_sleeps.delta));
     }
     if !zero_dep_drift {
         drift_reasons.push("Cargo manifests/lockfile changed".to_string());
@@ -672,11 +973,16 @@ pub(super) fn classify_move_vs_rewrite(
         ));
     }
     if !zero_attr_drift {
-        drift_reasons.push("#[serde] or #[cfg] attributes changed".to_string());
+        drift_reasons.push("#[serde], #[cfg], or lint attributes changed".to_string());
+    }
+    if denom > 0 && !zero_unmatched_body_lines {
+        drift_reasons.push(format!(
+            "unmatched body lines (+{unmatched_added}/-{unmatched_removed})"
+        ));
     }
 
     let mut reasons = Vec::new();
-    let kind = if !test_mod_decls.removed.is_empty() {
+    let kind = if !zero_mod_mount_drift {
         reasons.extend(drift_reasons);
         ChangeKind::Rewrite
     } else if denom == 0 {
@@ -695,20 +1001,20 @@ pub(super) fn classify_move_vs_rewrite(
             reasons.extend(drift_reasons);
             ChangeKind::Rewrite
         }
-    } else if move_ratio_pct >= 95
-        && removed_code_lines > 0
-        && added_code_lines > 0
+    } else if zero_unmatched_body_lines
         && zero_test_drift
         && zero_safety_drift
+        && zero_sleep_drift
         && zero_dep_drift
         && zero_pub_drift
         && zero_attr_drift
     {
         reasons.push(format!(
-            "{move_ratio_pct}% of changed Rust lines matched identically across files"
+            "100% of changed Rust body lines matched identically across files ({matched_moved_lines}/{denom})"
         ));
         reasons.push(
-            "zero test, safety/lint, dependency, pub API, #[serde], or #[cfg] drift".to_string(),
+            "zero test, safety/lint, sleep, dependency, pub API, attribute, or module-mount drift"
+                .to_string(),
         );
         ChangeKind::PureMove
     } else if move_ratio_pct >= 75 && removed_code_lines > 0 && added_code_lines > 0 {

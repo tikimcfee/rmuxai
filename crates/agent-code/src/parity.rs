@@ -106,6 +106,14 @@ pub struct SafetyLintDelta {
     pub added_allows: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_allows: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_expects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_expects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added_lint_guards: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_lint_guards: Vec<String>,
 }
 
 /// One dependency entry in a `Cargo.toml` manifest.
@@ -419,6 +427,12 @@ pub fn analyze_parity(input: &ParityInput) -> ParityReport {
     let tests = diff::diff_tests(&base_metrics.tests, &head_metrics.tests);
 
     let allows_delta = diff::diff_multiset(&base_metrics.allows, &head_metrics.allows);
+    let expects_delta = diff::diff_multiset(&base_metrics.expects, &head_metrics.expects);
+    let lint_guards_delta =
+        diff::diff_multiset(&base_metrics.lint_guards, &head_metrics.lint_guards);
+    let unsafe_bodies_neutral =
+        diff::diff_multiset(&base_metrics.unsafe_bodies, &head_metrics.unsafe_bodies).is_neutral();
+
     let safety_and_lint = SafetyLintDelta {
         unsafe_usages: CountDelta::from_counts(
             base_metrics.unsafe_count,
@@ -429,10 +443,14 @@ pub fn analyze_parity(input: &ParityInput) -> ParityReport {
             head_metrics.safety_comments,
         ),
         allow_attrs: CountDelta::from_counts(allows_delta.base_count, allows_delta.head_count),
-        expect_attrs: CountDelta::from_counts(base_metrics.expect_count, head_metrics.expect_count),
+        expect_attrs: CountDelta::from_counts(expects_delta.base_count, expects_delta.head_count),
         test_sleeps: CountDelta::from_counts(base_metrics.test_sleeps, head_metrics.test_sleeps),
         added_allows: allows_delta.added,
         removed_allows: allows_delta.removed,
+        added_expects: expects_delta.added,
+        removed_expects: expects_delta.removed,
+        added_lint_guards: lint_guards_delta.added,
+        removed_lint_guards: lint_guards_delta.removed,
     };
 
     let dependencies = diff::diff_dependencies(&input.base_files, &input.head_files);
@@ -443,18 +461,17 @@ pub fn analyze_parity(input: &ParityInput) -> ParityReport {
         cfg_attrs: diff::diff_multiset(&base_metrics.cfg_attrs, &head_metrics.cfg_attrs),
     };
 
-    let test_mod_decls =
-        diff::diff_multiset(&base_metrics.test_mod_decls, &head_metrics.test_mod_decls);
-
-    let move_analysis = diff::classify_move_vs_rewrite(
-        &base_rs,
-        &head_rs,
-        &tests,
-        &safety_and_lint,
-        &dependencies,
-        &api_surface,
-        &test_mod_decls,
-    );
+    let move_analysis = diff::classify_move_vs_rewrite(&diff::MoveCheckInputs {
+        base_rs: &base_rs,
+        head_rs: &head_rs,
+        tests: &tests,
+        safety: &safety_and_lint,
+        unsafe_bodies_neutral,
+        deps: &dependencies,
+        api: &api_surface,
+        base_mounts: &base_metrics.external_mod_mounts,
+        head_mounts: &head_metrics.external_mod_mounts,
+    });
 
     ParityReport {
         repo: input.repo.clone(),
@@ -1151,5 +1168,513 @@ mod tests {
         );
         assert_eq!(three.files_changed[0].added_lines, 2);
         assert_eq!(three.files_changed[0].removed_lines, 0);
+    }
+
+    #[test]
+    fn honest_module_and_submod_rename_is_pure_move_and_unmounted_rename_is_rewrite() {
+        let mod_src = "#[cfg(test)]\nmod tests;\npub fn compute(v: i32) -> i32 {\n    v + 1\n}\n";
+        let tests_src = "use super::compute;\n#[test]\nfn checks_compute() {\n    assert_eq!(compute(2), 3);\n}\n";
+
+        // Honest byte-identical rename: src/a.rs + src/a/tests.rs -> src/b.rs + src/b/tests.rs
+        let renamed = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([
+                ("src/a.rs".into(), mod_src.into()),
+                ("src/a/tests.rs".into(), tests_src.into()),
+            ]),
+            head_files: BTreeMap::from([
+                ("src/b.rs".into(), mod_src.into()),
+                ("src/b/tests.rs".into(), tests_src.into()),
+            ]),
+            ..Default::default()
+        });
+        assert_eq!(
+            renamed.move_analysis.kind,
+            ChangeKind::PureMove,
+            "honest module + test submodule rename must be PureMove: {:?}",
+            renamed.move_analysis
+        );
+
+        // Dropping `#[cfg(test)] mod tests;` in src/b.rs leaves src/b/tests.rs unmounted -> Rewrite!
+        let unmounted_mod_src = "pub fn compute(v: i32) -> i32 {\n    v + 1\n}\n";
+        let unmounted = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([
+                ("src/a.rs".into(), mod_src.into()),
+                ("src/a/tests.rs".into(), tests_src.into()),
+            ]),
+            head_files: BTreeMap::from([
+                ("src/b.rs".into(), unmounted_mod_src.into()),
+                ("src/b/tests.rs".into(), tests_src.into()),
+            ]),
+            ..Default::default()
+        });
+        assert_eq!(unmounted.move_analysis.kind, ChangeKind::Rewrite);
+    }
+
+    #[test]
+    fn dropped_plain_mod_decl_vetoes_pure_move_even_with_100pct_matched_body() {
+        let moved_body = "pub fn stable() -> i32 {\n    let a = 1;\n    let b = 2;\n    a + b\n}\n";
+        let report = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([
+                ("src/a.rs".into(), moved_body.into()),
+                (
+                    "tests/integration/main.rs".into(),
+                    "mod foo;\nmod bar;\n".into(),
+                ),
+            ]),
+            head_files: BTreeMap::from([
+                ("src/b.rs".into(), moved_body.into()),
+                ("tests/integration/main.rs".into(), "mod foo;\n".into()),
+            ]),
+            ..Default::default()
+        });
+        assert_eq!(report.move_analysis.move_ratio_pct, 100);
+        assert_eq!(report.move_analysis.kind, ChangeKind::Rewrite);
+        assert!(
+            report
+                .move_analysis
+                .reasons
+                .iter()
+                .any(|r| r.contains("dropped mod `bar`")),
+            "{:?}",
+            report.move_analysis.reasons
+        );
+    }
+
+    #[test]
+    fn large_move_with_small_body_edit_is_never_pure_move() {
+        let filler = (0..400)
+            .map(|i| format!("    let v_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let base_deref = format!("pub fn bump(x: &mut i32) {{\n    *x += 1;\n{filler}\n}}\n");
+        let head_deref =
+            format!("pub fn bump(x: &mut i32) {{\n    *x += 2;\n    *x += 3;\n{filler}\n}}\n");
+        let deref_rep = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([("src/a.rs".into(), base_deref)]),
+            head_files: BTreeMap::from([("src/b.rs".into(), head_deref)]),
+            ..Default::default()
+        });
+        assert!(deref_rep.move_analysis.move_ratio_pct >= 95);
+        assert_ne!(deref_rep.move_analysis.kind, ChangeKind::PureMove);
+
+        let base_branch =
+            format!("pub fn cond(x: i32) {{\n    if x > 0 {{\n{filler}\n    }}\n}}\n");
+        let head_branch =
+            format!("pub fn cond(x: i32) {{\n    if x >= 0 {{ other(); }}\n{filler}\n}}\n");
+        let branch_rep = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([("src/a.rs".into(), base_branch)]),
+            head_files: BTreeMap::from([("src/b.rs".into(), head_branch)]),
+            ..Default::default()
+        });
+        assert!(branch_rep.move_analysis.move_ratio_pct >= 95);
+        assert_ne!(branch_rep.move_analysis.kind, ChangeKind::PureMove);
+    }
+
+    #[test]
+    fn isolated_pure_move_veto_zero_dep_drift() {
+        let body = "pub fn f() -> i32 {\n    let x = 1;\n    x + 1\n}\n";
+        let report = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([
+                ("src/a.rs".into(), body.into()),
+                (
+                    "Cargo.toml".into(),
+                    "[dependencies]\nserde = \"1\"\n".into(),
+                ),
+            ]),
+            head_files: BTreeMap::from([
+                ("src/b.rs".into(), body.into()),
+                (
+                    "Cargo.toml".into(),
+                    "[dependencies]\nserde = \"1\"\nanyhow = \"1\"\n".into(),
+                ),
+            ]),
+            ..Default::default()
+        });
+        assert_eq!(report.move_analysis.move_ratio_pct, 100);
+        assert_ne!(report.move_analysis.kind, ChangeKind::PureMove);
+    }
+
+    #[test]
+    fn isolated_pure_move_veto_zero_pub_drift_and_pub_fields_variants_trait_items() {
+        // Isolated 100%-body-matched move where ONLY a glue `pub use` external re-export changes.
+        let body = "pub fn f() -> i32 {\n    let x = 1;\n    x + 1\n}\n";
+        let isolated = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([("src/a.rs".into(), body.into())]),
+            head_files: BTreeMap::from([(
+                "src/b.rs".into(),
+                format!("pub use ext_crate::Thing;\n{body}"),
+            )]),
+            ..Default::default()
+        });
+        assert_eq!(isolated.move_analysis.move_ratio_pct, 100);
+        assert_eq!(isolated.api_surface.pub_items.delta, 1);
+        assert_ne!(isolated.move_analysis.kind, ChangeKind::PureMove);
+
+        // Pub struct field addition, pub enum variant addition, pub trait method addition.
+        let base_api = "\
+pub struct S {
+    pub a: u32,
+}
+pub enum E {
+    One,
+}
+pub trait T {
+    fn first(&self);
+}
+";
+        let head_api = "\
+pub struct S {
+    pub a: u32,
+    pub b: String,
+}
+pub enum E {
+    One,
+    Two(u8),
+}
+pub trait T {
+    fn first(&self);
+    fn second(&self) -> bool;
+}
+";
+        let api_rep = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([("src/lib.rs".into(), base_api.into())]),
+            head_files: BTreeMap::from([("src/lib.rs".into(), head_api.into())]),
+            ..Default::default()
+        });
+        assert_eq!(api_rep.api_surface.pub_items.delta, 3);
+        assert_ne!(api_rep.move_analysis.kind, ChangeKind::PureMove);
+    }
+
+    #[test]
+    fn isolated_pure_move_veto_zero_attr_drift_expect_swap_and_forbid_removal() {
+        // Isolated 100%-body-matched move where ONLY glue `#[cfg(test)]` is dropped.
+        let base = "#[cfg(test)]\nfn helper() -> i32 {\n    42\n}\n";
+        let head = "fn helper() -> i32 {\n    42\n}\n";
+        let isolated = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([("src/a.rs".into(), base.into())]),
+            head_files: BTreeMap::from([("src/b.rs".into(), head.into())]),
+            ..Default::default()
+        });
+        assert_eq!(isolated.move_analysis.move_ratio_pct, 100);
+        assert_eq!(isolated.api_surface.cfg_attrs.delta, -1);
+        assert_ne!(isolated.move_analysis.kind, ChangeKind::PureMove);
+
+        // `#[expect(a)]` -> `#[expect(b)]` swap and `#![forbid(unsafe_code)]` removal.
+        let filler = (0..100)
+            .map(|i| format!("    let x_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let base_lint =
+            format!("#![forbid(unsafe_code)]\n#[expect(dead_code)]\npub fn f() {{\n{filler}\n}}\n");
+        let head_lint = format!("#[expect(unused_variables)]\npub fn f() {{\n{filler}\n}}\n");
+        let lint_rep = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([("src/a.rs".into(), base_lint)]),
+            head_files: BTreeMap::from([("src/b.rs".into(), head_lint)]),
+            ..Default::default()
+        });
+        assert_eq!(
+            lint_rep.safety_and_lint.added_expects,
+            vec!["expect(unused_variables)"]
+        );
+        assert_eq!(
+            lint_rep.safety_and_lint.removed_expects,
+            vec!["expect(dead_code)"]
+        );
+        assert_eq!(
+            lint_rep.safety_and_lint.removed_lint_guards,
+            vec!["forbid(unsafe_code)"]
+        );
+        assert!(
+            lint_rep
+                .move_analysis
+                .reasons
+                .iter()
+                .any(|r| r.contains("unsafe_code"))
+        );
+        assert!(
+            lint_rep
+                .move_analysis
+                .reasons
+                .iter()
+                .any(|r| r.contains("lint attributes"))
+        );
+        assert_ne!(lint_rep.move_analysis.kind, ChangeKind::PureMove);
+
+        // Isolated `#[expect(a)]` -> `#[expect(b)]` swap (count 1 -> 1) must also trigger lint-attr reason.
+        let base_exp = format!("#[expect(dead_code)]\npub fn f() {{\n{filler}\n}}\n");
+        let head_exp = format!("#[expect(unused_variables)]\npub fn f() {{\n{filler}\n}}\n");
+        let exp_rep = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([("src/a.rs".into(), base_exp)]),
+            head_files: BTreeMap::from([("src/b.rs".into(), head_exp)]),
+            ..Default::default()
+        });
+        assert_eq!(exp_rep.safety_and_lint.expect_attrs.delta, 0);
+        assert!(
+            exp_rep
+                .move_analysis
+                .reasons
+                .iter()
+                .any(|r| r.contains("lint attributes")),
+            "{:?}",
+            exp_rep.move_analysis.reasons
+        );
+        assert_ne!(exp_rep.move_analysis.kind, ChangeKind::PureMove);
+    }
+
+    #[test]
+    fn isolated_pure_move_veto_zero_safety_drift_and_unsafe_body_edit() {
+        // Isolated 100%-body-matched move where ONLY a `// SAFETY:` comment is removed.
+        let base =
+            "// SAFETY: valid pointer\npub fn read(p: *const u8) -> u8 {\n    unsafe { *p }\n}\n";
+        let head = "pub fn read(p: *const u8) -> u8 {\n    unsafe { *p }\n}\n";
+        let isolated = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([("src/a.rs".into(), base.into())]),
+            head_files: BTreeMap::from([("src/b.rs".into(), head.into())]),
+            ..Default::default()
+        });
+        assert_eq!(isolated.move_analysis.move_ratio_pct, 100);
+        assert_eq!(isolated.safety_and_lint.safety_comments.delta, -1);
+        assert_ne!(isolated.move_analysis.kind, ChangeKind::PureMove);
+
+        // Moving a statement into `unsafe { ... }` keeps body lines 100% matched AND unsafe count
+        // 1->1, so ONLY `unsafe_bodies_neutral` catches the widened unsafe block!
+        let base_widen = "pub fn f(p: *const u8) -> u8 {\n    let a = 1u8;\n    unsafe {\n        *p + a\n    }\n}\n";
+        let head_widen = "pub fn f(p: *const u8) -> u8 {\n    unsafe {\n        let a = 1u8;\n        *p + a\n    }\n}\n";
+        let widen_rep = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([("src/a.rs".into(), base_widen.into())]),
+            head_files: BTreeMap::from([("src/b.rs".into(), head_widen.into())]),
+            ..Default::default()
+        });
+        assert_eq!(widen_rep.move_analysis.move_ratio_pct, 100);
+        assert_eq!(widen_rep.safety_and_lint.unsafe_usages.delta, 0);
+        assert_ne!(widen_rep.move_analysis.kind, ChangeKind::PureMove);
+
+        // Changing `unsafe { *p }` -> `unsafe { *q }` keeps unsafe count 1->1, yet must veto PureMove!
+        let filler = (0..100)
+            .map(|i| format!("    let x_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let base_u = format!(
+            "pub fn read(p: *const u8, q: *const u8) -> u8 {{\n{filler}\n    let _ = q;\n    unsafe {{ *p }}\n}}\n"
+        );
+        let head_u = format!(
+            "pub fn read(p: *const u8, q: *const u8) -> u8 {{\n{filler}\n    let _ = p;\n    unsafe {{ *q }}\n}}\n"
+        );
+        let u_rep = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([("src/a.rs".into(), base_u)]),
+            head_files: BTreeMap::from([("src/b.rs".into(), head_u)]),
+            ..Default::default()
+        });
+        assert_eq!(u_rep.safety_and_lint.unsafe_usages.delta, 0);
+        assert_ne!(u_rep.move_analysis.kind, ChangeKind::PureMove);
+    }
+
+    #[test]
+    fn isolated_pure_move_veto_zero_sleep_drift() {
+        // Adding `use std::thread::sleep;` (skipped as glue!) turns `sleep(d);` in a test file
+        // into a real test sleep while keeping body lines 100% matched!
+        let base = "fn sleep(_d: u64) {}\n#[test]\nfn t() {\n    sleep(1);\n}\n";
+        let head =
+            "use std::thread::sleep;\nfn sleep(_d: u64) {}\n#[test]\nfn t() {\n    sleep(1);\n}\n";
+        let report = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([("tests/a.rs".into(), base.into())]),
+            head_files: BTreeMap::from([("tests/b.rs".into(), head.into())]),
+            ..Default::default()
+        });
+        assert_eq!(report.move_analysis.move_ratio_pct, 100);
+        assert_eq!(report.safety_and_lint.test_sleeps.delta, 1);
+        assert_ne!(report.move_analysis.kind, ChangeKind::PureMove);
+    }
+
+    #[test]
+    fn isolated_pure_move_veto_zero_test_drift_moved_gutted_ignored_and_semi_sig() {
+        // 1a. Moving `#[test]` from `fn t1` to `fn helper` keeps body lines 100% matched ->
+        // ONLY `zero_test_drift` catches it!
+        let base_move_attr = "\
+#[test]
+fn t1() {
+    assert_eq!(1, 1);
+}
+fn helper() {
+    assert_eq!(2, 2);
+}
+";
+        let head_move_attr = "\
+fn t1() {
+    assert_eq!(1, 1);
+}
+#[test]
+fn helper() {
+    assert_eq!(2, 2);
+}
+";
+        let attr_move_rep = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([("tests/a.rs".into(), base_move_attr.into())]),
+            head_files: BTreeMap::from([("tests/b.rs".into(), head_move_attr.into())]),
+            ..Default::default()
+        });
+        assert_eq!(attr_move_rep.move_analysis.move_ratio_pct, 100);
+        assert_eq!(attr_move_rep.tests.delta, 0);
+        assert_ne!(attr_move_rep.move_analysis.kind, ChangeKind::PureMove);
+
+        // 1b. Swapping interior line between `#[test] fn t1` and `fn helper` keeps body lines
+        // 100% matched and tests delta 0, so ONLY `renamed[].same_body == false` catches it!
+        let base_same_body = "\
+#[test]
+fn t1() {
+    assert_eq!(1, 1);
+}
+fn helper() {
+    assert_eq!(2, 2);
+}
+";
+        let head_same_body = "\
+#[test]
+fn t1() {
+    assert_eq!(2, 2);
+}
+fn helper() {
+    assert_eq!(1, 1);
+}
+";
+        let same_body_rep = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([("tests/a.rs".into(), base_same_body.into())]),
+            head_files: BTreeMap::from([("tests/b.rs".into(), head_same_body.into())]),
+            ..Default::default()
+        });
+        assert_eq!(same_body_rep.move_analysis.move_ratio_pct, 100);
+        assert!(same_body_rep.tests.added.is_empty());
+        assert!(same_body_rep.tests.removed.is_empty());
+        assert!(same_body_rep.tests.modified.is_empty());
+        assert!(same_body_rep.tests.renamed.iter().any(|r| !r.same_body));
+        assert_ne!(same_body_rep.move_analysis.kind, ChangeKind::PureMove);
+
+        // 2. Test moved AND gutted (`same_body == false`) -> NOT PureMove.
+        let filler = (0..100)
+            .map(|i| format!("pub fn f_{i}() -> i32 {{ {i} }}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let base_gut =
+            format!("{filler}\n#[test]\nfn checks() {{\n    assert_eq!(f_0(), 0);\n}}\n");
+        let head_gut = format!("{filler}\n#[test]\nfn checks() {{}}\n");
+        let gut_rep = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([("src/a.rs".into(), base_gut)]),
+            head_files: BTreeMap::from([("src/b.rs".into(), head_gut)]),
+            ..Default::default()
+        });
+        assert!(gut_rep.tests.renamed.iter().any(|r| !r.same_body));
+        assert_ne!(gut_rep.move_analysis.kind, ChangeKind::PureMove);
+
+        // 3. Test moved AND given `#[ignore]` -> NOT PureMove, flagged in `tests.modified`.
+        let base_ign =
+            format!("{filler}\n#[test]\nfn checks() {{\n    assert_eq!(f_0(), 0);\n}}\n");
+        let head_ign = format!(
+            "{filler}\n#[test]\n#[ignore]\nfn checks() {{\n    assert_eq!(f_0(), 0);\n}}\n"
+        );
+        let ign_rep = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([("src/a.rs".into(), base_ign)]),
+            head_files: BTreeMap::from([("src/b.rs".into(), head_ign)]),
+            ..Default::default()
+        });
+        assert!(
+            ign_rep
+                .tests
+                .modified
+                .iter()
+                .any(|m| m.attrs_added.iter().any(|a| a == "ignore")),
+            "{:?}",
+            ign_rep.tests
+        );
+        assert_ne!(ign_rep.move_analysis.kind, ChangeKind::PureMove);
+
+        // 4. Test whose signature contains `;` (`[u8; 4]`) gutted in place -> body hash != 0,
+        // so gutting is caught in `tests.modified`!
+        let base_arr = "#[test]\nfn with_arr() {\n    let _: [u8; 4] = [0; 4];\n}\n#[test]\nfn sig_arr(_x: [u8; 4]) {\n    assert_eq!(1 + 1, 2);\n}\n";
+        let head_arr = "#[test]\nfn with_arr() {\n    let _: [u8; 4] = [0; 4];\n}\n#[test]\nfn sig_arr(_x: [u8; 4]) {}\n";
+        let arr_rep = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([("tests/arr.rs".into(), base_arr.into())]),
+            head_files: BTreeMap::from([("tests/arr.rs".into(), head_arr.into())]),
+            ..Default::default()
+        });
+        assert_eq!(arr_rep.tests.modified.len(), 1);
+        assert!(arr_rep.tests.modified[0].body_changed);
+        assert_eq!(arr_rep.tests.modified[0].name, "tests::arr::sig_arr");
+    }
+
+    #[test]
+    fn detects_d9_sleep_forms_cargo_metadata_and_eof_attr_without_panicking() {
+        let head_test = "\
+use std::thread::sleep as nap;
+#[test]
+fn sleeps_every_way(_arr: [u8; 4]) {
+    ::std::thread::sleep(d);
+    std::thread::sleep_ms(5);
+    nap(d);
+    std::thread::sleep(d);
+}
+";
+        let base_toml = "\
+[package]
+name = \"demo\"
+edition = \"2021\"
+
+[workspace]
+members = [\"a\"]
+default-members = [\"a\"]
+
+[lib]
+test = true
+
+[[bench]]
+name = \"perf\"
+harness = true
+
+[profile.release]
+opt-level = 3
+";
+        let head_toml = "\
+[package]
+name = \"demo\"
+edition = \"2024\"
+
+[workspace]
+members = [\"a\"]
+default-members = [\"b\"]
+
+[lib]
+test = false
+
+[[bench]]
+name = \"perf\"
+harness = false
+
+[profile.release]
+opt-level = 2
+";
+        let report = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([
+                ("Cargo.toml".into(), base_toml.into()),
+                ("src/eof.rs".into(), "#[".into()),
+            ]),
+            head_files: BTreeMap::from([
+                ("src/lib.rs".into(), head_test.into()),
+                ("Cargo.toml".into(), head_toml.into()),
+                ("src/eof.rs".into(), "#![".into()),
+            ]),
+            ..Default::default()
+        });
+        assert_eq!(report.safety_and_lint.test_sleeps.head, 4);
+        let changed_sections: BTreeSet<&str> = report
+            .dependencies
+            .cargo_toml_changed
+            .iter()
+            .map(|c| c.section.as_str())
+            .collect();
+        for expected in ["package", "workspace", "lib", "bench", "profile.release"] {
+            assert!(
+                changed_sections.contains(expected),
+                "missing Cargo.toml delta for section {expected:?}; got {changed_sections:?}"
+            );
+        }
     }
 }

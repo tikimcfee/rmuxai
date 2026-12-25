@@ -94,6 +94,17 @@ pub trait SchemaStore {
 
 struct PgSchemaStore(Client);
 
+/// Validates `schema` as a strict `idx_test_*` identifier and builds the exact
+/// `DROP SCHEMA` SQL statement.
+pub fn build_drop_schema_sql(schema: &str) -> Result<String, String> {
+    if !is_valid_test_schema_name(schema) {
+        return Err(format!(
+            "refusing to drop unsafe or non-test schema identifier {schema:?}"
+        ));
+    }
+    Ok(format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
+}
+
 impl SchemaStore for PgSchemaStore {
     fn list_test_schemas(&mut self) -> Result<Vec<String>, String> {
         let rows = self
@@ -107,12 +118,7 @@ impl SchemaStore for PgSchemaStore {
     }
 
     fn drop_schema(&mut self, schema: &str) -> Result<(), String> {
-        if !is_valid_test_schema_name(schema) {
-            return Err(format!(
-                "refusing to drop unsafe or non-test schema identifier {schema:?}"
-            ));
-        }
-        let sql = format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE");
+        let sql = build_drop_schema_sql(schema)?;
         self.0
             .batch_execute(&sql)
             .map_err(|e| format!("dropping schema {schema}: {e}"))
@@ -171,7 +177,7 @@ pub fn extract_schema_pid(name: &str) -> Option<u32> {
 }
 
 /// Parses a Postgres connection string (`AGENT_INDEX_PG`) and refuses any non-local
-/// TCP host.
+/// TCP host or `hostaddr`.
 ///
 /// Local `kill(pid, 0)` liveness probes are only meaningful when Postgres runs on
 /// this host (Unix domain socket or loopback TCP). A remote cluster's live test
@@ -181,11 +187,19 @@ pub fn check_local_pg_url(url: &str) -> Result<postgres::Config, String> {
         .parse()
         .map_err(|e| format!("invalid AGENT_INDEX_PG connection string: {e}"))?;
     let hosts = cfg.get_hosts();
-    if hosts.is_empty() {
+    let hostaddrs = cfg.get_hostaddrs();
+    if hosts.is_empty() && hostaddrs.is_empty() {
         return Err(
             "AGENT_INDEX_PG specifies no host; pass a local Unix socket or loopback URL"
                 .to_string(),
         );
+    }
+    for addr in hostaddrs {
+        if !addr.is_loopback() {
+            return Err(format!(
+                "refusing to sweep non-local Postgres hostaddr {addr} from AGENT_INDEX_PG (local PID liveness checks are valid only on this host)"
+            ));
+        }
     }
     for host in hosts {
         match host {
@@ -269,6 +283,17 @@ where
         .collect()
 }
 
+/// Maps the raw `kill(pid, 0)` errno outcome to [`PidState`].
+/// `EPERM` means the process exists under another UID, so it is strictly `Alive`.
+pub fn classify_kill_result(res: Result<(), rustix::io::Errno>) -> PidState {
+    match res {
+        Ok(()) => PidState::Alive,
+        Err(rustix::io::Errno::PERM) => PidState::Alive,
+        Err(rustix::io::Errno::SRCH) => PidState::Dead,
+        Err(_) => PidState::Unknown,
+    }
+}
+
 /// Safe `kill(pid, 0)` liveness probe via `rustix` (zero `unsafe`).
 pub fn probe_pid_state(pid: u32) -> PidState {
     let Ok(raw) = i32::try_from(pid) else {
@@ -277,12 +302,7 @@ pub fn probe_pid_state(pid: u32) -> PidState {
     let Some(rpid) = rustix::process::Pid::from_raw(raw) else {
         return PidState::Unknown;
     };
-    match rustix::process::test_kill_process(rpid) {
-        Ok(()) => PidState::Alive,
-        Err(rustix::io::Errno::PERM) => PidState::Alive,
-        Err(rustix::io::Errno::SRCH) => PidState::Dead,
-        Err(_) => PidState::Unknown,
-    }
+    classify_kill_result(rustix::process::test_kill_process(rpid))
 }
 
 /// Executes a sweep against an arbitrary [`SchemaStore`] and PID probe.
@@ -419,11 +439,116 @@ fn has_pg_socket(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn redacted_url(url: &str) -> String {
-    match (url.find("://"), url.find('@')) {
-        (Some(a), Some(b)) if b > a => format!("{}://...{}", &url[..a], &url[b..]),
-        _ => url.to_string(),
+/// Redacts credentials from Postgres URIs (`scheme://user:pass@host`,
+/// `?password=...` / `&password=...`) and libpq key-value connection strings
+/// (`password=...` bare or single-quoted).
+pub fn redacted_url(url: &str) -> String {
+    if let Some(scheme_pos) = url.find("://") {
+        let after_scheme = scheme_pos + 3;
+        let auth_end = url[after_scheme..]
+            .find(['/', '?', '#'])
+            .map_or(url.len(), |off| after_scheme + off);
+        let mut out = if let Some(at_rel) = url[after_scheme..auth_end].rfind('@') {
+            let at_pos = after_scheme + at_rel;
+            format!("{}://...{}", &url[..scheme_pos], &url[at_pos..])
+        } else {
+            url.to_string()
+        };
+        if let Some(q_pos) = out.find('?') {
+            let (before_q, q_and_frag) = out.split_at(q_pos + 1);
+            let (query, frag) = match q_and_frag.find('#') {
+                Some(f) => (&q_and_frag[..f], &q_and_frag[f..]),
+                None => (q_and_frag, ""),
+            };
+            let masked_params: Vec<String> = query
+                .split('&')
+                .map(|param| {
+                    if let Some((k, _)) = param.split_once('=')
+                        && k.trim().eq_ignore_ascii_case("password")
+                    {
+                        format!("{k}=...")
+                    } else {
+                        param.to_string()
+                    }
+                })
+                .collect();
+            out = format!("{before_q}{}{frag}", masked_params.join("&"));
+        }
+        return out;
     }
+
+    // Libpq key=value connection string: redact `password=...` (bare or single-quoted).
+    let bytes = url.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0;
+    while i < n {
+        if bytes[i].is_ascii_whitespace() {
+            out.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+        let key_start = i;
+        while i < n && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
+            i += 1;
+        }
+        let key = &url[key_start..i];
+        if i >= n || bytes[i] != b'=' {
+            out.push_str(key);
+            continue;
+        }
+        i += 1; // skip '='
+        let val_start = i;
+        if i < n && bytes[i] == b'\'' {
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' && i + 1 < n {
+                    i += 2;
+                } else if bytes[i] == b'\'' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+        } else {
+            while i < n && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+        }
+        if key.eq_ignore_ascii_case("password") {
+            out.push_str(key);
+            out.push_str("=...");
+        } else {
+            out.push_str(key);
+            out.push('=');
+            out.push_str(&url[val_start..i]);
+        }
+    }
+    out
+}
+
+/// Renders the sweep report and returns an error exit status when any schema drop failed.
+pub fn render_and_check_report(
+    report: &SweepSchemasReport,
+    json: bool,
+) -> Result<(String, Result<(), String>), String> {
+    let rendered = if json {
+        let s = serde_json::to_string_pretty(report)
+            .map_err(|e| format!("serializing sweep report: {e}"))?;
+        format!("{s}\n")
+    } else {
+        format_report(report)
+    };
+    let status = if report.errors > 0 {
+        Err(format!(
+            "sweep-test-schemas failed to drop {} schema(s)",
+            report.errors
+        ))
+    } else {
+        Ok(())
+    };
+    Ok((rendered, status))
 }
 
 /// Entry point for `xtask sweep-test-schemas`.
@@ -470,21 +595,9 @@ pub fn run(args: &SweepSchemasArgs) -> Result<(), String> {
         }
     };
 
-    if args.json {
-        let json = serde_json::to_string_pretty(&report)
-            .map_err(|e| format!("serializing sweep report: {e}"))?;
-        println!("{json}");
-    } else {
-        print!("{}", format_report(&report));
-    }
-
-    if report.errors > 0 {
-        return Err(format!(
-            "sweep-test-schemas failed to drop {} schema(s)",
-            report.errors
-        ));
-    }
-    Ok(())
+    let (rendered, status) = render_and_check_report(&report, args.json)?;
+    print!("{rendered}");
+    status
 }
 
 #[cfg(test)]
@@ -544,12 +657,14 @@ mod tests {
     }
 
     #[test]
-    fn check_local_pg_url_accepts_unix_and_loopback_and_refuses_remote_tcp() {
+    fn check_local_pg_url_accepts_unix_and_loopback_and_refuses_remote_tcp_and_hostaddr() {
         assert!(check_local_pg_url("postgresql:///devindex?host=/run/pg").is_ok());
         assert!(check_local_pg_url("host=/var/run/postgresql dbname=devindex").is_ok());
         assert!(check_local_pg_url("postgresql://localhost:5432/devindex").is_ok());
         assert!(check_local_pg_url("postgresql://127.0.0.1:5432/devindex").is_ok());
         assert!(check_local_pg_url("postgresql://[::1]:5432/devindex").is_ok());
+        assert!(check_local_pg_url("host=localhost hostaddr=127.0.0.1 dbname=devindex").is_ok());
+        assert!(check_local_pg_url("hostaddr=::1 dbname=devindex").is_ok());
 
         let err = check_local_pg_url("postgresql://db.example.invalid:5432/devindex").unwrap_err();
         assert!(err.contains("non-local"), "unexpected error: {err}");
@@ -563,6 +678,97 @@ mod tests {
             err_multi.contains("non-local"),
             "unexpected error: {err_multi}"
         );
+
+        let err_kv_hostaddr =
+            check_local_pg_url("host=localhost hostaddr=10.0.0.42 dbname=x").unwrap_err();
+        assert!(
+            err_kv_hostaddr.contains("hostaddr"),
+            "unexpected error: {err_kv_hostaddr}"
+        );
+
+        let err_uri_hostaddr =
+            check_local_pg_url("postgresql://localhost/db?hostaddr=10.0.0.42").unwrap_err();
+        assert!(
+            err_uri_hostaddr.contains("hostaddr"),
+            "unexpected error: {err_uri_hostaddr}"
+        );
+    }
+
+    #[test]
+    fn redacted_url_masks_userinfo_uri_query_and_kv_passwords() {
+        assert_eq!(
+            redacted_url("postgresql://alice:s3cr3t@localhost:5432/devindex"),
+            "postgresql://...@localhost:5432/devindex"
+        );
+        assert_eq!(
+            redacted_url("postgresql://localhost:5432/devindex?password=s3cr3t&sslmode=disable"),
+            "postgresql://localhost:5432/devindex?password=...&sslmode=disable"
+        );
+        assert_eq!(
+            redacted_url("postgresql://localhost/db?user=a&password=topsecret"),
+            "postgresql://localhost/db?user=a&password=..."
+        );
+        assert_eq!(
+            redacted_url("host=localhost password=s3cr3t dbname=devindex"),
+            "host=localhost password=... dbname=devindex"
+        );
+        assert_eq!(
+            redacted_url("host=localhost password='my secret\\'s value' dbname=devindex"),
+            "host=localhost password=... dbname=devindex"
+        );
+        assert_eq!(
+            redacted_url("postgresql:///devindex?host=/run/pg"),
+            "postgresql:///devindex?host=/run/pg"
+        );
+    }
+
+    #[test]
+    fn classify_kill_result_treats_eperm_as_alive_and_esrch_as_dead() {
+        assert_eq!(classify_kill_result(Ok(())), PidState::Alive);
+        assert_eq!(
+            classify_kill_result(Err(rustix::io::Errno::PERM)),
+            PidState::Alive
+        );
+        assert_eq!(
+            classify_kill_result(Err(rustix::io::Errno::SRCH)),
+            PidState::Dead
+        );
+        assert_eq!(
+            classify_kill_result(Err(rustix::io::Errno::INVAL)),
+            PidState::Unknown
+        );
+    }
+
+    #[test]
+    fn build_drop_schema_sql_revalidates_identifier_before_formatting() {
+        assert_eq!(
+            build_drop_schema_sql("idx_test_pg_1234_999").unwrap(),
+            "DROP SCHEMA IF EXISTS \"idx_test_pg_1234_999\" CASCADE"
+        );
+        assert!(build_drop_schema_sql("public").is_err());
+        assert!(build_drop_schema_sql("idx_test_1;DROP TABLE users").is_err());
+        assert!(build_drop_schema_sql("idx_test_1\"x").is_err());
+    }
+
+    #[test]
+    fn render_and_check_report_exits_nonzero_while_preserving_report_output_on_drop_errors() {
+        let mut store = FakeStore {
+            schemas: vec!["idx_test_pg_201_1".into(), "idx_test_pg_202_2".into()],
+            fail_on: Some("idx_test_pg_202_2".into()),
+            ..Default::default()
+        };
+        let report =
+            sweep_with_store(&mut store, Some("/sock".into()), true, |_| PidState::Dead).unwrap();
+        let (rendered, status) = render_and_check_report(&report, true).unwrap();
+        assert!(rendered.contains("idx_test_pg_202_2"));
+        assert!(status.is_err(), "drop errors must return non-zero Err");
+
+        let clean_report = SweepSchemasReport {
+            errors: 0,
+            ..report
+        };
+        let (_, ok_status) = render_and_check_report(&clean_report, false).unwrap();
+        assert!(ok_status.is_ok());
     }
 
     #[test]

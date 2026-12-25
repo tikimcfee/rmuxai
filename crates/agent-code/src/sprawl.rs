@@ -280,7 +280,7 @@ fn is_integration_test_path(path: &str) -> bool {
     path.starts_with("tests/") || path.contains("/tests/")
 }
 
-fn resolve_child_module_paths(
+pub(crate) fn resolve_child_module_paths(
     parent_file: &str,
     mod_name: &str,
     explicit_path: Option<&str>,
@@ -495,6 +495,8 @@ enum SpanTok {
     ParenClose(usize),
     BracketOpen(usize),
     BracketClose(usize),
+    AngleOpen(usize),
+    AngleClose(usize),
     Comma(usize),
     Semi(usize),
 }
@@ -619,7 +621,8 @@ fn scan_span_tokens(src: &str) -> Vec<SpanTok> {
                         j += 1;
                     }
                 }
-                let text = src[open + 1..j.saturating_sub(1)]
+                let close_end = if depth == 0 && j > open + 1 { j - 1 } else { j };
+                let text = src[open + 1..close_end]
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ");
@@ -632,6 +635,16 @@ fn scan_span_tokens(src: &str) -> Vec<SpanTok> {
                 i = j;
                 continue;
             }
+        }
+        // Skip two-character arrow / comparison / shift operators so `->`, `=>`,
+        // `<=`, `>=`, `<<`, `>>` never disturb generic `<>` depth tracking.
+        if (b == b'-' || b == b'=') && i + 1 < n && bytes[i + 1] == b'>' {
+            i += 2;
+            continue;
+        }
+        if (b == b'<' || b == b'>') && i + 1 < n && (bytes[i + 1] == b'=' || bytes[i + 1] == b) {
+            i += 2;
+            continue;
         }
         match b {
             b'{' => {
@@ -661,6 +674,16 @@ fn scan_span_tokens(src: &str) -> Vec<SpanTok> {
             }
             b']' => {
                 out.push(SpanTok::BracketClose(line));
+                i += 1;
+                continue;
+            }
+            b'<' => {
+                out.push(SpanTok::AngleOpen(line));
+                i += 1;
+                continue;
+            }
+            b'>' => {
+                out.push(SpanTok::AngleClose(line));
                 i += 1;
                 continue;
             }
@@ -773,6 +796,23 @@ fn is_standalone_test_attr(attr_text: &str) -> bool {
     head == "test" || head.ends_with("::test") || head == "rstest" || head.ends_with("::rstest")
 }
 
+fn is_item_keyword(text: &str) -> bool {
+    matches!(
+        text,
+        "fn" | "struct"
+            | "enum"
+            | "trait"
+            | "impl"
+            | "mod"
+            | "type"
+            | "const"
+            | "static"
+            | "use"
+            | "extern"
+            | "macro_rules"
+    )
+}
+
 /// Marks every 0-indexed line belonging to a `#[cfg(test)]` item, field, variant, or `#[test]` fn.
 fn find_test_line_mask(src: &str, line_count: usize) -> Vec<bool> {
     let toks = scan_span_tokens(src);
@@ -781,8 +821,9 @@ fn find_test_line_mask(src: &str, line_count: usize) -> Vec<bool> {
     let mut brace_depth = 0usize;
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
-    // (start_line, armed_brace_depth)
-    let mut pending_test: Option<(usize, usize)> = None;
+    let mut angle_depth = 0usize;
+    // (start_line, armed_brace_depth, saw_item_keyword)
+    let mut pending_test: Option<(usize, usize, bool)> = None;
     // (target_brace_depth, start_line)
     let mut active_test_block: Option<(usize, usize)> = None;
     let mut last_line = 0usize;
@@ -799,7 +840,7 @@ fn find_test_line_mask(src: &str, line_count: usize) -> Vec<bool> {
                     && (is_cfg_test_attr(text) || is_standalone_test_attr(text))
                     && pending_test.is_none()
                 {
-                    pending_test = Some((start_line, brace_depth));
+                    pending_test = Some((start_line, brace_depth, false));
                 }
                 last_line = end_line;
             }
@@ -810,7 +851,16 @@ fn find_test_line_mask(src: &str, line_count: usize) -> Vec<bool> {
             } => {
                 last_line = end_line;
             }
-            SpanTok::Ident { line, .. } => {
+            SpanTok::Ident { ref text, line } => {
+                if let Some((_, armed_depth, ref mut saw_item)) = pending_test
+                    && brace_depth == armed_depth
+                    && paren_depth == 0
+                    && bracket_depth == 0
+                    && angle_depth == 0
+                    && is_item_keyword(text)
+                {
+                    *saw_item = true;
+                }
                 last_line = line;
             }
             SpanTok::ParenOpen(line) => {
@@ -829,11 +879,26 @@ fn find_test_line_mask(src: &str, line_count: usize) -> Vec<bool> {
                 bracket_depth = bracket_depth.saturating_sub(1);
                 last_line = line;
             }
+            SpanTok::AngleOpen(line) => {
+                if paren_depth == 0 && bracket_depth == 0 {
+                    angle_depth += 1;
+                }
+                last_line = line;
+            }
+            SpanTok::AngleClose(line) => {
+                if paren_depth == 0 && bracket_depth == 0 {
+                    angle_depth = angle_depth.saturating_sub(1);
+                }
+                last_line = line;
+            }
             SpanTok::BraceOpen(line) => {
+                if paren_depth == 0 && bracket_depth == 0 {
+                    angle_depth = 0;
+                }
                 if active_test_block.is_none()
                     && paren_depth == 0
                     && bracket_depth == 0
-                    && let Some((start_line, armed_depth)) = pending_test
+                    && let Some((start_line, armed_depth, _)) = pending_test
                     && brace_depth == armed_depth
                 {
                     pending_test = None;
@@ -843,13 +908,17 @@ fn find_test_line_mask(src: &str, line_count: usize) -> Vec<bool> {
                 last_line = line;
             }
             SpanTok::BraceClose(end_line) => {
+                if paren_depth == 0 && bracket_depth == 0 {
+                    angle_depth = 0;
+                }
                 // Handle trailing `#[cfg(test)]` field/variant with no trailing comma before `}`.
                 if active_test_block.is_none()
                     && paren_depth == 0
                     && bracket_depth == 0
-                    && let Some((start_line, armed_depth)) = pending_test
+                    && let Some((start_line, armed_depth, saw_item)) = pending_test
                     && brace_depth == armed_depth
                     && brace_depth > 0
+                    && !saw_item
                 {
                     mark_range(&mut mask, start_line, last_line.max(start_line));
                     pending_test = None;
@@ -864,13 +933,16 @@ fn find_test_line_mask(src: &str, line_count: usize) -> Vec<bool> {
                 last_line = end_line;
             }
             SpanTok::Comma(end_line) => {
-                // `#[cfg(test)]` struct field or enum variant ends at top-level `,` inside struct/enum.
+                // `#[cfg(test)]` struct field or enum variant ends at top-level `,` inside
+                // struct/enum, NEVER inside generic `<A, B>` lists or on items (`fn`/`where`).
                 if active_test_block.is_none()
                     && paren_depth == 0
                     && bracket_depth == 0
-                    && let Some((start_line, armed_depth)) = pending_test
+                    && angle_depth == 0
+                    && let Some((start_line, armed_depth, saw_item)) = pending_test
                     && brace_depth == armed_depth
                     && brace_depth > 0
+                    && !saw_item
                 {
                     mark_range(&mut mask, start_line, end_line);
                     pending_test = None;
@@ -878,11 +950,14 @@ fn find_test_line_mask(src: &str, line_count: usize) -> Vec<bool> {
                 last_line = end_line;
             }
             SpanTok::Semi(end_line) => {
+                if paren_depth == 0 && bracket_depth == 0 {
+                    angle_depth = 0;
+                }
                 // Ignore `;` inside `[T; N]` array types or parenthesized expressions.
                 if active_test_block.is_none()
                     && paren_depth == 0
                     && bracket_depth == 0
-                    && let Some((start_line, armed_depth)) = pending_test
+                    && let Some((start_line, armed_depth, _)) = pending_test
                     && brace_depth == armed_depth
                 {
                     mark_range(&mut mask, start_line, end_line);
@@ -1141,5 +1216,53 @@ fn make_buf(input: [u8; 4]) -> [u8; 4] {
         let loc = analyze_rust_file(src, false);
         assert_eq!(loc.prod_lines, 4);
         assert_eq!(loc.prod_code_lines, 3);
+    }
+
+    #[test]
+    fn cfg_test_generic_method_and_where_clause_inside_impl_are_counted_as_test() {
+        let src = "\
+pub struct S;
+impl S {
+    pub fn prod(&self) -> usize { 1 }
+    #[cfg(test)]
+    fn f<A, B>(a: A, b: B) -> (A, B)
+    where
+        A: Copy,
+        B: Clone,
+    {
+        (a, b)
+    }
+}
+";
+        let loc = analyze_rust_file(src, false);
+        assert_eq!(
+            loc.test_lines, 8,
+            "generic #[cfg(test)] fn with <A, B> and where clause must be counted as test"
+        );
+        assert_eq!(loc.prod_lines, 4);
+    }
+
+    #[test]
+    fn cfg_test_generic_struct_field_does_not_end_early_inside_angle_brackets() {
+        let src = "\
+pub struct Holder {
+    #[cfg(test)]
+    pub map: std::collections::BTreeMap<String, u32>,
+    pub real: usize,
+}
+";
+        let loc = analyze_rust_file(src, false);
+        assert_eq!(loc.test_lines, 2);
+        assert_eq!(loc.prod_lines, 3);
+    }
+
+    #[test]
+    fn unterminated_attribute_at_eof_does_not_panic() {
+        let loc1 = analyze_rust_file("#[", false);
+        assert_eq!(loc1.total_lines, 1);
+        let loc2 = analyze_rust_file("#![", false);
+        assert_eq!(loc2.total_lines, 1);
+        let loc3 = analyze_rust_file("#[cfg(test", false);
+        assert_eq!(loc3.total_lines, 1);
     }
 }

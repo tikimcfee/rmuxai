@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::sprawl::discover_test_only_modules;
+use crate::sprawl::{discover_test_only_modules, resolve_child_module_paths};
 
 #[derive(Debug, Clone)]
 pub(super) struct TestRecord {
@@ -12,18 +12,29 @@ pub(super) struct TestRecord {
     pub(super) attrs: Vec<String>,
 }
 
+/// One external `mod <name>;` declaration resolved to its Rust 2018+ candidate paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ExternalModMount {
+    pub(super) parent_file: String,
+    pub(super) mod_name: String,
+    pub(super) is_cfg_test: bool,
+    pub(super) candidate_paths: Vec<String>,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct RustSideMetrics {
     pub(super) tests: Vec<TestRecord>,
     pub(super) unsafe_count: usize,
+    pub(super) unsafe_bodies: BTreeMap<String, usize>,
     pub(super) safety_comments: usize,
     pub(super) allows: BTreeMap<String, usize>,
-    pub(super) expect_count: usize,
+    pub(super) expects: BTreeMap<String, usize>,
+    pub(super) lint_guards: BTreeMap<String, usize>,
     pub(super) test_sleeps: usize,
     pub(super) pub_items: BTreeMap<String, usize>,
     pub(super) serde_attrs: BTreeMap<String, usize>,
     pub(super) cfg_attrs: BTreeMap<String, usize>,
-    pub(super) test_mod_decls: BTreeMap<String, usize>,
+    pub(super) external_mod_mounts: Vec<ExternalModMount>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -185,9 +196,14 @@ fn tokenize_rust(src: &str) -> (Vec<Token>, usize) {
                 (false, None)
             };
             if let Some(bpos) = bracket_pos {
-                let (end, inner_safety) = skip_balanced_bracket(src, bpos);
+                let (end, inner_safety, closed) = skip_balanced_bracket(src, bpos);
                 safety_comments += inner_safety;
-                let content = normalize_ws(&src[bpos + 1..end.saturating_sub(1)]);
+                let content_end = if closed && end > bpos + 1 {
+                    end - 1
+                } else {
+                    end
+                };
+                let content = normalize_ws(&src[bpos + 1..content_end]);
                 tokens.push(Token {
                     kind: TokKind::Attr {
                         inner,
@@ -339,7 +355,7 @@ pub(crate) fn try_skip_char_literal(bytes: &[u8], quote_pos: usize) -> Option<us
     None
 }
 
-fn skip_balanced_bracket(src: &str, open_pos: usize) -> (usize, usize) {
+fn skip_balanced_bracket(src: &str, open_pos: usize) -> (usize, usize, bool) {
     let bytes = src.as_bytes();
     let n = bytes.len();
     let mut i = open_pos + 1;
@@ -393,7 +409,7 @@ fn skip_balanced_bracket(src: &str, open_pos: usize) -> (usize, usize) {
         }
         i += 1;
     }
-    (i, safety)
+    (i, safety, depth == 0)
 }
 
 fn normalize_ws(s: &str) -> String {
@@ -515,6 +531,13 @@ fn crate_prefix(path: &str) -> String {
     path.split('/').next().unwrap_or("root").to_string()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PubContainerKind {
+    Struct,
+    Enum,
+    Trait,
+}
+
 #[derive(Debug, Clone)]
 struct ScopeFrame {
     mod_name: Option<String>,
@@ -527,6 +550,7 @@ struct PendingAttrs {
     test_modifiers: Vec<String>,
     cfg_test: bool,
     macro_export: bool,
+    explicit_path: Option<String>,
 }
 
 impl PendingAttrs {
@@ -535,7 +559,15 @@ impl PendingAttrs {
         self.test_modifiers.clear();
         self.cfg_test = false;
         self.macro_export = false;
+        self.explicit_path = None;
     }
+}
+
+fn parse_path_attr(attr_text: &str) -> Option<String> {
+    let rest = attr_text.strip_prefix("path")?.trim();
+    let rest = rest.strip_prefix('=')?.trim();
+    let inner = rest.strip_prefix('"')?.strip_suffix('"')?;
+    Some(inner.to_string())
 }
 
 fn record_attribute(
@@ -551,7 +583,15 @@ fn record_attribute(
     if trimmed.starts_with("allow(") || trimmed.starts_with("allow (") {
         *out.allows.entry(trimmed.to_string()).or_insert(0) += 1;
     } else if trimmed.starts_with("expect(") || trimmed.starts_with("expect (") {
-        out.expect_count += 1;
+        *out.expects.entry(trimmed.to_string()).or_insert(0) += 1;
+    } else if trimmed.starts_with("forbid(")
+        || trimmed.starts_with("forbid (")
+        || trimmed.starts_with("deny(")
+        || trimmed.starts_with("deny (")
+        || trimmed.starts_with("warn(")
+        || trimmed.starts_with("warn (")
+    {
+        *out.lint_guards.entry(trimmed.to_string()).or_insert(0) += 1;
     } else if trimmed.starts_with("serde(") || trimmed.starts_with("serde (") {
         *out.serde_attrs.entry(trimmed.to_string()).or_insert(0) += 1;
     } else if trimmed.starts_with("cfg_attr(") || trimmed.starts_with("cfg_attr (") {
@@ -575,8 +615,13 @@ fn record_attribute(
         }
     } else if trimmed.starts_with("unsafe(") || trimmed.starts_with("unsafe (") {
         out.unsafe_count += 1;
+        *out.unsafe_bodies
+            .entry(format!("attr:{trimmed}"))
+            .or_insert(0) += 1;
     } else if trimmed == "macro_export" {
         pending.macro_export = true;
+    } else if let Some(p) = parse_path_attr(trimmed) {
+        pending.explicit_path = Some(p);
     }
 
     if is_test_attr(trimmed) {
@@ -587,10 +632,28 @@ fn record_attribute(
     }
 }
 
-/// Scans `use ...;` statements to detect imported bare sleep identifiers
-/// (e.g. `use std::thread::sleep;` or `use tokio::time::{Duration, sleep};`).
-fn collect_imported_sleep_fns(tokens: &[Token]) -> BTreeSet<String> {
-    let mut imported = BTreeSet::new();
+#[derive(Debug, Default)]
+struct ImportedSleeps {
+    fn_names: BTreeSet<String>,
+    /// Local alias -> canonical sleep namespace (`"thread"`, `"time"`, `"task"`, `"libc"`, `"Timer"`).
+    ns_aliases: BTreeMap<String, String>,
+}
+
+/// Scans `use ...;` statements to detect imported bare sleep identifiers, aliases
+/// (e.g. `use std::thread::sleep as nap;`, `use tokio::time::{Duration, sleep as snooze};`),
+/// and module aliases (`use std::thread as th;`).
+fn collect_imported_sleep_fns(tokens: &[Token]) -> ImportedSleeps {
+    const SLEEP_FNS: &[&str] = &[
+        "sleep",
+        "sleep_ms",
+        "sleep_until",
+        "usleep",
+        "nanosleep",
+        "park_timeout",
+    ];
+    const SLEEP_NS: &[&str] = &["thread", "time", "task", "libc", "Timer"];
+
+    let mut imported = ImportedSleeps::default();
     let mut i = 0;
     while i < tokens.len() {
         if matches!(&tokens[i].kind, TokKind::Ident(w) if w == "use") {
@@ -606,22 +669,29 @@ fn collect_imported_sleep_fns(tokens: &[Token]) -> BTreeSet<String> {
             let has_sleep_ns = stmt.iter().any(|k| {
                 matches!(
                     k,
-                    TokKind::Ident(s) if matches!(s.as_str(), "thread" | "time" | "task" | "libc")
+                    TokKind::Ident(s) if SLEEP_NS.contains(&s.as_str())
                 )
             });
             if has_sleep_ns {
-                for name in [
-                    "sleep",
-                    "sleep_until",
-                    "usleep",
-                    "nanosleep",
-                    "park_timeout",
-                ] {
-                    if stmt
-                        .iter()
-                        .any(|k| matches!(k, TokKind::Ident(s) if s == name))
+                for idx in 0..stmt.len() {
+                    let TokKind::Ident(name) = stmt[idx] else {
+                        continue;
+                    };
+                    if SLEEP_FNS.contains(&name.as_str()) {
+                        if let Some(TokKind::Ident(kw)) = stmt.get(idx + 1)
+                            && kw == "as"
+                            && let Some(TokKind::Ident(alias)) = stmt.get(idx + 2)
+                        {
+                            imported.fn_names.insert(alias.clone());
+                        } else {
+                            imported.fn_names.insert(name.clone());
+                        }
+                    } else if SLEEP_NS.contains(&name.as_str())
+                        && let Some(TokKind::Ident(kw)) = stmt.get(idx + 1)
+                        && kw == "as"
+                        && let Some(TokKind::Ident(alias)) = stmt.get(idx + 2)
                     {
-                        imported.insert(name.to_string());
+                        imported.ns_aliases.insert(alias.clone(), name.clone());
                     }
                 }
             }
@@ -663,6 +733,29 @@ fn collect_private_child_mods(tokens: &[Token]) -> BTreeSet<String> {
     mods
 }
 
+fn virtual_parent_for_scopes(path: &str, scopes: &[ScopeFrame]) -> String {
+    let inline_mods: Vec<&str> = scopes
+        .iter()
+        .filter_map(|s| s.mod_name.as_deref())
+        .collect();
+    if inline_mods.is_empty() {
+        return path.to_string();
+    }
+    let p = std::path::Path::new(path);
+    let parent_dir = p.parent().unwrap_or_else(|| std::path::Path::new(""));
+    let file_name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let mut base = if matches!(file_name, "lib.rs" | "main.rs" | "mod.rs") {
+        parent_dir.to_path_buf()
+    } else {
+        parent_dir.join(stem)
+    };
+    for m in inline_mods {
+        base = base.join(m);
+    }
+    base.join("mod.rs").to_string_lossy().replace('\\', "/")
+}
+
 fn scan_rust_file(path: &str, src: &str, is_external_test_mod: bool, out: &mut RustSideMetrics) {
     let (tokens, safety_comments) = tokenize_rust(src);
     out.safety_comments += safety_comments;
@@ -682,6 +775,10 @@ fn scan_rust_file(path: &str, src: &str, is_external_test_mod: bool, out: &mut R
     let mut pending = PendingAttrs::default();
     let mut pending_mod_name: Option<String> = None;
     let mut pending_fn_test_body = false;
+    let mut pending_pub_container: Option<(PubContainerKind, String)> = None;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut angle_depth = 0usize;
 
     let mut i = 0;
     let n = tokens.len();
@@ -694,32 +791,95 @@ fn scan_rust_file(path: &str, src: &str, is_external_test_mod: bool, out: &mut R
                 record_attribute(text, out, &mut pending, 0);
                 i += 1;
             }
+            TokKind::Punct('(') => {
+                if paren_depth == 0
+                    && bracket_depth == 0
+                    && angle_depth == 0
+                    && let Some((PubContainerKind::Struct, name)) = pending_pub_container.take()
+                {
+                    scan_pub_tuple_struct_fields(&tokens, i, &crate_tag, &name, out);
+                }
+                paren_depth += 1;
+                i += 1;
+            }
+            TokKind::Punct(')') => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            }
+            TokKind::Punct('[') => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            TokKind::Punct(']') => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                i += 1;
+            }
+            TokKind::Punct('<') => {
+                if paren_depth == 0 && bracket_depth == 0 {
+                    angle_depth += 1;
+                }
+                i += 1;
+            }
+            TokKind::Punct('>') => {
+                let prev_is_arrow =
+                    i > 0 && matches!(&tokens[i - 1].kind, TokKind::Op(s) if s == "-" || s == "=");
+                if paren_depth == 0 && bracket_depth == 0 && !prev_is_arrow {
+                    angle_depth = angle_depth.saturating_sub(1);
+                }
+                i += 1;
+            }
             TokKind::Punct('{') => {
-                let is_test_scope = pending.cfg_test || pending_fn_test_body;
-                scopes.push(ScopeFrame {
-                    mod_name: pending_mod_name.take(),
-                    is_test_scope,
-                });
-                pending.clear();
-                pending_fn_test_body = false;
+                if paren_depth == 0 && bracket_depth == 0 {
+                    angle_depth = 0;
+                    if let Some((kind, name)) = pending_pub_container.take() {
+                        match kind {
+                            PubContainerKind::Struct => {
+                                scan_pub_struct_fields(&tokens, i, &crate_tag, &name, out);
+                            }
+                            PubContainerKind::Enum => {
+                                scan_pub_enum_variants(&tokens, i, &crate_tag, &name, out);
+                            }
+                            PubContainerKind::Trait => {
+                                scan_pub_trait_items(&tokens, i, &crate_tag, &name, out);
+                            }
+                        }
+                    }
+                    let is_test_scope = pending.cfg_test || pending_fn_test_body;
+                    scopes.push(ScopeFrame {
+                        mod_name: pending_mod_name.take(),
+                        is_test_scope,
+                    });
+                    pending.clear();
+                    pending_fn_test_body = false;
+                }
                 i += 1;
             }
             TokKind::Punct('}') => {
-                scopes.pop();
-                pending.clear();
-                pending_mod_name = None;
-                pending_fn_test_body = false;
+                if paren_depth == 0 && bracket_depth == 0 {
+                    angle_depth = 0;
+                    scopes.pop();
+                    pending.clear();
+                    pending_mod_name = None;
+                    pending_fn_test_body = false;
+                    pending_pub_container = None;
+                }
                 i += 1;
             }
             TokKind::Punct(';') => {
-                pending.clear();
-                pending_mod_name = None;
-                pending_fn_test_body = false;
+                if paren_depth == 0 && bracket_depth == 0 {
+                    angle_depth = 0;
+                    pending.clear();
+                    pending_mod_name = None;
+                    pending_fn_test_body = false;
+                    pending_pub_container = None;
+                }
                 i += 1;
             }
             TokKind::Ident(word) => {
                 if word == "unsafe" {
                     out.unsafe_count += 1;
+                    let body_key = format!("code:{:016x}", hash_unsafe_construct(&tokens, i));
+                    *out.unsafe_bodies.entry(body_key).or_insert(0) += 1;
                 }
                 if in_test_scope && is_sleep_call(&tokens, i, &imported_sleeps) {
                     out.test_sleeps += 1;
@@ -733,6 +893,8 @@ fn scan_rust_file(path: &str, src: &str, is_external_test_mod: bool, out: &mut R
                     pending.macro_export = false;
                 }
                 if word == "mod"
+                    && paren_depth == 0
+                    && bracket_depth == 0
                     && let Some(TokKind::Ident(mod_name)) = tokens.get(i + 1).map(|t| &t.kind)
                 {
                     if matches!(
@@ -743,23 +905,41 @@ fn scan_rust_file(path: &str, src: &str, is_external_test_mod: bool, out: &mut R
                     } else if matches!(
                         tokens.get(i + 2).map(|t| &t.kind),
                         Some(TokKind::Punct(';'))
-                    ) && pending.cfg_test
-                    {
-                        let decl_key = format!("{file_mod}::{mod_name}");
-                        *out.test_mod_decls.entry(decl_key).or_insert(0) += 1;
+                    ) {
+                        let vparent = virtual_parent_for_scopes(path, &scopes);
+                        let candidate_paths = resolve_child_module_paths(
+                            &vparent,
+                            mod_name,
+                            pending.explicit_path.as_deref(),
+                        );
+                        out.external_mod_mounts.push(ExternalModMount {
+                            parent_file: path.to_string(),
+                            mod_name: mod_name.clone(),
+                            is_cfg_test: pending.cfg_test,
+                            candidate_paths,
+                        });
                     }
                 }
                 if word == "pub"
+                    && paren_depth == 0
+                    && bracket_depth == 0
                     && !matches!(
                         tokens.get(i + 1).map(|t| &t.kind),
                         Some(TokKind::Punct('('))
                     )
-                    && let Some(desc) =
-                        extract_pub_item(&tokens, i + 1, &crate_tag, &private_child_mods)
                 {
-                    *out.pub_items.entry(desc).or_insert(0) += 1;
+                    if let Some(desc) =
+                        extract_pub_item(&tokens, i + 1, &crate_tag, &private_child_mods)
+                    {
+                        *out.pub_items.entry(desc).or_insert(0) += 1;
+                    }
+                    if let Some(container) = detect_pub_container(&tokens, i + 1) {
+                        pending_pub_container = Some(container);
+                    }
                 }
                 if word == "fn"
+                    && paren_depth == 0
+                    && bracket_depth == 0
                     && pending.test_attr
                     && let Some(TokKind::Ident(fn_name)) = tokens.get(i + 1).map(|t| &t.kind)
                 {
@@ -801,8 +981,9 @@ fn next_ident_after_bang(tokens: &[Token], mut i: usize) -> Option<&str> {
 }
 
 /// Detects all common blocking/async sleep calls in test code without double-counting
-/// qualified prefixes.
-fn is_sleep_call(tokens: &[Token], i: usize, imported_sleeps: &BTreeSet<String>) -> bool {
+/// qualified prefixes, including root-anchored `::std::thread::sleep`, `sleep_ms`,
+/// and `use ... sleep as <alias>` / `use ... thread as <alias>` imports.
+fn is_sleep_call(tokens: &[Token], i: usize, imported_sleeps: &ImportedSleeps) -> bool {
     let ident = |idx: usize| match tokens.get(idx).map(|t| &t.kind) {
         Some(TokKind::Ident(s)) => Some(s.as_str()),
         _ => None,
@@ -811,19 +992,22 @@ fn is_sleep_call(tokens: &[Token], i: usize, imported_sleeps: &BTreeSet<String>)
     let is_lparen =
         |idx: usize| matches!(tokens.get(idx).map(|t| &t.kind), Some(TokKind::Punct('(')));
     let prev_is_dc = i > 0 && is_dc(i - 1);
+    let prev_is_path_parent =
+        i >= 2 && is_dc(i - 1) && matches!(tokens[i - 2].kind, TokKind::Ident(_));
     let prev_is_dot = i > 0 && matches!(&tokens[i - 1].kind, TokKind::Op(s) if s == ".");
 
-    // 3-segment forms:
-    //   std::thread::sleep( | std::thread::park_timeout(
-    //   tokio::time::sleep( | tokio::time::sleep_until(
-    //   async_std::task::sleep(
-    //   async_io::Timer::after( | smol::Timer::after(
-    if !prev_is_dc && !prev_is_dot {
+    if prev_is_dot {
+        return false;
+    }
+
+    // Root-crate forms (allow optional leading `::`, e.g. `::std::thread::sleep`,
+    // but never when preceded by another path segment like `foo::std::...`):
+    if !prev_is_path_parent {
         if ident(i) == Some("std")
             && is_dc(i + 1)
             && ident(i + 2) == Some("thread")
             && is_dc(i + 3)
-            && matches!(ident(i + 4), Some("sleep" | "park_timeout"))
+            && matches!(ident(i + 4), Some("sleep" | "sleep_ms" | "park_timeout"))
             && is_lparen(i + 5)
         {
             return true;
@@ -855,41 +1039,6 @@ fn is_sleep_call(tokens: &[Token], i: usize, imported_sleeps: &BTreeSet<String>)
         {
             return true;
         }
-
-        // 2-segment forms (only when not preceded by `::`):
-        //   thread::sleep( | thread::park_timeout(
-        //   time::sleep( | time::sleep_until(
-        //   task::sleep(
-        //   Timer::after(
-        //   libc::sleep( | libc::usleep( | libc::nanosleep(
-        if ident(i) == Some("thread")
-            && is_dc(i + 1)
-            && matches!(ident(i + 2), Some("sleep" | "park_timeout"))
-            && is_lparen(i + 3)
-        {
-            return true;
-        }
-        if ident(i) == Some("time")
-            && is_dc(i + 1)
-            && matches!(ident(i + 2), Some("sleep" | "sleep_until"))
-            && is_lparen(i + 3)
-        {
-            return true;
-        }
-        if ident(i) == Some("task")
-            && is_dc(i + 1)
-            && ident(i + 2) == Some("sleep")
-            && is_lparen(i + 3)
-        {
-            return true;
-        }
-        if ident(i) == Some("Timer")
-            && is_dc(i + 1)
-            && ident(i + 2) == Some("after")
-            && is_lparen(i + 3)
-        {
-            return true;
-        }
         if ident(i) == Some("libc")
             && is_dc(i + 1)
             && matches!(ident(i + 2), Some("sleep" | "usleep" | "nanosleep"))
@@ -897,10 +1046,61 @@ fn is_sleep_call(tokens: &[Token], i: usize, imported_sleeps: &BTreeSet<String>)
         {
             return true;
         }
+    }
 
-        // Bare imported sleep call (e.g. `use std::thread::sleep; sleep(d);`)
-        if let Some(name) = ident(i)
-            && imported_sleeps.contains(name)
+    // Relative 2-segment forms & bare imported calls (never after `::` so
+    // `std::thread::sleep` is not double-counted as `thread::sleep`):
+    if !prev_is_dc {
+        let ns_head = ident(i).map(|w| {
+            imported_sleeps
+                .ns_aliases
+                .get(w)
+                .map(String::as_str)
+                .unwrap_or(w)
+        });
+        if ns_head == Some("thread")
+            && is_dc(i + 1)
+            && matches!(ident(i + 2), Some("sleep" | "sleep_ms" | "park_timeout"))
+            && is_lparen(i + 3)
+        {
+            return true;
+        }
+        if ns_head == Some("time")
+            && is_dc(i + 1)
+            && matches!(ident(i + 2), Some("sleep" | "sleep_until"))
+            && is_lparen(i + 3)
+        {
+            return true;
+        }
+        if ns_head == Some("task")
+            && is_dc(i + 1)
+            && ident(i + 2) == Some("sleep")
+            && is_lparen(i + 3)
+        {
+            return true;
+        }
+        if ns_head == Some("Timer")
+            && is_dc(i + 1)
+            && ident(i + 2) == Some("after")
+            && is_lparen(i + 3)
+        {
+            return true;
+        }
+        if ns_head == Some("libc")
+            && ident(i) != Some("libc")
+            && is_dc(i + 1)
+            && matches!(ident(i + 2), Some("sleep" | "usleep" | "nanosleep"))
+            && is_lparen(i + 3)
+        {
+            return true;
+        }
+
+        // Bare imported or aliased sleep call (e.g. `use std::thread::sleep as nap; nap(d);`),
+        // never matching a `fn sleep(...)` declaration.
+        let prev_is_fn = i > 0 && matches!(&tokens[i - 1].kind, TokKind::Ident(w) if w == "fn");
+        if !prev_is_fn
+            && let Some(name) = ident(i)
+            && imported_sleeps.fn_names.contains(name)
             && is_lparen(i + 1)
         {
             return true;
@@ -1044,19 +1244,419 @@ fn extract_pub_item(
     }
 }
 
-/// FNV-1a 64-bit hash of the next `{ ... }` body tokens including real literals and operators.
-fn hash_next_brace_body(tokens: &[Token], mut i: usize) -> u64 {
-    while i < tokens.len() {
-        match tokens[i].kind {
-            TokKind::Punct('{') => break,
-            TokKind::Punct(';') => return 0,
+fn detect_pub_container(tokens: &[Token], start: usize) -> Option<(PubContainerKind, String)> {
+    let mut i = start;
+    while let Some(TokKind::Ident(w)) = tokens.get(i).map(|t| &t.kind) {
+        if w == "unsafe" {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    let kind = match tokens.get(i).map(|t| &t.kind) {
+        Some(TokKind::Ident(w)) if w == "struct" => PubContainerKind::Struct,
+        Some(TokKind::Ident(w)) if w == "enum" => PubContainerKind::Enum,
+        Some(TokKind::Ident(w)) if w == "trait" => PubContainerKind::Trait,
+        _ => return None,
+    };
+    let Some(TokKind::Ident(name)) = tokens.get(i + 1).map(|t| &t.kind) else {
+        return None;
+    };
+    Some((kind, name.clone()))
+}
+
+fn scan_pub_struct_fields(
+    tokens: &[Token],
+    open_brace: usize,
+    crate_tag: &str,
+    struct_name: &str,
+    out: &mut RustSideMetrics,
+) {
+    let mut i = open_brace + 1;
+    let mut brace = 1usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut angle = 0usize;
+    while i < tokens.len() && brace > 0 {
+        match &tokens[i].kind {
+            TokKind::Punct('{') => brace += 1,
+            TokKind::Punct('}') => brace -= 1,
+            TokKind::Punct('(') => paren += 1,
+            TokKind::Punct(')') => paren = paren.saturating_sub(1),
+            TokKind::Punct('[') => bracket += 1,
+            TokKind::Punct(']') => bracket = bracket.saturating_sub(1),
+            TokKind::Punct('<') if paren == 0 && bracket == 0 => angle += 1,
+            TokKind::Punct('>') if paren == 0 && bracket == 0 => {
+                angle = angle.saturating_sub(1);
+            }
+            TokKind::Ident(w)
+                if w == "pub"
+                    && brace == 1
+                    && paren == 0
+                    && bracket == 0
+                    && angle == 0
+                    && !matches!(
+                        tokens.get(i + 1).map(|t| &t.kind),
+                        Some(TokKind::Punct('('))
+                    ) =>
+            {
+                if let Some(TokKind::Ident(field_name)) = tokens.get(i + 1).map(|t| &t.kind)
+                    && matches!(&tokens.get(i + 2).map(|t| &t.kind), Some(TokKind::Op(op)) if op == ":")
+                {
+                    let mut ty_parts = Vec::new();
+                    let mut j = i + 3;
+                    let mut fp = 0usize;
+                    let mut fb = 0usize;
+                    let mut fa = 0usize;
+                    let mut fbr = 0usize;
+                    while j < tokens.len() && ty_parts.len() < 60 {
+                        match &tokens[j].kind {
+                            TokKind::Punct(',') | TokKind::Punct('}')
+                                if fp == 0 && fb == 0 && fa == 0 && fbr == 0 =>
+                            {
+                                break;
+                            }
+                            TokKind::Punct('(') => {
+                                fp += 1;
+                                ty_parts.push("(");
+                            }
+                            TokKind::Punct(')') => {
+                                fp = fp.saturating_sub(1);
+                                ty_parts.push(")");
+                            }
+                            TokKind::Punct('[') => {
+                                fb += 1;
+                                ty_parts.push("[");
+                            }
+                            TokKind::Punct(']') => {
+                                fb = fb.saturating_sub(1);
+                                ty_parts.push("]");
+                            }
+                            TokKind::Punct('{') => {
+                                fbr += 1;
+                                ty_parts.push("{");
+                            }
+                            TokKind::Punct('}') => {
+                                fbr = fbr.saturating_sub(1);
+                                ty_parts.push("}");
+                            }
+                            TokKind::Punct('<') => {
+                                fa += 1;
+                                ty_parts.push("<");
+                            }
+                            TokKind::Punct('>') => {
+                                fa = fa.saturating_sub(1);
+                                ty_parts.push(">");
+                            }
+                            TokKind::Attr { .. } => {}
+                            other => {
+                                let s = format_tok_compact(other);
+                                if !s.is_empty() {
+                                    ty_parts.push(s);
+                                }
+                            }
+                        }
+                        j += 1;
+                    }
+                    let key = format!(
+                        "{crate_tag}:field:{struct_name}.{field_name}: {}",
+                        ty_parts.join(" ")
+                    );
+                    *out.pub_items.entry(key).or_insert(0) += 1;
+                    i = j;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+fn scan_pub_tuple_struct_fields(
+    tokens: &[Token],
+    open_paren: usize,
+    crate_tag: &str,
+    struct_name: &str,
+    out: &mut RustSideMetrics,
+) {
+    let mut i = open_paren + 1;
+    let mut paren = 1usize;
+    let mut bracket = 0usize;
+    let mut angle = 0usize;
+    let mut field_idx = 0usize;
+    let mut at_field_start = true;
+    while i < tokens.len() && paren > 0 {
+        match &tokens[i].kind {
+            TokKind::Attr { .. } => {
+                i += 1;
+                continue;
+            }
+            TokKind::Punct('(') => {
+                paren += 1;
+                at_field_start = false;
+            }
+            TokKind::Punct(')') => {
+                paren -= 1;
+            }
+            TokKind::Punct('[') => {
+                bracket += 1;
+                at_field_start = false;
+            }
+            TokKind::Punct(']') => bracket = bracket.saturating_sub(1),
+            TokKind::Punct('<') if paren == 1 && bracket == 0 => {
+                angle += 1;
+                at_field_start = false;
+            }
+            TokKind::Punct('>') if paren == 1 && bracket == 0 => {
+                angle = angle.saturating_sub(1);
+            }
+            TokKind::Punct(',') if paren == 1 && bracket == 0 && angle == 0 => {
+                field_idx += 1;
+                at_field_start = true;
+            }
+            TokKind::Ident(w)
+                if at_field_start
+                    && w == "pub"
+                    && paren == 1
+                    && bracket == 0
+                    && angle == 0
+                    && !matches!(
+                        tokens.get(i + 1).map(|t| &t.kind),
+                        Some(TokKind::Punct('('))
+                    ) =>
+            {
+                let mut ty_parts = Vec::new();
+                let mut j = i + 1;
+                let mut fp = 0usize;
+                let mut fb = 0usize;
+                let mut fa = 0usize;
+                while j < tokens.len() && ty_parts.len() < 60 {
+                    match &tokens[j].kind {
+                        TokKind::Punct(',') | TokKind::Punct(')')
+                            if fp == 0 && fb == 0 && fa == 0 =>
+                        {
+                            break;
+                        }
+                        TokKind::Punct('(') => {
+                            fp += 1;
+                            ty_parts.push("(");
+                        }
+                        TokKind::Punct(')') => {
+                            fp = fp.saturating_sub(1);
+                            ty_parts.push(")");
+                        }
+                        TokKind::Punct('[') => {
+                            fb += 1;
+                            ty_parts.push("[");
+                        }
+                        TokKind::Punct(']') => {
+                            fb = fb.saturating_sub(1);
+                            ty_parts.push("]");
+                        }
+                        TokKind::Punct('<') => {
+                            fa += 1;
+                            ty_parts.push("<");
+                        }
+                        TokKind::Punct('>') => {
+                            fa = fa.saturating_sub(1);
+                            ty_parts.push(">");
+                        }
+                        TokKind::Attr { .. } => {}
+                        other => {
+                            let s = format_tok_compact(other);
+                            if !s.is_empty() {
+                                ty_parts.push(s);
+                            }
+                        }
+                    }
+                    j += 1;
+                }
+                let key = format!(
+                    "{crate_tag}:field:{struct_name}.{field_idx}: {}",
+                    ty_parts.join(" ")
+                );
+                *out.pub_items.entry(key).or_insert(0) += 1;
+                at_field_start = false;
+                i = j;
+                continue;
+            }
+            _ => {
+                at_field_start = false;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn scan_pub_enum_variants(
+    tokens: &[Token],
+    open_brace: usize,
+    crate_tag: &str,
+    enum_name: &str,
+    out: &mut RustSideMetrics,
+) {
+    let mut i = open_brace + 1;
+    let mut brace = 1usize;
+    let mut at_variant_start = true;
+    while i < tokens.len() && brace > 0 {
+        match &tokens[i].kind {
+            TokKind::Attr { .. } => {
+                i += 1;
+                continue;
+            }
+            TokKind::Punct('}') if brace == 1 => break,
+            TokKind::Punct(',') if brace == 1 => {
+                at_variant_start = true;
+                i += 1;
+                continue;
+            }
+            TokKind::Ident(_) if brace == 1 && at_variant_start => {
+                let mut parts = Vec::new();
+                let mut j = i;
+                let mut vp = 0usize;
+                let mut vb = 0usize;
+                let mut vbr = 0usize;
+                while j < tokens.len() && parts.len() < 80 {
+                    match &tokens[j].kind {
+                        TokKind::Punct(',') | TokKind::Punct('}')
+                            if vp == 0 && vb == 0 && vbr == 0 =>
+                        {
+                            break;
+                        }
+                        TokKind::Punct('(') => {
+                            vp += 1;
+                            parts.push("(");
+                        }
+                        TokKind::Punct(')') => {
+                            vp = vp.saturating_sub(1);
+                            parts.push(")");
+                        }
+                        TokKind::Punct('[') => {
+                            vb += 1;
+                            parts.push("[");
+                        }
+                        TokKind::Punct(']') => {
+                            vb = vb.saturating_sub(1);
+                            parts.push("]");
+                        }
+                        TokKind::Punct('{') => {
+                            vbr += 1;
+                            parts.push("{");
+                        }
+                        TokKind::Punct('}') => {
+                            vbr = vbr.saturating_sub(1);
+                            parts.push("}");
+                        }
+                        TokKind::Attr { .. } => {}
+                        other => {
+                            let s = format_tok_compact(other);
+                            if !s.is_empty() {
+                                parts.push(s);
+                            }
+                        }
+                    }
+                    j += 1;
+                }
+                if !parts.is_empty() {
+                    let key = format!("{crate_tag}:variant:{enum_name}::{}", parts.join(" "));
+                    *out.pub_items.entry(key).or_insert(0) += 1;
+                }
+                at_variant_start = false;
+                i = j;
+                continue;
+            }
+            TokKind::Punct('{') => brace += 1,
+            TokKind::Punct('}') => brace -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+fn scan_pub_trait_items(
+    tokens: &[Token],
+    open_brace: usize,
+    crate_tag: &str,
+    trait_name: &str,
+    out: &mut RustSideMetrics,
+) {
+    let mut i = open_brace + 1;
+    let mut brace = 1usize;
+    while i < tokens.len() && brace > 0 {
+        match &tokens[i].kind {
+            TokKind::Punct('{') => {
+                brace += 1;
+                i += 1;
+            }
+            TokKind::Punct('}') => {
+                brace -= 1;
+                i += 1;
+            }
+            TokKind::Ident(w)
+                if brace == 1
+                    && matches!(
+                        w.as_str(),
+                        "fn" | "const" | "type" | "async" | "unsafe" | "extern"
+                    ) =>
+            {
+                let mut sig_parts = Vec::new();
+                let mut j = i;
+                let mut paren = 0usize;
+                let mut bracket = 0usize;
+                let mut saw_item_kw = false;
+                while j < tokens.len() && sig_parts.len() < 80 {
+                    match &tokens[j].kind {
+                        TokKind::Punct('{') | TokKind::Punct(';') if paren == 0 && bracket == 0 => {
+                            break;
+                        }
+                        TokKind::Punct('(') => {
+                            paren += 1;
+                            sig_parts.push("(");
+                        }
+                        TokKind::Punct(')') => {
+                            paren = paren.saturating_sub(1);
+                            sig_parts.push(")");
+                        }
+                        TokKind::Punct('[') => {
+                            bracket += 1;
+                            sig_parts.push("[");
+                        }
+                        TokKind::Punct(']') => {
+                            bracket = bracket.saturating_sub(1);
+                            sig_parts.push("]");
+                        }
+                        TokKind::Attr { .. } => {}
+                        TokKind::Ident(kw) => {
+                            if matches!(kw.as_str(), "fn" | "const" | "type") {
+                                saw_item_kw = true;
+                            }
+                            sig_parts.push(kw.as_str());
+                        }
+                        other => {
+                            let s = format_tok_compact(other);
+                            if !s.is_empty() {
+                                sig_parts.push(s);
+                            }
+                        }
+                    }
+                    j += 1;
+                }
+                if saw_item_kw && sig_parts.len() >= 2 {
+                    let key = format!(
+                        "{crate_tag}:trait_item:{trait_name}::{}",
+                        sig_parts.join(" ")
+                    );
+                    *out.pub_items.entry(key).or_insert(0) += 1;
+                }
+                i = j;
+            }
             _ => i += 1,
         }
     }
-    if i >= tokens.len() {
-        return 0;
-    }
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+}
+
+fn mix_fnv_token(hash: &mut u64, kind: &TokKind) {
     let mix = |h: &mut u64, tag: u8, bytes: &[u8]| {
         *h ^= u64::from(tag);
         *h = h.wrapping_mul(0x0100_0000_01b3);
@@ -1067,27 +1667,88 @@ fn hash_next_brace_body(tokens: &[Token], mut i: usize) -> u64 {
         *h ^= 0xff;
         *h = h.wrapping_mul(0x0100_0000_01b3);
     };
+    match kind {
+        TokKind::Ident(s) => mix(hash, b'I', s.as_bytes()),
+        TokKind::DoubleColon => mix(hash, b'D', b"::"),
+        TokKind::Punct(c) => mix(hash, b'P', &[*c as u8]),
+        TokKind::Attr { text, .. } => mix(hash, b'A', text.as_bytes()),
+        TokKind::Lit(s) => mix(hash, b'L', s.as_bytes()),
+        TokKind::Op(s) => mix(hash, b'O', s.as_bytes()),
+    }
+}
 
+/// FNV-1a 64-bit hash of an `unsafe` construct (`unsafe { ... }`, `unsafe fn ... { ... }`,
+/// `unsafe trait ... { ... }`, `unsafe impl ... { ... }`, or `unsafe fn ...;`).
+fn hash_unsafe_construct(tokens: &[Token], unsafe_idx: usize) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut i = unsafe_idx;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+    let mut entered_brace = false;
+    while i < tokens.len() {
+        mix_fnv_token(&mut hash, &tokens[i].kind);
+        match tokens[i].kind {
+            TokKind::Punct('(') => paren += 1,
+            TokKind::Punct(')') => paren = paren.saturating_sub(1),
+            TokKind::Punct('[') => bracket += 1,
+            TokKind::Punct(']') => bracket = bracket.saturating_sub(1),
+            TokKind::Punct('{') if paren == 0 && bracket == 0 => {
+                brace += 1;
+                entered_brace = true;
+            }
+            TokKind::Punct('}') if paren == 0 && bracket == 0 && entered_brace => {
+                brace = brace.saturating_sub(1);
+                if brace == 0 {
+                    break;
+                }
+            }
+            TokKind::Punct(';') if !entered_brace && paren == 0 && bracket == 0 => {
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    hash
+}
+
+/// FNV-1a 64-bit hash of the next `{ ... }` body tokens including real literals and operators,
+/// ignoring `;` inside `[T; N]` array types or parenthesized signature expressions.
+fn hash_next_brace_body(tokens: &[Token], mut i: usize) -> u64 {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    while i < tokens.len() {
+        match tokens[i].kind {
+            TokKind::Punct('(') => paren += 1,
+            TokKind::Punct(')') => paren = paren.saturating_sub(1),
+            TokKind::Punct('[') => bracket += 1,
+            TokKind::Punct(']') => bracket = bracket.saturating_sub(1),
+            TokKind::Punct('{') if paren == 0 && bracket == 0 => break,
+            TokKind::Punct(';') if paren == 0 && bracket == 0 => return 0,
+            _ => {}
+        }
+        i += 1;
+    }
+    if i >= tokens.len() {
+        return 0;
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut depth = 0usize;
     while i < tokens.len() {
         match &tokens[i].kind {
             TokKind::Punct('{') => {
                 depth += 1;
-                mix(&mut hash, b'P', b"{");
+                mix_fnv_token(&mut hash, &tokens[i].kind);
             }
             TokKind::Punct('}') => {
-                mix(&mut hash, b'P', b"}");
+                mix_fnv_token(&mut hash, &tokens[i].kind);
                 depth -= 1;
                 if depth == 0 {
                     break;
                 }
             }
-            TokKind::Ident(s) => mix(&mut hash, b'I', s.as_bytes()),
-            TokKind::DoubleColon => mix(&mut hash, b'D', b"::"),
-            TokKind::Punct(c) => mix(&mut hash, b'P', &[*c as u8]),
-            TokKind::Attr { text, .. } => mix(&mut hash, b'A', text.as_bytes()),
-            TokKind::Lit(s) => mix(&mut hash, b'L', s.as_bytes()),
-            TokKind::Op(s) => mix(&mut hash, b'O', s.as_bytes()),
+            other => mix_fnv_token(&mut hash, other),
         }
         i += 1;
     }
