@@ -179,7 +179,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
                 )
             })
             .with_context(|| format!("running doctor on host {host}"))?;
-            rep.ok = rep.is_ok_for(args.strict);
+            rep.recompute_counts(args.strict);
             rep
         } else {
             run_local_doctor(ctx, args.strict)
@@ -224,7 +224,7 @@ fn run_fleet(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
                             s.spawn(move || {
                                 match rpc.doctor(&agent_bus::Context::background(), peer, &req) {
                                     Ok(mut rep) => {
-                                        rep.ok = rep.is_ok_for(req.strict);
+                                        rep.recompute_counts(req.strict);
                                         rep
                                     }
                                     Err(e) => DoctorReport::unreachable(peer, format!("{e:#}")),
@@ -304,7 +304,11 @@ pub fn format_report(report: &DoctorReport) -> String {
     let _ = writeln!(
         out,
         "\nSummary: {} ok/info, {} warn, {} fail",
-        report.checks.len() - report.warnings - report.failures,
+        report
+            .checks
+            .len()
+            .saturating_sub(report.warnings)
+            .saturating_sub(report.failures),
         report.warnings,
         report.failures
     );

@@ -209,14 +209,23 @@ fn validate_flags_invalid_repo_name_and_zero_cap() {
 #[test]
 fn enforces_max_start_here_bytes_and_claude_md_bridge_and_round_trips_report() {
     use agent_practice::store::{
-        DocsClaimFinding, DocsClaimsReport, PracticeCheckReport, check_repo_with_start_here,
-        check_start_here_file,
+        DocsClaimCategory, DocsClaimFinding, DocsClaimsReport, PracticeCheckReport,
+        check_repo_with_start_here, check_start_here_file, claude_md_bridges_agents,
     };
+
+    assert!(!claude_md_bridges_agents("Do not use @AGENTS.md here.\n"));
+    assert!(!claude_md_bridges_agents("See `@AGENTS.md` for details.\n"));
+    assert!(claude_md_bridges_agents("@AGENTS.md\n"));
+    assert!(claude_md_bridges_agents("# Title\n  @AGENTS.md  \n"));
 
     let tmp = TempDir::new().unwrap();
     let repo = seed_repo(tmp.path(), 500);
-    // Replace CLAUDE.md with a standalone file lacking `@AGENTS.md`.
-    fs::write(repo.join("CLAUDE.md"), "# Divergent Claude instructions\n").unwrap();
+    // Replace CLAUDE.md with prose mentioning `@AGENTS.md` without a real directive line.
+    fs::write(
+        repo.join("CLAUDE.md"),
+        "# Divergent Claude instructions\nDo not use @AGENTS.md here.\n",
+    )
+    .unwrap();
 
     let start_here = tmp.path().join("start_here.md");
     fs::write(&start_here, "a".repeat(5_000)).unwrap();
@@ -275,7 +284,7 @@ fn enforces_max_start_here_bytes_and_claude_md_bridge_and_round_trips_report() {
         docs_claims: Some(DocsClaimsReport {
             total: 1,
             findings: vec![DocsClaimFinding {
-                category: "path".into(),
+                category: DocsClaimCategory::Path,
                 path: "/srv/repo-a/AGENTS.md".into(),
                 line: 3,
                 message: "stale doc ref: missing path".into(),

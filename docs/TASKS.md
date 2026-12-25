@@ -154,7 +154,10 @@ t12 is at version 7, not 5 (--if-version 5): it changed since you read it (now a
 ### Verbs, Aliases, and Helpful Hints
 
 - **Aliases:** `task add` = `task create`; `task get` = `task show`; `task note
-  ID "text"` = `task update ID --note "text"`; `--rev` = `--revision`.
+  ID "text"` = `task update ID --note "text"`; `task review ID [--clear] [--note "..."]`
+  = `task update ID --awaiting-review` / `--no-awaiting-review` (suppresses
+  30m `stale_task` alerts in `HubReconciler` while waiting on review;
+  auto-clears on claim, close, or reopen); `--rev` = `--revision`.
 - **Invalid state hint:** passing an unrecognized `--state` returns:
   `states are open, active, blocked, done, cancelled; checks, landings and installs are badges (agent run --task, land-check)`.
 - **Helpful unknown-command hints (exit 1):**
@@ -414,6 +417,8 @@ agent task list --state open --source glyph3d-rs
 agent task claim hub-t1
 agent task update hub-t1 --source glyph3d-rs --line edges --rev 60c8777e --note "ready for check"
 agent task note hub-t1 "checkpoint note"
+agent task review hub-t1 --note "ready for review"
+agent task review hub-t1 --clear
 agent run --slot heavy --task hub-t1 --dir /srv/glyph3d-rs glyph3d-check
 agent task land-check --source glyph3d-rs --dir /srv/glyph3d-rs
 agent task done hub-t2 --resolution "documented in docs/TASKS.md" --outcome note

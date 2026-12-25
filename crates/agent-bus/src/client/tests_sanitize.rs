@@ -656,3 +656,37 @@ fn clean_host_view_and_fleet_host_match_dom_on_hostile_payloads() {
     assert_eq!(clean_hv.host.as_ptr(), host_ptr);
     assert_eq!(clean_hv.agents[1].detail.as_ptr(), agent_ptr);
 }
+
+#[test]
+fn clean_doctor_report_recounts_forged_totals() {
+    let mut rep = agent_wire::DoctorReport {
+        host: "leaf\x1b[31m".into(),
+        os: "linux".into(),
+        ok: true,
+        warnings: 42,
+        failures: 0,
+        checks: vec![
+            agent_wire::DoctorCheck {
+                id: "bus".into(),
+                status: agent_wire::DoctorStatus::Fail,
+                summary: "down\x1b[0m".into(),
+                detail: None,
+                fix_hint: None,
+            },
+            agent_wire::DoctorCheck {
+                id: "practice".into(),
+                status: agent_wire::DoctorStatus::Warn,
+                summary: "drift".into(),
+                detail: None,
+                fix_hint: None,
+            },
+        ],
+        error: String::new(),
+    };
+    super::sanitize_wire::clean_doctor_report(&mut rep);
+    assert!(!rep.host.contains('\x1b'));
+    assert!(!rep.checks[0].summary.contains('\x1b'));
+    assert_eq!(rep.warnings, 1);
+    assert_eq!(rep.failures, 1);
+    assert!(!rep.ok);
+}

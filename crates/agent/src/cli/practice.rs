@@ -16,8 +16,9 @@ use agent_practice::snapshot::{
     save_host_config,
 };
 use agent_practice::store::{
-    CheckIssue, DocsClaimFinding, DocsClaimsReport, IssueSeverity, PracticeCheckReport,
-    PracticeStore, check_repo_with_start_here, check_start_here_file, start_here_path_for_repo,
+    CheckIssue, DocsClaimCategory, DocsClaimFinding, DocsClaimsReport, IssueSeverity,
+    PracticeCheckReport, PracticeStore, check_repo_with_start_here, check_start_here_file,
+    start_here_path_for_repo,
 };
 use anyhow::{Context, bail};
 
@@ -357,7 +358,7 @@ fn leads_to_docs_report(
             a.agent, a.mentions
         );
         findings.push(DocsClaimFinding {
-            category: "agent".into(),
+            category: DocsClaimCategory::Agent,
             path: a.path.clone(),
             line: a.line,
             message: msg.clone(),
@@ -374,7 +375,7 @@ fn leads_to_docs_report(
             b.claimed, b.repo_token, b.repo_path, b.repo_line
         );
         findings.push(DocsClaimFinding {
-            category: "build".into(),
+            category: DocsClaimCategory::Build,
             path: b.path.clone(),
             line: b.line,
             message: msg.clone(),
@@ -391,7 +392,7 @@ fn leads_to_docs_report(
             r.from, r.to, r.count, r.target_kind
         );
         findings.push(DocsClaimFinding {
-            category: "retired".into(),
+            category: DocsClaimCategory::Retired,
             path: r.target.clone(),
             line: 0,
             message: msg.clone(),
@@ -408,7 +409,7 @@ fn leads_to_docs_report(
             u.unit
         );
         findings.push(DocsClaimFinding {
-            category: "unit".into(),
+            category: DocsClaimCategory::Unit,
             path: u.path.clone(),
             line: u.line,
             message: msg.clone(),
@@ -425,7 +426,7 @@ fn leads_to_docs_report(
             p.claimed
         );
         findings.push(DocsClaimFinding {
-            category: "path".into(),
+            category: DocsClaimCategory::Path,
             path: p.path.clone(),
             line: p.line,
             message: msg.clone(),
@@ -762,12 +763,14 @@ pub const APPLY_DOC: Doc = Doc {
 this host (Claude Code, agy plugin).
 
 Refuses to overwrite existing unmanaged files unless --force is passed
-(which backs up originals under <data dir>/practice/backups/ first).
-Pass --dry-run to preview changes without touching disk.
+(local-only; backs up originals under <data dir>/practice/backups/ first).
+Pass --dry-run to preview changes without touching disk (exits 1 if unmanaged
+conflicts are found).
 
 Use --host <H> to materialize an already-synced snapshot on another host over
 the agent bus (`practice` op) without SSH, or --fleet to apply across this
-host and every trusted peer concurrently."#,
+host and every trusted peer concurrently. Remote apply is non-destructive and
+refuses --force."#,
     example: r#"  agent practice apply
   agent practice apply --dry-run
   agent practice apply --force
@@ -885,7 +888,7 @@ pub(crate) fn apply_local(
     };
 
     let outcome = apply(&snapshot, &ddir, &opts)?;
-    if !req.dry_run && !outcome.harnesses.is_empty() {
+    if !req.dry_run {
         let ver_id = format!("v{}", outcome.practice_ver);
         if let Ok(svc) = ctx.service() {
             svc.publish_changed_id(agent_bus::CHANGED_PRACTICE, &ver_id);
@@ -897,6 +900,25 @@ pub(crate) fn apply_local(
     Ok(wire_apply_response(ctx.cfg().host.clone(), outcome))
 }
 
+pub(crate) fn classify_remote_apply_err(host: &str, err: anyhow::Error) -> anyhow::Error {
+    let is_remote_err = err
+        .chain()
+        .any(|c| c.downcast_ref::<agent_bus::RemoteError>().is_some());
+    let text = format!("{err:#}");
+    let unsupported = is_remote_err
+        && (text.contains("unknown variant")
+            || text.contains("unknown action")
+            || text.contains("doesn't serve")
+            || text.contains("does not serve"));
+    if unsupported {
+        err.context(format!(
+            "host {host} does not support remote practice apply (update agent on {host})"
+        ))
+    } else {
+        err.context(format!("applying practice on host {host}"))
+    }
+}
+
 fn remote_practice_apply(
     ctx: &Ctx,
     host: &str,
@@ -905,18 +927,7 @@ fn remote_practice_apply(
     remote::call_remote(ctx, host, |c| {
         c.practice_apply(&agent_bus::Context::background(), host, req)
     })
-    .map_err(|e| {
-        let refused = e
-            .chain()
-            .any(|c| c.downcast_ref::<agent_bus::RemoteError>().is_some());
-        if refused {
-            e.context(format!(
-                "host {host} refused practice apply (if host {host}'s agent predates `practice apply --host`, update it)"
-            ))
-        } else {
-            e.context(format!("applying practice on host {host}"))
-        }
-    })
+    .map_err(|e| classify_remote_apply_err(host, e))
 }
 
 fn format_apply_response(resp: &PracticeApplyResponse) -> String {
@@ -930,8 +941,8 @@ fn format_apply_response(resp: &PracticeApplyResponse) -> String {
     };
     if !resp.dry_run && resp.harnesses.is_empty() {
         return format!(
-            "No supported harnesses detected for {} v{}{on_host}; nothing applied.\n",
-            resp.store_id, resp.practice_ver
+            "No supported harnesses detected for {} v{}{on_host}; recorded v{} as applied.\n",
+            resp.store_id, resp.practice_ver, resp.practice_ver
         );
     }
 
@@ -1074,6 +1085,11 @@ fn run_apply(ctx: &Ctx, args: &ApplyArgs) -> anyhow::Result<()> {
     if args.fleet && !args.host.is_empty() {
         bail!("pass either --host <H> or --fleet, not both");
     }
+    if args.fleet && args.force {
+        bail!(
+            "--force is local-only and cannot be used with --fleet; run `agent practice apply --force` directly on each host"
+        );
+    }
     let req = PracticeApplyRequest {
         dry_run: args.dry_run,
         force: args.force,
@@ -1085,6 +1101,11 @@ fn run_apply(ctx: &Ctx, args: &ApplyArgs) -> anyhow::Result<()> {
         agent_bus::validate_host(&args.host)?;
         let host = remote::canonical_host(ctx, &args.host);
         if remote::is_remote_host(ctx, &host) {
+            if args.force {
+                bail!(
+                    "--force is local-only and cannot be used with --host {host}; run `agent practice apply --force` directly on {host}"
+                );
+            }
             remote_practice_apply(ctx, &host, &req)?
         } else {
             apply_local(ctx, &req)?
@@ -1094,9 +1115,20 @@ fn run_apply(ctx: &Ctx, args: &ApplyArgs) -> anyhow::Result<()> {
     };
 
     if args.json {
-        return ctx.print_json(&resp);
+        ctx.print_json(&resp)?;
+    } else {
+        ctx.write_out(&format_apply_response(&resp))?;
     }
-    ctx.write_out(&format_apply_response(&resp))
+    if !resp.is_ok() {
+        if !resp.conflicts.is_empty() {
+            bail!(
+                "practice apply blocked by {} conflicting path(s)",
+                resp.conflicts.len()
+            );
+        }
+        bail!("practice apply failed: {}", resp.error);
+    }
+    Ok(())
 }
 
 // `agent practice render`

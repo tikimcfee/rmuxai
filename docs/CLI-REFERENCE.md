@@ -874,10 +874,10 @@ harnesses):
 
 ```bash
 agent practice set-source ~/practice-store           # record the authoritative git-backed store
-agent practice check [--repo ~/src/myrepo]           # validate schema, tree hygiene, and <20 KB budgets
+agent practice check [--repo ~/src/myrepo | --all-repos] [--docs] [--json]  # validate store, repos, start_here.md, and stale doc refs
 agent practice publish                               # publish an immutable monotonic snapshot (vN) and emit changed:practice
 agent practice sync [--from HOST]                    # pull the latest verified snapshot from the hub over OP_PRACTICE
-agent practice apply [--dry-run] [--force]           # unpack snapshot into detected harnesses (Claude, agy)
+agent practice apply [--host HOST | --fleet] [--dry-run] [--force] [--json] # unpack snapshot into detected harnesses (Claude, agy)
 agent practice status [--host HOST] [--json]         # active revision, applied harnesses, drift, stale agents
 agent practice render --harness claude [--role NAME] # deterministic rendered prompt bundle
 agent friction add "<summary>" --practice <file>     # optional practice file tag on a friction report
@@ -885,18 +885,23 @@ agent friction add "<summary>" --practice <file>     # optional practice file ta
 
 - Hosts configured with `agent practice set-source <dir>` advertise
   `rmux/<host>/serves/practice` and serve their snapshot over `OP_PRACTICE`.
-  Every host whose `--remote-ops` allows `practice` answers its `status`
-  action; a host with no source refuses snapshot reads.
+  Every host whose `--remote-ops` allows `practice` answers its `status` and
+  explicit `apply` actions; a host with no source refuses snapshot reads.
   Leaf hosts running `agent bus run` automatically sync newly published
   snapshots via event-driven `PracticeWatcher` (reacting to `serves/practice`
   liveliness and `changed:practice` events, zero timers) and emit local
   `changed:practice` so running agents are immediately flagged stale.
+  `PracticeWatcher` never auto-applies; run `agent practice apply --host HOST`
+  or `--fleet` explicitly when ready.
 
 - `apply` unpacks the active snapshot into every detected harness on the host
-  (`~/.claude/`, `~/.gemini/config/plugins/rmuxai-practice/`). Unmanaged
-  existing files block until `--force` is passed (backing originals up under
-  `.rmuxai/practice/backups/` first); pass `--dry-run` to preview without
-  modifying disk.
+  (`~/.claude/`, `~/.gemini/config/plugins/rmuxai-practice/`) and stamps
+  `applied.json` (including on hosts with zero detected harnesses so they do
+  not report permanent `unapplied_practice` drift). Unmanaged existing files
+  block until `--force` is passed locally (backing originals up under
+  `.rmuxai/practice/backups/` first); remote `--host` and `--fleet` apply is
+  strictly non-destructive and refuses `--force`. Pass `--dry-run` to preview
+  without modifying disk (exits 1 if unmanaged conflicts are found).
 - A rule's `subagents: [TYPE, ...]` frontmatter sends its body to Claude Code
   subagents of those types as they start, in every session on the host
   (`agent hook`, on `SubagentStart`). Name the types that start without
@@ -911,12 +916,13 @@ agent friction add "<summary>" --practice <file>     # optional practice file ta
   store host or leaf (`OP_PRACTICE`'s `status` action, read-only): a host
   whose `--remote-ops` allows `practice` shares its store source directory,
   applied versions, and stale agent names.
-- `practice check --repo DIR` holds the repo's AGENTS.md to
-  `[budgets] max_repo_agents_md_bytes`, or to its own cap when practice.toml
-  names one for an upstream-owned file
-  (`[budgets.repo_agents_md] makepad = { max_bytes = 50000, reason = "upstream-owned" }`,
-  matched by repo name, worktree or alias); a file over the default but within
-  its cap passes with a `[note]` line.
+- `practice check --repo DIR` audits `AGENTS.md` against
+  `[budgets] max_repo_agents_md_bytes` (or a per-repo `[budgets.repo_agents_md]`
+  cap), checks `CLAUDE.md` for an `@AGENTS.md` bridge line, checks cross-harness
+  skill parity, and enforces `max_start_here_bytes` on the project's
+  `start_here.md`. `--all-repos` sweeps every registered task source and dream
+  scope repo plus the machine `start_here.md`; add `--docs` to also run
+  `agent-dream::claims` stale reference checks.
 - `spawn --role <name>` injects `roles/<name>.md` from the active snapshot
   (preserving `_role` across resume) and rejects unknown role names.
 - Every spawned agent records `_practice_ver`, `_practice_sha`, and
@@ -924,6 +930,22 @@ agent friction add "<summary>" --practice <file>     # optional practice file ta
   running an older practice snapshot or harness CLI version.
 - **Practice host config (`<data dir>/practice/config.json`):** stores
   `source` (set by `agent practice set-source <dir>`).
+
+## Host Health (`agent doctor`)
+
+Run read-only host health checks (installed binaries, stale `agent-busd` /
+`g3d-termd` exe drift, config validation, standing service units, data-plane
+readiness, and practice status) locally or across the bus (`OP_DOCTOR`):
+
+```bash
+agent doctor [--strict] [--json]                     # audit this host (exits 1 on failures, or warnings with --strict)
+agent doctor --host HOST [--strict] [--json]         # audit a trusted peer over OP_DOCTOR
+agent doctor --fleet [--strict] [--json]             # audit this host and every trusted peer concurrently
+```
+
+Hosts using a custom `--remote-ops` list must include `doctor` before remote
+`agent doctor --host/--fleet` queries reach them (`DEFAULT_REMOTE_OPS` includes
+`doctor`).
 
 ## Host Settings (`<data dir>/config.json` and `agent config`)
 

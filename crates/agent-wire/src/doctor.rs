@@ -126,10 +126,53 @@ impl DoctorReport {
         }
     }
 
-    /// Recomputes `ok` under `strict` (for example when a remote host replied
-    /// before knowing caller strictness or when aggregating across a fleet).
+    /// Recomputes `warnings`, `failures`, and `ok` directly from `checks` and
+    /// `error` under `strict`, never trusting caller- or peer-supplied totals.
+    pub fn recompute_counts(&mut self, strict: bool) {
+        if !self.error.is_empty() {
+            self.warnings = self
+                .checks
+                .iter()
+                .filter(|c| c.status == DoctorStatus::Warn)
+                .count();
+            self.failures = self
+                .checks
+                .iter()
+                .filter(|c| c.status == DoctorStatus::Fail)
+                .count()
+                .max(1);
+            self.ok = false;
+            return;
+        }
+        self.warnings = self
+            .checks
+            .iter()
+            .filter(|c| c.status == DoctorStatus::Warn)
+            .count();
+        self.failures = self
+            .checks
+            .iter()
+            .filter(|c| c.status == DoctorStatus::Fail)
+            .count();
+        self.ok = self.failures == 0 && (!strict || self.warnings == 0);
+    }
+
+    /// Recomputes `ok` under `strict` from the checks and error state.
     pub fn is_ok_for(&self, strict: bool) -> bool {
-        self.error.is_empty() && self.failures == 0 && (!strict || self.warnings == 0)
+        if !self.error.is_empty() {
+            return false;
+        }
+        let failures = self
+            .checks
+            .iter()
+            .filter(|c| c.status == DoctorStatus::Fail)
+            .count();
+        let warnings = self
+            .checks
+            .iter()
+            .filter(|c| c.status == DoctorStatus::Warn)
+            .count();
+        failures == 0 && (!strict || warnings == 0)
     }
 }
 
@@ -149,12 +192,16 @@ pub struct FleetDoctorReport {
 }
 
 impl FleetDoctorReport {
-    /// Aggregates individual host reports into one fleet-wide report.
-    pub fn from_hosts(hosts: Vec<DoctorReport>, strict: bool) -> Self {
+    /// Aggregates individual host reports into one fleet-wide report,
+    /// recounting each host's `warnings`, `failures`, and `ok` from its checks.
+    pub fn from_hosts(mut hosts: Vec<DoctorReport>, strict: bool) -> Self {
+        for h in &mut hosts {
+            h.recompute_counts(strict);
+        }
         let warnings: usize = hosts.iter().map(|h| h.warnings).sum();
         let failures: usize = hosts.iter().map(|h| h.failures).sum();
         let unreachable = hosts.iter().filter(|h| !h.error.is_empty()).count();
-        let ok = hosts.iter().all(|h| h.is_ok_for(strict));
+        let ok = hosts.iter().all(|h| h.ok);
         Self {
             ok,
             warnings,
@@ -364,6 +411,59 @@ mod tests {
         let raw = serde_json::to_string(&fleet).unwrap();
         let back: FleetDoctorReport = serde_json::from_str(&raw).unwrap();
         assert_eq!(back, fleet);
+    }
+
+    #[test]
+    fn recompute_counts_overrides_mismatched_remote_totals() {
+        let mut forged = DoctorReport {
+            host: "leaf".into(),
+            os: "linux".into(),
+            ok: true,
+            warnings: 99,
+            failures: 0,
+            checks: vec![
+                DoctorCheck {
+                    id: "bus".into(),
+                    status: DoctorStatus::Fail,
+                    summary: "stopped".into(),
+                    detail: None,
+                    fix_hint: None,
+                },
+                DoctorCheck {
+                    id: "practice".into(),
+                    status: DoctorStatus::Warn,
+                    summary: "drift".into(),
+                    detail: None,
+                    fix_hint: None,
+                },
+            ],
+            error: String::new(),
+        };
+        assert!(!forged.is_ok_for(false));
+        forged.recompute_counts(false);
+        assert_eq!(forged.warnings, 1);
+        assert_eq!(forged.failures, 1);
+        assert!(!forged.ok);
+
+        let spoofed_ok = DoctorReport {
+            host: "leaf-2".into(),
+            os: "linux".into(),
+            ok: true,
+            warnings: 0,
+            failures: 0,
+            checks: vec![DoctorCheck {
+                id: "config".into(),
+                status: DoctorStatus::Warn,
+                summary: "warn".into(),
+                detail: None,
+                fix_hint: None,
+            }],
+            error: String::new(),
+        };
+        let fleet = FleetDoctorReport::from_hosts(vec![spoofed_ok], true);
+        assert_eq!(fleet.warnings, 1);
+        assert_eq!(fleet.failures, 0);
+        assert!(!fleet.ok);
     }
 
     #[test]

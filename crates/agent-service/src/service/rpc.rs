@@ -644,6 +644,11 @@ impl Handler for RpcHandler {
                 Ok(agent_bus::PracticeReply::Status(self.s.practice_status()?))
             }
             agent_bus::PracticeAction::Apply(apply_req) => {
+                if apply_req.force {
+                    bail!(
+                        "remote practice apply refuses --force: run `agent practice apply --force` locally on this host"
+                    );
+                }
                 let Some(apply_fn) = &self.x.practice_apply else {
                     bail!("this host's bus doesn't serve {OP_PRACTICE} apply");
                 };

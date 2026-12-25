@@ -1132,13 +1132,35 @@ fn explicit_remote_practice_apply_and_remote_doctor_work_across_linked_bus() {
         (out.contents(), res)
     };
 
-    // Explicit remote dry-run and real apply over OP_PRACTICE from hub -> leaf.
+    // Explicit remote dry-run over OP_PRACTICE from hub -> leaf.
     let (dry_json, res) = hub_run(&["practice", "apply", "--host", "leaf", "--dry-run", "--json"]);
     res.unwrap();
     let dry_rep: agent_bus::PracticeApplyResponse = serde_json::from_str(&dry_json).unwrap();
     assert_eq!(dry_rep.host, "leaf");
     assert!(dry_rep.dry_run);
     assert_eq!(dry_rep.practice_ver, 1);
+
+    // Remote --force is refused both by the CLI and by the remote RPC handler directly.
+    let (_, cli_force_res) = hub_run(&["practice", "apply", "--host", "leaf", "--force"]);
+    assert!(
+        cli_force_res.is_err(),
+        "CLI must refuse --force on remote --host"
+    );
+    let hub_rpc = agent_bus::RpcClient::new(pair.hub_conn.clone(), WAIT_TIMEOUT);
+    let direct_force_err = hub_rpc
+        .practice_apply(
+            &agent_bus::Context::background(),
+            "leaf",
+            &agent_bus::PracticeApplyRequest {
+                dry_run: false,
+                force: true,
+            },
+        )
+        .expect_err("remote RPC handler must refuse force=true over the bus");
+    assert!(
+        format!("{direct_force_err:#}").contains("refuses --force"),
+        "unexpected force refusal error: {direct_force_err:#}"
+    );
 
     // Remote doctor --host leaf --json and --fleet --json.
     let (doc_json, _) = hub_run(&["doctor", "--host", "leaf", "--json"]);

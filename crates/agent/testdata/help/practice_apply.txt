@@ -2,12 +2,14 @@ Apply unpacks the active practice snapshot into every detected harness on
 this host (Claude Code, agy plugin).
 
 Refuses to overwrite existing unmanaged files unless --force is passed
-(which backs up originals under <data dir>/practice/backups/ first).
-Pass --dry-run to preview changes without touching disk.
+(local-only; backs up originals under <data dir>/practice/backups/ first).
+Pass --dry-run to preview changes without touching disk (exits 1 if unmanaged
+conflicts are found).
 
 Use --host <H> to materialize an already-synced snapshot on another host over
 the agent bus (`practice` op) without SSH, or --fleet to apply across this
-host and every trusted peer concurrently.
+host and every trusted peer concurrently. Remote apply is non-destructive and
+refuses --force.
 
 Usage:
   agent practice apply [flags]

@@ -206,7 +206,7 @@ pub fn run_reconcile(ctx: &Ctx, args: &ReconcileArgs) -> anyhow::Result<()> {
                 "alert delivery and dedupe persistence run on the task-store host; pass --dry-run to inspect findings from this host"
             );
         }
-        let tasks = call_task_list(
+        let mut tasks = call_task_list(
             ctx,
             &args.store,
             TaskListRequest {
@@ -224,6 +224,26 @@ pub fn run_reconcile(ctx: &Ctx, args: &ReconcileArgs) -> anyhow::Result<()> {
             },
         )
         .unwrap_or_default();
+        if !landed_uncleaned.is_empty() {
+            let mut seen: std::collections::BTreeSet<String> =
+                tasks.iter().map(|t| t.id.clone()).collect();
+            for art in &landed_uncleaned {
+                if art.item_id.is_empty() || !seen.insert(art.item_id.clone()) {
+                    continue;
+                }
+                if let Ok(TaskReply::Detail(detail)) = call_task_op(
+                    ctx,
+                    &args.store,
+                    Some(&art.item_id),
+                    TaskAction::Show {
+                        id: art.item_id.clone(),
+                    },
+                    None,
+                ) {
+                    tasks.push(detail.item);
+                }
+            }
+        }
         let view = crate::cli::fleet::gather_view(ctx, false)?;
         let plan = agent_fleet::reconcile::reconcile_plan_with_artifacts(
             &tasks,

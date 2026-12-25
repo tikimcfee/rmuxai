@@ -249,13 +249,24 @@ fn parse_managed_header(line: &str) -> Option<(String, u64, String)> {
 }
 
 /// Unpacks `active` into every detected harness on this host (or previews
-/// changes when `opts.dry_run` is true), then stamps `applied.json`.
+/// changes when `opts.dry_run` is true), then stamps `applied.json` (even when
+/// zero harnesses are detected, so hosts without a local CLI do not remain
+/// permanently unapplied).
 pub fn apply(
     active: &ActivePractice,
     data_dir: impl AsRef<Path>,
     opts: &ApplyOptions,
 ) -> Result<ApplyOutcome> {
-    let data_dir = data_dir.as_ref();
+    let harnesses = detect_harnesses(opts);
+    apply_for_harnesses(active, data_dir.as_ref(), opts, harnesses)
+}
+
+fn apply_for_harnesses(
+    active: &ActivePractice,
+    data_dir: &Path,
+    opts: &ApplyOptions,
+    harnesses: Vec<String>,
+) -> Result<ApplyOutcome> {
     let _lock = if opts.dry_run {
         None
     } else {
@@ -269,7 +280,6 @@ pub fn apply(
         canon_root: canon_p_root.as_deref(),
     };
 
-    let harnesses = detect_harnesses(opts);
     let mut ops = Vec::new();
     let mut conflicts = Vec::new();
 
@@ -310,20 +320,21 @@ pub fn apply(
         changes.push(op.execute(data_dir, &mut backup_root)?);
     }
 
-    if !harnesses.is_empty() {
-        let manifest = AppliedManifest {
-            store_id: active.meta.store_id.clone(),
-            practice_ver: active.meta.practice_ver,
-            content_sha256: active.meta.content_sha256.clone(),
-            applied_at: Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
-            harnesses: harnesses
-                .iter()
-                .map(|h| (h.clone(), active.meta.practice_ver))
-                .collect(),
-        };
-        let bytes = serde_json::to_vec_pretty(&manifest)?;
-        write_file_atomic(&applied_manifest_path(data_dir), &bytes, 0o600)?;
-    }
+    // Always stamp `applied.json` on a successful non-dry-run apply, including
+    // on hosts with zero detected harnesses, so `practice_applied_ver` catches
+    // up to `practice_ver` and clears `UnappliedPractice` drift.
+    let manifest = AppliedManifest {
+        store_id: active.meta.store_id.clone(),
+        practice_ver: active.meta.practice_ver,
+        content_sha256: active.meta.content_sha256.clone(),
+        applied_at: Timestamp::now().strftime("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        harnesses: harnesses
+            .iter()
+            .map(|h| (h.clone(), active.meta.practice_ver))
+            .collect(),
+    };
+    let bytes = serde_json::to_vec_pretty(&manifest)?;
+    write_file_atomic(&applied_manifest_path(data_dir), &bytes, 0o600)?;
 
     Ok(ApplyOutcome {
         store_id: active.meta.store_id.clone(),
@@ -976,4 +987,61 @@ fn copy_recursive(src: &Path, dst: &Path) -> Result<()> {
 
 fn has_executable(name: &str) -> bool {
     crate::cli_ver::find_on_path(name).is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::snapshot::{load_active, publish};
+
+    #[test]
+    fn apply_with_zero_harnesses_writes_applied_manifest() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let src = tmp.path().join("store");
+        let data = tmp.path().join("data");
+        let home = tmp.path().join("empty-home");
+        fs::create_dir_all(src.join("rules")).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::write(
+            src.join("practice.toml"),
+            "schema_version = 1\nstore_id = \"headless\"\n",
+        )
+        .unwrap();
+        fs::write(
+            src.join("rules/10-core.md"),
+            "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy]\npriority: 10\n---\n\n# Core\nKeep concise.\n",
+        )
+        .unwrap();
+
+        publish(&src, &data, false).unwrap();
+        let active = load_active(&data).unwrap().unwrap();
+        let opts = ApplyOptions {
+            host: "headless-node".into(),
+            home,
+            ..Default::default()
+        };
+
+        // Dry-run does not stamp applied.json.
+        let dry = apply_for_harnesses(
+            &active,
+            &data,
+            &ApplyOptions {
+                dry_run: true,
+                ..opts.clone()
+            },
+            Vec::new(),
+        )
+        .unwrap();
+        assert!(dry.harnesses.is_empty());
+        assert!(load_applied_manifest(&data).is_none());
+
+        // Real apply with 0 detected harnesses still records applied.json at practice_ver.
+        let out = apply_for_harnesses(&active, &data, &opts, Vec::new()).unwrap();
+        assert!(out.harnesses.is_empty());
+        assert!(out.changes.is_empty());
+        let manifest = load_applied_manifest(&data).expect("applied.json must be stamped");
+        assert_eq!(manifest.practice_ver, active.meta.practice_ver);
+        assert!(manifest.harnesses.is_empty());
+        assert!(applied_matches_meta(&manifest, &active.meta));
+    }
 }

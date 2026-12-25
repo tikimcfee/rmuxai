@@ -122,8 +122,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     }
     let mut rendered = fleet::render(&view);
     if args.host.is_empty() {
-        let active_tasks = load_local_active_tasks(ctx);
-        let landed_uncleaned = load_local_landed_uncleaned_artifacts(ctx);
+        let (active_tasks, landed_uncleaned) = load_local_reconcile_inputs(ctx);
         let plan = agent_fleet::reconcile::reconcile_plan_with_artifacts(
             &active_tasks,
             &landed_uncleaned,
@@ -149,18 +148,21 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     ctx.write_out(&rendered)
 }
 
-/// Best-effort local read of active tasks on a task-store host for `agent fleet`
-/// reconcile surfacing (never touches the network or fails `agent fleet`).
-fn load_local_active_tasks(ctx: &Ctx) -> Vec<agent_bus::TaskItem> {
+/// Best-effort local read of active tasks, landed+uncleaned artifacts, and the
+/// closed task rows referenced by those artifacts (so aging uses `closed_at`)
+/// on a task-store host for `agent fleet` reconcile surfacing.
+fn load_local_reconcile_inputs(
+    ctx: &Ctx,
+) -> (Vec<agent_bus::TaskItem>, Vec<agent_bus::TaskArtifact>) {
     if !super::task_route::local_holds_task_store(ctx) {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let Ok(svc) = ctx.service() else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let host = super::task_route::local_verified_host(ctx);
     let caller = agent_service::TaskCaller::local(&host, "fleet", None);
-    match svc.tasks(
+    let mut tasks = match svc.tasks(
         &caller,
         agent_bus::TaskRequest::new(agent_bus::TaskAction::List(agent_bus::TaskListRequest {
             state: Some(agent_bus::TaskState::Active),
@@ -169,21 +171,8 @@ fn load_local_active_tasks(ctx: &Ctx) -> Vec<agent_bus::TaskItem> {
     ) {
         Ok(agent_bus::TaskReply::Items(items)) => items,
         _ => Vec::new(),
-    }
-}
-
-/// Best-effort local read of landed+uncleaned artifacts on a task-store host
-/// for `agent fleet` reconcile surfacing.
-fn load_local_landed_uncleaned_artifacts(ctx: &Ctx) -> Vec<agent_bus::TaskArtifact> {
-    if !super::task_route::local_holds_task_store(ctx) {
-        return Vec::new();
-    }
-    let Ok(svc) = ctx.service() else {
-        return Vec::new();
     };
-    let host = super::task_route::local_verified_host(ctx);
-    let caller = agent_service::TaskCaller::local(&host, "fleet", None);
-    match svc.tasks(
+    let artifacts = match svc.tasks(
         &caller,
         agent_bus::TaskRequest::new(agent_bus::TaskAction::Artifacts(
             agent_bus::TaskArtifactsRequest {
@@ -195,7 +184,9 @@ fn load_local_landed_uncleaned_artifacts(ctx: &Ctx) -> Vec<agent_bus::TaskArtifa
     ) {
         Ok(agent_bus::TaskReply::Artifacts(arts)) => arts,
         _ => Vec::new(),
-    }
+    };
+    super::bus_reconcile::append_closed_tasks_for_artifacts(svc, &caller, &mut tasks, &artifacts);
+    (tasks, artifacts)
 }
 
 #[derive(Serialize)]

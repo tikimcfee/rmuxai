@@ -106,7 +106,9 @@ fn practice_cli_end_to_end() {
 
 #[test]
 fn practice_check_all_repos_enforces_start_here_and_runs_docs_claims() {
-    use agent_practice::store::{IssueSeverity, PracticeCheckReport, start_here_path_for_repo};
+    use agent_practice::store::{
+        DocsClaimCategory, IssueSeverity, PracticeCheckReport, start_here_path_for_repo,
+    };
 
     let mut env = TestEnv::with_termd_private();
     let store_dir = env.dir.path().join("store");
@@ -196,7 +198,96 @@ fn practice_check_all_repos_enforces_start_here_and_runs_docs_claims() {
         claims
             .findings
             .iter()
-            .any(|f| f.category == "path" && f.message.contains("~/stale/ref-12345.md")),
+            .any(|f| f.category == DocsClaimCategory::Path
+                && f.message.contains("~/stale/ref-12345.md")),
         "expected stale path claim lead: {claims:?}"
+    );
+}
+
+#[test]
+fn project_memory_folder_matches_agent_dream_project_folder() {
+    for p in [
+        "/srv/work/my-repo",
+        "/var/tmp/repo_1.2/sub dir",
+        "/opt/projects/demo",
+    ] {
+        assert_eq!(
+            agent_practice::store::project_memory_folder(Path::new(p)),
+            agent_dream::start_here::project_folder(p),
+            "slug drift for {p}"
+        );
+    }
+}
+
+#[test]
+fn remote_apply_error_classification_and_dry_run_conflict_exit_consistency() {
+    // Conflict refusal from remote host must NOT be misdirected as an outdated agent.
+    let conflict_err = anyhow::Error::new(agent_bus::RemoteError {
+        host: "leaf".into(),
+        op: agent_bus::OP_PRACTICE.into(),
+        msg: "practice apply refused due to 1 conflicting path(s):\n  - /srv/sandbox/.claude/CLAUDE.md"
+            .into(),
+        refused: false,
+    });
+    let msg = format!(
+        "{:#}",
+        super::practice::classify_remote_apply_err("leaf", conflict_err)
+    );
+    assert!(msg.contains("conflicting path"), "{msg}");
+    assert!(
+        !msg.contains("update agent") && !msg.contains("predates"),
+        "conflict refusal must not misdirect to upgrade: {msg}"
+    );
+
+    // Unknown action / older peer error SHOULD explain missing remote apply support.
+    let old_peer_err = anyhow::Error::new(agent_bus::RemoteError {
+        host: "leaf".into(),
+        op: agent_bus::OP_PRACTICE.into(),
+        msg: "unknown variant `apply`, expected one of `meta`, `bundle`, `status`".into(),
+        refused: false,
+    });
+    let old_msg = format!(
+        "{:#}",
+        super::practice::classify_remote_apply_err("leaf", old_peer_err)
+    );
+    assert!(
+        old_msg.contains("does not support remote practice apply"),
+        "{old_msg}"
+    );
+
+    // Single-host `--dry-run` with an unmanaged conflict must exit non-zero
+    // (consistent with `--fleet --dry-run`), and `--fleet --force` must be refused.
+    let mut env = TestEnv::with_termd_private();
+    let store_dir = env.dir.path().join("store");
+    seed_store(&store_dir);
+    let src_str = store_dir.to_string_lossy().into_owned();
+    env.run(&["practice", "set-source", &src_str]).1.unwrap();
+    env.run(&["practice", "publish"]).1.unwrap();
+
+    let fake_home = env.dir.path().join("home");
+    fs::create_dir_all(fake_home.join(".claude")).unwrap();
+    fs::write(
+        fake_home.join(".claude/CLAUDE.md"),
+        "# unmanaged user file\n",
+    )
+    .unwrap();
+    env.set_env("HOME", fake_home.to_string_lossy().as_ref());
+    env.set_env(
+        "CLAUDE_CONFIG_DIR",
+        fake_home.join(".claude").to_string_lossy().as_ref(),
+    );
+
+    let (dry_out, dry_res) = env.run(&["practice", "apply", "--dry-run", "--json"]);
+    assert!(
+        dry_res.is_err(),
+        "single-host --dry-run must exit non-zero on unmanaged conflict: {dry_out}"
+    );
+    let dry_rep: agent_bus::PracticeApplyResponse = serde_json::from_str(&dry_out).unwrap();
+    assert!(!dry_rep.conflicts.is_empty());
+
+    let (_, fleet_force_res) = env.run(&["practice", "apply", "--fleet", "--force"]);
+    assert!(
+        fleet_force_res.is_err(),
+        "--fleet --force must be refused up front"
     );
 }

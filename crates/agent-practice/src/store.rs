@@ -700,11 +700,10 @@ pub fn check_repo_with_start_here(
     RepoCheck { issues, notes }
 }
 
-/// Returns true iff `claude_text` references `@AGENTS.md` on a trimmed line.
+/// Returns true iff `claude_text` includes `@AGENTS.md` as its own directive
+/// line (trimmed line equals `@AGENTS.md`, not prose mentioning `@AGENTS.md`).
 pub fn claude_md_bridges_agents(claude_text: &str) -> bool {
-    claude_text
-        .lines()
-        .any(|line| line.trim() == "@AGENTS.md" || line.contains("@AGENTS.md"))
+    claude_text.lines().any(|line| line.trim() == "@AGENTS.md")
 }
 
 /// Enforces `max_start_here_bytes` on a `start_here.md` file if it exists as a
@@ -727,7 +726,9 @@ pub fn check_start_here_file(path: &Path, max_bytes: usize) -> Option<CheckIssue
 }
 
 /// Maps a project path to Claude Code's per-project memory directory slug
-/// (matching `agent_dream::start_here::project_folder`).
+/// (matching `agent_dream::start_here::project_folder`; kept local so
+/// `agent-practice` stays free of `agent-dream` / store dependencies, with
+/// cross-crate parity pinned in `agent`'s CLI tests).
 pub fn project_memory_folder(path: &Path) -> String {
     path.to_string_lossy()
         .chars()
@@ -745,20 +746,21 @@ pub fn start_here_path_for_repo(claude_projects_dir: &Path, repo_dir: &Path) -> 
 }
 
 /// Category of a stale doc/claim lead included in [`DocsClaimsReport`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DocsClaimCategory {
     Agent,
     Build,
     Retired,
     Unit,
+    #[default]
     Path,
 }
 
 /// One stale documentation/memory reference reported under `practice check --docs`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocsClaimFinding {
-    pub category: String,
+    pub category: DocsClaimCategory,
     pub path: String,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub line: usize,

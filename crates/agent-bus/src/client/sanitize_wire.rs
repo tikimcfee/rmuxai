@@ -821,7 +821,9 @@ fn clean_doctor_check(c: &mut agent_wire::DoctorCheck) {
     clean_opt_string(fix_hint);
 }
 
-/// Sanitizes every string field of a typed [`agent_wire::DoctorReport`] in place.
+/// Sanitizes every string field of a typed [`agent_wire::DoctorReport`] in
+/// place and recounts `warnings`/`failures` directly from `checks` so a peer
+/// cannot forge mismatched summary totals.
 pub(super) fn clean_doctor_report(r: &mut agent_wire::DoctorReport) {
     let agent_wire::DoctorReport {
         host,
@@ -837,10 +839,29 @@ pub(super) fn clean_doctor_report(r: &mut agent_wire::DoctorReport) {
     assert_clean_scalar(ok);
     assert_clean_scalar(warnings);
     assert_clean_scalar(failures);
-    for c in checks {
+    for c in checks.iter_mut() {
         clean_doctor_check(c);
     }
     sanitize_terminal_in_place(error);
+
+    let counted_warnings = checks
+        .iter()
+        .filter(|c| c.status == agent_wire::DoctorStatus::Warn)
+        .count();
+    let counted_failures = checks
+        .iter()
+        .filter(|c| c.status == agent_wire::DoctorStatus::Fail)
+        .count();
+    *warnings = counted_warnings;
+    if error.is_empty() {
+        *failures = counted_failures;
+        if counted_failures > 0 {
+            *ok = false;
+        }
+    } else {
+        *failures = counted_failures.max(1);
+        *ok = false;
+    }
 }
 
 /// Sanitizes every string field of a typed [`agent_wire::PracticeApplyResponse`]

@@ -512,7 +512,6 @@ fn collect_host_drift(
         if lag < min_lag {
             continue;
         }
-        let commit_ts = ho.commit_at.timestamp().as_second();
         let lag_s = format_duration_short(lag);
         // Notify the live agent's spawner (or the idle agent itself) when not
         // actively mid-turn; otherwise surface in fleet/reconcile only.
@@ -524,7 +523,7 @@ fn collect_host_drift(
                     .or_else(|| idx.resolve_live_recipient(&ho.agent, &h.host))
             });
         out.push(ReconcileFinding {
-            key: format!("stale_handoff:{host_low}:{}:{commit_ts}", ho.agent),
+            key: format!("stale_handoff:{host_low}:{}", ho.agent),
             kind: ReconcileKind::StaleHandoff,
             summary: format!(
                 "stale handoff: {}@{} doc {} lags HEAD by {lag_s}",
@@ -1158,6 +1157,156 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<ReconcileRunResult>(&run_json).unwrap(),
             run_res
+        );
+    }
+
+    #[test]
+    fn uncleaned_artifacts_ages_from_closed_at_not_created_at() {
+        let now = t(500_000);
+        let h = host("node-a", true, vec![live_agent("worker", "idle")]);
+        let cfg = ReconcileConfig::default();
+
+        // Task closed 2h ago, but its worktree artifact was created 72h ago:
+        // must age from `closed_at` (2h < 24h), NOT `created_at` (72h >= 24h).
+        let recently_closed = TaskItem {
+            id: "node-a-t10".into(),
+            kind: TaskKind::Task,
+            state: TaskState::Done,
+            closed_at: t(500_000 - 2 * 3600),
+            ..Default::default()
+        };
+        let recent_landing_art = TaskArtifact {
+            id: 1,
+            item_id: "node-a-t10".into(),
+            kind: TaskArtifactKind::Checkout,
+            host: "node-a".into(),
+            ref_value: "/var/tmp/repo-recent".into(),
+            created_by: "worker@node-a".into(),
+            created_at: t(500_000 - 72 * 3600),
+            cleaned_at: Time::zero(),
+        };
+
+        // Task closed 26h ago with an artifact created 120h ago: must fire with
+        // landing age `26h` (not creation age `5d`).
+        let old_closed = TaskItem {
+            id: "node-a-t11".into(),
+            kind: TaskKind::Task,
+            state: TaskState::Done,
+            closed_at: t(500_000 - 26 * 3600),
+            ..Default::default()
+        };
+        let overdue_art = TaskArtifact {
+            id: 2,
+            item_id: "node-a-t11".into(),
+            kind: TaskArtifactKind::Checkout,
+            host: "node-a".into(),
+            ref_value: "/var/tmp/repo-overdue".into(),
+            created_by: "worker@node-a".into(),
+            created_at: t(500_000 - 120 * 3600),
+            cleaned_at: Time::zero(),
+        };
+
+        let plan = reconcile_plan_with_artifacts(
+            &[recently_closed, old_closed],
+            &[recent_landing_art, overdue_art],
+            &[h],
+            &BTreeSet::new(),
+            now,
+            &cfg,
+        );
+        let uncleaned: Vec<&ReconcileFinding> = plan
+            .findings
+            .iter()
+            .filter(|f| f.kind == ReconcileKind::UncleanedArtifacts)
+            .collect();
+        assert_eq!(uncleaned.len(), 1, "{uncleaned:?}");
+        assert_eq!(uncleaned[0].task_id.as_deref(), Some("node-a-t11"));
+        assert!(
+            uncleaned[0].summary.contains("oldest 1d2h"),
+            "expected landing age 1d2h, got: {}",
+            uncleaned[0].summary
+        );
+    }
+
+    #[test]
+    fn unapplied_practice_clears_after_zero_harness_apply() {
+        let now = t(200_000);
+        let cfg = ReconcileConfig::default();
+
+        let mut h = host("headless", true, Vec::new());
+        h.practice_ver = 15;
+        h.practice_applied_ver = 0;
+        let before = reconcile_plan(&[], std::slice::from_ref(&h), &BTreeSet::new(), now, &cfg);
+        assert!(
+            before
+                .findings
+                .iter()
+                .any(|f| f.kind == ReconcileKind::UnappliedPractice),
+            "{:?}",
+            before.findings
+        );
+
+        // Once `agent practice apply` stamps applied.json even with 0 harnesses,
+        // `practice_applied_ver` matches `practice_ver` and the finding clears.
+        h.practice_applied_ver = 15;
+        let after = reconcile_plan(&[], &[h], &BTreeSet::new(), now, &cfg);
+        assert!(
+            !after
+                .findings
+                .iter()
+                .any(|f| f.kind == ReconcileKind::UnappliedPractice),
+            "{:?}",
+            after.findings
+        );
+    }
+
+    #[test]
+    fn stale_handoff_does_not_realert_on_subsequent_commits() {
+        let now = t(300_000);
+        let cfg = ReconcileConfig::default();
+        let make_host = |commit_ts: i64| {
+            let mut h = host(
+                "node-a",
+                true,
+                vec![live_agent("lead", "idle"), {
+                    let mut w = live_agent("worker", "idle");
+                    w.spawned_by = "lead".into();
+                    w
+                }],
+            );
+            h.handoffs = vec![FleetHandoff {
+                agent: "worker".into(),
+                path: "/srv/repo/docs/lanes/worker.md".into(),
+                doc_at: t(300_000 - 7200),
+                commit_at: t(commit_ts),
+                error: String::new(),
+            }];
+            h
+        };
+
+        // First commit after handoff triggers one alert.
+        let p1 = reconcile_plan(
+            &[],
+            &[make_host(300_000 - 3600)],
+            &BTreeSet::new(),
+            now,
+            &cfg,
+        );
+        assert_eq!(p1.new_alerts.len(), 1);
+        let alerted: BTreeSet<String> = p1.new_alerts.iter().map(|f| f.key.clone()).collect();
+
+        // A later commit on the same stale handoff must NOT re-alert.
+        let p2 = reconcile_plan(&[], &[make_host(300_000 - 600)], &alerted, now, &cfg);
+        assert!(
+            p2.findings
+                .iter()
+                .any(|f| f.kind == ReconcileKind::StaleHandoff),
+            "stale handoff finding stays visible"
+        );
+        assert!(
+            p2.new_alerts.is_empty(),
+            "subsequent commit must not re-alert: {:?}",
+            p2.new_alerts
         );
     }
 }

@@ -1059,7 +1059,6 @@ const CACHE_KEEPING_OPS: &[&str] = &[
     OP_STATE,
     OP_INDEX,
     OP_TASKS,
-    OP_PRACTICE,
     OP_TRANSCRIPT,
     OP_READ_FILE,
     OP_DP_NUDGE,
@@ -1818,16 +1817,17 @@ mod tests {
         assert!(vouch(&ctx, "send", "from", "le ad").is_err());
     }
 
-    // Read-only ops keep the cached manage replies; send, which holds messages,
-    // invalidates them.
+    // Read-only ops keep the cached manage replies; mutating ops (send,
+    // practice which serves remote Apply) invalidate them.
     #[test]
     fn test_read_only_ops_keep_the_manage_cache() {
         assert!(CACHE_KEEPING_OPS.contains(&OP_FLEET));
         assert!(CACHE_KEEPING_OPS.contains(&OP_STATUS));
         assert!(CACHE_KEEPING_OPS.contains(&OP_TASKS));
-        assert!(CACHE_KEEPING_OPS.contains(&OP_PRACTICE));
+        assert!(CACHE_KEEPING_OPS.contains(&OP_DOCTOR));
         assert!(CACHE_KEEPING_OPS.contains(&OP_TRANSCRIPT));
         assert!(CACHE_KEEPING_OPS.contains(&OP_READ_FILE));
+        assert!(!CACHE_KEEPING_OPS.contains(&OP_PRACTICE));
         assert!(!CACHE_KEEPING_OPS.contains(&OP_SEND));
     }
 

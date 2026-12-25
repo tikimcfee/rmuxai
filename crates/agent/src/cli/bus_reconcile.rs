@@ -230,7 +230,7 @@ pub fn run_reconcile_pass(
             ..Default::default()
         })),
     )?;
-    let TaskReply::Items(tasks) = reply else {
+    let TaskReply::Items(mut tasks) = reply else {
         anyhow::bail!("unexpected task list reply in reconciler: {reply:?}");
     };
     let landed_uncleaned = match svc.tasks(
@@ -244,6 +244,7 @@ pub fn run_reconcile_pass(
         Ok(TaskReply::Artifacts(arts)) => arts,
         _ => Vec::new(),
     };
+    append_closed_tasks_for_artifacts(svc, &caller, &mut tasks, &landed_uncleaned);
 
     let fleet_opts = FleetOptions {
         report: false,
@@ -377,6 +378,34 @@ fn send_alert(
     }
 }
 
+/// Looks up any closed tasks referenced by `artifacts` that are not already in
+/// `tasks` so `reconcile_plan_with_artifacts` ages landed-uncleaned artifacts
+/// from each task's real `closed_at` timestamp instead of `art.created_at`.
+pub(crate) fn append_closed_tasks_for_artifacts(
+    svc: &AgentService,
+    caller: &TaskCaller,
+    tasks: &mut Vec<agent_bus::TaskItem>,
+    artifacts: &[agent_bus::TaskArtifact],
+) {
+    if artifacts.is_empty() {
+        return;
+    }
+    let mut seen: BTreeSet<String> = tasks.iter().map(|t| t.id.clone()).collect();
+    for art in artifacts {
+        if art.item_id.is_empty() || !seen.insert(art.item_id.clone()) {
+            continue;
+        }
+        if let Ok(TaskReply::Detail(detail)) = svc.tasks(
+            caller,
+            TaskRequest::new(TaskAction::Show {
+                id: art.item_id.clone(),
+            }),
+        ) {
+            tasks.push(detail.item);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -465,5 +494,108 @@ mod tests {
         assert!(live.errors[0].contains("transient rpc timeout"));
         assert_eq!(*synced_active.lock().unwrap(), active);
         assert_eq!(*synced_sent.lock().unwrap(), vec!["budget:hub-t1:1:7200"]);
+    }
+
+    #[test]
+    fn run_reconcile_pass_uses_closed_at_not_created_at_for_landed_artifacts() {
+        use agent_store::task_items::NewTaskArtifact;
+
+        let mut env = crate::cli::testenv::TestEnv::new();
+        env.ctx.set_termd(Arc::new(crate::cli::testenv::NoTerm));
+        env.ctx.set_caller_chain(|| Ok(Vec::new()));
+        env.no_bus();
+        std::fs::create_dir_all(env.ctx.cfg().bus_dir()).unwrap();
+        crate::cli::bus_identity::save_bus_settings(
+            &env.ctx,
+            &crate::cli::bus_identity::BusSettings {
+                listen: "127.0.0.1:7422".into(),
+                remote_ops: agent_bus::DEFAULT_REMOTE_OPS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                task_store: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let (out, res) = env.run(&["task", "create", "Landed task", "--claim", "--json"]);
+        res.unwrap();
+        let created: agent_bus::TaskItem = serde_json::from_str(&out).unwrap();
+
+        // Attach a worktree artifact and close the task.
+        let store = env.store();
+        store
+            .mutate_task_item(&created.id, None, |m| {
+                m.add_artifact(&NewTaskArtifact {
+                    kind: "checkout".into(),
+                    host: "local".into(),
+                    ref_value: "/var/tmp/repo-wt-old".into(),
+                    created_by: "lead@local".into(),
+                })?;
+                Ok(())
+            })
+            .unwrap();
+
+        let (done_out, res) = env.run(&[
+            "task",
+            "done",
+            &created.id,
+            "--resolution",
+            "landed cleanly",
+            "--json",
+        ]);
+        res.unwrap();
+        let done: agent_bus::TaskItem = serde_json::from_str(&done_out).unwrap();
+        let closed_secs = done.closed_at.timestamp().as_second();
+
+        // Rewind artifact's created_at to 72h prior to close directly in SQLite.
+        let old_created = jiff::Timestamp::from_second(closed_secs - 72 * 3600)
+            .unwrap()
+            .to_string();
+        let conn = rusqlite::Connection::open(&env.ctx.cfg().database_path).unwrap();
+        conn.execute(
+            "UPDATE task_artifacts SET created_at = ?1 WHERE item_id = ?2",
+            rusqlite::params![old_created, created.id],
+        )
+        .unwrap();
+        drop(conn);
+
+        let svc = env.ctx.service().unwrap();
+        let build = crate::cli::fleet::host_build();
+
+        // 2h after landing: artifact is 74h old since creation, but only 2h since
+        // landing -> MUST NOT fire UncleanedArtifacts.
+        let soon_after = agent_bus::Time::from_utc(
+            jiff::Timestamp::from_second(closed_secs + 2 * 3600).unwrap(),
+        );
+        let res_soon =
+            run_reconcile_pass("local", svc, None, &[], &build, soon_after, true, None).unwrap();
+        assert!(
+            !res_soon
+                .findings
+                .iter()
+                .any(|f| f.kind == ReconcileKind::UncleanedArtifacts),
+            "must age from closed_at (2h), not created_at (74h): {:?}",
+            res_soon.findings
+        );
+
+        // 26h+ after landing: now past 24h landing window -> MUST fire with ~1d2h age
+        // (not ~4d from created_at).
+        let overdue = agent_bus::Time::from_utc(
+            jiff::Timestamp::from_second(closed_secs + 26 * 3600 + 60).unwrap(),
+        );
+        let res_late =
+            run_reconcile_pass("local", svc, None, &[], &build, overdue, true, None).unwrap();
+        let art_f = res_late
+            .findings
+            .iter()
+            .find(|f| f.kind == ReconcileKind::UncleanedArtifacts)
+            .expect("expected UncleanedArtifacts once 26h past closed_at");
+        assert!(
+            art_f.summary.contains("oldest 1d2h"),
+            "expected landing age 1d2h, got: {}",
+            art_f.summary
+        );
     }
 }
