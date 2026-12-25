@@ -25,8 +25,9 @@ use agent_source::{GitSource, Source as _};
 use serde::{Deserialize, Serialize};
 
 pub use pins::{
-    CargoGitPin, compute_pin_drift_with, detect_pin_drift, extract_cargo_git_pins,
-    find_stale_comment_shas,
+    CargoGitPin, PinCheckSummary, RevCompareOutcome, UncheckedPin, compute_pin_drift_with,
+    detect_pin_drift, extract_cargo_git_pins, extract_cargo_git_pins_checked,
+    find_stale_comment_shas, is_valid_hex_sha,
 };
 
 /// Per-repo read timeout keeping `agent ground` comfortably under 1 second.
@@ -59,13 +60,47 @@ pub struct RepoGroundState {
     pub origin_main_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_main_sha: Option<String>,
-    pub ahead: usize,
-    pub behind: usize,
-    pub dirty_count: usize,
+    /// Commits `origin/main..HEAD` (`None` if counting failed or no `origin/main`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ahead: Option<usize>,
+    /// Commits `HEAD..origin/main` (`None` if counting failed or no `origin/main`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind: Option<usize>,
+    /// Dirty/untracked entries in `git status` (`None` if `git status` failed — fail closed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty_count: Option<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub linked_worktrees: Vec<LinkedWorktreeState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+}
+
+/// Relationship between a pinned git `rev` and the local upstream repo's `origin/main`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinRelation {
+    #[default]
+    Current,
+    Behind,
+    Ahead,
+    UnknownRev,
+    InvalidRev,
+    Diverged,
+    Unchecked,
+}
+
+impl PinRelation {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            PinRelation::Current => "current",
+            PinRelation::Behind => "behind",
+            PinRelation::Ahead => "ahead",
+            PinRelation::UnknownRev => "unknown_rev",
+            PinRelation::InvalidRev => "invalid_rev",
+            PinRelation::Diverged => "diverged",
+            PinRelation::Unchecked => "unchecked",
+        }
+    }
 }
 
 /// An adjacent comment in `Cargo.toml` citing a commit SHA that disagrees with `rev = "..."`.
@@ -89,11 +124,15 @@ pub struct PinDrift {
     pub target_repo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_origin_main_sha: Option<String>,
+    #[serde(default)]
+    pub relation: PinRelation,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commits_behind: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commits_ahead: Option<usize>,
     /// True when `pinned_rev` lags behind local `origin/main`.
     pub behind_origin_main: bool,
-    /// True when `pinned_rev` differs from `origin/main` and is not an ancestor (or missing locally).
+    /// True when `pinned_rev` has genuinely diverged from `origin/main` (neither ancestor nor descendant).
     pub diverged: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stale_comment_shas: Vec<StaleCommentSha>,
@@ -401,6 +440,8 @@ pub struct GroundSnapshot {
     pub repos: Vec<RepoGroundState>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pin_drift: Vec<PinDrift>,
+    #[serde(default)]
+    pub pin_summary: PinCheckSummary,
     pub fleet: FleetGroundSummary,
     pub tasks: TaskGroundSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -459,6 +500,7 @@ pub fn discover_repos(
 }
 
 /// Inspects `repo_dirs` in parallel through `agent-source` (strictly read-only).
+/// Any worker panic is reported as a repo error entry (never silently dropped).
 pub fn inspect_repos(repo_dirs: &[PathBuf]) -> Vec<RepoGroundState> {
     if repo_dirs.is_empty() {
         return Vec::new();
@@ -466,13 +508,35 @@ pub fn inspect_repos(repo_dirs: &[PathBuf]) -> Vec<RepoGroundState> {
     std::thread::scope(|scope| {
         let handles: Vec<_> = repo_dirs
             .iter()
-            .map(|dir| scope.spawn(move || inspect_one_repo(dir)))
+            .map(|dir| (dir, scope.spawn(move || inspect_one_repo(dir))))
             .collect();
-        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+        handles
+            .into_iter()
+            .map(|(dir, h)| {
+                h.join().unwrap_or_else(|_| RepoGroundState {
+                    name: dir
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| dir.display().to_string()),
+                    path: dir.display().to_string(),
+                    remote_url: None,
+                    branch: None,
+                    head_sha: None,
+                    origin_main_ref: None,
+                    origin_main_sha: None,
+                    ahead: None,
+                    behind: None,
+                    dirty_count: None,
+                    linked_worktrees: Vec::new(),
+                    error: Some("repo inspection worker panicked".to_string()),
+                })
+            })
+            .collect()
     })
 }
 
 /// Inspects a single repository through `agent-source` with bounded timeout.
+/// Fail-closed: any git error populates `error` and leaves the affected count `None`.
 pub fn inspect_one_repo(dir: &Path) -> RepoGroundState {
     let name = dir
         .file_name()
@@ -491,50 +555,92 @@ pub fn inspect_one_repo(dir: &Path) -> RepoGroundState {
                 head_sha: None,
                 origin_main_ref: None,
                 origin_main_sha: None,
-                ahead: 0,
-                behind: 0,
-                dirty_count: 0,
+                ahead: None,
+                behind: None,
+                dirty_count: None,
                 linked_worktrees: Vec::new(),
                 error: Some(format!("{e:#}")),
             };
         }
     };
 
+    let mut errors: Vec<String> = Vec::new();
     let root = git.root().to_path_buf();
     let repo_name = root
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or(name);
-    let remote_url = git.remote_url().ok().flatten();
-    let branch = git.current_line().ok().flatten();
-    let head_sha = git.head().ok().flatten();
+    let remote_url = match git.remote_url() {
+        Ok(u) => u,
+        Err(e) => {
+            errors.push(format!("remote_url: {e:#}"));
+            None
+        }
+    };
+    let branch = match git.current_line() {
+        Ok(b) => b,
+        Err(e) => {
+            errors.push(format!("current_line: {e:#}"));
+            None
+        }
+    };
+    let head_sha = match git.head() {
+        Ok(h) => h,
+        Err(e) => {
+            errors.push(format!("head: {e:#}"));
+            None
+        }
+    };
 
     let (origin_main_ref, origin_main_sha) = match git.published_default_line() {
         Ok(pl) => (Some(pl.name), Some(pl.tip)),
-        Err(_) => match git.line_tip("origin/main").ok().flatten() {
-            Some(sha) => (Some("origin/main".to_string()), Some(sha)),
-            None => (None, None),
+        Err(_) => match git.line_tip("origin/main") {
+            Ok(Some(sha)) => (Some("origin/main".to_string()), Some(sha)),
+            Ok(None) => (None, None),
+            Err(e) => {
+                errors.push(format!("origin/main: {e:#}"));
+                (None, None)
+            }
         },
     };
 
     let (ahead, behind) = match (&head_sha, &origin_main_sha) {
-        (Some(h), Some(om)) if h.eq_ignore_ascii_case(om) => (0, 0),
-        (Some(h), Some(om)) => (
-            git.count_between(om, h).unwrap_or(0),
-            git.count_between(h, om).unwrap_or(0),
-        ),
-        _ => (0, 0),
+        (Some(h), Some(om)) if h.eq_ignore_ascii_case(om) => (Some(0), Some(0)),
+        (Some(h), Some(om)) => {
+            let a = match git.count_between(om, h) {
+                Ok(n) => Some(n),
+                Err(e) => {
+                    errors.push(format!("ahead count: {e:#}"));
+                    None
+                }
+            };
+            let b = match git.count_between(h, om) {
+                Ok(n) => Some(n),
+                Err(e) => {
+                    errors.push(format!("behind count: {e:#}"));
+                    None
+                }
+            };
+            (a, b)
+        }
+        _ => (None, None),
     };
 
-    let dirty_count = git
-        .status_porcelain()
-        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
-        .unwrap_or(0);
+    let dirty_count = match git.status_porcelain() {
+        Ok(s) => Some(s.lines().filter(|l| !l.trim().is_empty()).count()),
+        Err(e) => {
+            errors.push(format!("git status: {e:#}"));
+            None
+        }
+    };
 
-    let linked_worktrees = git
-        .list_worktrees_porcelain()
-        .map(|p| parse_linked_worktrees(&p, &root))
-        .unwrap_or_default();
+    let linked_worktrees = match git.list_worktrees_porcelain() {
+        Ok(p) => parse_linked_worktrees(&p, &root),
+        Err(e) => {
+            errors.push(format!("worktree list: {e:#}"));
+            Vec::new()
+        }
+    };
 
     RepoGroundState {
         name: repo_name,
@@ -548,7 +654,7 @@ pub fn inspect_one_repo(dir: &Path) -> RepoGroundState {
         behind,
         dirty_count,
         linked_worktrees,
-        error: None,
+        error: (!errors.is_empty()).then(|| errors.join("; ")),
     }
 }
 
@@ -814,46 +920,94 @@ pub fn format_ground_text(s: &GroundSnapshot) -> String {
         let _ = writeln!(out, "  (none)");
     } else {
         for r in &s.repos {
-            if let Some(ref err) = r.error {
-                let _ = writeln!(out, "  {:<16} ERROR: {err}", r.name);
-                continue;
-            }
             let br = r.branch.as_deref().unwrap_or("(detached)");
             let om = r.origin_main_sha.as_deref().map(short).unwrap_or("-");
+            let ahead_s = r
+                .ahead
+                .map(|n| format!("+{n}"))
+                .unwrap_or_else(|| "+?".to_string());
+            let behind_s = r
+                .behind
+                .map(|n| format!("-{n}"))
+                .unwrap_or_else(|| "-?".to_string());
+            let dirty_s = r
+                .dirty_count
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| "?".to_string());
             let wt = if r.linked_worktrees.is_empty() {
                 String::new()
             } else {
                 format!(", {} wt", r.linked_worktrees.len())
             };
-            let _ = writeln!(
-                out,
-                "  {:<16} {:<18} origin/main={om} (+{}/-{}, dirty {}{wt})",
-                r.name, br, r.ahead, r.behind, r.dirty_count
-            );
+            if let Some(ref err) = r.error {
+                let _ = writeln!(
+                    out,
+                    "  {:<16} {:<18} origin/main={om} ({ahead_s}/{behind_s}, dirty {dirty_s}{wt}) ERROR: {err}",
+                    r.name, br
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  {:<16} {:<18} origin/main={om} ({ahead_s}/{behind_s}, dirty {dirty_s}{wt})",
+                    r.name, br
+                );
+            }
         }
     }
 
     // 2. Pin drift
-    let _ = writeln!(out, "\nPin drift ({}):", s.pin_drift.len());
-    if s.pin_drift.is_empty() {
-        let _ = writeln!(out, "  clean");
+    let _ = writeln!(
+        out,
+        "\nPin drift: {} drifted ({} compared, {} unchecked)",
+        s.pin_drift.len(),
+        s.pin_summary.compared_pins,
+        s.pin_summary.unchecked_pins,
+    );
+    for err in &s.pin_summary.parse_errors {
+        let _ = writeln!(out, "  PARSE ERROR: {err}");
+    }
+    if s.pin_drift.is_empty()
+        && s.pin_summary.unchecked_pins == 0
+        && s.pin_summary.parse_errors.is_empty()
+        && s.pin_summary.compared_pins > 0
+    {
+        let _ = writeln!(out, "  all compared pins match local origin/main");
     } else {
         for p in &s.pin_drift {
             let mut flags = Vec::new();
-            if p.behind_origin_main {
-                let n = p
-                    .commits_behind
-                    .map(|c| format!("{c} behind"))
-                    .unwrap_or_else(|| "behind".to_string());
-                flags.push(format!(
-                    "{n} origin/main ({})",
-                    p.target_origin_main_sha
-                        .as_deref()
-                        .map(short)
-                        .unwrap_or("?")
-                ));
-            } else if p.diverged {
-                flags.push("diverged from origin/main".to_string());
+            match p.relation {
+                PinRelation::Behind => {
+                    let n = p
+                        .commits_behind
+                        .map(|c| format!("{c} behind"))
+                        .unwrap_or_else(|| "behind".to_string());
+                    flags.push(format!(
+                        "{n} origin/main ({})",
+                        p.target_origin_main_sha
+                            .as_deref()
+                            .map(short)
+                            .unwrap_or("?")
+                    ));
+                }
+                PinRelation::Ahead => {
+                    let n = p
+                        .commits_ahead
+                        .map(|c| format!("{c} ahead of"))
+                        .unwrap_or_else(|| "ahead of".to_string());
+                    flags.push(format!(
+                        "{n} local origin/main ({})",
+                        p.target_origin_main_sha
+                            .as_deref()
+                            .map(short)
+                            .unwrap_or("?")
+                    ));
+                }
+                PinRelation::UnknownRev => {
+                    flags.push("commit absent from local upstream clone (fetch needed)".to_string())
+                }
+                PinRelation::InvalidRev => flags.push("invalid non-hex rev".to_string()),
+                PinRelation::Diverged => flags.push("diverged from origin/main".to_string()),
+                PinRelation::Current | PinRelation::Unchecked => {}
             }
             for sc in &p.stale_comment_shas {
                 flags.push(format!("stale comment L{}: {}", sc.line, sc.sha));
@@ -866,6 +1020,17 @@ pub fn format_ground_text(s: &GroundSnapshot) -> String {
                 p.dependency,
                 short(&p.pinned_rev),
                 flags.join("; ")
+            );
+        }
+        for u in &s.pin_summary.unchecked {
+            let _ = writeln!(
+                out,
+                "  unchecked {}:{} {} @ {} ({})",
+                u.consumer_repo,
+                u.line,
+                u.dependency,
+                short(&u.pinned_rev),
+                u.reason
             );
         }
     }
@@ -1037,9 +1202,9 @@ rev = "feed567890abcdef1234567890abcdef12345678"
                 head_sha: Some("aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111".into()),
                 origin_main_ref: Some("origin/main".into()),
                 origin_main_sha: Some("aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111".into()),
-                ahead: 0,
-                behind: 0,
-                dirty_count: 0,
+                ahead: Some(0),
+                behind: Some(0),
+                dirty_count: Some(0),
                 linked_worktrees: Vec::new(),
                 error: None,
             },
@@ -1051,9 +1216,9 @@ rev = "feed567890abcdef1234567890abcdef12345678"
                 head_sha: Some("519eba8031fb6a2c53446db5fa4e8200ea1007e0".into()),
                 origin_main_ref: Some("origin/main".into()),
                 origin_main_sha: Some("519eba8031fb6a2c53446db5fa4e8200ea1007e0".into()),
-                ahead: 0,
-                behind: 0,
-                dirty_count: 0,
+                ahead: Some(0),
+                behind: Some(0),
+                dirty_count: Some(0),
                 linked_worktrees: Vec::new(),
                 error: None,
             },
@@ -1071,22 +1236,168 @@ lib-fresh = { git = "https://github.com/example/librepo", rev = "519eba8031fb6a2
             .into(),
         )];
 
-        let drifts = compute_pin_drift_with(&manifests, &repos, |target, pinned, _om| {
-            assert_eq!(target, "/work/librepo");
-            assert!(pinned.starts_with("92c2da54"));
-            (Some(4), false)
-        });
+        let (drifts, summary) =
+            compute_pin_drift_with(&manifests, &repos, |target, pinned, _om| {
+                assert_eq!(target, "/work/librepo");
+                assert!(pinned.starts_with("92c2da54"));
+                RevCompareOutcome::Behind(4)
+            });
 
+        assert_eq!(summary.total_pins, 2);
+        assert_eq!(summary.compared_pins, 2);
+        assert_eq!(summary.unchecked_pins, 0);
         assert_eq!(drifts.len(), 2);
         assert_eq!(drifts[0].dependency, "lib-old");
+        assert_eq!(drifts[0].relation, PinRelation::Behind);
         assert!(drifts[0].behind_origin_main);
         assert_eq!(drifts[0].commits_behind, Some(4));
         assert!(!drifts[0].diverged);
 
         assert_eq!(drifts[1].dependency, "lib-fresh");
+        assert_eq!(drifts[1].relation, PinRelation::Current);
         assert!(!drifts[1].behind_origin_main);
         assert_eq!(drifts[1].stale_comment_shas.len(), 1);
         assert_eq!(drifts[1].stale_comment_shas[0].sha, "92c2da54");
+    }
+
+    #[test]
+    fn pins_distinguish_unchecked_wrong_owner_ahead_unknown_invalid_and_toml_forms() {
+        let repos = vec![RepoGroundState {
+            name: "librepo".into(),
+            path: "/work/librepo".into(),
+            remote_url: Some("noreply@github.com:me/librepo.git".into()),
+            branch: Some("main".into()),
+            head_sha: Some("519eba8031fb6a2c53446db5fa4e8200ea1007e0".into()),
+            origin_main_ref: Some("origin/main".into()),
+            origin_main_sha: Some("519eba8031fb6a2c53446db5fa4e8200ea1007e0".into()),
+            ahead: Some(0),
+            behind: Some(0),
+            dirty_count: Some(0),
+            linked_worktrees: Vec::new(),
+            error: None,
+        }];
+
+        let manifest = r#"
+[dependencies]
+# Different owner must NOT match local `me/librepo`!
+other-owner = { git = "https://github.com/someone-else/librepo", rev = "1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa" }
+# Invalid non-hex rev
+bad-rev = { git = "https://github.com/me/librepo", rev = "--help" }
+# Ahead of local origin/main
+ahead-dep = {
+    git = "https://github.com/me/librepo",
+    rev = "aaaa2222bbbb3333cccc4444dddd5555eeee6666",
+}
+# Commit absent locally (unfetched upstream)
+missing-dep.git = "https://github.com/me/librepo"
+missing-dep.rev = "bbbb3333cccc4444dddd5555eeee6666ffff7777"
+
+[target.'cfg(unix)'.dependencies.unix-dep]
+git = "https://github.com/me/librepo"
+rev = "519eba8031fb6a2c53446db5fa4e8200ea1007e0"
+
+[patch.crates-io]
+patched = { git = "https://github.com/me/librepo", rev = "92c2da547b78290f9153c39d4c6a06b6acbaf2f2" }
+
+[dependencies.no-rev-dep]
+git = "https://github.com/me/librepo"
+
+[[bin]]
+name = "demo"
+path = "src/main.rs"
+"#;
+
+        let (drifts, summary) = compute_pin_drift_with(
+            &[("app".into(), "Cargo.toml".into(), manifest.into())],
+            &repos,
+            |_target, rev, _om| {
+                if rev.starts_with("aaaa2222") {
+                    RevCompareOutcome::Ahead(2)
+                } else if rev.starts_with("bbbb3333") {
+                    RevCompareOutcome::UnknownRev
+                } else {
+                    RevCompareOutcome::Behind(3)
+                }
+            },
+        );
+
+        // 6 actual git+rev pins (no-rev-dep + [[bin]] must NOT fabricate a pin!)
+        assert_eq!(summary.total_pins, 6);
+        assert_eq!(summary.unchecked_pins, 1);
+        assert_eq!(summary.unchecked[0].dependency, "other-owner");
+        assert_eq!(summary.compared_pins, 5);
+
+        let by_dep: std::collections::BTreeMap<&str, &PinDrift> =
+            drifts.iter().map(|d| (d.dependency.as_str(), d)).collect();
+        assert_eq!(by_dep["bad-rev"].relation, PinRelation::InvalidRev);
+        assert!(!by_dep["bad-rev"].diverged);
+        assert_eq!(by_dep["ahead-dep"].relation, PinRelation::Ahead);
+        assert_eq!(by_dep["ahead-dep"].commits_ahead, Some(2));
+        assert!(!by_dep["ahead-dep"].diverged);
+        assert_eq!(by_dep["missing-dep"].relation, PinRelation::UnknownRev);
+        assert!(!by_dep["missing-dep"].diverged);
+        assert_eq!(by_dep["patched"].relation, PinRelation::Behind);
+        assert!(!by_dep.contains_key("unix-dep"));
+    }
+
+    #[test]
+    fn stale_comment_sha_handles_commit_urls_uppercase_uuids_prose_and_transitions() {
+        let pinned = "519eba8031fb6a2c53446db5fa4e8200ea1007e0";
+        let comments = vec![
+            (1, "See https://github.com/example/r/commit/92C2DA54".into()),
+            (
+                2,
+                "UUID 1234abcd-5678-90ab-cdef-1234567890ab and sha256: 92c2da547b78".into(),
+            ),
+            (3, "Wait decade2 and c0ffee1 in prose".into()),
+            (4, "bumped from 92c2da54 to 519eba80".into()),
+            (5, "moved abc12345 -> 519eba80".into()),
+        ];
+        let stale = find_stale_comment_shas(pinned, &comments);
+        assert_eq!(
+            stale.len(),
+            1,
+            "only /commit/92C2DA54 should flag: {stale:#?}"
+        );
+        assert_eq!(stale[0].line, 1);
+        assert_eq!(stale[0].sha, "92c2da54");
+    }
+
+    #[test]
+    fn inspect_one_repo_fails_closed_on_corrupt_git_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(tmp.path())
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "tester")
+                .env("GIT_AUTHOR_EMAIL", "noreply@example.invalid")
+                .env("GIT_COMMITTER_NAME", "tester")
+                .env("GIT_COMMITTER_EMAIL", "noreply@example.invalid")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {:?}", out);
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::write(tmp.path().join("a.txt"), "ok\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        // Corrupt .git/index so `git status` exits non-zero.
+        std::fs::write(tmp.path().join(".git/index"), b"not-a-valid-git-index").unwrap();
+        let state = inspect_one_repo(tmp.path());
+        assert!(
+            state.dirty_count.is_none(),
+            "corrupt index must NOT report dirty_count=Some(0): {state:#?}"
+        );
+        assert!(
+            state
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("git status")),
+            "expected git status error: {state:#?}"
+        );
     }
 
     #[test]
@@ -1154,6 +1465,7 @@ prunable gitdir file points to non-existent location
             elapsed_ms: 42,
             repos: Vec::new(),
             pin_drift: Vec::new(),
+            pin_summary: PinCheckSummary::default(),
             fleet: FleetGroundSummary::unavailable("bus down".into()),
             tasks: TaskGroundSummary::unavailable("bus down".into()),
             handoff_claims: None,

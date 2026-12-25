@@ -1,9 +1,9 @@
 Ground collects one read-only snapshot in under a second, composing:
 
   1. Multi-repo git state via agent-source (origin/main SHA, branch,
-     ahead/behind, dirty count, linked worktrees)
-  2. Cross-repo Cargo.toml git-rev pin lag (rev = "..." behind local
-     origin/main and stale adjacent SHA comments)
+     ahead/behind, dirty count, linked worktrees; fail-closed on git errors)
+  2. Cross-repo Cargo.toml git-rev pin lag (rev = "..." vs local origin/main,
+     compared vs unchecked pin counts, and stale adjacent SHA comments)
   3. Live fleet agents, open/active tasks, and landed-uncleaned artifacts
      (degrading gracefully to local state if the bus is unreachable)
   4. Optional agent-dream::claims factual verification on --handoff FILE

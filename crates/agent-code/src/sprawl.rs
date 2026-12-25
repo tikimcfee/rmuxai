@@ -305,14 +305,11 @@ fn resolve_child_module_paths(
             &parent_dir.join(mod_name).join("mod.rs"),
         ));
     } else {
-        // Rust 2018+ module layout: `foo.rs` can declare `mod bar;` at `foo/bar.rs` or `foo/bar/mod.rs`.
+        // Rust 2018+ module layout: `foo.rs` declares `mod bar;` at `foo/bar.rs` or `foo/bar/mod.rs`
+        // (never sibling `bar.rs`, which would collide with an unrelated module).
         let sub_dir = parent_dir.join(stem);
         candidates.push(normalize_rel_path(&sub_dir.join(format!("{mod_name}.rs"))));
         candidates.push(normalize_rel_path(&sub_dir.join(mod_name).join("mod.rs")));
-        // Also check sibling in case of non-standard layout.
-        candidates.push(normalize_rel_path(
-            &parent_dir.join(format!("{mod_name}.rs")),
-        ));
     }
     candidates
 }
@@ -461,6 +458,20 @@ fn non_comment_code_line_mask(src: &str, line_count: usize) -> Vec<bool> {
             i = next_i;
             continue;
         }
+        if b == b'b'
+            && i + 1 < n
+            && bytes[i + 1] == b'\''
+            && let Some(next_i) = try_skip_char_literal(bytes, i + 1)
+        {
+            i = next_i;
+            continue;
+        }
+        if b == b'\''
+            && let Some(next_i) = try_skip_char_literal(bytes, i)
+        {
+            i = next_i;
+            continue;
+        }
         i += 1;
     }
     mask
@@ -472,12 +483,19 @@ enum SpanTok {
         inner: bool,
         text: String,
         start_line: usize,
+        end_line: usize,
     },
     Ident {
         text: String,
+        line: usize,
     },
-    BraceOpen,
+    BraceOpen(usize),
     BraceClose(usize),
+    ParenOpen(usize),
+    ParenClose(usize),
+    BracketOpen(usize),
+    BracketClose(usize),
+    Comma(usize),
     Semi(usize),
 }
 
@@ -609,25 +627,54 @@ fn scan_span_tokens(src: &str) -> Vec<SpanTok> {
                     inner,
                     text,
                     start_line,
+                    end_line: line,
                 });
                 i = j;
                 continue;
             }
         }
-        if b == b'{' {
-            out.push(SpanTok::BraceOpen);
-            i += 1;
-            continue;
-        }
-        if b == b'}' {
-            out.push(SpanTok::BraceClose(line));
-            i += 1;
-            continue;
-        }
-        if b == b';' {
-            out.push(SpanTok::Semi(line));
-            i += 1;
-            continue;
+        match b {
+            b'{' => {
+                out.push(SpanTok::BraceOpen(line));
+                i += 1;
+                continue;
+            }
+            b'}' => {
+                out.push(SpanTok::BraceClose(line));
+                i += 1;
+                continue;
+            }
+            b'(' => {
+                out.push(SpanTok::ParenOpen(line));
+                i += 1;
+                continue;
+            }
+            b')' => {
+                out.push(SpanTok::ParenClose(line));
+                i += 1;
+                continue;
+            }
+            b'[' => {
+                out.push(SpanTok::BracketOpen(line));
+                i += 1;
+                continue;
+            }
+            b']' => {
+                out.push(SpanTok::BracketClose(line));
+                i += 1;
+                continue;
+            }
+            b',' => {
+                out.push(SpanTok::Comma(line));
+                i += 1;
+                continue;
+            }
+            b';' => {
+                out.push(SpanTok::Semi(line));
+                i += 1;
+                continue;
+            }
+            _ => {}
         }
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
@@ -637,6 +684,7 @@ fn scan_span_tokens(src: &str) -> Vec<SpanTok> {
             }
             out.push(SpanTok::Ident {
                 text: src[start..i].to_string(),
+                line,
             });
             continue;
         }
@@ -681,8 +729,8 @@ fn extract_external_mod_decls(src: &str) -> Vec<ExternalModDecl> {
                     pending_path = Some(p);
                 }
             }
-            SpanTok::Ident { text } if text == "mod" && brace_depth == 0 => {
-                if let Some(SpanTok::Ident { text: name }) = toks.get(i + 1)
+            SpanTok::Ident { text, .. } if text == "mod" && brace_depth == 0 => {
+                if let Some(SpanTok::Ident { text: name, .. }) = toks.get(i + 1)
                     && matches!(toks.get(i + 2), Some(SpanTok::Semi(_)))
                 {
                     out.push(ExternalModDecl {
@@ -695,7 +743,7 @@ fn extract_external_mod_decls(src: &str) -> Vec<ExternalModDecl> {
                     continue;
                 }
             }
-            SpanTok::BraceOpen => {
+            SpanTok::BraceOpen(_) => {
                 brace_depth += 1;
                 pending_cfg_test = false;
                 pending_path = None;
@@ -725,14 +773,19 @@ fn is_standalone_test_attr(attr_text: &str) -> bool {
     head == "test" || head.ends_with("::test") || head == "rstest" || head.ends_with("::rstest")
 }
 
-/// Marks every 0-indexed line belonging to a `#[cfg(test)]` item or `#[test]` function.
+/// Marks every 0-indexed line belonging to a `#[cfg(test)]` item, field, variant, or `#[test]` fn.
 fn find_test_line_mask(src: &str, line_count: usize) -> Vec<bool> {
     let toks = scan_span_tokens(src);
     let mut mask = vec![false; line_count];
 
     let mut brace_depth = 0usize;
-    let mut pending_test_start: Option<usize> = None;
-    let mut active_test_block: Option<(usize, usize)> = None; // (target_depth, start_line)
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    // (start_line, armed_brace_depth)
+    let mut pending_test: Option<(usize, usize)> = None;
+    // (target_brace_depth, start_line)
+    let mut active_test_block: Option<(usize, usize)> = None;
+    let mut last_line = 0usize;
 
     for tok in &toks {
         match *tok {
@@ -740,24 +793,67 @@ fn find_test_line_mask(src: &str, line_count: usize) -> Vec<bool> {
                 inner: false,
                 ref text,
                 start_line,
-                ..
+                end_line,
             } => {
                 if active_test_block.is_none()
                     && (is_cfg_test_attr(text) || is_standalone_test_attr(text))
-                    && pending_test_start.is_none()
+                    && pending_test.is_none()
                 {
-                    pending_test_start = Some(start_line);
+                    pending_test = Some((start_line, brace_depth));
                 }
+                last_line = end_line;
             }
-            SpanTok::BraceOpen => {
+            SpanTok::Attr {
+                inner: true,
+                end_line,
+                ..
+            } => {
+                last_line = end_line;
+            }
+            SpanTok::Ident { line, .. } => {
+                last_line = line;
+            }
+            SpanTok::ParenOpen(line) => {
+                paren_depth += 1;
+                last_line = line;
+            }
+            SpanTok::ParenClose(line) => {
+                paren_depth = paren_depth.saturating_sub(1);
+                last_line = line;
+            }
+            SpanTok::BracketOpen(line) => {
+                bracket_depth += 1;
+                last_line = line;
+            }
+            SpanTok::BracketClose(line) => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                last_line = line;
+            }
+            SpanTok::BraceOpen(line) => {
                 if active_test_block.is_none()
-                    && let Some(start_line) = pending_test_start.take()
+                    && paren_depth == 0
+                    && bracket_depth == 0
+                    && let Some((start_line, armed_depth)) = pending_test
+                    && brace_depth == armed_depth
                 {
+                    pending_test = None;
                     active_test_block = Some((brace_depth, start_line));
                 }
                 brace_depth += 1;
+                last_line = line;
             }
             SpanTok::BraceClose(end_line) => {
+                // Handle trailing `#[cfg(test)]` field/variant with no trailing comma before `}`.
+                if active_test_block.is_none()
+                    && paren_depth == 0
+                    && bracket_depth == 0
+                    && let Some((start_line, armed_depth)) = pending_test
+                    && brace_depth == armed_depth
+                    && brace_depth > 0
+                {
+                    mark_range(&mut mask, start_line, last_line.max(start_line));
+                    pending_test = None;
+                }
                 brace_depth = brace_depth.saturating_sub(1);
                 if let Some((target_depth, start_line)) = active_test_block
                     && brace_depth == target_depth
@@ -765,15 +861,35 @@ fn find_test_line_mask(src: &str, line_count: usize) -> Vec<bool> {
                     mark_range(&mut mask, start_line, end_line);
                     active_test_block = None;
                 }
+                last_line = end_line;
             }
-            SpanTok::Semi(end_line) => {
+            SpanTok::Comma(end_line) => {
+                // `#[cfg(test)]` struct field or enum variant ends at top-level `,` inside struct/enum.
                 if active_test_block.is_none()
-                    && let Some(start_line) = pending_test_start.take()
+                    && paren_depth == 0
+                    && bracket_depth == 0
+                    && let Some((start_line, armed_depth)) = pending_test
+                    && brace_depth == armed_depth
+                    && brace_depth > 0
                 {
                     mark_range(&mut mask, start_line, end_line);
+                    pending_test = None;
                 }
+                last_line = end_line;
             }
-            SpanTok::Attr { inner: true, .. } | SpanTok::Ident { .. } => {}
+            SpanTok::Semi(end_line) => {
+                // Ignore `;` inside `[T; N]` array types or parenthesized expressions.
+                if active_test_block.is_none()
+                    && paren_depth == 0
+                    && bracket_depth == 0
+                    && let Some((start_line, armed_depth)) = pending_test
+                    && brace_depth == armed_depth
+                {
+                    mark_range(&mut mask, start_line, end_line);
+                    pending_test = None;
+                }
+                last_line = end_line;
+            }
         }
     }
     if let Some((_, start_line)) = active_test_block {
@@ -961,5 +1077,69 @@ mod tests {
         );
         assert_eq!(report.files.len(), 1);
         assert_eq!(report.files[0].path, "src/large.rs");
+    }
+
+    #[test]
+    fn cfg_test_struct_field_does_not_swallow_following_impl_block() {
+        let src = "\
+pub struct Config {
+    pub name: String,
+    #[cfg(test)]
+    pub test_hook: bool,
+}
+
+impl Config {
+    pub fn run(&self) -> usize {
+        self.name.len()
+    }
+}
+";
+        let loc = analyze_rust_file(src, false);
+        assert_eq!(loc.test_lines, 2, "only #[cfg(test)] field lines are test");
+        assert_eq!(loc.prod_lines, 9, "struct and impl remain production lines");
+    }
+
+    #[test]
+    fn semicolon_inside_array_type_in_test_fn_signature_does_not_end_test_span() {
+        let src = "\
+pub fn prod() -> usize { 1 }
+
+#[cfg(test)]
+fn make_buf(input: [u8; 4]) -> [u8; 4] {
+    let mut out = input;
+    out[0] = 9;
+    out
+}
+";
+        let loc = analyze_rust_file(src, false);
+        assert_eq!(loc.prod_lines, 2);
+        assert_eq!(loc.test_lines, 6);
+    }
+
+    #[test]
+    fn non_root_cfg_test_mod_does_not_mark_unrelated_sibling_file_as_test_only() {
+        let files = BTreeMap::from([
+            (
+                "src/lib.rs".into(),
+                "pub mod feature;\npub mod util;\n".into(),
+            ),
+            ("src/feature.rs".into(), "#[cfg(test)]\nmod util;\n".into()),
+            ("src/feature/util.rs".into(), "pub fn helper() {}\n".into()),
+            ("src/util.rs".into(), "pub fn real_prod() {}\n".into()),
+        ]);
+        let test_only = discover_test_only_modules(&files);
+        assert!(test_only.contains("src/feature/util.rs"));
+        assert!(
+            !test_only.contains("src/util.rs"),
+            "unrelated sibling src/util.rs must NOT be marked test-only"
+        );
+    }
+
+    #[test]
+    fn char_literal_quotes_do_not_corrupt_code_line_mask() {
+        let src = "pub fn is_quote(c: char) -> bool {\n    c == '\"'\n}\n// trailing comment\n";
+        let loc = analyze_rust_file(src, false);
+        assert_eq!(loc.prod_lines, 4);
+        assert_eq!(loc.prod_code_lines, 3);
     }
 }

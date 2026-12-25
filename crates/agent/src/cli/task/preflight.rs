@@ -252,12 +252,67 @@ pub fn validate_trailer_token(tok: &str) -> Result<String, String> {
     ))
 }
 
+/// Verifies that a string contains no host-prefixed task IDs (`<host>-t<N>`)
+/// outside URLs, file paths, flags, emails, or short-ID ranges (`t10-t12`).
+pub fn find_host_prefixed_ids_in_text(text: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for raw in text.split_whitespace() {
+        if raw.contains("://") || raw.contains('/') || raw.contains('@') {
+            continue;
+        }
+        let tok = raw.trim_matches(|c: char| {
+            matches!(
+                c,
+                '(' | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | ','
+                    | '.'
+                    | ';'
+                    | ':'
+                    | '"'
+                    | '\''
+                    | '`'
+                    | '!'
+                    | '?'
+            )
+        });
+        if tok.is_empty() || tok.starts_with('-') {
+            continue;
+        }
+        if let Some((host, num)) = tok.rsplit_once("-t")
+            && !host.is_empty()
+            && !is_short_task_id(host)
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            && host.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+            && host.bytes().any(|b| b.is_ascii_alphabetic())
+            && !num.is_empty()
+            && num.len() <= 7
+            && !num.starts_with('0')
+            && num.bytes().all(|b| b.is_ascii_digit())
+            && !found.iter().any(|x| x == tok)
+        {
+            found.push(tok.to_string());
+        }
+    }
+    found
+}
+
 /// Verifies that every outgoing commit carries a bottom `Task: t<N>` / `Resolves: t<N>`
-/// trailer with short IDs only (zero `<host>-t<N>` prefixes), and that when
-/// `expected_short_id` is given, at least one outgoing commit references it.
+/// trailer with short IDs only, that no commit subject, body, or other trailer leaks
+/// a host-prefixed `<host>-t<N>` ID, that the commit listing was not truncated by
+/// the inspection cap, and that when `expected_short_id` is given, at least one
+/// outgoing commit references it.
 pub fn check_outgoing_commit_trailers(
     commits: &[CommitMessage],
     expected_short_id: Option<&str>,
+    exceeded_cap: bool,
 ) -> PreflightCheck {
     const NAME: &str = "commit_trailers";
     if commits.is_empty() {
@@ -271,13 +326,36 @@ pub fn check_outgoing_commit_trailers(
     let mut problems = Vec::new();
     let mut matched_expected = expected_short_id.is_none();
 
+    if exceeded_cap {
+        problems.push(format!(
+            "outgoing commit inspection hit cap ({} commits inspected); remaining commits were not verified",
+            commits.len()
+        ));
+    }
+
     for c in commits {
         let sha = short_sha(&c.id, 10);
         let mut commit_ids = Vec::new();
         let mut saw_task_trailer = false;
 
+        for hit in find_host_prefixed_ids_in_text(&c.subject) {
+            problems.push(format!(
+                "{sha}: host-prefixed task id {hit:?} in commit subject is forbidden in public repo history"
+            ));
+        }
+        for hit in find_host_prefixed_ids_in_text(&c.body) {
+            problems.push(format!(
+                "{sha}: host-prefixed task id {hit:?} in commit body is forbidden in public repo history"
+            ));
+        }
+
         for (key, value) in &c.trailers {
             if !key.eq_ignore_ascii_case("task") && !key.eq_ignore_ascii_case("resolves") {
+                for hit in find_host_prefixed_ids_in_text(value) {
+                    problems.push(format!(
+                        "{sha}: host-prefixed task id {hit:?} in `{key}:` trailer is forbidden in public repo history"
+                    ));
+                }
                 continue;
             }
             saw_task_trailer = true;
@@ -331,7 +409,7 @@ pub fn check_outgoing_commit_trailers(
         PreflightCheck::fail(
             NAME,
             problems.join("; "),
-            Some("amend/rebase commits so every commit ends with `Task: t<N>` (short id only, no host prefix)".to_string()),
+            Some("amend/rebase commits so every commit ends with `Task: t<N>` and contains no host-prefixed task IDs".to_string()),
         )
     }
 }
@@ -425,32 +503,68 @@ pub fn check_badge_at_head(item: &TaskItem, head_sha: &str) -> PreflightCheck {
     }
 }
 
-/// Evaluates whether one standing checkout is clean and ff-only synced with `origin/main`.
-pub fn evaluate_standing_checkout(
-    label: &str,
-    dirty_count: usize,
-    ahead: usize,
-    behind: usize,
-    error: Option<&str>,
-) -> PreflightCheck {
-    let name = format!("standing_checkout:{label}");
-    if let Some(err) = error {
+/// Observed local git state of one standing checkout for [`evaluate_standing_checkout`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StandingCheckoutStatus<'a> {
+    pub label: &'a str,
+    pub dirty_count: usize,
+    pub ahead: usize,
+    pub behind: usize,
+    pub published_line: &'a str,
+    pub published_tip: Option<&'a str>,
+    pub published_age: Option<&'a str>,
+    pub error: Option<&'a str>,
+}
+
+/// Formats a commit age relative to `now_unix_secs` for local ref transparency.
+fn format_ref_age(commit_unix_secs: i64, now_unix_secs: i64) -> String {
+    let delta = now_unix_secs.saturating_sub(commit_unix_secs);
+    if delta < 60 {
+        format!("{delta}s old")
+    } else if delta < 3600 {
+        format!("{}m old", delta / 60)
+    } else if delta < 86_400 {
+        format!("{}h old", delta / 3600)
+    } else {
+        format!("{}d old", delta / 86_400)
+    }
+}
+
+/// Evaluates whether one standing checkout is clean and ff-only synced with its
+/// local remote-tracking ref (`origin/main`).
+///
+/// Explicitly states that comparison is against the local tracking ref (read-only,
+/// no network fetch) along with the tip SHA and commit age when available.
+pub fn evaluate_standing_checkout(s: StandingCheckoutStatus<'_>) -> PreflightCheck {
+    let name = format!("standing_checkout:{}", s.label);
+    if let Some(err) = s.error {
         return PreflightCheck::fail(name, format!("could not inspect checkout: {err}"), None);
     }
+    let line = if s.published_line.is_empty() {
+        "origin/main"
+    } else {
+        s.published_line
+    };
+    let ref_ctx = match (s.published_tip.map(|t| short_sha(t, 12)), s.published_age) {
+        (Some(tip), Some(age)) => format!("local {line} ({tip}, ref age {age}; read-only, no fetch)"),
+        (Some(tip), None) => format!("local {line} ({tip}; read-only, no fetch)"),
+        (None, _) => format!("local {line} (read-only, no fetch)"),
+    };
     let mut issues = Vec::new();
-    if dirty_count > 0 {
-        issues.push(format!("{dirty_count} dirty file(s)"));
+    if s.dirty_count > 0 {
+        issues.push(format!("{} dirty file(s)", s.dirty_count));
     }
-    if ahead > 0 {
+    if s.ahead > 0 {
         issues.push(format!(
-            "{ahead} unpushed/diverged commit(s) ahead of origin/main (not ff-only)"
+            "{} unpushed/diverged commit(s) ahead of {ref_ctx} (not ff-only)",
+            s.ahead
         ));
     }
-    if behind > 0 {
-        issues.push(format!("{behind} commit(s) behind origin/main"));
+    if s.behind > 0 {
+        issues.push(format!("{} commit(s) behind {ref_ctx}", s.behind));
     }
     if issues.is_empty() {
-        PreflightCheck::pass(name, "clean and ff-only synced with origin/main")
+        PreflightCheck::pass(name, format!("clean and ff-only synced with {ref_ctx}"))
     } else {
         PreflightCheck::fail(
             name,
@@ -611,7 +725,26 @@ fn run_pre_land(ctx: &Ctx, args: &PreflightArgs) -> anyhow::Result<PreflightRepo
     let root_display = src.root().display().to_string();
     let wt = src.worktree_state()?;
     let head_sha = wt.revision.clone();
-    let published = src.published_default_line()?;
+    let published = match src.published_default_line() {
+        Ok(pl) => pl,
+        Err(e) => {
+            return Ok(PreflightReport {
+                mode: PreflightMode::PreLand,
+                task_id: Some(id.to_string()),
+                dir: Some(root_display),
+                head_sha: Some(head_sha),
+                published_line: None,
+                published_tip: None,
+                ok: false,
+                checks: vec![PreflightCheck::fail(
+                    "published_line",
+                    format!("could not resolve published default line (origin/main): {e:#}"),
+                    Some("ensure `origin` remote and `origin/main` exist locally (`git fetch origin`)".to_string()),
+                )],
+                push_scan_reminder: PUSH_SCAN_REMINDER.to_string(),
+            });
+        }
+    };
     let git = src.as_git().ok_or_else(|| anyhow::anyhow!("expected git source"))?;
 
     let mut checks = Vec::new();
@@ -655,6 +788,15 @@ fn run_pre_land(ctx: &Ctx, args: &PreflightArgs) -> anyhow::Result<PreflightRepo
             ),
             Some(format!("rebase linearly onto {}", published.name)),
         ));
+    } else if range.exceeded_cap {
+        checks.push(PreflightCheck::fail(
+            "rebased_on_origin_main",
+            format!(
+                "{}..HEAD exceeds the {PREFLIGHT_COMMIT_CAP}-commit inspection cap ({ahead} outgoing commits); merge-commit check incomplete",
+                published.name
+            ),
+            Some("squash or inspect commits manually before landing".to_string()),
+        ));
     } else if ahead == 0 {
         checks.push(PreflightCheck::fail(
             "rebased_on_origin_main",
@@ -685,6 +827,7 @@ fn run_pre_land(ctx: &Ctx, args: &PreflightArgs) -> anyhow::Result<PreflightRepo
     checks.push(check_outgoing_commit_trailers(
         &commit_msgs.commits,
         expected_short.as_deref(),
+        commit_msgs.exceeded_cap || range.exceeded_cap,
     ));
 
     // 4 & 5. Task head-ref matches HEAD + passing check badge at HEAD
@@ -725,6 +868,7 @@ fn run_post_land(ctx: &Ctx, args: &PreflightArgs) -> anyhow::Result<PreflightRep
 
     let mut checks = Vec::new();
     let mut task_source_name: Option<String> = None;
+    let mut task_landed_rev: Option<String> = None;
 
     if let Some(ref id) = task_id {
         match fetch_task_detail(ctx, &args.store, id) {
@@ -733,6 +877,7 @@ fn run_post_land(ctx: &Ctx, args: &PreflightArgs) -> anyhow::Result<PreflightRep
                     task_source_name = Some(detail.item.source.trim().to_string());
                 }
                 if detail.item.state == TaskState::Done && !detail.item.landed_rev.is_empty() {
+                    task_landed_rev = Some(detail.item.landed_rev.clone());
                     checks.push(PreflightCheck::pass(
                         "task_landed",
                         format!(
@@ -765,12 +910,13 @@ fn run_post_land(ctx: &Ctx, args: &PreflightArgs) -> anyhow::Result<PreflightRep
     }
 
     // 1. Standing checkouts: --dir (if given) + registered source checkouts (scoped to task source if known).
-    let mut checkout_dirs: Vec<PathBuf> = Vec::new();
+    let mut checkout_dirs: Vec<(PathBuf, bool)> = Vec::new();
+    let check_landed = task_landed_rev.is_some();
     if !args.dir.trim().is_empty() {
         let p = PathBuf::from(args.dir.trim());
-        checkout_dirs.push(p.clone());
+        checkout_dirs.push((p.clone(), check_landed));
         if let Ok(Some(primary)) = agent_source::worktree_of(&p) {
-            checkout_dirs.push(primary);
+            checkout_dirs.push((primary, check_landed));
         }
     }
     if let Ok(TaskReply::Config(cfg)) =
@@ -782,14 +928,14 @@ fn run_post_land(ctx: &Ctx, args: &PreflightArgs) -> anyhow::Result<PreflightRep
             {
                 continue;
             }
-            checkout_dirs.push(PathBuf::from(dir));
+            checkout_dirs.push((PathBuf::from(dir), check_landed && task_source_name.is_some()));
         }
     }
     if checkout_dirs.is_empty()
         && let Ok(cwd) = task_source::caller_cwd(ctx)
         && let Ok(Some(src)) = agent_source::open_if_present(&cwd)
     {
-        checkout_dirs.push(src.root().to_path_buf());
+        checkout_dirs.push((src.root().to_path_buf(), check_landed));
     }
 
     let mut seen = BTreeSet::new();
@@ -798,7 +944,7 @@ fn run_post_land(ctx: &Ctx, args: &PreflightArgs) -> anyhow::Result<PreflightRep
     let mut first_pub_line: Option<String> = None;
     let mut first_pub_tip: Option<String> = None;
 
-    for dir in checkout_dirs {
+    for (dir, verify_landed) in checkout_dirs {
         let canon = std::fs::canonicalize(&dir).unwrap_or(dir);
         if !seen.insert(canon.clone()) {
             continue;
@@ -807,7 +953,13 @@ fn run_post_land(ctx: &Ctx, args: &PreflightArgs) -> anyhow::Result<PreflightRep
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| canon.display().to_string());
-        let (check, head, pub_line, pub_tip) = inspect_standing_checkout(&canon, &label);
+        let expected_rev = if verify_landed {
+            task_landed_rev.as_deref()
+        } else {
+            None
+        };
+        let (check, head, pub_line, pub_tip) =
+            inspect_standing_checkout(&canon, &label, expected_rev);
         if first_dir.is_none() {
             first_dir = Some(canon.display().to_string());
             first_head = head;
@@ -859,15 +1011,46 @@ fn run_post_land(ctx: &Ctx, args: &PreflightArgs) -> anyhow::Result<PreflightRep
     })
 }
 
+fn rev_commit_age(dir: &Path, git: &GitSource, head: &str, rev: &str) -> Option<String> {
+    let ts = if rev.eq_ignore_ascii_case(head) {
+        git.head_timestamp().ok().flatten()?
+    } else {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["log", "-1", "--format=%ct", "--end-of-options", rev, "--"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<i64>()
+            .ok()?
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    Some(format_ref_age(ts, now))
+}
+
 fn inspect_standing_checkout(
     dir: &Path,
     label: &str,
+    expected_landed_rev: Option<&str>,
 ) -> (PreflightCheck, Option<String>, Option<String>, Option<String>) {
     let git = match GitSource::open(dir) {
         Ok(g) => g,
         Err(e) => {
+            let msg = format!("{e:#}");
             return (
-                evaluate_standing_checkout(label, 0, 0, 0, Some(&format!("{e:#}"))),
+                evaluate_standing_checkout(StandingCheckoutStatus {
+                    label,
+                    error: Some(&msg),
+                    ..Default::default()
+                }),
                 None,
                 None,
                 None,
@@ -878,15 +1061,24 @@ fn inspect_standing_checkout(
         Ok(Some(h)) => h,
         Ok(None) => {
             return (
-                evaluate_standing_checkout(label, 0, 0, 0, Some("unborn HEAD")),
+                evaluate_standing_checkout(StandingCheckoutStatus {
+                    label,
+                    error: Some("unborn HEAD"),
+                    ..Default::default()
+                }),
                 None,
                 None,
                 None,
             );
         }
         Err(e) => {
+            let msg = format!("{e:#}");
             return (
-                evaluate_standing_checkout(label, 0, 0, 0, Some(&format!("{e:#}"))),
+                evaluate_standing_checkout(StandingCheckoutStatus {
+                    label,
+                    error: Some(&msg),
+                    ..Default::default()
+                }),
                 None,
                 None,
                 None,
@@ -896,22 +1088,136 @@ fn inspect_standing_checkout(
     let published = match git.published_default_line() {
         Ok(pl) => pl,
         Err(e) => {
+            let msg = format!("{e:#}");
             return (
-                evaluate_standing_checkout(label, 0, 0, 0, Some(&format!("{e:#}"))),
+                evaluate_standing_checkout(StandingCheckoutStatus {
+                    label,
+                    error: Some(&msg),
+                    ..Default::default()
+                }),
                 Some(head),
                 None,
                 None,
             );
         }
     };
-    let dirty_count = git
-        .status_porcelain()
-        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
-        .unwrap_or(0);
-    let ahead = git.count_between(&published.tip, &head).unwrap_or(0);
-    let behind = git.count_between(&head, &published.tip).unwrap_or(0);
+    let age = rev_commit_age(dir, &git, &head, &published.tip);
+    let dirty_count = match git.status_porcelain() {
+        Ok(s) => s.lines().filter(|l| !l.trim().is_empty()).count(),
+        Err(e) => {
+            let msg = format!("git status failed: {e:#}");
+            return (
+                evaluate_standing_checkout(StandingCheckoutStatus {
+                    label,
+                    published_line: &published.name,
+                    published_tip: Some(&published.tip),
+                    published_age: age.as_deref(),
+                    error: Some(&msg),
+                    ..Default::default()
+                }),
+                Some(head),
+                Some(published.name),
+                Some(published.tip),
+            );
+        }
+    };
+    let ahead = match git.count_between(&published.tip, &head) {
+        Ok(n) => n,
+        Err(e) => {
+            let msg = format!("git rev-list ahead count failed: {e:#}");
+            return (
+                evaluate_standing_checkout(StandingCheckoutStatus {
+                    label,
+                    dirty_count,
+                    published_line: &published.name,
+                    published_tip: Some(&published.tip),
+                    published_age: age.as_deref(),
+                    error: Some(&msg),
+                    ..Default::default()
+                }),
+                Some(head),
+                Some(published.name),
+                Some(published.tip),
+            );
+        }
+    };
+    let behind = match git.count_between(&head, &published.tip) {
+        Ok(n) => n,
+        Err(e) => {
+            let msg = format!("git rev-list behind count failed: {e:#}");
+            return (
+                evaluate_standing_checkout(StandingCheckoutStatus {
+                    label,
+                    dirty_count,
+                    ahead,
+                    published_line: &published.name,
+                    published_tip: Some(&published.tip),
+                    published_age: age.as_deref(),
+                    error: Some(&msg),
+                    ..Default::default()
+                }),
+                Some(head),
+                Some(published.name),
+                Some(published.tip),
+            );
+        }
+    };
 
-    let check = evaluate_standing_checkout(label, dirty_count, ahead, behind, None);
+    if let Some(landed) = expected_landed_rev {
+        match git.contains(landed, &published.tip) {
+            Ok(true) => {}
+            Ok(false) => {
+                return (
+                    PreflightCheck::fail(
+                        format!("standing_checkout:{label}"),
+                        format!(
+                            "landed_rev {} is not contained in local {} ({})",
+                            short_sha(landed, 12),
+                            published.name,
+                            short_sha(&published.tip, 12)
+                        ),
+                        Some("run `git fetch origin` and `git pull --ff-only`".to_string()),
+                    ),
+                    Some(head),
+                    Some(published.name),
+                    Some(published.tip),
+                );
+            }
+            Err(e) => {
+                let msg = format!(
+                    "failed to verify landed_rev {} in local {}: {e:#}",
+                    short_sha(landed, 12),
+                    published.name
+                );
+                return (
+                    evaluate_standing_checkout(StandingCheckoutStatus {
+                        label,
+                        dirty_count,
+                        ahead,
+                        behind,
+                        published_line: &published.name,
+                        published_tip: Some(&published.tip),
+                        published_age: age.as_deref(),
+                        error: Some(&msg),
+                    }),
+                    Some(head),
+                    Some(published.name),
+                    Some(published.tip),
+                );
+            }
+        }
+    }
+
+    let check = evaluate_standing_checkout(StandingCheckoutStatus {
+        label,
+        dirty_count,
+        ahead,
+        behind,
+        published_line: &published.name,
+        published_tip: Some(&published.tip),
+        published_age: age.as_deref(),
+        error: None,
+    });
     (check, Some(head), Some(published.name), Some(published.tip))
 }
 
@@ -955,17 +1261,23 @@ mod tests {
     }
 
     #[test]
-    fn outgoing_trailer_check_rejects_missing_or_host_prefixed_trailers() {
+    fn outgoing_trailer_check_rejects_missing_host_prefixed_body_refs_and_exceeded_cap() {
         let good = CommitMessage {
             id: "1111111111111111111111111111111111111111".into(),
-            subject: "feat: add preflight".into(),
-            body: String::new(),
+            subject: "feat: add preflight covering t650-t651".into(),
+            body: "See https://example.invalid/foo-t1 and crates/bar-t2/lib.rs --opt-t3.".into(),
             trailers: vec![("Task".into(), "t650".into())],
         };
         assert_eq!(
-            check_outgoing_commit_trailers(std::slice::from_ref(&good), Some("t650")).status,
+            check_outgoing_commit_trailers(std::slice::from_ref(&good), Some("t650"), false).status,
             CheckStatus::Pass
         );
+
+        // Exceeded cap must fail loudly even when inspected commits look valid.
+        let capped =
+            check_outgoing_commit_trailers(std::slice::from_ref(&good), Some("t650"), true);
+        assert_eq!(capped.status, CheckStatus::Fail);
+        assert!(capped.detail.contains("cap"), "{}", capped.detail);
 
         let host_prefixed = CommitMessage {
             id: "2222222222222222222222222222222222222222".into(),
@@ -973,9 +1285,45 @@ mod tests {
             body: String::new(),
             trailers: vec![("Task".into(), "hub-t650".into())],
         };
-        let res = check_outgoing_commit_trailers(&[host_prefixed], Some("t650"));
+        let res = check_outgoing_commit_trailers(&[host_prefixed], Some("t650"), false);
         assert_eq!(res.status, CheckStatus::Fail);
         assert!(res.detail.contains("host-prefixed"), "{}", res.detail);
+
+        // Host-prefixed ID in subject, body, or non-Task `Refs:` trailer must also fail.
+        let in_refs = CommitMessage {
+            id: "4444444444444444444444444444444444444444".into(),
+            subject: "feat: clean subject".into(),
+            body: String::new(),
+            trailers: vec![
+                ("Refs".into(), "hub-t9".into()),
+                ("Task".into(), "t650".into()),
+            ],
+        };
+        let refs_res = check_outgoing_commit_trailers(&[in_refs], Some("t650"), false);
+        assert_eq!(refs_res.status, CheckStatus::Fail);
+        assert!(refs_res.detail.contains("hub-t9"), "{}", refs_res.detail);
+
+        let in_subject = CommitMessage {
+            id: "5555555555555555555555555555555555555555".into(),
+            subject: "fix hub-t1 crash".into(),
+            body: String::new(),
+            trailers: vec![("Task".into(), "t650".into())],
+        };
+        assert_eq!(
+            check_outgoing_commit_trailers(&[in_subject], Some("t650"), false).status,
+            CheckStatus::Fail
+        );
+
+        let in_body = CommitMessage {
+            id: "6666666666666666666666666666666666666666".into(),
+            subject: "fix: clean".into(),
+            body: "Follow-up to workbox-t650.".into(),
+            trailers: vec![("Task".into(), "t650".into())],
+        };
+        assert_eq!(
+            check_outgoing_commit_trailers(&[in_body], Some("t650"), false).status,
+            CheckStatus::Fail
+        );
 
         let missing = CommitMessage {
             id: "3333333333333333333333333333333333333333".into(),
@@ -984,7 +1332,7 @@ mod tests {
             trailers: Vec::new(),
         };
         assert_eq!(
-            check_outgoing_commit_trailers(&[good, missing], Some("t650")).status,
+            check_outgoing_commit_trailers(&[good, missing], Some("t650"), false).status,
             CheckStatus::Fail
         );
     }
@@ -1170,16 +1518,37 @@ mod tests {
 
     #[test]
     fn post_land_evaluators_pin_standing_checkout_config_and_artifacts() {
-        assert_eq!(
-            evaluate_standing_checkout("demo", 0, 0, 0, None).status,
-            CheckStatus::Pass
+        let ok_ck = evaluate_standing_checkout(StandingCheckoutStatus {
+            label: "demo",
+            published_line: "origin/main",
+            published_tip: Some("111111111111"),
+            published_age: Some("3m old"),
+            ..Default::default()
+        });
+        assert_eq!(ok_ck.status, CheckStatus::Pass);
+        assert!(
+            ok_ck.detail.contains("local origin/main") && ok_ck.detail.contains("ref age 3m old"),
+            "{}",
+            ok_ck.detail
         );
         assert_eq!(
-            evaluate_standing_checkout("demo", 0, 0, 2, None).status,
+            evaluate_standing_checkout(StandingCheckoutStatus {
+                label: "demo",
+                behind: 2,
+                published_line: "origin/main",
+                ..Default::default()
+            })
+            .status,
             CheckStatus::Fail
         );
         assert_eq!(
-            evaluate_standing_checkout("demo", 1, 0, 0, None).status,
+            evaluate_standing_checkout(StandingCheckoutStatus {
+                label: "demo",
+                dirty_count: 1,
+                published_line: "origin/main",
+                ..Default::default()
+            })
+            .status,
             CheckStatus::Fail
         );
         assert_eq!(
@@ -1242,6 +1611,11 @@ mod tests {
         };
         let clean = run_post_land(&env.ctx, &args).unwrap();
         assert!(clean.ok, "expected clean post-land preflight: {clean:#?}");
+        assert!(clean.checks.iter().any(|c| {
+            c.name.starts_with("standing_checkout:")
+                && c.detail.contains("local origin/main")
+                && c.detail.contains("read-only, no fetch")
+        }));
 
         // Create a local unpushed commit on the standing checkout -> fails ff-only check.
         std::fs::write(work.join("local.txt"), "ahead\n").unwrap();
@@ -1253,6 +1627,194 @@ mod tests {
             c.name.starts_with("standing_checkout:")
                 && c.status == CheckStatus::Fail
                 && c.detail.contains("ff-only")
+        }));
+
+        // Reset back to synced, then corrupt `.git/index` -> MUST fail closed (never "clean").
+        run_git(&work, &["reset", "--hard", "origin/main"]);
+        std::fs::write(work.join(".git/index"), b"CORRUPT_INDEX_BYTES").unwrap();
+        let corrupt = run_post_land(&env.ctx, &args).unwrap();
+        assert!(!corrupt.ok, "corrupt .git/index must fail closed");
+        assert!(corrupt.checks.iter().any(|c| {
+            c.name.starts_with("standing_checkout:")
+                && c.status == CheckStatus::Fail
+                && c.detail.contains("git status failed")
+        }));
+    }
+
+    #[test]
+    fn pre_land_rejects_behind_origin_main_and_merge_commits() {
+        let env = store_env();
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("origin.git");
+        let work = tmp.path().join("work");
+        std::fs::create_dir_all(&bare).unwrap();
+        run_git(&bare, &["init", "--bare", "-b", "main"]);
+        std::fs::create_dir_all(&work).unwrap();
+        run_git(&work, &["init", "-b", "main"]);
+        run_git(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        std::fs::write(work.join("base.txt"), "base\n").unwrap();
+        run_git(&work, &["add", "."]);
+        run_git(&work, &["commit", "-m", "base"]);
+        run_git(&work, &["push", "-u", "origin", "main"]);
+        run_git(&work, &["remote", "set-head", "origin", "main"]);
+
+        // Branch feat off base.
+        run_git(&work, &["checkout", "-b", "feat"]);
+        std::fs::write(work.join("feat.txt"), "feat\n").unwrap();
+        run_git(&work, &["add", "."]);
+        run_git(&work, &["commit", "-m", "feat: work\n\nTask: t1"]);
+
+        // Advance main and push origin/main -> feat is now behind origin/main.
+        run_git(&work, &["checkout", "main"]);
+        std::fs::write(work.join("main2.txt"), "upstream\n").unwrap();
+        run_git(&work, &["add", "."]);
+        run_git(&work, &["commit", "-m", "upstream advance"]);
+        run_git(&work, &["push", "origin", "main"]);
+
+        run_git(&work, &["checkout", "feat"]);
+        let args = PreflightArgs {
+            dir: work.display().to_string(),
+            post_land: false,
+            store: String::new(),
+            json: true,
+            args: vec!["hub-t1".into()],
+        };
+        let behind = run_pre_land(&env.ctx, &args).unwrap();
+        assert!(!behind.ok);
+        assert!(behind.checks.iter().any(|c| {
+            c.name == "rebased_on_origin_main"
+                && c.status == CheckStatus::Fail
+                && c.detail.contains("behind")
+        }));
+
+        // Merging origin/main instead of rebasing -> must fail merge-commit check!
+        run_git(&work, &["merge", "--no-edit", "origin/main"]);
+        let merged = run_pre_land(&env.ctx, &args).unwrap();
+        assert!(!merged.ok);
+        assert!(merged.checks.iter().any(|c| {
+            c.name == "rebased_on_origin_main"
+                && c.status == CheckStatus::Fail
+                && c.detail.contains("merge commit")
+        }));
+    }
+
+    #[test]
+    fn post_land_fails_on_open_task_uncleaned_landed_artifact_and_missing_landed_rev() {
+        let mut env = store_env();
+        let cfg_path = agent_base::config::data_dir_config_path(&env.ctx.data_dir());
+        std::fs::write(&cfg_path, "{}\n").unwrap();
+        env.ctx.config_meta.exists = true;
+        env.ctx.config_meta.path = cfg_path;
+        env.ctx.config_meta.unknown_keys.clear();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bare = tmp.path().join("origin.git");
+        let work = tmp.path().join("standing");
+        std::fs::create_dir_all(&bare).unwrap();
+        run_git(&bare, &["init", "--bare", "-b", "main"]);
+        std::fs::create_dir_all(&work).unwrap();
+        run_git(&work, &["init", "-b", "main"]);
+        run_git(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        std::fs::write(work.join("a.txt"), "base\n").unwrap();
+        run_git(&work, &["add", "."]);
+        run_git(&work, &["commit", "-m", "base"]);
+        run_git(&work, &["push", "-u", "origin", "main"]);
+        run_git(&work, &["remote", "set-head", "origin", "main"]);
+
+        // Create an OPEN task -> post-land with `<id>` must fail `task_landed`.
+        let TaskReply::Item(created) = call_task_op(
+            &env.ctx,
+            "",
+            None,
+            TaskAction::Create(TaskCreateRequest {
+                title: "Post-land gate test".into(),
+                source: "demo".into(),
+                ..Default::default()
+            }),
+            None,
+        )
+        .unwrap() else {
+            panic!("expected Item");
+        };
+
+        let open_args = PreflightArgs {
+            dir: work.display().to_string(),
+            post_land: true,
+            store: String::new(),
+            json: true,
+            args: vec![created.id.clone()],
+        };
+        let open_rep = run_post_land(&env.ctx, &open_args).unwrap();
+        assert!(!open_rep.ok);
+        assert!(open_rep.checks.iter().any(|c| {
+            c.name == "task_landed" && c.status == CheckStatus::Fail
+        }));
+
+        // Register a head ref + checkout artifact and mark task done with a landed_rev NOT in
+        // local origin/main -> both uncleaned_landed_artifacts AND standing_checkout landed_rev
+        // containment check must fail.
+        let base_head = run_git(&work, &["rev-parse", "HEAD"]);
+        let src_url = agent_source::normalize_remote(bare.to_str().unwrap());
+        let _ = call_task_op(
+            &env.ctx,
+            "",
+            Some(&created.id),
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: created.id.clone(),
+                source_ref: Some(TaskRefInput {
+                    source: "demo".into(),
+                    line: "feat".into(),
+                    revision: base_head,
+                    subject: "base".into(),
+                    published: false,
+                    source_url: src_url.clone(),
+                }),
+                add_artifacts: vec![agent_bus::TaskArtifactInput {
+                    kind: TaskArtifactKind::Checkout,
+                    host: "hub".into(),
+                    ref_value: "/tmp/wt-leftover".into(),
+                    created_by: String::new(),
+                }],
+                ..Default::default()
+            })),
+            None,
+        )
+        .unwrap();
+        let _ = call_task_op(
+            &env.ctx,
+            "",
+            Some(&created.id),
+            TaskAction::Update(Box::new(TaskUpdateRequest {
+                id: created.id.clone(),
+                state: Some(TaskState::Done),
+                resolution: Some("landed".into()),
+                land_check: Some(agent_bus::TaskLandCheck {
+                    published_line: "origin/main".into(),
+                    published_tip: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into(),
+                    source_url: src_url,
+                    match_kind: agent_bus::LAND_MATCH_EXPLICIT.into(),
+                    landed_revision: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".into(),
+                    ..Default::default()
+                }),
+                note: "explicit landing for test".into(),
+                ..Default::default()
+            })),
+            None,
+        )
+        .unwrap();
+
+        let landed_rep = run_post_land(&env.ctx, &open_args).unwrap();
+        assert!(!landed_rep.ok);
+        assert!(landed_rep.checks.iter().any(|c| {
+            c.name == "task_landed" && c.status == CheckStatus::Pass
+        }));
+        assert!(landed_rep.checks.iter().any(|c| {
+            c.name == "uncleaned_landed_artifacts" && c.status == CheckStatus::Fail
+        }));
+        assert!(landed_rep.checks.iter().any(|c| {
+            c.name.starts_with("standing_checkout:")
+                && c.status == CheckStatus::Fail
+                && c.detail.contains("landed_rev")
         }));
     }
 }

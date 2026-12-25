@@ -73,6 +73,7 @@ pub(super) fn git_changed_files(
             "--no-ext-diff",
             "--no-textconv",
             "-z",
+            "--end-of-options",
             base_sha,
             head_sha,
         ])
@@ -94,6 +95,7 @@ pub(super) fn git_changed_files(
             "--no-ext-diff",
             "--no-textconv",
             "-z",
+            "--end-of-options",
             base_sha,
             head_sha,
         ])
@@ -191,6 +193,9 @@ fn parse_numstat_z(raw: &[u8]) -> BTreeMap<String, (usize, usize)> {
     map
 }
 
+/// Reads multiple `<sha>:<path>` blobs in a single `git cat-file --batch -Z` invocation.
+/// Uses NUL-delimited protocol (`-Z`) so filenames containing newlines can never desync
+/// framing, and drains stderr on a background thread so pipes can never deadlock.
 pub(super) fn read_git_blobs(
     repo: &Path,
     specs: &[(String, String)],
@@ -198,42 +203,61 @@ pub(super) fn read_git_blobs(
     if specs.is_empty() {
         return Ok(BTreeMap::new());
     }
+    for (sha, path) in specs {
+        if sha.contains('\0') || path.contains('\0') {
+            bail!("git blob spec contains NUL byte: {sha:?}:{path:?}");
+        }
+    }
+
     let mut child = git_cmd(repo)
-        .args(["cat-file", "--batch"])
+        .args(["cat-file", "--batch", "-Z"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("spawning git cat-file --batch")?;
+        .context("spawning git cat-file --batch -Z")?;
 
     let mut stdin = child.stdin.take().context("opening git cat-file stdin")?;
     let specs_owned: Vec<(String, String)> = specs.to_vec();
     let writer = std::thread::spawn(move || -> std::io::Result<()> {
         for (sha, path) in &specs_owned {
-            writeln!(stdin, "{sha}:{path}")?;
+            stdin.write_all(sha.as_bytes())?;
+            stdin.write_all(b":")?;
+            stdin.write_all(path.as_bytes())?;
+            stdin.write_all(&[0u8])?;
         }
         stdin.flush()?;
         Ok(())
     });
 
+    let mut stderr = child.stderr.take().context("opening git cat-file stderr")?;
+    let err_reader = std::thread::spawn(move || -> String {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
     let stdout = child.stdout.take().context("opening git cat-file stdout")?;
     let mut reader = BufReader::new(stdout);
     let mut out = BTreeMap::new();
-    let mut header = String::new();
+    let mut header_bytes = Vec::new();
 
     for (sha, path) in specs {
-        header.clear();
+        header_bytes.clear();
         let read = reader
-            .read_line(&mut header)
-            .context("reading git cat-file header")?;
+            .read_until(0, &mut header_bytes)
+            .context("reading git cat-file -Z header")?;
         if read == 0 {
             break;
         }
-        let trimmed = header.trim_end_matches(['\r', '\n']);
-        if trimmed.ends_with(" missing") {
+        if header_bytes.last() == Some(&0) {
+            header_bytes.pop();
+        }
+        let header = String::from_utf8_lossy(&header_bytes);
+        if header.ends_with(" missing") {
             continue;
         }
-        let mut parts = trimmed.split_whitespace();
+        let mut parts = header.split_whitespace();
         let _oid = parts.next();
         let kind = parts.next().unwrap_or("");
         let size: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -241,8 +265,11 @@ pub(super) fn read_git_blobs(
         reader
             .read_exact(&mut buf)
             .context("reading git cat-file blob")?;
-        let mut nl = [0u8; 1];
-        let _ = reader.read_exact(&mut nl);
+        // `-Z` terminates the blob payload with a single NUL byte.
+        let mut nul = [0u8; 1];
+        reader
+            .read_exact(&mut nul)
+            .context("reading git cat-file -Z trailer NUL")?;
         if kind == "blob" {
             out.insert(
                 (sha.clone(), path.clone()),
@@ -252,9 +279,13 @@ pub(super) fn read_git_blobs(
     }
 
     let _ = writer.join();
+    let err_text = err_reader.join().unwrap_or_default();
     let status = child.wait().context("waiting for git cat-file")?;
     if !status.success() {
-        bail!("git cat-file --batch exited with {status}");
+        bail!(
+            "git cat-file --batch -Z exited with {status}: {}",
+            err_text.trim()
+        );
     }
     Ok(out)
 }

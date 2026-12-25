@@ -54,6 +54,8 @@ pub enum SchemaAction {
     Dropped,
     /// Kept: owning PID is alive or the schema name could not be safely classified.
     Keep,
+    /// Failed: dropping this schema returned an error (remaining schemas still swept).
+    Error,
 }
 
 /// Classification and outcome for one schema inspected during a sweep.
@@ -79,6 +81,8 @@ pub struct SweepSchemasReport {
     pub dropped: usize,
     pub would_drop: usize,
     pub kept: usize,
+    #[serde(default)]
+    pub errors: usize,
     pub schemas: Vec<SchemaEntry>,
 }
 
@@ -125,31 +129,87 @@ pub fn is_valid_test_schema_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
+fn is_all_digits(seg: &str) -> bool {
+    !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn parse_positive_pid(seg: &str) -> Option<u32> {
+    if seg.is_empty() || seg.starts_with('0') || !seg.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let pid = seg.parse::<u32>().ok()?;
+    (pid > 0 && pid <= i32::MAX as u32).then_some(pid)
+}
+
 /// Extracts the owning PID from a throwaway test schema name.
 ///
-/// Matches all repo conventions:
-/// - `idx_test_<pid>` / `idx_test_<pid>_<rest>`
-/// - `idx_test_<tag>_<pid>` / `idx_test_<tag>_<pid>_<nanos>`
-/// - `idx_test_<tag1>_<tag2>_<pid>_<nanos>`
+/// Matches all repo conventions without being fooled by numeric tag segments
+/// (e.g. `idx_test_foo_2_<pid>_<nanos>`):
+/// - `idx_test_<tag>_<pid>_<nanos>` / `idx_test_<pid>_<nanos>` -> second-to-last segment
+/// - `idx_test_<tag>_<pid>` / `idx_test_<pid>` -> last segment
+/// - `idx_test_<pid>_<non_numeric>` -> last numeric segment before trailing label
 ///
 /// Returns `None` (fail-closed) when `name` is not a valid `idx_test_*` identifier
-/// or contains no valid positive PID segment.
+/// or the candidate PID segment is invalid.
 pub fn extract_schema_pid(name: &str) -> Option<u32> {
     if !is_valid_test_schema_name(name) {
         return None;
     }
     let rest = name.strip_prefix(TEST_SCHEMA_PREFIX)?;
-    for seg in rest.split('_') {
-        if seg.is_empty() || seg.starts_with('0') || !seg.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let pid = seg.parse::<u32>().ok()?;
-        if pid > 0 && pid <= i32::MAX as u32 {
-            return Some(pid);
-        }
-        return None;
+    let segs: Vec<&str> = rest.split('_').collect();
+    let n = segs.len();
+    if n >= 2 && is_all_digits(segs[n - 1]) && is_all_digits(segs[n - 2]) {
+        return parse_positive_pid(segs[n - 2]);
     }
-    None
+    if n >= 1 && is_all_digits(segs[n - 1]) {
+        return parse_positive_pid(segs[n - 1]);
+    }
+    segs.iter()
+        .rev()
+        .find(|s| is_all_digits(s))
+        .and_then(|s| parse_positive_pid(s))
+}
+
+/// Parses a Postgres connection string (`AGENT_INDEX_PG`) and refuses any non-local
+/// TCP host.
+///
+/// Local `kill(pid, 0)` liveness probes are only meaningful when Postgres runs on
+/// this host (Unix domain socket or loopback TCP). A remote cluster's live test
+/// schemas would appear orphaned locally and must never be dropped.
+pub fn check_local_pg_url(url: &str) -> Result<postgres::Config, String> {
+    let cfg: postgres::Config = url
+        .parse()
+        .map_err(|e| format!("invalid AGENT_INDEX_PG connection string: {e}"))?;
+    let hosts = cfg.get_hosts();
+    if hosts.is_empty() {
+        return Err(
+            "AGENT_INDEX_PG specifies no host; pass a local Unix socket or loopback URL"
+                .to_string(),
+        );
+    }
+    for host in hosts {
+        match host {
+            #[cfg(unix)]
+            postgres::config::Host::Unix(_) => {}
+            postgres::config::Host::Tcp(name) => {
+                if !is_loopback_host(name) {
+                    return Err(format!(
+                        "refusing to sweep non-local Postgres host {name:?} from AGENT_INDEX_PG (local PID liveness checks are valid only on this host)"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(cfg)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim();
+    if h.is_empty() || h.eq_ignore_ascii_case("localhost") || h == "::1" || h == "[::1]" {
+        return true;
+    }
+    h.parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Classifies candidate schema names purely using the injected PID liveness probe.
@@ -242,18 +302,26 @@ where
     let mut dropped = 0usize;
     let mut would_drop = 0usize;
     let mut kept = 0usize;
+    let mut errors = 0usize;
 
     for entry in &mut entries {
         match entry.action {
-            SchemaAction::Dropped => {
-                store.drop_schema(&entry.schema)?;
-                dropped += 1;
-            }
+            SchemaAction::Dropped => match store.drop_schema(&entry.schema) {
+                Ok(()) => dropped += 1,
+                Err(err) => {
+                    entry.action = SchemaAction::Error;
+                    entry.reason = format!("drop failed: {err}");
+                    errors += 1;
+                }
+            },
             SchemaAction::WouldDrop => {
                 would_drop += 1;
             }
             SchemaAction::Keep => {
                 kept += 1;
+            }
+            SchemaAction::Error => {
+                errors += 1;
             }
         }
     }
@@ -267,6 +335,7 @@ where
         dropped,
         would_drop,
         kept,
+        errors,
         schemas: entries,
     })
 }
@@ -285,14 +354,15 @@ pub fn format_report(r: &SweepSchemasReport) -> String {
     let mode = if r.apply { "apply" } else { "dry-run" };
     let _ = writeln!(
         out,
-        "sweep-test-schemas ({mode}): scanned {}, dropped {}, would_drop {}, kept {}",
-        r.scanned, r.dropped, r.would_drop, r.kept
+        "sweep-test-schemas ({mode}): scanned {}, dropped {}, would_drop {}, kept {}, errors {}",
+        r.scanned, r.dropped, r.would_drop, r.kept, r.errors
     );
     for entry in &r.schemas {
         let verb = match entry.action {
             SchemaAction::Dropped => "drop",
             SchemaAction::WouldDrop => "would-drop",
             SchemaAction::Keep => "keep",
+            SchemaAction::Error => "error",
         };
         let _ = writeln!(out, "  {verb:<10} {} ({})", entry.schema, entry.reason);
     }
@@ -368,10 +438,13 @@ pub fn run(args: &SweepSchemasArgs) -> Result<(), String> {
             dropped: 0,
             would_drop: 0,
             kept: 0,
+            errors: 0,
             schemas: Vec::new(),
         },
         PgTarget::Url(url) => {
-            let client = Client::connect(&url, NoTls)
+            let cfg = check_local_pg_url(&url)?;
+            let client = cfg
+                .connect(NoTls)
                 .map_err(|e| format!("connecting to {}: {e}", redacted_url(&url)))?;
             let mut store = PgSchemaStore(client);
             sweep_with_store(
@@ -404,6 +477,13 @@ pub fn run(args: &SweepSchemasArgs) -> Result<(), String> {
     } else {
         print!("{}", format_report(&report));
     }
+
+    if report.errors > 0 {
+        return Err(format!(
+            "sweep-test-schemas failed to drop {} schema(s)",
+            report.errors
+        ));
+    }
     Ok(())
 }
 
@@ -415,6 +495,7 @@ mod tests {
     struct FakeStore {
         schemas: Vec<String>,
         dropped: Vec<String>,
+        fail_on: Option<String>,
     }
 
     impl SchemaStore for FakeStore {
@@ -423,34 +504,65 @@ mod tests {
         }
 
         fn drop_schema(&mut self, schema: &str) -> Result<(), String> {
+            if self.fail_on.as_deref() == Some(schema) {
+                return Err("permission denied".to_string());
+            }
             self.dropped.push(schema.to_string());
             Ok(())
         }
     }
 
     #[test]
-    fn extracts_pid_from_all_test_schema_naming_shapes() {
+    fn extracts_pid_from_all_test_schema_naming_shapes_including_numeric_tags() {
         assert_eq!(extract_schema_pid("idx_test_12345_999"), Some(12345));
         assert_eq!(extract_schema_pid("idx_test_12345"), Some(12345));
         assert_eq!(
             extract_schema_pid("idx_test_pg_54321_987654321"),
             Some(54321)
         );
+        assert_eq!(
+            extract_schema_pid("idx_test_foo_2_54321_987654321"),
+            Some(54321)
+        );
         assert_eq!(extract_schema_pid("idx_test_eval_7777"), Some(7777));
         assert_eq!(extract_schema_pid("idx_test_tag2_8888_111"), Some(8888));
         assert_eq!(extract_schema_pid("idx_test_my_long_tag_42_0"), Some(42));
+        assert_eq!(extract_schema_pid("idx_test_foo_2_54321_live"), Some(54321));
     }
 
     #[test]
     fn rejects_invalid_or_pidless_schema_names() {
         assert_eq!(extract_schema_pid("idx_test_no_pid"), None);
         assert_eq!(extract_schema_pid("idx_test_0_abc"), None);
+        assert_eq!(extract_schema_pid("idx_test_0_999"), None);
         assert_eq!(extract_schema_pid("idx_test_0012_abc"), None);
         assert_eq!(extract_schema_pid("public"), None);
         assert_eq!(extract_schema_pid("idx_other_1234"), None);
         assert_eq!(extract_schema_pid("idx_test_1234;drop"), None);
         assert_eq!(extract_schema_pid("idx_test_1234\"x"), None);
         assert!(!is_valid_test_schema_name("idx_test_UPPER_123"));
+    }
+
+    #[test]
+    fn check_local_pg_url_accepts_unix_and_loopback_and_refuses_remote_tcp() {
+        assert!(check_local_pg_url("postgresql:///devindex?host=/run/pg").is_ok());
+        assert!(check_local_pg_url("host=/var/run/postgresql dbname=devindex").is_ok());
+        assert!(check_local_pg_url("postgresql://localhost:5432/devindex").is_ok());
+        assert!(check_local_pg_url("postgresql://127.0.0.1:5432/devindex").is_ok());
+        assert!(check_local_pg_url("postgresql://[::1]:5432/devindex").is_ok());
+
+        let err = check_local_pg_url("postgresql://db.example.invalid:5432/devindex").unwrap_err();
+        assert!(err.contains("non-local"), "unexpected error: {err}");
+
+        let err_ip = check_local_pg_url("postgresql://10.0.0.42:5432/devindex").unwrap_err();
+        assert!(err_ip.contains("non-local"), "unexpected error: {err_ip}");
+
+        let err_multi =
+            check_local_pg_url("postgresql://localhost,db.example.invalid/devindex").unwrap_err();
+        assert!(
+            err_multi.contains("non-local"),
+            "unexpected error: {err_multi}"
+        );
     }
 
     #[test]
@@ -462,7 +574,7 @@ mod tests {
                 "idx_test_300_abc".into(),
                 "idx_test_no_pid".into(),
             ],
-            dropped: Vec::new(),
+            ..Default::default()
         };
         let report = sweep_with_store(&mut store, Some("/sock".into()), false, |pid| match pid {
             100 => PidState::Alive,
@@ -477,6 +589,7 @@ mod tests {
         assert_eq!(report.dropped, 0);
         assert_eq!(report.would_drop, 1);
         assert_eq!(report.kept, 3);
+        assert_eq!(report.errors, 0);
         let dead = report
             .schemas
             .iter()
@@ -500,7 +613,7 @@ mod tests {
                 "idx_test_404_unknown".into(),
                 "idx_test_bad;sql".into(),
             ],
-            dropped: Vec::new(),
+            ..Default::default()
         };
         let report = sweep_with_store(&mut store, Some("/sock".into()), true, |pid| match pid {
             101 => PidState::Alive,
@@ -517,6 +630,38 @@ mod tests {
         assert_eq!(report.dropped, 2);
         assert_eq!(report.would_drop, 0);
         assert_eq!(report.kept, 3);
+        assert_eq!(report.errors, 0);
+    }
+
+    #[test]
+    fn apply_continues_and_records_per_schema_drop_errors_in_report() {
+        let mut store = FakeStore {
+            schemas: vec![
+                "idx_test_pg_201_1".into(),
+                "idx_test_pg_202_2".into(),
+                "idx_test_pg_203_3".into(),
+            ],
+            fail_on: Some("idx_test_pg_202_2".into()),
+            ..Default::default()
+        };
+        let report =
+            sweep_with_store(&mut store, Some("/sock".into()), true, |_| PidState::Dead).unwrap();
+
+        assert_eq!(
+            store.dropped,
+            vec!["idx_test_pg_201_1", "idx_test_pg_203_3"]
+        );
+        assert_eq!(report.dropped, 2);
+        assert_eq!(report.errors, 1);
+        let failed = report
+            .schemas
+            .iter()
+            .find(|e| e.schema == "idx_test_pg_202_2")
+            .unwrap();
+        assert_eq!(failed.action, SchemaAction::Error);
+        assert!(failed.reason.contains("permission denied"));
+        let txt = format_report(&report);
+        assert!(txt.contains("errors 1") && txt.contains("error      idx_test_pg_202_2"));
     }
 
     #[test]

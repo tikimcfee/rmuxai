@@ -2,10 +2,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::scan::{TestRecord, is_cfg_test_attr};
+use super::scan::{TestRecord, skip_quoted_string, try_skip_char_literal, try_skip_raw_string};
 use super::{
     ApiSurfaceDelta, ChangeKind, DepChange, DepEntry, DependencyDelta, ItemSetDelta, LockPackage,
-    LockPackageChange, MoveAnalysis, RenamedTest, SafetyLintDelta, TestDelta,
+    LockPackageChange, ModifiedTest, MoveAnalysis, RenamedTest, SafetyLintDelta, TestDelta,
 };
 
 pub(super) fn diff_tests(base: &[TestRecord], head: &[TestRecord]) -> TestDelta {
@@ -16,8 +16,9 @@ pub(super) fn diff_tests(base: &[TestRecord], head: &[TestRecord]) -> TestDelta 
 
     let mut matched_base = vec![false; base.len()];
     let mut matched_head = vec![false; head.len()];
+    let mut modified = Vec::new();
 
-    // Pass 1: exact normalized qualified-name match.
+    // Pass 1: exact normalized qualified-name match, checking body hash & attributes!
     for (bi, bt) in base.iter().enumerate() {
         if let Some(list) = head_by_qual.get_mut(bt.qualified.as_str())
             && let Some(pos) = list.iter().position(|&hi| !matched_head[hi])
@@ -25,6 +26,28 @@ pub(super) fn diff_tests(base: &[TestRecord], head: &[TestRecord]) -> TestDelta 
             let hi = list.remove(pos);
             matched_base[bi] = true;
             matched_head[hi] = true;
+            let ht = &head[hi];
+            let body_changed = bt.body_hash != ht.body_hash;
+            let attrs_added: Vec<String> = ht
+                .attrs
+                .iter()
+                .filter(|a| !bt.attrs.contains(a))
+                .cloned()
+                .collect();
+            let attrs_removed: Vec<String> = bt
+                .attrs
+                .iter()
+                .filter(|a| !ht.attrs.contains(a))
+                .cloned()
+                .collect();
+            if body_changed || !attrs_added.is_empty() || !attrs_removed.is_empty() {
+                modified.push(ModifiedTest {
+                    name: bt.qualified.clone(),
+                    body_changed,
+                    attrs_added,
+                    attrs_removed,
+                });
+            }
         }
     }
 
@@ -110,6 +133,7 @@ pub(super) fn diff_tests(base: &[TestRecord], head: &[TestRecord]) -> TestDelta 
     removed.sort();
     added.sort();
     renamed.sort_by(|a, b| a.from.cmp(&b.from).then_with(|| a.to.cmp(&b.to)));
+    modified.sort_by(|a, b| a.name.cmp(&b.name));
 
     TestDelta {
         base_count: base.len(),
@@ -118,6 +142,7 @@ pub(super) fn diff_tests(base: &[TestRecord], head: &[TestRecord]) -> TestDelta 
         added,
         removed,
         renamed,
+        modified,
     }
 }
 
@@ -168,14 +193,26 @@ pub(super) fn diff_dependencies(
         .collect();
 
     for manifest in manifests {
-        let base_deps = base_files
-            .get(manifest)
-            .map(|s| parse_cargo_toml_deps(s))
-            .unwrap_or_default();
-        let head_deps = head_files
-            .get(manifest)
-            .map(|s| parse_cargo_toml_deps(s))
-            .unwrap_or_default();
+        let base_deps = match base_files.get(manifest) {
+            Some(s) => match parse_cargo_toml_entries(s) {
+                Ok(m) => m,
+                Err(e) => {
+                    out.parse_errors.push(format!("base {manifest}: {e}"));
+                    BTreeMap::new()
+                }
+            },
+            None => BTreeMap::new(),
+        };
+        let head_deps = match head_files.get(manifest) {
+            Some(s) => match parse_cargo_toml_entries(s) {
+                Ok(m) => m,
+                Err(e) => {
+                    out.parse_errors.push(format!("head {manifest}: {e}"));
+                    BTreeMap::new()
+                }
+            },
+            None => BTreeMap::new(),
+        };
 
         let keys: BTreeSet<(&str, &str)> = base_deps
             .keys()
@@ -219,14 +256,26 @@ pub(super) fn diff_dependencies(
         .collect();
 
     for lock in locks {
-        let base_pkgs = base_files
-            .get(lock)
-            .map(|s| parse_cargo_lock_packages(s))
-            .unwrap_or_default();
-        let head_pkgs = head_files
-            .get(lock)
-            .map(|s| parse_cargo_lock_packages(s))
-            .unwrap_or_default();
+        let base_pkgs = match base_files.get(lock) {
+            Some(s) => match parse_cargo_lock_packages(s) {
+                Ok(v) => v,
+                Err(e) => {
+                    out.parse_errors.push(format!("base {lock}: {e}"));
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
+        let head_pkgs = match head_files.get(lock) {
+            Some(s) => match parse_cargo_lock_packages(s) {
+                Ok(v) => v,
+                Err(e) => {
+                    out.parse_errors.push(format!("head {lock}: {e}"));
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
 
         let base_set: BTreeSet<LockPackage> = base_pkgs.into_iter().collect();
         let head_set: BTreeSet<LockPackage> = head_pkgs.into_iter().collect();
@@ -252,6 +301,8 @@ pub(super) fn diff_dependencies(
                     after_version: h_list[0].version.clone(),
                     before_source: b_list[0].source.clone(),
                     after_source: h_list[0].source.clone(),
+                    before_checksum: b_list[0].checksum.clone(),
+                    after_checksum: h_list[0].checksum.clone(),
                 });
             } else {
                 out.cargo_lock_removed.extend(b_list);
@@ -266,33 +317,67 @@ pub(super) fn diff_dependencies(
     out.cargo_lock_added.sort();
     out.cargo_lock_removed.sort();
     out.cargo_lock_changed.sort();
+    out.parse_errors.sort();
     out
 }
 
-fn parse_cargo_toml_deps(src: &str) -> BTreeMap<(String, String), String> {
-    let mut out = BTreeMap::new();
-    let Ok(val) = toml::from_str::<toml::Value>(src) else {
-        return out;
-    };
-    let Some(root) = val.as_table() else {
-        return out;
-    };
-
-    let mut collect_table = |section: &str, tbl: &toml::map::Map<String, toml::Value>| {
+fn parse_cargo_toml_entries(src: &str) -> Result<BTreeMap<(String, String), String>, String> {
+    fn collect_table(
+        out: &mut BTreeMap<(String, String), String>,
+        section: &str,
+        tbl: &toml::map::Map<String, toml::Value>,
+    ) {
         for (name, spec) in tbl {
             out.insert((section.to_string(), name.clone()), canonical_toml(spec));
         }
-    };
+    }
 
-    for sec in ["dependencies", "dev-dependencies", "build-dependencies"] {
+    let val = toml::from_str::<toml::Value>(src).map_err(|e| e.to_string())?;
+    let Some(root) = val.as_table() else {
+        return Ok(BTreeMap::new());
+    };
+    let mut out = BTreeMap::new();
+
+    for sec in [
+        "dependencies",
+        "dev-dependencies",
+        "build-dependencies",
+        "features",
+        "lints",
+    ] {
         if let Some(tbl) = root.get(sec).and_then(toml::Value::as_table) {
-            collect_table(sec, tbl);
+            collect_table(&mut out, sec, tbl);
         }
     }
-    if let Some(ws) = root.get("workspace").and_then(toml::Value::as_table)
-        && let Some(tbl) = ws.get("dependencies").and_then(toml::Value::as_table)
-    {
-        collect_table("workspace.dependencies", tbl);
+    if let Some(ws) = root.get("workspace").and_then(toml::Value::as_table) {
+        if let Some(tbl) = ws.get("dependencies").and_then(toml::Value::as_table) {
+            collect_table(&mut out, "workspace.dependencies", tbl);
+        }
+        if let Some(tbl) = ws.get("lints").and_then(toml::Value::as_table) {
+            collect_table(&mut out, "workspace.lints", tbl);
+        }
+        for key in ["members", "exclude"] {
+            if let Some(v) = ws.get(key) {
+                out.insert(
+                    ("workspace".to_string(), key.to_string()),
+                    canonical_toml(v),
+                );
+            }
+        }
+    }
+    if let Some(pkg) = root.get("package").and_then(toml::Value::as_table) {
+        for key in ["autotests", "autobenches", "autobins", "autoexamples"] {
+            if let Some(v) = pkg.get(key) {
+                out.insert(("package".to_string(), key.to_string()), canonical_toml(v));
+            }
+        }
+    }
+    if let Some(patches) = root.get("patch").and_then(toml::Value::as_table) {
+        for (source, patch_val) in patches {
+            if let Some(tbl) = patch_val.as_table() {
+                collect_table(&mut out, &format!("patch.{source}"), tbl);
+            }
+        }
     }
     if let Some(targets) = root.get("target").and_then(toml::Value::as_table) {
         for (cfg, cfg_val) in targets {
@@ -301,12 +386,23 @@ fn parse_cargo_toml_deps(src: &str) -> BTreeMap<(String, String), String> {
             };
             for sec in ["dependencies", "dev-dependencies", "build-dependencies"] {
                 if let Some(tbl) = cfg_tbl.get(sec).and_then(toml::Value::as_table) {
-                    collect_table(&format!("target.{cfg}.{sec}"), tbl);
+                    collect_table(&mut out, &format!("target.{cfg}.{sec}"), tbl);
                 }
             }
         }
     }
-    out
+    if let Some(tests) = root.get("test").and_then(toml::Value::as_array) {
+        for (idx, t) in tests.iter().enumerate() {
+            let name = t
+                .as_table()
+                .and_then(|tb| tb.get("name"))
+                .and_then(toml::Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("#{idx}"));
+            out.insert(("test".to_string(), name), canonical_toml(t));
+        }
+    }
+    Ok(out)
 }
 
 fn canonical_toml(v: &toml::Value) -> String {
@@ -332,14 +428,13 @@ fn canonical_toml(v: &toml::Value) -> String {
     }
 }
 
-fn parse_cargo_lock_packages(src: &str) -> Vec<LockPackage> {
-    let Ok(val) = toml::from_str::<toml::Value>(src) else {
-        return Vec::new();
-    };
+fn parse_cargo_lock_packages(src: &str) -> Result<Vec<LockPackage>, String> {
+    let val = toml::from_str::<toml::Value>(src).map_err(|e| e.to_string())?;
     let Some(pkgs) = val.get("package").and_then(toml::Value::as_array) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    pkgs.iter()
+    Ok(pkgs
+        .iter()
         .filter_map(|p| {
             let tbl = p.as_table()?;
             let name = tbl.get("name")?.as_str()?.to_string();
@@ -348,27 +443,106 @@ fn parse_cargo_lock_packages(src: &str) -> Vec<LockPackage> {
                 .get("source")
                 .and_then(toml::Value::as_str)
                 .map(ToString::to_string);
+            let checksum = tbl
+                .get("checksum")
+                .and_then(toml::Value::as_str)
+                .map(ToString::to_string);
             Some(LockPackage {
                 name,
                 version,
                 source,
+                checksum,
             })
         })
-        .collect()
+        .collect())
+}
+
+/// Strips `//` line comments and nested `/* ... */` block comments accurately while preserving
+/// string/raw-string/char literals and code lines (including lines starting with `*`, such as
+/// `*x += 1;`).
+fn strip_rust_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let n = bytes.len();
+    let mut out = String::with_capacity(n);
+    let mut i = 0;
+
+    while i < n {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < n && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < n && depth > 0 {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                    i += 1;
+                } else if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if let Some(next_i) = try_skip_raw_string(bytes, i) {
+            out.push_str(&src[i..next_i]);
+            i = next_i;
+            continue;
+        }
+        if (b == b'b' || b == b'c') && i + 1 < n && bytes[i + 1] == b'"' {
+            let next_i = skip_quoted_string(bytes, i + 1);
+            out.push_str(&src[i..next_i]);
+            i = next_i;
+            continue;
+        }
+        if b == b'"' {
+            let next_i = skip_quoted_string(bytes, i);
+            out.push_str(&src[i..next_i]);
+            i = next_i;
+            continue;
+        }
+        if b == b'b'
+            && i + 1 < n
+            && bytes[i + 1] == b'\''
+            && let Some(next_i) = try_skip_char_literal(bytes, i + 1)
+        {
+            out.push_str(&src[i..next_i]);
+            i = next_i;
+            continue;
+        }
+        if b == b'\''
+            && let Some(next_i) = try_skip_char_literal(bytes, i)
+        {
+            out.push_str(&src[i..next_i]);
+            i = next_i;
+            continue;
+        }
+        let ch_len = src[i..].chars().next().map_or(1, char::len_utf8);
+        out.push_str(&src[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
 }
 
 fn semantic_code_lines(src: &str) -> BTreeMap<String, usize> {
+    let stripped = strip_rust_comments(src);
     let mut lines = BTreeMap::new();
-    for raw in src.lines() {
+    for raw in stripped.lines() {
         let trimmed = raw.trim();
         if trimmed.is_empty()
             || trimmed == "{"
             || trimmed == "}"
             || trimmed == "#[cfg(test)]"
-            || trimmed.starts_with("//")
-            || trimmed.starts_with("/*")
-            || trimmed.starts_with('*')
-            || trimmed == "*/"
             || trimmed.starts_with("use ")
             || trimmed.starts_with("pub use ")
             || trimmed.starts_with("pub(crate) use ")
@@ -395,6 +569,7 @@ pub(super) fn classify_move_vs_rewrite(
     safety: &SafetyLintDelta,
     deps: &DependencyDelta,
     api: &ApiSurfaceDelta,
+    test_mod_decls: &ItemSetDelta,
 ) -> MoveAnalysis {
     if base_rs.is_empty() && head_rs.is_empty() {
         return MoveAnalysis {
@@ -449,58 +624,98 @@ pub(super) fn classify_move_vs_rewrite(
     let move_ratio_pct = matched_moved_lines
         .saturating_mul(100)
         .checked_div(denom)
-        .map_or(100, |pct| pct.min(100)) as u8;
+        .map_or(0, |pct| pct.min(100)) as u8;
 
-    let zero_test_drift = tests.delta == 0 && tests.added.is_empty() && tests.removed.is_empty();
+    let zero_test_drift = tests.delta == 0
+        && tests.added.is_empty()
+        && tests.removed.is_empty()
+        && tests.modified.is_empty()
+        && test_mod_decls.removed.is_empty();
     let zero_safety_drift = safety.unsafe_usages.delta == 0
         && safety.safety_comments.delta == 0
         && safety.allow_attrs.delta == 0
+        && safety.added_allows.is_empty()
+        && safety.removed_allows.is_empty()
         && safety.expect_attrs.delta == 0
         && safety.test_sleeps.delta == 0;
     let zero_dep_drift = deps.is_empty();
-    let non_test_cfg_changed = api
-        .cfg_attrs
-        .added
-        .iter()
-        .chain(api.cfg_attrs.removed.iter())
-        .any(|c| !is_cfg_test_attr(c));
-    let zero_attr_drift = api.serde_attrs.is_neutral() && !non_test_cfg_changed;
+    let zero_pub_drift = api.pub_items.is_neutral();
+    let zero_attr_drift = api.serde_attrs.is_neutral() && api.cfg_attrs.is_neutral();
+
+    let mut drift_reasons = Vec::new();
+    if !test_mod_decls.removed.is_empty() {
+        drift_reasons.push(format!(
+            "removed #[cfg(test)] mod declaration(s): {}",
+            test_mod_decls.removed.join(", ")
+        ));
+    }
+    if tests.delta != 0 || !tests.added.is_empty() || !tests.removed.is_empty() {
+        drift_reasons.push(format!("test delta {:+}", tests.delta));
+    }
+    if !tests.modified.is_empty() {
+        drift_reasons.push(format!(
+            "{} existing test(s) changed body or attributes",
+            tests.modified.len()
+        ));
+    }
+    if !zero_safety_drift {
+        drift_reasons.push("safety/lint markers changed".to_string());
+    }
+    if !zero_dep_drift {
+        drift_reasons.push("Cargo manifests/lockfile changed".to_string());
+    }
+    if !zero_pub_drift {
+        drift_reasons.push(format!(
+            "public API surface changed (+{}/-{})",
+            api.pub_items.added.len(),
+            api.pub_items.removed.len()
+        ));
+    }
+    if !zero_attr_drift {
+        drift_reasons.push("#[serde] or #[cfg] attributes changed".to_string());
+    }
 
     let mut reasons = Vec::new();
-    let kind = if denom == 0 {
-        reasons.push("only comments, imports, or module declarations changed".to_string());
-        if zero_test_drift && zero_safety_drift && zero_dep_drift && zero_attr_drift {
-            ChangeKind::PureMove
+    let kind = if !test_mod_decls.removed.is_empty() {
+        reasons.extend(drift_reasons);
+        ChangeKind::Rewrite
+    } else if denom == 0 {
+        if drift_reasons.is_empty() {
+            if base_rs == head_rs {
+                reasons.push("changed files have identical Rust content".to_string());
+                ChangeKind::NoRustChanges
+            } else {
+                reasons.push(
+                    "only comments, imports, or module declarations changed (no moved code lines)"
+                        .to_string(),
+                );
+                ChangeKind::MostlyMove
+            }
         } else {
-            ChangeKind::MostlyMove
+            reasons.extend(drift_reasons);
+            ChangeKind::Rewrite
         }
     } else if move_ratio_pct >= 95
+        && removed_code_lines > 0
+        && added_code_lines > 0
         && zero_test_drift
         && zero_safety_drift
         && zero_dep_drift
+        && zero_pub_drift
         && zero_attr_drift
     {
         reasons.push(format!(
             "{move_ratio_pct}% of changed Rust lines matched identically across files"
         ));
-        reasons.push("zero test, safety/lint, dependency, #[serde], or #[cfg] drift".to_string());
+        reasons.push(
+            "zero test, safety/lint, dependency, pub API, #[serde], or #[cfg] drift".to_string(),
+        );
         ChangeKind::PureMove
     } else if move_ratio_pct >= 75 && removed_code_lines > 0 && added_code_lines > 0 {
         reasons.push(format!(
             "{move_ratio_pct}% of changed Rust lines matched across files"
         ));
-        if !zero_test_drift {
-            reasons.push(format!("test delta {:+}", tests.delta));
-        }
-        if !zero_safety_drift {
-            reasons.push("safety/lint marker count changed".to_string());
-        }
-        if !zero_dep_drift {
-            reasons.push("Cargo dependency manifests changed".to_string());
-        }
-        if !zero_attr_drift {
-            reasons.push("#[serde] or non-test #[cfg] attributes changed".to_string());
-        }
+        reasons.extend(drift_reasons);
         ChangeKind::MostlyMove
     } else {
         if removed_code_lines == 0 && added_code_lines > 0 {
@@ -512,6 +727,7 @@ pub(super) fn classify_move_vs_rewrite(
                 "only {move_ratio_pct}% of changed Rust lines matched as moved ({matched_moved_lines}/{denom})"
             ));
         }
+        reasons.extend(drift_reasons);
         ChangeKind::Rewrite
     };
 

@@ -67,6 +67,17 @@ pub struct RenamedTest {
     pub same_body: bool,
 }
 
+/// A test whose name stayed the same while its body or attributes changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModifiedTest {
+    pub name: String,
+    pub body_changed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attrs_added: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attrs_removed: Vec<String>,
+}
+
 /// Delta of `#[test]` functions across changed Rust files.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestDelta {
@@ -79,6 +90,8 @@ pub struct TestDelta {
     pub removed: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub renamed: Vec<RenamedTest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modified: Vec<ModifiedTest>,
 }
 
 /// Delta of safety, lint suppression, and test-sleep markers across changed Rust files.
@@ -121,9 +134,11 @@ pub struct LockPackage {
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checksum: Option<String>,
 }
 
-/// A version or source change for a package in `Cargo.lock`.
+/// A version, source, or checksum change for a package in `Cargo.lock`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct LockPackageChange {
     pub name: String,
@@ -133,9 +148,13 @@ pub struct LockPackageChange {
     pub before_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_checksum: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_checksum: Option<String>,
 }
 
-/// Delta of `Cargo.toml` and `Cargo.lock` dependencies between `base` and `head`.
+/// Delta of `Cargo.toml` and `Cargo.lock` dependencies/metadata between `base` and `head`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DependencyDelta {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -150,6 +169,8 @@ pub struct DependencyDelta {
     pub cargo_lock_removed: Vec<LockPackage>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cargo_lock_changed: Vec<LockPackageChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parse_errors: Vec<String>,
 }
 
 impl DependencyDelta {
@@ -160,6 +181,7 @@ impl DependencyDelta {
             && self.cargo_lock_added.is_empty()
             && self.cargo_lock_removed.is_empty()
             && self.cargo_lock_changed.is_empty()
+            && self.parse_errors.is_empty()
     }
 }
 
@@ -421,6 +443,9 @@ pub fn analyze_parity(input: &ParityInput) -> ParityReport {
         cfg_attrs: diff::diff_multiset(&base_metrics.cfg_attrs, &head_metrics.cfg_attrs),
     };
 
+    let test_mod_decls =
+        diff::diff_multiset(&base_metrics.test_mod_decls, &head_metrics.test_mod_decls);
+
     let move_analysis = diff::classify_move_vs_rewrite(
         &base_rs,
         &head_rs,
@@ -428,6 +453,7 @@ pub fn analyze_parity(input: &ParityInput) -> ParityReport {
         &safety_and_lint,
         &dependencies,
         &api_surface,
+        &test_mod_decls,
     );
 
     ParityReport {
@@ -482,13 +508,14 @@ pub fn format_parity_text(r: &ParityReport) -> String {
     );
     let _ = writeln!(
         out,
-        "Tests: {} -> {} ({:+}) [added {}, removed {}, renamed/moved {}]",
+        "Tests: {} -> {} ({:+}) [added {}, removed {}, renamed/moved {}, modified {}]",
         r.tests.base_count,
         r.tests.head_count,
         r.tests.delta,
         r.tests.added.len(),
         r.tests.removed.len(),
         r.tests.renamed.len(),
+        r.tests.modified.len(),
     );
     for t in &r.tests.added {
         let _ = writeln!(out, "  + test {t}");
@@ -503,6 +530,19 @@ pub fn format_parity_text(r: &ParityReport) -> String {
             "edited body"
         };
         let _ = writeln!(out, "  ~ test {} -> {} ({tag})", rn.from, rn.to);
+    }
+    for m in &r.tests.modified {
+        let mut parts = Vec::new();
+        if m.body_changed {
+            parts.push("body changed".to_string());
+        }
+        if !m.attrs_added.is_empty() {
+            parts.push(format!("+attr {}", m.attrs_added.join(",")));
+        }
+        if !m.attrs_removed.is_empty() {
+            parts.push(format!("-attr {}", m.attrs_removed.join(",")));
+        }
+        let _ = writeln!(out, "  ! test {} ({})", m.name, parts.join("; "));
     }
     let sl = &r.safety_and_lint;
     let _ = writeln!(
@@ -927,5 +967,189 @@ version = "2.0.0"
         let json = serde_json::to_string(&report).unwrap();
         let back: ParityReport = serde_json::from_str(&json).unwrap();
         assert_eq!(report, back);
+    }
+
+    #[test]
+    fn deref_line_starting_with_star_is_not_dropped_as_comment() {
+        let base = "pub fn bump(x: &mut i32) {\n    *x += 1;\n}\n";
+        let head = "pub fn bump(x: &mut i32) {\n    *x += 2;\n    *x = 99;\n}\n";
+        let report = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([("src/lib.rs".into(), base.into())]),
+            head_files: BTreeMap::from([("src/lib.rs".into(), head.into())]),
+            ..Default::default()
+        });
+        assert_eq!(report.move_analysis.kind, ChangeKind::Rewrite);
+        assert!(report.move_analysis.removed_code_lines >= 1);
+        assert!(report.move_analysis.added_code_lines >= 2);
+    }
+
+    #[test]
+    fn removing_cfg_test_mod_decl_or_adding_pub_or_swapping_allow_never_reports_pure_move() {
+        // 1. Removing `#[cfg(test)] mod tests;` orphans a test file -> never PureMove.
+        let report_orphan = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([(
+                "src/lib.rs".into(),
+                "#[cfg(test)]\nmod tests;\n".into(),
+            )]),
+            head_files: BTreeMap::from([("src/lib.rs".into(), String::new())]),
+            ..Default::default()
+        });
+        assert_ne!(report_orphan.move_analysis.kind, ChangeKind::PureMove);
+
+        // 2. Large move + new `pub fn` + swapped `#[allow]` -> never PureMove.
+        let body = (0..120)
+            .map(|i| format!("    let v_{i} = {i};"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let base = format!("#[allow(dead_code)]\npub fn f() {{\n{body}\n}}\n");
+        let head = format!(
+            "#[allow(unused_variables)]\npub fn f() {{\n{body}\n}}\npub fn brand_new() {{}}\n"
+        );
+        let report_mixed = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([("src/a.rs".into(), base)]),
+            head_files: BTreeMap::from([("src/b.rs".into(), head)]),
+            ..Default::default()
+        });
+        assert_ne!(report_mixed.move_analysis.kind, ChangeKind::PureMove);
+        assert_eq!(report_mixed.api_surface.pub_items.delta, 1);
+        assert_eq!(
+            report_mixed.safety_and_lint.added_allows,
+            vec!["allow(unused_variables)"]
+        );
+        assert_eq!(
+            report_mixed.safety_and_lint.removed_allows,
+            vec!["allow(dead_code)"]
+        );
+    }
+
+    #[test]
+    fn catches_gutted_test_body_added_ignore_and_unrelated_literal_collision() {
+        let base = r#"
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn stays_same_name() {
+        assert_eq!(1 + 2, 3);
+    }
+    #[test]
+    fn removed_one() {
+        assert_eq!(10, 10);
+    }
+}
+"#;
+        let head = r#"
+#[cfg(test)]
+mod tests {
+    #[test]
+    #[ignore]
+    fn stays_same_name() {}
+    #[test]
+    fn unrelated_new() {
+        assert_eq!(99, 99);
+    }
+}
+"#;
+        let report = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([("src/lib.rs".into(), base.into())]),
+            head_files: BTreeMap::from([("src/lib.rs".into(), head.into())]),
+            ..Default::default()
+        });
+        assert_eq!(report.tests.modified.len(), 1);
+        assert!(report.tests.modified[0].body_changed);
+        assert_eq!(report.tests.modified[0].attrs_added, vec!["ignore"]);
+        // Distinct literals must NOT pair `removed_one` with `unrelated_new` as a same-body rename!
+        assert!(report.tests.renamed.is_empty());
+        assert_eq!(report.tests.removed, vec!["src::tests::removed_one"]);
+        assert_eq!(report.tests.added, vec!["src::tests::unrelated_new"]);
+        assert_ne!(report.move_analysis.kind, ChangeKind::PureMove);
+    }
+
+    #[test]
+    fn catches_external_test_mod_sleeps_cfg_attr_allows_and_cargo_metadata_and_parse_errors() {
+        let head_lib = "#[cfg(test)]\nmod extra_helpers;\n#[cfg_attr(unix, allow(dead_code))]\n#[cfg_attr(unix, expect(clippy::all))]\n#[cfg_attr(all(), unsafe(no_mangle))]\npub fn g() {}\n";
+        let head_helper = "use std::thread::sleep;\n#[bench]\nfn b1() { sleep(std::time::Duration::from_millis(1)); tokio::time::sleep(d); libc::usleep(1); async_io::Timer::after(d); }\n";
+        let base_toml = "[package]\nname = \"x\"\nautotests = true\n[features]\na = []\n";
+        let head_toml = "[package]\nname = \"x\"\nautotests = false\n[features]\na = [\"b\"]\n[patch.crates-io]\nfoo = { path = \"../foo\" }\n";
+        let bad_toml = "[broken = ";
+        let base_lock = "[[package]]\nname = \"p\"\nversion = \"1.0.0\"\nchecksum = \"aaa\"\n";
+        let head_lock = "[[package]]\nname = \"p\"\nversion = \"1.0.0\"\nchecksum = \"bbb\"\n";
+
+        let report = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([
+                ("Cargo.toml".into(), base_toml.into()),
+                ("Cargo.lock".into(), base_lock.into()),
+            ]),
+            head_files: BTreeMap::from([
+                ("src/lib.rs".into(), head_lib.into()),
+                ("src/extra_helpers.rs".into(), head_helper.into()),
+                ("Cargo.toml".into(), head_toml.into()),
+                ("crates/bad/Cargo.toml".into(), bad_toml.into()),
+                ("Cargo.lock".into(), head_lock.into()),
+            ]),
+            ..Default::default()
+        });
+        assert_eq!(report.tests.head_count, 1);
+        assert_eq!(report.safety_and_lint.test_sleeps.head, 4);
+        assert_eq!(report.safety_and_lint.allow_attrs.head, 1);
+        assert_eq!(report.safety_and_lint.expect_attrs.head, 1);
+        assert_eq!(report.safety_and_lint.unsafe_usages.head, 1);
+        assert!(!report.dependencies.cargo_toml_changed.is_empty());
+        assert!(!report.dependencies.cargo_toml_added.is_empty());
+        assert_eq!(report.dependencies.cargo_lock_changed.len(), 1);
+        assert_eq!(
+            report.dependencies.cargo_lock_changed[0]
+                .after_checksum
+                .as_deref(),
+            Some("bbb")
+        );
+        assert_eq!(report.dependencies.parse_errors.len(), 1);
+    }
+
+    #[test]
+    fn parity_handles_three_dot_merge_base_and_numstat_directions() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "tester")
+                .env("GIT_AUTHOR_EMAIL", "noreply@example.invalid")
+                .env("GIT_COMMITTER_NAME", "tester")
+                .env("GIT_COMMITTER_EMAIL", "noreply@example.invalid")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {:?}", out);
+        };
+        run(&["init", "-b", "main"]);
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn base() {}\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "base"]);
+
+        run(&["checkout", "-b", "feat"]);
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn base() {}\npub fn feat() {}\npub fn feat2() {}\n",
+        )
+        .unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "feat"]);
+
+        run(&["checkout", "main"]);
+        std::fs::write(dir.path().join("src/main_only.rs"), "pub fn m() {}\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "main diverge"]);
+
+        // Three-dot `main...feat` compares merge-base..feat (excludes `main_only.rs`!).
+        let three = parity(dir.path(), "main...feat").unwrap();
+        assert!(
+            three
+                .files_changed
+                .iter()
+                .all(|f| f.path != "src/main_only.rs")
+        );
+        assert_eq!(three.files_changed[0].added_lines, 2);
+        assert_eq!(three.files_changed[0].removed_lines, 0);
     }
 }

@@ -25,9 +25,9 @@ pub use ops::{
 };
 pub use parity::{
     ApiSurfaceDelta, ChangeKind, ChangedFile, CountDelta, DepChange, DepEntry, DependencyDelta,
-    ItemSetDelta, LockPackage, LockPackageChange, MoveAnalysis, ParityInput, ParityReport,
-    RenamedTest, SafetyLintDelta, TestDelta, analyze_parity, format_parity_text, parity,
-    parse_rev_range,
+    ItemSetDelta, LockPackage, LockPackageChange, ModifiedTest, MoveAnalysis, ParityInput,
+    ParityReport, RenamedTest, SafetyLintDelta, TestDelta, analyze_parity, format_parity_text,
+    parity, parse_rev_range,
 };
 pub use sprawl::{
     DEFAULT_THRESHOLD_LOC, DEFAULT_TOP, FileLocBreakdown, SprawlFile, SprawlOptions, SprawlReport,
