@@ -14,18 +14,19 @@ use super::root::Ctx;
 
 pub const DOC: Doc = Doc {
     use_line: "code",
-    short: "Deterministic Rust code intelligence: inspect, outline, slice, refs, diag, mcp",
+    short: "Deterministic Rust code intelligence: inspect, outline, slice, refs, diag, parity, sprawl, mcp",
     long: r#"Code gives coding agents compiler-accurate and AST-accurate views of Rust
 workspaces without dumping whole files or relying on regex guesses.
 
 It connects to a shared warm rust-analyzer via lspmux when running (falling
 back to direct rust-analyzer otherwise), uses ast-grep for instant syntax
 outlines, cargo check --message-format=json (or LSP) for deduplicated
-compiler diagnostics, and git log -L for symbol-scoped commit history.
+compiler diagnostics, git log -L for symbol-scoped commit history, git-range
+parity checks (`parity`), and production-vs-test LOC sprawl analysis (`sprawl`).
 
 Every command prints compact, token-budgeted text with stable context handles
 (sym://, outline://, slice://, diag://) and supports --json for tools and
-the Context Compiler. `agent code mcp` exposes the same five lenses over
+the Context Compiler. `agent code mcp` exposes the five core lenses over
 stdio as an MCP server reusing one warm LSP session."#,
     example: r#"  agent code inspect Fingerprint::key
   agent code inspect crates/agent-index/src/summarize.rs:1345
@@ -33,6 +34,8 @@ stdio as an MCP server reusing one warm LSP session."#,
   agent code slice crates/agent-index/src/pg/rerank.rs:texts
   agent code refs apply_rerank
   agent code diag -p agent-code
+  agent code parity origin/main..HEAD
+  agent code sprawl --top 20
   agent code mcp"#,
     args: ArgRule::Any,
     skip_setup: true,
@@ -48,6 +51,8 @@ pub fn def() -> Def {
             slice_def(),
             refs_def(),
             diag_def(),
+            parity_def(),
+            sprawl_def(),
             mcp_def(),
         ],
     )
@@ -380,6 +385,134 @@ fn run_diag(ctx: &Ctx, args: &DiagArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+// `agent code parity`
+
+const PARITY_DOC: Doc = Doc {
+    use_line: "parity <base>..<head>",
+    short: "Compare Rust test, safety, Cargo dependency, API/serde/cfg, and pure-move parity across a git range",
+    long: r#"Parity compares `<base>..<head>` (or `<base>...<head>`) across changed Rust
+files, `Cargo.toml`, and `Cargo.lock` without modifying the working tree.
+
+It produces a deterministic report covering:
+  - `#[test]` count plus added, removed, and renamed/moved test names
+  - `unsafe`, `SAFETY:`, `#[allow]`, `#[expect]`, and test sleep deltas
+  - `Cargo.toml` and `Cargo.lock` dependency additions, removals, and changes
+  - `pub` item, `#[serde]`, and `#[cfg]` surface deltas
+  - Pure-move vs. rewrite classification"#,
+    example: r#"  agent code parity origin/main..HEAD
+  agent code parity origin/main..HEAD --repo /path/to/repo --json"#,
+    args: ArgRule::Exact(1),
+    skip_setup: true,
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+struct ParityArgs {
+    #[arg(
+        long = "repo",
+        alias = "root",
+        value_name = "string",
+        default_value = "",
+        help = "Repository directory (default: auto-detected workspace or git root)"
+    )]
+    repo: String,
+    #[arg(long = "json", help = "Print parity report as JSON")]
+    json: bool,
+    #[arg(hide = true)]
+    args: Vec<String>,
+}
+
+fn parity_def() -> Def {
+    leaf!(PARITY_DOC, ParityArgs, run_parity)
+}
+
+fn resolve_repo_dir(raw: &str) -> anyhow::Result<PathBuf> {
+    if !raw.trim().is_empty() {
+        return Ok(PathBuf::from(raw.trim()));
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    agent_code::workspace::find_root(&cwd)
+}
+
+fn run_parity(ctx: &Ctx, args: &ParityArgs) -> anyhow::Result<()> {
+    let repo = resolve_repo_dir(&args.repo)?;
+    let report = agent_code::parity(&repo, &args.args[0])?;
+    if args.json {
+        ctx.print_json(&report)
+    } else {
+        ctx.write_out(&agent_code::format_parity_text(&report))
+    }
+}
+
+// `agent code sprawl`
+
+const SPRAWL_DOC: Doc = Doc {
+    use_line: "sprawl",
+    short: "Rank Rust files by production LOC, separating #[cfg(test)] and test-only modules",
+    long: r#"Sprawl scans Rust files in a workspace and separates production lines from
+`#[cfg(test)]` blocks, `#[test]` functions, `tests/` integration targets, and
+external `#[cfg(test)] mod <name>;` modules so genuinely large production files
+surface accurately without conflating test code.
+
+When `--threshold` is explicitly supplied, output is filtered to production
+files at or above that production-LOC threshold."#,
+    example: r#"  agent code sprawl
+  agent code sprawl --top 15 --threshold 800
+  agent code sprawl --repo /path/to/repo --json"#,
+    args: ArgRule::None,
+    skip_setup: true,
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+struct SprawlArgs {
+    #[arg(
+        long = "repo",
+        alias = "root",
+        value_name = "string",
+        default_value = "",
+        help = "Repository directory (default: auto-detected workspace or git root)"
+    )]
+    repo: String,
+    #[arg(
+        long = "top",
+        value_name = "int",
+        default_value_t = agent_code::DEFAULT_TOP,
+        help = "Maximum files to display (0 for unlimited)"
+    )]
+    top: usize,
+    #[arg(
+        long = "threshold",
+        value_name = "int",
+        default_value_t = agent_code::DEFAULT_THRESHOLD_LOC,
+        help = "Production LOC threshold (when explicitly passed, filters to files >= threshold)"
+    )]
+    threshold: usize,
+    #[arg(long = "json", help = "Print sprawl report as JSON")]
+    json: bool,
+    #[arg(hide = true)]
+    args: Vec<String>,
+}
+
+fn sprawl_def() -> Def {
+    leaf!(SPRAWL_DOC, SprawlArgs, run_sprawl)
+}
+
+fn run_sprawl(ctx: &Ctx, args: &SprawlArgs) -> anyhow::Result<()> {
+    let repo = resolve_repo_dir(&args.repo)?;
+    let opts = agent_code::SprawlOptions {
+        top: args.top,
+        threshold: args.threshold,
+        filter_min_prod: ctx.changed("threshold").then_some(args.threshold),
+    };
+    let report = agent_code::sprawl(&repo, &opts)?;
+    if args.json {
+        ctx.print_json(&report)
+    } else {
+        ctx.write_out(&agent_code::format_sprawl_text(&report))
+    }
+}
+
 // `agent code mcp`
 
 const MCP_DOC: Doc = Doc {
@@ -460,5 +593,72 @@ mod tests {
         let printed = out.contents();
         let parsed: serde_json::Value = serde_json::from_str(&printed).expect("valid JSON stdout");
         assert!(parsed["errors"].as_u64().unwrap_or(0) >= 1, "{printed}");
+    }
+
+    #[test]
+    fn sprawl_cli_emits_typed_json_separating_prod_and_test_loc() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn f() -> i32 { 1 }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { assert_eq!(super::f(), 1); }\n}\n",
+        )
+        .unwrap();
+
+        let (ctx, out, _err) = Ctx::for_test();
+        let args = SprawlArgs {
+            repo: dir.path().display().to_string(),
+            top: 10,
+            threshold: 100,
+            json: true,
+            args: Vec::new(),
+        };
+        run_sprawl(&ctx, &args).unwrap();
+        let report: agent_code::SprawlReport =
+            serde_json::from_str(&out.contents()).expect("valid SprawlReport JSON");
+        assert_eq!(report.total_files, 1);
+        assert_eq!(report.files[0].prod_lines, 1);
+        assert_eq!(report.files[0].test_lines, 5);
+    }
+
+    #[test]
+    fn parity_cli_emits_typed_json_for_git_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "tester")
+                .env("GIT_AUTHOR_EMAIL", "noreply@example.invalid")
+                .env("GIT_COMMITTER_NAME", "tester")
+                .env("GIT_COMMITTER_EMAIL", "noreply@example.invalid")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{:?}", out);
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+        std::fs::write(
+            dir.path().join("src/lib.rs"),
+            "pub fn a() {}\npub fn b() {}\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "add b"]);
+
+        let (ctx, out, _err) = Ctx::for_test();
+        let args = ParityArgs {
+            repo: dir.path().display().to_string(),
+            json: true,
+            args: vec!["HEAD~1..HEAD".to_string()],
+        };
+        run_parity(&ctx, &args).unwrap();
+        let report: agent_code::ParityReport =
+            serde_json::from_str(&out.contents()).expect("valid ParityReport JSON");
+        assert_eq!(report.api_surface.pub_items.delta, 1);
     }
 }

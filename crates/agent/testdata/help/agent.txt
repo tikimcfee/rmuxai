@@ -30,6 +30,7 @@ Agents:
 
 Talk and observe:
   fleet       Show the agents of this host and every linked peer, and what needs a look
+  ground      Fast read-only grounding snapshot across repos, Cargo pins, fleet, tasks, handoff, and disk
   status      Show whether an agent is idle, processing, waiting, ...
   send        Send a message to an agent: typed in now, or held while it's busy
   wait        Block until agents reach a status (exit 2 on timeout)
@@ -40,7 +41,7 @@ Tools and state:
   state       Read and write agents' key-value state
   stage       Open a terminal and type a command there (Enter with --run)
   index       Find things across the dev tree: search, show and map its projects
-  code        Deterministic Rust code intelligence: inspect, outline, slice, refs, diag, mcp
+  code        Deterministic Rust code intelligence: inspect, outline, slice, refs, diag, parity, sprawl, mcp
   friction    File what got in your way using agent, and read what others filed
   task        Track fleet work items, verified revision refs, and cleanup artifacts
   dream       Review finished work: consolidate memory and triage friction

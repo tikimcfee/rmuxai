@@ -7,6 +7,7 @@ mod land_check;
 mod land_exec;
 mod land_match;
 mod mutate;
+mod preflight;
 mod query;
 mod update;
 
@@ -39,6 +40,10 @@ pub use mutate::{
     BLOCK, BlockArgs, CLAIM, CREATE, ClaimArgs, CreateArgs, DONE, DoneArgs, NOTE, NoteArgs,
     REVIEW, ReviewArgs, block_def, claim_def, create_def, done_def, note_def, review_def,
     run_block, run_claim, run_create, run_done, run_note, run_review,
+};
+pub use preflight::{
+    CheckStatus, PREFLIGHT, PUSH_SCAN_REMINDER, PreflightArgs, PreflightCheck, PreflightMode,
+    PreflightReport, preflight_def, run_preflight,
 };
 pub use query::{
     ARTIFACTS, ArtifactsArgs, EXPORT, ExportArgs, IMPORT, ImportArgs, LIST, ListArgs, RECONCILE,
@@ -98,6 +103,7 @@ pub fn def() -> Def {
             update_def(),
             review_def(),
             check_def(),
+            preflight_def(),
             land_check_def(),
             install_check_def(),
             reconcile_def(),

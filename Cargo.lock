@@ -183,6 +183,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "toml 1.2.2+spec-1.1.0",
 ]
 
 [[package]]
@@ -244,6 +245,7 @@ dependencies = [
  "agent-transcript",
  "agent-wire",
  "anyhow",
+ "disk-sweep",
  "jiff 1.0.3",
  "libc",
  "rusqlite",
@@ -251,6 +253,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "toml 1.2.2+spec-1.1.0",
 ]
 
 [[package]]
@@ -4899,6 +4902,9 @@ version = "0.2.0"
 dependencies = [
  "clap",
  "memchr",
+ "postgres",
+ "rustix",
+ "serde",
  "serde_json",
  "tempfile",
 ]

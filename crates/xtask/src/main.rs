@@ -8,6 +8,7 @@ mod install;
 mod release;
 mod run;
 mod signing;
+mod sweep_schemas;
 mod wt;
 
 use clap::{Parser, Subcommand};
@@ -42,6 +43,8 @@ enum Cmd {
     /// Create or remove a worktree with its own seeded cargo target directory.
     #[command(subcommand)]
     Wt(wt::WtCmd),
+    /// Sweep orphaned Postgres `idx_test_*` test schemas whose owner PID has exited.
+    SweepTestSchemas(sweep_schemas::SweepSchemasArgs),
 }
 
 fn main() -> ExitCode {
@@ -53,6 +56,7 @@ fn main() -> ExitCode {
         Cmd::Install(args) => install::install(&args),
         Cmd::SigningSession { identity } => signing::probe_session(identity.as_deref()),
         Cmd::Wt(cmd) => wt::run(cmd),
+        Cmd::SweepTestSchemas(args) => sweep_schemas::run(&args),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,

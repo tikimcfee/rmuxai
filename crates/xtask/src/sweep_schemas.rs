@@ -1,0 +1,526 @@
+//! Pure-Rust sweeper for orphaned Postgres `idx_test_*` test schemas
+//! (`xtask sweep-test-schemas`).
+//!
+//! Replaces the shell `psql | tr | grep | kill -0` pipeline with strict identifier
+//! validation, pure PID extraction and classification, dry-run default, typed
+//! `Serialize + Deserialize` output, and zero `unsafe`.
+
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use clap::Args;
+use postgres::{Client, NoTls};
+use serde::{Deserialize, Serialize};
+
+/// Default Postgres database name for the local dev index cluster.
+const DEFAULT_DB_NAME: &str = "devindex";
+
+/// Default relative socket directory under `$HOME`.
+const DEFAULT_SOCKET_REL: &str = ".local/share/pg-index/socket";
+
+/// Prefix shared by all throwaway index test schemas.
+pub const TEST_SCHEMA_PREFIX: &str = "idx_test_";
+
+/// Command-line flags for `xtask sweep-test-schemas`.
+#[derive(Args, Debug, Clone)]
+pub struct SweepSchemasArgs {
+    /// Directory containing the Postgres Unix socket (default: `AGENT_INDEX_PG` or
+    /// `$HOME/.local/share/pg-index/socket`).
+    #[arg(long, value_name = "DIR")]
+    pub socket_dir: Option<PathBuf>,
+    /// Actually drop orphaned schemas (default is dry-run).
+    #[arg(long)]
+    pub apply: bool,
+    /// Emit structured JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Liveness state of a candidate owner PID on this host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PidState {
+    Alive,
+    Dead,
+    Unknown,
+}
+
+/// Decision recorded for one `idx_test_*` schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SchemaAction {
+    /// Dry-run: orphaned schema would be dropped when `--apply` is passed.
+    WouldDrop,
+    /// Applied: orphaned schema was dropped.
+    Dropped,
+    /// Kept: owning PID is alive or the schema name could not be safely classified.
+    Keep,
+}
+
+/// Classification and outcome for one schema inspected during a sweep.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SchemaEntry {
+    pub schema: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    pub action: SchemaAction,
+    pub reason: String,
+}
+
+/// Typed report emitted by `xtask sweep-test-schemas`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SweepSchemasReport {
+    pub apply: bool,
+    pub pg_available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub scanned: usize,
+    pub dropped: usize,
+    pub would_drop: usize,
+    pub kept: usize,
+    pub schemas: Vec<SchemaEntry>,
+}
+
+/// Real I/O boundary for listing and dropping Postgres test schemas.
+pub trait SchemaStore {
+    fn list_test_schemas(&mut self) -> Result<Vec<String>, String>;
+    fn drop_schema(&mut self, schema: &str) -> Result<(), String>;
+}
+
+struct PgSchemaStore(Client);
+
+impl SchemaStore for PgSchemaStore {
+    fn list_test_schemas(&mut self) -> Result<Vec<String>, String> {
+        let rows = self
+            .0
+            .query(
+                "SELECT nspname FROM pg_namespace WHERE nspname LIKE 'idx\\_test\\_%' ESCAPE '\\' ORDER BY nspname",
+                &[],
+            )
+            .map_err(|e| format!("querying pg_namespace: {e}"))?;
+        Ok(rows.into_iter().map(|r| r.get::<_, String>(0)).collect())
+    }
+
+    fn drop_schema(&mut self, schema: &str) -> Result<(), String> {
+        if !is_valid_test_schema_name(schema) {
+            return Err(format!(
+                "refusing to drop unsafe or non-test schema identifier {schema:?}"
+            ));
+        }
+        let sql = format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE");
+        self.0
+            .batch_execute(&sql)
+            .map_err(|e| format!("dropping schema {schema}: {e}"))
+    }
+}
+
+/// Returns true iff `name` is a strictly valid lowercase Postgres identifier starting
+/// with `idx_test_` (length <= 63, ASCII `[a-z0-9_]` only).
+pub fn is_valid_test_schema_name(name: &str) -> bool {
+    name.starts_with(TEST_SCHEMA_PREFIX)
+        && name.len() <= 63
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+/// Extracts the owning PID from a throwaway test schema name.
+///
+/// Matches all repo conventions:
+/// - `idx_test_<pid>` / `idx_test_<pid>_<rest>`
+/// - `idx_test_<tag>_<pid>` / `idx_test_<tag>_<pid>_<nanos>`
+/// - `idx_test_<tag1>_<tag2>_<pid>_<nanos>`
+///
+/// Returns `None` (fail-closed) when `name` is not a valid `idx_test_*` identifier
+/// or contains no valid positive PID segment.
+pub fn extract_schema_pid(name: &str) -> Option<u32> {
+    if !is_valid_test_schema_name(name) {
+        return None;
+    }
+    let rest = name.strip_prefix(TEST_SCHEMA_PREFIX)?;
+    for seg in rest.split('_') {
+        if seg.is_empty() || seg.starts_with('0') || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let pid = seg.parse::<u32>().ok()?;
+        if pid > 0 && pid <= i32::MAX as u32 {
+            return Some(pid);
+        }
+        return None;
+    }
+    None
+}
+
+/// Classifies candidate schema names purely using the injected PID liveness probe.
+/// Fail-closed: invalid names, PID-less names, live PIDs, and unknown PID states are kept.
+pub fn classify_schemas<F>(schemas: &[String], apply: bool, is_alive: F) -> Vec<SchemaEntry>
+where
+    F: Fn(u32) -> PidState,
+{
+    let mut sorted = schemas.to_vec();
+    sorted.sort();
+    sorted.dedup();
+
+    sorted
+        .into_iter()
+        .map(|schema| {
+            if !is_valid_test_schema_name(&schema) {
+                return SchemaEntry {
+                    schema,
+                    pid: None,
+                    action: SchemaAction::Keep,
+                    reason: "invalid test schema identifier".to_string(),
+                };
+            }
+            let Some(pid) = extract_schema_pid(&schema) else {
+                return SchemaEntry {
+                    schema,
+                    pid: None,
+                    action: SchemaAction::Keep,
+                    reason: "no valid PID segment in schema name".to_string(),
+                };
+            };
+            match is_alive(pid) {
+                PidState::Alive => SchemaEntry {
+                    schema,
+                    pid: Some(pid),
+                    action: SchemaAction::Keep,
+                    reason: format!("owner PID {pid} is alive"),
+                },
+                PidState::Unknown => SchemaEntry {
+                    schema,
+                    pid: Some(pid),
+                    action: SchemaAction::Keep,
+                    reason: format!("owner PID {pid} liveness could not be confirmed"),
+                },
+                PidState::Dead => SchemaEntry {
+                    schema,
+                    pid: Some(pid),
+                    action: if apply {
+                        SchemaAction::Dropped
+                    } else {
+                        SchemaAction::WouldDrop
+                    },
+                    reason: format!("owner PID {pid} is no longer running"),
+                },
+            }
+        })
+        .collect()
+}
+
+/// Safe `kill(pid, 0)` liveness probe via `rustix` (zero `unsafe`).
+pub fn probe_pid_state(pid: u32) -> PidState {
+    let Ok(raw) = i32::try_from(pid) else {
+        return PidState::Unknown;
+    };
+    let Some(rpid) = rustix::process::Pid::from_raw(raw) else {
+        return PidState::Unknown;
+    };
+    match rustix::process::test_kill_process(rpid) {
+        Ok(()) => PidState::Alive,
+        Err(rustix::io::Errno::PERM) => PidState::Alive,
+        Err(rustix::io::Errno::SRCH) => PidState::Dead,
+        Err(_) => PidState::Unknown,
+    }
+}
+
+/// Executes a sweep against an arbitrary [`SchemaStore`] and PID probe.
+pub fn sweep_with_store<S, F>(
+    store: &mut S,
+    target: Option<String>,
+    apply: bool,
+    is_alive: F,
+) -> Result<SweepSchemasReport, String>
+where
+    S: SchemaStore,
+    F: Fn(u32) -> PidState,
+{
+    let raw_schemas = store.list_test_schemas()?;
+    let mut entries = classify_schemas(&raw_schemas, apply, is_alive);
+
+    let mut dropped = 0usize;
+    let mut would_drop = 0usize;
+    let mut kept = 0usize;
+
+    for entry in &mut entries {
+        match entry.action {
+            SchemaAction::Dropped => {
+                store.drop_schema(&entry.schema)?;
+                dropped += 1;
+            }
+            SchemaAction::WouldDrop => {
+                would_drop += 1;
+            }
+            SchemaAction::Keep => {
+                kept += 1;
+            }
+        }
+    }
+
+    Ok(SweepSchemasReport {
+        apply,
+        pg_available: true,
+        target,
+        note: None,
+        scanned: entries.len(),
+        dropped,
+        would_drop,
+        kept,
+        schemas: entries,
+    })
+}
+
+/// Formats a [`SweepSchemasReport`] as concise human-readable text.
+pub fn format_report(r: &SweepSchemasReport) -> String {
+    let mut out = String::new();
+    if !r.pg_available {
+        let note = r
+            .note
+            .as_deref()
+            .unwrap_or("no index Postgres socket available");
+        let _ = writeln!(out, "sweep-test-schemas: skipped ({note})");
+        return out;
+    }
+    let mode = if r.apply { "apply" } else { "dry-run" };
+    let _ = writeln!(
+        out,
+        "sweep-test-schemas ({mode}): scanned {}, dropped {}, would_drop {}, kept {}",
+        r.scanned, r.dropped, r.would_drop, r.kept
+    );
+    for entry in &r.schemas {
+        let verb = match entry.action {
+            SchemaAction::Dropped => "drop",
+            SchemaAction::WouldDrop => "would-drop",
+            SchemaAction::Keep => "keep",
+        };
+        let _ = writeln!(out, "  {verb:<10} {} ({})", entry.schema, entry.reason);
+    }
+    out
+}
+
+enum PgTarget {
+    Url(String),
+    SocketDir(PathBuf),
+    Unavailable(String),
+}
+
+fn resolve_pg_target(socket_dir: Option<&Path>) -> PgTarget {
+    if let Some(dir) = socket_dir {
+        if has_pg_socket(dir) {
+            return PgTarget::SocketDir(dir.to_path_buf());
+        }
+        return PgTarget::Unavailable(format!("no Postgres socket found in {}", dir.display()));
+    }
+
+    if let Ok(url) = std::env::var("AGENT_INDEX_PG")
+        && !url.trim().is_empty()
+    {
+        return PgTarget::Url(url);
+    }
+
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        let dir = PathBuf::from(home).join(DEFAULT_SOCKET_REL);
+        if has_pg_socket(&dir) {
+            return PgTarget::SocketDir(dir);
+        }
+        return PgTarget::Unavailable(format!(
+            "no Postgres socket at {} and AGENT_INDEX_PG is unset",
+            dir.display()
+        ));
+    }
+
+    PgTarget::Unavailable("AGENT_INDEX_PG is unset and HOME is unavailable".to_string())
+}
+
+fn has_pg_socket(dir: &Path) -> bool {
+    if dir.join(".s.PGSQL.5432").exists() {
+        return true;
+    }
+    std::fs::read_dir(dir)
+        .ok()
+        .map(|rd| {
+            rd.flatten().any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(".s.PGSQL.") && !n.ends_with(".lock"))
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn redacted_url(url: &str) -> String {
+    match (url.find("://"), url.find('@')) {
+        (Some(a), Some(b)) if b > a => format!("{}://...{}", &url[..a], &url[b..]),
+        _ => url.to_string(),
+    }
+}
+
+/// Entry point for `xtask sweep-test-schemas`.
+pub fn run(args: &SweepSchemasArgs) -> Result<(), String> {
+    let report = match resolve_pg_target(args.socket_dir.as_deref()) {
+        PgTarget::Unavailable(note) => SweepSchemasReport {
+            apply: args.apply,
+            pg_available: false,
+            target: args.socket_dir.as_ref().map(|p| p.display().to_string()),
+            note: Some(note),
+            scanned: 0,
+            dropped: 0,
+            would_drop: 0,
+            kept: 0,
+            schemas: Vec::new(),
+        },
+        PgTarget::Url(url) => {
+            let client = Client::connect(&url, NoTls)
+                .map_err(|e| format!("connecting to {}: {e}", redacted_url(&url)))?;
+            let mut store = PgSchemaStore(client);
+            sweep_with_store(
+                &mut store,
+                Some(redacted_url(&url)),
+                args.apply,
+                probe_pid_state,
+            )?
+        }
+        PgTarget::SocketDir(dir) => {
+            let mut cfg = postgres::Config::new();
+            cfg.host_path(&dir).dbname(DEFAULT_DB_NAME);
+            let client = cfg
+                .connect(NoTls)
+                .map_err(|e| format!("connecting via socket dir {}: {e}", dir.display()))?;
+            let mut store = PgSchemaStore(client);
+            sweep_with_store(
+                &mut store,
+                Some(dir.display().to_string()),
+                args.apply,
+                probe_pid_state,
+            )?
+        }
+    };
+
+    if args.json {
+        let json = serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("serializing sweep report: {e}"))?;
+        println!("{json}");
+    } else {
+        print!("{}", format_report(&report));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct FakeStore {
+        schemas: Vec<String>,
+        dropped: Vec<String>,
+    }
+
+    impl SchemaStore for FakeStore {
+        fn list_test_schemas(&mut self) -> Result<Vec<String>, String> {
+            Ok(self.schemas.clone())
+        }
+
+        fn drop_schema(&mut self, schema: &str) -> Result<(), String> {
+            self.dropped.push(schema.to_string());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn extracts_pid_from_all_test_schema_naming_shapes() {
+        assert_eq!(extract_schema_pid("idx_test_12345_999"), Some(12345));
+        assert_eq!(extract_schema_pid("idx_test_12345"), Some(12345));
+        assert_eq!(
+            extract_schema_pid("idx_test_pg_54321_987654321"),
+            Some(54321)
+        );
+        assert_eq!(extract_schema_pid("idx_test_eval_7777"), Some(7777));
+        assert_eq!(extract_schema_pid("idx_test_tag2_8888_111"), Some(8888));
+        assert_eq!(extract_schema_pid("idx_test_my_long_tag_42_0"), Some(42));
+    }
+
+    #[test]
+    fn rejects_invalid_or_pidless_schema_names() {
+        assert_eq!(extract_schema_pid("idx_test_no_pid"), None);
+        assert_eq!(extract_schema_pid("idx_test_0_abc"), None);
+        assert_eq!(extract_schema_pid("idx_test_0012_abc"), None);
+        assert_eq!(extract_schema_pid("public"), None);
+        assert_eq!(extract_schema_pid("idx_other_1234"), None);
+        assert_eq!(extract_schema_pid("idx_test_1234;drop"), None);
+        assert_eq!(extract_schema_pid("idx_test_1234\"x"), None);
+        assert!(!is_valid_test_schema_name("idx_test_UPPER_123"));
+    }
+
+    #[test]
+    fn dry_run_classifies_dead_pids_without_dropping() {
+        let mut store = FakeStore {
+            schemas: vec![
+                "idx_test_pg_100_111".into(),
+                "idx_test_pg_200_222".into(),
+                "idx_test_300_abc".into(),
+                "idx_test_no_pid".into(),
+            ],
+            dropped: Vec::new(),
+        };
+        let report = sweep_with_store(&mut store, Some("/sock".into()), false, |pid| match pid {
+            100 => PidState::Alive,
+            200 => PidState::Dead,
+            300 => PidState::Unknown,
+            _ => PidState::Dead,
+        })
+        .unwrap();
+
+        assert!(store.dropped.is_empty());
+        assert_eq!(report.scanned, 4);
+        assert_eq!(report.dropped, 0);
+        assert_eq!(report.would_drop, 1);
+        assert_eq!(report.kept, 3);
+        let dead = report
+            .schemas
+            .iter()
+            .find(|e| e.schema == "idx_test_pg_200_222")
+            .unwrap();
+        assert_eq!(dead.action, SchemaAction::WouldDrop);
+        assert_eq!(dead.pid, Some(200));
+
+        let json = serde_json::to_string(&report).unwrap();
+        let back: SweepSchemasReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(report, back);
+    }
+
+    #[test]
+    fn apply_drops_only_dead_pid_schemas_and_preserves_live_and_unknown() {
+        let mut store = FakeStore {
+            schemas: vec![
+                "idx_test_101_live".into(),
+                "idx_test_202_dead".into(),
+                "idx_test_eval_303".into(),
+                "idx_test_404_unknown".into(),
+                "idx_test_bad;sql".into(),
+            ],
+            dropped: Vec::new(),
+        };
+        let report = sweep_with_store(&mut store, Some("/sock".into()), true, |pid| match pid {
+            101 => PidState::Alive,
+            202 | 303 => PidState::Dead,
+            404 => PidState::Unknown,
+            _ => PidState::Dead,
+        })
+        .unwrap();
+
+        assert_eq!(
+            store.dropped,
+            vec!["idx_test_202_dead", "idx_test_eval_303"]
+        );
+        assert_eq!(report.dropped, 2);
+        assert_eq!(report.would_drop, 0);
+        assert_eq!(report.kept, 3);
+    }
+
+    #[test]
+    fn probe_pid_state_reports_current_process_alive() {
+        assert_eq!(probe_pid_state(std::process::id()), PidState::Alive);
+    }
+}

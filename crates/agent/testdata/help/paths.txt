@@ -27,6 +27,7 @@ task update
 task review
 task note
 task check
+task preflight
 task land-check
 task install-check
 task reconcile
@@ -87,6 +88,7 @@ completion zsh
 completion fish
 completion powershell
 fleet
+ground
 focus
 stage
 run
@@ -196,6 +198,8 @@ code outline
 code slice
 code refs
 code diag
+code parity
+code sprawl
 code mcp
 practice
 practice status

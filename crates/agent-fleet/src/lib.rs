@@ -3,6 +3,7 @@
 pub mod client_focus;
 pub mod fleet;
 pub mod focus;
+pub mod ground;
 pub mod handoff;
 pub mod reconcile;
 pub mod run;

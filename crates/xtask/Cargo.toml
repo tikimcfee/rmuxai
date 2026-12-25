@@ -10,7 +10,8 @@ description = "This repository's own build, install, signing and worktree comman
 [dependencies]
 clap.workspace = true
 memchr.workspace = true
-tempfile.workspace = true
-
-[dev-dependencies]
+postgres.workspace = true
+rustix.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+tempfile.workspace = true

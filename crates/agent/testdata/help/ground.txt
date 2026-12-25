@@ -1,0 +1,32 @@
+Ground collects one read-only snapshot in under a second, composing:
+
+  1. Multi-repo git state via agent-source (origin/main SHA, branch,
+     ahead/behind, dirty count, linked worktrees)
+  2. Cross-repo Cargo.toml git-rev pin lag (rev = "..." behind local
+     origin/main and stale adjacent SHA comments)
+  3. Live fleet agents, open/active tasks, and landed-uncleaned artifacts
+     (degrading gracefully to local state if the bus is unreachable)
+  4. Optional agent-dream::claims factual verification on --handoff FILE
+  5. Dry-run disk-sweep reclaimable summary (never deletes anything)
+
+With --json, prints the typed GroundSnapshot struct directly.
+
+Usage:
+  agent ground [flags]
+
+Examples:
+  agent ground
+  agent ground --json
+  agent ground --repos /path/to/repo-a,/path/to/repo-b --handoff docs/HANDOFF.md
+
+Flags:
+      --handoff string   Optional handoff markdown file to verify with agent-dream::claims
+  -h, --help             help for ground
+      --json             Print GroundSnapshot as JSON
+      --repos strings    Repository directories to inspect (comma-separated or repeatable; default: registered sources + cwd)
+
+Global Flags:
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
+      --termd-ns string         g3d-termd namespace (default: agents; never default)

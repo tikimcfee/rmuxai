@@ -34,6 +34,7 @@ Available Commands:
   update         Update a task's state, fields, verified revision ref, deps, links, or notes
   review         Mark an active task awaiting review (or clear awaiting-review with --clear)
   check          Record a finished local `agent run` job as check evidence on a task
+  preflight      Verify pre-land or post-land readiness (clean tree, rebase, trailers, head ref, check badge)
   land-check     Move tasks whose work is published on the default line to done
   install-check  Re-check landed tasks against target hosts' running builds on the store host
   reconcile      Run one model-free task and fleet check-in/stall reconciliation pass

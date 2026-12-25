@@ -14,10 +14,22 @@ pub mod handles;
 pub mod lsp;
 pub mod mcp;
 pub mod ops;
+pub mod parity;
+pub mod sprawl;
 pub mod workspace;
 
 pub use lsp::{BackendKind, LspMode};
 pub use ops::{
     DiagResult, InspectOptions, InspectResult, Options, OutlineResult, RefsOptions, RefsResult,
     Session, SliceResult, diag, inspect, outline, refs, slice,
+};
+pub use parity::{
+    ApiSurfaceDelta, ChangeKind, ChangedFile, CountDelta, DepChange, DepEntry, DependencyDelta,
+    ItemSetDelta, LockPackage, LockPackageChange, MoveAnalysis, ParityInput, ParityReport,
+    RenamedTest, SafetyLintDelta, TestDelta, analyze_parity, format_parity_text, parity,
+    parse_rev_range,
+};
+pub use sprawl::{
+    DEFAULT_THRESHOLD_LOC, DEFAULT_TOP, FileLocBreakdown, SprawlFile, SprawlOptions, SprawlReport,
+    analyze_rust_file, analyze_sprawl, discover_test_only_modules, format_sprawl_text, sprawl,
 };

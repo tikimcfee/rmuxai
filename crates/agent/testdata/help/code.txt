@@ -4,11 +4,12 @@ workspaces without dumping whole files or relying on regex guesses.
 It connects to a shared warm rust-analyzer via lspmux when running (falling
 back to direct rust-analyzer otherwise), uses ast-grep for instant syntax
 outlines, cargo check --message-format=json (or LSP) for deduplicated
-compiler diagnostics, and git log -L for symbol-scoped commit history.
+compiler diagnostics, git log -L for symbol-scoped commit history, git-range
+parity checks (`parity`), and production-vs-test LOC sprawl analysis (`sprawl`).
 
 Every command prints compact, token-budgeted text with stable context handles
 (sym://, outline://, slice://, diag://) and supports --json for tools and
-the Context Compiler. `agent code mcp` exposes the same five lenses over
+the Context Compiler. `agent code mcp` exposes the five core lenses over
 stdio as an MCP server reusing one warm LSP session.
 
 Usage:
@@ -22,6 +23,8 @@ Examples:
   agent code slice crates/agent-index/src/pg/rerank.rs:texts
   agent code refs apply_rerank
   agent code diag -p agent-code
+  agent code parity origin/main..HEAD
+  agent code sprawl --top 20
   agent code mcp
 
 Available Commands:
@@ -30,6 +33,8 @@ Available Commands:
   slice       Read one symbol's exact body or an explicit line range with line numbers
   refs        Compiler-exact callers, cross-crate references, and trait implementations
   diag        Structured, deduplicated compiler errors and warnings
+  parity      Compare Rust test, safety, Cargo dependency, API/serde/cfg, and pure-move parity across a git range
+  sprawl      Rank Rust files by production LOC, separating #[cfg(test)] and test-only modules
   mcp         Run a stdio MCP server exposing code_inspect, code_outline, code_slice, code_refs, code_diag
 
 Flags:

@@ -212,7 +212,7 @@ commands! {
         sessions
     }
     observe "Talk and observe:" {
-        fleet status send wait [approve::respond_def] logs
+        fleet ground status send wait [approve::respond_def] logs
         deliver events transcript report
     }
     tools "Tools and state:" {

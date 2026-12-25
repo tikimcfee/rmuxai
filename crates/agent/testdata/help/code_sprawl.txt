@@ -1,0 +1,28 @@
+Sprawl scans Rust files in a workspace and separates production lines from
+`#[cfg(test)]` blocks, `#[test]` functions, `tests/` integration targets, and
+external `#[cfg(test)] mod <name>;` modules so genuinely large production files
+surface accurately without conflating test code.
+
+When `--threshold` is explicitly supplied, output is filtered to production
+files at or above that production-LOC threshold.
+
+Usage:
+  agent code sprawl [flags]
+
+Examples:
+  agent code sprawl
+  agent code sprawl --top 15 --threshold 800
+  agent code sprawl --repo /path/to/repo --json
+
+Flags:
+  -h, --help            help for sprawl
+      --json            Print sprawl report as JSON
+      --repo string     Repository directory (default: auto-detected workspace or git root)
+      --threshold int   Production LOC threshold (when explicitly passed, filters to files >= threshold) (default 800)
+      --top int         Maximum files to display (0 for unlimited) (default 25)
+
+Global Flags:
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
+      --termd-ns string         g3d-termd namespace (default: agents; never default)

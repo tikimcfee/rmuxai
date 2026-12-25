@@ -1,0 +1,41 @@
+Preflight runs deterministic pre-land or post-land checks and returns a
+typed PreflightReport (`--json`), exiting 0 only when every check passes.
+
+Pre-land (default, requires `<id>`):
+  - Clean working tree in `--dir`
+  - Rebased cleanly on `origin/main` (0 commits behind, no merge commits, >=1 outgoing commit)
+  - Every outgoing commit carries a bottom `Task: t<N>` or `Resolves: t<N>` trailer
+    using short IDs only (rejects `<host>-t<N>` in public repo trailers)
+  - Task's head revision ref matches checkout `HEAD`
+  - Task carries a passing check badge at `HEAD`
+
+Post-land (`--post-land`, `<id>` optional):
+  - Standing checkout(s) are clean and ff-only synced with `origin/main`
+  - `agent config check` passes with zero warnings
+  - Zero uncleaned landed artifacts remain
+  - When `<id>` is given, verifies the task is done and landed
+
+Note: standalone `push-scan` remains its own separate tool call and is NOT
+invoked by preflight.
+
+Usage:
+  agent task preflight [id] --dir <DIR> [flags]
+
+Examples:
+  agent task preflight t650 --dir /path/to/worktree
+  agent task preflight t650 --dir /path/to/worktree --json
+  agent task preflight t650 --dir /path/to/repo --post-land --json
+  agent task preflight --post-land --json
+
+Flags:
+      --dir string     Checkout directory to verify (default: current directory)
+  -h, --help           help for preflight
+      --json           Print PreflightReport as JSON
+      --post-land      Run post-land checks (clean standing checkouts ff-only vs origin/main, config check, zero uncleaned landed artifacts)
+      --store string   Target task store host (default: local store or resolved by ID)
+
+Global Flags:
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
+      --termd-ns string         g3d-termd namespace (default: agents; never default)
