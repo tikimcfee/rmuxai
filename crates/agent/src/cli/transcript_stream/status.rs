@@ -50,9 +50,12 @@ pub(super) struct TargetContext {
 /// setup.
 ///
 /// Field drop order: `_subs` is declared FIRST so callbacks unsubscribe and
-/// drop their `Arc<OwnedFd>` wake writer handles before `wake_rd` is closed.
+/// drop their `Arc<OwnedFd>` clones before `_wake_wr` drops (keeping the write
+/// end alive for the tailer's lifetime even with zero bus subscriptions so
+/// `poll(2)` does not spin on `POLLHUP`), and finally `wake_rd` closes.
 pub(super) struct BusWakeState {
     _subs: Vec<CallbackSubscription>,
+    _wake_wr: Arc<OwnedFd>,
     wake_rd: OwnedFd,
     pub(super) status_ended: Arc<AtomicBool>,
     pub(super) lifecycle_removed: Arc<AtomicBool>,
@@ -142,6 +145,7 @@ impl BusWakeState {
         }
         Ok(Self {
             _subs: subs,
+            _wake_wr: bus_wake_wr,
             wake_rd,
             status_ended,
             lifecycle_removed,
@@ -688,5 +692,59 @@ impl TargetContext {
             model: base_model,
             is_ended,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bus_wake_state_without_bus_keeps_writer_alive_and_does_not_pollhup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = agent_base::config::Config {
+            termd_namespace: "agents".into(),
+            database_path: dir.path().join("rmuxai.db").to_string_lossy().into_owned(),
+            log_dir: dir.path().join("logs").to_string_lossy().into_owned(),
+            state_dir: dir.path().join("state").to_string_lossy().into_owned(),
+            session_prefix: "agent-".into(),
+            host: "hub".into(),
+            ..Default::default()
+        };
+        cfg.ensure_dirs().expect("ensure dirs");
+        let store = Arc::new(agent_store::Store::open(&cfg.database_path).expect("open store"));
+        let svc = Arc::new(AgentService::new(
+            cfg,
+            store,
+            Arc::new(crate::cli::testenv::NoTerm) as Arc<dyn agent_termd::Ops>,
+            Arc::new(agent_backend::new_registry()),
+            "test-build",
+        ));
+        let target = TargetContext {
+            svc,
+            pinned_session: false,
+            is_subagent: false,
+            store_owner: "worker".to_string(),
+            label: "worker".to_string(),
+            indexed_session: None,
+            containment_roots: None,
+            target_session_id: String::new(),
+            parent_session_id: String::new(),
+            is_remote: false,
+        };
+        let wake = BusWakeState::arm(None, "hub", &target).expect("arm wake pipe");
+        let mut pfd = libc::pollfd {
+            fd: wake.raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: `pfd` points to one valid `pollfd` holding a live pipe fd.
+        let n = unsafe { libc::poll(&mut pfd, 1, 0) };
+        assert_eq!(n, 0, "bus-less wake pipe must not be ready/POLLHUP");
+        assert_eq!(
+            pfd.revents, 0,
+            "bus-less wake pipe must not report POLLHUP (got {:#x})",
+            pfd.revents
+        );
     }
 }

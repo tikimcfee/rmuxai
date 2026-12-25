@@ -42,13 +42,12 @@ pub(super) struct StreamConnContext {
 
 /// Connection-scoped shutdown wake pipe registered with `stop_ctx`.
 ///
-/// Field declaration order matches required teardown order: drop `_on_stop`
-/// first (unregistering the callback from `stop_ctx`), then close `rd`, then
-/// drop `_wr`.
+/// Field declaration order drops `_on_stop` first (unregistering the callback
+/// from `stop_ctx`), then `_wr`, then `rd`.
 struct ConnStopPipe {
     _on_stop: Option<DoneGuard>,
-    rd: OwnedFd,
     _wr: Arc<OwnedFd>,
+    rd: OwnedFd,
 }
 
 impl ConnStopPipe {
@@ -59,8 +58,8 @@ impl ConnStopPipe {
         let on_stop = stop_ctx.on_done(move || wake_fd(wr_cl.as_raw_fd()));
         Some(Self {
             _on_stop: on_stop,
-            rd,
             _wr: wr,
+            rd,
         })
     }
 
