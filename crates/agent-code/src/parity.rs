@@ -1677,4 +1677,97 @@ opt-level = 2
             );
         }
     }
+
+    #[test]
+    fn dropping_mod_and_moving_file_into_unmounted_subdir_is_not_pure_move() {
+        // R1: dropping `mod repo_budget;` in `tests/integration/main.rs` while moving
+        // `tests/integration/repo_budget.rs` into an unmounted subdir (`attic/`) must NOT
+        // pass as PureMove.
+        let test_src = "#[test]\nfn checks_budget() {\n    assert_eq!(1 + 1, 2);\n}\n";
+        let report = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([
+                (
+                    "tests/integration/main.rs".into(),
+                    "mod repo_budget;\n".into(),
+                ),
+                ("tests/integration/repo_budget.rs".into(), test_src.into()),
+            ]),
+            head_files: BTreeMap::from([
+                ("tests/integration/main.rs".into(), String::new()),
+                (
+                    "tests/integration/attic/repo_budget.rs".into(),
+                    test_src.into(),
+                ),
+            ]),
+            ..Default::default()
+        });
+        assert_ne!(
+            report.move_analysis.kind,
+            ChangeKind::PureMove,
+            "moving a dropped submodule into an unmounted subdir must not be PureMove: {:?}",
+            report.move_analysis
+        );
+        assert!(
+            report
+                .move_analysis
+                .reasons
+                .iter()
+                .any(|r| r.contains("unmounted new Rust module")),
+            "expected unmounted module reason, got {:?}",
+            report.move_analysis.reasons
+        );
+    }
+
+    #[test]
+    fn multiline_string_starting_with_use_does_not_hide_edits() {
+        // R2: a line inside a multi-line string literal starting with `use ` (with no `;`)
+        // must NOT trigger multi-line import glue skipping and hide subsequent edits.
+        let base = "pub fn doc() -> &'static str {\n    let s = \"\nuse the force\n\";\n    let x = 1;\n    let _ = x;\n    s\n}\n";
+        let head = "pub fn doc() -> &'static str {\n    let s = \"\nuse the force\n\";\n    let x = 2;\n    let _ = x;\n    s\n}\n";
+        let report = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([("src/a.rs".into(), base.into())]),
+            head_files: BTreeMap::from([("src/b.rs".into(), head.into())]),
+            ..Default::default()
+        });
+        assert_ne!(
+            report.move_analysis.kind,
+            ChangeKind::PureMove,
+            "edit after multiline string line starting with `use ` must not be PureMove: {:?}",
+            report.move_analysis
+        );
+    }
+
+    #[test]
+    fn pure_move_vetoes_isolated_added_or_removed_body_line_individually() {
+        // Individually pins `unmatched_added == 0` (pure addition) and `unmatched_removed == 0`
+        // (pure deletion) on a large move so neither guard can be mutated away independently.
+        let body: String = (0..60).map(|i| format!("    let v_{i} = {i};\n")).collect();
+        let base = format!("pub fn f() {{\n{body}}}\n");
+        let head_added = format!("pub fn f() {{\n{body}    let extra = 999;\n}}\n");
+        let rep_added = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([("src/a.rs".into(), base.clone())]),
+            head_files: BTreeMap::from([("src/b.rs".into(), head_added)]),
+            ..Default::default()
+        });
+        assert_ne!(
+            rep_added.move_analysis.kind,
+            ChangeKind::PureMove,
+            "single added body line must veto PureMove: {:?}",
+            rep_added.move_analysis
+        );
+
+        let body_minus_one: String = (0..59).map(|i| format!("    let v_{i} = {i};\n")).collect();
+        let head_removed = format!("pub fn f() {{\n{body_minus_one}}}\n");
+        let rep_removed = analyze_parity(&ParityInput {
+            base_files: BTreeMap::from([("src/a.rs".into(), base)]),
+            head_files: BTreeMap::from([("src/b.rs".into(), head_removed)]),
+            ..Default::default()
+        });
+        assert_ne!(
+            rep_removed.move_analysis.kind,
+            ChangeKind::PureMove,
+            "single removed body line must veto PureMove: {:?}",
+            rep_removed.move_analysis
+        );
+    }
 }

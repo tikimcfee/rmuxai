@@ -555,11 +555,30 @@ fn parse_cargo_lock_packages(src: &str) -> Result<Vec<LockPackage>, String> {
 
 /// Strips `//` line comments and nested `/* ... */` block comments accurately while preserving
 /// string/raw-string/char literals and code lines (including lines starting with `*`, such as
-/// `*x += 1;`).
-fn strip_rust_comments(src: &str) -> String {
+/// `*x += 1;`). Returns `(line_text, starts_in_string)` so downstream glue filtering never treats
+/// text inside a multi-line string literal (e.g. a line starting with `use `) as Rust import glue.
+fn strip_rust_comments_by_line(src: &str) -> Vec<(String, bool)> {
+    fn push_literal_chunk(
+        lines: &mut Vec<(String, bool)>,
+        cur: &mut String,
+        cur_in_str: &mut bool,
+        chunk: &str,
+    ) {
+        for ch in chunk.chars() {
+            if ch == '\n' {
+                lines.push((std::mem::take(cur), *cur_in_str));
+                *cur_in_str = true;
+            } else {
+                cur.push(ch);
+            }
+        }
+    }
+
     let bytes = src.as_bytes();
     let n = bytes.len();
-    let mut out = String::with_capacity(n);
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    let mut cur_in_str = false;
     let mut i = 0;
 
     while i < n {
@@ -576,7 +595,8 @@ fn strip_rust_comments(src: &str) -> String {
             let mut depth = 1usize;
             while i < n && depth > 0 {
                 if bytes[i] == b'\n' {
-                    out.push('\n');
+                    lines.push((std::mem::take(&mut cur), cur_in_str));
+                    cur_in_str = false;
                     i += 1;
                 } else if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
                     depth += 1;
@@ -591,19 +611,19 @@ fn strip_rust_comments(src: &str) -> String {
             continue;
         }
         if let Some(next_i) = try_skip_raw_string(bytes, i) {
-            out.push_str(&src[i..next_i]);
+            push_literal_chunk(&mut lines, &mut cur, &mut cur_in_str, &src[i..next_i]);
             i = next_i;
             continue;
         }
         if (b == b'b' || b == b'c') && i + 1 < n && bytes[i + 1] == b'"' {
             let next_i = skip_quoted_string(bytes, i + 1);
-            out.push_str(&src[i..next_i]);
+            push_literal_chunk(&mut lines, &mut cur, &mut cur_in_str, &src[i..next_i]);
             i = next_i;
             continue;
         }
         if b == b'"' {
             let next_i = skip_quoted_string(bytes, i);
-            out.push_str(&src[i..next_i]);
+            push_literal_chunk(&mut lines, &mut cur, &mut cur_in_str, &src[i..next_i]);
             i = next_i;
             continue;
         }
@@ -612,30 +632,40 @@ fn strip_rust_comments(src: &str) -> String {
             && bytes[i + 1] == b'\''
             && let Some(next_i) = try_skip_char_literal(bytes, i + 1)
         {
-            out.push_str(&src[i..next_i]);
+            push_literal_chunk(&mut lines, &mut cur, &mut cur_in_str, &src[i..next_i]);
             i = next_i;
             continue;
         }
         if b == b'\''
             && let Some(next_i) = try_skip_char_literal(bytes, i)
         {
-            out.push_str(&src[i..next_i]);
+            push_literal_chunk(&mut lines, &mut cur, &mut cur_in_str, &src[i..next_i]);
             i = next_i;
             continue;
         }
+        if b == b'\n' {
+            lines.push((std::mem::take(&mut cur), cur_in_str));
+            cur_in_str = false;
+            i += 1;
+            continue;
+        }
         let ch_len = src[i..].chars().next().map_or(1, char::len_utf8);
-        out.push_str(&src[i..i + ch_len]);
+        cur.push_str(&src[i..i + ch_len]);
         i += ch_len;
     }
-    out
+    if !cur.is_empty() {
+        lines.push((cur, cur_in_str));
+    }
+    lines
 }
 
 fn is_glue_use_prefix(trimmed: &str) -> bool {
-    if trimmed.starts_with("use ") || trimmed.starts_with("extern crate ") {
-        return true;
-    }
-    if let Some(after_pub) = trimmed.strip_prefix("pub") {
-        let rest = if let Some(r) = after_pub.strip_prefix('(') {
+    let rest = if let Some(r) = trimmed.strip_prefix("use ") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("extern crate ") {
+        r
+    } else if let Some(after_pub) = trimmed.strip_prefix("pub") {
+        let after_vis = if let Some(r) = after_pub.strip_prefix('(') {
             let Some((_, after_paren)) = r.split_once(')') else {
                 return false;
             };
@@ -645,9 +675,18 @@ fn is_glue_use_prefix(trimmed: &str) -> bool {
         } else {
             return false;
         };
-        return rest.starts_with("use ") || rest.starts_with("extern crate ");
-    }
-    false
+        if let Some(r) = after_vis.strip_prefix("use ") {
+            r
+        } else if let Some(r) = after_vis.strip_prefix("extern crate ") {
+            r
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    };
+    let head = rest.split(';').next().unwrap_or(rest).trim();
+    !head.is_empty() && !head.contains('"')
 }
 
 fn is_plain_mod_glue_line(trimmed: &str) -> bool {
@@ -687,14 +726,19 @@ fn is_plain_mod_glue_line(trimmed: &str) -> bool {
 /// Structural module/import glue (`use ...;`, `pub(...) use ...;`, `extern crate ...;`,
 /// `mod <name>;`, `mod <name> {`, standalone `{`/`}`, and `#[cfg(test)]`) is excluded so
 /// pure file splits and module renames achieve 0 unmatched body lines, while EVERY real
-/// statement, expression, signature, and attribute line is preserved verbatim.
+/// statement, expression, signature, string-literal line, and attribute line is preserved verbatim.
 fn semantic_code_lines(src: &str) -> BTreeMap<String, usize> {
-    let stripped = strip_rust_comments(src);
     let mut lines = BTreeMap::new();
     let mut in_multiline_use = false;
 
-    for raw in stripped.lines() {
+    for (raw, starts_in_string) in strip_rust_comments_by_line(src) {
         let mut trimmed = raw.trim();
+        if starts_in_string {
+            if !trimmed.is_empty() {
+                *lines.entry(trimmed.to_string()).or_insert(0) += 1;
+            }
+            continue;
+        }
         if in_multiline_use {
             if let Some((_, tail)) = trimmed.split_once(';') {
                 in_multiline_use = false;
@@ -763,15 +807,47 @@ fn expected_parent_files(path: &str) -> Vec<String> {
     parents
 }
 
+/// Returns true when `path` is a direct `foo.rs <-> foo/mod.rs` representation swap of a file
+/// already present in `base_rs`.
+fn is_mod_pair_swap(path: &str, base_rs: &BTreeMap<&str, &str>) -> bool {
+    if let Some(prefix) = path.strip_suffix("/mod.rs") {
+        let flat = format!("{prefix}.rs");
+        return base_rs.contains_key(flat.as_str());
+    }
+    if let Some(stem) = path.strip_suffix(".rs") {
+        let nested = format!("{stem}/mod.rs");
+        return base_rs.contains_key(nested.as_str());
+    }
+    false
+}
+
+/// Returns true if any ancestor directory of `path` contains a module root (`lib.rs`, `main.rs`,
+/// or `mod.rs`, distinct from `path`) that was modified/added in `head_rs`.
+fn ancestor_module_root_present(path: &str, head_rs: &BTreeMap<&str, &str>) -> bool {
+    let mut dir = Path::new(path).parent();
+    while let Some(d) = dir {
+        for root_name in ["lib.rs", "main.rs", "mod.rs"] {
+            let cand = d.join(root_name).to_string_lossy().replace('\\', "/");
+            if cand != path && head_rs.contains_key(cand.as_str()) {
+                return true;
+            }
+        }
+        dir = d.parent();
+    }
+    false
+}
+
 /// Checks external `mod <name>;` mount consistency between `base` and `head`:
 /// - Allows honest renames (`src/a.rs` + `src/a/tests.rs` -> `src/b.rs` + `src/b/tests.rs`)
 ///   and inlining (`src/a/mod.rs` + `src/a/tests.rs` -> `src/a.rs`) because the old target
-///   file was deleted from its old path (`base_rs` has it, `head_rs` does not).
+///   file was deleted from its old path (`base_rs` has it, `head_rs` does not) without leaving
+///   unmounted new Rust modules behind.
 /// - Flags any dropped `mod <name>;` (plain or `#[cfg(test)]`) whose target file either
 ///   remains in `head_rs` unmounted OR was untouched on disk (absent from `base_rs`) and not
 ///   mounted elsewhere in `head`.
-/// - Flags any newly added submodule file in `head_rs` whose parent file is present in
-///   `head_rs` yet fails to mount it.
+/// - Flags any newly added unmounted submodule file in `head_rs` when its parent/ancestor module
+///   root is in `head_rs` OR a dropped `base_mount` reduced total mounted modules (catching moves
+///   into unmounted subdirectories such as `tests/integration/attic/foo.rs`).
 fn check_mod_mounts(
     base_rs: &BTreeMap<&str, &str>,
     head_rs: &BTreeMap<&str, &str>,
@@ -784,6 +860,7 @@ fn check_mod_mounts(
         .collect();
 
     let mut issues = Vec::new();
+    let mut dropped_moved_mount_count = 0usize;
 
     for m in base_mounts {
         let still_mounted_same_target = m
@@ -798,6 +875,7 @@ fn check_mod_mounts(
             .iter()
             .any(|p| base_rs.contains_key(p.as_str()) && !head_rs.contains_key(p.as_str()));
         if target_deleted_or_moved {
+            dropped_moved_mount_count += 1;
             continue;
         }
         let kind = if m.is_cfg_test { "#[cfg(test)] " } else { "" };
@@ -807,14 +885,24 @@ fn check_mod_mounts(
         ));
     }
 
+    let net_dropped_mounts = dropped_moved_mount_count > 0 && head_mounts.len() < base_mounts.len();
+
     for &q in head_rs.keys() {
-        if base_rs.contains_key(q) || head_mounted_paths.contains(q) {
+        if base_rs.contains_key(q) || head_mounted_paths.contains(q) || is_mod_pair_swap(q, base_rs)
+        {
+            continue;
+        }
+        let file_name = Path::new(q)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if matches!(file_name, "lib.rs" | "main.rs" | "build.rs") {
             continue;
         }
         let parent_present = expected_parent_files(q)
             .iter()
             .any(|p| head_rs.contains_key(p.as_str()));
-        if parent_present {
+        if parent_present || ancestor_module_root_present(q, head_rs) || net_dropped_mounts {
             issues.push(format!("unmounted new Rust module `{q}`"));
         }
     }

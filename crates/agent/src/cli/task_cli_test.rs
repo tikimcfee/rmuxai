@@ -6946,10 +6946,11 @@ fn task_batch_standalone_run_dir_basename_proofs_and_single_child_non_ff_squash_
     .unwrap();
 
     // M3: Run `agent run --task <parent> --dir <wt> rmuxai-check` before parent
-    // has a head ref, so `run.rs` records `j.source = "tools-batch-wt"` (the
-    // worktree directory basename) rather than `"rmuxai"`. Then attach parent's
-    // head ref and run `agent task check <parent> --job 1`. Because `wt`
-    // commits are not in `work`, the child's check badge relies on
+    // has a head ref. `wt` was cloned from the bare repo `origin.git`, so
+    // `resolve_worktree_source_name` resolves `j.source = "origin"` (canonical
+    // origin URL slug), which still does not match the task source `"rmuxai"`.
+    // Then attach parent's head ref and run `agent task check <parent> --job 1`.
+    // Because `wt` commits are not in `work`, the child's check badge relies on
     // `collect_batch_child_proofs` not over-filtering by `j.source`.
     let (res, err) = run_cli_with_cwd(
         &env,
@@ -6962,7 +6963,7 @@ fn task_batch_standalone_run_dir_basename_proofs_and_single_child_non_ff_squash_
         "run before the parent has a head ref: {err}"
     );
     let job = env.ctx.store().unwrap().get_job(1).unwrap().unwrap();
-    assert_eq!(job.source, "tools-batch-wt");
+    assert_eq!(job.source, "origin");
 
     run_cli(
         &env,
