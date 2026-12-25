@@ -2932,6 +2932,11 @@ inside `agent-busd` (keeping `crates/agent` and `crates/agent-index` Tokio-free)
   (`RESET_BOTH = 0`, `RESET_INBOUND = 1`, `RESET_OUTBOUND = 2`), mandatory
   clamped `I8` datagram bandwidth caps, bounded `send_window`, and piggybacked
   24-byte `PATH_TELEMETRY`.
+- **Passed sockets:** macOS can kill a socket whose sender closes its copy
+  while it is in transit, so the sender holds its copy until the receiver has
+  it: a split `open` caller closes its handshake socket, a listener registered
+  with `ack_fds` (`DataSockListener` always is) writes one `\n` per delivery,
+  and `agent-busd` answers a resolved target with `Received`.
 
 ### Remote attach over `stream.sock` (`g3d --fd`)
 

@@ -1282,6 +1282,8 @@ pub struct ListenerSpec {
     /// Optional host allowlist; `None` allows ALL trusted fleet peers (`§7.1` decision 5).
     pub allow_hosts: Option<Vec<String>>,
     pub meta: Option<serde_json::Value>,
+    /// The listener acks each delivery it has read; see [`agent_dp_wire::DataSockReq`].
+    pub ack_fds: bool,
 }
 
 // `ListenerAcceptNotice` lives canonically in `agent_dp_wire` and is re-exported above.
@@ -1504,9 +1506,13 @@ impl ListenerRegistry {
         }
 
         let reg = Arc::clone(self);
-        let cap = spec.capability;
+        let cap = spec.capability.clone();
         tokio::spawn(async move {
             let mut scratch = [0u8; 64];
+            // Our copies of sockets the listener hasn't acked yet, oldest first. While one is
+            // here we can't see the listener hang up on it, so only an `ack_fds` listener's
+            // sockets are kept.
+            let mut in_transit = VecDeque::new();
             loop {
                 if *shutdown_rx.borrow() {
                     break;
@@ -1525,16 +1531,18 @@ impl ListenerRegistry {
                             .map_err(|e| format!("sending accepted channel to listener: {e}"));
                         let failed = res.is_err();
                         let _ = delivery.done.send(res);
-                        drop(delivery.fds);
                         if failed {
                             break;
+                        }
+                        if spec.ack_fds {
+                            in_transit.push_back(delivery.fds);
                         }
                     }
                     rd = sock_arc.readable() => {
                         if rd.is_err() {
                             break;
                         }
-                        // Drain any stray bytes or detect peer FD close (EOF / ECONNRESET).
+                        // Take acks, drop stray bytes, or detect peer FD close (EOF / ECONNRESET).
                         match sock_arc.try_io(tokio::io::Interest::READABLE, || {
                             // SAFETY: valid open socket fd and scratch buffer.
                             let n = unsafe {
@@ -1552,7 +1560,10 @@ impl ListenerRegistry {
                             }
                         }) {
                             Ok(0) => break,
-                            Ok(_) => {}
+                            Ok(n) => {
+                                let acks = scratch[..n].iter().filter(|&&b| b == b'\n').count();
+                                in_transit.drain(..acks.min(in_transit.len()));
+                            }
                             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                             Err(_) => break,

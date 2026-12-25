@@ -1288,6 +1288,7 @@ fn dp_index_sync_v1_end_to_end_over_loopback_quic_data_sock() {
         "capability": CAPABILITY_INDEX_SYNC_V1,
         "modes": ["reliable_stream"],
         "paired_control": false,
+        "ack_fds": true,
     });
     let mut line = serde_json::to_vec(&listen_req).unwrap();
     line.push(b'\n');
@@ -1326,6 +1327,7 @@ fn dp_index_sync_v1_end_to_end_over_loopback_quic_data_sock() {
 
         for _ in 0..2 {
             let (n, mut ch_fd) = recv_one_fd_blocking(&listen_sock, &mut notice_buf).unwrap();
+            (&listen_sock).write_all(b"\n").unwrap(); // `ack_fds`
             ch_fd
                 .set_read_timeout(Some(Duration::from_secs(15)))
                 .unwrap();

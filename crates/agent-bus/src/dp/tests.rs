@@ -37,11 +37,12 @@ use crate::dp::endpoint::{
     target_resolver_fn,
 };
 use crate::dp::ipc::{
-    DpIpcClient, DpIpcResp, DpIpcServer, dp_socket_path, recv_fd_frame_async,
-    recv_fd_frame_blocking, send_fd_frame_async, send_fd_frame_blocking, verify_peer_uid,
+    DpIpcClient, DpIpcResp, DpIpcServer, DpIpcTargetReq, DpIpcTargetResp, dp_socket_path,
+    recv_fd_frame_async, recv_fd_frame_blocking, send_fd_frame_async, send_fd_frame_blocking,
+    verify_peer_uid,
 };
 use crate::dp::preamble::{
-    DP_ERROR_CODES, MAX_PREAMBLE_LINE, PreambleError, is_valid_dp_error_code,
+    DP_ERROR_CODES, DataChannelMode, MAX_PREAMBLE_LINE, PreambleError, is_valid_dp_error_code,
     normalize_dp_error_code, read_open_reply, read_open_req, write_open_reply, write_open_req,
 };
 use crate::dp::tls::{PeerTrustTable, parse_identity_key_der, sni_for_host};
@@ -2036,7 +2037,7 @@ async fn data_sock_ephemeral_adhoc_reliable_stream_and_fd_close_unregisters() {
         let mut s = StdUnixStream::connect(&hub_path_listen).unwrap();
         s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
         s.write_all(
-            br#"{"op":"listen","capability":"adhoc/tester/echo/v1","modes":["reliable_stream"]}"#,
+            br#"{"op":"listen","capability":"adhoc/tester/echo/v1","modes":["reliable_stream"],"ack_fds":true}"#,
         )
         .unwrap();
         s.write_all(b"\n").unwrap();
@@ -2055,6 +2056,7 @@ async fn data_sock_ephemeral_adhoc_reliable_stream_and_fd_close_unregisters() {
     let listener_handle = tokio::task::spawn_blocking(move || {
         let mut notice_buf = [0u8; 4096];
         let (n, mut ch_fd) = recv_one_fd_blocking(&listen_sock, &mut notice_buf).unwrap();
+        (&listen_sock).write_all(b"\n").unwrap(); // `ack_fds`
         let line = notice_buf[..n].split(|&b| b == b'\n').next().unwrap();
         let notice: serde_json::Value = serde_json::from_slice(line).unwrap();
         let _ = accepted_tx.send(notice);
@@ -2178,6 +2180,189 @@ async fn data_sock_ephemeral_adhoc_reliable_stream_and_fd_close_unregisters() {
 
     leaf_srv.shutdown().await;
     hub_srv.shutdown().await;
+    leaf_ep.shutdown().await;
+    hub_ep.shutdown().await;
+}
+
+/// Panics unless `end` is still connected with nothing to read. Asks the kernel: a fresh tokio
+/// socket says `WouldBlock` without looking.
+fn assert_still_open(end: &StdUnixStream) {
+    end.set_nonblocking(true).unwrap();
+    match (&*end).read(&mut [0u8; 8]) {
+        Err(e) => assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock),
+        Ok(n) => panic!("closed in transit: read {n} bytes"),
+    }
+}
+
+async fn wait_closed(end: StdUnixStream) {
+    end.set_nonblocking(true).unwrap();
+    let end = UnixStream::from_std(end).unwrap();
+    let got = tokio::time::timeout(TEST_TIMEOUT, read_to_eof_tokio_unix(&end)).await;
+    assert_eq!(got.expect("busd still holds its copy"), b"");
+}
+
+/// busd's copies of a delivery outlive the listener's, one ack letting go of the oldest and the
+/// listener closing letting go of the rest. A listener that never promised acks isn't waited for.
+#[tokio::test]
+async fn listener_deliveries_stay_open_here_until_acked() {
+    use crate::dp::channel::{ListenerAcceptNotice, ListenerRegistry, ListenerSpec};
+    use crate::dp::ipc::recv_one_fd_blocking;
+
+    for ack_fds in [true, false] {
+        let (busd, mut listener) = StdUnixStream::pair().unwrap();
+        busd.set_nonblocking(true).unwrap();
+        listener.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        let registry = ListenerRegistry::new();
+        let spec = ListenerSpec {
+            capability: "adhoc/tester/ack/v1".into(),
+            modes: vec![DataChannelMode::ReliableStream],
+            paired_control: Some(false),
+            max_channels: 4,
+            allow_hosts: None,
+            meta: None,
+            ack_fds,
+        };
+        let busd = UnixStream::from_std(busd).unwrap();
+        registry.register(spec, busd, stop_rx).await.unwrap();
+        assert_eq!(read_json_line_bytewise(&mut listener)["ok"], true);
+        let entry = registry.lookup_live("adhoc/tester/ack/v1").unwrap();
+
+        let mut ends = Vec::new();
+        for channel_id in [2, 4] {
+            let (end, app) = StdUnixStream::pair().unwrap();
+            let notice = ListenerAcceptNotice {
+                caller: "leaf".into(),
+                capability: "adhoc/tester/ack/v1".into(),
+                channel_id,
+                mode: DataChannelMode::ReliableStream,
+                paired_control: false,
+                framing: Default::default(),
+                max_datagram_payload: 0,
+                meta: None,
+            };
+            entry.deliver(&notice, vec![app]).await.unwrap();
+            drop(recv_one_fd_blocking(&listener, &mut [0u8; 4096]).unwrap());
+            ends.push(end);
+        }
+        let (second, first) = (ends.pop().unwrap(), ends.pop().unwrap());
+        if ack_fds {
+            assert_still_open(&first);
+            listener.write_all(b"\n").unwrap();
+            wait_closed(first).await;
+            assert_still_open(&second);
+            drop(listener);
+            wait_closed(second).await;
+        } else {
+            wait_closed(first).await;
+            wait_closed(second).await;
+        }
+    }
+}
+
+/// `agent bus run`'s half: its copy of a resolved socket outlives the send, until `Received`.
+#[tokio::test]
+async fn resolved_target_stays_open_in_bus_run_until_busd_has_it() {
+    use std::sync::mpsc::{Sender, channel};
+
+    // Dropped when the resolve worker's thread ends, after everything the worker owned.
+    struct OnThreadExit(Sender<()>);
+    impl Drop for OnThreadExit {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    thread_local! {
+        static WORKER: std::cell::RefCell<Option<OnThreadExit>> = const { std::cell::RefCell::new(None) };
+    }
+    struct OneStream(Mutex<Option<StdUnixStream>>, Mutex<Sender<()>>);
+    impl ServiceResolver for OneStream {
+        fn connect(&self, _: &str, _: &str) -> Result<ResolvedService, StreamDialError> {
+            let exit = OnThreadExit(self.1.lock().unwrap().clone());
+            WORKER.with(|w| *w.borrow_mut() = Some(exit));
+            Ok(ResolvedService {
+                stream: self.0.lock().unwrap().take().unwrap(),
+                on_close: None,
+            })
+        }
+    }
+
+    let (busd, bus_run) = StdUnixStream::pair().unwrap();
+    busd.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    let (service, target) = StdUnixStream::pair().unwrap();
+    let (exit_tx, exit_rx) = channel();
+    let resolver = Arc::new(OneStream(Mutex::new(Some(target)), Mutex::new(exit_tx)));
+    let bus_run_loop = std::thread::spawn(move || {
+        DpIpcClient::run_target_resolver_loop(bus_run, resolver, Arc::default())
+    });
+
+    let send = |msg: &DpIpcTargetReq| {
+        send_fd_frame_blocking(&busd, &serde_json::to_vec(msg).unwrap(), None).unwrap();
+    };
+    send(&DpIpcTargetReq::Resolve {
+        req_id: 7,
+        verified_caller: "leaf".into(),
+        service: "termd/agents".into(),
+    });
+    let (_, fd) = recv_fd_frame_blocking(&busd).unwrap();
+    drop(fd.expect("target fd"));
+    exit_rx.recv_timeout(TEST_TIMEOUT).expect("worker exit");
+    assert_still_open(&service);
+    send(&DpIpcTargetReq::Received { req_id: 7 });
+    wait_closed(service).await;
+    drop(busd);
+    bus_run_loop.join().unwrap().unwrap();
+}
+
+/// busd's half: it says `Received` as soon as a target FD arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn busd_reports_a_target_fd_received() {
+    let (hub_dir, hub_id) = make_identity("hub");
+    let (_leaf_dir, leaf_id) = make_identity("leaf");
+    let hub_cfg = DpConfig::hub("127.0.0.1:0".parse().unwrap());
+    let hub_ep = DpEndpoint::bind(&hub_id, trust_of(&[&leaf_id]), hub_cfg).unwrap();
+    let hub_addr = hub_ep.local_addr().unwrap().to_string();
+    let leaf_ep = DpEndpoint::bind(&leaf_id, trust_of(&[&hub_id]), DpConfig::leaf()).unwrap();
+    let dp_sock = dp_socket_path(hub_dir.path());
+    let ipc_srv = DpIpcServer::bind(&dp_sock, hub_ep.clone()).unwrap();
+
+    let bus_run = tokio::task::spawn_blocking(move || {
+        let sock = DpIpcClient::connect_target_resolver(&dp_sock).unwrap();
+        sock.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+        sock
+    })
+    .await
+    .unwrap();
+    let dial = tokio::spawn({
+        let leaf_ep = leaf_ep.clone();
+        async move {
+            let opened = leaf_ep.open_bi_stream("hub", "termd/agents", Some(&hub_addr), None);
+            opened.await.map(|_| ())
+        }
+    });
+    tokio::task::spawn_blocking(move || {
+        let read = || -> DpIpcTargetReq {
+            serde_json::from_slice(&recv_fd_frame_blocking(&bus_run).unwrap().0).unwrap()
+        };
+        let DpIpcTargetReq::Resolve { req_id, .. } = read() else {
+            panic!("expected a resolve first");
+        };
+        let (_service, target) = StdUnixStream::pair().unwrap();
+        let resp = DpIpcTargetResp {
+            req_id,
+            ok: true,
+            code: String::new(),
+            message: String::new(),
+        };
+        let resp = serde_json::to_vec(&resp).unwrap();
+        send_fd_frame_blocking(&bus_run, &resp, Some(target.as_raw_fd())).unwrap();
+        assert_eq!(read(), DpIpcTargetReq::Received { req_id });
+    })
+    .await
+    .unwrap();
+    let _ = dial.await;
+
+    ipc_srv.shutdown().await;
     leaf_ep.shutdown().await;
     hub_ep.shutdown().await;
 }
@@ -2324,7 +2509,7 @@ async fn data_sock_split_ctrl_data_fd_datagrams_i8_latest_wins_reset_and_telemet
         let mut s = StdUnixStream::connect(&hub_p).unwrap();
         s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
         s.write_all(
-            br#"{"op":"listen","capability":"stage.media/v1","modes":["latest_wins","datagram"],"paired_control":true}"#,
+            br#"{"op":"listen","capability":"stage.media/v1","modes":["latest_wins","datagram"],"paired_control":true,"ack_fds":true}"#,
         )
         .unwrap();
         s.write_all(b"\n").unwrap();
@@ -2344,6 +2529,7 @@ async fn data_sock_split_ctrl_data_fd_datagrams_i8_latest_wins_reset_and_telemet
         let mut buf = [0u8; 4096];
         let (n, mut ctrl_fd, mut data_fd) =
             recv_split_pair_blocking(&listen_sock, &mut buf).unwrap();
+        (&listen_sock).write_all(b"\n").unwrap(); // `ack_fds`
         let notice: serde_json::Value =
             serde_json::from_slice(buf[..n].split(|&b| b == b'\n').next().unwrap()).unwrap();
         assert_eq!(notice["caller"], "leaf");
@@ -3243,7 +3429,7 @@ async fn data_sock_channels_do_not_starve_stream_sock_service_caps() {
         let mut s = StdUnixStream::connect(&hs).unwrap();
         s.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
         s.write_all(
-            br#"{"op":"listen","capability":"stage.caps/v1","modes":["reliable_stream"],"paired_control":false,"max_channels":4}"#,
+            br#"{"op":"listen","capability":"stage.caps/v1","modes":["reliable_stream"],"paired_control":false,"max_channels":4,"ack_fds":true}"#,
         )
         .unwrap();
         s.write_all(b"\n").unwrap();
@@ -3292,6 +3478,7 @@ async fn data_sock_channels_do_not_starve_stream_sock_service_caps() {
         let srv_fut = tokio::task::spawn_blocking(move || {
             let mut buf = [0u8; 4096];
             let (_n, fd) = recv_one_fd_blocking(&listen_sock, &mut buf).unwrap();
+            (&listen_sock).write_all(b"\n").unwrap(); // `ack_fds`
             (listen_sock, fd)
         });
         let cli_fd = cli_fut.await.unwrap();

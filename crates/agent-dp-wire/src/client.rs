@@ -436,6 +436,7 @@ impl DataSockListener {
             max_channels: params.max_channels,
             allow_hosts: params.allow_hosts,
             meta: params.meta,
+            ack_fds: true,
         };
         let line = encode_json_line(&req)?;
         write_all_deadline(&stream, &line, deadline)?;
@@ -502,6 +503,14 @@ impl DataSockListener {
                         self.capability
                     )),
                 })?;
+        // The sockets are ours now, so busd can drop its copies (`ack_fds`). One ack per line
+        // read, even a line we go on to reject: busd matches acks to deliveries by order. A
+        // failed write means busd is gone, which the next accept reports.
+        let _ = write_all_deadline(
+            &self.stream,
+            b"\n",
+            deadline_after(DEFAULT_HANDSHAKE_TIMEOUT),
+        );
         self.parse_delivery(&line, fds)
     }
 
@@ -885,7 +894,7 @@ mod tests {
             let line = read_line_exact_deadline(&s, 4096, Instant::now() + Duration::from_secs(2))
                 .unwrap();
             let req: DataSockReq = serde_json::from_slice(&line).unwrap();
-            assert!(matches!(req, DataSockReq::Listen { .. }));
+            assert!(matches!(req, DataSockReq::Listen { ack_fds: true, .. }));
             s.write_all(b"{\"ok\":true}\n").unwrap();
 
             let (mut peer_srv, peer_cli) = UnixStream::pair().unwrap();
@@ -902,10 +911,13 @@ mod tests {
             let mut raw = serde_json::to_vec(&notice).unwrap();
             raw.push(b'\n');
             send_all_with_fds(&s, &raw, &[peer_cli.as_fd()]).unwrap();
-            drop(peer_cli);
             peer_srv.write_all(b"SYNC").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let ack = read_line_exact_deadline(&s, 64, deadline).expect("ack");
+            assert!(ack.is_empty(), "an ack is a bare newline: {ack:?}");
+            drop(peer_cli);
             // Keep server socket alive briefly until client tests stop_fd.
-            let _ = read_line_exact_deadline(&s, 64, Instant::now() + Duration::from_secs(2));
+            let _ = read_line_exact_deadline(&s, 64, deadline);
         });
 
         let mut reg = DataSockListener::register(

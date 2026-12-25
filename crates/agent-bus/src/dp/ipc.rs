@@ -126,6 +126,9 @@ pub enum DpIpcTargetReq {
         verified_caller: String,
         service: String,
     },
+    /// The target FD for `req_id` arrived, so `agent bus run` can close its own copy: macOS
+    /// can kill a socket whose sender closes it in transit.
+    Received { req_id: u64 },
     /// Stream close notification so `agent bus run` invokes its `command_log`
     /// `on_close` audit hook (`I3`).
     Closed {
@@ -1059,7 +1062,7 @@ async fn run_ipc_target_resolver_channel(
     let (tx, mut rx) = mpsc::unbounded_channel::<DpIpcTargetReq>();
     let pending: Arc<Mutex<HashMap<u64, PendingTargetReply>>> =
         Arc::new(Mutex::new(HashMap::new()));
-    let tx_late_close = tx.clone();
+    let to_bus_run = tx.clone();
     let resolver = Arc::new(IpcTargetResolver {
         tx,
         pending: Arc::clone(&pending),
@@ -1126,6 +1129,11 @@ async fn run_ipc_target_resolver_channel(
             drop(fd);
             break;
         };
+        if fd.is_some() {
+            let _ = to_bus_run.send(DpIpcTargetReq::Received {
+                req_id: resp.req_id,
+            });
+        }
         let waiter = pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1134,7 +1142,7 @@ async fn run_ipc_target_resolver_channel(
             if let Err((late_resp, late_fd)) = tx_reply.send((resp, fd)) {
                 drop(late_fd);
                 if late_resp.ok {
-                    let _ = tx_late_close.send(DpIpcTargetReq::Closed {
+                    let _ = to_bus_run.send(DpIpcTargetReq::Closed {
                         req_id: late_resp.req_id,
                         reason: "resolve_timeout".to_string(),
                         duration_ms: 0,
@@ -1144,7 +1152,7 @@ async fn run_ipc_target_resolver_channel(
         } else {
             drop(fd);
             if resp.ok {
-                let _ = tx_late_close.send(DpIpcTargetReq::Closed {
+                let _ = to_bus_run.send(DpIpcTargetReq::Closed {
                     req_id: resp.req_id,
                     reason: "resolve_timeout".to_string(),
                     duration_ms: 0,
@@ -1579,6 +1587,9 @@ impl DpIpcClient {
         let close_hooks: Arc<Mutex<HashMap<u64, StreamCloseHook>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let closed_early: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(HashSet::new()));
+        // Resolved sockets sent to busd that it hasn't said it `Received` yet.
+        let in_transit: Arc<Mutex<HashMap<u64, StdUnixStream>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let disconnected = Arc::new(AtomicBool::new(false));
         let mut workers: Vec<std::thread::JoinHandle<()>> = Vec::new();
 
@@ -1611,6 +1622,7 @@ impl DpIpcClient {
                     let ws = Arc::clone(&write_sock);
                     let hooks_cl = Arc::clone(&close_hooks);
                     let early_cl = Arc::clone(&closed_early);
+                    let transit_cl = Arc::clone(&in_transit);
                     let disc_cl = Arc::clone(&disconnected);
                     if let Ok(h) = std::thread::Builder::new()
                         .name(format!("bus-dp-resolve-{req_id}"))
@@ -1644,12 +1656,22 @@ impl DpIpcClient {
                                     code: String::new(),
                                     message: String::new(),
                                 };
+                                // Kept before it is sent, or `Received` could come first and
+                                // leave it here for good.
+                                let raw = stream.as_raw_fd();
+                                transit_cl
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(req_id, stream);
                                 let send_ok = serde_json::to_vec(&resp).ok().is_some_and(|bytes| {
                                     let guard = ws.lock().unwrap_or_else(|e| e.into_inner());
-                                    send_fd_frame_blocking(&guard, &bytes, Some(stream.as_raw_fd()))
-                                        .is_ok()
+                                    send_fd_frame_blocking(&guard, &bytes, Some(raw)).is_ok()
                                 });
                                 if !send_ok {
+                                    transit_cl
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&req_id);
                                     let hook = hooks_cl
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
@@ -1686,6 +1708,12 @@ impl DpIpcClient {
                             let _ = send_fd_frame_blocking(&guard, &bytes, None);
                         }
                     }
+                }
+                DpIpcTargetReq::Received { req_id } => {
+                    in_transit
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&req_id);
                 }
                 DpIpcTargetReq::Closed {
                     req_id,

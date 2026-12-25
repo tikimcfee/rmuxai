@@ -2,12 +2,15 @@
 //! inside `agent-busd` alongside `<bus_dir>/dp.sock` (`PLAN.md §4.1`, §4.4B).
 //!
 //! Serves two newline-terminated JSON operations (`<= 4096 B`):
-//! - `{"op":"listen","capability":"...","modes":[...],"paired_control":opt,"max_channels":opt,"allow_hosts":opt,"meta":opt}\n`
+//! - `{"op":"listen","capability":"...","modes":[...],"paired_control":opt,"max_channels":opt,"allow_hosts":opt,"meta":opt,"ack_fds":bool}\n`
 //!   Ephemeral FD-bound registration: stays registered strictly while the Unix
 //!   socket FD stays open (ZERO `ttl_s` timers, `J9`). Accepted channels are
 //!   delivered as a 1-line JSON [`ListenerAcceptNotice`] + `SCM_RIGHTS` FD(s):
 //!   1 FD for plain `reliable_stream`, or 2 FDs `(ctrl_fd, data_fd)` in ONE
 //!   `SCM_RIGHTS` message for `paired_control = true` / `datagram` / `latest_wins`.
+//!   With `ack_fds = true` the listener writes one `\n` back per delivery line it has read,
+//!   and busd holds its copies of the FD(s) until then. Without it they close once sent, and
+//!   a listener on macOS can receive a dead socket.
 //! - `{"op":"open","host":"...","capability":"...","mode":"...","paired_control":bool,"framing":"...","max_bandwidth_bps":opt,"max_msg_bytes":opt,"meta":opt}\n`
 //!   - Plain `reliable_stream` (`paired_control = false`): in-place upgrade
 //!     directly on this `data.sock` connection (`{"ok":true,...}\n` then raw or
@@ -133,6 +136,7 @@ async fn handle_data_sock_conn(
             max_channels,
             allow_hosts,
             meta,
+            ack_fds,
         } => {
             if let Err(msg) = validate_capability(&capability) {
                 let _ = write_err_reply(&sock, STREAM_ERR_BAD_REQUEST, &msg).await;
@@ -161,6 +165,7 @@ async fn handle_data_sock_conn(
                 max_channels: effective_max,
                 allow_hosts,
                 meta,
+                ack_fds,
             };
             if let Err((code, msg)) = endpoint.register_listener(spec, sock).await {
                 // Note: `register_listener` only takes ownership of `sock`; if it fails

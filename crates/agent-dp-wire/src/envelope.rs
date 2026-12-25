@@ -382,6 +382,11 @@ pub enum DataSockReq {
         allow_hosts: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         meta: Option<serde_json::Value>,
+        /// The listener writes one `\n` back for each delivery line it has read, and busd
+        /// keeps its copies of that delivery's sockets open until then. macOS can kill a
+        /// socket whose sender closes its copy in transit, so a listener there needs this.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        ack_fds: bool,
     },
     Open {
         host: String,

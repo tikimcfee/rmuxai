@@ -408,7 +408,7 @@ fn dp_e2e_data_sock_adhoc_allow_hosts_split_and_command_log_audit() {
     listen_sock.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
     listen_sock
         .write_all(
-            b"{\"op\":\"listen\",\"capability\":\"adhoc/tester/echo/v1\",\"modes\":[\"reliable_stream\"]}\n",
+            b"{\"op\":\"listen\",\"capability\":\"adhoc/tester/echo/v1\",\"modes\":[\"reliable_stream\"],\"ack_fds\":true}\n",
         )
         .unwrap();
     let ack = read_line_bytewise(&mut listen_sock);
@@ -417,6 +417,7 @@ fn dp_e2e_data_sock_adhoc_allow_hosts_split_and_command_log_audit() {
     let srv_echo = std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         let (_n, mut ch_fd) = recv_one_fd_blocking(&listen_sock, &mut buf).unwrap();
+        (&listen_sock).write_all(b"\n").unwrap(); // `ack_fds`
         ch_fd.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
         let mut data = Vec::new();
         ch_fd.read_to_end(&mut data).unwrap();
@@ -486,7 +487,7 @@ fn dp_e2e_data_sock_adhoc_allow_hosts_split_and_command_log_audit() {
     split_listen.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
     split_listen
         .write_all(
-            b"{\"op\":\"listen\",\"capability\":\"stage.video/v1\",\"modes\":[\"latest_wins\"],\"paired_control\":true}\n",
+            b"{\"op\":\"listen\",\"capability\":\"stage.video/v1\",\"modes\":[\"latest_wins\"],\"paired_control\":true,\"ack_fds\":true}\n",
         )
         .unwrap();
     assert_eq!(read_line_bytewise(&mut split_listen)["ok"], true);
@@ -495,6 +496,7 @@ fn dp_e2e_data_sock_adhoc_allow_hosts_split_and_command_log_audit() {
         let mut buf = [0u8; 4096];
         let (_n, mut ctrl_fd, mut data_fd) =
             recv_split_pair_blocking(&split_listen, &mut buf).unwrap();
+        (&split_listen).write_all(b"\n").unwrap(); // `ack_fds`
         ctrl_fd.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
         data_fd.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
 
