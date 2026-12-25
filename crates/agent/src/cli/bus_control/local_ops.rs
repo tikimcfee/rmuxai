@@ -210,11 +210,13 @@ fn run_local_only_op(
             if req.manage.usage_budget_ms <= 0 {
                 req.manage.usage_budget_ms = DEFAULT_VIEW_USAGE_BUDGET_MS;
             }
+            let alive_hosts = shared.remote_hub.alive_hosts_snapshot();
             let live_bus = super::super::manage::LiveViewBus {
                 nc: &shared.nc,
                 bus_ctx: ctx,
                 own_host: &shared.own_host,
                 serves_tasks: shared.serves_tasks,
+                alive_hosts: &alive_hosts,
                 version_stamp: Some(version_stamp),
                 rpc: Some((shared.rpc.as_ref(), slot)),
             };

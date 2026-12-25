@@ -461,3 +461,27 @@ fn test_keys_terminal_over_the_bus() {
     assert_eq!(v["typed"], false, "{out}");
     assert_eq!(v["reason"], "no_terminal", "{out}");
 }
+
+#[test]
+fn test_merge_peer_hosts_unions_trusted_and_alive_case_insensitively() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus_dir = dir.path().join("bus");
+    std::fs::create_dir_all(&bus_dir).unwrap();
+    let hub_id = agent_bus::init_identity(dir.path().join("hub-id"), "hub").unwrap();
+    agent_bus::trust_peer(&bus_dir, hub_id.public_bundle("")).unwrap();
+
+    let merged = super::remote::merge_peer_hosts(
+        &bus_dir,
+        "tablet",
+        vec!["hub".to_string()],
+        vec![
+            "hub".to_string(),
+            "HUB".to_string(),
+            "Spoke-M2".to_string(),
+            "spoke-roam".to_string(),
+            "tablet".to_string(),
+            "TABLET".to_string(),
+        ],
+    );
+    assert_eq!(merged, vec!["hub", "Spoke-M2", "spoke-roam"]);
+}

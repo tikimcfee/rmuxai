@@ -220,4 +220,17 @@ impl ControlShared {
             MAX_CONTROL_RECV_BYTES_PER_ITER
         }
     }
+
+    /// Resolves `host` against `own_host`, static `peers/*.json`, and live
+    /// Zenoh `rmux/*/alive` hosts so mixed-case transitive spokes resolve
+    /// cleanly even without a local peer file.
+    pub(super) fn resolve_host(&self, host: &str) -> String {
+        let alive = self.remote_hub.alive_hosts_snapshot();
+        agent_bus::canonical_host_with_extra(
+            &self.bus_dir,
+            &self.own_host,
+            host,
+            alive.iter().map(String::as_str),
+        )
+    }
 }

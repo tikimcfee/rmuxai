@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use agent_base::util::sanitize_terminal;
 #[cfg(test)]
 use agent_bus::Context;
-use agent_bus::{OP_TASKS, canonical_host, validate_host};
+use agent_bus::{OP_TASKS, validate_host};
 use agent_wire::{ControlResponse, OP_SPAWN, SpawnRequest, SpawnResponse};
 
 use super::ControlShared;
@@ -355,13 +355,13 @@ fn run_control_spawn_pipeline(
         if let Err(e) = validate_host(target) {
             return err_line(true, format!("{e:#}"));
         }
-        Some(canonical_host(&shared.bus_dir, &shared.own_host, target))
+        Some(shared.resolve_host(target))
     };
     let req_host = spawn_req
         .host
         .as_deref()
         .filter(|h| !h.is_empty())
-        .map(|h| canonical_host(&shared.bus_dir, &shared.own_host, h));
+        .map(|h| shared.resolve_host(h));
     if let (Some(eh), Some(rh)) = (&env_host, &req_host)
         && !eh.eq_ignore_ascii_case(rh)
     {

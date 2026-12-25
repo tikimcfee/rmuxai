@@ -10,8 +10,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use agent_bus::{
-    ClientFocus, Conn, canonical_host, publish_client_focus, validate_bot, validate_client,
-    validate_host, validate_terminal,
+    ClientFocus, Conn, publish_client_focus, validate_bot, validate_client, validate_host,
+    validate_terminal,
 };
 use agent_service::AgentService;
 use agent_store::Store;
@@ -72,13 +72,23 @@ impl FocusRegistry {
         }
     }
 
-    pub(super) fn set(&self, conn_id: u64, params: FocusSetParams) -> anyhow::Result<ClientFocus> {
+    pub(super) fn set(
+        &self,
+        conn_id: u64,
+        params: FocusSetParams,
+        alive_hosts: &[String],
+    ) -> anyhow::Result<ClientFocus> {
         validate_client(&params.client)?;
         let target_host = if params.target_host.is_empty() {
             self.own_host.clone()
         } else {
             validate_host(&params.target_host)?;
-            canonical_host(&self.bus_dir, &self.own_host, &params.target_host)
+            agent_bus::canonical_host_with_extra(
+                &self.bus_dir,
+                &self.own_host,
+                &params.target_host,
+                alive_hosts.iter().map(String::as_str),
+            )
         };
         let for_bot = match params.for_bot {
             Some(b) if !b.is_empty() => {

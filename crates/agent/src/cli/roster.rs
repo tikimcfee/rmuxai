@@ -19,7 +19,8 @@ use agent_bus::{Context, RpcClient};
 use super::command::{ArgRule, Def, Doc};
 use super::friction::{friction_caller, stamp};
 use super::remote::{
-    call_remote, canonical_host, is_no_responders, is_remote_host, trusted_hosts,
+    call_remote, canonical_host, is_no_responders, is_remote_host, live_alive_hosts,
+    merge_peer_hosts, trusted_hosts,
 };
 use super::root::Ctx;
 use super::sessions::tab_align;
@@ -175,11 +176,11 @@ pub(crate) fn gather_rosters(ctx: &Ctx, host: &str) -> anyhow::Result<Vec<HostRo
     }
     let mut hosts = vec![local_roster(ctx)?];
     let local = hosts[0].host.to_ascii_lowercase();
-    let peers: Vec<String> = trusted_hosts(ctx)
+    let trusted: Vec<String> = trusted_hosts(ctx)
         .into_iter()
         .filter(|p| !p.is_empty() && p.to_ascii_lowercase() != local)
         .collect();
-    if peers.is_empty() {
+    if trusted.is_empty() {
         return Ok(hosts);
     }
     let nc = match ctx.bus_connect() {
@@ -187,15 +188,17 @@ pub(crate) fn gather_rosters(ctx: &Ctx, host: &str) -> anyhow::Result<Vec<HostRo
         Err(e) if agent_bus::is_no_bus(&e) => {
             ctx.hint(format!(
                 "no agent bus runs here, so this is this host only, without {} (agent bus start)",
-                peers.join(", ")
+                trusted.join(", ")
             ));
-            hosts.extend(peers.iter().map(|p| {
+            hosts.extend(trusted.iter().map(|p| {
                 HostRoster::unread(p, "no agent bus runs here", "here: agent bus start")
             }));
             return Ok(hosts);
         }
         Err(e) => return Err(e.context("connecting to the agent bus")),
     };
+    let alive = live_alive_hosts(&nc, &Context::background());
+    let peers = merge_peer_hosts(ctx.cfg().bus_dir(), &hosts[0].host, trusted, alive);
     let rpc = RpcClient::new(nc.clone(), Duration::ZERO);
     let read: Vec<HostRoster> = std::thread::scope(|s| {
         let handles: Vec<_> = peers

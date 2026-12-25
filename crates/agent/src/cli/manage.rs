@@ -25,7 +25,9 @@ use anyhow::Context as _;
 use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 
 use super::output::plural;
-use super::remote::{call_remote, canonical_host, trusted_hosts};
+use super::remote::{
+    call_remote, canonical_host, live_alive_hosts, merge_peer_hosts, trusted_hosts,
+};
 use super::root::Ctx;
 use super::sessions::{parse_since, workgroup_agents};
 use super::task_route;
@@ -57,6 +59,9 @@ pub(crate) struct LiveViewBus<'a> {
     pub bus_ctx: &'a Context,
     pub own_host: &'a str,
     pub serves_tasks: bool,
+    /// Snapshot of currently alive hosts from `RemoteEventsHub` (`rmux/*/alive`),
+    /// unioned with static `peers/*.json` so spokes discover transitive peers.
+    pub alive_hosts: &'a [String],
     /// Pre-read `(bus_instance, host_ver)` captured before reading SQLite when
     /// building the local `HostView` directly (fallback when `rpc` is `None`).
     pub version_stamp: Option<(&'a str, u64)>,
@@ -100,7 +105,15 @@ pub(crate) fn assemble_view(
 
     let own_host = live_bus.map(|lb| lb.own_host).unwrap_or(&ctx.cfg().host);
     let bus_dir = ctx.cfg().bus_dir();
-    let canon = |h: &str| agent_bus::canonical_host(&bus_dir, own_host, h);
+    let alive_hosts: &[String] = live_bus.map(|lb| lb.alive_hosts).unwrap_or(&[]);
+    let canon = |h: &str| {
+        agent_bus::canonical_host_with_extra(
+            &bus_dir,
+            own_host,
+            h,
+            alive_hosts.iter().map(String::as_str),
+        )
+    };
     let is_remote = |h: &str| !h.is_empty() && !canon(h).eq_ignore_ascii_case(own_host);
 
     let host_list = if !view_req.hosts.is_empty() {
@@ -109,7 +122,10 @@ pub(crate) fn assemble_view(
             let h = raw.trim();
             agent_bus::validate_host(h).map_err(|e| anyhow::anyhow!("hosts: {e:#}"))?;
             let h = canon(h);
-            if !out.contains(&h) {
+            if !out
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&h))
+            {
                 out.push(h);
             }
         }
@@ -369,11 +385,50 @@ pub(crate) fn parse_host_list(ctx: &Ctx, raw: &str) -> anyhow::Result<Vec<String
     Ok(out)
 }
 
-/// Every trusted peer's view, asked at once. One that doesn't answer is
-/// unreachable, with why; with no bus running here, so is every peer.
+/// Every trusted or currently alive peer's view, asked at once. One that
+/// doesn't answer is unreachable, with why; with no bus running here, every
+/// trusted peer is reported unreachable.
 fn peer_hosts(ctx: &Ctx, req: &Request, live_bus: Option<LiveViewBus<'_>>) -> Vec<HostView> {
-    let peers = trusted_hosts(ctx);
-    query_peers(ctx, &peers, req, live_bus)
+    let trusted = trusted_hosts(ctx);
+    let bus_dir = ctx.cfg().bus_dir();
+    if let Some(lb) = live_bus {
+        let peers = merge_peer_hosts(
+            &bus_dir,
+            lb.own_host,
+            trusted,
+            lb.alive_hosts.iter().cloned(),
+        );
+        return query_peers_with_conn(&peers, req, lb.nc, lb.bus_ctx);
+    }
+    if trusted.is_empty() {
+        return Vec::new();
+    }
+    match ctx.bus_connect() {
+        Ok(nc) => {
+            let bg_ctx = Context::background();
+            let alive = live_alive_hosts(&nc, &bg_ctx);
+            let peers = merge_peer_hosts(&bus_dir, &ctx.cfg().host, trusted, alive);
+            let hvs = query_peers_with_conn(&peers, req, &nc, &bg_ctx);
+            nc.close();
+            hvs
+        }
+        Err(e) => {
+            let why = if agent_bus::is_no_bus(&e) {
+                "no agent bus runs here (agent bus start)".to_string()
+            } else {
+                format!("connecting to the agent bus: {e:#}")
+            };
+            trusted
+                .into_iter()
+                .map(|p| HostView {
+                    host: p,
+                    reachable: false,
+                    error: why.clone(),
+                    ..HostView::default()
+                })
+                .collect()
+        }
+    }
 }
 
 /// Builds this host's [`HostView`], routing through `RpcServer`'s
@@ -417,40 +472,51 @@ fn query_peers(
     if peers.is_empty() {
         return Vec::new();
     }
+    if let Some(lb) = live_bus {
+        return query_peers_with_conn(peers, req, lb.nc, lb.bus_ctx);
+    }
+    match ctx.bus_connect() {
+        Ok(nc) => {
+            let bg_ctx = Context::background();
+            let hvs = query_peers_with_conn(peers, req, &nc, &bg_ctx);
+            nc.close();
+            hvs
+        }
+        Err(e) => {
+            let why = if agent_bus::is_no_bus(&e) {
+                "no agent bus runs here (agent bus start)".to_string()
+            } else {
+                format!("connecting to the agent bus: {e:#}")
+            };
+            peers
+                .iter()
+                .map(|p| HostView {
+                    host: p.clone(),
+                    reachable: false,
+                    error: why.clone(),
+                    ..HostView::default()
+                })
+                .collect()
+        }
+    }
+}
+
+fn query_peers_with_conn(
+    peers: &[String],
+    req: &Request,
+    nc: &Conn,
+    bctx: &Context,
+) -> Vec<HostView> {
+    if peers.is_empty() {
+        return Vec::new();
+    }
     let unreachable = |host: &str, why: String| HostView {
         host: host.to_string(),
         reachable: false,
         error: why,
         ..HostView::default()
     };
-    let owned_nc: Option<Conn>;
-    let bg_ctx: Option<Context>;
-    let nc_ref: &Conn;
-    if let Some(lb) = live_bus {
-        owned_nc = None;
-        bg_ctx = None;
-        nc_ref = lb.nc;
-    } else {
-        match ctx.bus_connect() {
-            Ok(nc) => {
-                owned_nc = Some(nc);
-                bg_ctx = Some(Context::background());
-                nc_ref = owned_nc.as_ref().unwrap();
-            }
-            Err(e) => {
-                let why = if agent_bus::is_no_bus(&e) {
-                    "no agent bus runs here (agent bus start)".to_string()
-                } else {
-                    format!("connecting to the agent bus: {e:#}")
-                };
-                return peers.iter().map(|p| unreachable(p, why.clone())).collect();
-            }
-        }
-    }
-    let bctx = live_bus
-        .map(|lb| lb.bus_ctx)
-        .unwrap_or_else(|| bg_ctx.as_ref().unwrap());
-    let rpc = RpcClient::new(nc_ref.clone(), Duration::ZERO);
+    let rpc = RpcClient::new(nc.clone(), Duration::ZERO);
     let next_idx = AtomicUsize::new(0);
     let slots: Vec<Mutex<Option<HostView>>> = (0..peers.len()).map(|_| Mutex::new(None)).collect();
     let worker_count = peers.len().min(MAX_VIEW_PEER_WORKERS);
@@ -477,9 +543,6 @@ fn query_peers(
             });
         }
     });
-    if let Some(nc) = owned_nc {
-        nc.close();
-    }
     slots
         .into_iter()
         .zip(peers)

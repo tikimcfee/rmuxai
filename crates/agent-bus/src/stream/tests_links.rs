@@ -711,3 +711,101 @@ fn wake_timeline_host_ready_emits_up_and_down_lines() {
         "expected host_ready up/down lines in:\n{logged}"
     );
 }
+
+#[test]
+fn dial_gate_and_open_case_fold_live_hosts_without_peer_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let bus_dir = dir.path().join("bus");
+    std::fs::create_dir_all(&bus_dir).unwrap();
+    // Empty `peers/` dir: spoke has NO static `Spoke-M2.json` peer bundle on disk.
+    let session = in_process_zenoh_session();
+    let conn = crate::client::Conn::from_test_session(session, "tablet");
+    let tracker = LinkTracker::with_options(
+        "tablet",
+        Some(bus_dir),
+        STREAM_WINDOW,
+        Duration::from_secs(2),
+    );
+    {
+        let mut st = tracker.state.lock().unwrap();
+        st.bus_up = true;
+        st.conn = Some(conn.clone());
+        st.alive_hosts.insert("Spoke-M2".to_string());
+        st.serves_stream_hosts.insert("Spoke-M2".to_string());
+        st.serves_dp_hosts.insert("Spoke-M2".to_string());
+        st.seen_hosts.insert("Spoke-M2".to_string());
+    }
+
+    // Lowercase spoke dial resolves against live `alive_hosts` -> canonical `"Spoke-M2"` (no NoHost).
+    let (canon, gate) = tracker.check_dial_gate("spoke-m2", "termd/agents");
+    assert_eq!(canon, "Spoke-M2");
+    assert!(gate.expect("gate must pass for live transitive spoke"));
+
+    // `open_with_host` sends the open query to canonical `rmux/Spoke-M2/stream/open/tablet`
+    // (NOT lowercased `rmux/spoke-m2/...`). Answer the in-process local flush
+    // barrier so B2 step 1 proceeds to step 2 with zero external busd.
+    let _flush_qbl = conn
+        .session()
+        .declare_queryable(&crate::contract::subject_local("tablet", "flush"))
+        .callback(|query| {
+            let _ = query
+                .reply(query.key_expr().clone(), Vec::<u8>::new())
+                .wait();
+        })
+        .wait()
+        .unwrap();
+    let seen_key = Arc::new(Mutex::new(None::<String>));
+    let seen_key_cb = Arc::clone(&seen_key);
+    let open_key = subject_stream_open("Spoke-M2", "tablet");
+    let _qbl = conn
+        .session()
+        .declare_queryable(&open_key)
+        .callback(move |query| {
+            *seen_key_cb.lock().unwrap() = Some(query.key_expr().as_str().to_string());
+            let reply = serde_json::to_vec(&crate::contract::StreamOpenReply {
+                ok: false,
+                code: "not_found".to_string(),
+                message: "sentinel refused by canonical key".to_string(),
+                init_window: 0,
+            })
+            .unwrap();
+            let _ = query.reply(query.key_expr().clone(), reply).wait();
+        })
+        .wait()
+        .unwrap();
+    let (opened_host, open_res) = tracker.open_with_host("spoke-m2", "termd/agents");
+    assert_eq!(opened_host, "Spoke-M2");
+    let err = open_res.err().expect("sentinel error reply");
+    assert_eq!(err.code, StreamErrorCode::NotFound);
+    assert_eq!(
+        seen_key.lock().unwrap().as_deref(),
+        Some(open_key.as_str()),
+        "open query must use canonical mixed-case host keyexpr"
+    );
+
+    // Dropping `serves/stream` -> NotReady (still canonical `"Spoke-M2"`, NOT NoHost).
+    {
+        let mut st = tracker.state.lock().unwrap();
+        st.serves_stream_hosts.remove("Spoke-M2");
+    }
+    let (canon, gate) = tracker.check_dial_gate("SPOKE-M2", "termd/agents");
+    assert_eq!(canon, "Spoke-M2");
+    assert_eq!(gate.unwrap_err().code, StreamErrorCode::NotReady);
+
+    // Dropping `alive` while remaining in `seen_hosts` -> HostOffline (NOT NoHost).
+    {
+        let mut st = tracker.state.lock().unwrap();
+        st.alive_hosts.remove("Spoke-M2");
+    }
+    let (canon, gate) = tracker.check_dial_gate("spoke-m2", "termd/agents");
+    assert_eq!(canon, "Spoke-M2");
+    assert_eq!(gate.unwrap_err().code, StreamErrorCode::HostOffline);
+
+    // Truly unknown host still fails with StreamErrorCode::NoHost.
+    let (canon, gate) = tracker.check_dial_gate("ghost-host", "termd/agents");
+    assert_eq!(canon, "ghost-host");
+    assert_eq!(gate.unwrap_err().code, StreamErrorCode::NoHost);
+    let (opened_host, open_res) = tracker.open_with_host("ghost-host", "termd/agents");
+    assert_eq!(opened_host, "ghost-host");
+    assert_eq!(open_res.err().unwrap().code, StreamErrorCode::NoHost);
+}

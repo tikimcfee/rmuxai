@@ -8,7 +8,9 @@ use agent_service::AgentService;
 use serde::Serialize;
 
 use super::command::{ArgRule, Def, Doc};
-use super::remote::{call_remote, canonical_host, is_remote_host, trusted_hosts};
+use super::remote::{
+    call_remote, canonical_host, is_remote_host, live_alive_hosts, merge_peer_hosts, trusted_hosts,
+};
 use super::root::Ctx;
 
 // `agent fleet`
@@ -246,33 +248,35 @@ fn write_flat_jsonl(ctx: &Ctx, view: &FleetView) -> anyhow::Result<()> {
     ctx.write_out(&buf)
 }
 
-/// This host and every trusted peer, each peer asked through the bus. With no
-/// bus running, this host alone, said in a hint.
+/// This host and every trusted or currently alive peer, each peer asked
+/// through the bus. With no bus running, this host alone, said in a hint.
 pub(crate) fn gather_view(ctx: &Ctx, report: bool) -> anyhow::Result<FleetView> {
     let local = local_host(ctx.service()?, report)?;
     let opts = fleet::Options {
         report,
         ..Default::default()
     };
-    let peers = trusted_hosts(ctx);
+    let trusted = trusted_hosts(ctx);
     match ctx.bus_connect() {
         Ok(nc) => {
+            let alive = live_alive_hosts(&nc, &agent_bus::Context::background());
+            let peers = merge_peer_hosts(ctx.cfg().bus_dir(), &local.host, trusted, alive);
             let rpc = RpcClient::new(nc.clone(), Duration::ZERO);
             let view = fleet::gather(local, Some(&rpc), &peers, &opts);
             nc.close();
             Ok(view)
         }
         Err(e) if agent_bus::is_no_bus(&e) => {
-            let hint = if peers.is_empty() {
+            let hint = if trusted.is_empty() {
                 "no agent bus runs here, so this is this host only (agent bus start links it to other hosts)".to_string()
             } else {
                 format!(
                     "no agent bus runs here, so this is this host only, without {} (agent bus start)",
-                    peers.join(", ")
+                    trusted.join(", ")
                 )
             };
             ctx.hint(hint);
-            Ok(fleet::gather(local, None, &peers, &opts))
+            Ok(fleet::gather(local, None, &trusted, &opts))
         }
         Err(e) => Err(e.context("connecting to the agent bus")),
     }

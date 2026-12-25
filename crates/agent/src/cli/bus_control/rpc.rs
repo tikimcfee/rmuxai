@@ -1,7 +1,7 @@
 //! Bus RPC worker spawning and target routing (`local`, remote host, `tasks`,
 //! and parallel `all` fan-out) for `<bus_dir>/control.sock`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -11,7 +11,7 @@ use agent_base::gostd::strconv::quote;
 use agent_base::util::sanitize_terminal;
 use agent_bus::{
     Context, DEFAULT_RPC_TIMEOUT, FLEET_TIMEOUT, OP_FLEET, OP_ROSTER, OP_TASKS, RpcClient,
-    canonical_host, load_peers, task_store_hosts_ctx, validate_host,
+    load_peers, task_store_hosts_ctx, validate_host,
 };
 use agent_wire::{ControlHostResult, ControlResponse};
 
@@ -177,7 +177,7 @@ fn execute_control_rpc(
                     ..Default::default()
                 };
             }
-            let host = canonical_host(&shared.bus_dir, &shared.own_host, target);
+            let host = shared.resolve_host(target);
             if !host.eq_ignore_ascii_case(&shared.own_host) {
                 return ControlResponse {
                     id,
@@ -251,7 +251,7 @@ fn execute_control_rpc(
             ..Default::default()
         };
     }
-    let host = canonical_host(&shared.bus_dir, &shared.own_host, target);
+    let host = shared.resolve_host(target);
     if host.eq_ignore_ascii_case(&shared.own_host) {
         dispatch_local_response(id, shared, ctx, rpc, &payload_bytes)
     } else {
@@ -357,23 +357,17 @@ fn dispatch_all_response(
     payload_bytes: &[u8],
 ) -> ControlResponse {
     // Union of trusted peers + currently alive peers (excluding own host),
-    // deduplicated by canonical host name.
-    let mut peer_set: BTreeSet<String> = BTreeSet::new();
-    if let Ok(trusted) = load_peers(&shared.bus_dir) {
-        for p in trusted {
-            let h = canonical_host(&shared.bus_dir, &shared.own_host, &p.host);
-            if !h.eq_ignore_ascii_case(&shared.own_host) {
-                peer_set.insert(h);
-            }
-        }
-    }
-    for h in shared.remote_hub.alive_hosts_snapshot() {
-        let h = canonical_host(&shared.bus_dir, &shared.own_host, &h);
-        if !h.eq_ignore_ascii_case(&shared.own_host) {
-            peer_set.insert(h);
-        }
-    }
-    let peers: Vec<String> = peer_set.into_iter().collect();
+    // deduplicated case-insensitively with canonical spelling preserved.
+    let trusted = load_peers(&shared.bus_dir)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.host);
+    let peers = crate::cli::remote::merge_peer_hosts(
+        &shared.bus_dir,
+        &shared.own_host,
+        trusted,
+        shared.remote_hub.alive_hosts_snapshot(),
+    );
     let client = RpcClient::new(shared.nc.clone(), Duration::ZERO);
     let local_timeout = match rpc {
         OP_FLEET | OP_ROSTER => FLEET_TIMEOUT,

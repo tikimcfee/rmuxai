@@ -187,6 +187,18 @@ impl Handler for TestRpcHandler {
         })
     }
 
+    fn roster(
+        &self,
+        ctx: &Context,
+        _req: agent_roster::RosterRequest,
+    ) -> anyhow::Result<agent_roster::HostRoster> {
+        *self.last_caller.lock().unwrap() = ctx.caller().cloned();
+        Ok(agent_roster::HostRoster {
+            host: self.host.clone(),
+            ..Default::default()
+        })
+    }
+
     fn manage(
         &self,
         ctx: &Context,

@@ -533,6 +533,19 @@ pub fn reissue_identity(dir: impl AsRef<Path>, host: &str) -> anyhow::Result<Ide
 /// when `host` matches one ignoring case, or a name either had before it was
 /// renamed; any other host as given (`internal/cli/remote.go`).
 pub fn canonical_host(dir: impl AsRef<Path>, self_host: &str, host: &str) -> String {
+    canonical_host_with_extra(dir, self_host, host, std::iter::empty())
+}
+
+/// Like [`canonical_host`], falling back to a case-insensitive match against
+/// `extra_hosts` (such as live Zenoh `rmux/*/alive` peers that have no static
+/// `peers/*.json` file on this spoke) when neither `self_host` nor trusted
+/// peers match.
+pub fn canonical_host_with_extra<'a>(
+    dir: impl AsRef<Path>,
+    self_host: &str,
+    host: &str,
+    extra_hosts: impl IntoIterator<Item = &'a str>,
+) -> String {
     if host.is_empty() || host == self_host {
         return host.to_string();
     }
@@ -552,7 +565,16 @@ pub fn canonical_host(dir: impl AsRef<Path>, self_host: &str, host: &str) -> Str
             return p.host.clone();
         }
     }
-    host.to_string()
+    let mut ci_match: Option<&str> = None;
+    for extra in extra_hosts {
+        if extra == host {
+            return extra.to_string();
+        }
+        if ci_match.is_none() && same(extra) {
+            ci_match = Some(extra);
+        }
+    }
+    ci_match.unwrap_or(host).to_string()
 }
 
 /// Computes the hex SHA-256 of the X.509 certificate's `RawSubjectPublicKeyInfo`

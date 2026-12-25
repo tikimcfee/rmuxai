@@ -163,6 +163,17 @@ impl Conn {
         &self.session
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_test_session(session: zenoh::Session, host: impl Into<String>) -> Self {
+        let host: Arc<str> = Arc::from(host.into());
+        Self {
+            session,
+            url: Arc::from("inproc://test"),
+            caller: Arc::clone(&host),
+            host,
+        }
+    }
+
     /// Puts `payload` on `subject`. It returns once the session has queued it;
     /// [`Conn::flush`] waits until the bus has it.
     pub fn publish(&self, subject: &str, payload: impl Into<Vec<u8>>) -> anyhow::Result<()> {

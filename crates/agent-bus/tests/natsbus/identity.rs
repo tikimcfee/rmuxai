@@ -225,6 +225,30 @@ fn test_canonical_host() {
         canonical_host(h.dir(), "Studio", "other-leaf"),
         "other-leaf"
     );
+
+    // Live extra-host fallback resolves mixed-case transitive spokes while
+    // preserving self_host > trusted peers > extra_hosts precedence.
+    let alive = ["Spoke-M2", "spoke-roam", "macair"];
+    assert_eq!(
+        agent_bus::canonical_host_with_extra(h.dir(), "Studio", "studio", alive),
+        "Studio"
+    );
+    assert_eq!(
+        agent_bus::canonical_host_with_extra(h.dir(), "Studio", "macair", alive),
+        "MacAir"
+    );
+    assert_eq!(
+        agent_bus::canonical_host_with_extra(h.dir(), "Studio", "spoke-m2", alive),
+        "Spoke-M2"
+    );
+    assert_eq!(
+        agent_bus::canonical_host_with_extra(h.dir(), "Studio", "SPOKE-ROAM", alive),
+        "spoke-roam"
+    );
+    assert_eq!(
+        agent_bus::canonical_host_with_extra(h.dir(), "Studio", "absent", alive),
+        "absent"
+    );
 }
 
 #[test]

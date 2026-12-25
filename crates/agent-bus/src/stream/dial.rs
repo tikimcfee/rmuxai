@@ -113,6 +113,46 @@ impl LinkTracker {
             || st.known_hosts.contains(host)
     }
 
+    fn canonical_host_disk(&self, raw_host: &str) -> String {
+        match &self.bus_dir {
+            Some(dir) => canonical_host(dir, &self.own_host, raw_host),
+            None => raw_host.to_string(),
+        }
+    }
+
+    /// Resolves `host` against in-memory liveliness / peer sets when `bus_dir`
+    /// had no static `peers/*.json` entry (e.g. a transitive spoke learned from
+    /// `rmux/*/alive` dialed in lowercase). Priority order: `alive_hosts`,
+    /// `serves_stream_hosts`, `seen_hosts`, `known_hosts` (exact match before
+    /// deterministic case-insensitive match within each set).
+    fn resolve_host_in_memory(st: &LinkState, host: &str) -> String {
+        for set in [
+            &st.alive_hosts,
+            &st.serves_stream_hosts,
+            &st.seen_hosts,
+            &st.known_hosts,
+        ] {
+            if set.contains(host) {
+                return host.to_string();
+            }
+            if let Some(found) = set.iter().filter(|h| h.eq_ignore_ascii_case(host)).min() {
+                return found.clone();
+            }
+        }
+        host.to_string()
+    }
+
+    fn resolve_host_from_disk(&self, disk_host: String) -> String {
+        if disk_host.is_empty()
+            || disk_host.eq_ignore_ascii_case(&self.own_host)
+            || validate_host(&disk_host).is_err()
+        {
+            return disk_host;
+        }
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Self::resolve_host_in_memory(&st, &disk_host)
+    }
+
     /// Returns a link-wait error code only when `LinkTracker`'s own gate
     /// currently considers `host` down or not ready (meaning a `watch_links`
     /// transition backs waiting for it). Returns `None` when `bus_up`,
@@ -165,7 +205,7 @@ impl LinkTracker {
             load_peers(dir)
                 .unwrap_or_default()
                 .iter()
-                .any(|p| p.host == host)
+                .any(|p| p.host.eq_ignore_ascii_case(host))
         });
         if trusted {
             StreamDialError::new(
@@ -185,40 +225,40 @@ impl LinkTracker {
         raw_host: &str,
         service: &str,
     ) -> (String, Result<bool, StreamDialError>) {
-        let host = match &self.bus_dir {
-            Some(dir) => canonical_host(dir, &self.own_host, raw_host),
-            None => raw_host.to_string(),
-        };
-        if let Err(e) = validate_host(&host) {
+        let disk_host = self.canonical_host_disk(raw_host);
+        if let Err(e) = validate_host(&disk_host) {
             return (
-                host,
+                disk_host,
                 Err(StreamDialError::new(
                     StreamErrorCode::NoHost,
                     format!("{e:#}"),
                 )),
             );
         }
-        if host.eq_ignore_ascii_case(&self.own_host) {
+        if disk_host.eq_ignore_ascii_case(&self.own_host) {
             return (
-                host.clone(),
+                disk_host.clone(),
                 Err(StreamDialError::new(
                     StreamErrorCode::Local,
-                    format!("host {host} is this bus's own host: dial the termd socket directly"),
+                    format!(
+                        "host {disk_host} is this bus's own host: dial the termd socket directly"
+                    ),
                 )),
             );
         }
         if let Err(e) = validate_stream_service(service) {
             return (
-                host,
+                disk_host,
                 Err(StreamDialError::new(
                     StreamErrorCode::BadRequest,
                     format!("{e:#}"),
                 )),
             );
         }
-        let gate: Result<bool, Option<StreamDialError>> = {
+        let (host, gate): (String, Result<bool, Option<StreamDialError>>) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !st.bus_up || st.conn.is_none() {
+            let host = Self::resolve_host_in_memory(&st, &disk_host);
+            let gate = if !st.bus_up || st.conn.is_none() {
                 Err(Some(StreamDialError::new(
                     StreamErrorCode::BusDown,
                     "local bus is not connected",
@@ -237,7 +277,8 @@ impl LinkTracker {
                 )))
             } else {
                 Ok(st.serves_dp_hosts.contains(&host))
-            }
+            };
+            (host, gate)
         };
         let res = match gate {
             Ok(serves_dp) => Ok(serves_dp),
@@ -249,17 +290,15 @@ impl LinkTracker {
 
     /// Opens a remote byte stream to `(raw_host, service)` following strict
     /// B1 readiness checks and B2 open ordering, also returning the canonical
-    /// target host resolved once from `bus_dir` so callers do not re-read peer
-    /// files on disk for logging.
+    /// target host resolved once from `bus_dir` and live in-memory host sets
+    /// so callers do not re-read peer files on disk for logging.
     pub fn open_with_host(
         self: &Arc<Self>,
         raw_host: &str,
         service: &str,
     ) -> (String, Result<OpenedStream, StreamDialError>) {
-        let host = match &self.bus_dir {
-            Some(dir) => canonical_host(dir, &self.own_host, raw_host),
-            None => raw_host.to_string(),
-        };
+        let disk_host = self.canonical_host_disk(raw_host);
+        let host = self.resolve_host_from_disk(disk_host);
         let res = self.open_resolved(&host, service);
         (host, res)
     }

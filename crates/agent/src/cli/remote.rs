@@ -1,8 +1,11 @@
 //! Agents on other hosts: "name@host" arguments, and requests through this
 //! host's bus (Go: internal/cli/remote.go).
 
+use std::collections::{BTreeSet, HashSet};
+use std::path::Path;
+
 use agent_base::gostd::strconv::quote;
-use agent_bus::{AgentRef, NoRespondersError, RpcClient};
+use agent_bus::{AgentRef, Conn, Context, NoRespondersError, RpcClient};
 
 use super::root::Ctx;
 
@@ -58,6 +61,75 @@ pub fn trusted_hosts(ctx: &Ctx) -> Vec<String> {
         Ok(peers) => peers.into_iter().map(|p| p.host).collect(),
         Err(_) => Vec::new(),
     }
+}
+
+/// Queries live `rmux/*/alive` liveliness tokens on a connected bus `Conn`,
+/// keeping any hosts already received before a timeout (`partial_keys`).
+pub(crate) fn live_alive_hosts(nc: &Conn, ctx: &Context) -> Vec<String> {
+    let keys = match nc.alive_now_ctx(
+        ctx,
+        &agent_bus::subject_alive("*"),
+        agent_bus::FLEET_TIMEOUT,
+    ) {
+        Ok(keys) => keys,
+        Err(e) => e
+            .downcast_ref::<agent_bus::AliveTimeoutError>()
+            .map(|t| t.partial_keys.clone())
+            .unwrap_or_default(),
+    };
+    let mut hosts = BTreeSet::new();
+    for k in keys {
+        let h = agent_bus::host_of_key(&k, "alive");
+        if !h.is_empty() {
+            hosts.insert(h.to_string());
+        }
+    }
+    hosts.into_iter().collect()
+}
+
+/// Unions statically trusted peer hosts with live Zenoh-discovered `alive`
+/// hosts, excluding `own_host` and deduplicating case-insensitively while
+/// preserving canonical spelling (`trusted` hosts first in input order, then
+/// sorted additional live peers).
+pub(crate) fn merge_peer_hosts(
+    bus_dir: impl AsRef<Path>,
+    own_host: &str,
+    trusted: impl IntoIterator<Item = String>,
+    alive: impl IntoIterator<Item = String>,
+) -> Vec<String> {
+    let bus_dir = bus_dir.as_ref();
+    let mut out = Vec::new();
+    let mut seen_lower = HashSet::new();
+    for raw in trusted {
+        if raw.is_empty() {
+            continue;
+        }
+        let h = agent_bus::canonical_host(bus_dir, own_host, &raw);
+        if h.is_empty() || h.eq_ignore_ascii_case(own_host) {
+            continue;
+        }
+        if seen_lower.insert(h.to_ascii_lowercase()) {
+            out.push(h);
+        }
+    }
+    let mut extra = Vec::new();
+    for raw in alive {
+        if raw.is_empty() {
+            continue;
+        }
+        let h = agent_bus::canonical_host(bus_dir, own_host, &raw);
+        if h.is_empty() || h.eq_ignore_ascii_case(own_host) {
+            continue;
+        }
+        extra.push(h);
+    }
+    extra.sort();
+    for h in extra {
+        if seen_lower.insert(h.to_ascii_lowercase()) {
+            out.push(h);
+        }
+    }
+    out
 }
 
 /// Says which host names this host knows, for an error about a host no bus

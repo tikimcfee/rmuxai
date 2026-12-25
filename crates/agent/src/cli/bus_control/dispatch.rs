@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Condvar, Mutex};
 
 use agent_base::util::sanitize_terminal;
-use agent_bus::{CONNECTED_START, Context, OP_STREAM, canonical_host, validate_host};
+use agent_bus::{CONNECTED_START, Context, OP_STREAM, validate_host};
 use agent_wire::{
     CONTROL_EV_BUS, ControlEvent, ControlHelloData, ControlOp, ControlRequest, ControlResponse,
     KindedEvent, OP_SPAWN,
@@ -218,11 +218,7 @@ impl ConnSession {
                 ));
                 return;
             }
-            canonical_hosts.insert(canonical_host(
-                &self.shared.bus_dir,
-                &self.shared.own_host,
-                h,
-            ));
+            canonical_hosts.insert(self.shared.resolve_host(h));
         }
         let hosts_filter = if canonical_hosts.is_empty() {
             None
@@ -371,7 +367,8 @@ impl ConnSession {
         params: FocusSetParams,
         out: &mut Vec<(Vec<u8>, bool)>,
     ) {
-        let res = self.shared.focus.set(self.conn_id, params);
+        let alive = self.shared.remote_hub.alive_hosts_snapshot();
+        let res = self.shared.focus.set(self.conn_id, params, &alive);
         let (bus_instance, host_ver) = self.shared.host_ver.snapshot();
         match res {
             Ok(rec) => {

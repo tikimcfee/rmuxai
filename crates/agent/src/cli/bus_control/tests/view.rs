@@ -664,3 +664,263 @@ fn control_sock_view_bounds_hosts_pool_shared_local_budget_defaults_and_reply_ca
     drop(r);
     srv.stop();
 }
+
+#[test]
+fn control_sock_spoke_view_rpc_fleet_roster_and_stream_discover_transitive_mixed_case_peer() {
+    let busd = require_busd();
+
+    // Hub + two spokes (`tablet` and `Spoke-M2`). Neither spoke trusts the
+    // other directly — both trust ONLY `hub` in their static `peers/` dir.
+    let hub_dir = short_tempdir();
+    let hub_bus = hub_dir.path().join("bus");
+    std::fs::create_dir_all(&hub_bus).unwrap();
+    std::fs::set_permissions(&hub_bus, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let tablet_dir = short_tempdir();
+    let tablet_bus = tablet_dir.path().join("bus");
+    std::fs::create_dir_all(&tablet_bus).unwrap();
+    std::fs::set_permissions(&tablet_bus, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let m2_dir = short_tempdir();
+    let m2_bus = m2_dir.path().join("bus");
+    std::fs::create_dir_all(&m2_bus).unwrap();
+    std::fs::set_permissions(&m2_bus, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let hub_id = init_identity(&hub_bus, "hub").unwrap();
+    let tablet_id = init_identity(&tablet_bus, "tablet").unwrap();
+    let m2_id = init_identity(&m2_bus, "Spoke-M2").unwrap();
+    trust_peer(&hub_bus, tablet_id.public_bundle("")).unwrap();
+    trust_peer(&hub_bus, m2_id.public_bundle("")).unwrap();
+
+    let hub_d = start_daemon(DaemonConfig {
+        dir: hub_bus.clone(),
+        host: "hub".into(),
+        leaf_listen: "127.0.0.1:0".into(),
+        remote_ops: None,
+        busd_path: Some(busd.clone()),
+    })
+    .unwrap();
+    let hub_bundle = hub_id.public_bundle(&format!("tls://{}", hub_d.leaf_addr()));
+    trust_peer(&tablet_bus, hub_bundle.clone()).unwrap();
+    trust_peer(&m2_bus, hub_bundle).unwrap();
+
+    let tablet_d = start_daemon(DaemonConfig {
+        dir: tablet_bus.clone(),
+        host: "tablet".into(),
+        leaf_listen: String::new(),
+        remote_ops: None,
+        busd_path: Some(busd.clone()),
+    })
+    .unwrap();
+    let m2_d = start_daemon(DaemonConfig {
+        dir: m2_bus.clone(),
+        host: "Spoke-M2".into(),
+        leaf_listen: String::new(),
+        remote_ops: None,
+        busd_path: Some(busd),
+    })
+    .unwrap();
+
+    let _hub = ControlTestNode::finish(hub_dir, hub_bus, hub_d, "hub", ALL_OPS, false);
+    let tablet = ControlTestNode::finish(tablet_dir, tablet_bus, tablet_d, "tablet", ALL_OPS, true);
+    let m2 = ControlTestNode::finish(m2_dir, m2_bus, m2_d, "Spoke-M2", ALL_OPS, true);
+
+    // Advertise `serves/stream` on `Spoke-M2` for the LinkTracker check below.
+    let _m2_stream_tok = m2
+        .nc
+        .declare_alive(&subject_serves("Spoke-M2", OP_STREAM))
+        .unwrap();
+    m2.nc.flush_timeout(TEST_TIMEOUT).unwrap();
+
+    // Event-driven waits on `tablet`: hub + Spoke-M2 queryables & alive tokens visible.
+    tablet
+        .nc
+        .wait_queryable(
+            &agent_bus::subject_rpc_from("Spoke-M2", OP_MANAGE, "tablet"),
+            TEST_TIMEOUT,
+        )
+        .expect("Spoke-M2 OP_MANAGE queryable on tablet");
+    tablet
+        .nc
+        .wait_queryable(
+            &agent_bus::subject_rpc_from("Spoke-M2", agent_bus::OP_ROSTER, "tablet"),
+            TEST_TIMEOUT,
+        )
+        .expect("Spoke-M2 OP_ROSTER queryable on tablet");
+    tablet
+        .nc
+        .wait_queryable(
+            &agent_bus::subject_rpc_from("hub", OP_MANAGE, "tablet"),
+            TEST_TIMEOUT,
+        )
+        .expect("hub OP_MANAGE queryable on tablet");
+
+    let mut alive_sub = tablet.nc.follow_alive(&subject_alive("*")).unwrap();
+    let (wctx, _wcancel) = Context::with_timeout(&Context::background(), TEST_TIMEOUT);
+    let mut seen_alive = BTreeSet::new();
+    while !(seen_alive.contains("hub") && seen_alive.contains("Spoke-M2")) {
+        let msg = alive_sub
+            .next_msg_ctx(&wctx)
+            .expect("hub + Spoke-M2 alive tokens on tablet");
+        if !msg.is_delete() {
+            let h = agent_bus::host_of_key(&msg.subject, "alive");
+            if !h.is_empty() {
+                seen_alive.insert(h.to_string());
+            }
+        }
+    }
+    let _ = alive_sub.unsubscribe();
+
+    // Verify `tablet`'s static `peers/` has ONLY `hub` (not `Spoke-M2`).
+    let tablet_peers: Vec<String> = agent_bus::load_peers(&tablet.bus_dir)
+        .unwrap()
+        .into_iter()
+        .map(|p| p.host)
+        .collect();
+    assert_eq!(tablet_peers, vec!["hub"]);
+
+    let share = node_ctx_share(&tablet);
+    let sock_path = control_socket_path(&tablet.bus_dir);
+    let mut cfg = tablet.control_cfg(DEFAULT_MAX_CONTROL_EVENT_OUT_BYTES);
+    cfg.ctx_share = Some(share);
+    let mut srv = ControlServer::start_with_lock(&sock_path, None, cfg).unwrap();
+
+    let (mut w, mut r) = connect_client(&sock_path);
+
+    // 1. Unfiltered `OP_VIEW {}` on spoke `tablet` discovers `hub` AND transitive `Spoke-M2`.
+    send_req(
+        &mut w,
+        &ControlRequest {
+            id: 1,
+            op: ControlOp::Rpc {
+                target: String::new(),
+                rpc: OP_VIEW.into(),
+                payload: Some(serde_json::json!({"only": ["agents"]})),
+            },
+        },
+    );
+    let r1 = read_response(&mut r, "spoke unfiltered view");
+    assert!(r1.ok, "{r1:?}");
+    let view: agent_wire::ManageView = serde_json::from_str(r1.data.unwrap().get()).unwrap();
+    let host_names: Vec<&str> = view.hosts.iter().map(|h| h.host.as_str()).collect();
+    assert_eq!(
+        host_names,
+        vec!["tablet", "hub", "Spoke-M2"],
+        "spoke unfiltered OP_VIEW must include transitive live peer Spoke-M2: {:?}",
+        view.hosts
+    );
+    let m2_hv = view.hosts.iter().find(|h| h.host == "Spoke-M2").unwrap();
+    assert!(m2_hv.reachable, "{m2_hv:?}");
+    assert!(m2_hv.agents.iter().any(|a| a.name == "worker-Spoke-M2"));
+
+    // 2. Filtered `OP_VIEW {"hosts": ["spoke-m2"]}` (lowercased!) folds to canonical `"Spoke-M2"`.
+    send_req(
+        &mut w,
+        &ControlRequest {
+            id: 2,
+            op: ControlOp::Rpc {
+                target: String::new(),
+                rpc: OP_VIEW.into(),
+                payload: Some(serde_json::json!({"hosts": ["spoke-m2"], "only": ["agents"]})),
+            },
+        },
+    );
+    let r2 = read_response(&mut r, "spoke mixed-case filtered view");
+    assert!(r2.ok, "{r2:?}");
+    let view2: agent_wire::ManageView = serde_json::from_str(r2.data.unwrap().get()).unwrap();
+    assert_eq!(view2.hosts.len(), 1);
+    assert_eq!(view2.hosts[0].host, "Spoke-M2");
+    assert!(view2.hosts[0].reachable, "{:?}", view2.hosts[0]);
+
+    // 3. Direct control.sock RPC with lowercased target `"spoke-m2"` folds to `"Spoke-M2"`.
+    send_req(
+        &mut w,
+        &ControlRequest {
+            id: 3,
+            op: ControlOp::Rpc {
+                target: "spoke-m2".into(),
+                rpc: OP_FLEET.into(),
+                payload: None,
+            },
+        },
+    );
+    let r3 = read_response(&mut r, "spoke lowercased RPC target");
+    assert!(r3.ok, "{r3:?}");
+    let fh: FleetHost = serde_json::from_str(r3.data.unwrap().get()).unwrap();
+    assert_eq!(fh.host, "Spoke-M2");
+
+    drop(w);
+    drop(r);
+    srv.stop();
+
+    // 4. CLI `fleet::gather_view` and `roster::gather_rosters` on spoke `tablet`
+    //    discover transitive `Spoke-M2` via `rmux/*/alive`.
+    let mut cli_cfg = crate::cli::testenv::test_config(tablet._dir.path());
+    cli_cfg.host = "tablet".into();
+    let mut cli_ctx =
+        crate::cli::root::Ctx::new(Box::new(std::io::sink()), Box::new(std::io::sink()));
+    cli_ctx.base_cfg = Some(cli_cfg.clone());
+    cli_ctx.set_cfg(cli_cfg);
+    cli_ctx.set_store(Arc::clone(&tablet.store));
+    cli_ctx.set_termd(Arc::new(crate::cli::testenv::NoTerm));
+    let tablet_bus_for_cli = tablet.bus_dir.clone();
+    cli_ctx.set_bus_connect(move || connect_local(&tablet_bus_for_cli, "tablet"));
+
+    let fleet_view = crate::cli::fleet::gather_view(&cli_ctx, false).expect("spoke gather_view");
+    let fleet_hosts: Vec<&str> = fleet_view.hosts.iter().map(|h| h.host.as_str()).collect();
+    assert_eq!(
+        fleet_hosts,
+        vec!["tablet", "hub", "Spoke-M2"],
+        "agent fleet on spoke must discover Spoke-M2: {:?}",
+        fleet_view.hosts
+    );
+    assert!(
+        fleet_view
+            .hosts
+            .iter()
+            .find(|h| h.host == "Spoke-M2")
+            .unwrap()
+            .reachable
+    );
+
+    let rosters = crate::cli::roster::gather_rosters(&cli_ctx, "").expect("spoke gather_rosters");
+    let roster_hosts: Vec<&str> = rosters.iter().map(|h| h.host.as_str()).collect();
+    assert_eq!(
+        roster_hosts,
+        vec!["tablet", "hub", "Spoke-M2"],
+        "agent roster on spoke must discover Spoke-M2: {rosters:?}"
+    );
+    assert!(
+        rosters
+            .iter()
+            .find(|h| h.host == "Spoke-M2")
+            .unwrap()
+            .read()
+    );
+
+    // 5. Real `StreamDialer` / `LinkTracker` on spoke `tablet` (only `hub.json` in `peers/`)
+    //    case-folds lowercased `"spoke-m2"` -> `"Spoke-M2"` cleanly with zero `NoHost`.
+    let dialer = agent_bus::StreamDialer::start(
+        "tablet",
+        Some(tablet.bus_dir.clone()),
+        connect_local(&tablet.bus_dir, "tablet").unwrap(),
+        connect_local(&tablet.bus_dir, "tablet").unwrap(),
+    )
+    .unwrap();
+    let link_sub = dialer.subscribe_links();
+    let deadline = std::time::Instant::now() + TEST_TIMEOUT;
+    loop {
+        let (canon, gate) = dialer.tracker().check_dial_gate("spoke-m2", "termd/agents");
+        if canon == "Spoke-M2" && gate.is_ok() {
+            break;
+        }
+        let rem = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !rem.is_zero(),
+            "LinkTracker on spoke never resolved spoke-m2 -> Spoke-M2 ready: canon={canon:?} gate={gate:?}"
+        );
+        let _ = link_sub.recv_timeout(rem);
+    }
+    drop(link_sub);
+    dialer.stop();
+}
