@@ -2,18 +2,24 @@
 //! monotonic snapshot publishing, git-safe harness materialization, and prompt
 //! rendering.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use agent_base::gostd::filepath;
-use agent_practice::materialize::{ApplyChange, ApplyOptions, apply};
+use agent_bus::{
+    FleetPracticeApplyReport, PracticeApplyChange, PracticeApplyRequest, PracticeApplyResponse,
+};
+use agent_practice::materialize::{ApplyChange, ApplyOptions, ApplyOutcome, apply};
 use agent_practice::render::{RenderOptions, render_bundle};
 use agent_practice::snapshot::{
     HostPracticeConfig, collect_store_files, load_active, load_host_config, publish,
     save_host_config,
 };
-use agent_practice::store::{CheckIssue, CheckNote, IssueSeverity, PracticeStore, check_repo};
+use agent_practice::store::{
+    CheckIssue, DocsClaimFinding, DocsClaimsReport, IssueSeverity, PracticeCheckReport,
+    PracticeStore, check_repo_with_start_here, check_start_here_file, start_here_path_for_repo,
+};
 use anyhow::{Context, bail};
-use serde::Serialize;
 
 use super::command::{ArgRule, Def, Doc};
 use super::remote;
@@ -28,18 +34,20 @@ pub const DOC: Doc = Doc {
 and roles across every harness (claude, agy, shell).
 
   status      show configured source, active revision, applied harness views, and stale agents
-  check       validate the store (frontmatter, 20 KB budgets) and optional repo
+  check       validate the store (frontmatter, 20 KB budgets) and optional repos/docs
   publish     validate the source store and publish an immutable monotonic snapshot (vN)
   sync        pull the latest published practice snapshot from the hub over the bus
-  apply       unpack the active snapshot into installed harnesses (Claude, agy)
+  apply       unpack the active snapshot into installed harnesses (locally or across hosts)
   render      print the deterministic rendered prompt bundle for a host, harness, role, and repo
   set-source  configure this host's authoritative practice store directory"#,
     example: r#"  agent practice status
   agent practice set-source ~/practice-store
   agent practice check --repo ~/src/myrepo
+  agent practice check --all-repos --docs --json
   agent practice publish
   agent practice sync
   agent practice apply
+  agent practice apply --fleet --dry-run
   agent practice render --harness claude --role reviewer"#,
     args: ArgRule::Any,
     ..Doc::DEFAULT
@@ -248,14 +256,24 @@ pub(crate) fn format_practice_status(report: &agent_bus::PracticeStatus) -> Stri
 
 pub const CHECK_DOC: Doc = Doc {
     use_line: "check",
-    short: "Validate the practice store and optionally audit a repository",
+    short: "Validate the practice store and optionally audit repositories and docs",
     long: r#"Check validates practice.toml, store file hygiene (no symlinks),
 frontmatter, unique rule IDs, override targets, and per-host always-on byte
-budgets (<20 KB). With --repo, also audits a repository for AGENTS.md size,
-CLAUDE.md bridge, and cross-harness skill parity. Exits 1 if any error is found."#,
+budgets (<20 KB).
+
+With --repo, also audits one repository for AGENTS.md size, CLAUDE.md
+`@AGENTS.md` bridge, cross-harness skill parity, and its project `start_here.md`
+against `max_start_here_bytes`.
+
+With --all-repos, sweeps every registered/known repository on this host (task
+store registered sources and dream scope projects) plus this machine's
+`start_here.md`. Pass --docs to also run `agent-dream::claims` stale reference
+checks across the audited repositories and memory files. Exits 1 if any error
+is found."#,
     example: r#"  agent practice check
   agent practice check --source ~/practice-store
-  agent practice check --repo ~/src/myrepo"#,
+  agent practice check --repo ~/src/myrepo
+  agent practice check --all-repos --docs --json"#,
     args: ArgRule::None,
     ..Doc::DEFAULT
 };
@@ -273,9 +291,19 @@ pub struct CheckArgs {
         long = "repo",
         value_name = "string",
         default_value = "",
-        help = "Also audit this repository for AGENTS.md and skill parity"
+        help = "Also audit this repository for AGENTS.md, CLAUDE.md bridge, skill parity, and start_here.md"
     )]
     pub repo: String,
+    #[arg(
+        long = "all-repos",
+        help = "Sweep all registered/known repos on this host (task sources + dream scope) and machine start_here.md"
+    )]
+    pub all_repos: bool,
+    #[arg(
+        long = "docs",
+        help = "Also run agent-dream::claims stale reference checks on audited repos and memory"
+    )]
+    pub docs: bool,
     #[arg(long = "json", help = "Print findings as JSON")]
     pub json: bool,
     #[arg(hide = true)]
@@ -286,18 +314,141 @@ pub fn check_def() -> Def {
     leaf!(CHECK_DOC, CheckArgs, run_check)
 }
 
-#[derive(Serialize)]
-struct CheckReportJson {
-    store_root: String,
-    errors: usize,
-    warnings: usize,
-    issues: Vec<CheckIssue>,
-    /// Budget overrides `--repo` applied (`[budgets.repo_agents_md]`).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    notes: Vec<CheckNote>,
+/// Discovers registered/known local repositories on this host (task store
+/// registered sources + dream scope projects), deduplicated by canonical path.
+fn discover_known_repos(ctx: &Ctx) -> Vec<PathBuf> {
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut push_dir = |raw: &str| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let expanded = expand_tilde(trimmed);
+        if expanded.is_dir() {
+            let canon = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+            seen.insert(canon);
+        }
+    };
+
+    if let Ok(store) = ctx.store()
+        && let Ok(Some(sources)) = store.get_task_sources()
+    {
+        for dir in sources.values() {
+            push_dir(dir);
+        }
+    }
+    if let Ok(scope_dirs) = super::dream::read_scope(ctx) {
+        for dir in scope_dirs {
+            push_dir(&dir);
+        }
+    }
+    seen.into_iter().collect()
+}
+
+fn leads_to_docs_report(
+    leads: &agent_dream::claims::Leads,
+) -> (DocsClaimsReport, Vec<CheckIssue>) {
+    let mut findings = Vec::new();
+    let mut issues = Vec::new();
+
+    for a in &leads.agents {
+        let msg = format!(
+            "stale doc ref: departed agent {:?} mentioned {} time(s)",
+            a.agent, a.mentions
+        );
+        findings.push(DocsClaimFinding {
+            category: "agent".into(),
+            path: a.path.clone(),
+            line: a.line,
+            message: msg.clone(),
+        });
+        issues.push(CheckIssue {
+            severity: IssueSeverity::Warning,
+            path: format!("{}:{}", a.path, a.line),
+            message: msg,
+        });
+    }
+    for b in &leads.builds {
+        let msg = format!(
+            "stale doc ref: build id {:?} superseded by {:?} ({}:{})",
+            b.claimed, b.repo_token, b.repo_path, b.repo_line
+        );
+        findings.push(DocsClaimFinding {
+            category: "build".into(),
+            path: b.path.clone(),
+            line: b.line,
+            message: msg.clone(),
+        });
+        issues.push(CheckIssue {
+            severity: IssueSeverity::Warning,
+            path: format!("{}:{}", b.path, b.line),
+            message: msg,
+        });
+    }
+    for r in &leads.retired {
+        let msg = format!(
+            "stale doc ref: retired name {:?} -> {:?} ({} hit(s) in {})",
+            r.from, r.to, r.count, r.target_kind
+        );
+        findings.push(DocsClaimFinding {
+            category: "retired".into(),
+            path: r.target.clone(),
+            line: 0,
+            message: msg.clone(),
+        });
+        issues.push(CheckIssue {
+            severity: IssueSeverity::Warning,
+            path: r.target.clone(),
+            message: msg,
+        });
+    }
+    for u in &leads.units {
+        let msg = format!(
+            "stale doc ref: systemd user unit {:?} not installed",
+            u.unit
+        );
+        findings.push(DocsClaimFinding {
+            category: "unit".into(),
+            path: u.path.clone(),
+            line: u.line,
+            message: msg.clone(),
+        });
+        issues.push(CheckIssue {
+            severity: IssueSeverity::Warning,
+            path: format!("{}:{}", u.path, u.line),
+            message: msg,
+        });
+    }
+    for p in &leads.paths {
+        let msg = format!(
+            "stale doc ref: referenced path {:?} does not exist on disk",
+            p.claimed
+        );
+        findings.push(DocsClaimFinding {
+            category: "path".into(),
+            path: p.path.clone(),
+            line: p.line,
+            message: msg.clone(),
+        });
+        issues.push(CheckIssue {
+            severity: IssueSeverity::Warning,
+            path: format!("{}:{}", p.path, p.line),
+            message: msg,
+        });
+    }
+
+    let report = DocsClaimsReport {
+        total: findings.len(),
+        findings,
+        notes: leads.notes.clone(),
+    };
+    (report, issues)
 }
 
 fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
+    if args.all_repos && !args.repo.is_empty() {
+        bail!("pass either --repo <dir> or --all-repos, not both");
+    }
     let store_root = match resolve_source(ctx, &args.source) {
         Ok(p) => p,
         Err(e) => {
@@ -312,12 +463,63 @@ fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
     let store = PracticeStore::load(&store_root)?;
     let mut issues = store.validate();
     let mut notes = Vec::new();
+    let mut repos_to_check: Vec<PathBuf> = Vec::new();
+
     if !args.repo.is_empty() {
-        let repo = expand_tilde(&args.repo);
-        let found = check_repo(&repo, &store.manifest);
-        issues.extend(found.issues);
-        notes = found.notes;
+        repos_to_check.push(expand_tilde(&args.repo));
+    } else if args.all_repos {
+        repos_to_check = discover_known_repos(ctx);
     }
+
+    let claude_projects = agent_dream::start_here::projects_dir(
+        ctx.cfg().claude_projects_dir.as_deref(),
+        &super::root::getenv("CLAUDE_CONFIG_DIR"),
+        &super::root::getenv("HOME"),
+    )
+    .map(PathBuf::from);
+
+    let mut repos_checked = Vec::with_capacity(repos_to_check.len());
+    for repo in &repos_to_check {
+        let canon = std::fs::canonicalize(repo).unwrap_or_else(|_| repo.clone());
+        repos_checked.push(canon.display().to_string());
+        let start_here_path = claude_projects
+            .as_deref()
+            .map(|cp| start_here_path_for_repo(cp, &canon));
+        let found = check_repo_with_start_here(repo, &store.manifest, start_here_path.as_deref());
+        issues.extend(found.issues);
+        notes.extend(found.notes);
+    }
+
+    if args.all_repos {
+        let machine_start_here = data_dir_of(ctx)
+            .join("memory")
+            .join(agent_dream::start_here::FILE);
+        if let Some(issue) = check_start_here_file(
+            &machine_start_here,
+            store.manifest.budgets.max_start_here_bytes,
+        ) {
+            issues.push(issue);
+        }
+    }
+
+    let docs_claims = if args.docs {
+        let projects: Vec<String> = if !repos_checked.is_empty() {
+            repos_checked.clone()
+        } else {
+            discover_known_repos(ctx)
+                .into_iter()
+                .map(|p| p.display().to_string())
+                .collect()
+        };
+        let include_global = args.all_repos || args.repo.is_empty();
+        let items = super::dream_claims::collect_standalone_items(ctx, &projects, include_global);
+        let leads = super::dream_claims::check(ctx, &items, &projects);
+        let (claims_report, claim_issues) = leads_to_docs_report(&leads);
+        issues.extend(claim_issues);
+        Some(claims_report)
+    } else {
+        None
+    };
 
     let errors = issues
         .iter()
@@ -328,48 +530,55 @@ fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
         .filter(|i| i.severity == IssueSeverity::Warning)
         .count();
 
+    let report = PracticeCheckReport {
+        store_root: store_root.display().to_string(),
+        errors,
+        warnings,
+        repos_checked,
+        issues,
+        notes,
+        docs_claims,
+    };
+
     if args.json {
-        ctx.print_json(&CheckReportJson {
-            store_root: store_root.display().to_string(),
-            errors,
-            warnings,
-            issues,
-            notes,
-        })?;
-    } else if issues.is_empty() {
+        ctx.print_json(&report)?;
+    } else if report.issues.is_empty() {
+        let repos_part = if report.repos_checked.is_empty() {
+            String::new()
+        } else {
+            format!(", {} repo(s) audited", report.repos_checked.len())
+        };
         let mut out = format!(
-            "Practice store {} is valid ({} rules, {} skills, {} roles, 0 issues).\n",
-            store_root.display(),
+            "Practice store {} is valid ({} rules, {} skills, {} roles{repos_part}, 0 issues).\n",
+            report.store_root,
             store.rules.len(),
             store.skills.len(),
             store.roles.len(),
         );
-        for note in &notes {
+        for note in &report.notes {
             out += &format!("  [note] {}: {}\n", note.path, note.message);
         }
         ctx.write_out(&out)?;
     } else {
         let mut out = format!(
             "Practice check for {}: {} error(s), {} warning(s):\n",
-            store_root.display(),
-            errors,
-            warnings
+            report.store_root, report.errors, report.warnings
         );
-        for issue in &issues {
+        for issue in &report.issues {
             let sev = match issue.severity {
                 IssueSeverity::Error => "ERROR",
                 IssueSeverity::Warning => "WARN ",
             };
             out += &format!("  [{sev}] {}: {}\n", issue.path, issue.message);
         }
-        for note in &notes {
+        for note in &report.notes {
             out += &format!("  [note] {}: {}\n", note.path, note.message);
         }
         ctx.write_out(&out)?;
     }
 
-    if errors > 0 {
-        bail!("practice check failed with {errors} error(s)");
+    if report.errors > 0 {
+        bail!("practice check failed with {} error(s)", report.errors);
     }
     Ok(())
 }
@@ -512,7 +721,14 @@ fn run_sync(ctx: &Ctx, args: &SyncArgs) -> anyhow::Result<()> {
     match outcome {
         None => {
             if args.json {
-                ctx.print_json(&serde_json::json!({"changed": false, "active_ver": 0}))
+                ctx.print_json(&super::bus_practice::PracticeSyncOutcome {
+                    from_host: String::new(),
+                    store_id: String::new(),
+                    practice_ver: 0,
+                    content_sha256: String::new(),
+                    changed: false,
+                    snapshot_dir: String::new(),
+                })
             } else {
                 ctx.write_out("Store host has no published practice snapshot yet.\n")
             }
@@ -547,16 +763,34 @@ this host (Claude Code, agy plugin).
 
 Refuses to overwrite existing unmanaged files unless --force is passed
 (which backs up originals under <data dir>/practice/backups/ first).
-Pass --dry-run to preview changes without touching disk."#,
+Pass --dry-run to preview changes without touching disk.
+
+Use --host <H> to materialize an already-synced snapshot on another host over
+the agent bus (`practice` op) without SSH, or --fleet to apply across this
+host and every trusted peer concurrently."#,
     example: r#"  agent practice apply
   agent practice apply --dry-run
-  agent practice apply --force"#,
+  agent practice apply --force
+  agent practice apply --host laptop-2
+  agent practice apply --fleet --dry-run --json"#,
     args: ArgRule::None,
     ..Doc::DEFAULT
 };
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct ApplyArgs {
+    #[arg(
+        long = "host",
+        value_name = "string",
+        default_value = "",
+        help = "Apply the synced practice snapshot on another host over the bus"
+    )]
+    pub host: String,
+    #[arg(
+        long = "fleet",
+        help = "Apply the active practice snapshot on this host and every trusted peer"
+    )]
+    pub fleet: bool,
     #[arg(long = "dry-run", help = "Preview changes without modifying disk")]
     pub dry_run: bool,
     #[arg(
@@ -574,10 +808,61 @@ pub fn apply_def() -> Def {
     leaf!(APPLY_DOC, ApplyArgs, run_apply)
 }
 
-fn run_apply(ctx: &Ctx, args: &ApplyArgs) -> anyhow::Result<()> {
+fn wire_apply_change(c: ApplyChange) -> PracticeApplyChange {
+    match c {
+        ApplyChange::Write {
+            path,
+            harness,
+            bytes,
+            backup,
+        } => PracticeApplyChange::Write {
+            path,
+            harness,
+            bytes,
+            backup,
+        },
+        ApplyChange::Link {
+            link,
+            target,
+            harness,
+            backup,
+        } => PracticeApplyChange::Link {
+            link,
+            target,
+            harness,
+            backup,
+        },
+        ApplyChange::Remove { path, harness } => PracticeApplyChange::Remove { path, harness },
+        ApplyChange::Unchanged { path, harness } => {
+            PracticeApplyChange::Unchanged { path, harness }
+        }
+    }
+}
+
+fn wire_apply_response(host: String, outcome: ApplyOutcome) -> PracticeApplyResponse {
+    PracticeApplyResponse {
+        host,
+        store_id: outcome.store_id,
+        practice_ver: outcome.practice_ver,
+        content_sha256: outcome.content_sha256,
+        dry_run: outcome.dry_run,
+        harnesses: outcome.harnesses,
+        changes: outcome.changes.into_iter().map(wire_apply_change).collect(),
+        conflicts: outcome.conflicts,
+        error: String::new(),
+    }
+}
+
+/// Applies this host's active practice snapshot into detected harnesses and
+/// returns the typed [`PracticeApplyResponse`]. Shared by local
+/// `agent practice apply`, `--fleet`, and `OP_PRACTICE`'s remote `Apply` RPC.
+pub(crate) fn apply_local(
+    ctx: &Ctx,
+    req: &PracticeApplyRequest,
+) -> anyhow::Result<PracticeApplyResponse> {
     let ddir = data_dir_of(ctx);
     let Some(snapshot) = load_active(&ddir)? else {
-        bail!("no active practice snapshot: run `agent practice publish` first");
+        bail!("no active practice snapshot: run `agent practice publish` or `agent practice sync` first");
     };
 
     let home = std::env::var_os("HOME")
@@ -595,43 +880,75 @@ fn run_apply(ctx: &Ctx, args: &ApplyArgs) -> anyhow::Result<()> {
         home,
         claude_config_dir,
         agent_skill_markdown,
-        force: args.force,
-        dry_run: args.dry_run,
+        force: req.force,
+        dry_run: req.dry_run,
     };
 
     let outcome = apply(&snapshot, &ddir, &opts)?;
-    if !args.dry_run && !outcome.harnesses.is_empty() {
-        ctx.publish_changed(
-            agent_bus::CHANGED_PRACTICE,
-            &format!("v{}", outcome.practice_ver),
+    if !req.dry_run && !outcome.harnesses.is_empty() {
+        let ver_id = format!("v{}", outcome.practice_ver);
+        if let Ok(svc) = ctx.service() {
+            svc.publish_changed_id(agent_bus::CHANGED_PRACTICE, &ver_id);
+        } else {
+            ctx.publish_changed(agent_bus::CHANGED_PRACTICE, &ver_id);
+        }
+    }
+
+    Ok(wire_apply_response(ctx.cfg().host.clone(), outcome))
+}
+
+fn remote_practice_apply(
+    ctx: &Ctx,
+    host: &str,
+    req: &PracticeApplyRequest,
+) -> anyhow::Result<PracticeApplyResponse> {
+    remote::call_remote(ctx, host, |c| {
+        c.practice_apply(&agent_bus::Context::background(), host, req)
+    })
+    .map_err(|e| {
+        let refused = e
+            .chain()
+            .any(|c| c.downcast_ref::<agent_bus::RemoteError>().is_some());
+        if refused {
+            e.context(format!(
+                "host {host} refused practice apply (if host {host}'s agent predates `practice apply --host`, update it)"
+            ))
+        } else {
+            e.context(format!("applying practice on host {host}"))
+        }
+    })
+}
+
+fn format_apply_response(resp: &PracticeApplyResponse) -> String {
+    if !resp.error.is_empty() {
+        return format!("Practice apply on {} failed: {}\n", resp.host, resp.error);
+    }
+    let on_host = if resp.host.is_empty() {
+        String::new()
+    } else {
+        format!(" on {}", resp.host)
+    };
+    if !resp.dry_run && resp.harnesses.is_empty() {
+        return format!(
+            "No supported harnesses detected for {} v{}{on_host}; nothing applied.\n",
+            resp.store_id, resp.practice_ver
         );
     }
 
-    if args.json {
-        return ctx.print_json(&outcome);
-    }
-
-    if !args.dry_run && outcome.harnesses.is_empty() {
-        return ctx.write_out(&format!(
-            "No supported harnesses detected for {} v{}; nothing applied.\n",
-            outcome.store_id, outcome.practice_ver
-        ));
-    }
-
-    let verb = if args.dry_run { "Plan for" } else { "Applied" };
+    let verb = if resp.dry_run { "Plan for" } else { "Applied" };
     let mut out = format!(
-        "{verb} {} v{} (harnesses: {}):\n",
-        outcome.store_id,
-        outcome.practice_ver,
-        if outcome.harnesses.is_empty() {
+        "{verb} {} v{}{on_host} (harnesses: {}):\n",
+        resp.store_id,
+        resp.practice_ver,
+        if resp.harnesses.is_empty() {
             "none detected".to_string()
         } else {
-            outcome.harnesses.join(", ")
+            resp.harnesses.join(", ")
         }
     );
-    for change in &outcome.changes {
+    for change in &resp.changes {
         match change {
-            ApplyChange::Write {
+            PracticeApplyChange::Write {
                 path,
                 harness,
                 bytes,
@@ -642,7 +959,7 @@ fn run_apply(ctx: &Ctx, args: &ApplyArgs) -> anyhow::Result<()> {
                     out += &format!("           backup -> {b}\n");
                 }
             }
-            ApplyChange::Link {
+            PracticeApplyChange::Link {
                 link,
                 target,
                 harness,
@@ -653,30 +970,133 @@ fn run_apply(ctx: &Ctx, args: &ApplyArgs) -> anyhow::Result<()> {
                     out += &format!("           backup -> {b}\n");
                 }
             }
-            ApplyChange::Remove { path, harness } => {
+            PracticeApplyChange::Remove { path, harness } => {
                 out += &format!("  [remove] ({harness}) {path}\n");
             }
-            ApplyChange::Unchanged { path, harness } => {
+            PracticeApplyChange::Unchanged { path, harness } => {
                 out += &format!("  [ok]     ({harness}) {path}\n");
             }
         }
     }
-    for conflict in &outcome.conflicts {
+    for conflict in &resp.conflicts {
         out += &format!("  [BLOCK]  {conflict}\n");
     }
-    if args.dry_run {
-        if !outcome.conflicts.is_empty() {
+    if resp.dry_run {
+        if !resp.conflicts.is_empty() {
             out += "\nDry-run only. Resolve the blocked path(s) above or pass --force.\n";
-        } else if outcome.mutation_count() > 0 {
+        } else if resp.mutation_count() > 0 {
             out += &format!(
                 "\nDry-run only ({} change(s)). Re-run without --dry-run to apply.\n",
-                outcome.mutation_count()
+                resp.mutation_count()
             );
         } else {
             out += "\nAlready up to date.\n";
         }
     }
-    ctx.write_out(&out)
+    out
+}
+
+fn run_apply_fleet(ctx: &Ctx, req: &PracticeApplyRequest, json: bool) -> anyhow::Result<()> {
+    let local = match apply_local(ctx, req) {
+        Ok(resp) => resp,
+        Err(e) => PracticeApplyResponse::error_for_host(&ctx.cfg().host, format!("{e:#}")),
+    };
+    let mut peers = remote::trusted_hosts(ctx);
+    peers.sort();
+    peers.dedup();
+    let mut hosts = Vec::with_capacity(1 + peers.len());
+    hosts.push(local);
+
+    if !peers.is_empty() {
+        match ctx.bus_connect() {
+            Ok(nc) => {
+                let rpc = agent_bus::RpcClient::new(nc.clone(), agent_bus::DEFAULT_RPC_TIMEOUT);
+                let remote_res: Vec<PracticeApplyResponse> = std::thread::scope(|s| {
+                    let handles: Vec<_> = peers
+                        .iter()
+                        .map(|peer| {
+                            let rpc = rpc.clone();
+                            let req = req.clone();
+                            s.spawn(move || {
+                                match rpc.practice_apply(
+                                    &agent_bus::Context::background(),
+                                    peer,
+                                    &req,
+                                ) {
+                                    Ok(resp) => resp,
+                                    Err(e) => {
+                                        PracticeApplyResponse::error_for_host(peer, format!("{e:#}"))
+                                    }
+                                }
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("practice apply worker panicked"))
+                        .collect()
+                });
+                nc.close();
+                hosts.extend(remote_res);
+            }
+            Err(e) => {
+                let err_text = format!("{e:#}");
+                for peer in peers {
+                    hosts.push(PracticeApplyResponse::error_for_host(
+                        peer,
+                        err_text.clone(),
+                    ));
+                }
+            }
+        }
+    }
+
+    let fleet = FleetPracticeApplyReport::from_hosts(hosts, req.dry_run);
+    if json {
+        ctx.print_json(&fleet)?;
+    } else {
+        let mut out = String::new();
+        for (idx, h) in fleet.hosts.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            out.push_str(&format_apply_response(h));
+        }
+        ctx.write_out(&out)?;
+    }
+    if !fleet.ok {
+        bail!("practice apply --fleet failed on one or more hosts");
+    }
+    Ok(())
+}
+
+fn run_apply(ctx: &Ctx, args: &ApplyArgs) -> anyhow::Result<()> {
+    if args.fleet && !args.host.is_empty() {
+        bail!("pass either --host <H> or --fleet, not both");
+    }
+    let req = PracticeApplyRequest {
+        dry_run: args.dry_run,
+        force: args.force,
+    };
+    if args.fleet {
+        return run_apply_fleet(ctx, &req, args.json);
+    }
+    let resp = if !args.host.is_empty() {
+        agent_bus::validate_host(&args.host)?;
+        let host = remote::canonical_host(ctx, &args.host);
+        if remote::is_remote_host(ctx, &host) {
+            remote_practice_apply(ctx, &host, &req)?
+        } else {
+            apply_local(ctx, &req)?
+        }
+    } else {
+        apply_local(ctx, &req)?
+    };
+
+    if args.json {
+        return ctx.print_json(&resp);
+    }
+    ctx.write_out(&format_apply_response(&resp))
 }
 
 // `agent practice render`

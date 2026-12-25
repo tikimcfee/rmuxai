@@ -489,3 +489,181 @@ pub fn run_note(ctx: &Ctx, args: &NoteArgs) -> anyhow::Result<()> {
     emit_task_meter(ctx, &item);
     Ok(())
 }
+
+// `agent task review`
+
+pub const REVIEW: Doc = Doc {
+    use_line: "review <id>",
+    short: "Mark an active task awaiting review (or clear awaiting-review with --clear)",
+    long: r#"Review marks an active task as awaiting review so the hub reconciler suppresses
+false stale-task silence alerts while the work waits on review. Pass --clear to
+resume normal stale-task tracking, and optional --note to record review context.
+
+Awaiting-review clears automatically when the task is closed, cancelled,
+released, reopened, or reclaimed."#,
+    example: r#"  agent task review hub-t1 --note "ready for final review"
+  agent task review hub-t1 --clear"#,
+    args: ArgRule::Exact(1),
+    ..Doc::DEFAULT
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct ReviewArgs {
+    #[arg(
+        long = "clear",
+        help = "Clear awaiting-review status instead of setting it"
+    )]
+    pub clear: bool,
+    #[arg(
+        long = "note",
+        value_name = "string",
+        default_value = "",
+        help = "Optional timeline note to record with the review status change"
+    )]
+    pub note: String,
+    #[arg(
+        long = "if-version",
+        alias = "version",
+        value_name = "int",
+        default_value = "0",
+        value_parser = flags::parse_int,
+        help = "Apply only while the task is at this version (from agent task show)"
+    )]
+    pub if_version: i64,
+    #[arg(
+        long = "store",
+        value_name = "string",
+        default_value = "",
+        help = "Target task store host (default: local store or resolved by ID)"
+    )]
+    pub store: String,
+    #[arg(long = "json", help = "Print the updated task as JSON")]
+    pub json: bool,
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn review_def() -> Def {
+    leaf!(REVIEW, ReviewArgs, run_review)
+}
+
+pub fn run_review(ctx: &Ctx, args: &ReviewArgs) -> anyhow::Result<()> {
+    let id = args.args[0].trim();
+    let awaiting = !args.clear;
+    let req = TaskUpdateRequest {
+        id: id.to_string(),
+        awaiting_review: Some(awaiting),
+        note: args.note.clone(),
+        expected_version: if_version(ctx, args.if_version),
+        ..Default::default()
+    };
+    let reply = call_task_op(
+        ctx,
+        &args.store,
+        Some(id),
+        TaskAction::Update(Box::new(req)),
+        None,
+    )?;
+    let TaskReply::Item(item) = reply else {
+        anyhow::bail!("unexpected task review reply: {reply:?}");
+    };
+    if args.json {
+        return ctx.print_json(&item);
+    }
+    let verb = if awaiting {
+        "Marked task awaiting review"
+    } else {
+        "Cleared awaiting-review on task"
+    };
+    ctx.write_out(&format!(
+        "{verb}: {} (v{}).\n",
+        clean_line(&item.id),
+        item.version
+    ))?;
+    emit_task_meter(ctx, &item);
+    Ok(())
+}
+
+#[cfg(test)]
+mod review_tests {
+    use agent_bus::TaskItem;
+
+    use crate::cli::testenv::TestEnv;
+
+    #[test]
+    fn task_review_sets_clears_and_auto_clears_on_done() {
+        let mut env = TestEnv::new();
+        env.ctx
+            .set_termd(std::sync::Arc::new(crate::cli::testenv::NoTerm));
+        env.ctx.set_caller_chain(|| Ok(Vec::new()));
+        env.no_bus();
+        std::fs::create_dir_all(env.ctx.cfg().bus_dir()).unwrap();
+        crate::cli::bus_identity::save_bus_settings(
+            &env.ctx,
+            &crate::cli::bus_identity::BusSettings {
+                listen: "127.0.0.1:7422".into(),
+                remote_ops: agent_bus::DEFAULT_REMOTE_OPS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                task_store: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (out, res) = env.run(&["task", "create", "Implement feature", "--claim", "--json"]);
+        res.unwrap();
+        let created: TaskItem = serde_json::from_str(&out).unwrap();
+        assert!(!created.awaiting_review);
+
+        // `agent task review <id>` marks awaiting_review=true and records note.
+        let (out, res) = env.run(&[
+            "task",
+            "review",
+            &created.id,
+            "--note",
+            "ready for review",
+            "--json",
+        ]);
+        res.unwrap();
+        let reviewed: TaskItem = serde_json::from_str(&out).unwrap();
+        assert!(reviewed.awaiting_review);
+
+        let (show_out, res) = env.run(&["task", "show", &created.id]);
+        res.unwrap();
+        assert!(
+            show_out.contains("awaiting_review: yes"),
+            "show output should display awaiting_review: {show_out}"
+        );
+
+        // `agent task review <id> --clear` clears awaiting_review.
+        let (out, res) = env.run(&["task", "review", &created.id, "--clear", "--json"]);
+        res.unwrap();
+        let cleared: TaskItem = serde_json::from_str(&out).unwrap();
+        assert!(!cleared.awaiting_review);
+
+        // `agent task update --awaiting-review` sets it again, and `task done` auto-clears it.
+        let (out, res) = env.run(&[
+            "task",
+            "update",
+            &created.id,
+            "--awaiting-review",
+            "--json",
+        ]);
+        res.unwrap();
+        let again: TaskItem = serde_json::from_str(&out).unwrap();
+        assert!(again.awaiting_review);
+
+        let (out, res) = env.run(&[
+            "task",
+            "done",
+            &created.id,
+            "--resolution",
+            "landed and verified",
+            "--json",
+        ]);
+        res.unwrap();
+        let done: TaskItem = serde_json::from_str(&out).unwrap();
+        assert!(!done.awaiting_review);
+    }
+}

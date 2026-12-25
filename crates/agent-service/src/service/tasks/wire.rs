@@ -207,6 +207,7 @@ pub(super) fn to_wire_item(r: TaskItemRow) -> Result<TaskItem> {
         budget_secs: r.budget_secs,
         last_evidence_at: bus_time(&r.last_evidence_at),
         check_runs: r.check_runs,
+        awaiting_review: r.awaiting_review,
         links: r
             .links
             .into_iter()
@@ -262,6 +263,7 @@ pub(super) fn from_wire_item(w: TaskItem) -> TaskItemRow {
         budget_secs: w.budget_secs,
         last_evidence_at: store_time(&w.last_evidence_at),
         check_runs: w.check_runs,
+        awaiting_review: w.awaiting_review,
         links: w
             .links
             .into_iter()

@@ -207,6 +207,18 @@ pub struct UpdateArgs {
     )]
     pub budget: String,
     #[arg(
+        long = "awaiting-review",
+        conflicts_with = "no_awaiting_review",
+        help = "Mark this active task as awaiting review (suppresses stale-task alerts)"
+    )]
+    pub awaiting_review: bool,
+    #[arg(
+        long = "no-awaiting-review",
+        conflicts_with = "awaiting_review",
+        help = "Clear awaiting-review status on this task"
+    )]
+    pub no_awaiting_review: bool,
+    #[arg(
         long = "add-dep",
         value_name = "strings",
         value_delimiter = ',',
@@ -459,6 +471,13 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
     }
 
     let budget_secs = parse_cli_budget(ctx, "budget", &args.budget)?;
+    let awaiting_review = if args.awaiting_review {
+        Some(true)
+    } else if args.no_awaiting_review {
+        Some(false)
+    } else {
+        None
+    };
     let req = TaskUpdateRequest {
         id: id.to_string(),
         title: (ctx.changed("title") || !args.title.is_empty()).then(|| args.title.clone()),
@@ -494,6 +513,7 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
         add_resolves: non_empty(&args.resolves),
         rm_resolves: non_empty(&args.unresolve),
         budget_secs,
+        awaiting_review,
         ..Default::default()
     };
 

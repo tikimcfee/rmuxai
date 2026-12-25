@@ -360,7 +360,7 @@ impl Store {
                     "UPDATE task_items
                      SET state = 'active', owner = ?, claim_host = ?, claim_agent = ?,
                          assigned_by = ?, claimed_at = ?, updated_at = ?,
-                         budget_secs = ?, last_evidence_at = ?, version = version + 1
+                         budget_secs = ?, last_evidence_at = ?, awaiting_review = 0, version = version + 1
                      WHERE id = ? AND state = 'open' AND (owner = '' OR owner = ?) AND version = ?",
                     params![
                         p.owner,
@@ -523,6 +523,7 @@ impl Store {
                          kind = ?, resolution = ?, outcome = ?, error_signature = ?,
                          origin_host = ?, check_rev = ?, landed_rev = ?,
                          budget_secs = ?, last_evidence_at = ?, check_runs = ?,
+                         awaiting_review = ?,
                          version = version + 1
                      WHERE id = ? AND version = ?",
                     params![
@@ -556,6 +557,7 @@ impl Store {
                         item.budget_secs.max(0),
                         time_or_empty(&item.last_evidence_at),
                         item.check_runs.max(0),
+                        i64::from(item.awaiting_review),
                         id,
                         old_version,
                     ],

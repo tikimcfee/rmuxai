@@ -103,6 +103,9 @@ fn bus_handler_with_opts(
     let manage_ver = host_ver.clone();
     let roster_share = share.clone();
     let index_share = share.clone();
+    let doctor_share = share.clone();
+    let practice_apply_share = share.clone();
+    let practice_apply_svc = Arc::clone(&svc);
     let spawn_brief_share = share.clone();
     let spawn_brief_svc = Arc::clone(&svc);
     let spawn_reg_share = share.clone();
@@ -169,6 +172,17 @@ fn bus_handler_with_opts(
                 },
             )),
             dp_nudge,
+            doctor: Some(Box::new(move |_c, req| {
+                Ok(super::doctor::run_local_doctor(
+                    &doctor_share.quiet_ctx(),
+                    req.strict,
+                ))
+            })),
+            practice_apply: Some(Box::new(move |_c, req| {
+                let qctx =
+                    practice_apply_share.quiet_ctx_with_service(Arc::clone(&practice_apply_svc));
+                super::practice::apply_local(&qctx, &req)
+            })),
         },
     ))
 }

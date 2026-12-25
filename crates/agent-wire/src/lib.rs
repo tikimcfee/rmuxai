@@ -7,6 +7,7 @@
 pub mod actions;
 pub mod base64;
 pub mod control;
+pub mod doctor;
 pub mod events;
 pub mod fleet;
 pub mod golden;
@@ -36,6 +37,11 @@ pub use control::{
     CONTROL_EV_BUS, CONTROL_EV_CLOSING, ControlClosingEvent, ControlEvent, ControlHelloData,
     ControlHostResult, ControlLine, ControlOp, ControlRequest, ControlResponse, LineKind,
     classify_line, classify_line_bytes, parse_control_line, parse_control_line_bytes,
+};
+pub use doctor::{
+    DoctorCheck, DoctorReport, DoctorRequest, DoctorStatus, FleetDoctorReport,
+    FleetPracticeApplyReport, OP_DOCTOR, PracticeApplyChange, PracticeApplyRequest,
+    PracticeApplyResponse,
 };
 pub use events::{
     AGENT_CHANGE_REASON_CLEANUP, AGENT_CHANGE_REASON_FAILED_SPAWN, AGENT_CHANGE_REASON_REPLACED,

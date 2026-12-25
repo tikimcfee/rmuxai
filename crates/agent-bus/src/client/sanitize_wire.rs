@@ -744,6 +744,8 @@ pub(super) fn clean_fleet_host(h: &mut FleetHost) {
         data,
         llm_usage,
         outbox,
+        busd_stale_binary,
+        termd_exe_drift,
     } = h;
     sanitize_terminal_in_place(host);
     sanitize_terminal_in_place(bus_instance);
@@ -800,4 +802,98 @@ pub(super) fn clean_fleet_host(h: &mut FleetHost) {
         assert_clean_scalar(waiting);
         assert_clean_scalar(refused);
     }
+    assert_clean_scalar(busd_stale_binary);
+    clean_vec_string(termd_exe_drift);
+}
+
+fn clean_doctor_check(c: &mut agent_wire::DoctorCheck) {
+    let agent_wire::DoctorCheck {
+        id,
+        status,
+        summary,
+        detail,
+        fix_hint,
+    } = c;
+    sanitize_terminal_in_place(id);
+    assert_clean_scalar(status);
+    sanitize_terminal_in_place(summary);
+    clean_opt_string(detail);
+    clean_opt_string(fix_hint);
+}
+
+/// Sanitizes every string field of a typed [`agent_wire::DoctorReport`] in place.
+pub(super) fn clean_doctor_report(r: &mut agent_wire::DoctorReport) {
+    let agent_wire::DoctorReport {
+        host,
+        os,
+        ok,
+        warnings,
+        failures,
+        checks,
+        error,
+    } = r;
+    sanitize_terminal_in_place(host);
+    sanitize_terminal_in_place(os);
+    assert_clean_scalar(ok);
+    assert_clean_scalar(warnings);
+    assert_clean_scalar(failures);
+    for c in checks {
+        clean_doctor_check(c);
+    }
+    sanitize_terminal_in_place(error);
+}
+
+/// Sanitizes every string field of a typed [`agent_wire::PracticeApplyResponse`]
+/// in place.
+pub(crate) fn clean_practice_apply_response(r: &mut agent_wire::PracticeApplyResponse) {
+    let agent_wire::PracticeApplyResponse {
+        host,
+        store_id,
+        practice_ver,
+        content_sha256,
+        dry_run,
+        harnesses,
+        changes,
+        conflicts,
+        error,
+    } = r;
+    sanitize_terminal_in_place(host);
+    sanitize_terminal_in_place(store_id);
+    assert_clean_scalar(practice_ver);
+    sanitize_terminal_in_place(content_sha256);
+    assert_clean_scalar(dry_run);
+    clean_vec_string(harnesses);
+    for ch in changes {
+        match ch {
+            agent_wire::PracticeApplyChange::Write {
+                path,
+                harness,
+                bytes,
+                backup,
+            } => {
+                sanitize_terminal_in_place(path);
+                sanitize_terminal_in_place(harness);
+                assert_clean_scalar(bytes);
+                clean_opt_string(backup);
+            }
+            agent_wire::PracticeApplyChange::Link {
+                link,
+                target,
+                harness,
+                backup,
+            } => {
+                sanitize_terminal_in_place(link);
+                sanitize_terminal_in_place(target);
+                sanitize_terminal_in_place(harness);
+                clean_opt_string(backup);
+            }
+            agent_wire::PracticeApplyChange::Remove { path, harness }
+            | agent_wire::PracticeApplyChange::Unchanged { path, harness } => {
+                sanitize_terminal_in_place(path);
+                sanitize_terminal_in_place(harness);
+            }
+        }
+    }
+    clean_vec_string(conflicts);
+    sanitize_terminal_in_place(error);
 }

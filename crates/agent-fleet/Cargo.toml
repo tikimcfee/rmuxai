@@ -16,6 +16,7 @@ agent-practice.workspace = true
 agent-service.workspace = true
 agent-source.workspace = true
 agent-store.workspace = true
+agent-termd.workspace = true
 agent-transcript.workspace = true
 agent-wire.workspace = true
 anyhow.workspace = true
@@ -27,5 +28,4 @@ serde_json.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
-agent-termd.workspace = true
 tempfile.workspace = true

@@ -11,17 +11,18 @@ use agent_backend::PermissionResponse;
 use agent_base::gostd::{filepath, strconv};
 use agent_bus::{
     CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, Context,
-    DEFAULT_READ_FILE_BYTES, DeliverResponse, DpNudgeRequest, FileWatch, FleetHost, FleetRequest,
-    Handler, KeysRequest, KeysResponse, LogsRequest, LogsResponse, MAX_READ_FILE_BYTES,
-    MAX_READ_FILE_PATH_BYTES, MAX_STATE_REPLY, OP_CLEANUP, OP_DP_NUDGE, OP_FLEET, OP_LOGS,
-    OP_RESTART, OP_RESUME, OP_REVIVE, OP_TRANSCRIPT, RESPONSE_APPROVE, RESPONSE_APPROVE_ALWAYS,
-    RESPONSE_DENY, RESPONSE_TEXT, ReadFileRequest, ReadFileResponse, RespondRequest,
-    RespondResponse, RestartRequest, RestartResponse, ResumeRequest, ResumeResponse, ReviveRequest,
-    ReviveResponse, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE, SendRequest, SendResponse, SpawnRequest,
-    SpawnResponse, SpawnTaskStatus, StageRequest, StageResponse, StagedInfo, StagedTerminalInfo,
-    StateEntryInfo, StateRequest, StateResponse, StatusRequest, StatusResponse, TaskArtifactKind,
-    TaskReply, TaskRequest, TranscriptRequest, TranscriptResponse, parse_agent_ref,
-    validate_task_id,
+    DEFAULT_READ_FILE_BYTES, DeliverResponse, DoctorReport, DoctorRequest, DpNudgeRequest,
+    FileWatch, FleetHost, FleetRequest, Handler, KeysRequest, KeysResponse, LogsRequest,
+    LogsResponse, MAX_READ_FILE_BYTES, MAX_READ_FILE_PATH_BYTES, MAX_STATE_REPLY, OP_CLEANUP,
+    OP_DOCTOR, OP_DP_NUDGE, OP_FLEET, OP_LOGS, OP_PRACTICE, OP_RESTART, OP_RESUME, OP_REVIVE,
+    OP_TRANSCRIPT, PracticeApplyRequest, PracticeApplyResponse, RESPONSE_APPROVE,
+    RESPONSE_APPROVE_ALWAYS, RESPONSE_DENY, RESPONSE_TEXT, ReadFileRequest, ReadFileResponse,
+    RespondRequest, RespondResponse, RestartRequest, RestartResponse, ResumeRequest,
+    ResumeResponse, ReviveRequest, ReviveResponse, STAGE_CLOSE, STAGE_LIST, STAGE_STAGE,
+    SendRequest, SendResponse, SpawnRequest, SpawnResponse, SpawnTaskStatus, StageRequest,
+    StageResponse, StagedInfo, StagedTerminalInfo, StateEntryInfo, StateRequest, StateResponse,
+    StatusRequest, StatusResponse, TaskArtifactKind, TaskReply, TaskRequest, TranscriptRequest,
+    TranscriptResponse, parse_agent_ref, validate_task_id,
 };
 use agent_store::Agent;
 
@@ -264,6 +265,11 @@ pub type SpawnRegisterFn =
     Box<dyn Fn(&Agent, &str, &str, &str) -> SpawnRegisterOutput + Send + Sync>;
 /// Handles inbound `OP_DP_NUDGE` RPCs on an outbound-only leaf.
 pub type DpNudgeFn = Box<dyn Fn(&Context, DpNudgeRequest) -> Result<()> + Send + Sync>;
+/// Handles inbound `OP_DOCTOR` read-only host health audits.
+pub type DoctorFn = Box<dyn Fn(&Context, DoctorRequest) -> Result<DoctorReport> + Send + Sync>;
+/// Handles explicit remote `OP_PRACTICE` `Apply` materialization requests.
+pub type PracticeApplyFn =
+    Box<dyn Fn(&Context, PracticeApplyRequest) -> Result<PracticeApplyResponse> + Send + Sync>;
 
 /// RPCExtras serves the ops whose logic lives outside `agent-service`: what
 /// `agent logs` prints, `agent resume`, and `agent fleet`.
@@ -284,6 +290,8 @@ pub struct RpcExtras {
     pub spawn_brief: Option<SpawnBriefFn>,
     pub spawn_register: Option<SpawnRegisterFn>,
     pub dp_nudge: Option<DpNudgeFn>,
+    pub doctor: Option<DoctorFn>,
+    pub practice_apply: Option<PracticeApplyFn>,
 }
 
 /// rpcHandler serves bus RPC ops through an AgentService.
@@ -333,6 +341,13 @@ impl Handler for RpcHandler {
             bail!("this host's bus doesn't serve {OP_DP_NUDGE}");
         };
         dp_nudge(ctx, req).map_err(remote_err)
+    }
+
+    fn doctor(&self, ctx: &Context, req: DoctorRequest) -> Result<DoctorReport> {
+        let Some(doctor) = &self.x.doctor else {
+            bail!("this host's bus doesn't serve {OP_DOCTOR}");
+        };
+        doctor(ctx, req).map_err(remote_err)
     }
 
     fn resume(&self, ctx: &Context, req: ResumeRequest) -> Result<ResumeResponse> {
@@ -580,17 +595,21 @@ impl Handler for RpcHandler {
 
     fn practice(
         &self,
-        _ctx: &Context,
+        ctx: &Context,
         req: agent_bus::PracticeRequest,
     ) -> Result<agent_bus::PracticeReply> {
         let dir = self.s.data_dir();
         if dir.is_empty() {
             anyhow::bail!("this host has no practice data directory");
         }
-        // Every host with `practice` in --remote-ops answers `status`; only a
-        // store host (a configured source) hands out its snapshot, so a leaf
-        // never re-serves the copy it synced.
-        if !matches!(req.action, agent_bus::PracticeAction::Status) {
+        // Every host with `practice` in --remote-ops answers `status` and
+        // explicit `apply`; only a store host (a configured source) hands out
+        // its snapshot (`meta`, `bundle`), so a leaf never re-serves the copy
+        // it synced.
+        if !matches!(
+            req.action,
+            agent_bus::PracticeAction::Status | agent_bus::PracticeAction::Apply(_)
+        ) {
             let source = agent_practice::snapshot::load_host_config(&dir)
                 .context(
                     "this host's practice/config.json is unreadable, so it serves no snapshot",
@@ -598,7 +617,7 @@ impl Handler for RpcHandler {
                 .source;
             if source.trim().is_empty() {
                 anyhow::bail!(
-                    "this host has no practice store source configured: it answers practice status only; pull snapshots from the store host"
+                    "this host has no practice store source configured: it answers practice status and apply only; pull snapshots from the store host"
                 );
             }
         }
@@ -623,6 +642,13 @@ impl Handler for RpcHandler {
             }
             agent_bus::PracticeAction::Status => {
                 Ok(agent_bus::PracticeReply::Status(self.s.practice_status()?))
+            }
+            agent_bus::PracticeAction::Apply(apply_req) => {
+                let Some(apply_fn) = &self.x.practice_apply else {
+                    bail!("this host's bus doesn't serve {OP_PRACTICE} apply");
+                };
+                let resp = apply_fn(ctx, apply_req).map_err(remote_err)?;
+                Ok(agent_bus::PracticeReply::Apply(resp))
             }
         }
     }

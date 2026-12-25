@@ -50,6 +50,7 @@ pub(super) fn close_item(
     };
     ctx.item.resolution = resolution.to_string();
     ctx.item.outcome = outcome.to_string();
+    ctx.item.awaiting_review = false;
     meta.insert("resolution".into(), serde_json::json!(resolution));
     if !outcome.is_empty() {
         meta.insert("outcome".into(), serde_json::json!(outcome));
@@ -76,6 +77,7 @@ pub(super) fn reopen_item(
     ctx.item.resolution.clear();
     ctx.item.outcome.clear();
     ctx.item.landed_rev.clear();
+    ctx.item.awaiting_review = false;
     if had_landing {
         let n = ctx.clear_installs()?;
         if n > 0 {

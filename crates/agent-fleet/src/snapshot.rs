@@ -134,6 +134,8 @@ pub struct CanonicalHost {
     pub practice_applied_ver: u64,
     pub practice_drift: bool,
     pub outbox: Option<FleetOutbox>,
+    pub busd_stale_binary: bool,
+    pub termd_exe_drift: Vec<String>,
 }
 
 impl CanonicalHost {
@@ -175,6 +177,8 @@ impl CanonicalHost {
             data: None,
             llm_usage: None,
             outbox: self.outbox,
+            busd_stale_binary: self.busd_stale_binary,
+            termd_exe_drift: self.termd_exe_drift,
         }
     }
 
@@ -379,6 +383,11 @@ pub fn build_host_snapshot(
         } else {
             (0, 0, false)
         };
+    let (busd_stale_binary, termd_exe_drift) = if opts.include_fleet_meta {
+        detect_binary_drift(cfg)
+    } else {
+        (false, Vec::new())
+    };
 
     Ok(CanonicalHost {
         host: cfg.host.clone(),
@@ -404,6 +413,8 @@ pub fn build_host_snapshot(
         practice_applied_ver,
         practice_drift,
         outbox,
+        busd_stale_binary,
+        termd_exe_drift,
     })
 }
 
@@ -796,6 +807,72 @@ fn load_practice_versions(data_dir: &str) -> (u64, u64, bool) {
             .is_none_or(|m| !agent_practice::materialize::applied_matches_meta(m, meta))
     });
     (active_ver, applied_ver, drift)
+}
+
+/// Zero-subprocess check for stale/replaced `agent-busd` and drifted
+/// `g3d-termd` daemons on this host (skipped cleanly in test binaries without
+/// an active test server).
+fn detect_binary_drift(cfg: &Config) -> (bool, Vec<String>) {
+    let bus_dir_str = cfg.bus_dir();
+    let bus_dir = std::path::Path::new(&bus_dir_str);
+    let busd_stale = detect_stale_busd(bus_dir);
+    let termd_drift = detect_termd_exe_drift(&cfg.termd_binary);
+    (busd_stale, termd_drift)
+}
+
+fn detect_stale_busd(bus_dir: &std::path::Path) -> bool {
+    let Some(pid) = agent_bus::ready_pid(bus_dir) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let exe = agent_base::util::proc_exe(pid);
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let exe: Option<std::path::PathBuf> = None;
+    let Some(exe) = exe else {
+        return false;
+    };
+    let lossy = exe.to_string_lossy();
+    let Some(trimmed) = lossy.strip_suffix(" (deleted)") else {
+        return false;
+    };
+    std::path::Path::new(trimmed).file_name()
+        == Some(std::ffi::OsStr::new(agent_bus::BUSD_BINARY_NAME))
+}
+
+fn detect_termd_exe_drift(configured_bin: &str) -> Vec<String> {
+    let Ok(expected_bin) = agent_termd::daemon_binary(configured_bin) else {
+        return Vec::new();
+    };
+    let Ok(daemons) = agent_termd::running_termd_daemon_pids() else {
+        return Vec::new();
+    };
+    let mut drifts = Vec::new();
+    for d in daemons {
+        for (role, pid_opt) in [("holder", d.holder_pid), ("brain", d.brain_pid)] {
+            let Some(pid) = pid_opt else {
+                continue;
+            };
+            let Ok(pid_i32) = i32::try_from(pid) else {
+                continue;
+            };
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let exe = agent_base::util::proc_exe(pid_i32);
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let exe: Option<std::path::PathBuf> = None;
+            if let Some(exe) = exe
+                && let Some(msg) =
+                    agent_termd::classify_termd_exe_drift(&d.ns, role, &expected_bin, &exe)
+            {
+                drifts.push(msg);
+            }
+        }
+    }
+    drifts.sort();
+    drifts.dedup();
+    drifts
 }
 
 #[cfg(test)]

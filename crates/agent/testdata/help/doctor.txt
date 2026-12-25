@@ -13,6 +13,10 @@ health across:
 Always read-only: exits 0 when no checks fail, 1 on any fail, or on warn with
 --strict. Use --json for machine-readable output.
 
+Use --host <H> to run the same read-only audit on another host over the bus
+(`doctor` RPC op), or --fleet to audit this host and every trusted peer
+concurrently.
+
 On macOS, `agent doctor termd-service` manages g3d-termd Aqua LaunchAgents.
 
 Usage:
@@ -23,15 +27,19 @@ Examples:
   agent doctor
   agent doctor --json
   agent doctor --strict
+  agent doctor --host laptop-2
+  agent doctor --fleet --json
   agent doctor termd-service status --ns agents
 
 Available Commands:
   termd-service macOS: manage g3d-termd Aqua LaunchAgents (com.rmuxai.termd-<ns>)
 
 Flags:
-  -h, --help     help for doctor
-      --json     Print the audit report as JSON
-      --strict   Exit non-zero on warnings as well as failures
+      --fleet         Audit this host and every trusted peer over the agent bus
+  -h, --help          help for doctor
+      --host string   Audit another host over the agent bus
+      --json          Print the audit report as JSON
+      --strict        Exit non-zero on warnings as well as failures
 
 Global Flags:
       --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)

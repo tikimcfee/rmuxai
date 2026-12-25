@@ -69,6 +69,7 @@ impl ValidatedUpdate {
             || !req.add_resolves.is_empty()
             || !req.rm_resolves.is_empty()
             || req.budget_secs.is_some()
+            || req.awaiting_review.is_some()
             || !req.note.trim().is_empty();
         if !has_mutation {
             bail!(
@@ -187,6 +188,8 @@ impl ValidatedUpdate {
             && req.rm_deps.is_empty()
             && req.add_resolves.is_empty()
             && req.rm_resolves.is_empty()
+            && req.budget_secs.is_none()
+            && req.awaiting_review.is_none()
             && req.note.trim().is_empty()
     }
 
@@ -252,6 +255,7 @@ impl<'a, 'tx> UpdateTxApplier<'a, 'tx> {
         self.apply_ref_and_artifacts()?;
         let (target_state, effective_prev_state) = self.resolve_target_state()?;
         self.apply_state_transition(target_state, effective_prev_state)?;
+        self.apply_awaiting_review(target_state)?;
         self.apply_owner_change(target_state)?;
         self.apply_trailing_note()?;
         Ok(())
@@ -546,12 +550,15 @@ impl<'a, 'tx> UpdateTxApplier<'a, 'tx> {
             }
             if self.old_state == TaskState::Active && target_state == TaskState::Open {
                 clear_owner(self.ctx.item);
+                self.ctx.item.awaiting_review = false;
             }
             if target_state.is_terminal() {
                 self.ctx.item.closed_at = self.ctx.now;
+                self.ctx.item.awaiting_review = false;
             } else if self.old_state.is_terminal() && target_state == TaskState::Open {
                 self.ctx.item.closed_at = StoreTime::zero();
                 clear_owner(self.ctx.item);
+                self.ctx.item.awaiting_review = false;
             }
             self.ctx.item.state = target_state.as_str().to_string();
 
@@ -603,6 +610,50 @@ impl<'a, 'tx> UpdateTxApplier<'a, 'tx> {
             if let Some(o) = self.req.outcome {
                 self.ctx.item.outcome = o.as_str().to_string();
             }
+        }
+        Ok(())
+    }
+
+    fn apply_awaiting_review(&mut self, target_state: TaskState) -> Result<()> {
+        let Some(ar) = self.req.awaiting_review else {
+            return Ok(());
+        };
+        if ar && target_state != TaskState::Active {
+            bail!(
+                "cannot mark {} awaiting review while its state is {} (expected active)",
+                self.short,
+                target_state.as_str()
+            );
+        }
+        if !ar && target_state.is_terminal() {
+            bail!(
+                "cannot update awaiting-review on {} while it is {}",
+                self.short,
+                target_state.as_str()
+            );
+        }
+        let prev = self.ctx.item.awaiting_review;
+        self.ctx.item.awaiting_review = ar;
+        self.ctx.item.last_evidence_at = self.ctx.now;
+        if prev != ar {
+            let body = if !self.req.note.trim().is_empty() && !self.note_consumed {
+                self.note_consumed = true;
+                if ar {
+                    format!("awaiting review: {}", self.req.note.trim())
+                } else {
+                    format!("cleared awaiting review: {}", self.req.note.trim())
+                }
+            } else if ar {
+                "marked awaiting review".to_string()
+            } else {
+                "cleared awaiting review".to_string()
+            };
+            self.ctx.add_note(&NewTaskNote {
+                kind: TaskNoteKind::Note.as_str().into(),
+                author: self.validated.author.clone(),
+                body,
+                meta: BTreeMap::from([("awaiting_review".to_string(), serde_json::json!(ar))]),
+            })?;
         }
         Ok(())
     }

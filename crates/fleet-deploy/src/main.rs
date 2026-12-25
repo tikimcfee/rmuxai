@@ -1,6 +1,5 @@
 //! CLI entry point for `fleet-deploy`.
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -9,15 +8,11 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, error::ErrorKind};
 use serde::Serialize;
 
-use fleet_deploy::config::{
-    DeployConfig, Transport, default_config_path, expand_tilde, load_bus_ssh_map, load_config,
-    resolve_ssh_dest, topo_sort_packages, validate_endpoint_ssh_dests, validate_filter_names,
-    validate_git_rev,
+use fleet_deploy::{
+    DeployOptions, Filter, InitReport, SystemRunner, compute_plan, engine, format,
+    load_validated_config, probe_status, resolve_config_path, validate_config_report,
+    validate_filter_names, validate_git_rev,
 };
-use fleet_deploy::engine;
-use fleet_deploy::format;
-use fleet_deploy::runner::{DeployOptions, Filter};
-use fleet_deploy::transport::SystemRunner;
 
 const EXAMPLE_CONFIG: &str = include_str!("../../../docs/fleet-deploy.example.toml");
 
@@ -130,51 +125,6 @@ enum Command {
     },
 }
 
-#[derive(Debug, Serialize)]
-struct ValidationJson {
-    valid: bool,
-    config_path: String,
-    packages_order: Vec<String>,
-    endpoints: Vec<ValidatedEndpointJson>,
-}
-
-#[derive(Debug, Serialize)]
-struct ValidatedEndpointJson {
-    name: String,
-    host: String,
-    transport: Transport,
-    enabled: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ssh_dest: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    g3d_ns: Option<String>,
-    packages: Vec<String>,
-}
-
-#[derive(Debug, Serialize)]
-struct InitJson {
-    path: String,
-    written: bool,
-    overwritten: bool,
-}
-
-fn resolve_config_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
-    match explicit {
-        Some(p) => Ok(expand_tilde(&p.to_string_lossy())),
-        None => default_config_path(),
-    }
-}
-
-fn load_validated_config(
-    explicit: Option<PathBuf>,
-) -> Result<(PathBuf, DeployConfig, BTreeMap<String, String>)> {
-    let path = resolve_config_path(explicit)?;
-    let cfg = load_config(&path)?;
-    let bus_ssh_map = load_bus_ssh_map(&cfg)?;
-    validate_endpoint_ssh_dests(&cfg, &bus_ssh_map)?;
-    Ok((path, cfg, bus_ssh_map))
-}
-
 fn print_json<T: Serialize>(value: &T) -> ExitCode {
     match serde_json::to_string_pretty(value) {
         Ok(s) => {
@@ -189,15 +139,15 @@ fn print_json<T: Serialize>(value: &T) -> ExitCode {
 }
 
 fn run_validate(config_arg: Option<PathBuf>, json: bool) -> ExitCode {
-    let (path, cfg, bus_ssh_map) = match load_validated_config(config_arg) {
+    let loaded = match load_validated_config(config_arg) {
         Ok(v) => v,
         Err(err) => {
             eprintln!("fleet-deploy: {err:#}");
             return ExitCode::from(EXIT_USAGE_OR_CONFIG_ERR);
         }
     };
-    let pkg_order = match topo_sort_packages(&cfg) {
-        Ok(o) => o,
+    let report = match validate_config_report(&loaded.path, &loaded.config, &loaded.bus_ssh_map) {
+        Ok(r) => r,
         Err(err) => {
             eprintln!("fleet-deploy: {err:#}");
             return ExitCode::from(EXIT_USAGE_OR_CONFIG_ERR);
@@ -205,44 +155,13 @@ fn run_validate(config_arg: Option<PathBuf>, json: bool) -> ExitCode {
     };
 
     if json {
-        let endpoints = cfg
-            .endpoints
-            .iter()
-            .map(|(name, ep)| {
-                let host = ep.host.clone().unwrap_or_else(|| name.clone());
-                let ssh_dest = match ep.transport {
-                    Transport::Local => None,
-                    Transport::Ssh | Transport::G3dAqua => {
-                        Some(resolve_ssh_dest(name, ep, &bus_ssh_map))
-                    }
-                };
-                let g3d_ns = (ep.transport == Transport::G3dAqua).then(|| ep.g3d_ns.clone());
-                let packages = pkg_order
-                    .iter()
-                    .filter(|p| ep.packages.contains_key(*p))
-                    .cloned()
-                    .collect();
-                ValidatedEndpointJson {
-                    name: name.clone(),
-                    host,
-                    transport: ep.transport,
-                    enabled: ep.enabled,
-                    ssh_dest,
-                    g3d_ns,
-                    packages,
-                }
-            })
-            .collect();
-        let report = ValidationJson {
-            valid: true,
-            config_path: path.display().to_string(),
-            packages_order: pkg_order,
-            endpoints,
-        };
         return print_json(&report);
     }
 
-    print!("{}", format::format_validation(&path, &cfg, &bus_ssh_map));
+    print!(
+        "{}",
+        format::format_validation(&loaded.path, &loaded.config, &loaded.bus_ssh_map)
+    );
     ExitCode::from(EXIT_OK)
 }
 
@@ -287,7 +206,7 @@ fn run_init(
     }
 
     if json {
-        return print_json(&InitJson {
+        return print_json(&InitReport {
             path: dest.display().to_string(),
             written: true,
             overwritten: existed,
@@ -323,14 +242,14 @@ fn main() -> ExitCode {
             endpoints,
             packages,
         } => {
-            let (_path, cfg, _bus_ssh_map) = match load_validated_config(cli.config) {
+            let loaded = match load_validated_config(cli.config) {
                 Ok(v) => v,
                 Err(err) => {
                     eprintln!("fleet-deploy: {err:#}");
                     return ExitCode::from(EXIT_USAGE_OR_CONFIG_ERR);
                 }
             };
-            if let Err(err) = validate_filter_names(&cfg, &endpoints, &packages) {
+            if let Err(err) = validate_filter_names(&loaded.config, &endpoints, &packages) {
                 eprintln!("fleet-deploy: {err:#}");
                 return ExitCode::from(EXIT_USAGE_OR_CONFIG_ERR);
             }
@@ -339,8 +258,7 @@ fn main() -> ExitCode {
                 packages,
                 rev: None,
             };
-            let runner = SystemRunner::new();
-            match engine::status(&cfg, &runner, &filter) {
+            match probe_status(&loaded.config, &filter) {
                 Ok(report) => {
                     if json {
                         print_json(&report)
@@ -367,14 +285,14 @@ fn main() -> ExitCode {
                 eprintln!("fleet-deploy: {err:#}");
                 return ExitCode::from(EXIT_USAGE_OR_CONFIG_ERR);
             }
-            let (_path, cfg, _bus_ssh_map) = match load_validated_config(cli.config) {
+            let loaded = match load_validated_config(cli.config) {
                 Ok(v) => v,
                 Err(err) => {
                     eprintln!("fleet-deploy: {err:#}");
                     return ExitCode::from(EXIT_USAGE_OR_CONFIG_ERR);
                 }
             };
-            if let Err(err) = validate_filter_names(&cfg, &endpoints, &packages) {
+            if let Err(err) = validate_filter_names(&loaded.config, &endpoints, &packages) {
                 eprintln!("fleet-deploy: {err:#}");
                 return ExitCode::from(EXIT_USAGE_OR_CONFIG_ERR);
             }
@@ -383,8 +301,7 @@ fn main() -> ExitCode {
                 packages,
                 rev,
             };
-            let runner = SystemRunner::new();
-            match engine::plan_with_skip_build(&cfg, &runner, &filter, skip_build) {
+            match compute_plan(&loaded.config, &filter, skip_build) {
                 Ok(plan) => {
                     if json {
                         print_json(&plan)
@@ -415,14 +332,14 @@ fn main() -> ExitCode {
                 eprintln!("fleet-deploy: {err:#}");
                 return ExitCode::from(EXIT_USAGE_OR_CONFIG_ERR);
             }
-            let (_path, cfg, _bus_ssh_map) = match load_validated_config(cli.config) {
+            let loaded = match load_validated_config(cli.config) {
                 Ok(v) => v,
                 Err(err) => {
                     eprintln!("fleet-deploy: {err:#}");
                     return ExitCode::from(EXIT_USAGE_OR_CONFIG_ERR);
                 }
             };
-            if let Err(err) = validate_filter_names(&cfg, &endpoints, &packages) {
+            if let Err(err) = validate_filter_names(&loaded.config, &endpoints, &packages) {
                 eprintln!("fleet-deploy: {err:#}");
                 return ExitCode::from(EXIT_USAGE_OR_CONFIG_ERR);
             }
@@ -439,7 +356,7 @@ fn main() -> ExitCode {
                 continue_on_error,
             };
             let runner = SystemRunner::new();
-            match engine::deploy(&cfg, &runner, &opts) {
+            match engine::deploy(&loaded.config, &runner, &opts) {
                 Ok(report) => {
                     let exit = report.exit_code();
                     if json {

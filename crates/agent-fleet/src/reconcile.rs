@@ -1,17 +1,17 @@
 //! Model-free, level-triggered fleet & task reconciler and 1-line task meter.
 //!
-//! Pure functions over snapshots (`&[TaskItem]`, `&[FleetHost]`, persisted
-//! alert dedupe keys, injected `now: Time`): shared identically by the hub's
-//! background reconciler (`agent bus run`), `agent task reconcile [--dry-run]`,
-//! `agent fleet`, and CLI meter formatting (`agent task`, `agent run --task`).
-//! Zero I/O, zero sleeps, zero LLM calls.
+//! Pure functions over snapshots (`&[TaskItem]`, `&[TaskArtifact]`,
+//! `&[FleetHost]`, persisted alert dedupe keys, injected `now: Time`): shared
+//! identically by the hub's background reconciler (`agent bus run`),
+//! `agent task reconcile [--dry-run]`, `agent fleet`, and CLI meter formatting
+//! (`agent task`, `agent run --task`). Zero I/O, zero sleeps, zero LLM calls.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::time::Duration;
 
 use agent_base::config::{TasksConfig, format_duration_short};
-use agent_bus::{FleetAgent, FleetHost, TaskItem, TaskKind, TaskState, Time};
-use serde::Serialize;
+use agent_bus::{FleetAgent, FleetHost, TaskArtifact, TaskItem, TaskKind, TaskState, Time};
+use serde::{Deserialize, Serialize};
 
 /// Idle agent with held messages older than this triggers an `idle_held` stall
 /// finding (catches delivery wedges like a TUI overlay covering the prompt).
@@ -21,7 +21,16 @@ pub const DEFAULT_IDLE_HELD_AFTER: Duration = Duration::from_secs(2 * 60);
 /// stall finding.
 pub const DEFAULT_WAITING_DIALOG_AFTER: Duration = Duration::from_secs(5 * 60);
 
-/// Thresholds for [`reconcile_plan`].
+/// Minimum lag between a handoff document's mtime and its repository's `HEAD`
+/// commit timestamp before [`ReconcileKind::StaleHandoff`] fires (0 = report
+/// every handoff strictly older than `HEAD`).
+pub const DEFAULT_STALE_HANDOFF_AFTER: Duration = Duration::ZERO;
+
+/// Minimum age of a landed task's uncleaned artifact before
+/// [`ReconcileKind::UncleanedArtifacts`] fires (default: 24h).
+pub const DEFAULT_UNCLEANED_ARTIFACT_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Thresholds for [`reconcile_plan`] / [`reconcile_plan_with_artifacts`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconcileConfig {
     /// Task budget/staleness config (from `Config.tasks`).
@@ -30,6 +39,10 @@ pub struct ReconcileConfig {
     pub idle_held_after: Duration,
     /// Waiting-dialog stall threshold (default 5m).
     pub waiting_after: Duration,
+    /// Minimum doc-to-commit lag for stale handoffs (default 0s).
+    pub stale_handoff_after: Duration,
+    /// Age threshold for landed+uncleaned task artifacts (default 24h).
+    pub uncleaned_artifact_after: Duration,
 }
 
 impl Default for ReconcileConfig {
@@ -38,12 +51,14 @@ impl Default for ReconcileConfig {
             tasks: TasksConfig::default(),
             idle_held_after: DEFAULT_IDLE_HELD_AFTER,
             waiting_after: DEFAULT_WAITING_DIALOG_AFTER,
+            stale_handoff_after: DEFAULT_STALE_HANDOFF_AFTER,
+            uncleaned_artifact_after: DEFAULT_UNCLEANED_ARTIFACT_AFTER,
         }
     }
 }
 
 /// Category of a [`ReconcileFinding`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReconcileKind {
     /// Active task has been claimed longer than its non-renewing `--budget`
@@ -58,6 +73,18 @@ pub enum ReconcileKind {
     IdleHeld,
     /// An agent has been `waiting` on a prompt longer than `waiting_after`.
     WaitingDialog,
+    /// A reachable host has an active practice snapshot newer than its applied
+    /// revision (`practice_applied_ver < practice_ver`).
+    UnappliedPractice,
+    /// A reachable host is running a replaced/deleted `agent-busd` binary or a
+    /// `g3d-termd` daemon whose executable drifted from the installed binary.
+    StaleBinary,
+    /// A reachable host has a handoff document older than its repository's
+    /// `HEAD` commit.
+    StaleHandoff,
+    /// A landed task still has uncleaned artifact(s) older than
+    /// `uncleaned_artifact_after`.
+    UncleanedArtifacts,
 }
 
 impl ReconcileKind {
@@ -68,12 +95,16 @@ impl ReconcileKind {
             ReconcileKind::DeadOwner => "dead_owner",
             ReconcileKind::IdleHeld => "idle_held",
             ReconcileKind::WaitingDialog => "waiting_dialog",
+            ReconcileKind::UnappliedPractice => "unapplied_practice",
+            ReconcileKind::StaleBinary => "stale_binary",
+            ReconcileKind::StaleHandoff => "stale_handoff",
+            ReconcileKind::UncleanedArtifacts => "uncleaned_artifacts",
         }
     }
 }
 
 /// One current finding produced by [`reconcile_plan`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReconcileFinding {
     /// Stable dedupe key persisted in `task_meta` under `reconcile_alert:<key>`.
     /// Changes automatically when the underlying state advances (raised budget,
@@ -84,27 +115,52 @@ pub struct ReconcileFinding {
     pub summary: String,
     /// Optional `name@host` live agent recipient for a one-shot hub alert
     /// (`None` when no live agent lead/parent exists -> surfaced in `agent fleet`).
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipient: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
 }
 
 /// Output of one pure [`reconcile_plan`] pass.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReconcilePlan {
     /// All currently active findings (including already-alerted ones).
+    #[serde(default)]
     pub findings: Vec<ReconcileFinding>,
     /// Subset of `findings` whose `key` was not in `alerted_keys` (alerts to
     /// send once and persist).
+    #[serde(default)]
     pub new_alerts: Vec<ReconcileFinding>,
     /// Keys of all currently active findings; persisted keys outside this set
     /// are cleared automatically so future recurrences alert cleanly.
+    #[serde(default)]
     pub active_keys: BTreeSet<String>,
+}
+
+/// One alert delivered during a live reconciliation pass.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeliveredAlert {
+    pub key: String,
+    pub recipient: String,
+    pub summary: String,
+}
+
+/// Structured output of one reconciliation pass (shared by the hub background
+/// loop, `agent task reconcile [--dry-run] [--json]`, and future UIs).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReconcileRunResult {
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub findings: Vec<ReconcileFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivered: Vec<DeliveredAlert>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
 }
 
 /// Elapsed seconds from `earlier` to `now`, clamped to 0 (and `None` when
@@ -151,36 +207,46 @@ pub fn format_task_meter(item: &TaskItem, now: Time) -> Option<String> {
         .rsplit_once("-t")
         .map(|(_, n)| format!("t{n}"))
         .unwrap_or_else(|| item.id.clone());
+    let review_part = if item.awaiting_review {
+        " · awaiting review"
+    } else {
+        ""
+    };
     Some(format!(
-        "meter: {short_id} · elapsed {elapsed_s}{budget_part} · checks {} · last evidence {ev_s} ago",
+        "meter: {short_id} · elapsed {elapsed_s}{budget_part} · checks {} · last evidence {ev_s} ago{review_part}",
         item.check_runs.max(0)
     ))
 }
 
-/// Returns compact meter badges (`"over-budget"`, `"stale"`) for `agent task list`
-/// on an active task.
+/// Returns compact meter badges (`"awaiting-review"`, `"over-budget"`, `"stale"`)
+/// for `agent task list` on an active task.
 pub fn task_meter_badges(item: &TaskItem, now: Time, cfg: &TasksConfig) -> Vec<&'static str> {
     if item.state != TaskState::Active || item.kind != TaskKind::Task || item.claimed_at.is_zero() {
         return Vec::new();
     }
     let mut out = Vec::new();
+    if item.awaiting_review {
+        out.push("awaiting-review");
+    }
     if item.budget_secs > 0
         && let Some(elapsed) = elapsed_secs(&item.claimed_at, &now)
         && elapsed >= item.budget_secs as u64
     {
         out.push("over-budget");
     }
-    let stale_secs = cfg.stale_secs_for(item.budget_secs);
-    if stale_secs > 0 {
-        let ev = if !item.last_evidence_at.is_zero() {
-            &item.last_evidence_at
-        } else {
-            &item.claimed_at
-        };
-        if let Some(age) = elapsed_secs(ev, &now)
-            && age >= stale_secs as u64
-        {
-            out.push("stale");
+    if !item.awaiting_review {
+        let stale_secs = cfg.stale_secs_for(item.budget_secs);
+        if stale_secs > 0 {
+            let ev = if !item.last_evidence_at.is_zero() {
+                &item.last_evidence_at
+            } else {
+                &item.claimed_at
+            };
+            if let Some(age) = elapsed_secs(ev, &now)
+                && age >= stale_secs as u64
+            {
+                out.push("stale");
+            }
         }
     }
     out
@@ -258,6 +324,12 @@ impl<'a> AgentIndex<'a> {
             .get(&candidate.to_ascii_lowercase())
             .cloned()
     }
+}
+
+fn short_task_id(id: &str) -> String {
+    id.rsplit_once("-t")
+        .map(|(_, n)| format!("t{n}"))
+        .unwrap_or_else(|| id.to_string())
 }
 
 fn task_alert_recipient(item: &TaskItem, idx: &AgentIndex<'_>) -> Option<String> {
@@ -366,10 +438,205 @@ fn collect_agent_stalls(
     }
 }
 
-/// Evaluates all 5 deterministic reconcile predicates over the current task &
-/// fleet snapshot and returns active findings plus newly-triggered alerts.
+fn collect_host_drift(
+    h: &FleetHost,
+    cfg: &ReconcileConfig,
+    idx: &AgentIndex<'_>,
+    out: &mut Vec<ReconcileFinding>,
+) {
+    let host_low = h.host.to_ascii_lowercase();
+
+    // 2b. Unapplied practice snapshot on a reachable host.
+    if h.practice_ver > 0 && h.practice_applied_ver < h.practice_ver {
+        out.push(ReconcileFinding {
+            key: format!(
+                "unapplied_practice:{host_low}:{}:{}",
+                h.practice_ver, h.practice_applied_ver
+            ),
+            kind: ReconcileKind::UnappliedPractice,
+            summary: format!(
+                "unapplied practice: {} has active v{}, applied v{} (run `agent practice apply --host {}`)",
+                h.host, h.practice_ver, h.practice_applied_ver, h.host
+            ),
+            recipient: None,
+            task_id: None,
+            host: Some(h.host.clone()),
+            agent: None,
+        });
+    }
+
+    // 2c. Stale running binaries (`agent-busd` unlinked or `g3d-termd` exe drift).
+    if h.busd_stale_binary {
+        out.push(ReconcileFinding {
+            key: format!("stale_binary:{host_low}:busd"),
+            kind: ReconcileKind::StaleBinary,
+            summary: format!(
+                "stale binary: {} agent-busd is running a replaced/deleted binary (run `agent bus restart`)",
+                h.host
+            ),
+            recipient: None,
+            task_id: None,
+            host: Some(h.host.clone()),
+            agent: None,
+        });
+    }
+    if !h.termd_exe_drift.is_empty() {
+        let mut sorted = h.termd_exe_drift.clone();
+        sorted.sort();
+        sorted.dedup();
+        out.push(ReconcileFinding {
+            key: format!("stale_binary:{host_low}:termd:{}", sorted.join("|")),
+            kind: ReconcileKind::StaleBinary,
+            summary: format!(
+                "stale binary: {} termd exe drift ({})",
+                h.host,
+                sorted.join("; ")
+            ),
+            recipient: None,
+            task_id: None,
+            host: Some(h.host.clone()),
+            agent: None,
+        });
+    }
+
+    // 2d. Stale handoff documents older than repo HEAD.
+    let min_lag = cfg.stale_handoff_after.as_secs();
+    for ho in &h.handoffs {
+        if !ho.error.is_empty() || ho.doc_at.is_zero() || ho.commit_at.is_zero() {
+            continue;
+        }
+        if !ho.doc_at.before(&ho.commit_at) {
+            continue;
+        }
+        let lag = elapsed_secs(&ho.doc_at, &ho.commit_at).unwrap_or(0);
+        if lag < min_lag {
+            continue;
+        }
+        let commit_ts = ho.commit_at.timestamp().as_second();
+        let lag_s = format_duration_short(lag);
+        // Notify the live agent's spawner (or the idle agent itself) when not
+        // actively mid-turn; otherwise surface in fleet/reconcile only.
+        let recipient = idx
+            .get(&h.host, &ho.agent)
+            .filter(|a| a.live && a.status != "processing")
+            .and_then(|a| {
+                idx.resolve_live_recipient(&a.spawned_by, &h.host)
+                    .or_else(|| idx.resolve_live_recipient(&ho.agent, &h.host))
+            });
+        out.push(ReconcileFinding {
+            key: format!("stale_handoff:{host_low}:{}:{commit_ts}", ho.agent),
+            kind: ReconcileKind::StaleHandoff,
+            summary: format!(
+                "stale handoff: {}@{} doc {} lags HEAD by {lag_s}",
+                ho.agent, h.host, ho.path
+            ),
+            recipient,
+            task_id: None,
+            host: Some(h.host.clone()),
+            agent: Some(ho.agent.clone()),
+        });
+    }
+}
+
+fn collect_uncleaned_artifacts(
+    tasks: &[TaskItem],
+    artifacts: &[TaskArtifact],
+    now: &Time,
+    cfg: &ReconcileConfig,
+    idx: &AgentIndex<'_>,
+    out: &mut Vec<ReconcileFinding>,
+) {
+    if artifacts.is_empty() {
+        return;
+    }
+    let threshold = cfg.uncleaned_artifact_after.as_secs();
+    let closed_by_item: HashMap<&str, &Time> = tasks
+        .iter()
+        .filter(|t| !t.closed_at.is_zero())
+        .map(|t| (t.id.as_str(), &t.closed_at))
+        .collect();
+
+    // Group overdue landed+uncleaned artifacts by `(item_id, host_lower)`.
+    let mut grouped: BTreeMap<(String, String), Vec<(&TaskArtifact, u64)>> = BTreeMap::new();
+    for art in artifacts {
+        if !art.cleaned_at.is_zero() {
+            continue;
+        }
+        let since = closed_by_item
+            .get(art.item_id.as_str())
+            .copied()
+            .unwrap_or(&art.created_at);
+        let Some(age) = elapsed_secs(since, now) else {
+            continue;
+        };
+        if age < threshold {
+            continue;
+        }
+        grouped
+            .entry((art.item_id.clone(), art.host.to_ascii_lowercase()))
+            .or_default()
+            .push((art, age));
+    }
+
+    for ((item_id, host_low), mut items) in grouped {
+        items.sort_by_key(|(a, _)| a.id);
+        let host_display = items[0].0.host.clone();
+        let oldest_age = items.iter().map(|(_, age)| *age).max().unwrap_or(0);
+        let age_s = format_duration_short(oldest_age);
+        let short = short_task_id(&item_id);
+        let ids_part: String = items
+            .iter()
+            .map(|(a, _)| a.id.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let desc: Vec<String> = items
+            .iter()
+            .take(3)
+            .map(|(a, _)| format!("{}:{}", a.kind.as_str(), a.ref_value))
+            .collect();
+        let more = if items.len() > 3 {
+            format!(" (+{} more)", items.len() - 3)
+        } else {
+            String::new()
+        };
+        let recipient = items
+            .iter()
+            .find_map(|(a, _)| idx.resolve_live_recipient(&a.created_by, &a.host));
+        out.push(ReconcileFinding {
+            key: format!("uncleaned_artifacts:{item_id}:{host_low}:{ids_part}"),
+            kind: ReconcileKind::UncleanedArtifacts,
+            summary: format!(
+                "uncleaned artifacts: {short} on {host_display} has {} landed uncleaned artifact(s) (oldest {age_s}): {}{more}",
+                items.len(),
+                desc.join(", ")
+            ),
+            recipient,
+            task_id: Some(item_id),
+            host: (!host_display.is_empty()).then_some(host_display),
+            agent: None,
+        });
+    }
+}
+
+/// Evaluates all deterministic reconcile predicates over the current task &
+/// fleet snapshot (without landed-artifact inputs) and returns active findings
+/// plus newly-triggered alerts.
 pub fn reconcile_plan(
     tasks: &[TaskItem],
+    hosts: &[FleetHost],
+    alerted_keys: &BTreeSet<String>,
+    now: Time,
+    cfg: &ReconcileConfig,
+) -> ReconcilePlan {
+    reconcile_plan_with_artifacts(tasks, &[], hosts, alerted_keys, now, cfg)
+}
+
+/// Evaluates all 9 deterministic reconcile predicates over the current task,
+/// landed-uncleaned artifact, and fleet snapshot and returns active findings
+/// plus newly-triggered alerts.
+pub fn reconcile_plan_with_artifacts(
+    tasks: &[TaskItem],
+    landed_uncleaned_artifacts: &[TaskArtifact],
     hosts: &[FleetHost],
     alerted_keys: &BTreeSet<String>,
     now: Time,
@@ -383,11 +650,7 @@ pub fn reconcile_plan(
         if item.state != TaskState::Active || item.kind != TaskKind::Task {
             continue;
         }
-        let short_id = item
-            .id
-            .rsplit_once("-t")
-            .map(|(_, n)| format!("t{n}"))
-            .unwrap_or_else(|| item.id.clone());
+        let short_id = short_task_id(&item.id);
 
         // 1a. Dead / vanished claimant on a reachable host.
         let mut owner_is_dead = false;
@@ -461,15 +724,15 @@ pub fn reconcile_plan(
             });
         }
 
-        // 1c. Stale silence window (suppressed if owner is already flagged dead
-        // or is actively `processing` — ordinary editing/commits without task updates).
+        // 1c. Stale silence window (suppressed if owner is already flagged dead,
+        // actively `processing`, or the task is explicitly marked `awaiting_review`).
         let owner_is_processing = !item.claim_host.is_empty()
             && !item.claim_agent.is_empty()
             && idx
                 .get(&item.claim_host, &item.claim_agent)
                 .is_some_and(|a| a.live && a.status == "processing");
         let stale_secs = cfg.tasks.stale_secs_for(item.budget_secs);
-        if !owner_is_dead && !owner_is_processing && stale_secs > 0 {
+        if !owner_is_dead && !owner_is_processing && !item.awaiting_review && stale_secs > 0 {
             let ev = if !item.last_evidence_at.is_zero() {
                 &item.last_evidence_at
             } else {
@@ -497,13 +760,24 @@ pub fn reconcile_plan(
         }
     }
 
-    // 2. Fleet-level silent stall predicates across all reachable, error-free hosts.
+    // 2. Fleet-level silent stall & drift predicates across all reachable, error-free hosts.
     for h in hosts {
         if !h.reachable || !h.error.is_empty() {
             continue;
         }
         collect_agent_stalls(&h.host, &h.agents, &now, cfg, &idx, &mut findings);
+        collect_host_drift(h, cfg, &idx, &mut findings);
     }
+
+    // 3. Aged landed+uncleaned task artifacts.
+    collect_uncleaned_artifacts(
+        tasks,
+        landed_uncleaned_artifacts,
+        &now,
+        cfg,
+        &idx,
+        &mut findings,
+    );
 
     let mut active_keys = BTreeSet::new();
     let mut new_alerts = Vec::new();
@@ -523,6 +797,8 @@ pub fn reconcile_plan(
 
 #[cfg(test)]
 mod tests {
+    use agent_bus::{FleetHandoff, TaskArtifactKind};
+
     use super::*;
 
     fn t(unix_secs: i64) -> Time {
@@ -595,6 +871,12 @@ mod tests {
             Some("meter: t504 · elapsed 2h14m · checks 2 · last evidence 4m ago")
         );
 
+        item.awaiting_review = true;
+        assert_eq!(
+            format_task_meter(&item, now).as_deref(),
+            Some("meter: t504 · elapsed 2h14m · checks 2 · last evidence 4m ago · awaiting review")
+        );
+
         item.state = TaskState::Done;
         assert_eq!(format_task_meter(&item, now), None);
     }
@@ -647,7 +929,7 @@ mod tests {
     }
 
     #[test]
-    fn stale_is_suppressed_while_processing_and_dead_owner_skips_error_host() {
+    fn stale_is_suppressed_while_processing_or_awaiting_review_and_dead_owner_skips_error_host() {
         let now = t(20_000);
         let mut item = active_task("hub-t2", "worker", "hub", 20_000 - 2400, 7200);
         let cfg = ReconcileConfig::default();
@@ -677,6 +959,20 @@ mod tests {
         let p1 = reconcile_plan(&[item.clone()], &hosts_idle, &BTreeSet::new(), now, &cfg);
         assert_eq!(p1.findings.len(), 1);
         assert_eq!(p1.findings[0].kind, ReconcileKind::StaleTask);
+
+        // Marking awaiting_review suppresses StaleTask and swaps the badge.
+        item.awaiting_review = true;
+        let p_rev = reconcile_plan(&[item.clone()], &hosts_idle, &BTreeSet::new(), now, &cfg);
+        assert!(
+            p_rev.findings.is_empty(),
+            "awaiting-review task must not fire false StaleTask alert: {:?}",
+            p_rev.findings
+        );
+        assert_eq!(
+            task_meter_badges(&item, now, &cfg.tasks),
+            vec!["awaiting-review"]
+        );
+        item.awaiting_review = false;
 
         // Fresh evidence clears stale.
         item.last_evidence_at = t(20_000 - 300);
@@ -758,5 +1054,110 @@ mod tests {
             .find(|f| f.kind == ReconcileKind::WaitingDialog)
             .unwrap();
         assert_eq!(waiting_f.recipient.as_deref(), Some("lead@hub"));
+    }
+
+    #[test]
+    fn detects_unapplied_practice_stale_binary_stale_handoff_and_uncleaned_artifacts() {
+        let now = t(200_000);
+        let mut h = host(
+            "node-a",
+            true,
+            vec![live_agent("lead", "idle"), {
+                let mut w = live_agent("worker", "idle");
+                w.spawned_by = "lead".into();
+                w
+            }],
+        );
+        h.practice_ver = 12;
+        h.practice_applied_ver = 10;
+        h.busd_stale_binary = true;
+        h.termd_exe_drift = vec!["brain ns=agents running stale binary".into()];
+        h.handoffs = vec![FleetHandoff {
+            agent: "worker".into(),
+            path: "/srv/repo/docs/lanes/worker.md".into(),
+            doc_at: t(200_000 - 7200),
+            commit_at: t(200_000 - 3600),
+            error: String::new(),
+        }];
+
+        let old_artifact = TaskArtifact {
+            id: 7,
+            item_id: "node-a-t42".into(),
+            kind: TaskArtifactKind::Checkout,
+            host: "node-a".into(),
+            ref_value: "/var/tmp/repo-wt1".into(),
+            created_by: "worker@node-a".into(),
+            created_at: t(200_000 - 30 * 3600), // 30h >= 24h default
+            cleaned_at: Time::zero(),
+        };
+        let fresh_artifact = TaskArtifact {
+            id: 8,
+            item_id: "node-a-t43".into(),
+            kind: TaskArtifactKind::Line,
+            host: "node-a".into(),
+            ref_value: "wt/fresh".into(),
+            created_by: "worker@node-a".into(),
+            created_at: t(200_000 - 3600), // 1h < 24h -> must NOT fire
+            cleaned_at: Time::zero(),
+        };
+
+        let cfg = ReconcileConfig::default();
+        let plan = reconcile_plan_with_artifacts(
+            &[],
+            &[old_artifact, fresh_artifact],
+            &[h],
+            &BTreeSet::new(),
+            now,
+            &cfg,
+        );
+
+        let kinds: Vec<ReconcileKind> = plan.findings.iter().map(|f| f.kind).collect();
+        assert!(
+            kinds.contains(&ReconcileKind::UnappliedPractice),
+            "{kinds:?}"
+        );
+        assert_eq!(
+            kinds
+                .iter()
+                .filter(|&&k| k == ReconcileKind::StaleBinary)
+                .count(),
+            2,
+            "both busd and termd drift must fire StaleBinary: {kinds:?}"
+        );
+        assert!(kinds.contains(&ReconcileKind::StaleHandoff), "{kinds:?}");
+        assert!(
+            kinds.contains(&ReconcileKind::UncleanedArtifacts),
+            "{kinds:?}"
+        );
+
+        let art_f = plan
+            .findings
+            .iter()
+            .find(|f| f.kind == ReconcileKind::UncleanedArtifacts)
+            .unwrap();
+        assert_eq!(art_f.task_id.as_deref(), Some("node-a-t42"));
+        assert_eq!(art_f.recipient.as_deref(), Some("worker@node-a"));
+
+        // ReconcilePlan & ReconcileRunResult round-trip Serialize + Deserialize.
+        let plan_json = serde_json::to_string(&plan).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ReconcilePlan>(&plan_json).unwrap(),
+            plan
+        );
+        let run_res = ReconcileRunResult {
+            dry_run: true,
+            findings: plan.findings.clone(),
+            delivered: vec![DeliveredAlert {
+                key: "k".into(),
+                recipient: "lead@node-a".into(),
+                summary: "msg".into(),
+            }],
+            errors: Vec::new(),
+        };
+        let run_json = serde_json::to_string(&run_res).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ReconcileRunResult>(&run_json).unwrap(),
+            run_res
+        );
     }
 }

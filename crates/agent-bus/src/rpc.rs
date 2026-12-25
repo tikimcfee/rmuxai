@@ -17,15 +17,16 @@ use crate::client::{CallbackSubscription, Conn, Msg};
 use crate::contract::{Caller, is_valid_name, rpc_caller_of, subject_rpc_any_caller};
 use crate::contract::{
     CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, DEFAULT_READ_FILE_BYTES,
-    DeliverResponse, DpNudgeRequest, FleetHost, FleetRequest, KeysRequest, KeysResponse,
-    LogsRequest, LogsResponse, MAX_READ_FILE_BYTES, MAX_READ_FILE_PATH_BYTES, MAX_TRANSCRIPT_REPLY,
-    MAX_TRANSCRIPT_SESSION_TOKEN, OP_CAPTURE, OP_CLEANUP, OP_DP_NUDGE, OP_FLEET, OP_INDEX, OP_KEYS,
-    OP_LOGS, OP_MANAGE, OP_PRACTICE, OP_READ_FILE, OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE,
-    OP_ROSTER, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_STREAM, OP_TASKS,
-    OP_TRANSCRIPT, PracticeReply, PracticeRequest, RESPONSE_DELIVER, RPCResponse, ReadFileRequest,
-    ReadFileResponse, RespondRequest, RespondResponse, RestartRequest, RestartResponse,
-    ResumeRequest, ResumeResponse, ReviveRequest, ReviveResponse, STAGE_ACTIONS, STAGE_CLOSE,
-    STAGE_LIST, STAGE_STAGE, SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest,
+    DeliverResponse, DoctorReport, DoctorRequest, DpNudgeRequest, FleetHost, FleetRequest,
+    KeysRequest, KeysResponse, LogsRequest, LogsResponse, MAX_READ_FILE_BYTES,
+    MAX_READ_FILE_PATH_BYTES, MAX_TRANSCRIPT_REPLY, MAX_TRANSCRIPT_SESSION_TOKEN, OP_CAPTURE,
+    OP_CLEANUP, OP_DOCTOR, OP_DP_NUDGE, OP_FLEET, OP_INDEX, OP_KEYS, OP_LOGS, OP_MANAGE,
+    OP_PRACTICE, OP_READ_FILE, OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER, OP_SEND,
+    OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_STREAM, OP_TASKS, OP_TRANSCRIPT, PracticeReply,
+    PracticeRequest, RESPONSE_DELIVER, RPCResponse, ReadFileRequest, ReadFileResponse,
+    RespondRequest, RespondResponse, RestartRequest, RestartResponse, ResumeRequest,
+    ResumeResponse, ReviveRequest, ReviveResponse, STAGE_ACTIONS, STAGE_CLOSE, STAGE_LIST,
+    STAGE_STAGE, SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest,
     StageResponse, StateRequest, StateResponse, StatusRequest, StatusResponse, TaskReply,
     TaskRequest, TranscriptRequest, TranscriptResponse, parse_agent_ref, validate_agent,
     validate_host, validate_transcript_session_id,
@@ -222,6 +223,10 @@ pub trait Handler: Send + Sync + 'static {
     fn dp_nudge(&self, _ctx: &Context, _req: DpNudgeRequest) -> anyhow::Result<()> {
         anyhow::bail!("this host's bus doesn't serve {OP_DP_NUDGE}")
     }
+    /// Read-only host health audit (`OP_DOCTOR`: `agent doctor --host | --fleet`).
+    fn doctor(&self, _ctx: &Context, _req: DoctorRequest) -> anyhow::Result<DoctorReport> {
+        anyhow::bail!("this host's bus doesn't serve {OP_DOCTOR}")
+    }
 }
 
 type OpRunner = fn(&Context, &dyn Handler, &[u8]) -> anyhow::Result<Option<Box<RawValue>>>;
@@ -249,6 +254,7 @@ const RPC_OPS: &[(&str, OpRunner)] = &[
     (OP_TRANSCRIPT, run_transcript),
     (OP_READ_FILE, run_read_file),
     (OP_DP_NUDGE, run_dp_nudge),
+    (OP_DOCTOR, run_doctor),
 ];
 
 fn find_op(op: &str) -> Option<(&'static str, OpRunner)> {
@@ -808,6 +814,15 @@ fn run_practice(
     encode_opt(OP_PRACTICE, h.practice(ctx, req)?)
 }
 
+fn run_doctor(
+    ctx: &Context,
+    h: &dyn Handler,
+    data: &[u8],
+) -> anyhow::Result<Option<Box<RawValue>>> {
+    let req: DoctorRequest = decode(OP_DOCTOR, data)?;
+    encode_opt(OP_DOCTOR, h.doctor(ctx, req)?)
+}
+
 fn run_fleet(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
     let req: FleetRequest = decode(OP_FLEET, data)?;
     encode_opt(OP_FLEET, h.fleet(ctx, req)?)
@@ -1048,6 +1063,7 @@ const CACHE_KEEPING_OPS: &[&str] = &[
     OP_TRANSCRIPT,
     OP_READ_FILE,
     OP_DP_NUDGE,
+    OP_DOCTOR,
 ];
 
 // MAX_CACHED_REPLIES bounds the distinct manage requests kept at once.

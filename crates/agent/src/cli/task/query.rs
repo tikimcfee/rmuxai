@@ -214,9 +214,20 @@ pub fn run_reconcile(ctx: &Ctx, args: &ReconcileArgs) -> anyhow::Result<()> {
                 ..Default::default()
             },
         )?;
+        let landed_uncleaned = call_task_artifacts(
+            ctx,
+            &args.store,
+            TaskArtifactsRequest {
+                landed: true,
+                uncleaned: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_or_default();
         let view = crate::cli::fleet::gather_view(ctx, false)?;
-        let plan = agent_fleet::reconcile::reconcile_plan(
+        let plan = agent_fleet::reconcile::reconcile_plan_with_artifacts(
             &tasks,
+            &landed_uncleaned,
             &view.hosts,
             &std::collections::BTreeSet::new(),
             now,

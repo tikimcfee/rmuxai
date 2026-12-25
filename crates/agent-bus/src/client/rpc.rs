@@ -8,15 +8,15 @@ use serde::de::DeserializeOwned;
 
 use crate::contract::{
     AgentRef, CaptureRequest, CaptureResponse, CleanupRequest, CleanupResponse, DeliverResponse,
-    DpNudgeRequest, FleetHost, FleetRequest, KeysRequest, KeysResponse, LogsRequest, LogsResponse,
-    OP_CAPTURE, OP_CLEANUP, OP_DP_NUDGE, OP_FLEET, OP_INDEX, OP_KEYS, OP_LOGS, OP_MANAGE,
-    OP_READ_FILE, OP_RESPOND, OP_RESTART, OP_RESUME, OP_REVIVE, OP_ROSTER, OP_SEND, OP_SPAWN,
-    OP_STAGE, OP_STATE, OP_STATUS, OP_STREAM, OP_TRANSCRIPT, RESPONSE_DELIVER, RPCResponse,
-    ReadFileRequest, ReadFileResponse, RespondRequest, RespondResponse, RestartRequest,
-    RestartResponse, ResumeRequest, ResumeResponse, ReviveRequest, ReviveResponse, STAGE_STAGE,
-    SendRequest, SendResponse, SpawnRequest, SpawnResponse, StageRequest, StageResponse,
-    StateRequest, StateResponse, StatusRequest, StatusResponse, TranscriptRequest,
-    TranscriptResponse, validate_host,
+    DoctorReport, DoctorRequest, DpNudgeRequest, FleetHost, FleetRequest, KeysRequest,
+    KeysResponse, LogsRequest, LogsResponse, OP_CAPTURE, OP_CLEANUP, OP_DOCTOR, OP_DP_NUDGE,
+    OP_FLEET, OP_INDEX, OP_KEYS, OP_LOGS, OP_MANAGE, OP_READ_FILE, OP_RESPOND, OP_RESTART,
+    OP_RESUME, OP_REVIVE, OP_ROSTER, OP_SEND, OP_SPAWN, OP_STAGE, OP_STATE, OP_STATUS, OP_STREAM,
+    OP_TRANSCRIPT, RESPONSE_DELIVER, RPCResponse, ReadFileRequest, ReadFileResponse,
+    RespondRequest, RespondResponse, RestartRequest, RestartResponse, ResumeRequest,
+    ResumeResponse, ReviveRequest, ReviveResponse, STAGE_STAGE, SendRequest, SendResponse,
+    SpawnRequest, SpawnResponse, StageRequest, StageResponse, StateRequest, StateResponse,
+    StatusRequest, StatusResponse, TranscriptRequest, TranscriptResponse, validate_host,
 };
 use crate::runtime::Context;
 
@@ -25,7 +25,7 @@ use super::sanitize::{
     clean, clean_json, clean_json_with_tool_inputs, clean_tool_input_in_place,
     clean_transcript_response,
 };
-use super::sanitize_wire::{clean_fleet_host, clean_host_view};
+use super::sanitize_wire::{clean_doctor_report, clean_fleet_host, clean_host_view};
 use super::{
     DEFAULT_RPC_TIMEOUT, DELIVER_TIMEOUT, FLEET_TIMEOUT, RemoteError, SPAWN_TIMEOUT, STAGE_TIMEOUT,
     restart_rpc_timeout,
@@ -529,6 +529,20 @@ impl RpcClient {
         let client = self.with_fleet_timeout();
         let mut resp: FleetHost = client.call(ctx, host, OP_FLEET, &req)?;
         clean_fleet_host(&mut resp);
+        Ok(resp)
+    }
+
+    /// Runs a read-only host health audit (`OP_DOCTOR`) on `host`, sanitizing
+    /// every string in the returned [`DoctorReport`] and stamping `host`.
+    pub fn doctor(
+        &self,
+        ctx: &Context,
+        host: &str,
+        req: &DoctorRequest,
+    ) -> anyhow::Result<DoctorReport> {
+        let mut resp: DoctorReport = self.call(ctx, host, OP_DOCTOR, req)?;
+        clean_doctor_report(&mut resp);
+        resp.host = host.to_string();
         Ok(resp)
     }
 

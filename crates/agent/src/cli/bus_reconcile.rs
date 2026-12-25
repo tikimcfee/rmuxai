@@ -14,12 +14,14 @@ use std::time::Duration;
 
 use agent_bus::{
     AgentRef, Conn, Context, DEFAULT_RPC_TIMEOUT, FleetView, RpcClient, SendRequest, TaskAction,
-    TaskListRequest, TaskReply, TaskRequest, TaskState, Time,
+    TaskArtifactsRequest, TaskListRequest, TaskReply, TaskRequest, TaskState, Time,
 };
 use agent_fleet::fleet::{self, HostBuild, Options as FleetOptions};
-use agent_fleet::reconcile::{ReconcileConfig, ReconcileFinding, ReconcilePlan, reconcile_plan};
+pub use agent_fleet::reconcile::{DeliveredAlert, ReconcileRunResult};
+use agent_fleet::reconcile::{
+    ReconcileConfig, ReconcileFinding, ReconcilePlan, reconcile_plan_with_artifacts,
+};
 use agent_service::{AgentService, SendOptions, TaskCaller};
-use serde::Serialize;
 
 use super::bus_gone::Log;
 use super::bus_installs::LocalBuildFn;
@@ -32,25 +34,6 @@ pub const DEFAULT_RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
 
 /// How long [`HubReconciler::stop`] waits for the worker thread after waking it.
 const STOP_WAIT: Duration = Duration::from_secs(2);
-
-/// Structured output of one reconciliation pass (shared by background loop and
-/// `agent task reconcile [--dry-run] [--json]`).
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct ReconcileRunResult {
-    pub dry_run: bool,
-    pub findings: Vec<ReconcileFinding>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub delivered: Vec<DeliveredAlert>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub errors: Vec<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct DeliveredAlert {
-    pub key: String,
-    pub recipient: String,
-    pub summary: String,
-}
 
 /// Background level-triggered reconciler running on the task-store host.
 pub struct HubReconciler {
@@ -250,6 +233,17 @@ pub fn run_reconcile_pass(
     let TaskReply::Items(tasks) = reply else {
         anyhow::bail!("unexpected task list reply in reconciler: {reply:?}");
     };
+    let landed_uncleaned = match svc.tasks(
+        &caller,
+        TaskRequest::new(TaskAction::Artifacts(TaskArtifactsRequest {
+            landed: true,
+            uncleaned: true,
+            ..Default::default()
+        })),
+    ) {
+        Ok(TaskReply::Artifacts(arts)) => arts,
+        _ => Vec::new(),
+    };
 
     let fleet_opts = FleetOptions {
         report: false,
@@ -263,7 +257,14 @@ pub fn run_reconcile_pass(
         tasks: live_cfg.tasks.clone(),
         ..Default::default()
     };
-    let plan = reconcile_plan(&tasks, &view.hosts, &alerted, now, &rec_cfg);
+    let plan = reconcile_plan_with_artifacts(
+        &tasks,
+        &landed_uncleaned,
+        &view.hosts,
+        &alerted,
+        now,
+        &rec_cfg,
+    );
     let store_now = agent_store::Time::from_timestamp_offset(now.timestamp(), now.offset());
 
     let result = deliver_and_sync_with(

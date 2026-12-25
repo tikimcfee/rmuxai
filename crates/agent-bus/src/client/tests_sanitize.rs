@@ -615,6 +615,8 @@ fn clean_host_view_and_fleet_host_match_dom_on_hostile_payloads() {
             waiting: 2,
             refused: 1,
         }),
+        busd_stale_binary: true,
+        termd_exe_drift: vec![dirty("brain ns=agents stale")],
     };
 
     let fh_json = serde_json::to_string(&hostile_fh).unwrap();

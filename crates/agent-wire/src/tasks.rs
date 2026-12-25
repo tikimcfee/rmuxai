@@ -672,6 +672,10 @@ pub struct TaskItem {
     /// Count of recorded `agent run --task` / `agent task check` runs on this item.
     #[serde(default, skip_serializing_if = "is_zero_i64")]
     pub check_runs: i64,
+    /// True while an active task is explicitly marked awaiting review (suppresses
+    /// false stale-task silence alerts in the hub reconciler).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub awaiting_review: bool,
 }
 
 impl Default for TaskItem {
@@ -711,6 +715,7 @@ impl Default for TaskItem {
             budget_secs: 0,
             last_evidence_at: Time::zero(),
             check_runs: 0,
+            awaiting_review: false,
         }
     }
 }
@@ -1186,6 +1191,10 @@ pub struct TaskUpdateRequest {
     /// Optional updated check-in threshold in seconds (`Some(0)` = none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_secs: Option<i64>,
+    /// Explicitly mark (`Some(true)`) or clear (`Some(false)`) awaiting-review
+    /// status on an active task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaiting_review: Option<bool>,
 }
 
 /// A task store's typed refusal: the request can never succeed as sent (a

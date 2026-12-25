@@ -143,7 +143,11 @@ fn clean_dir(dir: &str) -> anyhow::Result<String> {
 
 /// Collects the doc, handoff, and memory items for standalone `agent dream claims`,
 /// matching gather's item kinds and paths without mutating host state.
-fn collect_standalone_items(ctx: &Ctx, projects: &[String], include_global: bool) -> Vec<Item> {
+pub(crate) fn collect_standalone_items(
+    ctx: &Ctx,
+    projects: &[String],
+    include_global: bool,
+) -> Vec<Item> {
     let mut items = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut push = |kind: &str, key: String, summary: String| {

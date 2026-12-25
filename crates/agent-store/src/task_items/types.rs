@@ -205,6 +205,8 @@ pub struct TaskItemRow {
     pub last_evidence_at: Time,
     /// Count of recorded check runs (`agent run --task` / `agent task check`).
     pub check_runs: i64,
+    /// True while an active task is explicitly marked awaiting review.
+    pub awaiting_review: bool,
     /// Links naming this item, either end (`task_links`, schema v3).
     pub links: Vec<TaskLinkRow>,
 }

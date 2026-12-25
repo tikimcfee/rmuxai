@@ -205,3 +205,87 @@ fn validate_flags_invalid_repo_name_and_zero_cap() {
         "{issues:?}"
     );
 }
+
+#[test]
+fn enforces_max_start_here_bytes_and_claude_md_bridge_and_round_trips_report() {
+    use agent_practice::store::{
+        DocsClaimFinding, DocsClaimsReport, PracticeCheckReport, check_repo_with_start_here,
+        check_start_here_file,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let repo = seed_repo(tmp.path(), 500);
+    // Replace CLAUDE.md with a standalone file lacking `@AGENTS.md`.
+    fs::write(repo.join("CLAUDE.md"), "# Divergent Claude instructions\n").unwrap();
+
+    let start_here = tmp.path().join("start_here.md");
+    fs::write(&start_here, "a".repeat(5_000)).unwrap();
+
+    let m = manifest("max_start_here_bytes = 4500");
+    let found = check_repo_with_start_here(&repo, &m, Some(&start_here));
+    assert!(
+        found
+            .issues
+            .iter()
+            .any(|i| i.severity == IssueSeverity::Warning
+                && i.message
+                    .contains("does not include an `@AGENTS.md` bridge")),
+        "missing @AGENTS.md bridge must warn: {:?}",
+        found.issues
+    );
+    assert!(
+        found
+            .issues
+            .iter()
+            .any(|i| i.severity == IssueSeverity::Error
+                && i.message.contains("max_start_here_bytes (4500 B)")),
+        "oversized start_here.md must error: {:?}",
+        found.issues
+    );
+
+    // Under budget passes cleanly.
+    fs::write(&start_here, "a".repeat(4_500)).unwrap();
+    assert!(check_start_here_file(&start_here, 4_500).is_none());
+
+    // Store validation rejects max_start_here_bytes = 0.
+    let store_dir = tmp.path().join("zero-sh-store");
+    fs::create_dir_all(&store_dir).unwrap();
+    fs::write(
+        store_dir.join("practice.toml"),
+        "schema_version = 1\nstore_id = \"s\"\n\n[budgets]\nmax_start_here_bytes = 0\n",
+    )
+    .unwrap();
+    let store = PracticeStore::load(&store_dir).unwrap();
+    assert!(
+        store
+            .validate()
+            .iter()
+            .any(|i| i.severity == IssueSeverity::Error
+                && i.message.contains("max_start_here_bytes must be above 0")),
+    );
+
+    // Typed PracticeCheckReport round-trips Serialize + Deserialize.
+    let rep = PracticeCheckReport {
+        store_root: "/srv/practice".into(),
+        errors: 1,
+        warnings: 1,
+        repos_checked: vec!["/srv/repo-a".into()],
+        issues: found.issues,
+        notes: found.notes,
+        docs_claims: Some(DocsClaimsReport {
+            total: 1,
+            findings: vec![DocsClaimFinding {
+                category: "path".into(),
+                path: "/srv/repo-a/AGENTS.md".into(),
+                line: 3,
+                message: "stale doc ref: missing path".into(),
+            }],
+            notes: Vec::new(),
+        }),
+    };
+    let raw = serde_json::to_string(&rep).unwrap();
+    assert_eq!(
+        serde_json::from_str::<PracticeCheckReport>(&raw).unwrap(),
+        rep
+    );
+}

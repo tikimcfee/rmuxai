@@ -1,0 +1,27 @@
+Review marks an active task as awaiting review so the hub reconciler suppresses
+false stale-task silence alerts while the work waits on review. Pass --clear to
+resume normal stale-task tracking, and optional --note to record review context.
+
+Awaiting-review clears automatically when the task is closed, cancelled,
+released, reopened, or reclaimed.
+
+Usage:
+  agent task review <id> [flags]
+
+Examples:
+  agent task review hub-t1 --note "ready for final review"
+  agent task review hub-t1 --clear
+
+Flags:
+      --clear            Clear awaiting-review status instead of setting it
+  -h, --help             help for review
+      --if-version int   Apply only while the task is at this version (from agent task show)
+      --json             Print the updated task as JSON
+      --note string      Optional timeline note to record with the review status change
+      --store string     Target task store host (default: local store or resolved by ID)
+
+Global Flags:
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
+      --termd-ns string         g3d-termd namespace (default: agents; never default)

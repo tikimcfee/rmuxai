@@ -21,10 +21,10 @@ pub use chord::{
     caller_env_os, is_scrubbed_caller_var, parse_special_key,
 };
 pub use client::{
-    Client, DEFAULT_NAMESPACE, DaemonStatus, G3D_CAPS_PROBE_TIMEOUT, G3dBinaryCaps, G3dCapsCache,
-    G3dProbeOutcome, OWN_DIR_TEST_ENV, Options, StatusDoc, SubscriberStatus, TEST_SERVER_ENV,
-    TerminalStatus, build_attach_plan, build_attach_plan_for_fd, env_dir_hint, new_client,
-    probe_attach_stream, probe_g3d_attach_caps, probe_g3d_capabilities,
+    Client, DEFAULT_NAMESPACE, DaemonRoleStatus, DaemonStatus, G3D_CAPS_PROBE_TIMEOUT,
+    G3dBinaryCaps, G3dCapsCache, G3dProbeOutcome, OWN_DIR_TEST_ENV, Options, StatusDoc,
+    SubscriberStatus, TEST_SERVER_ENV, TerminalStatus, build_attach_plan, build_attach_plan_for_fd,
+    env_dir_hint, new_client, probe_attach_stream, probe_g3d_attach_caps, probe_g3d_capabilities,
     probe_g3d_capabilities_with_timeout, probe_g3d_fd_live_exit, probe_g3d_fd_support,
     resolve_terminal_cwd, walk_dirs, walk_pane_pids, walk_pane_pids_in,
 };
@@ -42,10 +42,10 @@ pub use ops::{
     AttachMode, AttachPlan, AttachProbe, Ops, PaneInfo, Session, SessionRespawnSpec, ops_as,
 };
 pub use paths::{
-    attach_binary, check_test_server, daemon_binary, is_cargo_test_exe, is_test_binary, log_path,
-    socket_dir, socket_path, validate_namespace, validate_terminal_id,
+    attach_binary, check_test_server, classify_termd_exe_drift, daemon_binary, is_cargo_test_exe,
+    is_test_binary, log_path, socket_dir, socket_path, validate_namespace, validate_terminal_id,
 };
-pub use stage::running_termd_namespaces;
+pub use stage::{TermdDaemonPids, running_termd_daemon_pids, running_termd_namespaces};
 pub use typing::{Refusal, for_namespace, type_into};
 pub use wire::{
     MAX_CLIENT_BYTES, NotRunningError, UnsafeSocketError, WireError, check_socket_dir, daemon_env,

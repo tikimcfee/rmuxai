@@ -109,6 +109,7 @@ impl CleanScalar for f64 {}
 impl CleanScalar for agent_wire::Time {}
 impl CleanScalar for agent_wire::Slice {}
 impl CleanScalar for agent_wire::SessionState {}
+impl CleanScalar for agent_wire::DoctorStatus {}
 impl<T: CleanScalar> CleanScalar for Option<T> {}
 impl<T: CleanScalar> CleanScalar for Vec<T> {}
 
@@ -117,6 +118,7 @@ const _: fn() = || {
     assert_copy::<agent_wire::Time>();
     assert_copy::<agent_wire::Slice>();
     assert_copy::<agent_wire::SessionState>();
+    assert_copy::<agent_wire::DoctorStatus>();
 };
 
 #[inline]

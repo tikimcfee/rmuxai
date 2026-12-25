@@ -6,10 +6,12 @@
 
 use agent_base::gostd::strconv::quote;
 
-use crate::client::{Conn, FLEET_TIMEOUT, RpcClient, clean_json, is_no_responders};
+use crate::client::{
+    Conn, FLEET_TIMEOUT, RpcClient, clean_json, clean_practice_apply_response, is_no_responders,
+};
 use crate::contract::{
-    OP_PRACTICE, PracticeBundle, PracticeMeta, PracticeReply, PracticeRequest, PracticeStatus,
-    host_of_key, subject_serves,
+    OP_PRACTICE, PracticeApplyRequest, PracticeApplyResponse, PracticeBundle, PracticeMeta,
+    PracticeReply, PracticeRequest, PracticeStatus, host_of_key, subject_serves,
 };
 use crate::runtime::Context;
 
@@ -147,6 +149,36 @@ impl RpcClient {
             }
             other => anyhow::bail!(
                 "unexpected {OP_PRACTICE} status reply from host {}: {other:?}",
+                quote(host)
+            ),
+        }
+    }
+
+    /// Asks `host` to explicitly materialize its already-synced active practice
+    /// snapshot into installed harnesses (`OP_PRACTICE`'s `apply` action).
+    pub fn practice_apply(
+        &self,
+        ctx: &Context,
+        host: &str,
+        req: &PracticeApplyRequest,
+    ) -> anyhow::Result<PracticeApplyResponse> {
+        let mut raw: serde_json::Value =
+            self.call(ctx, host, OP_PRACTICE, &PracticeRequest::apply(req.clone()))?;
+        clean_json(&mut raw);
+        let reply: PracticeReply = serde_json::from_value(raw).map_err(|e| {
+            anyhow::anyhow!(
+                "malformed {OP_PRACTICE} apply reply from host {}: {e}",
+                quote(host)
+            )
+        })?;
+        match reply {
+            PracticeReply::Apply(mut resp) => {
+                clean_practice_apply_response(&mut resp);
+                resp.host = host.to_string();
+                Ok(resp)
+            }
+            other => anyhow::bail!(
+                "unexpected {OP_PRACTICE} apply reply from host {}: {other:?}",
                 quote(host)
             ),
         }

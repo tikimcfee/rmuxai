@@ -5,9 +5,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agent_bus::{
-    ALL_OPS, CHANGED_PRACTICE, Context, DEFAULT_RPC_TIMEOUT, Handler, OP_FLEET, OP_PRACTICE,
-    PracticeAction, PracticeBundle, PracticeMeta, PracticeReply, PracticeRequest, PracticeStatus,
-    RemoteError, RpcClient, is_unanswered, practice_store_hosts, serve_rpc, subject_serves,
+    ALL_OPS, CHANGED_PRACTICE, Context, DEFAULT_RPC_TIMEOUT, DoctorCheck, DoctorReport,
+    DoctorRequest, DoctorStatus, Handler, OP_DOCTOR, OP_FLEET, OP_PRACTICE, PracticeAction,
+    PracticeApplyChange, PracticeApplyRequest, PracticeApplyResponse, PracticeBundle, PracticeMeta,
+    PracticeReply, PracticeRequest, PracticeStatus, RemoteError, RpcClient, is_unanswered,
+    practice_store_hosts, serve_rpc, subject_serves,
 };
 use serde::Deserialize;
 
@@ -103,7 +105,46 @@ impl Handler for PracticeStub {
                 Some(st) => Ok(PracticeReply::Status(st.clone())),
                 None => anyhow::bail!("no status here"),
             },
+            PracticeAction::Apply(apply_req) => Ok(PracticeReply::Apply(PracticeApplyResponse {
+                host: "self-reported".into(),
+                store_id: "test-store".into(),
+                practice_ver: 5,
+                content_sha256: "abcdef012345".into(),
+                dry_run: apply_req.dry_run,
+                harnesses: vec!["claude".into()],
+                changes: vec![PracticeApplyChange::Write {
+                    path: "/srv/sandbox/.claude/CLAUDE.md".into(),
+                    harness: "claude".into(),
+                    bytes: 128,
+                    backup: None,
+                }],
+                conflicts: Vec::new(),
+                error: String::new(),
+            })),
         }
+    }
+    fn doctor(&self, _ctx: &Context, req: DoctorRequest) -> anyhow::Result<DoctorReport> {
+        Ok(DoctorReport::from_checks(
+            "self-reported",
+            "linux",
+            vec![
+                DoctorCheck {
+                    id: "config".into(),
+                    status: DoctorStatus::Ok,
+                    summary: "valid".into(),
+                    detail: None,
+                    fix_hint: None,
+                },
+                DoctorCheck {
+                    id: "termd".into(),
+                    status: DoctorStatus::Warn,
+                    summary: "1 drift".into(),
+                    detail: Some("brain stale\x1b[31m".into()),
+                    fix_hint: None,
+                },
+            ],
+            req.strict,
+        ))
     }
 }
 
@@ -335,4 +376,48 @@ fn a_far_side_error_comes_back_as_a_remote_error() {
         "want RemoteError, got {err:?}"
     );
     assert!(!is_unanswered(&err));
+}
+
+#[test]
+fn doctor_and_practice_apply_cross_linked_bus_and_sanitize() {
+    assert!(ALL_OPS.contains(&OP_DOCTOR));
+    let Some(pair) = linked_pair(None, None) else {
+        return;
+    };
+    settle_link(&pair.hub_conn, &pair.leaf_conn);
+    let hub_handler = Arc::new(PracticeStub {
+        bundle: None,
+        status: Some(sample_status()),
+    });
+    let _hub_rpc = serve_rpc(&pair.hub_conn, "hub", hub_handler, ALL_OPS).unwrap();
+    request(&pair.leaf_conn, "hub", OP_FLEET).unwrap();
+
+    let rpc = RpcClient::new(pair.leaf_conn.clone(), DEFAULT_RPC_TIMEOUT);
+    let doc = rpc
+        .doctor(
+            &Context::background(),
+            "hub",
+            &DoctorRequest { strict: true },
+        )
+        .expect("hub answers doctor");
+    assert_eq!(doc.host, "hub");
+    assert!(!doc.ok, "strict=true with 1 warn must yield ok=false");
+    assert_eq!(doc.warnings, 1);
+    // Remote terminal control bytes (\x1b) in detail are stripped by RpcClient::doctor.
+    assert_eq!(doc.checks[1].detail.as_deref(), Some("brain stale[31m"));
+
+    let applied = rpc
+        .practice_apply(
+            &Context::background(),
+            "hub",
+            &PracticeApplyRequest {
+                dry_run: true,
+                force: false,
+            },
+        )
+        .expect("hub answers practice apply");
+    assert_eq!(applied.host, "hub");
+    assert!(applied.dry_run);
+    assert_eq!(applied.practice_ver, 5);
+    assert_eq!(applied.mutation_count(), 1);
 }

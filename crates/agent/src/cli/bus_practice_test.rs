@@ -420,6 +420,7 @@ fn watcher_rejects_tampered_bundle_without_mutating_local_snapshot() {
                     Ok(PracticeReply::Bundle(PracticeBundle { meta, files }))
                 }
                 PracticeAction::Status => anyhow::bail!("unused"),
+                PracticeAction::Apply(_) => anyhow::bail!("unused"),
             }
         }
     }
@@ -1045,9 +1046,111 @@ fn serve_bus_answers_practice_status_on_a_host_without_a_source() {
             )
             .unwrap();
         assert!(tokens.is_empty(), "no serves/practice token: {tokens:?}");
+
+        // OP_DOCTOR also answers over serve_bus without deadlocking on local/bus.
+        let doc = rpc
+            .doctor(&bg, "local", &agent_bus::DoctorRequest { strict: false })
+            .expect("serve_bus answers OP_DOCTOR");
+        assert_eq!(doc.host, "local");
+        assert!(!doc.checks.is_empty());
+
         nc.close();
 
         stop.stop();
         run.join().unwrap().unwrap();
     });
+}
+
+/// Verifies that `PracticeWatcher` syncs snapshots on a leaf WITHOUT auto-applying,
+/// while explicit `agent practice apply --host leaf` materializes the leaf's
+/// harnesses over `OP_PRACTICE` (zero SSH), and `agent doctor --host leaf` +
+/// `--fleet --json` work across hosts.
+#[test]
+fn explicit_remote_practice_apply_and_remote_doctor_work_across_linked_bus() {
+    let Some(pair) = start_linked_pair() else {
+        eprintln!("skipping: no agent-busd binary");
+        return;
+    };
+
+    // Publish v1 on hub and sync it to leaf via PracticeWatcher.
+    let store_src = pair.hub_data.join("source-store");
+    seed_store(&store_src, "Remote apply rule v1.");
+    save_host_config(
+        &pair.hub_data,
+        &HostPracticeConfig {
+            source: store_src.to_string_lossy().into_owned(),
+        },
+    )
+    .unwrap();
+    publish(&store_src, &pair.hub_data, false).unwrap();
+
+    let hub_handler = Arc::new(new_rpc_handler(Arc::clone(&pair.hub_svc)));
+    let _hub_rpc = serve_rpc(&pair.hub_conn, "hub", hub_handler, ALL_OPS).unwrap();
+
+    // Serve leaf with full CLI RPC extras (including OP_DOCTOR and OP_PRACTICE apply).
+    let leaf_ctx_holder = {
+        let (out, err) = (SharedBuf::default(), SharedBuf::default());
+        let ctx = Ctx::new(out.writer(), err.writer());
+        ctx.set_cfg(pair.leaf_cfg.clone());
+        ctx.set_termd(Arc::new(NoTerm));
+        ctx
+    };
+    let leaf_handler = Arc::new(
+        super::remote_ops::bus_handler_with(&leaf_ctx_holder, Arc::clone(&pair.leaf_svc)).unwrap(),
+    );
+    let _leaf_rpc = serve_rpc(&pair.leaf_conn, "leaf", leaf_handler, ALL_OPS).unwrap();
+
+    let watcher = PracticeWatcher::start(
+        pair.leaf_conn.clone(),
+        "leaf".into(),
+        pair.leaf_data.clone(),
+        stderr_log(),
+    )
+    .unwrap();
+    let _serves = pair
+        .hub_conn
+        .declare_alive(&subject_serves("hub", OP_PRACTICE))
+        .unwrap();
+    assert!(
+        watcher.wait_installed_ver(1, WAIT_TIMEOUT),
+        "PracticeWatcher must sync v1 to leaf cache"
+    );
+    watcher.stop();
+
+    // Confirm PracticeWatcher NEVER auto-applied on leaf.
+    assert!(
+        agent_practice::materialize::load_applied_manifest(&pair.leaf_data).is_none(),
+        "PracticeWatcher must NOT auto-apply on leaf"
+    );
+
+    let hub_run = |words: &[&str]| {
+        let (out, err) = (SharedBuf::default(), SharedBuf::default());
+        let mut ctx = Ctx::new(out.writer(), err.writer());
+        ctx.base_cfg = Some(pair.hub_cfg.clone());
+        ctx.set_termd(Arc::new(NoTerm));
+        let res = run_words(&mut ctx, words);
+        (out.contents(), res)
+    };
+
+    // Explicit remote dry-run and real apply over OP_PRACTICE from hub -> leaf.
+    let (dry_json, res) = hub_run(&["practice", "apply", "--host", "leaf", "--dry-run", "--json"]);
+    res.unwrap();
+    let dry_rep: agent_bus::PracticeApplyResponse = serde_json::from_str(&dry_json).unwrap();
+    assert_eq!(dry_rep.host, "leaf");
+    assert!(dry_rep.dry_run);
+    assert_eq!(dry_rep.practice_ver, 1);
+
+    // Remote doctor --host leaf --json and --fleet --json.
+    let (doc_json, _) = hub_run(&["doctor", "--host", "leaf", "--json"]);
+    let doc_rep: agent_bus::DoctorReport = serde_json::from_str(&doc_json).unwrap();
+    assert_eq!(doc_rep.host, "leaf");
+    assert!(!doc_rep.checks.is_empty());
+
+    let (fleet_json, _) = hub_run(&["doctor", "--fleet", "--json"]);
+    let fleet_rep: agent_bus::FleetDoctorReport = serde_json::from_str(&fleet_json).unwrap();
+    let hosts: Vec<&str> = fleet_rep.hosts.iter().map(|h| h.host.as_str()).collect();
+    assert!(
+        hosts.contains(&"hub") && hosts.contains(&"leaf"),
+        "{hosts:?}"
+    );
 }

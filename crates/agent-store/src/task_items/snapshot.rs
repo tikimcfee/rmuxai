@@ -91,8 +91,8 @@ impl<'a> SnapshotImporter<'a> {
                         parent_id, source, target_hosts, owner, claim_host, claim_agent, assigned_by,
                         claimed_at, priority, created_by, created_at, updated_at, closed_at, version,
                         kind, resolution, outcome, error_signature, origin_host,
-                        check_rev, landed_rev, budget_secs, last_evidence_at, check_runs
-                    ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        check_rev, landed_rev, budget_secs, last_evidence_at, check_runs, awaiting_review
+                    ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     params![
                         item.id,
                         item.title,
@@ -127,6 +127,7 @@ impl<'a> SnapshotImporter<'a> {
                         item.budget_secs.max(0),
                         time_or_empty(&item.last_evidence_at),
                         item.check_runs.max(0),
+                        i64::from(item.awaiting_review),
                     ],
                 )
                 .with_context(|| format!("importing task item {}", item.id))?;

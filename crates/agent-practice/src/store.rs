@@ -339,6 +339,13 @@ impl PracticeStore {
                 });
             }
         }
+        if self.manifest.budgets.max_start_here_bytes == 0 {
+            issues.push(CheckIssue {
+                severity: IssueSeverity::Error,
+                path: "practice.toml".into(),
+                message: "[budgets] max_start_here_bytes must be above 0".into(),
+            });
+        }
 
         // Harness manifest config validation.
         for (hname, hcfg) in &self.manifest.harnesses {
@@ -568,11 +575,23 @@ impl PracticeStore {
 /// - `AGENTS.md` exceeding its byte cap (risk of silent truncation): the
 ///   repo's `[budgets.repo_agents_md]` entry when one matches it (by name,
 ///   worktree or `[repos.*].aliases`), else `max_repo_agents_md_bytes`,
+/// - `CLAUDE.md` missing or lacking an `@AGENTS.md` bridge when `AGENTS.md`
+///   is present,
 /// - siloed `.agents/skills` vs `.claude/skills`.
 ///
 /// An override that let a file over the default cap pass is reported in
 /// [`RepoCheck::notes`], never as an issue.
 pub fn check_repo(repo_dir: &Path, manifest: &PracticeManifest) -> RepoCheck {
+    check_repo_with_start_here(repo_dir, manifest, None)
+}
+
+/// Like [`check_repo`], and also enforces `manifest.budgets.max_start_here_bytes`
+/// on `start_here_path` when supplied and present on disk.
+pub fn check_repo_with_start_here(
+    repo_dir: &Path,
+    manifest: &PracticeManifest,
+    start_here_path: Option<&Path>,
+) -> RepoCheck {
     let mut issues = Vec::new();
     let mut notes = Vec::new();
     let default_cap = manifest.budgets.max_repo_agents_md_bytes;
@@ -632,6 +651,14 @@ pub fn check_repo(repo_dir: &Path, manifest: &PracticeManifest) -> RepoCheck {
                 message: "repo has AGENTS.md without a 1-line `CLAUDE.md` (`@AGENTS.md`) bridge"
                     .into(),
             });
+        } else if let Ok(claude_text) = fs::read_to_string(&claude_md)
+            && !claude_md_bridges_agents(&claude_text)
+        {
+            issues.push(CheckIssue {
+                severity: IssueSeverity::Warning,
+                path: claude_md.display().to_string(),
+                message: "repo has both AGENTS.md and CLAUDE.md, but CLAUDE.md does not include an `@AGENTS.md` bridge".into(),
+            });
         }
     }
 
@@ -664,7 +691,112 @@ pub fn check_repo(repo_dir: &Path, manifest: &PracticeManifest) -> RepoCheck {
         });
     }
 
+    if let Some(sh_path) = start_here_path
+        && let Some(issue) = check_start_here_file(sh_path, manifest.budgets.max_start_here_bytes)
+    {
+        issues.push(issue);
+    }
+
     RepoCheck { issues, notes }
+}
+
+/// Returns true iff `claude_text` references `@AGENTS.md` on a trimmed line.
+pub fn claude_md_bridges_agents(claude_text: &str) -> bool {
+    claude_text
+        .lines()
+        .any(|line| line.trim() == "@AGENTS.md" || line.contains("@AGENTS.md"))
+}
+
+/// Enforces `max_start_here_bytes` on a `start_here.md` file if it exists as a
+/// regular file on disk.
+pub fn check_start_here_file(path: &Path, max_bytes: usize) -> Option<CheckIssue> {
+    if max_bytes == 0 || !path.is_file() {
+        return None;
+    }
+    let len = fs::metadata(path).ok()?.len() as usize;
+    if len > max_bytes {
+        return Some(CheckIssue {
+            severity: IssueSeverity::Error,
+            path: path.display().to_string(),
+            message: format!(
+                "start_here.md is {len} B, exceeding max_start_here_bytes ({max_bytes} B); trim it so spawned agent briefings stay within budget"
+            ),
+        });
+    }
+    None
+}
+
+/// Maps a project path to Claude Code's per-project memory directory slug
+/// (matching `agent_dream::start_here::project_folder`).
+pub fn project_memory_folder(path: &Path) -> String {
+    path.to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+/// Returns the expected project `start_here.md` path under `claude_projects_dir`
+/// for `repo_dir`.
+pub fn start_here_path_for_repo(claude_projects_dir: &Path, repo_dir: &Path) -> PathBuf {
+    claude_projects_dir
+        .join(project_memory_folder(repo_dir))
+        .join("memory")
+        .join("start_here.md")
+}
+
+/// Category of a stale doc/claim lead included in [`DocsClaimsReport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DocsClaimCategory {
+    Agent,
+    Build,
+    Retired,
+    Unit,
+    Path,
+}
+
+/// One stale documentation/memory reference reported under `practice check --docs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocsClaimFinding {
+    pub category: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub line: usize,
+    pub message: String,
+}
+
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
+/// Structured summary of `agent-dream::claims` stale reference checks run under
+/// `agent practice check --docs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocsClaimsReport {
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub findings: Vec<DocsClaimFinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+/// Typed output of `agent practice check [--repo DIR | --all-repos] [--docs] [--json]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PracticeCheckReport {
+    pub store_root: String,
+    pub errors: usize,
+    pub warnings: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repos_checked: Vec<String>,
+    #[serde(default)]
+    pub issues: Vec<CheckIssue>,
+    /// Budget overrides `--repo` / `--all-repos` applied (`[budgets.repo_agents_md]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<CheckNote>,
+    /// Optional `agent-dream::claims` stale reference findings (`--docs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub docs_claims: Option<DocsClaimsReport>,
 }
 
 /// What [`check_repo`] found: issues, and notes on budget overrides it applied.

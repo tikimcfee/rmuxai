@@ -103,3 +103,100 @@ fn practice_cli_end_to_end() {
     let (_, res) = env.run(&["practice", "check"]);
     assert!(res.is_err(), "check must reject symlink inside store");
 }
+
+#[test]
+fn practice_check_all_repos_enforces_start_here_and_runs_docs_claims() {
+    use agent_practice::store::{IssueSeverity, PracticeCheckReport, start_here_path_for_repo};
+
+    let mut env = TestEnv::with_termd_private();
+    let store_dir = env.dir.path().join("store");
+    write(
+        &store_dir,
+        "practice.toml",
+        "schema_version = 1\nstore_id = \"cli-sweep\"\n\n[budgets]\nmax_repo_agents_md_bytes = 20000\nmax_start_here_bytes = 200\n",
+    );
+    write(
+        &store_dir,
+        "rules/10-core.md",
+        "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy]\npriority: 10\n---\n\n# Core\nKeep concise.\n",
+    );
+    let src_str = store_dir.to_string_lossy().into_owned();
+    let (_, res) = env.run(&["practice", "set-source", &src_str]);
+    res.unwrap();
+
+    // Seed two repos: repo_a (registered as task source) with oversized start_here.md
+    // and missing `@AGENTS.md` bridge + stale path ref in AGENTS.md; repo_b (in dream scope) clean.
+    let repo_a = env.dir.path().join("repo-a");
+    let repo_b = env.dir.path().join("repo-b");
+    write(
+        &repo_a,
+        "AGENTS.md",
+        "# Repo A\nSee `~/stale/ref-12345.md` for details.\n",
+    );
+    write(&repo_a, "CLAUDE.md", "# Standalone without bridge\n");
+    write(&repo_b, "AGENTS.md", "# Repo B\nAll good.\n");
+    write(&repo_b, "CLAUDE.md", "@AGENTS.md\n");
+
+    let repo_a_canon = fs::canonicalize(&repo_a).unwrap();
+    let repo_b_canon = fs::canonicalize(&repo_b).unwrap();
+
+    // Register repo_a in SQLite task_sources and repo_b in dream scope.
+    let store = env.store();
+    store
+        .set_task_source(
+            &env.ctx.cfg().host,
+            "repo-a",
+            &repo_a_canon.to_string_lossy(),
+        )
+        .unwrap();
+    let (_, res) = env.run(&["dream", "scope", "add", &repo_b_canon.to_string_lossy()]);
+    res.unwrap();
+
+    // Put an oversized start_here.md for repo_a under fake CLAUDE_CONFIG_DIR/projects.
+    let fake_home = env.dir.path().join("home");
+    let claude_cfg = fake_home.join(".claude");
+    let projects_dir = claude_cfg.join("projects");
+    fs::create_dir_all(&projects_dir).unwrap();
+    env.set_env("HOME", fake_home.to_string_lossy().as_ref());
+    env.set_env("CLAUDE_CONFIG_DIR", claude_cfg.to_string_lossy().as_ref());
+    let sh_path = start_here_path_for_repo(&projects_dir, &repo_a_canon);
+    fs::create_dir_all(sh_path.parent().unwrap()).unwrap();
+    fs::write(&sh_path, "x".repeat(350)).unwrap();
+
+    let (out, res) = env.run(&["practice", "check", "--all-repos", "--docs", "--json"]);
+    assert!(
+        res.is_err(),
+        "oversized start_here.md must fail practice check: {out}"
+    );
+    let report: PracticeCheckReport = serde_json::from_str(&out).unwrap();
+    assert_eq!(report.repos_checked.len(), 2, "{report:?}");
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|i| i.severity == IssueSeverity::Error
+                && i.message.contains("max_start_here_bytes (200 B)")),
+        "expected start_here.md error: {:?}",
+        report.issues
+    );
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|i| i.severity == IssueSeverity::Warning
+                && i.message
+                    .contains("does not include an `@AGENTS.md` bridge")),
+        "expected CLAUDE.md bridge warning: {:?}",
+        report.issues
+    );
+    let claims = report
+        .docs_claims
+        .expect("--docs must populate docs_claims");
+    assert!(
+        claims
+            .findings
+            .iter()
+            .any(|f| f.category == "path" && f.message.contains("~/stale/ref-12345.md")),
+        "expected stale path claim lead: {claims:?}"
+    );
+}

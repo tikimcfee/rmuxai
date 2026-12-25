@@ -1519,3 +1519,80 @@ fn task_budget_evidence_check_runs_and_reconcile_alerts_roundtrip() {
     s.sync_reconcile_alerts(&active2, &[], Time::now()).unwrap();
     assert!(s.list_reconcile_alerts().unwrap().is_empty());
 }
+
+#[test]
+fn task_awaiting_review_persists_exports_imports_and_clears_on_claim() {
+    let (s, _, _dir) = new_test_store();
+    let created = s
+        .create_task_item(
+            "hub",
+            &NewTaskItem {
+                title: "Reviewable work".into(),
+                created_by: "lead@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!created.awaiting_review);
+
+    let claimed = s
+        .claim_task_item(
+            &created.id,
+            "worker@hub",
+            "hub",
+            "worker",
+            "lead@hub",
+            Some(created.version),
+            "worker@hub",
+        )
+        .unwrap();
+    assert!(!claimed.awaiting_review);
+
+    let (marked, ()) = s
+        .mutate_task_item(&claimed.id, Some(claimed.version), |ctx| {
+            ctx.item.awaiting_review = true;
+            Ok(())
+        })
+        .unwrap();
+    assert!(marked.awaiting_review);
+    assert!(
+        s.get_task_item(&claimed.id)
+            .unwrap()
+            .unwrap()
+            .awaiting_review
+    );
+
+    // Export + import into a fresh store preserves awaiting_review.
+    let snap = s.export_task_snapshot("hub").unwrap();
+    let (s2, _, _dir2) = new_test_store();
+    s2.import_task_snapshot("hub", &snap).unwrap();
+    assert!(
+        s2.get_task_item(&claimed.id)
+            .unwrap()
+            .unwrap()
+            .awaiting_review
+    );
+
+    // Releasing to open and reclaiming clears awaiting_review.
+    let (released, ()) = s
+        .mutate_task_item(&marked.id, Some(marked.version), |ctx| {
+            ctx.item.state = "open".into();
+            ctx.item.owner.clear();
+            ctx.item.claim_host.clear();
+            ctx.item.claim_agent.clear();
+            Ok(())
+        })
+        .unwrap();
+    let reclaimed = s
+        .claim_task_item(
+            &released.id,
+            "worker2@hub",
+            "hub",
+            "worker2",
+            "lead@hub",
+            Some(released.version),
+            "worker2@hub",
+        )
+        .unwrap();
+    assert!(!reclaimed.awaiting_review);
+}

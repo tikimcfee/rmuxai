@@ -123,8 +123,10 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
     let mut rendered = fleet::render(&view);
     if args.host.is_empty() {
         let active_tasks = load_local_active_tasks(ctx);
-        let plan = agent_fleet::reconcile::reconcile_plan(
+        let landed_uncleaned = load_local_landed_uncleaned_artifacts(ctx);
+        let plan = agent_fleet::reconcile::reconcile_plan_with_artifacts(
             &active_tasks,
+            &landed_uncleaned,
             &view.hosts,
             &std::collections::BTreeSet::new(),
             view.at,
@@ -166,6 +168,32 @@ fn load_local_active_tasks(ctx: &Ctx) -> Vec<agent_bus::TaskItem> {
         })),
     ) {
         Ok(agent_bus::TaskReply::Items(items)) => items,
+        _ => Vec::new(),
+    }
+}
+
+/// Best-effort local read of landed+uncleaned artifacts on a task-store host
+/// for `agent fleet` reconcile surfacing.
+fn load_local_landed_uncleaned_artifacts(ctx: &Ctx) -> Vec<agent_bus::TaskArtifact> {
+    if !super::task_route::local_holds_task_store(ctx) {
+        return Vec::new();
+    }
+    let Ok(svc) = ctx.service() else {
+        return Vec::new();
+    };
+    let host = super::task_route::local_verified_host(ctx);
+    let caller = agent_service::TaskCaller::local(&host, "fleet", None);
+    match svc.tasks(
+        &caller,
+        agent_bus::TaskRequest::new(agent_bus::TaskAction::Artifacts(
+            agent_bus::TaskArtifactsRequest {
+                landed: true,
+                uncleaned: true,
+                ..Default::default()
+            },
+        )),
+    ) {
+        Ok(agent_bus::TaskReply::Artifacts(arts)) => arts,
         _ => Vec::new(),
     }
 }

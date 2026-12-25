@@ -32,6 +32,7 @@ pub use conn::{Conn, connect_local, connect_local_timeout};
 pub use rpc::{RPCClient, RpcClient};
 pub(crate) use sanitize::clean_json;
 pub use sanitize::clean_transcript_stream_frame;
+pub(crate) use sanitize_wire::clean_practice_apply_response;
 #[cfg(feature = "test-seams")]
 #[doc(hidden)]
 pub use subscription::DroppedSignal;

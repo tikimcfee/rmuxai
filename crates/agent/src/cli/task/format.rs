@@ -343,6 +343,9 @@ pub(crate) fn format_task_detail(d: &TaskDetail) -> String {
     if !it.blocked_reason.is_empty() {
         let _ = writeln!(out, "  blocked_reason: {}", clean_line(&it.blocked_reason));
     }
+    if it.awaiting_review {
+        let _ = writeln!(out, "  awaiting_review: yes");
+    }
     let _ = writeln!(
         out,
         "  created: {} by {}",

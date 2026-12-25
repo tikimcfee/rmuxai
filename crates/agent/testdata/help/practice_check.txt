@@ -1,7 +1,16 @@
 Check validates practice.toml, store file hygiene (no symlinks),
 frontmatter, unique rule IDs, override targets, and per-host always-on byte
-budgets (<20 KB). With --repo, also audits a repository for AGENTS.md size,
-CLAUDE.md bridge, and cross-harness skill parity. Exits 1 if any error is found.
+budgets (<20 KB).
+
+With --repo, also audits one repository for AGENTS.md size, CLAUDE.md
+`@AGENTS.md` bridge, cross-harness skill parity, and its project `start_here.md`
+against `max_start_here_bytes`.
+
+With --all-repos, sweeps every registered/known repository on this host (task
+store registered sources and dream scope projects) plus this machine's
+`start_here.md`. Pass --docs to also run `agent-dream::claims` stale reference
+checks across the audited repositories and memory files. Exits 1 if any error
+is found.
 
 Usage:
   agent practice check [flags]
@@ -10,11 +19,14 @@ Examples:
   agent practice check
   agent practice check --source ~/practice-store
   agent practice check --repo ~/src/myrepo
+  agent practice check --all-repos --docs --json
 
 Flags:
+      --all-repos       Sweep all registered/known repos on this host (task sources + dream scope) and machine start_here.md
+      --docs            Also run agent-dream::claims stale reference checks on audited repos and memory
   -h, --help            help for check
       --json            Print findings as JSON
-      --repo string     Also audit this repository for AGENTS.md and skill parity
+      --repo string     Also audit this repository for AGENTS.md, CLAUDE.md bridge, skill parity, and start_here.md
       --source string   Practice store directory (defaults to configured source or active snapshot)
 
 Global Flags:

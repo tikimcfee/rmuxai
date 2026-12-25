@@ -13,14 +13,19 @@ use agent_os_service::{
     linger_enabled, macos_log_path, parse_installed_binary, query_unit_state, render_launchd_plist,
     systemctl, termd_launchd_spec,
 };
+pub use agent_termd::classify_termd_exe_drift;
+pub use agent_wire::{
+    DoctorCheck, DoctorReport, DoctorRequest, DoctorStatus as CheckStatus, DoctorStatus,
+    FleetDoctorReport,
+};
 use anyhow::{Context as _, bail};
-use serde::Serialize;
 
-use super::bus::{bus_set_up, query_bus};
+use super::bus::{bus_set_up, query_bus, stale_busd_binary};
 use super::bus_service::{
     bus_unit, own_unit_in, running_unit_in, unique_path, unit_dir, unit_prefix,
 };
 use super::command::{ArgRule, Def, Doc};
+use super::remote::{call_remote, canonical_host, is_remote_host, trusted_hosts};
 use super::root::{Ctx, getenv};
 
 pub const DOC: Doc = Doc {
@@ -41,10 +46,16 @@ health across:
 Always read-only: exits 0 when no checks fail, 1 on any fail, or on warn with
 --strict. Use --json for machine-readable output.
 
+Use --host <H> to run the same read-only audit on another host over the bus
+(`doctor` RPC op), or --fleet to audit this host and every trusted peer
+concurrently.
+
 On macOS, `agent doctor termd-service` manages g3d-termd Aqua LaunchAgents."#,
     example: r#"  agent doctor
   agent doctor --json
   agent doctor --strict
+  agent doctor --host laptop-2
+  agent doctor --fleet --json
   agent doctor termd-service status --ns agents"#,
     args: ArgRule::Exact(0),
     ..Doc::DEFAULT
@@ -80,6 +91,18 @@ Safety guards:
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct Args {
+    #[arg(
+        long = "host",
+        value_name = "string",
+        default_value = "",
+        help = "Audit another host over the agent bus"
+    )]
+    pub host: String,
+    #[arg(
+        long = "fleet",
+        help = "Audit this host and every trusted peer over the agent bus"
+    )]
+    pub fleet: bool,
     #[arg(long = "json", help = "Print the audit report as JSON")]
     pub json: bool,
     #[arg(long = "strict", help = "Exit non-zero on warnings as well as failures")]
@@ -122,72 +145,48 @@ pub fn termd_service_def() -> Def {
     leaf!(TERMD_SERVICE_DOC, TermdServiceArgs, run_termd_service_cmd)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum CheckStatus {
-    Ok,
-    Info,
-    Warn,
-    Fail,
-}
-
-impl CheckStatus {
-    fn tag(self) -> &'static str {
-        match self {
-            Self::Ok => "OK",
-            Self::Info => "INFO",
-            Self::Warn => "WARN",
-            Self::Fail => "FAIL",
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct DoctorCheck {
-    pub id: String,
-    pub status: CheckStatus,
-    pub summary: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub fix_hint: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DoctorReport {
-    pub host: String,
-    pub os: &'static str,
-    pub ok: bool,
-    pub warnings: usize,
-    pub failures: usize,
-    pub checks: Vec<DoctorCheck>,
-}
-
-impl DoctorReport {
-    pub fn from_checks(host: String, checks: Vec<DoctorCheck>, strict: bool) -> Self {
-        let warnings = checks
-            .iter()
-            .filter(|c| c.status == CheckStatus::Warn)
-            .count();
-        let failures = checks
-            .iter()
-            .filter(|c| c.status == CheckStatus::Fail)
-            .count();
-        Self {
-            host,
-            os: std::env::consts::OS,
-            ok: failures == 0 && (!strict || warnings == 0),
-            warnings,
-            failures,
-            checks,
-        }
-    }
+/// Runs this host's full read-only health audit and returns the typed
+/// [`DoctorReport`] (shared by local `agent doctor`, `--fleet`, and `OP_DOCTOR`).
+pub(crate) fn run_local_doctor(ctx: &Ctx, strict: bool) -> DoctorReport {
+    let runner = SystemRunner;
+    let checks = collect_checks(ctx, &runner);
+    DoctorReport::from_checks(
+        ctx.cfg().host.clone(),
+        std::env::consts::OS,
+        checks,
+        strict,
+    )
 }
 
 pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
-    let runner = SystemRunner;
-    let checks = collect_checks(ctx, &runner);
-    let report = DoctorReport::from_checks(ctx.cfg().host.clone(), checks, args.strict);
+    if args.fleet && !args.host.is_empty() {
+        bail!("pass either --host <H> or --fleet, not both");
+    }
+    if args.fleet {
+        return run_fleet(ctx, args);
+    }
+    let report = if !args.host.is_empty() {
+        agent_bus::validate_host(&args.host)?;
+        let host = canonical_host(ctx, &args.host);
+        if is_remote_host(ctx, &host) {
+            let mut rep = call_remote(ctx, &host, |c| {
+                c.doctor(
+                    &agent_bus::Context::background(),
+                    &host,
+                    &DoctorRequest {
+                        strict: args.strict,
+                    },
+                )
+            })
+            .with_context(|| format!("running doctor on host {host}"))?;
+            rep.ok = rep.is_ok_for(args.strict);
+            rep
+        } else {
+            run_local_doctor(ctx, args.strict)
+        }
+    } else {
+        run_local_doctor(ctx, args.strict)
+    };
     if args.json {
         ctx.print_json(&report)?;
     } else {
@@ -199,6 +198,92 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+fn run_fleet(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
+    let local = run_local_doctor(ctx, args.strict);
+    let mut peers = trusted_hosts(ctx);
+    peers.sort();
+    peers.dedup();
+    let mut hosts = Vec::with_capacity(1 + peers.len());
+    hosts.push(local);
+
+    if !peers.is_empty() {
+        match ctx.bus_connect() {
+            Ok(nc) => {
+                let rpc = agent_bus::RpcClient::new(nc.clone(), agent_bus::DEFAULT_RPC_TIMEOUT);
+                let req = DoctorRequest {
+                    strict: args.strict,
+                };
+                let remote_reports: Vec<DoctorReport> = std::thread::scope(|s| {
+                    let handles: Vec<_> = peers
+                        .iter()
+                        .map(|peer| {
+                            let rpc = rpc.clone();
+                            let req = req.clone();
+                            s.spawn(move || {
+                                match rpc.doctor(&agent_bus::Context::background(), peer, &req) {
+                                    Ok(mut rep) => {
+                                        rep.ok = rep.is_ok_for(req.strict);
+                                        rep
+                                    }
+                                    Err(e) => DoctorReport::unreachable(peer, format!("{e:#}")),
+                                }
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("doctor worker thread panicked"))
+                        .collect()
+                });
+                nc.close();
+                hosts.extend(remote_reports);
+            }
+            Err(e) => {
+                let err_text = format!("{e:#}");
+                for peer in peers {
+                    hosts.push(DoctorReport::unreachable(peer, err_text.clone()));
+                }
+            }
+        }
+    }
+
+    let fleet = FleetDoctorReport::from_hosts(hosts, args.strict);
+    if args.json {
+        ctx.print_json(&fleet)?;
+    } else {
+        ctx.write_out(&format_fleet_report(&fleet))?;
+    }
+    if !fleet.ok {
+        return Err(
+            super::exit::ExitError::silent(1, anyhow::anyhow!("fleet doctor checks failed")).into(),
+        );
+    }
+    Ok(())
+}
+
+pub fn format_fleet_report(report: &FleetDoctorReport) -> String {
+    let mut out = String::new();
+    for (idx, host) in report.hosts.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if !host.error.is_empty() {
+            let _ = writeln!(out, "Doctor on {} (unreachable): {}", host.host, host.error);
+        } else {
+            out.push_str(&format_report(host));
+        }
+    }
+    let _ = writeln!(
+        out,
+        "\nFleet summary ({} host(s)): {} warn, {} fail, {} unreachable",
+        report.hosts.len(),
+        report.warnings,
+        report.failures,
+        report.unreachable
+    );
+    out
 }
 
 pub fn format_report(report: &DoctorReport) -> String {
@@ -376,6 +461,14 @@ fn check_bus_service_in(
         }
     }
 
+    if let Some((pid, exe)) = stale_busd_binary(Path::new(&ctx.cfg().bus_dir())) {
+        warn = true;
+        notes.push(format!(
+            "agent-busd (pid {pid}) is running a replaced/deleted binary ({exe})"
+        ));
+        fix.get_or_insert_with(|| "run `agent bus restart` to pick up the installed binary".into());
+    }
+
     if !answering {
         return DoctorCheck {
             id: "bus-service".into(),
@@ -402,57 +495,6 @@ fn check_bus_service_in(
         detail: (!notes.is_empty()).then(|| notes.join("; ")),
         fix_hint: None,
     }
-}
-
-/// Evaluates whether a running `g3d-termd` daemon executable path has drifted
-/// from the expected installed `g3d-termd` binary (e.g. macOS `.app` bundled
-/// binary, `/var/tmp/...` test binary, or an un-upgraded `brain` still running
-/// an unlinked binary).
-///
-/// Note: `g3d upgrade` re-execs `brain` in place while `holder` stays alive to
-/// preserve open PTY FDs across brain upgrades, so a `holder` showing
-/// `<expected_bin> (deleted)` is normal post-upgrade state rather than drift.
-/// On macOS, if `ps -o comm=` returns a bare basename (non-absolute), only a
-/// mismatched basename is flagged.
-pub fn classify_termd_exe_drift(
-    ns: &str,
-    role: &str,
-    expected_bin: &Path,
-    running_exe: &Path,
-) -> Option<String> {
-    let norm = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let exp = norm(expected_bin);
-    let run_str = running_exe.to_string_lossy();
-    if let Some(base) = run_str.strip_suffix(" (deleted)") {
-        let base_norm = norm(Path::new(base));
-        if role == "holder" && base_norm == exp {
-            return None;
-        }
-        return Some(format!(
-            "{role} ns={ns} running unlinked/stale binary {} (expected {})",
-            running_exe.display(),
-            expected_bin.display()
-        ));
-    }
-    if !running_exe.is_absolute() {
-        if running_exe.file_name() == expected_bin.file_name() {
-            return None;
-        }
-        return Some(format!(
-            "{role} ns={ns} running {} (expected {})",
-            running_exe.display(),
-            expected_bin.display()
-        ));
-    }
-    let run = norm(running_exe);
-    if exp == run {
-        return None;
-    }
-    Some(format!(
-        "{role} ns={ns} running {} (expected {})",
-        running_exe.display(),
-        expected_bin.display()
-    ))
 }
 
 fn process_exe_path(pid: u32, runner: &dyn ServiceRunner) -> Option<PathBuf> {
@@ -1257,7 +1299,7 @@ mod tests {
                 fix_hint: Some("install g3d-desk.service".into()),
             },
         ];
-        let report = DoctorReport::from_checks("test-host".into(), checks.clone(), false);
+        let report = DoctorReport::from_checks("test-host", "linux", checks.clone(), false);
         assert!(report.ok);
         assert_eq!(report.warnings, 1);
         assert_eq!(report.failures, 0);
@@ -1266,7 +1308,7 @@ mod tests {
         assert!(text.contains("[WARN] data-plane-desk"));
         assert!(text.contains("fix:    install g3d-desk.service"));
 
-        let strict = DoctorReport::from_checks("test-host".into(), checks, true);
+        let strict = DoctorReport::from_checks("test-host", "linux", checks, true);
         assert!(!strict.ok, "--strict must set ok=false when warnings > 0");
     }
 

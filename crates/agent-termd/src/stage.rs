@@ -326,6 +326,37 @@ pub fn running_termd_namespaces() -> Result<Vec<String>> {
     Ok(live.into_iter().collect())
 }
 
+/// Running `g3d-termd` namespace paired with its holder and brain PIDs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TermdDaemonPids {
+    pub ns: String,
+    pub holder_pid: Option<u32>,
+    pub brain_pid: Option<u32>,
+}
+
+/// Lists live, non-exiting `g3d-termd` namespaces with their holder and brain
+/// PIDs in [`crate::socket_dir`] over direct Unix socket `Op::Status` (zero
+/// subprocesses).
+pub fn running_termd_daemon_pids() -> Result<Vec<TermdDaemonPids>> {
+    check_test_server()?;
+    let mut out = Vec::new();
+    for ns in termd_socket_namespaces(&socket_dir())? {
+        if let Ok(Some(doc)) = status_of_ns(&ns)
+            && !doc.daemon.exiting
+        {
+            let holder_pid = doc.daemon.holder.and_then(|r| r.pid);
+            let brain_pid = doc.daemon.brain.and_then(|r| r.pid);
+            out.push(TermdDaemonPids {
+                ns,
+                holder_pid,
+                brain_pid,
+            });
+        }
+    }
+    out.sort_by(|a, b| a.ns.cmp(&b.ns));
+    Ok(out)
+}
+
 /// The namespace of each valid `termd-<ns>.sock` socket (not symlink) in `dir`;
 /// empty when `dir` doesn't exist.
 fn termd_socket_namespaces(dir: &Path) -> Result<Vec<String>> {

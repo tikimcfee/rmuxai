@@ -48,6 +48,13 @@ pub struct StatusDoc {
     pub terminals: Vec<TerminalStatus>,
 }
 
+/// Describes one daemon role (`holder` or `brain`) inside [`DaemonStatus`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonRoleStatus {
+    #[serde(default)]
+    pub pid: Option<u32>,
+}
+
 /// Describes the running `g3d-termd` holder and brain.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DaemonStatus {
@@ -69,6 +76,10 @@ pub struct DaemonStatus {
     pub instance: String,
     #[serde(default)]
     pub connections: u64,
+    #[serde(default)]
+    pub holder: Option<DaemonRoleStatus>,
+    #[serde(default)]
+    pub brain: Option<DaemonRoleStatus>,
 }
 
 /// Describes one live terminal in [`StatusDoc`].

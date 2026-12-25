@@ -5,6 +5,10 @@ Refuses to overwrite existing unmanaged files unless --force is passed
 (which backs up originals under <data dir>/practice/backups/ first).
 Pass --dry-run to preview changes without touching disk.
 
+Use --host <H> to materialize an already-synced snapshot on another host over
+the agent bus (`practice` op) without SSH, or --fleet to apply across this
+host and every trusted peer concurrently.
+
 Usage:
   agent practice apply [flags]
 
@@ -12,12 +16,16 @@ Examples:
   agent practice apply
   agent practice apply --dry-run
   agent practice apply --force
+  agent practice apply --host laptop-2
+  agent practice apply --fleet --dry-run --json
 
 Flags:
-      --dry-run   Preview changes without modifying disk
-      --force     Back up and replace conflicting unmanaged files, directories, or symlinks
-  -h, --help      help for apply
-      --json      Print the apply outcome as JSON
+      --dry-run       Preview changes without modifying disk
+      --fleet         Apply the active practice snapshot on this host and every trusted peer
+      --force         Back up and replace conflicting unmanaged files, directories, or symlinks
+  -h, --help          help for apply
+      --host string   Apply the synced practice snapshot on another host over the bus
+      --json          Print the apply outcome as JSON
 
 Global Flags:
       --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)

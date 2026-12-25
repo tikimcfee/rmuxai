@@ -51,7 +51,8 @@ pub(crate) const TASK_ITEMS_SCHEMA: &str = r#"
 		landed_rev          TEXT NOT NULL DEFAULT '',
 		budget_secs         INTEGER NOT NULL DEFAULT 0,
 		last_evidence_at    TEXT NOT NULL DEFAULT '',
-		check_runs          INTEGER NOT NULL DEFAULT 0
+		check_runs          INTEGER NOT NULL DEFAULT 0,
+		awaiting_review     INTEGER NOT NULL DEFAULT 0
 	);
 	CREATE INDEX IF NOT EXISTS idx_task_items_state   ON task_items(state);
 	CREATE INDEX IF NOT EXISTS idx_task_items_claim   ON task_items(claim_host, claim_agent);
@@ -142,9 +143,14 @@ pub(crate) const TASK_ITEMS_ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("task_items", "budget_secs", "INTEGER NOT NULL DEFAULT 0"),
     ("task_items", "last_evidence_at", "TEXT NOT NULL DEFAULT ''"),
     ("task_items", "check_runs", "INTEGER NOT NULL DEFAULT 0"),
+    (
+        "task_items",
+        "awaiting_review",
+        "INTEGER NOT NULL DEFAULT 0",
+    ),
 ];
 
-pub(super) const TASK_ITEM_COLUMNS: &str = "id, title, body, state, prev_state, blocked_reason, parent_id, source, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, kind, resolution, outcome, error_signature, origin_host, check_rev, landed_rev, budget_secs, last_evidence_at, check_runs";
+pub(super) const TASK_ITEM_COLUMNS: &str = "id, title, body, state, prev_state, blocked_reason, parent_id, source, target_hosts, owner, claim_host, claim_agent, assigned_by, claimed_at, priority, created_by, created_at, updated_at, closed_at, version, kind, resolution, outcome, error_signature, origin_host, check_rev, landed_rev, budget_secs, last_evidence_at, check_runs, awaiting_review";
 
 pub(super) const TASK_REF_COLUMNS: &str = "id, item_id, source, line, revision, subject, verified_on, verified_at, published, source_url, is_head";
 
@@ -209,6 +215,7 @@ pub(super) fn scan_task_item(row: &Row<'_>) -> rusqlite::Result<TaskItemRow> {
         budget_secs: int(row, 27)?,
         last_evidence_at: opt_time(&text(row, 28)?),
         check_runs: int(row, 29)?,
+        awaiting_review: int(row, 30)? != 0,
         links: Vec::new(),
     })
 }

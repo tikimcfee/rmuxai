@@ -12,6 +12,7 @@ pub use agent_dp_wire::{
     STREAM_ERR_TIMEOUT, STREAM_ERR_TOO_MANY, StreamOpenReply, StreamSockReq,
 };
 pub use agent_wire::actions::*;
+pub use agent_wire::doctor::*;
 pub use agent_wire::tasks::*;
 pub use agent_wire::{
     AGENT_CHANGE_REASON_CLEANUP, AGENT_CHANGE_REASON_FAILED_SPAWN, AGENT_CHANGE_REASON_REPLACED,
@@ -106,6 +107,7 @@ pub const ALL_OPS: &[&str] = &[
     OP_TRANSCRIPT,
     OP_READ_FILE,
     OP_DP_NUDGE,
+    OP_DOCTOR,
 ];
 
 /// Ops a bus serves to other hosts unless configured otherwise: every op.
@@ -954,6 +956,9 @@ pub enum PracticeAction {
     /// Return the host's practice status (`agent practice status --host`):
     /// active and applied versions, harnesses, and stale agents. Read-only.
     Status,
+    /// Explicitly materialize the host's already-synced active practice
+    /// snapshot into installed harnesses (`agent practice apply --host | --fleet`).
+    Apply(PracticeApplyRequest),
 }
 
 /// Request sent to `OP_PRACTICE`.
@@ -981,6 +986,12 @@ impl PracticeRequest {
             action: PracticeAction::Status,
         }
     }
+
+    pub fn apply(req: PracticeApplyRequest) -> Self {
+        Self {
+            action: PracticeAction::Apply(req),
+        }
+    }
 }
 
 /// Wire reply returned by `OP_PRACTICE`.
@@ -991,6 +1002,7 @@ pub enum PracticeReply {
     Meta(Option<PracticeMeta>),
     Bundle(PracticeBundle),
     Status(PracticeStatus),
+    Apply(PracticeApplyResponse),
 }
 
 /// A host's practice status, as `agent practice status` prints it (and its

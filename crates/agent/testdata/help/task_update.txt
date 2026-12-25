@@ -39,6 +39,7 @@ Examples:
 Flags:
       --add-artifact stringArray   Attach a cleanup artifact as KIND:VALUE (checkout, line, agent, job, friction); repeatable
       --add-dep strings            Add dependency task ID(s) (comma-separated)
+      --awaiting-review            Mark this active task as awaiting review (suppresses stale-task alerts)
       --body string                New task body
       --budget string              Update check-in reminder threshold (e.g. 4h, 30m, or none to disable)
       --cwd string                 Local source checkout directory for --revision or --landed-via (default: current directory, else --source's checkout registered on the store host)
@@ -48,6 +49,7 @@ Flags:
       --json                       Print the updated task as JSON
       --landed-via string          Published default-line revision that landed the task, recorded by hand (requires --state done)
       --line string                Line expected to contain --revision
+      --no-awaiting-review         Clear awaiting-review status on this task
       --note string                Timeline note to append
       --outcome string             How it closed: commit, note, action, wontfix, duplicate (with --state done or cancelled)
       --owner string               Assign or reassign owner (name@host)

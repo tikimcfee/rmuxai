@@ -614,6 +614,18 @@ pub struct FleetHost {
     /// Local task outbox waiting/refused counts when non-zero (schema v3).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outbox: Option<FleetOutbox>,
+    /// True when this host's `agent-busd` is running a replaced/unlinked binary
+    /// (`(deleted)` in `/proc/<pid>/exe`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub busd_stale_binary: bool,
+    /// Running `g3d-termd` namespaces whose holder/brain executable path has
+    /// drifted from the expected installed `g3d-termd` binary.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub termd_exe_drift: Vec<String>,
 }
 
 /// Summary of this host's local task outbox (`agent fleet`, schema v3).

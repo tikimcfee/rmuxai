@@ -499,9 +499,11 @@ fn resolve_task_source_dir(
                     .map(|r| r.source.clone())
             })
             .unwrap_or_else(|| {
-                top.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
+                let preferred = detail
+                    .as_ref()
+                    .map(|d| d.item.source.trim())
+                    .filter(|s| !s.is_empty());
+                resolve_worktree_source_name(&top, &source_url, preferred)
             });
         return Ok(TaskSourceDir {
             source_dir: exec_dir.clone(),
@@ -1363,4 +1365,156 @@ fn exit_text(j: &Job) -> String {
 /// A sha256's first 12 hex digits, for messages (as agent_fleet's own).
 fn short_sha(sha: &str) -> &str {
     &sha[..sha.len().min(12)]
+}
+
+/// Resolves the canonical repository source name for a checkout or linked git
+/// worktree via `.git/commondir` (origin URL slug or main repo directory name),
+/// never falling back to the linked worktree's temporary directory basename
+/// (such as `sample-repo-w4s3` under `/var/tmp`).
+pub(crate) fn resolve_worktree_source_name(
+    top: &std::path::Path,
+    source_url: &str,
+    preferred_item_source: Option<&str>,
+) -> String {
+    if let Some(id) = agent_practice::repo_id::resolve_repo_identity(top) {
+        if let Some(pref) = preferred_item_source.map(str::trim).filter(|s| !s.is_empty())
+            && id.candidates.iter().any(|c| c.eq_ignore_ascii_case(pref))
+        {
+            return pref.to_string();
+        }
+        if id.git_common_dir.is_some() && !id.canonical_name.is_empty() {
+            return id.canonical_name;
+        }
+    }
+    let from_url = task_source::url_source_name(source_url);
+    if !from_url.is_empty() {
+        return from_url;
+    }
+    top.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod worktree_source_tests {
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=noreply@example.com",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn linked_worktree_resolves_canonical_repo_via_commondir_not_worktree_basename() {
+        let tmp = TempDir::new().unwrap();
+        let main_repo = tmp.path().join("sample-termd");
+        fs::create_dir_all(&main_repo).unwrap();
+        git(&main_repo, &["init", "-q"]);
+        fs::write(main_repo.join("README.md"), "seed\n").unwrap();
+        git(&main_repo, &["add", "README.md"]);
+        git(&main_repo, &["commit", "-q", "-m", "init"]);
+
+        // Linked worktree with a slugged temporary directory name (like `/var/tmp/<repo>-w4s3`)
+        // and NO origin remote: must resolve via `.git/commondir` to `"sample-termd"`.
+        let wt_no_remote = tmp.path().join("sample-termd-w4s3");
+        git(
+            &main_repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "wt-no-remote",
+                wt_no_remote.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(
+            resolve_worktree_source_name(&wt_no_remote, "", None),
+            "sample-termd"
+        );
+
+        // With an origin URL whose slug differs from a renamed checkout folder,
+        // canonical name resolves to the origin slug and honors a matching task source.
+        git(
+            &main_repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/org/upstream-termd.git",
+            ],
+        );
+        assert_eq!(
+            resolve_worktree_source_name(&wt_no_remote, "", None),
+            "upstream-termd"
+        );
+        assert_eq!(
+            resolve_worktree_source_name(&wt_no_remote, "", Some("sample-termd")),
+            "sample-termd"
+        );
+
+        // End-to-end `resolve_task_source_dir` with `--dir <linked-worktree>` on an
+        // active task with no head ref yet must record canonical source `"sample-termd"`
+        // rather than `"sample-termd-w4s3"`.
+        let mut env = crate::cli::testenv::TestEnv::new();
+        env.ctx
+            .set_termd(std::sync::Arc::new(crate::cli::testenv::NoTerm));
+        env.ctx.set_caller_chain(|| Ok(Vec::new()));
+        env.no_bus();
+        fs::create_dir_all(env.ctx.cfg().bus_dir()).unwrap();
+        crate::cli::bus_identity::save_bus_settings(
+            &env.ctx,
+            &crate::cli::bus_identity::BusSettings {
+                listen: "127.0.0.1:7422".into(),
+                remote_ops: agent_bus::DEFAULT_REMOTE_OPS
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+                task_store: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (out, res) = env.run(&[
+            "task",
+            "create",
+            "Check in worktree",
+            "--source",
+            "sample-termd",
+            "--claim",
+            "--json",
+        ]);
+        res.unwrap();
+        let task: agent_bus::TaskItem = serde_json::from_str(&out).unwrap();
+        let resolved = resolve_task_source_dir(
+            &env.ctx,
+            &task.id,
+            wt_no_remote.to_str().unwrap(),
+            "",
+            wt_no_remote.to_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resolved.source, "sample-termd");
+    }
 }

@@ -351,3 +351,54 @@ fn is_executable(path: &Path) -> bool {
         std::fs::metadata(path).is_ok_and(|m| m.is_file())
     }
 }
+
+/// Evaluates whether a running `g3d-termd` daemon executable path has drifted
+/// from the expected installed `g3d-termd` binary (e.g. macOS `.app` bundled
+/// binary, `/var/tmp/...` test binary, or an un-upgraded `brain` still running
+/// an unlinked binary).
+///
+/// Note: `g3d upgrade` re-execs `brain` in place while `holder` stays alive to
+/// preserve open PTY FDs across brain upgrades, so a `holder` showing
+/// `<expected_bin> (deleted)` is normal post-upgrade state rather than drift.
+/// On macOS, if `ps -o comm=` returns a bare basename (non-absolute), only a
+/// mismatched basename is flagged.
+pub fn classify_termd_exe_drift(
+    ns: &str,
+    role: &str,
+    expected_bin: &Path,
+    running_exe: &Path,
+) -> Option<String> {
+    let norm = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let exp = norm(expected_bin);
+    let run_str = running_exe.to_string_lossy();
+    if let Some(base) = run_str.strip_suffix(" (deleted)") {
+        let base_norm = norm(Path::new(base));
+        if role == "holder" && base_norm == exp {
+            return None;
+        }
+        return Some(format!(
+            "{role} ns={ns} running unlinked/stale binary {} (expected {})",
+            running_exe.display(),
+            expected_bin.display()
+        ));
+    }
+    if !running_exe.is_absolute() {
+        if running_exe.file_name() == expected_bin.file_name() {
+            return None;
+        }
+        return Some(format!(
+            "{role} ns={ns} running {} (expected {})",
+            running_exe.display(),
+            expected_bin.display()
+        ));
+    }
+    let run = norm(running_exe);
+    if exp == run {
+        return None;
+    }
+    Some(format!(
+        "{role} ns={ns} running {} (expected {})",
+        running_exe.display(),
+        expected_bin.display()
+    ))
+}

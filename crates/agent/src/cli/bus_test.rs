@@ -367,7 +367,7 @@ fn bus_run_serves_until_stopped() {
     assert!(
         out.contains("  not served to peers (the default serves them): capture, send, ")
             && out.contains(
-                ", cleanup, revive, restart, stream, transcript, read_file, dp_nudge; to serve every op: agent bus restart --remote-ops fleet,status,capture,"
+                ", cleanup, revive, restart, stream, transcript, read_file, dp_nudge, doctor; to serve every op: agent bus restart --remote-ops fleet,status,capture,"
             ),
         "{out}"
     );
