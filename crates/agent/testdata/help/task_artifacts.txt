@@ -3,6 +3,7 @@ linked to tasks (for cleanup queries; nothing is deleted automatically), marks
 an artifact cleaned with `--mark-cleaned ID`, or scans landed uncleaned
 artifacts on this host with `--prune-gone` (dry-run by default; pass `--apply`
 to mark already-gone checkouts and git branches cleaned in the store).
+Note: with `--prune-gone`, checkouts on unmounted volumes read as missing.
 
 Usage:
   agent task artifacts [id] [flags]

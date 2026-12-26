@@ -524,6 +524,7 @@ struct AgyFakeState {
     submitted: Vec<String>,
     sent_keys: Vec<String>,
     custom_screen: Option<String>,
+    capture_styled_error: Option<String>,
 }
 
 impl AgyFakeTerminal {
@@ -638,6 +639,9 @@ impl agent_termd::Ops for AgyFakeTerminal {
     }
     fn capture_styled(&self, _: &str, _: i32) -> anyhow::Result<String> {
         let mut st = self.mu.lock().unwrap();
+        if let Some(ref msg) = st.capture_styled_error {
+            anyhow::bail!("{msg}");
+        }
         if st.pending_paste.is_some() {
             if st.paste_stall_captures > 0 {
                 st.paste_stall_captures -= 1;
@@ -789,8 +793,10 @@ fn test_agy_submit_checker_records_unsubmitted_when_enters_fail_zero_sleep() {
     assert_eq!(svc.input_blocked("lead"), "");
 }
 
-// t479: `send_exit_command` must refuse when the input box holds draft text or
-// is covered by something else, never appending `/exit` to a user's draft.
+// t479 + M4 + L4: `send_exit_command` and `cleanup` must use the strict
+// fail-closed screen guard: refuse unsent draft text ("input line isn't empty"),
+// refuse covered/unrecognized boxes and capture errors ("input box isn't
+// readable", never "input line isn't empty", and never fail-open on capture error).
 #[test]
 fn test_send_exit_command_refuses_non_empty_or_covered_input_box() {
     let term = AgyFakeTerminal::new(|s| {
@@ -799,6 +805,10 @@ fn test_send_exit_command_refuses_non_empty_or_covered_input_box() {
     let (_dir, _store, svc) = setup_agy_terminal(&term, Duration::from_secs(3));
 
     let err = svc.send_exit_command("lead").unwrap_err();
+    assert!(
+        err.downcast_ref::<ExitBlockedError>().is_some(),
+        "expected typed ExitBlockedError, got: {err:#}"
+    );
     assert!(
         err.to_string().contains("input line isn't empty")
             && err.to_string().contains("it has text in it"),
@@ -809,23 +819,68 @@ fn test_send_exit_command_refuses_non_empty_or_covered_input_box() {
         "must not type /exit onto draft text"
     );
 
-    // Covered box (no `> ` prompt visible) also refuses with zero keys typed.
+    // Covered box (no `> ` prompt visible) also refuses with zero keys typed,
+    // wording it as "input box isn't readable" rather than "input line isn't empty".
     term.mu.lock().unwrap().custom_screen = Some("How is agy doing?\n1. Good  2. Bad\n".into());
     let err_cov = svc.send_exit_command("lead").unwrap_err();
+    assert!(err_cov.downcast_ref::<ExitBlockedError>().is_some());
+    let cov_msg = err_cov.to_string();
     assert!(
-        err_cov.to_string().contains("something covers it"),
-        "unexpected covered error: {err_cov:#}"
+        cov_msg.contains("input box isn't readable")
+            && cov_msg.contains("something covers it")
+            && !cov_msg.contains("input line isn't empty"),
+        "unexpected covered error: {cov_msg}"
     );
     assert!(term.mu.lock().unwrap().sent_keys.is_empty());
 
-    // Once the draft is cleared, `/exit` is sent cleanly.
+    // Capture error (M4): strict guard fails closed (never returns None),
+    // blocking `send_exit_command` cleanly with zero `/exit` keys typed.
     {
         let mut st = term.mu.lock().unwrap();
         st.custom_screen = None;
         st.boxed.clear();
+        st.capture_styled_error = Some("termd capture timed out".into());
     }
+    assert!(
+        matches!(
+            svc.input_blocked_strict("lead"),
+            Some(InputBlock::Unreadable(ref why)) if why.contains("termd capture timed out")
+        ),
+        "strict guard must fail closed on capture_styled error"
+    );
+    let err_cap = svc.send_exit_command("lead").unwrap_err();
+    assert!(err_cap.downcast_ref::<ExitBlockedError>().is_some());
+    assert!(
+        err_cap.to_string().contains("input box isn't readable")
+            && err_cap.to_string().contains("termd capture timed out"),
+        "unexpected capture error: {err_cap:#}"
+    );
+    assert!(term.mu.lock().unwrap().sent_keys.is_empty());
+
+    // Once capture succeeds and the draft is cleared, `/exit` is sent cleanly.
+    term.mu.lock().unwrap().capture_styled_error = None;
     assert_eq!(svc.send_exit_command("lead").unwrap(), "/exit");
     assert_eq!(term.mu.lock().unwrap().sent_keys, vec!["/exit"]);
+
+    // `cleanup` also uses the strict guard: when idle but `capture_styled` fails,
+    // `cleanup` skips typing `/exit` and removes the agent cleanly.
+    term.mu.lock().unwrap().sent_keys.clear();
+    term.mu.lock().unwrap().capture_styled_error = Some("screen capture failed".into());
+    svc.report(
+        "lead",
+        StatusReport {
+            status: AGENT_STATUS_IDLE,
+            event: "Stop".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    svc.cleanup("lead").unwrap();
+    assert!(
+        term.mu.lock().unwrap().sent_keys.is_empty(),
+        "cleanup must not type /exit when capture_styled fails: {:?}",
+        term.mu.lock().unwrap().sent_keys
+    );
 }
 
 // t468: incoming sends during an active `stopping` / `restarting` transition
@@ -981,6 +1036,24 @@ fn test_send_holds_during_active_restart_and_refuses_after_failed_or_stale_resta
     assert!(
         err_stale.to_string().contains("session has ended"),
         "expected session-has-ended on stale restarting phase: {err_stale:#}"
+    );
+
+    // L1: manual `resume` clears expired (>5m) orphaned `_restart_state`
+    // instead of preserving it across the new run.
+    svc.resume(
+        &bg(),
+        ResumeOptions {
+            name: "lead".into(),
+            session_id: "conv-1".into(),
+            cwd: _dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        svc.restart_state("lead"),
+        "",
+        "expired (>5m) orphaned _restart_state must be cleared by manual resume"
     );
 }
 

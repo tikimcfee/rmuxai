@@ -255,7 +255,12 @@ cargo test -p <crate>
   [`docs/fleet-deploy.example.toml`](fleet-deploy.example.toml)), checks live
   endpoint drift (`fleet-deploy status`), previews deduplicated builds and
   actions (`fleet-deploy plan` / `fleet-deploy push`, dry-run by default), and
-  applies verified atomic installs (`fleet-deploy push --apply`).
+  applies verified atomic installs (`fleet-deploy push --apply`). For
+  root-owned absolute `bin_dir` paths (such as `/usr/local/bin`), `push`
+  bindings support optional `use_sudo = true` (requiring an absolute `bin_dir`
+  and permission modes `<= 0777`; stages and SHA-256-verifies payloads in a
+  private temp dir before invoking `sudo -n install`, `.prev` backup, and
+  atomic `sudo -n mv -f`).
 
 ## Parallel worktree workers
 

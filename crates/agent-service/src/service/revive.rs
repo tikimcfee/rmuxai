@@ -29,7 +29,7 @@ use super::agent_service::{
 };
 use super::ctx::{Ctx, CtxExt};
 use super::held::{SendOptions, SendResult};
-use super::resume::{KEPT_ON_RESUME, is_restart_transition_phase};
+use super::resume::KEPT_ON_RESUME;
 use super::status::{
     STATE_KEY_END_REASON, STATE_KEY_RESTART_STATE, STATE_KEY_RESULT, STATE_KEY_SESSION_ID,
     STATE_KEY_SPAWN_ID, STATE_KEY_STATUS, STATE_KEY_TRANSCRIPT, STATUS_SOURCE_NATIVE, StatusInfo,
@@ -378,6 +378,7 @@ impl AgentService {
         if !cli.transcript.is_empty() {
             set.push(entry(STATE_KEY_TRANSCRIPT, &cli.transcript));
         }
+        let keep_restart_state = self.is_restarting(name);
         let keep: HashSet<String> = set.iter().map(|e| e.key.clone()).collect();
         let mut del: Vec<String> = self
             .storage
@@ -387,7 +388,7 @@ impl AgentService {
             .filter(|e| {
                 e.key.starts_with('_')
                     && !KEPT_ON_RESUME.contains(&e.key.as_str())
-                    && !(e.key == STATE_KEY_RESTART_STATE && is_restart_transition_phase(&e.value))
+                    && !(e.key == STATE_KEY_RESTART_STATE && keep_restart_state)
             })
             .map(|e| e.key)
             .collect();

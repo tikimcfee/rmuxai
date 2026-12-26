@@ -1749,15 +1749,15 @@ impl AgentService {
 
         // Ask an idle spawned agent to exit cleanly before the session is killed: its
         // hooks then record the exit, and some CLIs lose saved state when killed
-        // (agy's maintainers advise /exit). Only when idle with an empty, unobstructed
-        // input box: typed onto a draft or into a dialog, /exit would submit the draft
-        // or answer the dialog instead.
+        // (agy's maintainers advise /exit). Only when idle with a readable, empty,
+        // unobstructed input box (strict/fail-closed): typed onto a draft, dialog, or
+        // unreadable screen, /exit would submit the draft or answer the dialog instead.
         if let Ok(info) = self.status_info(name)
             && info.status == AGENT_STATUS_IDLE
             && let Ok(p) = self.provider(&agent)
             && !p.exit_command().is_empty()
             && self.check_screen(&agent).is_ok()
-            && self.input_blocked_of(&agent).is_empty()
+            && self.input_blocked_strict_of(&agent).is_none()
             && self.send_line(&agent, &p.exit_command()).is_ok()
         {
             std::thread::sleep(CLEANUP_EXIT_GRACE);
@@ -1811,9 +1811,10 @@ impl AgentService {
 
     /// Sends the backend's clean exit command (e.g. `/exit` for claude/agy)
     /// to an agent's session without sleeping; callers wait on `StatusEvent`
-    /// (`ended`) / `LifecycleEvent` (`gone`) on the bus. Refuses if a dialog
-    /// is on screen or the input box holds unsent text so `/exit` is never
-    /// appended to a person's draft (t479).
+    /// (`ended`) / `LifecycleEvent` (`gone`) on the bus. Refuses with
+    /// [`super::held::ExitBlockedError`] if a dialog is on screen, the screen
+    /// cannot be captured, the input box isn't readable, or the input box holds
+    /// unsent text so `/exit` is never appended to a person's draft (t479).
     pub fn send_exit_command(&self, name: &str) -> Result<String> {
         let agent = self.agent(name)?;
         let p = self.provider(&agent)?;
@@ -1824,12 +1825,21 @@ impl AgentService {
                 agent.backend
             );
         }
-        self.check_screen(&agent)?;
-        let blocked = self.input_blocked_of(&agent);
-        if !blocked.is_empty() {
-            bail!(
-                "cannot send {cmd} to agent {name}: its input line isn't empty ({blocked}); clear or submit the draft first so {cmd} isn't appended to it"
-            );
+        if let Err(e) = self.check_screen(&agent) {
+            return Err(super::held::ExitBlockedError {
+                agent: name.to_string(),
+                cmd,
+                block: super::held::InputBlock::Unreadable(format!("{e:#}")),
+            }
+            .into());
+        }
+        if let Some(block) = self.input_blocked_strict_of(&agent) {
+            return Err(super::held::ExitBlockedError {
+                agent: name.to_string(),
+                cmd,
+                block,
+            }
+            .into());
         }
         self.send_line(&agent, &cmd)
             .with_context(|| format!("sending {cmd} to agent {name}"))?;

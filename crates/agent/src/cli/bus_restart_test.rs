@@ -67,6 +67,8 @@ const FAKE_AGY_IDLE_SCREEN: &str = "\
 struct EventOps {
     sessions: Mutex<HashMap<String, bool>>,
     screens: Mutex<HashMap<String, String>>,
+    capture_styled_err: Mutex<Option<String>>,
+    on_pane_pids: Mutex<Option<Box<dyn FnMut() + Send>>>,
     typed_tx: Mutex<mpsc::Sender<(String, String)>>,
     typed_log: Mutex<Vec<(String, String)>>,
 }
@@ -78,6 +80,8 @@ impl EventOps {
             Arc::new(Self {
                 sessions: Mutex::new(HashMap::new()),
                 screens: Mutex::new(HashMap::new()),
+                capture_styled_err: Mutex::new(None),
+                on_pane_pids: Mutex::new(None),
                 typed_tx: Mutex::new(tx),
                 typed_log: Mutex::new(Vec::new()),
             }),
@@ -90,6 +94,14 @@ impl EventOps {
             .lock()
             .unwrap()
             .insert(session.to_string(), text.to_string());
+    }
+
+    fn set_capture_styled_err(&self, err: Option<&str>) {
+        *self.capture_styled_err.lock().unwrap() = err.map(str::to_string);
+    }
+
+    fn set_on_pane_pids(&self, f: Option<Box<dyn FnMut() + Send>>) {
+        *self.on_pane_pids.lock().unwrap() = f;
     }
 
     fn record(&self, session: &str, text: &str) {
@@ -168,6 +180,9 @@ impl Ops for EventOps {
             .unwrap_or_else(|| FAKE_AGY_IDLE_SCREEN.to_string()))
     }
     fn capture_styled(&self, session: &str, _lines: i32) -> anyhow::Result<String> {
+        if let Some(ref msg) = *self.capture_styled_err.lock().unwrap() {
+            anyhow::bail!("{msg}");
+        }
         Ok(self
             .screens
             .lock()
@@ -177,6 +192,9 @@ impl Ops for EventOps {
             .unwrap_or_else(|| FAKE_AGY_IDLE_SCREEN.to_string()))
     }
     fn pane_pids(&self) -> anyhow::Result<HashMap<i32, String>> {
+        if let Some(ref mut cb) = *self.on_pane_pids.lock().unwrap() {
+            cb();
+        }
         Ok(HashMap::new())
     }
 }
@@ -2642,6 +2660,48 @@ fn restart_refuses_draft_text_in_input_box_and_now_force_stops_without_exit() {
         "restart must never type /exit onto a user's draft: {typed_during:?}"
     );
 
+    // 1b. Covered/unrecognized input box (L4) and capture errors (M4) refuse
+    //     fail-closed with "input box isn't readable" (NOT "input line isn't empty")
+    //     and zero `/exit` keys typed.
+    let typed_before_cov = host.ops.typed_log.lock().unwrap().len();
+    host.ops
+        .set_screen(&sess, "How is agy doing?\n1. Good  2. Bad\n");
+    let (res_cov, _, err_cov) = host.run_cli("", &["restart", "worker"]);
+    assert!(res_cov.is_err(), "covered box must refuse restart");
+    let cov_msg = format!("{res_cov:?} {err_cov}");
+    assert!(
+        cov_msg.contains("input box isn't readable")
+            && cov_msg.contains("something covers it")
+            && !cov_msg.contains("input line isn't empty"),
+        "expected 'input box isn't readable' for covered screen, got: {cov_msg}"
+    );
+    host.ops.set_screen(&sess, FAKE_AGY_IDLE_SCREEN);
+    host.ops
+        .set_capture_styled_err(Some("simulated capture failure"));
+    let (res_cap, _, err_cap) = host.run_cli("", &["restart", "worker"]);
+    assert!(res_cap.is_err(), "capture error must fail closed");
+    let cap_msg = format!("{res_cap:?} {err_cap}");
+    assert!(
+        cap_msg.contains("input box isn't readable")
+            && cap_msg.contains("simulated capture failure"),
+        "expected fail-closed capture error, got: {cap_msg}"
+    );
+    let typed_cov_cap: Vec<_> = host
+        .ops
+        .typed_log
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(typed_before_cov)
+        .cloned()
+        .collect();
+    assert!(
+        !typed_cov_cap.iter().any(|(_, t)| t.contains("/exit")),
+        "covered/unreadable screen must never type /exit: {typed_cov_cap:?}"
+    );
+    host.ops.set_capture_styled_err(None);
+    host.ops.set_screen(&sess, draft_screen);
+
     // 2. `agent restart --now worker` force-stops the session cleanly WITHOUT
     //    typing `/exit` onto the draft, then relaunches.
     let typed_before_now = host.ops.typed_log.lock().unwrap().len();
@@ -2793,5 +2853,123 @@ fn send_holds_across_detached_restart_and_delivers_on_revive() {
     wait_restart_phase(&mut changed_sub, "worker", "restarted");
 
     let _ = changed_sub.unsubscribe();
+    host.stop();
+}
+
+// M3: if a user draft (or covered box) lands in the gap AFTER `drive_restart_inner`
+// crosses the point of no return (`stopping`) and BEFORE `send_exit_command`:
+// - non-`--now` fails safely (phase -> `failed`, zero `/exit` typed, session stays alive);
+// - `--now` catches `ExitBlockedError` and falls through cleanly to `stop_session`
+//   and relaunches without typing `/exit`.
+#[test]
+fn restart_now_falls_through_to_stop_session_when_draft_appears_in_stopping_gap() {
+    let Some(host) = BusHost::start("hub", "", None) else {
+        eprintln!("skipping: no agent-busd binary");
+        return;
+    };
+
+    let src = host.data.join("store-src");
+    seed_practice_store(&src, "Rule v1.");
+    publish(&src, &host.data, false).unwrap();
+
+    spawn_agy_with_transcript(&host, "worker", "", false, None);
+    let sess = host.cfg.session_name("worker");
+    let _ = recv_typed_matching(&host.typed_rx, &sess, "launch.sh");
+
+    let draft_screen = "\
+────────────────────
+> raced draft keystroke
+────────────────────
+? for shortcuts
+";
+
+    // 1. Non-`--now`: screen is clean at pre-check, then draft appears inside `stopping`
+    //    right before `send_exit_command` (injected deterministically on `pane_pids`).
+    host.ops.set_screen(&sess, FAKE_AGY_IDLE_SCREEN);
+    set_state(
+        &host.store,
+        "worker",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_IDLE.as_str(),
+    );
+    {
+        let ops = Arc::clone(&host.ops);
+        let sess_c = sess.clone();
+        host.ops.set_on_pane_pids(Some(Box::new(move || {
+            ops.set_screen(&sess_c, draft_screen);
+        })));
+    }
+    let typed_before = host.ops.typed_log.lock().unwrap().len();
+    let (res_plain, _, err_plain) = host.run_cli("", &["restart", "--no-brief", "worker"]);
+    host.ops.set_on_pane_pids(None);
+    assert!(
+        res_plain.is_err(),
+        "non---now restart must refuse when draft lands in stopping gap: {err_plain}"
+    );
+    assert_eq!(
+        get_state(&host.store, "worker", STATE_KEY_RESTART_STATE),
+        "failed"
+    );
+    assert!(
+        host.ops.session_exists(&sess).unwrap(),
+        "failed non---now restart must leave agent session alive"
+    );
+    let typed_plain: Vec<_> = host
+        .ops
+        .typed_log
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(typed_before)
+        .cloned()
+        .collect();
+    assert!(
+        !typed_plain.iter().any(|(_, t)| t.contains("/exit")),
+        "must never type /exit onto raced draft: {typed_plain:?}"
+    );
+
+    // 2. `--now`: same gap — clean at pre-check, draft appears right before
+    //    `send_exit_command`. `--now` MUST fall through to `stop_session` and
+    //    relaunch cleanly WITHOUT typing `/exit`.
+    host.ops.set_screen(&sess, FAKE_AGY_IDLE_SCREEN);
+    set_state(
+        &host.store,
+        "worker",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_IDLE.as_str(),
+    );
+    {
+        let ops = Arc::clone(&host.ops);
+        let sess_c = sess.clone();
+        host.ops.set_on_pane_pids(Some(Box::new(move || {
+            ops.set_screen(&sess_c, draft_screen);
+        })));
+    }
+    let typed_before_now = host.ops.typed_log.lock().unwrap().len();
+    let (res_now, out_now, err_now) =
+        host.run_cli("", &["restart", "--now", "--no-brief", "worker"]);
+    host.ops.set_on_pane_pids(None);
+    assert!(
+        res_now.is_ok(),
+        "restart --now must fall through to stop_session on gap draft: {res_now:?}\n{out_now}\n{err_now}"
+    );
+    assert_eq!(
+        get_state(&host.store, "worker", STATE_KEY_RESTART_STATE),
+        "restarted"
+    );
+    let typed_now: Vec<_> = host
+        .ops
+        .typed_log
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(typed_before_now)
+        .cloned()
+        .collect();
+    assert!(
+        !typed_now.iter().any(|(_, t)| t.contains("/exit")),
+        "restart --now must not type /exit onto raced draft: {typed_now:?}"
+    );
+
     host.stop();
 }

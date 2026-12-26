@@ -10,7 +10,9 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 
-use crate::config::{Transport, expand_tilde, validate_ssh_dest};
+use crate::config::{
+    Transport, expand_tilde, validate_ssh_dest, validate_sudo_bin_dir, validate_sudo_mode,
+};
 use crate::runner::{CmdOutput, ExecMode, FileTransfer, Runner, TargetHost, sha256_file};
 
 /// Production [`Runner`] backed by local processes, multiplexed SSH, and
@@ -521,7 +523,12 @@ pub fn install_script(transfer: &FileTransfer) -> Result<String> {
     if !is_sha256_hex(&want) {
         bail!("invalid sha256 {:?}", transfer.sha256);
     }
-    validate_mode(&transfer.mode)?;
+    if transfer.use_sudo {
+        validate_sudo_mode(&transfer.mode)?;
+        validate_sudo_bin_dir(&transfer.remote_bin_dir)?;
+    } else {
+        validate_mode(&transfer.mode)?;
+    }
     let mut s = String::new();
     s.push_str(SHA256_FN);
     s.push_str(&remote_dir_assign(&transfer.remote_bin_dir));
@@ -577,7 +584,7 @@ fail() {
 cat >"$stage" || fail "cannot write staging file"
 got=$(fd_sha256 "$stage") || fail "cannot hash staging file"
 got=${got%% *}
-[ "$got" = "$want" ] || fail "sha256 mismatch on $tmp: got $got, want $want"
+[ "$got" = "$want" ] || fail "sha256 mismatch on staged payload for $dst: got $got, want $want"
 sudo -n mkdir -p "$(dirname "$dst")" || fail "cannot create directory for $dst"
 staged_dest=1
 "#,
@@ -660,21 +667,54 @@ fn install_local(transfer: &FileTransfer) -> Result<()> {
 
 /// Local atomic install using non-interactive `sudo -n` (`sudo_bin` is
 /// parameterized so unit tests can exercise it with a mock `sudo` binary).
+///
+/// Stages `transfer.local_src` into a private `0700` temp directory first,
+/// hashes and verifies that staged copy, and passes the verified staged copy
+/// to `sudo -n install` so a concurrent rebuild of `local_src` cannot cause
+/// TOCTOU installation of unverified bytes.
 pub fn install_local_with_sudo(transfer: &FileTransfer, sudo_bin: &std::ffi::OsStr) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
     let want = transfer.sha256.to_ascii_lowercase();
     if !is_sha256_hex(&want) {
         bail!("invalid sha256 {:?}", transfer.sha256);
     }
-    validate_mode(&transfer.mode)?;
-    let got = sha256_file(&transfer.local_src)?;
+    validate_sudo_mode(&transfer.mode)?;
+    validate_sudo_bin_dir(&transfer.remote_bin_dir)?;
+
+    let stage_dir = tempfile::Builder::new()
+        .prefix("fleet-deploy-stage-")
+        .tempdir()
+        .context("creating private local staging dir")?;
+    let stage_payload = stage_dir.path().join("payload");
+    {
+        let mut src = std::fs::File::open(&transfer.local_src)
+            .with_context(|| format!("opening {} for staging", transfer.local_src.display()))?;
+        let mut dst_stage = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&stage_payload)
+            .with_context(|| format!("creating staging file {}", stage_payload.display()))?;
+        std::io::copy(&mut src, &mut dst_stage).with_context(|| {
+            format!(
+                "staging {} into {}",
+                transfer.local_src.display(),
+                stage_payload.display()
+            )
+        })?;
+        dst_stage.flush()?;
+    }
+
+    let got = sha256_file(&stage_payload)?;
     if got != want {
         bail!(
-            "sha256 mismatch on {}: got {got}, want {want}",
+            "sha256 mismatch on staged payload for {}: got {got}, want {want}",
             transfer.local_src.display()
         );
     }
 
-    let bin_dir = expand_tilde(&transfer.remote_bin_dir);
+    let bin_dir = PathBuf::from(&transfer.remote_bin_dir);
     let dst = bin_dir.join(&transfer.remote_dst_rel);
     let tmp = with_suffix(&dst, ".new");
     let prev_new = with_suffix(&dst, ".prev.new");
@@ -715,7 +755,7 @@ pub fn install_local_with_sudo(transfer: &FileTransfer, sudo_bin: &std::ffi::OsS
                 std::ffi::OsStr::new("install"),
                 std::ffi::OsStr::new("-m"),
                 std::ffi::OsStr::new(&transfer.mode),
-                transfer.local_src.as_os_str(),
+                stage_payload.as_os_str(),
                 tmp.as_os_str(),
             ],
             &format!("install -m {} {}", transfer.mode, tmp.display()),
@@ -761,5 +801,6 @@ pub fn install_local_with_sudo(transfer: &FileTransfer, sudo_bin: &std::ffi::OsS
             .stderr(Stdio::null())
             .status();
     }
+    drop(stage_dir);
     staged
 }

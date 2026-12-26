@@ -21,7 +21,6 @@ use crate::cli::root::Ctx;
 use crate::cli::task_route::{
     call_task_artifacts, call_task_op, clean_line, local_verified_host,
 };
-use crate::cli::task_source::caller_cwd;
 
 use super::format::format_artifact_table;
 
@@ -34,7 +33,8 @@ pub const ARTIFACTS: Doc = Doc {
 linked to tasks (for cleanup queries; nothing is deleted automatically), marks
 an artifact cleaned with `--mark-cleaned ID`, or scans landed uncleaned
 artifacts on this host with `--prune-gone` (dry-run by default; pass `--apply`
-to mark already-gone checkouts and git branches cleaned in the store)."#,
+to mark already-gone checkouts and git branches cleaned in the store).
+Note: with `--prune-gone`, checkouts on unmounted volumes read as missing."#,
     example: r#"  agent task artifacts hub-t1
   agent task artifacts --landed --uncleaned
   agent task artifacts --landed --uncleaned --host laptop --source rmuxai --json
@@ -289,25 +289,10 @@ fn load_local_source_map(ctx: &Ctx, store_flag: &str, local_host: &str) -> BTree
         .collect()
 }
 
-fn cwd_primary_repo(ctx: &Ctx) -> Option<(String, PathBuf)> {
-    let cwd = caller_cwd(ctx).ok()?;
-    let git = GitSource::open_if_present_with_timeout(&cwd, LINE_CHECK_TIMEOUT)
-        .ok()
-        .flatten()?;
-    let root = git
-        .primary_root()
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| git.root().to_path_buf());
-    let name = root.file_name()?.to_string_lossy().to_ascii_lowercase();
-    Some((name, root))
-}
-
 fn resolve_repo_for_line(
     detail: &TaskDetail,
     local_host: &str,
     registered_sources: &BTreeMap<String, PathBuf>,
-    cwd_repo: Option<&(String, PathBuf)>,
 ) -> Option<PathBuf> {
     let source = detail.item.source.trim();
     if !source.is_empty()
@@ -318,7 +303,9 @@ fn resolve_repo_for_line(
     }
     // Check if any live checkout artifact on the same task & host still opens a git repo.
     for art in &detail.artifacts {
-        if art.kind != TaskArtifactKind::Checkout || !art.host.eq_ignore_ascii_case(local_host) {
+        if art.kind != TaskArtifactKind::Checkout
+            || !art.host.trim().eq_ignore_ascii_case(local_host)
+        {
             continue;
         }
         let p = Path::new(art.ref_value.trim());
@@ -334,17 +321,17 @@ fn resolve_repo_for_line(
             return Some(root);
         }
     }
-    if !source.is_empty()
-        && let Some((name, root)) = cwd_repo
-        && name.eq_ignore_ascii_case(source)
-    {
-        return Some(root.clone());
-    }
     None
 }
 
 fn run_prune_gone(ctx: &Ctx, args: &ArtifactsArgs) -> anyhow::Result<()> {
     let local_host = local_verified_host(ctx);
+    let local_host = local_host.trim().to_string();
+    if local_host.is_empty() {
+        anyhow::bail!(
+            "--prune-gone requires a non-empty local host name so foreign hosts' checkouts are never inspected locally"
+        );
+    }
     let requested_host = args.host.trim();
     if !requested_host.is_empty() && !requested_host.eq_ignore_ascii_case(&local_host) {
         anyhow::bail!(
@@ -375,7 +362,6 @@ fn run_prune_gone(ctx: &Ctx, args: &ArtifactsArgs) -> anyhow::Result<()> {
     } else {
         BTreeMap::new()
     };
-    let cwd_repo = if has_lines { cwd_primary_repo(ctx) } else { None };
     let mut detail_cache: BTreeMap<String, Result<TaskDetail, String>> = BTreeMap::new();
 
     let mut entries = Vec::with_capacity(arts.len());
@@ -392,7 +378,6 @@ fn run_prune_gone(ctx: &Ctx, args: &ArtifactsArgs) -> anyhow::Result<()> {
             art,
             &local_host,
             &registered_sources,
-            cwd_repo.as_ref(),
             &mut detail_cache,
         );
         let (status, mut action, mut marked, mut reason) = match outcome {
@@ -486,9 +471,14 @@ fn inspect_one_artifact(
     art: &TaskArtifact,
     local_host: &str,
     registered_sources: &BTreeMap<String, PathBuf>,
-    cwd_repo: Option<&(String, PathBuf)>,
     detail_cache: &mut BTreeMap<String, Result<TaskDetail, String>>,
 ) -> CheckOutcome {
+    if !art.host.trim().eq_ignore_ascii_case(local_host) {
+        return CheckOutcome::Skipped(format!(
+            "artifact belongs to host {:?}, not local host {:?}",
+            art.host, local_host
+        ));
+    }
     match art.kind {
         TaskArtifactKind::Checkout => inspect_checkout_artifact(&art.ref_value),
         TaskArtifactKind::Line => {
@@ -518,8 +508,7 @@ fn inspect_one_artifact(
                     ));
                 }
             };
-            let Some(repo_dir) =
-                resolve_repo_for_line(detail, local_host, registered_sources, cwd_repo)
+            let Some(repo_dir) = resolve_repo_for_line(detail, local_host, registered_sources)
             else {
                 let src = detail.item.source.trim();
                 let hint = if src.is_empty() {
@@ -655,5 +644,111 @@ mod tests {
             inspect_line_in_repo(&repo, "--bad"),
             CheckOutcome::Skipped(_)
         ));
+    }
+
+    #[test]
+    fn run_prune_gone_bails_loud_when_local_host_is_empty() {
+        let mut env = crate::cli::testenv::TestEnv::new();
+        env.change_cfg(|c| c.host.clear());
+        env.no_bus();
+
+        let args = ArtifactsArgs {
+            landed: false,
+            uncleaned: false,
+            host: String::new(),
+            source: String::new(),
+            kind: String::new(),
+            mark_cleaned: 0,
+            prune_gone: true,
+            apply: false,
+            store: String::new(),
+            json: false,
+            args: Vec::new(),
+        };
+        let err = run_prune_gone(&env.ctx, &args).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("non-empty local host"),
+            "expected empty local host error, got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn inspect_one_artifact_skips_foreign_and_empty_host_and_matches_case_insensitively() {
+        let env = crate::cli::testenv::TestEnv::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("wt-missing");
+        let registered = BTreeMap::new();
+        let mut cache = BTreeMap::new();
+
+        let foreign = TaskArtifact {
+            id: 1,
+            item_id: "hub-t1".into(),
+            kind: TaskArtifactKind::Checkout,
+            host: "laptop".into(),
+            ref_value: missing.display().to_string(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            inspect_one_artifact(&env.ctx, "", &foreign, "hub", &registered, &mut cache),
+            CheckOutcome::Skipped(ref msg) if msg.contains("laptop")
+        ));
+
+        let empty_host = TaskArtifact {
+            host: String::new(),
+            ..foreign.clone()
+        };
+        assert!(matches!(
+            inspect_one_artifact(&env.ctx, "", &empty_host, "hub", &registered, &mut cache),
+            CheckOutcome::Skipped(_)
+        ));
+
+        // Same host with different ASCII case inspects locally and reports Gone.
+        let same_host_diff_case = TaskArtifact {
+            host: "HUB".into(),
+            ..foreign
+        };
+        assert!(matches!(
+            inspect_one_artifact(
+                &env.ctx,
+                "",
+                &same_host_diff_case,
+                "hub",
+                &registered,
+                &mut cache,
+            ),
+            CheckOutcome::Gone(_)
+        ));
+    }
+
+    #[test]
+    fn resolve_repo_for_line_returns_none_for_unregistered_source_with_no_cwd_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let scratch = tmp.path().join("demo");
+        std::fs::create_dir_all(&scratch).unwrap();
+        git_ok(&scratch, &["init", "-b", "main"]);
+        std::fs::write(scratch.join("a.txt"), "hi\n").unwrap();
+        git_ok(&scratch, &["add", "."]);
+        git_ok(&scratch, &["commit", "-m", "init"]);
+
+        let detail = TaskDetail {
+            item: agent_bus::TaskItem {
+                id: "hub-t1".into(),
+                source: "demo".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        // Without `demo` in registered_sources (and no live same-host checkout),
+        // `resolve_repo_for_line` MUST return None -> Skipped (no cwd basename fallback).
+        let empty = BTreeMap::new();
+        assert_eq!(resolve_repo_for_line(&detail, "hub", &empty), None);
+
+        // Once registered in `registered_sources`, it resolves cleanly.
+        let registered = BTreeMap::from([("demo".to_string(), scratch.clone())]);
+        assert_eq!(
+            resolve_repo_for_line(&detail, "hub", &registered),
+            Some(scratch)
+        );
     }
 }

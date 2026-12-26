@@ -139,10 +139,16 @@ hanging, and should pass `-f <path>`).
 
 `send --now` types the message in at once even mid-turn (Claude takes it at
 its next tool boundary, agy queues it for its turn's end), to interrupt;
-that is what `send` always does for other backends. Typing refuses an agent
-at a dialog (the Enter would answer it; use `agent respond`), and `send`
-refuses an agent whose session has ended. Slash commands are always typed,
-never held.
+that is what `send` always does for other backends. While an agent is inside
+an active `agent restart` stop/relaunch transition (`stopping` or `restarting`,
+capped at 5 minutes so an orphaned phase never holds forever), incoming regular
+messages — including `--now` — are held in SQLite (`Held for <name> until its
+restart finishes`) instead of failing with `session has ended`, and delivered
+once the revived session reaches its prompt; slash commands are refused while
+restarting (`currently restarting`) rather than queued as text. Typing refuses
+an agent at a dialog (the Enter would answer it; use `agent respond`), and
+`send` refuses an agent whose session has ended. Slash commands are always
+typed, never held.
 
 Typing into Claude waits for its input box to show the message before
 pressing Enter, then checks the box emptied, pressing Enter again (3 in
@@ -485,14 +491,21 @@ mid-turn permission prompts, holding OS `ExitWatch` descriptors on blocking job
 processes so a killed runner wakes and settles immediately via `CHANGED_JOBS`,
 and waiting unbounded on scheduled/detached waits unless `--timeout` is set,
 while `--with-handoff`, `/exit`, PID reap and relaunch stay bounded),
-re-verifies idle and zero running jobs before sending `/exit`, drains exiting
-CLI PIDs via OS events (`ExitWatch`), and relaunches unconditionally with
-preserved `_launch_spec`, latest `practice_ver` / CLI version, and a re-brief
-pointing at `--handoff <file>` (saved as state key `handoff`), else the
-existing `handoff` state key, else `docs/lanes/<name>.md` when present (plus
-the compact `## Assigned work` block; `--no-brief` skips the re-brief). Already
-ended agents relaunch directly (or take over a matching CLI restarted by hand
-in the pane). Visible `agy` footer task counts are printed as an informational
+re-verifies idle, zero running jobs, and a readable empty input box (using a
+strict fail-closed screen check so `/exit` is never appended to a person's
+unsent draft or typed onto a covered/unreadable screen or capture error:
+non-`--now` refuses leaving the agent running and the draft intact, while
+`--now` force-stops via `stop_session` without typing `/exit`, including if a
+draft or dialog appears after entering `stopping`), sends `/exit`, drains
+exiting CLI PIDs via OS events (`ExitWatch`), and relaunches unconditionally
+with preserved `_launch_spec`, latest `practice_ver` / CLI version, and a
+re-brief pointing at `--handoff <file>` (saved as state key `handoff`), else
+the existing `handoff` state key, else `docs/lanes/<name>.md` when present
+(plus the compact `## Assigned work` block; `--no-brief` skips the re-brief).
+Incoming regular sends (including `--now`) hold cleanly across `stopping` /
+`restarting` and deliver once the revived session reaches idle. Already ended
+agents relaunch directly (or take over a matching CLI restarted by hand in the
+pane). Visible `agy` footer task counts are printed as an informational
 CLI note only and do not block the controller. An in-flight pre-exit wait can
 be aborted with `--cancel` or superseded with `--now` (once `/exit` or relaunch
 starts, cancellation is refused). In bulk selectors (`--stale*`, `--all`), the

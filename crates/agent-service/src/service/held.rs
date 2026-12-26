@@ -200,6 +200,74 @@ pub struct InputBlockedError {
     pub why: String,
 }
 
+/// Classification of why an agent's input box cannot safely receive typed input
+/// or `/exit`. Distinguishes unsent draft text from an unreadable/covered screen
+/// so refusal messages never claim "input line isn't empty" when the box isn't
+/// readable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputBlock {
+    /// The input box is readable and holds unsent text (a user draft or an
+    /// unsubmitted message).
+    HasText(String),
+    /// The screen could not be captured, the input box is covered/unrecognized,
+    /// or a dialog is covering the prompt.
+    Unreadable(String),
+}
+
+impl InputBlock {
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::HasText(r) | Self::Unreadable(r) => r,
+        }
+    }
+
+    pub fn into_reason(self) -> String {
+        match self {
+            Self::HasText(r) | Self::Unreadable(r) => r,
+        }
+    }
+
+    /// Formats a clear subject phrase for refusal messages:
+    /// `"its input line isn't empty (<why>)"` for `HasText`, or
+    /// `"its input box isn't readable (<why>)"` for `Unreadable`.
+    pub fn describe(&self) -> String {
+        match self {
+            Self::HasText(r) => format!("its input line isn't empty ({r})"),
+            Self::Unreadable(r) => format!("its input box isn't readable ({r})"),
+        }
+    }
+}
+
+/// Typed error returned by [`AgentService::send_exit_command`] when typing
+/// `/exit` is unsafe (unsent draft text, covered/unreadable input box, capture
+/// error, or active dialog on screen). Callers such as `RestartController --now`
+/// can downcast to this error to fall back to `stop_session` cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitBlockedError {
+    pub agent: String,
+    pub cmd: String,
+    pub block: InputBlock,
+}
+
+impl std::fmt::Display for ExitBlockedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.block {
+            InputBlock::HasText(why) => write!(
+                f,
+                "cannot send {} to agent {}: its input line isn't empty ({why}); clear or submit the draft first so {} isn't appended to it",
+                self.cmd, self.agent, self.cmd
+            ),
+            InputBlock::Unreadable(why) => write!(
+                f,
+                "cannot send {} to agent {}: its input box isn't readable ({why}); clear any dialog or pass --now to force stop without sending {}",
+                self.cmd, self.agent, self.cmd
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ExitBlockedError {}
+
 /// DeliverHeld's error when no messages are held (Go's ErrNothingHeld):
 /// check with `downcast_ref::<ErrNothingHeld>()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -815,6 +883,30 @@ impl AgentService {
         })
     }
 
+    fn classify_input_box(
+        &self,
+        agent: &Agent,
+        ir: &dyn agent_backend::InputReader,
+        screen: &str,
+    ) -> Option<InputBlock> {
+        match ir.input_text(screen) {
+            // Something covers it: a dialog or notice no status reads (agy's
+            // feedback survey, say, friction #44), or an unrecognized CLI layout.
+            None => Some(InputBlock::Unreadable(format!(
+                "it isn't on screen: something covers it, which agent logs {} --screen shows",
+                agent.name
+            ))),
+            Some(text) if self.unsubmitted_text(agent, &text) => {
+                Some(InputBlock::HasText(format!(
+                    "a message typed into it wasn't submitted: `agent keys {} --key Enter` submits it",
+                    agent.session_name
+                )))
+            }
+            Some(text) if !text.is_empty() => Some(InputBlock::HasText("it has text in it".into())),
+            Some(_) => None,
+        }
+    }
+
     /// inputBlocked returns why typing into the agent would land in a person's
     /// input, or behind a message Enter failed to submit: "" if its input line
     /// is empty, or the backend can't read it.
@@ -831,20 +923,54 @@ impl AgentService {
         let Ok(screen) = ops.capture_styled(&agent.session_name, 0) else {
             return String::new(); // send_unchecked reports a missing session
         };
-        match ir.input_text(&screen) {
-            // Something covers it: a dialog or notice no status reads (agy's
-            // feedback survey, say, friction #44), which keys typed now would
-            // answer.
-            None => format!(
-                "it isn't on screen: something covers it, which agent logs {} --screen shows",
-                agent.name
-            ),
-            Some(text) if self.unsubmitted_text(agent, &text) => format!(
-                "a message typed into it wasn't submitted: `agent keys {} --key Enter` submits it",
-                agent.session_name
-            ),
-            Some(text) if !text.is_empty() => "it has text in it".to_string(),
-            Some(_) => String::new(),
+        self.classify_input_box(agent, ir, &screen)
+            .map(InputBlock::into_reason)
+            .unwrap_or_default()
+    }
+
+    /// Strict fail-closed input-box check for `/exit` safety paths
+    /// (`send_exit_command`, `RestartController`, `cleanup`): treats provider,
+    /// terminal, or capture errors and covered/unrecognized input boxes as
+    /// `Some(InputBlock::Unreadable(...))` so `/exit` is never typed onto an
+    /// unreadable screen. Returns `None` only when the backend has no
+    /// `InputReader` or the box is positively read as empty.
+    pub(crate) fn input_blocked_strict_of(&self, agent: &Agent) -> Option<InputBlock> {
+        let p = match self.provider(agent) {
+            Ok(p) => p,
+            Err(e) => {
+                return Some(InputBlock::Unreadable(format!(
+                    "backend {:?} couldn't be loaded ({e:#})",
+                    agent.backend
+                )));
+            }
+        };
+        let ir = p.as_input_reader()?;
+        let ops = match self.ops_for(agent) {
+            Ok(ops) => ops,
+            Err(e) => {
+                return Some(InputBlock::Unreadable(format!(
+                    "its terminal couldn't be reached ({e:#})"
+                )));
+            }
+        };
+        let screen = match ops.capture_styled(&agent.session_name, 0) {
+            Ok(s) => s,
+            Err(e) => {
+                return Some(InputBlock::Unreadable(format!(
+                    "its screen couldn't be captured ({e:#})"
+                )));
+            }
+        };
+        self.classify_input_box(agent, ir, &screen)
+    }
+
+    /// Public strict fail-closed input-box check (see [`Self::input_blocked_strict_of`]).
+    pub fn input_blocked_strict(&self, name: &str) -> Option<InputBlock> {
+        match self.get_agent(name) {
+            Ok(agent) => self.input_blocked_strict_of(&agent),
+            Err(e) => Some(InputBlock::Unreadable(format!(
+                "agent record couldn't be read ({e:#})"
+            ))),
         }
     }
 

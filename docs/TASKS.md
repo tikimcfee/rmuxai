@@ -106,8 +106,11 @@ Checks, landings, and installs are **badges** on an item rather than states:
 - **`installs`**: `n/m (waiting: hosts)` (driven by `target_hosts` and
   `task_installs`).
 
-`agent task show` prints each badge; `agent task list` includes a `BADGES`
-column (`check@<rev>`, `check-stale@<rev>`, `landed@<rev>`, `installs:n/m`).
+`agent task show` prints each badge; `agent task list` defaults to
+`--kind task` (omitting friction reports unless `--kind report` or
+`--kind all` is passed; `agent friction list` continues listing reports) and
+includes a `BADGES` column (`check@<rev>`, `check-stale@<rev>`, `landed@<rev>`,
+`installs:n/m`).
 
 ### Closing Rules, Outcomes, and Links
 
@@ -372,12 +375,20 @@ on `<source>`'s default line and closes landed work automatically:
 
 ## 7. Artifacts, Watching, Views, and Shared Model
 
-- **Cleanup query (`agent task artifacts`):**
+- **Cleanup query and gone-entry pruning (`agent task artifacts`):**
   `agent task artifacts --landed --uncleaned [--host H] [--source S] [--kind K] [--json]`
   lists uncleaned `checkout`, `line`, `agent`, `job`, and `friction` artifacts
-  on `done` tasks. Nothing deletes files automatically; `--mark-cleaned ID`
-  marks one manually, and `agent cleanup NAME` marks matching `agent` artifacts
-  cleaned best-effort.
+  on `done` tasks. Nothing deletes files or git branches automatically;
+  `--mark-cleaned ID` marks one manually, `agent cleanup NAME` marks matching
+  `agent` artifacts cleaned best-effort, and
+  `agent task artifacts --prune-gone [--apply] [--json]` (dry-run by default)
+  scans landed uncleaned `checkout` paths and `line` git branches on **this
+  host** and reports (or with `--apply`, marks cleaned in the store) entries
+  that are already absent on disk or in a registered local source checkout (or
+  a live same-host checkout artifact on the same task). Foreign-host artifacts,
+  unregistered sources, and stat/git errors fail closed (`skipped`) rather than
+  marking anything cleaned; an empty local host name fails loudly. Note:
+  checkouts on unmounted volumes read as missing.
 - **Event-driven waiting (`agent task watch` & `agent wait --task`):**
   Zero-polling watch over `<bus_dir>/control.sock` (falling back to `bus.sock`
   `SubscribeKey::Put(subject_changed)` + `Alive`), subscribing before reading
@@ -414,6 +425,7 @@ Day-to-day commands for `agent task` and `agent friction`:
 # Tasks
 agent task create "Edges phase 4" --source glyph3d-rs --targets laptop --claim --json
 agent task list --state open --source glyph3d-rs
+agent task list --kind all
 agent task claim hub-t1
 agent task update hub-t1 --source glyph3d-rs --line edges --rev 60c8777e --note "ready for check"
 agent task note hub-t1 "checkpoint note"
@@ -430,6 +442,8 @@ agent task update hub-t3 --release
 agent task watch --source glyph3d-rs --state done --timeout 30m
 agent wait --task hub-t1 --for done --timeout 30m
 agent task artifacts --landed --uncleaned
+agent task artifacts --prune-gone
+agent task artifacts --prune-gone --apply
 agent task outbox
 agent task requeue 2
 

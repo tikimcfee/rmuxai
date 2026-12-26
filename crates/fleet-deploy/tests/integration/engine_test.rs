@@ -1422,11 +1422,30 @@ fn remote_and_local_sudo_install_stage_verify_backup_and_replace_atomically() {
     );
     let bad_out = run_sh_with_fake_sudo(&bad_script, v1);
     assert_ne!(bad_out.exit_code, 0);
-    assert!(bad_out.stderr.contains("sha256 mismatch"), "{bad_out:?}");
+    assert!(
+        bad_out.stderr.contains("sha256 mismatch on staged payload"),
+        "{bad_out:?}"
+    );
+    assert!(
+        !bad_out.stderr.contains(".new"),
+        "sudo mismatch message must not refer to uncreated $tmp (.new): {bad_out:?}"
+    );
     assert!(
         !sudo_log.exists(),
         "sudo must NOT be called when staged SHA-256 mismatches"
     );
+
+    // Direct transport guards: reject special mode bits (setuid/setgid/sticky) and `~` bin_dir with use_sudo.
+    let setuid_transfer = FileTransfer {
+        mode: "4755".into(),
+        ..make_transfer(PathBuf::from("/unused"), sha256_bytes(v1))
+    };
+    assert!(install_script(&setuid_transfer).is_err());
+    let tilde_transfer = FileTransfer {
+        remote_bin_dir: "~/.local/bin".into(),
+        ..make_transfer(PathBuf::from("/unused"), sha256_bytes(v1))
+    };
+    assert!(install_script(&tilde_transfer).is_err());
 
     // 2. Fresh remote install + second install creating `.prev` backup.
     let s1 = install_script(&make_transfer(PathBuf::from("/unused"), sha256_bytes(v1))).unwrap();
@@ -1451,11 +1470,32 @@ fn remote_and_local_sudo_install_stage_verify_backup_and_replace_atomically() {
     assert!(logged.contains("cp -p"), "{logged}");
     assert!(logged.contains("mv -f"), "{logged}");
 
-    // 3. Local `install_local_with_sudo`: validates SHA before sudo, backs up v2 -> .prev, writes v3.
+    // 3. Local `install_local_with_sudo`: validates SHA on a private staged copy before sudo,
+    //    rejects setuid / `~` bin_dir, backs up v2 -> .prev, writes v3, and eliminates TOCTOU.
     let _ = std::fs::remove_file(&sudo_log);
     let src_v3 = work.path().join("src-v3");
     let v3 = b"sys-tool-v3";
     std::fs::write(&src_v3, v3).unwrap();
+    assert!(
+        fleet_deploy::transport::install_local_with_sudo(
+            &FileTransfer {
+                mode: "4755".into(),
+                ..make_transfer(src_v3.clone(), sha256_bytes(v3))
+            },
+            fake_sudo.as_os_str(),
+        )
+        .is_err()
+    );
+    assert!(
+        fleet_deploy::transport::install_local_with_sudo(
+            &FileTransfer {
+                remote_bin_dir: "~/.local/bin".into(),
+                ..make_transfer(src_v3.clone(), sha256_bytes(v3))
+            },
+            fake_sudo.as_os_str(),
+        )
+        .is_err()
+    );
     let bad_local = fleet_deploy::transport::install_local_with_sudo(
         &make_transfer(src_v3.clone(), sha256_bytes(b"wrong")),
         fake_sudo.as_os_str(),
@@ -1467,12 +1507,56 @@ fn remote_and_local_sudo_install_stage_verify_backup_and_replace_atomically() {
     );
 
     fleet_deploy::transport::install_local_with_sudo(
-        &make_transfer(src_v3, sha256_bytes(v3)),
+        &make_transfer(src_v3.clone(), sha256_bytes(v3)),
         fake_sudo.as_os_str(),
     )
     .unwrap();
     assert_eq!(std::fs::read(&dst).unwrap(), v3);
     assert_eq!(std::fs::read(dst_dir.join("sys-tool.prev")).unwrap(), v2);
+    let local_logged = std::fs::read_to_string(&sudo_log).unwrap();
+    assert!(
+        !local_logged.contains(&src_v3.display().to_string()),
+        "sudo install must read the private staged copy, not local_src directly: {local_logged}"
+    );
+
+    // 3b. TOCTOU proof: mutate `local_src` during `sudo -n mkdir -p` (after SHA
+    //     verification, before `sudo -n install`). Because `install_local_with_sudo`
+    //     passes the verified private staged copy to `sudo install`, `dst` still
+    //     receives the verified v4 bytes and NOT the mutated bytes.
+    let src_v4 = work.path().join("src-v4");
+    let v4 = b"sys-tool-v4-verified";
+    std::fs::write(&src_v4, v4).unwrap();
+    let toctou_sudo = work.path().join("toctou-sudo");
+    std::fs::write(
+        &toctou_sudo,
+        format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"-n\" ]; then shift; fi\n\
+             if [ \"$1\" = \"mkdir\" ]; then\n\
+               printf 'CORRUPTED-REBUILD' > {}\n\
+             fi\n\
+             exec \"$@\"\n",
+            fleet_deploy::transport::sh_quote(&src_v4.display().to_string()),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&toctou_sudo, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fleet_deploy::transport::install_local_with_sudo(
+        &make_transfer(src_v4.clone(), sha256_bytes(v4)),
+        toctou_sudo.as_os_str(),
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read(&src_v4).unwrap(),
+        b"CORRUPTED-REBUILD",
+        "sanity check: mock mutated local_src before install"
+    );
+    assert_eq!(
+        std::fs::read(&dst).unwrap(),
+        v4,
+        "installed file must come from the verified staged copy, not mutated local_src"
+    );
+    assert_eq!(std::fs::read(dst_dir.join("sys-tool.prev")).unwrap(), v3);
 
     // 4. `use_sudo = false` script stays free of `sudo`.
     let non_sudo = install_script(&FileTransfer {

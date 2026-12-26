@@ -8084,3 +8084,105 @@ fn task_artifacts_prune_gone_dry_run_and_apply_marks_only_missing_checkouts_and_
     assert!(left_refs.contains(&wt_live.to_str().unwrap()));
     assert!(left_refs.contains(&"wt/still-here"));
 }
+
+#[test]
+fn task_artifacts_prune_gone_does_not_use_cwd_basename_fallback_for_unregistered_source() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.set("AGENT_NAME", "lead");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
+
+    // Create an unrelated scratch clone whose directory basename matches the
+    // task source (`scratchdemo`), but do NOT register it in `task config sources`.
+    let work = tempfile::tempdir().unwrap();
+    let scratch_clone = work.path().join("scratchdemo");
+    std::fs::create_dir_all(&scratch_clone).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&scratch_clone)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "tester")
+            .env("GIT_AUTHOR_EMAIL", "noreply@example.invalid")
+            .env("GIT_COMMITTER_NAME", "tester")
+            .env("GIT_COMMITTER_EMAIL", "noreply@example.invalid")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["init", "-b", "main"]);
+    std::fs::write(scratch_clone.join("f.txt"), "scratch\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "init"]);
+
+    let created: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &[
+                "task",
+                "create",
+                "Scratch cwd guard",
+                "--source",
+                "scratchdemo",
+                "--json",
+            ],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let id = created["id"].as_str().unwrap();
+    run_cli(&env, &["task", "claim", id], Some(false), None).unwrap();
+    run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            id,
+            "--add-artifact",
+            "line:wt/live-elsewhere",
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    run_cli(
+        &env,
+        &["task", "done", id, "--resolution", "landed"],
+        Some(false),
+        None,
+    )
+    .unwrap();
+
+    // Even when invoked from inside the same-named scratch clone with `--apply`,
+    // `--prune-gone` MUST report `skipped` (never false-`gone`) and leave the
+    // line artifact uncleaned.
+    let (res, _) = run_cli_with_cwd(
+        &env,
+        &scratch_clone,
+        &["task", "artifacts", "--prune-gone", "--apply", "--json"],
+    );
+    let report: serde_json::Value = serde_json::from_str(&res.unwrap()).unwrap();
+    assert_eq!(report["checked"], 1);
+    assert_eq!(
+        report["gone"], 0,
+        "must not false-gone from cwd clone: {report}"
+    );
+    assert_eq!(report["marked_cleaned"], 0);
+    assert_eq!(report["skipped"], 1);
+
+    let still: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &["task", "artifacts", "--landed", "--uncleaned", "--json"],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(still.as_array().unwrap().len(), 1);
+}

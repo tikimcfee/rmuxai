@@ -511,11 +511,11 @@ pub fn validate_config(cfg: &DeployConfig) -> Result<()> {
                                 "endpoint {ep_name:?} package {pkg_name:?} uses strategy \"push\" without a target"
                             )
                         })?;
-                    if !pkg.builds.contains_key(target) {
+                    let Some(build) = pkg.builds.get(target) else {
                         bail!(
                             "endpoint {ep_name:?} package {pkg_name:?} references unknown build target {target:?}"
                         );
-                    }
+                    };
                     let bin_dir = binding
                         .bin_dir
                         .as_deref()
@@ -529,6 +529,19 @@ pub fn validate_config(cfg: &DeployConfig) -> Result<()> {
                     validate_bin_dir(bin_dir).with_context(|| {
                         format!("endpoint {ep_name:?} package {pkg_name:?} bin_dir")
                     })?;
+                    if binding.use_sudo {
+                        validate_sudo_bin_dir(bin_dir).with_context(|| {
+                            format!("endpoint {ep_name:?} package {pkg_name:?} bin_dir")
+                        })?;
+                        for out in &build.outputs {
+                            validate_sudo_mode(&out.mode).with_context(|| {
+                                format!(
+                                    "endpoint {ep_name:?} package {pkg_name:?} target {target:?} output {:?} mode",
+                                    out.dst
+                                )
+                            })?;
+                        }
+                    }
                 }
                 Strategy::RemoteBuild | Strategy::Command => {
                     if binding.use_sudo {
@@ -814,11 +827,45 @@ fn validate_bin_dir(dir: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_octal_mode(mode: &str) -> Result<()> {
+/// Additional `bin_dir` restriction when `use_sudo = true`: must be an absolute
+/// path starting with `/` (rejecting leading `~/` or relative paths and `..`
+/// components) so root-owned installs never target a user home directory.
+pub fn validate_sudo_bin_dir(dir: &str) -> Result<()> {
+    validate_bin_dir(dir)?;
+    if dir == "~" || dir.starts_with("~/") {
+        bail!(
+            "bin_dir {dir:?} must be an absolute path when use_sudo = true (leading '~/' is disallowed)"
+        );
+    }
+    if !dir.starts_with('/') {
+        bail!("bin_dir {dir:?} must be an absolute path starting with '/' when use_sudo = true");
+    }
+    if Path::new(dir)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        bail!("bin_dir {dir:?} must not contain '..' when use_sudo = true");
+    }
+    Ok(())
+}
+
+fn validate_octal_mode(mode: &str) -> Result<u32> {
     if !(3..=4).contains(&mode.len()) || !mode.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
         bail!("invalid octal mode {mode:?} (expected e.g. \"0755\")");
     }
-    Ok(())
+    Ok(u32::from_str_radix(mode, 8)?)
+}
+
+/// Validates an octal permission mode for `use_sudo = true`, rejecting special
+/// permission bits (setuid, setgid, sticky: anything `> 0o777`).
+pub fn validate_sudo_mode(mode: &str) -> Result<u32> {
+    let bits = validate_octal_mode(mode)?;
+    if bits > 0o777 {
+        bail!(
+            "mode {mode:?} sets special permission bits (setuid/setgid/sticky), which is disallowed with use_sudo = true (must be <= 0777)"
+        );
+    }
+    Ok(bits)
 }
 
 #[cfg(test)]
@@ -1072,6 +1119,79 @@ mod tests {
             assert!(
                 format!("{err:#}").contains("use_sudo"),
                 "{strategy}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_use_sudo_rejects_special_mode_bits_and_non_absolute_bin_dir() {
+        for special_mode in ["4755", "2755", "1755", "6755"] {
+            let cfg: DeployConfig = toml::from_str(&format!(
+                r#"
+                [packages.tool]
+                [packages.tool.builds.linux]
+                cmd = "true"
+                outputs = [{{ src = "a", dst = "a", mode = "{special_mode}" }}]
+                [endpoints.box1]
+                transport = "ssh"
+                target = "linux"
+                bin_dir = "/usr/local/bin"
+                [endpoints.box1.packages.tool]
+                strategy = "push"
+                use_sudo = true
+                "#
+            ))
+            .unwrap();
+            let err = validate_config(&cfg).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("special permission bits"),
+                "mode {special_mode} must fail with use_sudo: {err:#}"
+            );
+        }
+
+        // Standard 3- and 4-digit modes <= 0777 remain valid with use_sudo.
+        for ok_mode in ["755", "0755", "0644"] {
+            let cfg: DeployConfig = toml::from_str(&format!(
+                r#"
+                [packages.tool]
+                [packages.tool.builds.linux]
+                cmd = "true"
+                outputs = [{{ src = "a", dst = "a", mode = "{ok_mode}" }}]
+                [endpoints.box1]
+                transport = "ssh"
+                target = "linux"
+                bin_dir = "/usr/local/bin"
+                [endpoints.box1.packages.tool]
+                strategy = "push"
+                use_sudo = true
+                "#
+            ))
+            .unwrap();
+            validate_config(&cfg).unwrap_or_else(|e| panic!("mode {ok_mode} failed: {e:#}"));
+        }
+
+        // `~/` and relative `bin_dir` (and `..`) must be rejected when use_sudo = true.
+        for bad_dir in ["~/.local/bin", "~", "relative/bin", "/usr/local/../bin"] {
+            let cfg: DeployConfig = toml::from_str(&format!(
+                r#"
+                [packages.tool]
+                [packages.tool.builds.linux]
+                cmd = "true"
+                outputs = [{{ src = "a", dst = "a", mode = "0755" }}]
+                [endpoints.box1]
+                transport = "ssh"
+                target = "linux"
+                bin_dir = "{bad_dir}"
+                [endpoints.box1.packages.tool]
+                strategy = "push"
+                use_sudo = true
+                "#
+            ))
+            .unwrap();
+            let err = validate_config(&cfg).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("use_sudo"),
+                "bin_dir {bad_dir:?} must fail with use_sudo: {err:#}"
             );
         }
     }

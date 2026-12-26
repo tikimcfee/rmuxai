@@ -83,17 +83,32 @@ pub const STATE_KEY_UNSUBMITTED: &str = "_unsubmitted";
 /// submitted (see type_message); its time is when.
 pub const STATE_KEY_UNCHECKED: &str = "_unchecked";
 
+/// Shared marker phrase embedded in [`UnsubmittedError`]'s Display text so
+/// callers receiving errors that crossed the bus as strings (e.g.
+/// `HubReconciler`) can detect an already-typed unsubmitted message without
+/// duplicating wording.
+pub const UNSUBMITTED_MARKER: &str = "don't send it again";
+
 /// UnsubmittedError is the error for a message typed into the agent's input
 /// box that is still there after SUBMIT_ENTERS Enters.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error(
-    "the message was typed into {agent}'s input box, but it is still there after {enters} Enters: don't send it again; agent logs {agent} --screen shows it, and `agent keys {session} --key Enter` submits it"
-)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsubmittedError {
     pub agent: String,
     pub session: String,
     pub enters: usize,
 }
+
+impl std::fmt::Display for UnsubmittedError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the message was typed into {}'s input box, but it is still there after {} Enters: {}; agent logs {} --screen shows it, and `agent keys {} --key Enter` submits it",
+            self.agent, self.enters, UNSUBMITTED_MARKER, self.agent, self.session
+        )
+    }
+}
+
+impl std::error::Error for UnsubmittedError {}
 
 /// DialogTookError is the error for a message typed into an agent whose
 /// input box never showed it because a dialog came up and took the keys:

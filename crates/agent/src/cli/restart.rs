@@ -44,10 +44,14 @@ For each target agent, the target host's bus controller (`RestartController`):
      Visible agy footer task counts are shown as an informational note only.
   4. With --with-handoff, asks the agent to update its handoff doc and waits
      for that turn to finish.
-  5. Re-verifies idle and zero running jobs, sends `/exit`, waits event-driven
-     for ended, drains exiting CLI PIDs via OS events, and revives the agent
+  5. Re-verifies idle, zero running jobs, and a readable empty input box
+     (refusing if a person's unsent draft is in the input line or the box isn't
+     readable so `/exit` is never appended to a draft; `--now` force-stops
+     directly without typing `/exit`), sends `/exit`, waits event-driven for
+     ended, drains exiting CLI PIDs via OS events, and revives the agent
      unconditionally on its own conversation with its persisted `_launch_spec`,
-     fresh rules/CLI, and re-brief from its handoff doc.
+     fresh rules/CLI, and re-brief from its handoff doc. Incoming regular sends
+     hold cleanly during `stopping`/`restarting` and deliver after revive.
 
 Self-restart (`--self`), bulk scheduling, and cancellation:
   An agent (including a lead) can restart itself cleanly with `agent restart

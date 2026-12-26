@@ -55,7 +55,11 @@ inspects a message's delivery receipt.
 --now types the message in even while the agent is busy (sweeping any held
 messages ahead of it when the input line is empty; Claude takes it at its
 next tool boundary, agy at its next step), as send always does for other
-backends. Typing is refused while the agent is at a dialog (a
+backends. While an agent is inside an active `agent restart` stop/relaunch
+transition (`stopping` or `restarting`), incoming messages — including `--now` —
+are held until its restart finishes instead of failing with `session has ended`,
+and slash commands are refused until it is back. Typing is refused while the
+agent is at a dialog (a
 permission, question, or workspace trust prompt), where the Enter would
 answer the dialog instead; answer permission prompts and questions with
 agent respond. Send is also refused once the agent's session has

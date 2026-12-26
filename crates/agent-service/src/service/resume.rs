@@ -323,16 +323,18 @@ impl AgentService {
     }
 
     /// clearRunState deletes the reserved state keys that describe the agent's
-    /// ended run, except KEPT_ON_RESUME (and an active `_restart_state`
-    /// transition phase so concurrent sends keep holding through `resume()`).
+    /// ended run, except KEPT_ON_RESUME (and an active, unexpired
+    /// `_restart_state` transition phase so concurrent sends keep holding
+    /// through `resume()`).
     pub(crate) fn clear_run_state(&self, name: &str) -> Result<()> {
+        let keep_restart_state = self.is_restarting(name);
         let entries = self.storage.list_state(name).context("reading its state")?;
         let del: Vec<String> = entries
             .into_iter()
             .filter(|e| {
                 e.key.starts_with('_')
                     && !KEPT_ON_RESUME.contains(&e.key.as_str())
-                    && !(e.key == STATE_KEY_RESTART_STATE && is_restart_transition_phase(&e.value))
+                    && !(e.key == STATE_KEY_RESTART_STATE && keep_restart_state)
             })
             .map(|e| e.key)
             .collect();

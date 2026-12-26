@@ -318,7 +318,7 @@ pub(crate) fn deliver_and_sync_with(
                     let already_typed = e
                         .downcast_ref::<agent_service::UnsubmittedError>()
                         .is_some()
-                        || format!("{e:#}").contains("don't send it again");
+                        || format!("{e:#}").contains(agent_service::UNSUBMITTED_MARKER);
                     if already_typed {
                         sent_keys.push(finding.key.clone());
                     }
@@ -534,6 +534,43 @@ mod tests {
         assert_eq!(unsub.errors.len(), 2);
         assert_eq!(
             *unsub_sent.lock().unwrap(),
+            vec!["budget:hub-t1:1:7200", "stale:hub-t2:200"]
+        );
+
+        // String-error fallback path: when `UnsubmittedError` crosses the bus
+        // as a plain string error (no typed downcast), `UNSUBMITTED_MARKER`
+        // still records the dedupe key so the reconciler never duplicates alerts.
+        let rendered = agent_service::UnsubmittedError {
+            agent: "lead".into(),
+            session: "agent-lead".into(),
+            enters: 3,
+        }
+        .to_string();
+        assert!(rendered.contains(agent_service::UNSUBMITTED_MARKER));
+        let str_sent = Arc::new(Mutex::new(Vec::new()));
+        let ss_str = Arc::clone(&str_sent);
+        let str_res = deliver_and_sync_with(
+            "hub",
+            &plan,
+            false,
+            |_target, _f| {
+                let err = anyhow::anyhow!("remote rpc send failed: {rendered}");
+                assert!(
+                    err.downcast_ref::<agent_service::UnsubmittedError>()
+                        .is_none()
+                );
+                Err(err)
+            },
+            |_act, sent| {
+                *ss_str.lock().unwrap() = sent.to_vec();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(str_res.delivered.is_empty());
+        assert_eq!(str_res.errors.len(), 2);
+        assert_eq!(
+            *str_sent.lock().unwrap(),
             vec!["budget:hub-t1:1:7200", "stale:hub-t2:200"]
         );
     }

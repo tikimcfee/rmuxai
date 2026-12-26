@@ -50,7 +50,9 @@ pub struct LinkedWorktreeState {
 pub struct RepoGroundState {
     pub name: String,
     pub path: String,
-    /// True when the repository has no `origin` remote configured (genuinely local-only).
+    /// True when the repository has no `origin` remote configured (checks
+    /// specifically for `origin`, so a repo with only another remote such as
+    /// `upstream` also reads as `local_only`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

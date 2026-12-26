@@ -50,7 +50,8 @@ use agent_fleet::{handoff, run as fleet_run};
 use agent_practice::materialize::{ApplyOptions, apply, is_harness_applied_at};
 use agent_practice::snapshot::load_active;
 use agent_service::{
-    AGENT_STATUS_ENDED, AGENT_STATUS_IDLE, AGENT_STATUS_WAITING, SendOptions, one_line,
+    AGENT_STATUS_ENDED, AGENT_STATUS_IDLE, AGENT_STATUS_WAITING, ExitBlockedError, InputBlock,
+    SendOptions, one_line,
 };
 use agent_store::{Agent, StateEntry, Store, Time};
 use anyhow::Context as _;
@@ -1019,14 +1020,22 @@ impl RestartController {
             }
 
             // Never append `/exit` onto a person's unsent draft or type it into
-            // a covered input box / dialog (t479). Check BEFORE crossing the
-            // point of no return so a refused restart leaves the agent running
-            // and the draft intact.
-            let input_blocked = svc.input_blocked(name);
-            if !req.now && !input_blocked.is_empty() {
-                anyhow::bail!(
-                    "cannot restart {name}: its input line isn't empty ({input_blocked}); clear or submit the draft first, or pass --now to force stop without sending /exit"
-                );
+            // a covered/unreadable input box or dialog (t479). Check BEFORE
+            // crossing the point of no return so a refused restart leaves the
+            // agent running and the draft intact.
+            let input_block = svc.input_blocked_strict(name);
+            if !req.now
+                && let Some(block) = &input_block
+            {
+                let hint = match block {
+                    InputBlock::HasText(_) => {
+                        "clear or submit the draft first, or pass --now to force stop without sending /exit"
+                    }
+                    InputBlock::Unreadable(_) => {
+                        "clear any dialog or check `agent logs --screen`, or pass --now to force stop without sending /exit"
+                    }
+                };
+                anyhow::bail!("cannot restart {name}: {}; {hint}", block.describe());
             }
 
             // Point of no return: commit to stopping before issuing `/exit` or
@@ -1040,44 +1049,60 @@ impl RestartController {
             self.set_phase(svc, name, "stopping");
             let watches = open_pid_watches(&svc.pane_cli_pids(name));
 
-            if req.now && (current.status != AGENT_STATUS_IDLE || !input_blocked.is_empty()) {
+            if req.now && (current.status != AGENT_STATUS_IDLE || input_block.is_some()) {
                 svc.stop_session(name)?;
                 mark_session_stopped_if_gone(qctx, &self.nc, &self.host, name);
             } else {
-                svc.send_exit_command(name)?;
-                // Once `/exit` has been sent, wait on an independent context
-                // off `Context::background()` (bounded by `EXIT_WAIT_TIMEOUT`,
-                // matching step 4's H1 never-strand contract) so a concurrent
-                // bus stop or turn-wait deadline never strands an agent we
-                // already asked to exit.
-                let exit_bound = explicit_timeout.map_or(EXIT_WAIT_TIMEOUT, |t| {
-                    EXIT_WAIT_TIMEOUT.min(t.max(Duration::from_secs(1)))
-                });
-                let (exit_ctx, exit_cancel) =
-                    Context::with_timeout(&Context::background(), exit_bound);
-                let _exit_cancel = CancelOnDrop(exit_cancel);
-                match wait_for_ended(sub, &exit_ctx, name) {
-                    Ok(()) => {}
-                    Err(e) => {
-                        // Check live status in case `ended` raced the timeout.
-                        let ended_now = svc
-                            .status_info(name)
-                            .is_ok_and(|i| i.status == AGENT_STATUS_ENDED);
-                        if !ended_now {
-                            if req.now {
-                                (self.log)(&format!(
-                                    "restart {name} (gen {generation}): graceful exit timed out ({e:#}); stopping session (--now)"
-                                ));
-                                svc.stop_session(name)?;
-                                mark_session_stopped_if_gone(qctx, &self.nc, &self.host, name);
-                            } else {
-                                return Err(e.context(format!(
-                                    "agent {name} did not exit cleanly after /exit within {}s (pass --now to force stop)",
-                                    exit_bound.as_secs()
-                                )));
+                match svc.send_exit_command(name) {
+                    Ok(_) => {
+                        // Once `/exit` has been sent, wait on an independent context
+                        // off `Context::background()` (bounded by `EXIT_WAIT_TIMEOUT`,
+                        // matching step 4's H1 never-strand contract) so a concurrent
+                        // bus stop or turn-wait deadline never strands an agent we
+                        // already asked to exit.
+                        let exit_bound = explicit_timeout.map_or(EXIT_WAIT_TIMEOUT, |t| {
+                            EXIT_WAIT_TIMEOUT.min(t.max(Duration::from_secs(1)))
+                        });
+                        let (exit_ctx, exit_cancel) =
+                            Context::with_timeout(&Context::background(), exit_bound);
+                        let _exit_cancel = CancelOnDrop(exit_cancel);
+                        match wait_for_ended(sub, &exit_ctx, name) {
+                            Ok(()) => {}
+                            Err(e) => {
+                                // Check live status in case `ended` raced the timeout.
+                                let ended_now = svc
+                                    .status_info(name)
+                                    .is_ok_and(|i| i.status == AGENT_STATUS_ENDED);
+                                if !ended_now {
+                                    if req.now {
+                                        (self.log)(&format!(
+                                            "restart {name} (gen {generation}): graceful exit timed out ({e:#}); stopping session (--now)"
+                                        ));
+                                        svc.stop_session(name)?;
+                                        mark_session_stopped_if_gone(
+                                            qctx, &self.nc, &self.host, name,
+                                        );
+                                    } else {
+                                        return Err(e.context(format!(
+                                            "agent {name} did not exit cleanly after /exit within {}s (pass --now to force stop)",
+                                            exit_bound.as_secs()
+                                        )));
+                                    }
+                                }
                             }
                         }
                     }
+                    Err(e) if req.now && e.downcast_ref::<ExitBlockedError>().is_some() => {
+                        // A draft, covered box, or dialog appeared between the pre-check
+                        // and `send_exit_command` after entering `stopping`: honor `--now`
+                        // by falling through cleanly to `stop_session` without typing `/exit`.
+                        (self.log)(&format!(
+                            "restart {name} (gen {generation}): /exit blocked ({e:#}); stopping session (--now)"
+                        ));
+                        svc.stop_session(name)?;
+                        mark_session_stopped_if_gone(qctx, &self.nc, &self.host, name);
+                    }
+                    Err(e) => return Err(e),
                 }
             }
             if !watches.is_empty()

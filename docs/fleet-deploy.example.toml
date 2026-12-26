@@ -146,6 +146,13 @@ enabled = false
 
 [endpoints.tablet.packages.rmuxai]
 strategy = "push"
+# Optional: set `use_sudo = true` on a `push` binding to install into a
+# root-owned absolute `bin_dir` (e.g. `/usr/local/bin`) via non-interactive
+# `sudo -n`. Requires an absolute `bin_dir` (no leading `~/`) and modes <= 0777
+# (no setuid/setgid/sticky bits). Stages and SHA-256-verifies bytes in a
+# private temp dir before invoking `sudo -n install`, `.prev` backup, and
+# atomic `sudo -n mv -f`.
+# use_sudo = true
 
 [endpoints.tablet.packages.rmuxai.post_install]
 health_cmd = "~/.local/bin/agent version"
