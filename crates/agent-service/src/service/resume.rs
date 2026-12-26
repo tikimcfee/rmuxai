@@ -80,6 +80,21 @@ pub struct ResumeOptions {
     pub trust_workspace: bool,
 }
 
+/// Restart phases during which `RestartController` is actively stopping and
+/// relaunching the agent's CLI (the transient window where incoming sends
+/// should hold instead of failing with `session has ended`).
+pub const RESTART_TRANSITION_PHASES: &[&str] = &["stopping", "restarting"];
+
+/// Upper bound on how long a `_restart_state` transition phase is treated as
+/// active without being refreshed, so an orphaned phase from a crashed bus
+/// never holds sends forever.
+const RESTART_HOLD_MAX_AGE: jiff::SignedDuration = jiff::SignedDuration::from_mins(5);
+
+/// Reports whether `phase` is an active stop/relaunch transition phase.
+pub(crate) fn is_restart_transition_phase(phase: &str) -> bool {
+    RESTART_TRANSITION_PHASES.contains(&phase)
+}
+
 /// keptOnResume are the reserved state keys a resume keeps: the last turn's
 /// reply, the transcript of the session it continues, and the model and
 /// effort it was spawned on. The rest describe
@@ -268,6 +283,21 @@ impl AgentService {
         self.state_value(name, STATE_KEY_RESTART_STATE)
     }
 
+    /// Reports whether `name` is currently inside an active `stopping` or
+    /// `restarting` transition recorded recently (within [`RESTART_HOLD_MAX_AGE`]).
+    pub fn is_restarting(&self, name: &str) -> bool {
+        let Ok(Some(entry)) = self.storage.get_state(name, STATE_KEY_RESTART_STATE) else {
+            return false;
+        };
+        if !is_restart_transition_phase(&entry.value) {
+            return false;
+        }
+        let age = agent_store::Time::now()
+            .timestamp()
+            .duration_since(entry.updated_at.timestamp());
+        age <= RESTART_HOLD_MAX_AGE
+    }
+
     /// Updates `name`'s restart phase state key.
     pub fn set_restart_state(&self, name: &str, state: &str) -> Result<()> {
         self.set_state(name, STATE_KEY_RESTART_STATE, state)
@@ -293,12 +323,17 @@ impl AgentService {
     }
 
     /// clearRunState deletes the reserved state keys that describe the agent's
-    /// ended run, except KEPT_ON_RESUME.
+    /// ended run, except KEPT_ON_RESUME (and an active `_restart_state`
+    /// transition phase so concurrent sends keep holding through `resume()`).
     pub(crate) fn clear_run_state(&self, name: &str) -> Result<()> {
         let entries = self.storage.list_state(name).context("reading its state")?;
         let del: Vec<String> = entries
             .into_iter()
-            .filter(|e| e.key.starts_with('_') && !KEPT_ON_RESUME.contains(&e.key.as_str()))
+            .filter(|e| {
+                e.key.starts_with('_')
+                    && !KEPT_ON_RESUME.contains(&e.key.as_str())
+                    && !(e.key == STATE_KEY_RESTART_STATE && is_restart_transition_phase(&e.value))
+            })
             .map(|e| e.key)
             .collect();
         if del.is_empty() {

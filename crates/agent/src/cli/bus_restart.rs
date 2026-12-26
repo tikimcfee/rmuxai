@@ -1018,6 +1018,17 @@ impl RestartController {
                 continue;
             }
 
+            // Never append `/exit` onto a person's unsent draft or type it into
+            // a covered input box / dialog (t479). Check BEFORE crossing the
+            // point of no return so a refused restart leaves the agent running
+            // and the draft intact.
+            let input_blocked = svc.input_blocked(name);
+            if !req.now && !input_blocked.is_empty() {
+                anyhow::bail!(
+                    "cannot restart {name}: its input line isn't empty ({input_blocked}); clear or submit the draft first, or pass --now to force stop without sending /exit"
+                );
+            }
+
             // Point of no return: commit to stopping before issuing `/exit` or
             // `stop_session` so a concurrent `--cancel` / `--now` never races
             // with shutdown/relaunch (M2).
@@ -1029,7 +1040,7 @@ impl RestartController {
             self.set_phase(svc, name, "stopping");
             let watches = open_pid_watches(&svc.pane_cli_pids(name));
 
-            if req.now && current.status != AGENT_STATUS_IDLE {
+            if req.now && (current.status != AGENT_STATUS_IDLE || !input_blocked.is_empty()) {
                 svc.stop_session(name)?;
                 mark_session_stopped_if_gone(qctx, &self.nc, &self.host, name);
             } else {

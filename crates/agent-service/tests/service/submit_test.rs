@@ -500,3 +500,554 @@ fn test_send_checks_canceled_context_before_typing() {
         "canceled send must not type anything: enters={enters}, submitted={submitted:?}, box={boxed:?}, unread={unread:?}"
     );
 }
+
+/// Deterministic, zero-sleep fake `agy` terminal that models:
+/// - `paste_stall_captures`: how many `capture_styled` calls pass before a paste
+///   renders into the `> ` input box (simulating a busy TUI event loop);
+/// - `enters_as_newline`: how many `Enter` presses turn into a trailing blank
+///   line inside the `> ` input box instead of submitting (reproducing t655);
+/// - `deaf_enter`: every `Enter` is ignored so text stays stranded;
+/// - `custom_screen`: optional raw screen override (e.g. draft text or dialog).
+struct AgyFakeTerminal {
+    mu: std::sync::Mutex<AgyFakeState>,
+}
+
+#[derive(Default)]
+struct AgyFakeState {
+    pending_paste: Option<String>,
+    paste_stall_captures: usize,
+    boxed: String,
+    trailing_newlines: usize,
+    enters_as_newline: usize,
+    deaf_enter: bool,
+    enters: usize,
+    submitted: Vec<String>,
+    sent_keys: Vec<String>,
+    custom_screen: Option<String>,
+}
+
+impl AgyFakeTerminal {
+    fn new(configure: impl FnOnce(&mut AgyFakeState)) -> std::sync::Arc<Self> {
+        let mut st = AgyFakeState::default();
+        configure(&mut st);
+        std::sync::Arc::new(Self {
+            mu: std::sync::Mutex::new(st),
+        })
+    }
+
+    fn render_screen(st: &AgyFakeState) -> String {
+        if let Some(ref s) = st.custom_screen {
+            return s.clone();
+        }
+        let rule = "─".repeat(80);
+        let mut out = String::new();
+        out.push_str("● Ran previous command\n\n");
+        out.push_str(&rule);
+        out.push('\n');
+        out.push_str("> ");
+        out.push_str(&st.boxed);
+        out.push('\n');
+        for _ in 0..st.trailing_newlines {
+            out.push('\n');
+        }
+        out.push_str(&rule);
+        out.push('\n');
+        // Include a single panel below the box (like agy's Swarm/tasks panel in t655).
+        out.push_str("  ● Swarm(workshop)  258 posts · alt+s board\n");
+        out.push_str(&rule);
+        out.push('\n');
+        out.push_str(
+            "? for shortcuts                                         auto · Gemini Neon · xhigh\n",
+        );
+        out
+    }
+}
+
+impl agent_termd::Ops for AgyFakeTerminal {
+    fn namespace(&self) -> &str {
+        "agents"
+    }
+    fn create_session(
+        &self,
+        _: &str,
+        _: &std::collections::HashMap<String, String>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn create_session_in(
+        &self,
+        _: &str,
+        _: &str,
+        _: &std::collections::HashMap<String, String>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn kill_session(&self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn respawn_pane(&self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn session_exists(&self, _: &str) -> anyhow::Result<bool> {
+        Ok(true)
+    }
+    fn list_sessions(&self) -> anyhow::Result<Vec<agent_termd::Session>> {
+        Ok(Vec::new())
+    }
+    fn send_keys(&self, _: &str, text: &str) -> anyhow::Result<()> {
+        self.mu.lock().unwrap().sent_keys.push(text.to_string());
+        Ok(())
+    }
+    fn paste_text(&self, _: &str, text: &str) -> anyhow::Result<()> {
+        let mut st = self.mu.lock().unwrap();
+        if st.paste_stall_captures > 0 {
+            st.pending_paste = Some(text.to_string());
+        } else {
+            st.boxed.push_str(text);
+        }
+        Ok(())
+    }
+    fn send_special_key(&self, _: &str, key: &str) -> anyhow::Result<()> {
+        if key != "Enter" {
+            return Ok(());
+        }
+        let mut st = self.mu.lock().unwrap();
+        st.enters += 1;
+        if let Some(p) = st.pending_paste.take() {
+            st.boxed.push_str(&p);
+        }
+        if st.deaf_enter {
+            st.trailing_newlines += 1;
+            return Ok(());
+        }
+        if st.enters_as_newline > 0 {
+            st.enters_as_newline -= 1;
+            st.trailing_newlines += 1;
+            return Ok(());
+        }
+        if !st.boxed.is_empty() {
+            let msg = std::mem::take(&mut st.boxed);
+            st.trailing_newlines = 0;
+            st.submitted.push(msg);
+        }
+        Ok(())
+    }
+    fn capture(&self, _: &str, _: i32) -> anyhow::Result<String> {
+        let st = self.mu.lock().unwrap();
+        Ok(Self::render_screen(&st))
+    }
+    fn capture_styled(&self, _: &str, _: i32) -> anyhow::Result<String> {
+        let mut st = self.mu.lock().unwrap();
+        if st.pending_paste.is_some() {
+            if st.paste_stall_captures > 0 {
+                st.paste_stall_captures -= 1;
+            }
+            if st.paste_stall_captures == 0
+                && let Some(p) = st.pending_paste.take()
+            {
+                st.boxed.push_str(&p);
+            }
+        }
+        Ok(Self::render_screen(&st))
+    }
+    fn pane_pids(&self) -> anyhow::Result<std::collections::HashMap<i32, String>> {
+        Ok(std::collections::HashMap::new())
+    }
+}
+
+fn setup_agy_terminal(
+    term: &std::sync::Arc<AgyFakeTerminal>,
+    submit_wait: Duration,
+) -> (
+    tempfile::TempDir,
+    std::sync::Arc<agent_store::Store>,
+    AgentService,
+) {
+    init();
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = dir.path().join("test.db");
+    let store = std::sync::Arc::new(agent_store::Store::open(db.to_str().unwrap()).unwrap());
+    let cfg = agent_base::config::Config {
+        backend: "agy".into(),
+        database_path: db.display().to_string(),
+        log_dir: dir.path().join("logs").display().to_string(),
+        state_dir: dir.path().join("state").display().to_string(),
+        session_prefix: "test-".into(),
+        submit_wait,
+        ..Default::default()
+    };
+    let backends = std::sync::Arc::new(agent_backend::new_registry());
+    store
+        .create_agent(&agent_store::Agent {
+            name: "lead".into(),
+            session_name: "test-lead".into(),
+            backend: "agy".into(),
+            created_at: Time::now(),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut svc = AgentService::new(
+        cfg,
+        std::sync::Arc::clone(&store),
+        term.clone(),
+        backends,
+        "",
+    );
+    svc.set_deliverer_starter(|_| Ok(()));
+    svc.set_submit_timing(Duration::ZERO, Duration::ZERO, Some(6));
+    svc.report(
+        "lead",
+        StatusReport {
+            status: AGENT_STATUS_IDLE,
+            event: "Stop".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    turn_started(&store, "lead");
+    (dir, store, svc)
+}
+
+// t655: `AgyBackend` implements `SubmitChecker`, so a pasted reconciler alert
+// whose first Enter becomes a newline inside agy's `> ` input box is retried
+// until submitted instead of being stranded and wedging all future held sends.
+#[test]
+fn test_agy_submit_checker_waits_for_paste_and_retries_enter_zero_sleep() {
+    let term = AgyFakeTerminal::new(|s| {
+        s.paste_stall_captures = 2;
+        s.enters_as_newline = 1;
+    });
+    let (_dir, store, svc) = setup_agy_terminal(&term, Duration::from_secs(3));
+    store
+        .set_state(&agent_store::StateEntry {
+            agent_name: "lead".into(),
+            key: STATE_KEY_SPAWN_ID.into(),
+            value: "s1".into(),
+            updated_at: Time::now(),
+        })
+        .unwrap();
+
+    let alert = "[from reconciler@hub] stale task: t653 has no new evidence for 35m";
+    let res = svc
+        .send(&bg(), "lead", alert, SendOptions::default())
+        .unwrap();
+    assert_eq!(res.typed, 1);
+    assert!(res.unchecked.is_empty(), "unchecked: {:?}", res.unchecked);
+    {
+        let st = term.mu.lock().unwrap();
+        assert_eq!(st.enters, 2, "expected retry Enter after newline Enter");
+        assert_eq!(st.submitted, vec![alert]);
+        assert!(st.boxed.is_empty(), "box must be empty after submit");
+    }
+    assert!(svc.unsubmitted("lead").is_none());
+    assert_eq!(svc.input_blocked("lead"), "");
+
+    // Next send succeeds cleanly instead of being wedged behind leftover text.
+    let res2 = svc
+        .send(
+            &bg(),
+            "lead",
+            "[from review@hub] done",
+            SendOptions::default(),
+        )
+        .unwrap();
+    assert!(!res2.held);
+    assert_eq!(res2.typed, 1);
+}
+
+// t655: when all 3 Enters fail to submit in agy, send fails loudly with
+// UnsubmittedError, records `_unsubmitted` so status/next send name the fix,
+// and unblocks cleanly once the box empties.
+#[test]
+fn test_agy_submit_checker_records_unsubmitted_when_enters_fail_zero_sleep() {
+    let term = AgyFakeTerminal::new(|s| s.deaf_enter = true);
+    let (_dir, _store, svc) = setup_agy_terminal(&term, Duration::from_secs(3));
+    let err = svc
+        .send(
+            &bg(),
+            "lead",
+            "[from reconciler@hub] stale task: t653",
+            SendOptions::default(),
+        )
+        .unwrap_err();
+    assert!(
+        err.downcast_ref::<UnsubmittedError>().is_some(),
+        "expected UnsubmittedError, got: {err:#}"
+    );
+    assert_eq!(term.mu.lock().unwrap().enters, 3);
+    assert!(svc.unsubmitted("lead").is_some());
+    assert!(
+        svc.input_blocked("lead").contains("wasn't submitted"),
+        "got: {:?}",
+        svc.input_blocked("lead")
+    );
+
+    // Clearing the box unblocks future sends immediately.
+    term.mu.lock().unwrap().deaf_enter = false;
+    agent_termd::Ops::send_special_key(term.as_ref(), "test-lead", "Enter").unwrap();
+    assert!(svc.unsubmitted("lead").is_none());
+    assert_eq!(svc.input_blocked("lead"), "");
+}
+
+// t479: `send_exit_command` must refuse when the input box holds draft text or
+// is covered by something else, never appending `/exit` to a user's draft.
+#[test]
+fn test_send_exit_command_refuses_non_empty_or_covered_input_box() {
+    let term = AgyFakeTerminal::new(|s| {
+        s.boxed = "Good deal - you're in now. ".into();
+    });
+    let (_dir, _store, svc) = setup_agy_terminal(&term, Duration::from_secs(3));
+
+    let err = svc.send_exit_command("lead").unwrap_err();
+    assert!(
+        err.to_string().contains("input line isn't empty")
+            && err.to_string().contains("it has text in it"),
+        "unexpected error: {err:#}"
+    );
+    assert!(
+        term.mu.lock().unwrap().sent_keys.is_empty(),
+        "must not type /exit onto draft text"
+    );
+
+    // Covered box (no `> ` prompt visible) also refuses with zero keys typed.
+    term.mu.lock().unwrap().custom_screen = Some("How is agy doing?\n1. Good  2. Bad\n".into());
+    let err_cov = svc.send_exit_command("lead").unwrap_err();
+    assert!(
+        err_cov.to_string().contains("something covers it"),
+        "unexpected covered error: {err_cov:#}"
+    );
+    assert!(term.mu.lock().unwrap().sent_keys.is_empty());
+
+    // Once the draft is cleared, `/exit` is sent cleanly.
+    {
+        let mut st = term.mu.lock().unwrap();
+        st.custom_screen = None;
+        st.boxed.clear();
+    }
+    assert_eq!(svc.send_exit_command("lead").unwrap(), "/exit");
+    assert_eq!(term.mu.lock().unwrap().sent_keys, vec!["/exit"]);
+}
+
+// t468: incoming sends during an active `stopping` / `restarting` transition
+// hold cleanly in SQLite instead of failing with `session has ended`, survive
+// `clear_run_state` without dropping `_restart_state`, and fail normally again
+// once the restart ends in failure or goes stale.
+#[test]
+fn test_send_holds_during_active_restart_and_refuses_after_failed_or_stale_restart() {
+    let term = AgyFakeTerminal::new(|_| {});
+    let (_dir, store, svc) = setup_agy_terminal(&term, Duration::ZERO);
+
+    // Mark agent ended (as when old CLI just exited during `restart --detach`),
+    // with NO `_spawn_id` so `holds_messages` is false (reproducing the exact
+    // `check_can_send()` path at agent_service.rs:1511 in t468).
+    assert!(!svc.holds_messages_named("lead"));
+    svc.report(
+        "lead",
+        StatusReport {
+            status: AGENT_STATUS_ENDED,
+            event: "SessionEnd".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    svc.set_restart_state("lead", "stopping").unwrap();
+    assert!(svc.is_restarting("lead"));
+
+    // Regular send holds instead of failing with `session has ended`.
+    let res = svc
+        .send(
+            &bg(),
+            "lead",
+            "[from peer@hub] don't drop me",
+            SendOptions {
+                from: "peer@hub".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(res.held, "expected send to hold during stopping: {res:?}");
+    assert_eq!(res.held_until, HELD_UNTIL_RESTART);
+    assert_eq!(res.held_count, 1);
+    assert_eq!(svc.held_count("lead"), 1);
+
+    // Receipt stays pending while restarting (not transiently marked failed).
+    let receipt = svc.message_receipt("lead", res.message_id).unwrap();
+    assert_eq!(receipt.status, "pending");
+
+    // Slash commands are refused loudly during restart (never queued as text).
+    let slash_err = svc
+        .send(&bg(), "lead", "/compact", SendOptions::default())
+        .unwrap_err();
+    assert!(
+        slash_err.to_string().contains("currently restarting"),
+        "unexpected slash error: {slash_err:#}"
+    );
+
+    // Single-shot `deliver_held` does NOT error on `ended` while restarting.
+    let (typed, del_res) = svc.deliver_held(&bg(), "lead", &DeliverOptions::default());
+    assert_eq!(typed, 0);
+    assert!(
+        del_res.is_ok(),
+        "deliver_held failed mid-restart: {del_res:?}"
+    );
+
+    // Transition to `restarting`: resume keeps active `_restart_state` intact
+    // and delivers held messages once back at idle after restart finishes.
+    svc.set_restart_state("lead", "restarting").unwrap();
+    svc.resume(
+        &bg(),
+        ResumeOptions {
+            name: "lead".into(),
+            session_id: "conv-1".into(),
+            cwd: _dir.path().to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        svc.restart_state("lead"),
+        "restarting",
+        "active _restart_state must survive resume's clear_run_state"
+    );
+
+    // Once restart completes and agent is idle, held message delivers cleanly.
+    svc.set_restart_state("lead", "restarted").unwrap();
+    svc.report(
+        "lead",
+        StatusReport {
+            status: AGENT_STATUS_IDLE,
+            event: "Stop".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (typed, del_res) = svc.deliver_held(&bg(), "lead", &DeliverOptions::default());
+    del_res.unwrap();
+    assert_eq!(typed, 1);
+    assert_eq!(svc.held_count("lead"), 0);
+    assert!(
+        term.mu
+            .lock()
+            .unwrap()
+            .submitted
+            .iter()
+            .any(|s| s.contains("don't drop me"))
+    );
+
+    // After a failed restart or a stale (>5m) orphaned `stopping` phase, sends
+    // fail normally with `session has ended` (never hold forever).
+    svc.report(
+        "lead",
+        StatusReport {
+            status: AGENT_STATUS_ENDED,
+            event: "SessionEnd".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    svc.set_restart_state("lead", "failed").unwrap();
+    assert!(!svc.is_restarting("lead"));
+    let err_failed = svc
+        .send(
+            &bg(),
+            "lead",
+            "[from peer@hub] after failure",
+            SendOptions::default(),
+        )
+        .unwrap_err();
+    assert!(
+        err_failed.to_string().contains("session has ended"),
+        "expected session-has-ended after failed restart: {err_failed:#}"
+    );
+
+    // Orphaned `stopping` timestamped 10 minutes ago is treated as expired.
+    store
+        .set_state(&agent_store::StateEntry {
+            agent_name: "lead".into(),
+            key: STATE_KEY_RESTART_STATE.into(),
+            value: "stopping".into(),
+            updated_at: Time::now() - jiff::SignedDuration::from_mins(10),
+        })
+        .unwrap();
+    assert!(!svc.is_restarting("lead"));
+    let err_stale = svc
+        .send(
+            &bg(),
+            "lead",
+            "[from peer@hub] stale phase",
+            SendOptions::default(),
+        )
+        .unwrap_err();
+    assert!(
+        err_stale.to_string().contains("session has ended"),
+        "expected session-has-ended on stale restarting phase: {err_stale:#}"
+    );
+}
+
+// t487 (service level): Claude companion art on the right of `❯` must NOT trip
+// `input_blocked`, while a genuine user draft alongside companion art MUST.
+#[test]
+fn test_claude_companion_art_does_not_block_send_but_real_draft_does() {
+    let companion_empty = [
+        format!(
+            "\x1b[38;5;244m{} worker ─\x1b[0m  ( ✦.✦ )(_ )",
+            "─".repeat(51)
+        ),
+        format!("\x1b[39m❯\u{a0}{}   `(\")´  ) )", " ".repeat(58)),
+        format!("\x1b[38;5;244m{}\x1b[0m   (_)(_)__/", "─".repeat(60)),
+        "  ⏵⏵ auto mode on (shift+tab to cycle)                         Tape".to_string(),
+    ]
+    .join("\n")
+        + "\n";
+    let companion_draft = [
+        format!(
+            "\x1b[38;5;244m{} worker ─\x1b[0m  ( ✦.✦ )(_ )",
+            "─".repeat(51)
+        ),
+        format!(
+            "\x1b[39m❯\u{a0}don't clobber me{}   `(\")´  ) )",
+            " ".repeat(42)
+        ),
+        format!("\x1b[38;5;244m{}\x1b[0m   (_)(_)__/", "─".repeat(60)),
+        "  ⏵⏵ auto mode on (shift+tab to cycle)                         Tape".to_string(),
+    ]
+    .join("\n")
+        + "\n";
+
+    let term = AgyFakeTerminal::new(|s| s.custom_screen = Some(companion_empty.clone()));
+    init();
+    let dir = tempfile::TempDir::new().unwrap();
+    let db = dir.path().join("test.db");
+    let store = std::sync::Arc::new(agent_store::Store::open(db.to_str().unwrap()).unwrap());
+    let cfg = agent_base::config::Config {
+        backend: "claude".into(),
+        database_path: db.display().to_string(),
+        log_dir: dir.path().join("logs").display().to_string(),
+        state_dir: dir.path().join("state").display().to_string(),
+        session_prefix: "test-".into(),
+        ..Default::default()
+    };
+    let backends = std::sync::Arc::new(agent_backend::new_registry());
+    store
+        .create_agent(&agent_store::Agent {
+            name: "worker".into(),
+            session_name: "test-worker".into(),
+            backend: "claude".into(),
+            created_at: Time::now(),
+            ..Default::default()
+        })
+        .unwrap();
+    let svc = AgentService::new(cfg, store, term.clone(), backends, "");
+
+    assert_eq!(
+        svc.input_blocked("worker"),
+        "",
+        "empty Claude prompt with companion art must not block send"
+    );
+    term.mu.lock().unwrap().custom_screen = Some(companion_draft);
+    assert_eq!(
+        svc.input_blocked("worker"),
+        "it has text in it",
+        "real user draft beside companion art must still block send"
+    );
+}

@@ -30,7 +30,7 @@ use super::status::{
     STATE_KEY_PRACTICE_SHA, STATE_KEY_PRACTICE_VER, STATE_KEY_ROLE, STATE_KEY_SENT_AT,
     STATE_KEY_SESSION_ID, STATE_KEY_SPAWN_ID,
 };
-use super::submit::{STARTUP_POLL, UnsubmittedError};
+use super::submit::{STARTUP_POLL, SUBMIT_POLL, SUBMIT_QUIET, UnsubmittedError};
 use super::trust::{same_folder, trust_backend_name};
 
 /// AgentStatus represents the current state of an agent. Like the Go string
@@ -167,6 +167,11 @@ pub struct AgentService {
     /// Polling attempts and interval for [`AgentService::confirm_trust`] (overridable in tests).
     pub(crate) trust_prompt_attempts: usize,
     pub(crate) trust_prompt_poll: Duration,
+    /// Polling interval, quiet settling window, and optional iteration cap for
+    /// [`AgentService::type_text_as`] (`SubmitChecker`, overridable for zero-sleep tests).
+    pub(crate) submit_poll: Duration,
+    pub(crate) submit_quiet: Duration,
+    pub(crate) submit_max_polls: Option<usize>,
 }
 
 /// SpawnOptions holds options for spawning an agent.
@@ -318,6 +323,9 @@ impl AgentService {
             home_override: None,
             trust_prompt_attempts: TRUST_PROMPT_ATTEMPTS,
             trust_prompt_poll: TRUST_PROMPT_POLL,
+            submit_poll: SUBMIT_POLL,
+            submit_quiet: SUBMIT_QUIET,
+            submit_max_polls: None,
         }
     }
 
@@ -333,6 +341,16 @@ impl AgentService {
     pub fn set_trust_prompt_timing(&mut self, attempts: usize, poll: Duration) {
         self.trust_prompt_attempts = attempts;
         self.trust_prompt_poll = poll;
+    }
+
+    /// Overrides [`AgentService::type_text_as`] submit-check polling, settling
+    /// quiet window, and optional per-wait poll iteration cap (intended for
+    /// deterministic zero-sleep tests).
+    #[doc(hidden)]
+    pub fn set_submit_timing(&mut self, poll: Duration, quiet: Duration, max_polls: Option<usize>) {
+        self.submit_poll = poll;
+        self.submit_quiet = quiet;
+        self.submit_max_polls = max_polls;
     }
 
     pub(crate) fn effective_home(&self) -> std::path::PathBuf {
@@ -1407,6 +1425,17 @@ impl AgentService {
         message: &str,
         opts: SendOptions,
     ) -> Result<SendResult> {
+        self.send_internal(ctx, name, message, opts, false)
+    }
+
+    pub(crate) fn send_internal(
+        &self,
+        ctx: &Ctx,
+        name: &str,
+        message: &str,
+        opts: SendOptions,
+        allow_during_restart: bool,
+    ) -> Result<SendResult> {
         if let Some(err) = ctx.err() {
             return Err(err.into());
         }
@@ -1417,6 +1446,13 @@ impl AgentService {
         }
         // A hook can only hand over text, which wouldn't run a slash command.
         if is_slash_command(message) {
+            if !allow_during_restart && self.is_restarting(&agent.name) {
+                let phase = self.restart_state(&agent.name);
+                bail!(
+                    "agent {} is currently restarting ({phase}); retry the slash command once it is back",
+                    agent.name
+                );
+            }
             let status = self.check_can_send(&agent)?;
             let mut res = SendResult {
                 status,
@@ -1426,6 +1462,12 @@ impl AgentService {
             res.typed = 1;
             res.unchecked = unchecked;
             return Ok(res);
+        }
+        // Hold incoming sends across the brief stop/relaunch transition of an
+        // active `agent restart` instead of failing with `session has ended`
+        // while the old CLI exits and the revived session comes up (t468).
+        if !allow_during_restart && self.is_restarting(&agent.name) {
+            return self.hold_for_restart(&agent, message, &opts);
         }
         if urgency == agent_store::URGENCY_NOW {
             return self.send_now(ctx, &agent, message, &opts);
@@ -1707,12 +1749,15 @@ impl AgentService {
 
         // Ask an idle spawned agent to exit cleanly before the session is killed: its
         // hooks then record the exit, and some CLIs lose saved state when killed
-        // (agy's maintainers advise /exit). Only when idle: typed into a dialog,
-        // the exit command's Enter would answer the dialog instead.
+        // (agy's maintainers advise /exit). Only when idle with an empty, unobstructed
+        // input box: typed onto a draft or into a dialog, /exit would submit the draft
+        // or answer the dialog instead.
         if let Ok(info) = self.status_info(name)
             && info.status == AGENT_STATUS_IDLE
             && let Ok(p) = self.provider(&agent)
             && !p.exit_command().is_empty()
+            && self.check_screen(&agent).is_ok()
+            && self.input_blocked_of(&agent).is_empty()
             && self.send_line(&agent, &p.exit_command()).is_ok()
         {
             std::thread::sleep(CLEANUP_EXIT_GRACE);
@@ -1766,7 +1811,9 @@ impl AgentService {
 
     /// Sends the backend's clean exit command (e.g. `/exit` for claude/agy)
     /// to an agent's session without sleeping; callers wait on `StatusEvent`
-    /// (`ended`) / `LifecycleEvent` (`gone`) on the bus.
+    /// (`ended`) / `LifecycleEvent` (`gone`) on the bus. Refuses if a dialog
+    /// is on screen or the input box holds unsent text so `/exit` is never
+    /// appended to a person's draft (t479).
     pub fn send_exit_command(&self, name: &str) -> Result<String> {
         let agent = self.agent(name)?;
         let p = self.provider(&agent)?;
@@ -1775,6 +1822,13 @@ impl AgentService {
             bail!(
                 "backend {:?} has no graceful exit command for agent {name}",
                 agent.backend
+            );
+        }
+        self.check_screen(&agent)?;
+        let blocked = self.input_blocked_of(&agent);
+        if !blocked.is_empty() {
+            bail!(
+                "cannot send {cmd} to agent {name}: its input line isn't empty ({blocked}); clear or submit the draft first so {cmd} isn't appended to it"
             );
         }
         self.send_line(&agent, &cmd)

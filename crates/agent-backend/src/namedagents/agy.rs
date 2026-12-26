@@ -864,6 +864,15 @@ impl InputReader for AgyBackend {
     }
 }
 
+impl SubmitChecker for AgyBackend {
+    /// agy's TUI can absorb an Enter that arrives right behind a paste as a
+    /// newline inside the input box instead of submitting it (leaving the
+    /// message sitting in the `> ` box and wedging future held sends). Waiting
+    /// for the box to settle before pressing Enter and confirming it empties
+    /// prevents stranded text.
+    fn enter_can_be_a_newline(&self) {}
+}
+
 /// Bounds each injected userMessage: agy cuts a longer one to about 192 KB,
 /// keeping the head, and tells no one.
 const AGY_MAX_STEP_BYTES: usize = 64 << 10;
@@ -1097,6 +1106,9 @@ impl Provider for AgyBackend {
         Some(self)
     }
     fn as_input_reader(&self) -> Option<&dyn InputReader> {
+        Some(self)
+    }
+    fn as_submit_checker(&self) -> Option<&dyn SubmitChecker> {
         Some(self)
     }
     fn as_turn_end_reader(&self) -> Option<&dyn TurnEndReader> {

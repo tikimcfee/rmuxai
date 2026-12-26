@@ -121,6 +121,16 @@ pub(crate) fn screen_tail(screen: &str) -> Vec<&str> {
     tail
 }
 
+/// Bounds of a located input box: row range `[start, end)` (rules excluded) and
+/// optional display-column right edge when a side-by-side pane (such as Claude
+/// Code's companion/pet art) is drawn to the right of the box rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InputBox {
+    start: usize,
+    end: usize,
+    max_cols: Option<usize>,
+}
+
 /// Finds the input box at the bottom of the screen (`lines`, as split from
 /// it): lines between two consecutive rules of "─", the first starting with
 /// `prompt`. The box is the bottom such region, or, with `panels` > 0, one
@@ -133,27 +143,48 @@ pub(crate) fn input_box<S: AsRef<str>>(
     prompt: &str,
     panels: usize,
 ) -> Option<(usize, usize)> {
-    let mut rules = Vec::new();
+    input_box_layout(lines, prompt, panels).map(|b| (b.start, b.end))
+}
+
+fn input_box_layout<S: AsRef<str>>(lines: &[S], prompt: &str, panels: usize) -> Option<InputBox> {
+    let mut rules: Vec<(usize, usize, bool)> = Vec::new();
     for i in (0..lines.len()).rev() {
         if rules.len() >= panels + 2 {
             break;
         }
-        if is_rule(&strip_terminal_escapes(lines[i].as_ref())) {
-            rules.push(i);
+        if let Some((width, has_right_art)) =
+            rule_prefix(&strip_terminal_escapes(lines[i].as_ref()))
+        {
+            rules.push((i, width, has_right_art));
         }
     }
     let mut k = 0;
     while k + 1 < rules.len() {
-        let (top, bottom) = (rules[k + 1], rules[k]);
+        let (top, top_w, top_art) = rules[k + 1];
+        let (bottom, bot_w, bot_art) = rules[k];
         k += 1;
         if bottom - top < 2 {
             continue; // an empty region is no box (and no panel)
         }
-        if strip_terminal_escapes(lines[top + 1].as_ref())
-            .trim_start_matches(' ')
-            .starts_with(prompt)
-        {
-            return Some((top + 1, bottom));
+        // When either rule carries side-by-side right content (e.g. Claude Code's
+        // companion/pet sprite drawn beside the input box), both rules share the
+        // input box's column width, which distinguishes them from arbitrary prose
+        // starting with dashes and bounds the box's right edge.
+        if (top_art || bot_art) && top_w != bot_w {
+            continue;
+        }
+        let max_cols = (top_art || bot_art).then_some(top_w);
+        let first = strip_terminal_escapes(lines[top + 1].as_ref());
+        let first_box = match max_cols {
+            Some(cols) => clip_plain_cols(&first, cols),
+            None => first.as_str(),
+        };
+        if first_box.trim_start_matches(' ').starts_with(prompt) {
+            return Some(InputBox {
+                start: top + 1,
+                end: bottom,
+                max_cols,
+            });
         }
     }
     None
@@ -180,20 +211,27 @@ fn find_prompt_outside_escapes(line: &str, prompt: &str) -> Option<usize> {
 /// escapes), whose first line starts with `prompt`, found as [`input_box`]
 /// finds it. Text drawn faint (placeholders, hints, suggestions: unfaint)
 /// is left out; the prompt itself may be drawn grey (Claude's, mid-turn).
+/// When a side-by-side right pane is present beside the rules, each box line
+/// is clipped to the rules' column width so right-aligned companion art is
+/// excluded without ignoring real user draft text inside the box.
 pub(crate) fn input_box_text(screen: &str, prompt: &str, panels: usize) -> Option<String> {
     let lines: Vec<&str> = screen.trim_end_matches('\n').split('\n').collect();
-    let (start, end) = input_box(&lines, prompt, panels)?;
+    let bx = input_box_layout(&lines, prompt, panels)?;
     let mut text = Vec::new();
-    for (i, line) in lines[start..end].iter().enumerate() {
+    for (i, raw_line) in lines[bx.start..bx.end].iter().enumerate() {
+        let clipped = match bx.max_cols {
+            Some(cols) => clip_styled_cols(raw_line, cols),
+            None => *raw_line,
+        };
         let line = if i == 0 {
-            let at = find_prompt_outside_escapes(line, prompt)?;
-            if !strip_terminal_escapes(&line[..at]).trim().is_empty() {
+            let at = find_prompt_outside_escapes(clipped, prompt)?;
+            if !strip_terminal_escapes(&clipped[..at]).trim().is_empty() {
                 return None;
             }
-            let (dim, grey) = faint_after(&line[..at + prompt.len()]);
-            unfaint_from(&line[at + prompt.len()..], dim, grey)
+            let (dim, grey) = faint_after(&clipped[..at + prompt.len()]);
+            unfaint_from(&clipped[at + prompt.len()..], dim, grey)
         } else {
-            unfaint(line)
+            unfaint(clipped)
         };
         let t = line.replace('\u{a0}', " ");
         let t = t.trim();
@@ -202,6 +240,133 @@ pub(crate) fn input_box_text(screen: &str, prompt: &str, panels: usize) -> Optio
         }
     }
     Some(text.join("\n"))
+}
+
+/// Terminal cell width of one Unicode scalar value (0 for combining/zero-width,
+/// 2 for East Asian wide / emoji blocks, 1 otherwise).
+fn char_cols(c: char) -> usize {
+    match c {
+        '\u{0300}'..='\u{036f}'
+        | '\u{1ab0}'..='\u{1aff}'
+        | '\u{1dc0}'..='\u{1dff}'
+        | '\u{200b}'..='\u{200f}'
+        | '\u{20d0}'..='\u{20ff}'
+        | '\u{fe00}'..='\u{fe0f}'
+        | '\u{fe20}'..='\u{fe2f}' => 0,
+        '\u{1100}'..='\u{115f}'
+        | '\u{2e80}'..='\u{303e}'
+        | '\u{3040}'..='\u{a4cf}'
+        | '\u{ac00}'..='\u{d7a3}'
+        | '\u{f900}'..='\u{faff}'
+        | '\u{fe10}'..='\u{fe19}'
+        | '\u{fe30}'..='\u{fe6f}'
+        | '\u{ff00}'..='\u{ff60}'
+        | '\u{ffe0}'..='\u{ffe6}'
+        | '\u{1f300}'..='\u{1faff}'
+        | '\u{20000}'..='\u{3fffd}' => 2,
+        _ => 1,
+    }
+}
+
+fn display_cols(s: &str) -> usize {
+    s.chars().map(char_cols).sum()
+}
+
+/// Clips an ANSI-stripped line to at most `max_cols` terminal display columns.
+fn clip_plain_cols(line: &str, max_cols: usize) -> &str {
+    let mut col = 0;
+    for (idx, ch) in line.char_indices() {
+        let w = char_cols(ch);
+        if col + w > max_cols && w > 0 {
+            return &line[..idx];
+        }
+        col += w;
+    }
+    line
+}
+
+/// Clips a styled line (preserving escape sequences that precede the cut) to
+/// at most `max_cols` visible terminal display columns.
+fn clip_styled_cols(line: &str, max_cols: usize) -> &str {
+    let mut i = 0;
+    let mut col = 0;
+    while i < line.len() {
+        if let Some(len) = terminal_escape_len(&line[i..]) {
+            i += len;
+            continue;
+        }
+        let Some(ch) = line[i..].chars().next() else {
+            break;
+        };
+        let w = char_cols(ch);
+        if col + w > max_cols && w > 0 {
+            return &line[..i];
+        }
+        col += w;
+        i += ch.len_utf8();
+    }
+    line
+}
+
+/// Parses an ANSI-stripped horizontal rule line, returning `(rule_end_col,
+/// has_right_art)`:
+/// - full-line [`is_rule`] returns `(display_cols(trimmed_end), false)`;
+/// - a left-column rule followed by whitespace and right-column art (such as
+///   Claude Code's companion sprite drawn beside the input box, even if the
+///   art itself contains `─`) returns `(display_cols(rule_prefix), true)`.
+fn rule_prefix(line: &str) -> Option<(usize, bool)> {
+    let trimmed = line.trim_end_matches([' ', '\t', '\r', '\u{a0}']);
+    if is_rule(trimmed) {
+        return Some((display_cols(trimmed), false));
+    }
+    let lead_spaces = trimmed.len() - trimmed.trim_start_matches(' ').len();
+    let after_indent = &trimmed[lead_spaces..];
+    if !after_indent.starts_with('─') {
+        return None;
+    }
+    let lead_end = after_indent
+        .char_indices()
+        .find(|&(_, c)| c != '─')
+        .map_or(after_indent.len(), |(i, _)| i);
+    let lead_dashes = after_indent[..lead_end].chars().count();
+    let after_lead = &after_indent[lead_end..];
+
+    // Named-session rule prefix: `─+ <label> ─+` followed by whitespace + right art.
+    if let Some(after_sp) = after_lead.strip_prefix(' ')
+        && !after_sp.is_empty()
+        && !after_sp.starts_with([' ', '─'])
+        && let Some(rel_dash) = after_sp.find('─')
+        && rel_dash > 0
+        && after_sp.as_bytes()[rel_dash - 1] == b' '
+    {
+        let close_start = lead_end + 1 + rel_dash;
+        let close_end = after_indent[close_start..]
+            .char_indices()
+            .find(|&(_, c)| c != '─')
+            .map_or(after_indent.len(), |(i, _)| close_start + i);
+        let trail_dashes = after_indent[close_start..close_end].chars().count();
+        let trailing = &after_indent[close_end..];
+        if lead_dashes + trail_dashes >= 10
+            && trailing.starts_with([' ', '\u{a0}'])
+            && !trailing.trim_matches([' ', '\t', '\u{a0}']).is_empty()
+        {
+            let prefix = &trimmed[..lead_spaces + close_end];
+            if is_rule(prefix) {
+                return Some((display_cols(prefix), true));
+            }
+        }
+    }
+
+    // Plain rule prefix: `─{10,}` followed by whitespace + right art.
+    if lead_dashes >= 10
+        && after_lead.starts_with([' ', '\u{a0}'])
+        && !after_lead.trim_matches([' ', '\t', '\u{a0}']).is_empty()
+    {
+        let prefix = &trimmed[..lead_spaces + lead_end];
+        return Some((display_cols(prefix), true));
+    }
+
+    None
 }
 
 /// Reports whether `line` is a horizontal rule of "─", plain or with a
@@ -362,6 +527,20 @@ mod tests {
         assert!(is_rule(&format!("{} worker ─", "─".repeat(10))));
         assert!(!is_rule(&format!("{} worker", "─".repeat(10))));
         assert!(!is_rule("─ worker ─"));
+    }
+
+    #[test]
+    fn rule_prefixes_and_styled_clip() {
+        let plain = "─".repeat(40);
+        assert_eq!(rule_prefix(&plain), Some((40, false)));
+        let named_with_art = format!("{} worker ─  ( ✦.✦ )(_ )", "─".repeat(31));
+        assert_eq!(rule_prefix(&named_with_art), Some((40, true)));
+        let plain_with_bubble = format!("{}  ╭─────╮", "─".repeat(40));
+        assert_eq!(rule_prefix(&plain_with_bubble), Some((40, true)));
+        assert_eq!(rule_prefix("─ worker ─  art"), None);
+
+        let styled = "\x1b[39m❯\u{a0}hi    \x1b[33m(o.o)\x1b[0m";
+        assert_eq!(clip_styled_cols(styled, 6), "\x1b[39m❯\u{a0}hi  ");
     }
 
     #[test]

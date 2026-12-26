@@ -719,6 +719,117 @@ fn test_claude_input_text() {
             ]),
             Some(""),
         ),
+        // Claude Code v2.1.352 side-by-side companion/pet art drawn to the right
+        // of the input box rules and `❯` prompt line (t487): empty box must read
+        // as `Some("")` rather than `None` ("something covers it") or pet ASCII.
+        (
+            "companion art beside named session, empty prompt",
+            [
+                "                                                                                                            q[###]p",
+                "                                                                                                0 tokens     /)_(\\.--.",
+                &format!(
+                    "\x1b[38;5;244m{} worker-session-demo ─\x1b[0m  \x1b[38;5;215m( ✦.✦ )(_ )\x1b[0m",
+                    "─".repeat(84)
+                ),
+                &format!(
+                    "\x1b[39m❯\u{a0}{}\x1b[38;5;215m`(\")´  ) )\x1b[0m",
+                    " ".repeat(107)
+                ),
+                &format!(
+                    "\x1b[38;5;244m{}\x1b[0m   \x1b[38;5;215m(_)(_)__/\x1b[0m",
+                    "─".repeat(106)
+                ),
+                "  ⏵⏵ auto mode on (shift+tab to cycle)                                                                        Tape",
+            ]
+            .join("\n")
+                + "\n",
+            Some(""),
+        ),
+        // Unnamed session with companion art + speech bubble containing `─` + dim placeholder.
+        (
+            "companion art with dashes in speech bubble and dim placeholder",
+            [
+                &format!(
+                    "\x1b[38;5;244m{}\x1b[0m  \x1b[38;5;215m╭─────╮\x1b[0m",
+                    "─".repeat(60)
+                ),
+                &format!(
+                    "\x1b[39m❯\u{a0}\x1b[2mTry \"fix lint\"\x1b[0m{}\x1b[38;5;215m│ o.o │\x1b[0m",
+                    " ".repeat(46)
+                ),
+                &format!(
+                    "\x1b[38;5;244m{}\x1b[0m  \x1b[38;5;215m╰─────╯\x1b[0m",
+                    "─".repeat(60)
+                ),
+                footer,
+            ]
+            .join("\n")
+                + "\n",
+            Some(""),
+        ),
+        // Genuine single-line user draft with companion art on the right must still be detected!
+        (
+            "companion art with real user draft",
+            [
+                &format!(
+                    "\x1b[38;5;244m{} worker ─\x1b[0m  ( ✦.✦ )(_ )",
+                    "─".repeat(51)
+                ),
+                &format!(
+                    "\x1b[39m❯\u{a0}half typed draft{}   `(\")´  ) )",
+                    " ".repeat(42)
+                ),
+                &format!("\x1b[38;5;244m{}\x1b[0m   (_)(_)__/", "─".repeat(60)),
+                footer,
+            ]
+            .join("\n")
+                + "\n",
+            Some("half typed draft"),
+        ),
+        // Multi-line user draft where companion overlaps only the bottom rule & second line.
+        (
+            "companion art beside bottom of multiline user draft",
+            [
+                &format!("\x1b[38;5;244m{}\x1b[0m", "─".repeat(60)),
+                "\x1b[39m❯\u{a0}first line of draft",
+                &format!("  second line{}   `(\")´  ) )", " ".repeat(47)),
+                &format!("\x1b[38;5;244m{}\x1b[0m   (_)(_)__/", "─".repeat(60)),
+                footer,
+            ]
+            .join("\n")
+                + "\n",
+            Some("first line of draft\nsecond line"),
+        ),
+        // Paste placeholder inside box while companion art sits on the right.
+        (
+            "companion art with paste placeholder",
+            [
+                &format!("\x1b[38;5;244m{}\x1b[0m  ( ✦.✦ )(_ )", "─".repeat(60)),
+                &format!(
+                    "\x1b[39m❯\u{a0}[Pasted text #1 +5 lines]{}   `(\")´  ) )",
+                    " ".repeat(33)
+                ),
+                &format!("\x1b[38;5;244m{}\x1b[0m   (_)(_)__/", "─".repeat(60)),
+                footer,
+            ]
+            .join("\n")
+                + "\n",
+            Some("[Pasted text #1 +5 lines]"),
+        ),
+        // Mismatched rule prefix widths (e.g. `────────── worker` above a 60-col rule) must stay rejected.
+        (
+            "mismatched dash prefix is not a companion box",
+            [
+                "● ok",
+                "────────── worker",
+                "\x1b[39m❯ ",
+                rule.as_str(),
+                footer,
+            ]
+            .join("\n")
+                + "\n",
+            None,
+        ),
     ];
     let b = namedagents::new_claude_backend();
     for (name, screen, want) in tests {

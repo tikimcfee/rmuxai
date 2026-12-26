@@ -311,6 +311,17 @@ pub(crate) fn deliver_and_sync_with(
                     });
                 }
                 Err(e) => {
+                    // If the alert was already typed into the recipient's input
+                    // box but Enter failed to submit it (`UnsubmittedError`),
+                    // record the dedupe key so the next tick does not queue a
+                    // duplicate behind the stranded text (t655).
+                    let already_typed = e
+                        .downcast_ref::<agent_service::UnsubmittedError>()
+                        .is_some()
+                        || format!("{e:#}").contains("don't send it again");
+                    if already_typed {
+                        sent_keys.push(finding.key.clone());
+                    }
                     errors.push(format!("alert {} to {}: {e:#}", finding.key, recipient));
                 }
             }
@@ -494,6 +505,37 @@ mod tests {
         assert!(live.errors[0].contains("transient rpc timeout"));
         assert_eq!(*synced_active.lock().unwrap(), active);
         assert_eq!(*synced_sent.lock().unwrap(), vec!["budget:hub-t1:1:7200"]);
+
+        // t655: UnsubmittedError means the alert was already typed into the
+        // recipient's input box ("don't send it again"), so the reconciler
+        // records the dedupe key alongside the error instead of re-queueing a
+        // duplicate on the next tick.
+        let unsub_sent = Arc::new(Mutex::new(Vec::new()));
+        let us = Arc::clone(&unsub_sent);
+        let unsub = deliver_and_sync_with(
+            "hub",
+            &plan,
+            false,
+            |_target, _f| {
+                Err(agent_service::UnsubmittedError {
+                    agent: "lead".into(),
+                    session: "agent-lead".into(),
+                    enters: 3,
+                }
+                .into())
+            },
+            |_act, sent| {
+                *us.lock().unwrap() = sent.to_vec();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(unsub.delivered.is_empty());
+        assert_eq!(unsub.errors.len(), 2);
+        assert_eq!(
+            *unsub_sent.lock().unwrap(),
+            vec!["budget:hub-t1:1:7200", "stale:hub-t2:200"]
+        );
     }
 
     #[test]

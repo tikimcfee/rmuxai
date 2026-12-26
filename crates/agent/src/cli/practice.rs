@@ -891,6 +891,7 @@ pub(crate) fn apply_local(
     if !req.dry_run {
         let ver_id = format!("v{}", outcome.practice_ver);
         if let Ok(svc) = ctx.service() {
+            let _ = svc.refresh_live_practice_agents(&snapshot, &outcome.harnesses);
             svc.publish_changed_id(agent_bus::CHANGED_PRACTICE, &ver_id);
         } else {
             ctx.publish_changed(agent_bus::CHANGED_PRACTICE, &ver_id);

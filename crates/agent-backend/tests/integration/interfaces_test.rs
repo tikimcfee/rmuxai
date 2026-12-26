@@ -79,6 +79,7 @@ fn test_interfaces() {
         "SignInReader",
         "HookDeliverer",
         "InputReader",
+        "SubmitChecker",
         "TurnEndReader",
         "QuestionPrompter",
         "ModelChooser",

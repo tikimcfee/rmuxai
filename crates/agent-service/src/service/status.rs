@@ -762,6 +762,9 @@ impl AgentService {
         if res.is_ok() && matches!(hr.event.as_str(), "Stop" | "SessionStart") {
             self.sync_terminal_label(&agent, &hr);
         }
+        if res.is_ok() && hr.event == "SessionStart" && hr.detail == "session compact" {
+            self.refresh_compacted_claude_practice(&agent);
+        }
         (out, res)
     }
 

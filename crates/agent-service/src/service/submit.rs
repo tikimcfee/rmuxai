@@ -61,7 +61,7 @@ use super::status::STATE_KEY_TURN_AT;
 const SUBMIT_ENTERS: usize = 3;
 
 /// submitPoll is how often the input box is read while typing a message.
-const SUBMIT_POLL: Duration = Duration::from_millis(50);
+pub(crate) const SUBMIT_POLL: Duration = Duration::from_millis(50);
 
 /// startupWaits is how many submit_waits typing waits for the input box of
 /// a CLI that may still be starting (see above): 30s by default.
@@ -73,7 +73,7 @@ pub(crate) const STARTUP_POLL: Duration = Duration::from_millis(200);
 /// submitQuiet is how long the input box must stay unchanged after typing
 /// before the text counts as taken in: a paste's placeholder or an image
 /// path's [Image #N] can take a moment to replace the text.
-const SUBMIT_QUIET: Duration = Duration::from_millis(150);
+pub(crate) const SUBMIT_QUIET: Duration = Duration::from_millis(150);
 
 /// StateKeyUnsubmitted is what a message's input box showed when Enter
 /// failed to submit it: status compares it with what the box shows now.
@@ -225,6 +225,9 @@ impl AgentService {
                 }
                 .into());
             }
+            if dialogs {
+                self.check_screen(agent)?;
+            }
         }
         let mut enters = 1;
         loop {
@@ -322,6 +325,18 @@ impl AgentService {
         Ok((String::new(), why))
     }
 
+    fn submit_sleep_or_check(&self, ctx: &Ctx) -> Result<()> {
+        if self.submit_poll.is_zero() {
+            if let Some(err) = ctx.err() {
+                return Err(err.into());
+            }
+            Ok(())
+        } else {
+            ctx.sleep(self.submit_poll)?;
+            Ok(())
+        }
+    }
+
     /// settledInput waits, up to submit_wait, for the input box to show
     /// something other than before that then stays the same for SUBMIT_QUIET.
     /// It returns that (seen), or seen false if the box didn't change in time.
@@ -335,14 +350,19 @@ impl AgentService {
         let deadline = Instant::now() + self.live_config().submit_wait;
         let mut last = String::new();
         let mut since: Option<Instant> = None;
-        while Instant::now() < deadline {
-            ctx.sleep(SUBMIT_POLL)?;
+        let mut polls = 0usize;
+        while self
+            .submit_max_polls
+            .map_or_else(|| Instant::now() < deadline, |cap| polls < cap)
+        {
+            polls += 1;
+            self.submit_sleep_or_check(ctx)?;
             match self.read_input(agent, ir) {
                 None => since = None,
                 Some(text) if text == before => since = None,
                 Some(text) => match since {
                     Some(s) if text == last => {
-                        if s.elapsed() >= SUBMIT_QUIET {
+                        if s.elapsed() >= self.submit_quiet {
                             return Ok((text, true));
                         }
                     }
@@ -377,8 +397,13 @@ impl AgentService {
         let mut deadline = Instant::now() + submit_wait;
         let mut last = String::new();
         let mut since: Option<Instant> = None;
-        while Instant::now() < deadline {
-            ctx.sleep(SUBMIT_POLL)?;
+        let mut polls = 0usize;
+        while self
+            .submit_max_polls
+            .map_or_else(|| Instant::now() < deadline, |cap| polls < cap)
+        {
+            polls += 1;
+            self.submit_sleep_or_check(ctx)?;
             let Some(text) = self.read_input(agent, ir) else {
                 return Ok((typed, seen, false));
             };
@@ -393,10 +418,11 @@ impl AgentService {
             } else if since.is_none() || text != last {
                 last = text;
                 since = Some(Instant::now());
-            } else if since.is_some_and(|s| s.elapsed() >= SUBMIT_QUIET) {
+            } else if since.is_some_and(|s| s.elapsed() >= self.submit_quiet) {
                 typed = text;
                 seen = true;
                 deadline = Instant::now() + submit_wait;
+                polls = 0;
             }
         }
         Ok((typed, seen, seen))

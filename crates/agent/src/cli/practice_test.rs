@@ -291,3 +291,100 @@ fn remote_apply_error_classification_and_dry_run_conflict_exit_consistency() {
         "--fleet --force must be refused up front"
     );
 }
+
+#[test]
+fn practice_apply_refreshes_live_agy_session_but_dry_run_does_not() {
+    let mut env = TestEnv::with_termd_private();
+    let store_dir = env.dir.path().join("store");
+    seed_store(&store_dir);
+
+    let fake_home = env.dir.path().join("home");
+    fs::create_dir_all(fake_home.join(".gemini/config")).unwrap();
+    env.set_env("HOME", fake_home.to_string_lossy().as_ref());
+    env.set_env(
+        "CLAUDE_CONFIG_DIR",
+        fake_home.join(".claude").to_string_lossy().as_ref(),
+    );
+
+    let src_str = store_dir.to_string_lossy().into_owned();
+    env.run(&["practice", "set-source", &src_str]).1.unwrap();
+    env.run(&["practice", "publish"]).1.unwrap();
+    env.run(&["practice", "apply"]).1.unwrap();
+
+    // Create a live terminal session + `agy` agent spawned at v1 (no role, no inline rules).
+    env.ctx
+        .termd()
+        .unwrap()
+        .create_session("rpc-cli-agy-lead", &Default::default())
+        .unwrap();
+    {
+        let store = env.store();
+        store
+            .create_agent(&agent_store::Agent {
+                name: "agy-lead".into(),
+                session_name: "rpc-cli-agy-lead".into(),
+                backend: "agy".into(),
+                namespace: env.cfg.termd_namespace.clone(),
+                created_at: agent_store::Time::now(),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .set_state(&agent_store::StateEntry {
+                agent_name: "agy-lead".into(),
+                key: agent_service::STATE_KEY_PRACTICE_VER.into(),
+                value: "1".into(),
+                updated_at: agent_store::Time::now(),
+            })
+            .unwrap();
+        store
+            .set_state(&agent_store::StateEntry {
+                agent_name: "agy-lead".into(),
+                key: agent_service::STATE_KEY_STATUS.into(),
+                value: "idle".into(),
+                updated_at: agent_store::Time::now(),
+            })
+            .unwrap();
+    }
+
+    // Publish v2 -> `agy-lead` shows up as stale.
+    write(
+        &store_dir,
+        "rules/10-core.md",
+        "---\nid: 10-core\nscope: global\ntrigger: always\nharnesses: [claude, agy, shell]\npriority: 10\n---\n\n# Core\nFollow repository conventions v2.\n",
+    );
+    env.run(&["practice", "publish"]).1.unwrap();
+    let (st_out, res) = env.run(&["practice", "status", "--json"]);
+    res.unwrap();
+    let st: serde_json::Value = serde_json::from_str(&st_out).unwrap();
+    assert_eq!(st["stale_agents"].as_array().unwrap().len(), 1, "{st_out}");
+
+    // `--dry-run` must NOT refresh live sessions.
+    env.run(&["practice", "apply", "--dry-run"]).1.unwrap();
+    assert_eq!(
+        env.store()
+            .get_state("agy-lead", agent_service::STATE_KEY_PRACTICE_VER)
+            .unwrap()
+            .unwrap()
+            .value,
+        "1"
+    );
+
+    // Real `agent practice apply` refreshes `agy-lead` to v2, clearing stale_agents!
+    env.run(&["practice", "apply"]).1.unwrap();
+    assert_eq!(
+        env.store()
+            .get_state("agy-lead", agent_service::STATE_KEY_PRACTICE_VER)
+            .unwrap()
+            .unwrap()
+            .value,
+        "2"
+    );
+    let (st_out2, res2) = env.run(&["practice", "status", "--json"]);
+    res2.unwrap();
+    let st2: serde_json::Value = serde_json::from_str(&st_out2).unwrap();
+    assert!(
+        st2["stale_agents"].as_array().unwrap().is_empty(),
+        "expected live agy session cleared from stale_agents after apply: {st_out2}"
+    );
+}

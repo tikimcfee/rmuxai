@@ -29,11 +29,11 @@ use super::agent_service::{
 };
 use super::ctx::{Ctx, CtxExt};
 use super::held::{SendOptions, SendResult};
-use super::resume::KEPT_ON_RESUME;
+use super::resume::{KEPT_ON_RESUME, is_restart_transition_phase};
 use super::status::{
-    STATE_KEY_END_REASON, STATE_KEY_RESULT, STATE_KEY_SESSION_ID, STATE_KEY_SPAWN_ID,
-    STATE_KEY_STATUS, STATE_KEY_TRANSCRIPT, STATUS_SOURCE_NATIVE, StatusInfo, StatusReport,
-    from_backend_status,
+    STATE_KEY_END_REASON, STATE_KEY_RESTART_STATE, STATE_KEY_RESULT, STATE_KEY_SESSION_ID,
+    STATE_KEY_SPAWN_ID, STATE_KEY_STATUS, STATE_KEY_TRANSCRIPT, STATUS_SOURCE_NATIVE, StatusInfo,
+    StatusReport, from_backend_status,
 };
 
 /// The event a revive that took over a running CLI records.
@@ -384,8 +384,12 @@ impl AgentService {
             .list_state(name)
             .context("reading its state")?
             .into_iter()
+            .filter(|e| {
+                e.key.starts_with('_')
+                    && !KEPT_ON_RESUME.contains(&e.key.as_str())
+                    && !(e.key == STATE_KEY_RESTART_STATE && is_restart_transition_phase(&e.value))
+            })
             .map(|e| e.key)
-            .filter(|k| k.starts_with('_') && !KEPT_ON_RESUME.contains(&k.as_str()))
             .collect();
         // The old run's reply and transcript are this one's only if it runs
         // the same session: not when it runs another, nor when nothing says
@@ -494,7 +498,7 @@ impl AgentService {
             let info = self.status_info(name)?;
             if info.status == AGENT_STATUS_ENDED {
                 // send says why, in its words.
-                return self.send(
+                return self.send_internal(
                     ctx,
                     name,
                     message,
@@ -503,6 +507,7 @@ impl AgentService {
                         from: from.to_string(),
                         ..Default::default()
                     },
+                    true,
                 );
             }
             if info.is_trust_prompt() {
@@ -537,7 +542,7 @@ impl AgentService {
                         ..Default::default()
                     });
                 }
-                return self.send(
+                return self.send_internal(
                     ctx,
                     name,
                     message,
@@ -546,6 +551,7 @@ impl AgentService {
                         from: from.to_string(),
                         ..Default::default()
                     },
+                    true,
                 );
             }
             if Instant::now() >= deadline {

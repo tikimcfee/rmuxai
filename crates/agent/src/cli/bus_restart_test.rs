@@ -2582,3 +2582,216 @@ fn restart_lows_supersede_notifies_requester_clears_state_and_cancels_before_han
     let _ = changed_sub.unsubscribe();
     host.stop();
 }
+
+// t479: `agent restart` must refuse when an agy agent's input box holds unsent
+// draft text instead of appending `/exit` to it; `--now` force-stops without
+// typing `/exit`; clearing the draft lets normal restart proceed with `/exit`.
+#[test]
+fn restart_refuses_draft_text_in_input_box_and_now_force_stops_without_exit() {
+    let Some(host) = BusHost::start("hub", "", None) else {
+        eprintln!("skipping: no agent-busd binary");
+        return;
+    };
+
+    let src = host.data.join("store-src");
+    seed_practice_store(&src, "Rule v1.");
+    publish(&src, &host.data, false).unwrap();
+
+    spawn_agy_with_transcript(&host, "worker", "", false, None);
+    let sess = host.cfg.session_name("worker");
+    let _ = recv_typed_matching(&host.typed_rx, &sess, "launch.sh");
+    set_state(
+        &host.store,
+        "worker",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_IDLE.as_str(),
+    );
+
+    // Put a person's unsent draft in the agy input box.
+    let draft_screen = "\
+────────────────────
+> Good deal - you're in now. 
+────────────────────
+? for shortcuts
+";
+    host.ops.set_screen(&sess, draft_screen);
+
+    // 1. Plain `agent restart worker` refuses loud and types ZERO `/exit` keys.
+    let typed_before = host.ops.typed_log.lock().unwrap().len();
+    let (res, _, err) = host.run_cli("", &["restart", "worker"]);
+    assert!(
+        res.is_err(),
+        "restart with draft text in input box must fail: {err}"
+    );
+    let msg = format!("{res:?} {err}");
+    assert!(
+        msg.contains("input line isn't empty") && msg.contains("it has text in it"),
+        "expected non-empty input line error, got: {msg}"
+    );
+    let typed_during: Vec<_> = host
+        .ops
+        .typed_log
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(typed_before)
+        .cloned()
+        .collect();
+    assert!(
+        !typed_during.iter().any(|(_, t)| t.contains("/exit")),
+        "restart must never type /exit onto a user's draft: {typed_during:?}"
+    );
+
+    // 2. `agent restart --now worker` force-stops the session cleanly WITHOUT
+    //    typing `/exit` onto the draft, then relaunches.
+    let typed_before_now = host.ops.typed_log.lock().unwrap().len();
+    let (res_now, out_now, err_now) =
+        host.run_cli("", &["restart", "--now", "--no-brief", "worker"]);
+    assert!(
+        res_now.is_ok(),
+        "restart --now with draft text failed: {res_now:?}\n{out_now}\n{err_now}"
+    );
+    let typed_now: Vec<_> = host
+        .ops
+        .typed_log
+        .lock()
+        .unwrap()
+        .iter()
+        .skip(typed_before_now)
+        .cloned()
+        .collect();
+    assert!(
+        !typed_now.iter().any(|(_, t)| t.contains("/exit")),
+        "restart --now must force-stop instead of appending /exit to draft: {typed_now:?}"
+    );
+
+    // 3. Clearing the draft lets a normal graceful restart proceed with `/exit`.
+    host.ops.set_screen(&sess, FAKE_AGY_IDLE_SCREEN);
+    set_state(
+        &host.store,
+        "worker",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_IDLE.as_str(),
+    );
+    let mut changed_sub = host.conn.subscribe(&subject_changed("hub")).unwrap();
+    host.conn.flush().unwrap();
+    let (res_det, _, err_det) = host.run_cli("", &["restart", "--detach", "--no-brief", "worker"]);
+    assert!(
+        res_det.is_ok(),
+        "detached restart with empty box failed: {res_det:?}\n{err_det}"
+    );
+    let _ = recv_typed_matching(&host.typed_rx, &sess, "/exit");
+    set_state(
+        &host.store,
+        "worker",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_ENDED.as_str(),
+    );
+    host.ops.remove_session(&sess);
+    publish_status(
+        &host.conn,
+        &StatusEvent {
+            host: "hub".into(),
+            agent: "worker".into(),
+            status: AGENT_STATUS_ENDED.as_str().into(),
+            event: "SessionEnd".into(),
+            at: agent_bus::time_now(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    host.conn.flush().unwrap();
+    wait_restart_phase(&mut changed_sub, "worker", "restarted");
+
+    let _ = changed_sub.unsubscribe();
+    host.stop();
+}
+
+// t468: an incoming `agent send` arriving during `agent restart --detach`'s
+// `stopping` / `ended` window must hold cleanly across the restart instead of
+// failing with `session has ended`, and deliver once the revived session comes idle.
+#[test]
+fn send_holds_across_detached_restart_and_delivers_on_revive() {
+    let Some(host) = BusHost::start("hub", "", None) else {
+        eprintln!("skipping: no agent-busd binary");
+        return;
+    };
+
+    let src = host.data.join("store-src");
+    seed_practice_store(&src, "Rule v1.");
+    publish(&src, &host.data, false).unwrap();
+
+    spawn_agy_with_transcript(&host, "worker", "", false, None);
+    let sess = host.cfg.session_name("worker");
+    let _ = recv_typed_matching(&host.typed_rx, &sess, "launch.sh");
+    set_state(
+        &host.store,
+        "worker",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_IDLE.as_str(),
+    );
+
+    let mut changed_sub = host.conn.subscribe(&subject_changed("hub")).unwrap();
+    host.conn.flush().unwrap();
+
+    // Start detached restart; controller types `/exit` and enters `stopping`.
+    let (res, _, err) = host.run_cli("", &["restart", "--detach", "worker"]);
+    assert!(res.is_ok(), "detached restart failed: {res:?}\n{err}");
+    wait_restart_phase(&mut changed_sub, "worker", "stopping");
+    let _ = recv_typed_matching(&host.typed_rx, &sess, "/exit");
+
+    // Simulate the old session already having exited in SQLite & termd while
+    // `RestartController` is still in `stopping` (the exact 2-3s rollout window).
+    set_state(
+        &host.store,
+        "worker",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_ENDED.as_str(),
+    );
+    host.ops.remove_session(&sess);
+
+    // Incoming `agent send` MUST hold instead of failing with `session has ended`.
+    let (send_res, send_out, send_err) = host.run_cli("", &["send", "worker", "mid-rollout ping"]);
+    assert!(
+        send_res.is_ok(),
+        "send during detached restart must hold, not fail: {send_res:?}\n{send_out}\n{send_err}"
+    );
+    assert!(
+        send_out.contains("Held for worker until its restart finishes"),
+        "expected hold-until-restart output, got: {send_out}"
+    );
+
+    // Now publish `ended` so `RestartController` resumes and re-briefs `worker`.
+    publish_status(
+        &host.conn,
+        &StatusEvent {
+            host: "hub".into(),
+            agent: "worker".into(),
+            status: AGENT_STATUS_ENDED.as_str().into(),
+            event: "SessionEnd".into(),
+            at: agent_bus::time_now(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    host.conn.flush().unwrap();
+
+    // Wait for relaunch (`launch.sh`), then mark the revived session idle so
+    // `send_rebrief` delivers the held message + re-brief.
+    let _ = recv_typed_matching(&host.typed_rx, &sess, "launch.sh");
+    set_state(
+        &host.store,
+        "worker",
+        STATE_KEY_STATUS,
+        AGENT_STATUS_IDLE.as_str(),
+    );
+    let delivered = recv_typed_matching(&host.typed_rx, &sess, "mid-rollout ping");
+    assert!(
+        delivered.contains("mid-rollout ping"),
+        "expected mid-rollout message delivered to revived session: {delivered}"
+    );
+    wait_restart_phase(&mut changed_sub, "worker", "restarted");
+
+    let _ = changed_sub.unsubscribe();
+    host.stop();
+}

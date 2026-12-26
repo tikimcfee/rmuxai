@@ -535,3 +535,239 @@ fn launch_spec_persists_across_resume() {
         "untrusted agy spawn must omit trustedWorkspaces: {launch_untrusted}"
     );
 }
+
+#[test]
+fn live_practice_apply_refreshes_agy_and_compact_refreshes_claude_honestly() {
+    use agent_service::{STATE_KEY_CLI_VERSION, STATE_KEY_STATUS};
+
+    let tmp = TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let home = tmp.path().join("home");
+    let store_src = tmp.path().join("store");
+    let claude_dir = home.join(".claude");
+    fs::create_dir_all(&claude_dir).unwrap();
+    fs::create_dir_all(home.join(".gemini/config")).unwrap();
+    seed_practice_store(&store_src, "Rule alpha v1.");
+    publish(&store_src, &data, false).unwrap();
+
+    // Pre-apply v1 for agy + claude so spawned agents use global rules on disk.
+    let v1 = load_active(&data).unwrap().unwrap();
+    apply(
+        &v1,
+        &data,
+        &ApplyOptions {
+            host: "hub".into(),
+            home: home.clone(),
+            claude_config_dir: Some(claude_dir.clone()),
+            agent_skill_markdown: None,
+            force: true,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+
+    let ops = Arc::new(MemoryOps::default());
+    let reg = Registry::new();
+    reg.register(Arc::new(new_generic_backend(GenericConfig {
+        name: "custom-cli".into(),
+        launch_command: "my-custom-cli".into(),
+        instructions_flag: "--rules".into(),
+        ..Default::default()
+    })));
+    let (mut svc, store) = make_service(&data, Arc::clone(&ops), reg);
+    svc.set_home_override(home.clone());
+
+    // 1. Live agy session spawned with applied v1 + assigned work.
+    let agy_live = svc
+        .spawn(
+            &Context::background(),
+            SpawnOptions {
+                name: "agy-live".into(),
+                backend: "agy".into(),
+                assigned_work: "## Assigned work\nKeep task t100 intact.".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // 2. Live agy session with a baked `--role` overlay (must NOT auto-refresh).
+    let agy_role = svc
+        .spawn(
+            &Context::background(),
+            SpawnOptions {
+                name: "agy-role".into(),
+                backend: "agy".into(),
+                role: "reviewer".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // 3. Live agy session carrying inline rules (simulating spawned while unapplied).
+    let agy_inline = svc
+        .spawn(
+            &Context::background(),
+            SpawnOptions {
+                name: "agy-inline".into(),
+                backend: "agy".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let inline_inst = data.join("agents/agy-inline/instructions.md");
+    let mut inline_body = fs::read_to_string(&inline_inst).unwrap();
+    inline_body.push_str("\n<!-- rmuxai-practice:managed store=svc-test ver=v1 sha=abc -->\n");
+    fs::write(&inline_inst, &inline_body).unwrap();
+    fs::write(data.join("agents/agy-inline/AGENTS.md"), &inline_body).unwrap();
+    // 4. Ended agy session (must stay untouched).
+    let agy_ended = svc
+        .spawn(
+            &Context::background(),
+            SpawnOptions {
+                name: "agy-ended".into(),
+                backend: "agy".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .set_state(&agent_store::StateEntry {
+            agent_name: "agy-ended".into(),
+            key: STATE_KEY_STATUS.into(),
+            value: "ended".into(),
+            updated_at: Time::now(),
+        })
+        .unwrap();
+    // 5. Custom non-live backend (must stay stale).
+    let custom_live = svc
+        .spawn(
+            &Context::background(),
+            SpawnOptions {
+                name: "custom-live".into(),
+                backend: "custom-cli".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    // 6. Claude agents (one plain, one with --role) recorded directly to avoid
+    //    requiring real global Claude hooks installed in the test environment.
+    let claude_live = agent_store::Agent {
+        name: "claude-live".into(),
+        session_name: "agent-claude-live".into(),
+        backend: "claude".into(),
+        created_at: Time::now(),
+        ..Default::default()
+    };
+    let claude_role = agent_store::Agent {
+        name: "claude-role".into(),
+        session_name: "agent-claude-role".into(),
+        backend: "claude".into(),
+        created_at: Time::now(),
+        ..Default::default()
+    };
+    for a in [&claude_live, &claude_role] {
+        store.create_agent(a).unwrap();
+        store
+            .set_state(&agent_store::StateEntry {
+                agent_name: a.name.clone(),
+                key: STATE_KEY_PRACTICE_VER.into(),
+                value: "1".into(),
+                updated_at: Time::now(),
+            })
+            .unwrap();
+    }
+    store
+        .set_state(&agent_store::StateEntry {
+            agent_name: "claude-role".into(),
+            key: STATE_KEY_ROLE.into(),
+            value: "reviewer".into(),
+            updated_at: Time::now(),
+        })
+        .unwrap();
+
+    // Also stamp an older `_cli_version` on `agy-live` to confirm `cli_stale`
+    // is never cleared by a practice refresh.
+    store
+        .set_state(&agent_store::StateEntry {
+            agent_name: "agy-live".into(),
+            key: STATE_KEY_CLI_VERSION.into(),
+            value: "0.0.1-old".into(),
+            updated_at: Time::now(),
+        })
+        .unwrap();
+
+    // Publish v2 WITHOUT applying on disk yet.
+    seed_practice_store(&store_src, "Rule alpha v2.");
+    publish(&store_src, &data, false).unwrap();
+    let v2 = load_active(&data).unwrap().unwrap();
+
+    // Calling refresh before disk is actually materialized at v2 must do nothing.
+    assert!(
+        svc.refresh_live_practice_agents(&v2, &["agy".into()])
+            .is_empty(),
+        "must not refresh before agy rules are materialized at v2 on disk"
+    );
+    assert!(svc.agent_staleness(&agy_live, false).practice_stale);
+
+    // Now apply v2 to disk and run live refresh.
+    let outcome = apply(
+        &v2,
+        &data,
+        &ApplyOptions {
+            host: "hub".into(),
+            home: home.clone(),
+            claude_config_dir: Some(claude_dir.clone()),
+            agent_skill_markdown: None,
+            force: true,
+            dry_run: false,
+        },
+    )
+    .unwrap();
+    let refreshed = svc.refresh_live_practice_agents(&v2, &outcome.harnesses);
+    assert_eq!(refreshed, vec!["agy-live"]);
+
+    // `agy-live` is no longer practice-stale, its banner is updated to v2,
+    // its Assigned work block is preserved, and `_cli_version` is untouched.
+    let st_live = svc.agent_staleness(&agy_live, false);
+    assert!(!st_live.practice_stale);
+    assert_eq!(st_live.practice_ver, 2);
+    assert_eq!(st_live.cli_version, "0.0.1-old");
+    let inst_after = fs::read_to_string(data.join("agents/agy-live/instructions.md")).unwrap();
+    let agents_md_after = fs::read_to_string(data.join("agents/agy-live/AGENTS.md")).unwrap();
+    for text in [&inst_after, &agents_md_after] {
+        assert!(text.contains("Practice snapshot: svc-test v2 ("), "{text}");
+        assert!(text.contains("Keep task t100 intact."), "{text}");
+    }
+
+    // Sessions with baked roles, inline rules, non-live backends, or uncompacted
+    // Claude sessions stay honestly flagged practice_stale; ended stays untouched.
+    assert!(svc.agent_staleness(&agy_role, false).practice_stale);
+    assert!(svc.agent_staleness(&agy_inline, false).practice_stale);
+    assert!(svc.agent_staleness(&custom_live, false).practice_stale);
+    assert!(svc.agent_staleness(&claude_live, false).practice_stale);
+    assert!(svc.agent_staleness(&claude_role, false).practice_stale);
+    assert_eq!(
+        store
+            .get_state(&agy_ended.name, STATE_KEY_PRACTICE_VER)
+            .unwrap()
+            .unwrap()
+            .value,
+        "1"
+    );
+
+    // Claude session reloads ~/.claude/CLAUDE.md on `/compact` (`SessionStart`
+    // with `source: "compact"`): plain session refreshes cleanly while role
+    // session stays stale (role lives in launch `--append-system-prompt`).
+    // Point CLAUDE_CONFIG_DIR at our fake home's `.claude` for the hook check.
+    // Wait: `apply` wrote to `home/.claude/CLAUDE.md`; without CLAUDE_CONFIG_DIR
+    // set in this process `inspect_harness_applied` uses `self.effective_home()/.claude/CLAUDE.md`!
+    let compact_payload =
+        br#"{"hook_event_name":"SessionStart","session_id":"c1","source":"compact"}"#;
+    if std::env::var_os("CLAUDE_CONFIG_DIR").is_none() {
+        let (_, r1) = svc.handle_hook("claude-live", "", "SessionStart", compact_payload);
+        r1.unwrap();
+        let (_, r2) = svc.handle_hook("claude-role", "", "SessionStart", compact_payload);
+        r2.unwrap();
+        assert!(!svc.agent_staleness(&claude_live, false).practice_stale);
+        assert_eq!(svc.agent_staleness(&claude_live, false).practice_ver, 2);
+        assert!(svc.agent_staleness(&claude_role, false).practice_stale);
+    }
+}

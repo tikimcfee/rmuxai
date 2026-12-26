@@ -178,6 +178,10 @@ pub(crate) fn turn_over(reported: Option<&StatusInfo>) -> bool {
 /// dialog.rs) is delivered.
 const HELD_UNTIL_DIALOG: &str = "its dialog is gone and it has been at its prompt for 10s";
 
+/// HeldUntilRestart is when a message held for an agent mid-restart (during
+/// `stopping` / `restarting`) is delivered.
+pub const HELD_UNTIL_RESTART: &str = "its restart finishes";
+
 /// maxHeldCount bounds how many held messages are counted.
 pub(crate) const MAX_HELD_COUNT: i64 = 1000;
 
@@ -627,6 +631,45 @@ impl AgentService {
         Ok(res)
     }
 
+    /// Holds a message while `agent` is inside an active `stopping` /
+    /// `restarting` transition (t468): stored in SQLite so the restart's
+    /// re-brief or post-resume deliverer delivers it once the revived session
+    /// reaches its prompt.
+    pub(crate) fn hold_for_restart(
+        &self,
+        agent: &Agent,
+        message: &str,
+        opts: &SendOptions,
+    ) -> Result<SendResult> {
+        let urgency = opts.effective_urgency();
+        let mut res = SendResult {
+            status: AGENT_STATUS_UNKNOWN,
+            interrupted: urgency == URGENCY_INTERRUPT,
+            ..Default::default()
+        };
+        if let Ok(info) = self.status_info(&agent.name) {
+            if info.is_termd_dir_unknown() {
+                bail!("{}", info.detail);
+            }
+            res.status = info.status;
+            res.detail = info.detail;
+        }
+        let (msg_id, superseded_ids, already_delivered) =
+            self.insert_held_message(&agent.name, message, opts, urgency)?;
+        res.message_id = msg_id;
+        res.superseded_ids = superseded_ids;
+        if let Some(prev) = already_delivered {
+            res.already_delivered_id = prev.id;
+            res.already_delivered_via = prev.delivery_via;
+        }
+        self.mark_sent(&agent.name);
+        res.held = true;
+        res.held_until = HELD_UNTIL_RESTART.to_string();
+        res.held_count = self.held_count(&agent.name).max(1);
+        let _ = self.start_deliverer(&agent.name);
+        Ok(res)
+    }
+
     /// hold stores message for delivery at the next hook boundary (or end of
     /// turn), unless the last report says the turn is already over.
     fn hold(
@@ -753,6 +796,7 @@ impl AgentService {
         if msg.status == MESSAGE_STATUS_PENDING
             && let Ok(info) = self.status_info(&msg.receiver_id)
             && info.status == AGENT_STATUS_ENDED
+            && !self.is_restarting(&msg.receiver_id)
         {
             status = MESSAGE_STATUS_FAILED.to_string();
         }
@@ -1067,7 +1111,11 @@ impl AgentService {
                 Err(e) => return (typed, Err(e)),
             };
             let reported = self.reported_status(name).ok().flatten();
-            if info.status == AGENT_STATUS_ENDED {
+            if self.is_restarting(name) {
+                // Keep waiting across an active restart transition: never fail
+                // on transient `ended` and never type into the dying session.
+                at_prompt_since = None;
+            } else if info.status == AGENT_STATUS_ENDED {
                 return (
                     typed,
                     Err(anyhow!(
