@@ -47,7 +47,7 @@ Available Commands:
   watch          Block until a task transitions (or stream transitions with --follow)
   outbox         List waiting and refused entries in this host's local task outbox
   requeue        Requeue a refused outbox entry under a fresh idempotency key
-  artifacts      List cleanup artifacts or mark one cleaned
+  artifacts      List cleanup artifacts, mark one cleaned, or prune gone entries
   export         Export all tasks as JSONL
   import         Import tasks from a JSONL snapshot on the store host
   config         Inspect or update task store checks and source checkouts

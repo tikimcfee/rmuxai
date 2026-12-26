@@ -7782,3 +7782,305 @@ fn task_budget_meter_and_reconcile_cli() {
         "expected unlimited meter without check-in clause, got: {err_none}"
     );
 }
+
+#[test]
+fn task_list_defaults_to_kind_task_and_supports_kind_report_and_all() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.set("AGENT_NAME", "lead");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
+
+    // Create one task and one friction report.
+    let task_json: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &["task", "create", "Real work item", "--json"],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let task_id = task_json["id"].as_str().unwrap().to_string();
+
+    let report_json: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &[
+                "friction",
+                "add",
+                "Friction bug report",
+                "--kind",
+                "bug",
+                "--json",
+            ],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let report_id = report_json["id"].as_str().unwrap().to_string();
+
+    // Default `task list` returns ONLY kind=task (no friction reports mixed in).
+    let def_items: Vec<TaskItem> = serde_json::from_str(
+        &run_cli(&env, &["task", "list", "--json"], Some(false), None).unwrap(),
+    )
+    .unwrap();
+    let def_ids: Vec<&str> = def_items.iter().map(|i| i.id.as_str()).collect();
+    assert_eq!(def_ids, vec![task_id.as_str()], "{def_items:#?}");
+
+    // Explicit `--kind task` matches default.
+    let task_items: Vec<TaskItem> = serde_json::from_str(
+        &run_cli(
+            &env,
+            &["task", "list", "--kind", "task", "--json"],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        task_items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+        vec![task_id.as_str()]
+    );
+
+    // Explicit `--kind report` returns ONLY friction reports.
+    let rep_items: Vec<TaskItem> = serde_json::from_str(
+        &run_cli(
+            &env,
+            &["task", "list", "--kind", "report", "--json"],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        rep_items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+        vec![report_id.as_str()]
+    );
+
+    // Explicit `--kind all` returns BOTH tasks and reports.
+    let all_items: Vec<TaskItem> = serde_json::from_str(
+        &run_cli(
+            &env,
+            &["task", "list", "--kind", "all", "--json"],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let all_ids: Vec<&str> = all_items.iter().map(|i| i.id.as_str()).collect();
+    assert!(all_ids.contains(&task_id.as_str()), "{all_ids:?}");
+    assert!(all_ids.contains(&report_id.as_str()), "{all_ids:?}");
+
+    // Invalid `--kind` fails loudly.
+    let bad = run_cli(
+        &env,
+        &["task", "list", "--kind", "bogus"],
+        Some(false),
+        None,
+    )
+    .unwrap_err();
+    assert!(format!("{bad:#}").contains("unknown --kind"), "{bad:#}");
+
+    // `agent friction list` continues returning reports cleanly.
+    let fric_out = run_cli(&env, &["friction", "list"], Some(false), None).unwrap();
+    assert!(fric_out.contains(&report_id), "{fric_out}");
+    assert!(!fric_out.contains(&task_id), "{fric_out}");
+}
+
+#[test]
+fn task_artifacts_prune_gone_dry_run_and_apply_marks_only_missing_checkouts_and_branches() {
+    let env = store_env("hub");
+    let mut vars = agent_termd::testing::EnvGuard::lock();
+    vars.set("AGENT_NAME", "lead");
+    vars.remove("AI_AGENT");
+    vars.remove("CLAUDECODE");
+    vars.remove("ANTIGRAVITY_AGENT");
+
+    let work = tempfile::tempdir().unwrap();
+    let repo = work.path().join("demo");
+    let wt_live = work.path().join("wt-live");
+    let wt_gone = work.path().join("wt-gone");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&wt_live).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "tester")
+            .env("GIT_AUTHOR_EMAIL", "noreply@example.invalid")
+            .env("GIT_COMMITTER_NAME", "tester")
+            .env("GIT_COMMITTER_EMAIL", "noreply@example.invalid")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    git(&["init", "-b", "main"]);
+    std::fs::write(repo.join("f.txt"), "ok\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "init"]);
+    git(&["branch", "wt/still-here"]);
+
+    // Register `demo` source checkout on store host so `--prune-gone` finds the git repo for `line` artifacts.
+    run_cli(
+        &env,
+        &[
+            "task",
+            "config",
+            "sources",
+            "set",
+            "demo",
+            &repo.display().to_string(),
+        ],
+        Some(true),
+        None,
+    )
+    .unwrap();
+
+    // Create a task, attach 4 artifacts (2 gone, 2 live), and mark it done.
+    let created: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &["task", "create", "Prune test", "--source", "demo", "--json"],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let id = created["id"].as_str().unwrap();
+    run_cli(&env, &["task", "claim", id], Some(false), None).unwrap();
+    run_cli(
+        &env,
+        &[
+            "task",
+            "update",
+            id,
+            "--add-artifact",
+            &format!("checkout:{}", wt_gone.display()),
+            "--add-artifact",
+            &format!("checkout:{}", wt_live.display()),
+            "--add-artifact",
+            "line:wt/already-deleted",
+            "--add-artifact",
+            "line:wt/still-here",
+        ],
+        Some(false),
+        None,
+    )
+    .unwrap();
+    run_cli(
+        &env,
+        &["task", "done", id, "--resolution", "landed"],
+        Some(false),
+        None,
+    )
+    .unwrap();
+
+    // Flag guardrails.
+    assert!(
+        run_cli(&env, &["task", "artifacts", "--apply"], Some(false), None).is_err(),
+        "--apply without --prune-gone must fail"
+    );
+    assert!(
+        run_cli(
+            &env,
+            &["task", "artifacts", "--prune-gone", "--mark-cleaned", "1"],
+            Some(false),
+            None,
+        )
+        .is_err(),
+        "--prune-gone with --mark-cleaned must fail"
+    );
+    assert!(
+        run_cli(
+            &env,
+            &["task", "artifacts", "--prune-gone", "--host", "otherhost"],
+            Some(false),
+            None,
+        )
+        .is_err(),
+        "--prune-gone for another host must fail"
+    );
+
+    // 1. Dry-run (`--prune-gone --json`): detects 2 gone, 2 present, mutates NOTHING.
+    let dry: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &["task", "artifacts", "--prune-gone", "--json"],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(dry["apply"], false);
+    assert_eq!(dry["checked"], 4);
+    assert_eq!(dry["gone"], 2);
+    assert_eq!(dry["marked_cleaned"], 0);
+    assert_eq!(dry["present"], 2);
+    assert_eq!(dry["skipped"], 0);
+
+    let still_uncleaned: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &["task", "artifacts", "--landed", "--uncleaned", "--json"],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(still_uncleaned.as_array().unwrap().len(), 4);
+
+    // 2. Apply (`--prune-gone --apply --json`): marks ONLY the 2 gone ones cleaned,
+    //    never deleting live checkout or live branch on disk.
+    let applied: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &["task", "artifacts", "--prune-gone", "--apply", "--json"],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(applied["apply"], true);
+    assert_eq!(applied["checked"], 4);
+    assert_eq!(applied["gone"], 2);
+    assert_eq!(applied["marked_cleaned"], 2);
+    assert_eq!(applied["present"], 2);
+    assert!(
+        wt_live.exists(),
+        "--prune-gone --apply must NEVER delete disk paths"
+    );
+
+    // 3. Only the 2 live artifacts remain uncleaned.
+    let left: serde_json::Value = serde_json::from_str(
+        &run_cli(
+            &env,
+            &["task", "artifacts", "--landed", "--uncleaned", "--json"],
+            Some(false),
+            None,
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let left_refs: Vec<&str> = left
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["ref_value"].as_str().unwrap())
+        .collect();
+    assert_eq!(left_refs.len(), 2, "{left_refs:?}");
+    assert!(left_refs.contains(&wt_live.to_str().unwrap()));
+    assert!(left_refs.contains(&"wt/still-here"));
+}

@@ -48,7 +48,7 @@ pub struct BuildArgs {
     /// Where the finished binaries go.
     #[arg(long, value_name = "DIR", default_value = "bin")]
     pub out: PathBuf,
-    /// Cargo features of `agent` (with `agent` only), separated by spaces or commas.
+    /// Cargo features of `agent` (with `agent` or `macos`), separated by spaces or commas.
     #[arg(long, value_name = "LIST", default_value = "")]
     pub features: String,
     /// macOS: codesign identity (default: the keychain's first valid one).
@@ -217,6 +217,19 @@ fn on_path(program: &str) -> bool {
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
 }
 
+fn macos_rustc_command(machine: &Machine, bin: &str, features: &str, plist: &Path) -> Command {
+    let mut cmd = machine.cargo("rustc");
+    cmd.args(["-p", bin, "--bin", bin]);
+    if bin == "agent" {
+        cmd.args(feature_flags(features));
+    }
+    cmd.args(["--", "-C"]).arg(format!(
+        "link-arg=-Wl,-sectcreate,__TEXT,__info_plist,{}",
+        plist.display()
+    ));
+    cmd
+}
+
 /// Builds `args.what`, reads the binaries back, and only then copies them out.
 pub fn build(args: &BuildArgs) -> Result<(), String> {
     let machine = Machine::discover()?;
@@ -237,13 +250,12 @@ pub fn build(args: &BuildArgs) -> Result<(), String> {
             }
             let plist = machine.checkout.join("packaging/macos/Info.plist");
             for bin in bins {
-                run(machine
-                    .cargo("rustc")
-                    .args(["-p", bin, "--bin", bin, "--", "-C"])
-                    .arg(format!(
-                        "link-arg=-Wl,-sectcreate,__TEXT,__info_plist,{}",
-                        plist.display()
-                    )))?;
+                run(&mut macos_rustc_command(
+                    &machine,
+                    bin,
+                    &args.features,
+                    &plist,
+                ))?;
             }
         }
         What::Arm64 => {
@@ -351,5 +363,49 @@ mod tests {
             Some("--features=agent/embed,agent/other,agent/third")
         );
         assert_eq!(feature_flags(" "), None);
+    }
+
+    #[test]
+    fn macos_rustc_passes_agent_features_only_to_agent_before_rustc_separator() {
+        let m = machine();
+        let plist = Path::new("/srv/me/repo/packaging/macos/Info.plist");
+        let argv = |bin: &str, features: &str| -> Vec<String> {
+            macos_rustc_command(&m, bin, features, plist)
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        let agent_embed = argv("agent", "embed");
+        let feat_pos = agent_embed
+            .iter()
+            .position(|a| a == "--features=agent/embed")
+            .expect("agent build must receive --features=agent/embed");
+        let sep_pos = agent_embed
+            .iter()
+            .position(|a| a == "--")
+            .expect("cargo rustc must include -- separator");
+        assert!(
+            feat_pos < sep_pos,
+            "--features must precede --: {agent_embed:?}"
+        );
+
+        let agent_multi = argv("agent", "embed,extra");
+        assert!(
+            agent_multi.contains(&"--features=agent/embed,agent/extra".to_owned()),
+            "{agent_multi:?}"
+        );
+
+        let agent_none = argv("agent", "");
+        assert!(
+            !agent_none.iter().any(|a| a.starts_with("--features")),
+            "empty features must omit --features: {agent_none:?}"
+        );
+
+        let busd = argv("agent-busd", "embed");
+        assert!(
+            !busd.iter().any(|a| a.starts_with("--features")),
+            "agent-busd must not receive agent features: {busd:?}"
+        );
     }
 }

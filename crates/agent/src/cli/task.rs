@@ -1,5 +1,6 @@
 //! `agent task` — fleet work items backed by the store host (`docs/TASKS.md` section 3).
 
+mod artifacts;
 mod config;
 mod format;
 mod install;
@@ -45,10 +46,11 @@ pub use preflight::{
     CheckStatus, PREFLIGHT, PUSH_SCAN_REMINDER, PreflightArgs, PreflightCheck, PreflightMode,
     PreflightReport, preflight_def, run_preflight,
 };
+pub use artifacts::{ARTIFACTS, ArtifactsArgs, artifacts_def, run_artifacts};
 pub use query::{
-    ARTIFACTS, ArtifactsArgs, EXPORT, ExportArgs, IMPORT, ImportArgs, LIST, ListArgs, RECONCILE,
-    ReconcileArgs, SHOW, ShowArgs, artifacts_def, export_def, import_def, list_def, reconcile_def,
-    run_artifacts, run_export, run_import, run_list, run_reconcile, run_show, show_def,
+    EXPORT, ExportArgs, IMPORT, ImportArgs, LIST, ListArgs, RECONCILE, ReconcileArgs, SHOW,
+    ShowArgs, export_def, import_def, list_def, reconcile_def, run_export, run_import, run_list,
+    run_reconcile, run_show, show_def,
 };
 pub use update::{UPDATE, UpdateArgs, run_update, update_def};
 

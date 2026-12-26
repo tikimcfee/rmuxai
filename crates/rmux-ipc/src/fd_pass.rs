@@ -562,6 +562,14 @@ mod tests {
         let (x1, y1) = UnixStream::pair().expect("fd1");
         let (x2, y2) = UnixStream::pair().expect("fd2");
         let (x3, y3) = UnixStream::pair().expect("fd3");
+        // Set read timeouts BEFORE closing the peer ends (`x1..x3`): on macOS XNU,
+        // `setsockopt(SO_RCVTIMEO)` returns `EINVAL` once the peer has closed.
+        y1.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set_read_timeout y1");
+        y2.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set_read_timeout y2");
+        y3.set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set_read_timeout y3");
 
         // Send 3 FDs into `max_fds = 1`.
         assert_eq!(
@@ -579,8 +587,6 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
 
         for (i, mut peer) in [y1, y2, y3].into_iter().enumerate() {
-            peer.set_read_timeout(Some(Duration::from_secs(2)))
-                .expect("set_read_timeout");
             let mut one = [0u8; 1];
             assert_eq!(
                 peer.read(&mut one).expect("peer read"),

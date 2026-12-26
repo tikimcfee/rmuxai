@@ -1,4 +1,8 @@
-Artifacts lists tracked checkouts, lines, agents, jobs, and friction items linked to tasks (for cleanup queries; nothing is deleted automatically), or marks an artifact cleaned with `--mark-cleaned ID`.
+Artifacts lists tracked checkouts, lines, agents, jobs, and friction items
+linked to tasks (for cleanup queries; nothing is deleted automatically), marks
+an artifact cleaned with `--mark-cleaned ID`, or scans landed uncleaned
+artifacts on this host with `--prune-gone` (dry-run by default; pass `--apply`
+to mark already-gone checkouts and git branches cleaned in the store).
 
 Usage:
   agent task artifacts [id] [flags]
@@ -8,14 +12,18 @@ Examples:
   agent task artifacts --landed --uncleaned
   agent task artifacts --landed --uncleaned --host laptop --source rmuxai --json
   agent task artifacts --mark-cleaned 4
+  agent task artifacts --prune-gone
+  agent task artifacts --prune-gone --apply
 
 Flags:
+      --apply              With --prune-gone, mark already-gone artifacts cleaned in the store
   -h, --help               help for artifacts
       --host string        Filter by host
       --json               Print as JSON
       --kind string        Filter by kind: checkout, line, agent, job, friction
       --landed             Only artifacts on done tasks
       --mark-cleaned int   Mark this artifact ID as cleaned
+      --prune-gone         Scan landed uncleaned artifacts on this host and report already-gone checkouts/lines (dry-run unless --apply)
       --source string      Filter by source name
       --store string       Target task store host (default: local store or active stores)
       --uncleaned          Only artifacts not yet marked cleaned

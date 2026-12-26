@@ -3,7 +3,7 @@
 use agent_manage::{MessageLine, SessionState, Slice, host_slices};
 
 use crate::agents;
-use crate::follow::{BusLine, Ended, Follow, ItemKind, StatusEvent};
+use crate::follow::{BusLine, Ended, Follow, ItemKind, StatusEvent, is_valid_item_id};
 use crate::messages::LiveIngest;
 
 use super::{Effect, Model};
@@ -423,7 +423,13 @@ impl Model {
             // usage`): read its usage slice alone, never the fleet.
             "usage" => self.read_host(host, &[Slice::Usage]),
             "tasks" => {
-                if !self.has_view || !self.wanted_slices.contains(&Slice::Tasks) {
+                if !self.has_view {
+                    return Effect::None;
+                }
+                if !id.is_empty() && !is_valid_item_id(ItemKind::Task, id.trim()) {
+                    return Effect::None;
+                }
+                let tasks_eff = if !self.wanted_slices.contains(&Slice::Tasks) {
                     Effect::None
                 } else if id.is_empty() {
                     self.refresh_fleet_slices_versioned(
@@ -434,7 +440,12 @@ impl Model {
                     )
                 } else {
                     self.read_item(ItemKind::Task, id)
-                }
+                };
+                // Friction reports live in the task store and emit Changed("tasks") only;
+                // refresh the compat host Slice::Friction too whenever wanted.
+                let friction_eff =
+                    self.read_host_versioned(host, &[Slice::Friction], bus_instance, host_ver);
+                Effect::combine(tasks_eff, friction_eff)
             }
             "" => {
                 let wanted = host_slices(&self.wanted_slices_vec());

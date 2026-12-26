@@ -167,10 +167,11 @@ impl Runner for MockRunner {
             t.sha256,
             "transfer sha matches source"
         );
+        let sudo = if t.use_sudo { " sudo" } else { "" };
         self.calls
             .lock()
             .unwrap()
-            .push(format!("install {key} mode {}", t.mode));
+            .push(format!("install {key} mode {}{sudo}", t.mode));
         self.files.lock().unwrap().insert(key, t.sha256.clone());
         Ok(())
     }
@@ -1039,6 +1040,7 @@ fn system_local_install_rejects_sha_mismatch_and_cleans_up() {
                 remote_dst_rel: "tool".into(),
                 mode: "0755".into(),
                 sha256: sha256_bytes(b"something else"),
+                use_sudo: false,
             },
         )
         .unwrap_err();
@@ -1258,6 +1260,7 @@ fn remote_install_script_is_atomic_and_verifies_sha() {
         remote_dst_rel: "sub/tool".into(),
         mode: "0750".into(),
         sha256,
+        use_sudo: false,
     };
     let dst = home.path().join(".local/bin/sub/tool");
 
@@ -1336,6 +1339,7 @@ fn ssh_install_command_survives_outer_login_shell() {
         remote_dst_rel: "demo".into(),
         mode: "0755".into(),
         sha256: sha256_bytes(payload),
+        use_sudo: false,
     };
     let script = install_script(&t).unwrap();
     // Simulate OpenSSH joining remote argv and passing to the remote login shell.
@@ -1344,6 +1348,203 @@ fn ssh_install_command_survives_outer_login_shell() {
     assert_eq!(o.exit_code, 0, "{o:?}");
     let dst = home.path().join(".local/bin/demo");
     assert_eq!(std::fs::read(&dst).unwrap(), payload);
+}
+
+#[test]
+fn remote_and_local_sudo_install_stage_verify_backup_and_replace_atomically() {
+    let work = tempfile::tempdir().unwrap();
+    let home = work.path().join("home");
+    let fake_bin = work.path().join("fake-bin");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    let sudo_log = work.path().join("sudo.log");
+
+    // Fake `sudo` that requires `-n`, logs the command, and executes it without root.
+    let fake_sudo = fake_bin.join("sudo");
+    write_exe(
+        &fake_sudo,
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" != \"-n\" ]; then echo \"missing -n\" >&2; exit 99; fi\nshift\nprintf '%s\\n' \"$*\" >> {}\nexec \"$@\"\n",
+            fleet_deploy::transport::sh_quote(&sudo_log.display().to_string())
+        ),
+    );
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let run_sh_with_fake_sudo = |script: &str, stdin: &[u8]| -> CmdOutput {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("sh")
+            .args(["-c", script])
+            .env("HOME", &home)
+            .env("PATH", &path_env)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin).unwrap();
+        let out = child.wait_with_output().unwrap();
+        CmdOutput {
+            exit_code: out.status.code().unwrap_or(1),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    };
+
+    let dst_dir = work.path().join("usr-local-bin");
+    let make_transfer = |src: PathBuf, sha256: String| FileTransfer {
+        local_src: src,
+        remote_bin_dir: dst_dir.display().to_string(),
+        remote_dst_rel: "sys-tool".into(),
+        mode: "0755".into(),
+        sha256,
+        use_sudo: true,
+    };
+
+    // 1. Remote `install_script` with `use_sudo = true` contains expected `sudo -n` commands
+    //    and rejects a SHA-256 mismatch BEFORE invoking `sudo` at all.
+    let v1 = b"sys-tool-v1";
+    let bad_script = install_script(&make_transfer(
+        PathBuf::from("/unused"),
+        sha256_bytes(b"different"),
+    ))
+    .unwrap();
+    assert!(
+        bad_script.contains("sudo -n install -m 0755"),
+        "{bad_script}"
+    );
+    assert!(
+        bad_script.contains("sudo -n mv -f \"$tmp\" \"$dst\""),
+        "{bad_script}"
+    );
+    let bad_out = run_sh_with_fake_sudo(&bad_script, v1);
+    assert_ne!(bad_out.exit_code, 0);
+    assert!(bad_out.stderr.contains("sha256 mismatch"), "{bad_out:?}");
+    assert!(
+        !sudo_log.exists(),
+        "sudo must NOT be called when staged SHA-256 mismatches"
+    );
+
+    // 2. Fresh remote install + second install creating `.prev` backup.
+    let s1 = install_script(&make_transfer(PathBuf::from("/unused"), sha256_bytes(v1))).unwrap();
+    let o1 = run_sh_with_fake_sudo(&s1, v1);
+    assert_eq!(o1.exit_code, 0, "{o1:?}");
+    let dst = dst_dir.join("sys-tool");
+    assert_eq!(std::fs::read(&dst).unwrap(), v1);
+    assert_eq!(
+        std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert!(!dst_dir.join("sys-tool.prev").exists());
+
+    let v2 = b"sys-tool-v2";
+    let s2 = install_script(&make_transfer(PathBuf::from("/unused"), sha256_bytes(v2))).unwrap();
+    let o2 = run_sh_with_fake_sudo(&s2, v2);
+    assert_eq!(o2.exit_code, 0, "{o2:?}");
+    assert_eq!(std::fs::read(&dst).unwrap(), v2);
+    assert_eq!(std::fs::read(dst_dir.join("sys-tool.prev")).unwrap(), v1);
+    let logged = std::fs::read_to_string(&sudo_log).unwrap();
+    assert!(logged.contains("install -m 0755"), "{logged}");
+    assert!(logged.contains("cp -p"), "{logged}");
+    assert!(logged.contains("mv -f"), "{logged}");
+
+    // 3. Local `install_local_with_sudo`: validates SHA before sudo, backs up v2 -> .prev, writes v3.
+    let _ = std::fs::remove_file(&sudo_log);
+    let src_v3 = work.path().join("src-v3");
+    let v3 = b"sys-tool-v3";
+    std::fs::write(&src_v3, v3).unwrap();
+    let bad_local = fleet_deploy::transport::install_local_with_sudo(
+        &make_transfer(src_v3.clone(), sha256_bytes(b"wrong")),
+        fake_sudo.as_os_str(),
+    );
+    assert!(bad_local.is_err());
+    assert!(
+        !sudo_log.exists(),
+        "local sudo must not be called on sha256 mismatch"
+    );
+
+    fleet_deploy::transport::install_local_with_sudo(
+        &make_transfer(src_v3, sha256_bytes(v3)),
+        fake_sudo.as_os_str(),
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(&dst).unwrap(), v3);
+    assert_eq!(std::fs::read(dst_dir.join("sys-tool.prev")).unwrap(), v2);
+
+    // 4. `use_sudo = false` script stays free of `sudo`.
+    let non_sudo = install_script(&FileTransfer {
+        local_src: PathBuf::from("/unused"),
+        remote_bin_dir: "~/.local/bin".into(),
+        remote_dst_rel: "plain".into(),
+        mode: "0755".into(),
+        sha256: sha256_bytes(v1),
+        use_sudo: false,
+    })
+    .unwrap();
+    assert!(
+        !non_sudo.contains("sudo"),
+        "use_sudo=false must remain 100% free of sudo: {non_sudo}"
+    );
+}
+
+#[test]
+fn engine_push_passes_use_sudo_to_runner_transfer_and_plan() {
+    let o = Outputs::new();
+    let cfg = load(
+        &format!(
+            r#"
+[packages.systool]
+repo = "{repo}"
+[packages.systool.builds.linux]
+cmd = "make build"
+outputs = [{{ src = "agent", dst = "sys-tool", mode = "0755" }}]
+
+[endpoints.tablet]
+transport = "ssh"
+ssh = "tablet-ssh"
+target = "linux"
+bin_dir = "/usr/local/bin"
+[endpoints.tablet.packages.systool]
+strategy = "push"
+use_sudo = true
+"#,
+            repo = o.dir.path().display()
+        ),
+        &o,
+    );
+    let r = MockRunner::new();
+    let p = engine::plan(&cfg, &r, &Filter::default()).unwrap();
+    assert_eq!(p.items.len(), 1);
+    assert!(
+        p.items[0]
+            .steps
+            .iter()
+            .any(|s| s.starts_with("push (sudo) ") && s.contains("/usr/local/bin/sys-tool")),
+        "{:#?}",
+        p.items[0].steps
+    );
+
+    let rep = engine::deploy(
+        &cfg,
+        &r,
+        &DeployOptions {
+            apply: true,
+            skip_build: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep.entries[0].outcome, DeployOutcome::Deployed);
+    let calls = r.calls.lock().unwrap();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c == "install tablet:/usr/local/bin/sys-tool mode 0755 sudo"),
+        "runner must receive FileTransfer with use_sudo=true: {calls:#?}"
+    );
 }
 
 #[test]

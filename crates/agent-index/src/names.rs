@@ -114,6 +114,17 @@ pub fn slug(heading: &str) -> String {
     out
 }
 
+/// Whether `q` is a specific code-shaped / compound name (`snake_case`,
+/// `CamelCase`, dotted filename like `deliver.rs`, kebab-case, etc.) rather
+/// than a plain single English word like `wheel`, `spin`, or `effort`.
+pub fn is_specific_exact_name(q: &str) -> bool {
+    let q = q.trim();
+    if q.is_empty() || q.chars().any(char::is_whitespace) {
+        return false;
+    }
+    split_words(q).len() > 1 || q.contains(['_', '.', '-', ':', '/'])
+}
+
 /// The query's terms: words of letters, digits and `_` (an identifier stays
 /// one term), lowercased.
 pub fn query_terms(q: &str) -> Vec<String> {

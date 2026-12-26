@@ -74,6 +74,7 @@ pub struct FileTransfer {
     pub remote_dst_rel: String,
     pub mode: String,
     pub sha256: String,
+    pub use_sudo: bool,
 }
 
 /// Side-effect boundary for `fleet-deploy` (real implementation in

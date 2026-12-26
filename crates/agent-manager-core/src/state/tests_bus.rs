@@ -477,7 +477,28 @@ fn selective_refresh_on_changed_event() {
     assert_eq!(r.slices, vec![Slice::History]);
     m.host_read_done(&r, Ok(host_view("hub")), now());
 
-    // tasks with empty id falls back to refreshing ONLY that fleet slice (fresh).
+    // tasks with empty id refreshes the fleet Tasks slice AND the compat Friction host slice when both are wanted.
+    let tasks_and_fric = m.on_bus(&changed("hub", "tasks"));
+    assert_eq!(
+        refresh_effects(&tasks_and_fric),
+        vec![(vec![Slice::Tasks], true)]
+    );
+    assert_eq!(read_hosts(&tasks_and_fric), vec!["hub"]);
+    let Effect::Batch(parts) = tasks_and_fric else {
+        panic!("expected Batch(Refresh(Tasks), ReadHosts(Friction)), got {tasks_and_fric:?}");
+    };
+    let fric_read = parts
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::ReadHosts(mut rs) => Some(rs.remove(0)),
+            _ => None,
+        })
+        .expect("expected Friction host read");
+    assert_eq!(fric_read.slices, vec![Slice::Friction]);
+    m.host_read_done(&fric_read, Ok(host_view("hub")), now());
+
+    // Without Slice::Friction wanted, tasks refreshes ONLY Slice::Tasks.
+    m.unwant_slice(Slice::Friction);
     assert_eq!(
         m.on_bus(&changed("hub", "tasks")),
         Effect::Refresh {

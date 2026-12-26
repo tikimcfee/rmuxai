@@ -583,9 +583,10 @@ fn planned_steps(
     steps
 }
 
-fn push_line(o: &LocalOutput, bin_dir: &str) -> String {
+fn push_line(o: &LocalOutput, bin_dir: &str, use_sudo: bool) -> String {
+    let verb = if use_sudo { "push (sudo)" } else { "push" };
     format!(
-        "push {} -> {}/{}",
+        "{verb} {} -> {}/{}",
         o.src.display(),
         bin_dir.trim_end_matches('/'),
         o.dst
@@ -825,6 +826,7 @@ fn plan_with(
                 }
                 let outputs = local_outputs(pair.pkg, push_target(&pair));
                 let bin = bin_dir(&pair);
+                let use_sudo = pair.binding.use_sudo;
                 match hash_outputs(&outputs) {
                     Ok(Some(hashes)) => {
                         match differing_outputs(runner, target, bin, &outputs, &hashes) {
@@ -843,8 +845,10 @@ fn plan_with(
                                     });
                                 } else if let Some(rev) = version_lacks_rev {
                                     if !skip_build {
-                                        push_lines =
-                                            outputs.iter().map(|o| push_line(o, bin)).collect();
+                                        push_lines = outputs
+                                            .iter()
+                                            .map(|o| push_line(o, bin, use_sudo))
+                                            .collect();
                                         item.reason.get_or_insert_with(|| {
                                             format!(
                                                 "local build outputs match remote, but installed version lacks {}; rebuild & push",
@@ -868,18 +872,26 @@ fn plan_with(
                                 }
                             }
                             Ok(d) => {
-                                push_lines =
-                                    d.iter().map(|&i| push_line(&outputs[i], bin)).collect();
+                                push_lines = d
+                                    .iter()
+                                    .map(|&i| push_line(&outputs[i], bin, use_sudo))
+                                    .collect();
                             }
                             Err(e) => {
                                 item.reason
                                     .get_or_insert(format!("cannot compare remote: {e:#}"));
-                                push_lines = outputs.iter().map(|o| push_line(o, bin)).collect();
+                                push_lines = outputs
+                                    .iter()
+                                    .map(|o| push_line(o, bin, use_sudo))
+                                    .collect();
                             }
                         }
                     }
                     Ok(None) | Err(_) => {
-                        push_lines = outputs.iter().map(|o| push_line(o, bin)).collect();
+                        push_lines = outputs
+                            .iter()
+                            .map(|o| push_line(o, bin, use_sudo))
+                            .collect();
                     }
                 }
             }
@@ -1110,9 +1122,12 @@ fn apply_pair(
                         remote_dst_rel: o.dst.clone(),
                         mode: o.mode.clone(),
                         sha256: hashes[i].clone(),
+                        use_sudo: pair.binding.use_sudo,
                     },
                 )?;
-                entry.actions_taken.push(push_line(o, bin));
+                entry
+                    .actions_taken
+                    .push(push_line(o, bin, pair.binding.use_sudo));
             }
         }
         Strategy::RemoteBuild => {

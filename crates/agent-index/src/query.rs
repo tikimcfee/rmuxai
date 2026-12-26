@@ -895,17 +895,29 @@ fn search_entities(
             2
         }
     };
+    let lexical_ids: HashSet<&str> = lists
+        .iter()
+        .filter(|(name, _)| !matches!(*name, "semantic" | "trigram" | "trigram here" | "typo"))
+        .flat_map(|(_, ids)| ids.iter().map(String::as_str))
+        .collect();
     let best_tier = exact
         .iter()
         .chain(pinned.iter())
         .chain(rare.iter())
-        .chain(score.keys())
+        .chain(score.keys().filter(|id| lexical_ids.contains(id.as_str())))
         .map(|id| tier(id))
         .min()
         .unwrap_or(2);
+    let specific_exact = names::is_specific_exact_name(&o.query);
+    let best_exact_tier = exact.iter().map(|id| tier(id)).min().unwrap_or(2);
+    let best_rare_tier = rare.iter().map(|id| tier(id)).min().unwrap_or(2);
     let pin_counts = |id: &str| tier(id) <= best_tier;
+    let exact_pin_counts =
+        |id: &str| pin_counts(id) || (specific_exact && tier(id) <= best_exact_tier);
+    let rare_pin_counts =
+        |id: &str| pin_counts(id) || (specific_exact && tier(id) <= best_rare_tier);
     for (i, id) in rare.iter().enumerate() {
-        if !pin_counts(id) {
+        if !rare_pin_counts(id) {
             continue;
         }
         *score.entry(id.clone()).or_insert(0.0) += 1.5 - i as f64 * 0.001;
@@ -915,7 +927,7 @@ fn search_entities(
         );
     }
     for (i, id) in exact.iter().enumerate() {
-        if !pin_counts(id) {
+        if !exact_pin_counts(id) {
             explain
                 .entry(id.clone())
                 .or_default()

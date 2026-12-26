@@ -87,7 +87,7 @@ install-tools: build-tools
 # says whether this one is). CODESIGN_IDENTITY defaults to the keychain's first valid identity.
 SIGN_FLAGS = $(if $(CODESIGN_IDENTITY),--identity "$(CODESIGN_IDENTITY)")
 macos:
-	$(XTASK) build macos --out $(BUILD_DIR) $(SIGN_FLAGS)
+	$(XTASK) build macos --out $(BUILD_DIR) --features "$(AGENT_FEATURES)" $(SIGN_FLAGS)
 
 signing-session:
 	@$(XTASK) signing-session $(SIGN_FLAGS)

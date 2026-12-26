@@ -292,11 +292,13 @@ impl ScoredPool {
             }
         }
         // v1's pins and tiers.
-        // Only lexical/exact/label/rare matches (never dense `semantic*` lists, which
-        // return `list_depth` caller-project rows for every query regardless of topic)
-        // establish a nearer tier that suppresses pins in other projects. A `project`
-        // entity matching the query name stays pinned unless the caller's own project
-        // has a tier-0 exact match.
+        // Only lexical/exact/label/rare matches (never dense `semantic*`, fuzzy
+        // `trigram*`, or `typo` lists) establish a nearer tier that suppresses
+        // pins in other projects. A `project` entity matching the query name stays
+        // pinned unless the caller's own project has a tier-0 exact match, and a
+        // specific code-shaped/compound exact name (e.g. `refresh_hidden_terminals`,
+        // `WallLayout`, `deliver.rs`) stays pinned at its nearest exact-match tier
+        // so weak split-word own-project noise cannot demote the only definition.
         let tier = |id: &str| -> u8 {
             let p = model::project_of_id(id);
             if !o.caller_project.is_empty() && p == o.caller_project {
@@ -311,7 +313,7 @@ impl ScoredPool {
             cands.get(id).is_some_and(|c| {
                 c.lists.iter().any(|(name, _, _)| {
                     let base = name.rsplit_once(": ").map_or(name.as_str(), |(_, t)| t);
-                    !base.starts_with("semantic")
+                    !base.starts_with("semantic") && !base.starts_with("trigram") && base != "typo"
                 })
             })
         };
@@ -334,12 +336,19 @@ impl ScoredPool {
         } else {
             HashSet::new()
         };
+        let specific_exact = crate::names::is_specific_exact_name(&o.query);
+        let best_exact_tier = pins.exact.iter().map(|id| tier(id)).min().unwrap_or(2);
+        let best_rare_tier = pins.rare.iter().map(|id| tier(id)).min().unwrap_or(2);
         let pin_counts = |id: &str| tier(id) <= best_tier || exact_project_ids.contains(id);
+        let exact_pin_counts =
+            |id: &str| pin_counts(id) || (specific_exact && tier(id) <= best_exact_tier);
+        let rare_pin_counts =
+            |id: &str| pin_counts(id) || (specific_exact && tier(id) <= best_rare_tier);
         // The entities a pin put up (`Hit::pinned`): a rare identifier's files,
         // a name's definitions, a whole-query label's entities.
         let mut pinned_ids: HashSet<String> = HashSet::new();
         for (i, id) in pins.rare.iter().enumerate() {
-            if !pin_counts(id) {
+            if !rare_pin_counts(id) {
                 continue;
             }
             pinned_ids.insert(id.clone());
@@ -354,7 +363,7 @@ impl ScoredPool {
             );
         }
         for (i, id) in pins.exact.iter().enumerate() {
-            if !pin_counts(id) {
+            if !exact_pin_counts(id) {
                 explain
                     .entry(id.clone())
                     .or_default()
@@ -655,5 +664,186 @@ impl SelectionConfig<'_> {
             }
         }
         chosen
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cand(project: &str, kind: &str, rel: &str, rrf: f64, lists: &[(&str, i64, f64)]) -> Cand {
+        Cand {
+            corpus: "code".into(),
+            kind: kind.into(),
+            project: project.into(),
+            rel: rel.into(),
+            importance: 1.0,
+            rrf,
+            lists: lists
+                .iter()
+                .map(|(n, r, s)| ((*n).to_string(), *r, *s))
+                .collect(),
+            origin_host: String::new(),
+            file_content_key: String::new(),
+        }
+    }
+
+    #[test]
+    fn exact_symbol_pin_in_other_project_beats_weak_own_project_noise() {
+        let cfg = Config::default();
+        let mut near = HashMap::new();
+        near.insert("proj_a".to_string(), cfg.priors.own_project);
+
+        let o = SearchOptions {
+            query: "refresh_hidden_terminals".into(),
+            caller_project: "proj_a".into(),
+            limit: 10,
+            ..Default::default()
+        };
+
+        let mut cands = HashMap::new();
+        // Project A (caller's own project): weak split-word BM25 + trigram hits on
+        // "refresh" and "terminals", NO exact definition of `refresh_hidden_terminals`.
+        cands.insert(
+            "proj_a:src/terminals.rs#refresh_terminals".into(),
+            cand(
+                "proj_a",
+                "symbol",
+                "src/terminals.rs",
+                0.045,
+                &[
+                    ("bm25 here", 1, 2.1),
+                    ("lexical here", 1, 0.3),
+                    ("trigram here", 1, 0.4),
+                ],
+            ),
+        );
+        // Project B (another project): the ONLY exact definition of `refresh_hidden_terminals`.
+        let exact_id = "proj_b:src/app.rs#refresh_hidden_terminals".to_string();
+        cands.insert(
+            exact_id.clone(),
+            cand("proj_b", "symbol", "src/app.rs", 0.032, &[("bm25", 1, 8.5)]),
+        );
+
+        let exact = vec![exact_id.clone()];
+        let pins = PinInputs {
+            exact: &exact,
+            pinned: &[],
+            rare: &[],
+            mapping: &[],
+        };
+        let mut scored = ScoredPool::from_fused(&cfg, &o, &cands, &near, &pins);
+        let scope = PriorScope {
+            origin_filter: None,
+            has_multi_origin: false,
+            caller_origin: String::new(),
+            under_targets: false,
+            asks_tests: false,
+            max_imp: 1.0,
+        };
+        scored.apply_priors(&cfg, &o, &cands, &near, &scope);
+
+        assert!(
+            scored.pinned_ids.contains(&exact_id),
+            "exact symbol in proj_b must stay pinned despite weak proj_a lexical noise"
+        );
+        let order = scored.sorted_order();
+        assert_eq!(
+            order[0].0, exact_id,
+            "pinned exact symbol in proj_b must outrank weak own-project hits: {order:?}"
+        );
+    }
+
+    #[test]
+    fn exact_symbol_in_own_project_still_suppresses_other_project_pin() {
+        let cfg = Config::default();
+        let mut near = HashMap::new();
+        near.insert("proj_a".to_string(), cfg.priors.own_project);
+
+        let o = SearchOptions {
+            query: "refresh_hidden_terminals".into(),
+            caller_project: "proj_a".into(),
+            limit: 10,
+            ..Default::default()
+        };
+
+        let a_id = "proj_a:src/app.rs#refresh_hidden_terminals".to_string();
+        let b_id = "proj_b:src/app.rs#refresh_hidden_terminals".to_string();
+        let mut cands = HashMap::new();
+        cands.insert(
+            a_id.clone(),
+            cand("proj_a", "symbol", "src/app.rs", 0.03, &[("bm25", 2, 5.0)]),
+        );
+        cands.insert(
+            b_id.clone(),
+            cand("proj_b", "symbol", "src/app.rs", 0.04, &[("bm25", 1, 6.0)]),
+        );
+
+        let exact = vec![b_id.clone(), a_id.clone()];
+        let pins = PinInputs {
+            exact: &exact,
+            pinned: &[],
+            rare: &[],
+            mapping: &[],
+        };
+        let mut scored = ScoredPool::from_fused(&cfg, &o, &cands, &near, &pins);
+        let scope = PriorScope {
+            origin_filter: None,
+            has_multi_origin: false,
+            caller_origin: String::new(),
+            under_targets: false,
+            asks_tests: false,
+            max_imp: 1.0,
+        };
+        scored.apply_priors(&cfg, &o, &cands, &near, &scope);
+
+        assert!(scored.pinned_ids.contains(&a_id));
+        assert!(!scored.pinned_ids.contains(&b_id));
+        let order = scored.sorted_order();
+        assert_eq!(order[0].0, a_id, "{order:?}");
+    }
+
+    #[test]
+    fn trigram_only_noise_in_own_project_does_not_suppress_single_word_exact_pin() {
+        let cfg = Config::default();
+        let mut near = HashMap::new();
+        near.insert("proj_a".to_string(), cfg.priors.own_project);
+
+        let o = SearchOptions {
+            query: "zebra".into(),
+            caller_project: "proj_a".into(),
+            limit: 10,
+            ..Default::default()
+        };
+
+        let b_id = "proj_b:src/zoo.rs#zebra".to_string();
+        let mut cands = HashMap::new();
+        cands.insert(
+            "proj_a:src/math.rs#algebra".into(),
+            cand(
+                "proj_a",
+                "symbol",
+                "src/math.rs",
+                0.02,
+                &[("trigram here", 1, 0.35)],
+            ),
+        );
+        cands.insert(
+            b_id.clone(),
+            cand("proj_b", "symbol", "src/zoo.rs", 0.03, &[("bm25", 1, 4.0)]),
+        );
+
+        let exact = vec![b_id.clone()];
+        let pins = PinInputs {
+            exact: &exact,
+            pinned: &[],
+            rare: &[],
+            mapping: &[],
+        };
+        let scored = ScoredPool::from_fused(&cfg, &o, &cands, &near, &pins);
+        assert!(
+            scored.pinned_ids.contains(&b_id),
+            "fuzzy trigram-only hit in proj_a must not suppress exact pin in proj_b"
+        );
     }
 }

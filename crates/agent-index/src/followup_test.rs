@@ -402,6 +402,75 @@ fn the_callers_project_and_its_dependencies_come_first() {
 }
 
 #[test]
+fn exact_compound_symbol_in_another_project_beats_weak_own_project_noise() {
+    let dir = temp();
+    let root = std::fs::canonicalize(dir.path()).unwrap().join("dev");
+    let mk = |name: &str, files: &[(&str, &str)]| {
+        let p = root.join(name);
+        for (rel, body) in files {
+            write(&p, rel, body);
+        }
+    };
+    // Project A has multiple weak mentions of the component words ("refresh",
+    // "hidden", "terminals") and a similar symbol name, but does NOT define
+    // `refresh_hidden_terminals`.
+    mk(
+        "proj_a",
+        &[
+            ("Cargo.toml", "[package]\nname = \"proj_a\"\n"),
+            (
+                "src/term.rs",
+                "/// Refresh terminals and track hidden terminal panes.\npub fn refresh_terminals() {}\n/// Hidden terminal helper.\npub fn hidden_terminals() {}\n",
+            ),
+            (
+                "docs/notes.md",
+                "# Terminals\n\nRefresh hidden terminals periodically when panes wake.\n",
+            ),
+        ],
+    );
+    // Project B holds the ONLY exact definition of `refresh_hidden_terminals`.
+    mk(
+        "proj_b",
+        &[
+            ("Cargo.toml", "[package]\nname = \"proj_b\"\n"),
+            (
+                "src/app.rs",
+                "/// Refreshes hidden terminals on layout sync.\npub fn refresh_hidden_terminals() {}\n",
+            ),
+        ],
+    );
+
+    let mut ix = Index::open(&root.parent().unwrap().join("index.db")).unwrap();
+    crate::roots::add_root(&ix, &root, "full").unwrap();
+    crawl(&mut ix, &CrawlOptions::default()).unwrap();
+
+    let res = search(
+        &ix.conn,
+        &SearchOptions {
+            query: "refresh_hidden_terminals".into(),
+            caller_project: "proj_a".into(),
+            limit: 10,
+            ..Default::default()
+        },
+        &NoSemantic,
+    )
+    .unwrap();
+    assert_eq!(
+        res.hits[0].id, "proj_b:src/app.rs#refresh_hidden_terminals",
+        "exact symbol definition in proj_b must rank #1 over weak proj_a noise: {:#?}",
+        res.hits
+    );
+    assert!(
+        res.hits[0]
+            .explain
+            .iter()
+            .any(|e| e == "named \"refresh_hidden_terminals\""),
+        "expected exact-name pin explanation, got: {:?}",
+        res.hits[0].explain
+    );
+}
+
+#[test]
 fn what_made_a_dev_tree_index_eighteen_gigabytes_stays_out() {
     let dir = temp();
     let root = std::fs::canonicalize(dir.path()).unwrap().join("dev");

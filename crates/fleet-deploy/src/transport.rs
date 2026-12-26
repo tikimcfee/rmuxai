@@ -508,9 +508,14 @@ fn validate_mode(mode: &str) -> Result<u32> {
 }
 
 /// Remote `sh -c` script installing stdin atomically at
-/// `<remote_bin_dir>/<remote_dst_rel>`: write `<dst>.new`, verify its SHA-256
-/// (removing it on mismatch), `chmod`, back up a differing `<dst>` to
-/// `<dst>.prev` (via `<dst>.prev.new`), then `mv -f <dst>.new <dst>`.
+/// `<remote_bin_dir>/<remote_dst_rel>`:
+/// - When `!transfer.use_sudo`: write `<dst>.new`, verify its SHA-256 (removing
+///   it on mismatch), `chmod`, back up a differing `<dst>` to `<dst>.prev`
+///   (via `<dst>.prev.new`), then `mv -f <dst>.new <dst>`.
+/// - When `transfer.use_sudo`: stage stdin in a private temp dir and verify its
+///   SHA-256 BEFORE invoking `sudo -n`, then `sudo -n mkdir -p`, `sudo -n
+///   install -m <mode>` to `<dst>.new`, `.prev` backup via `sudo -n cp -p` +
+///   `sudo -n mv -f`, and atomic `sudo -n mv -f <dst>.new <dst>`.
 pub fn install_script(transfer: &FileTransfer) -> Result<String> {
     let want = transfer.sha256.to_ascii_lowercase();
     if !is_sha256_hex(&want) {
@@ -525,8 +530,9 @@ pub fn install_script(transfer: &FileTransfer) -> Result<String> {
         sh_quote(&transfer.remote_dst_rel)
     ));
     s.push_str(&format!("want={}\n", sh_quote(&want)));
-    s.push_str(
-        r#"tmp="$dst.new"
+    if !transfer.use_sudo {
+        s.push_str(
+            r#"tmp="$dst.new"
 fail() { rm -f "$tmp" "$dst.prev.new"; echo "$1" >&2; exit 1; }
 mkdir -p "$(dirname "$dst")" || fail "cannot create directory for $dst"
 cat >"$tmp" || fail "cannot write $tmp"
@@ -534,13 +540,13 @@ got=$(fd_sha256 "$tmp") || fail "cannot hash $tmp"
 got=${got%% *}
 [ "$got" = "$want" ] || fail "sha256 mismatch on $tmp: got $got, want $want"
 "#,
-    );
-    s.push_str(&format!(
-        "chmod {} \"$tmp\" || fail \"cannot chmod $tmp\"\n",
-        transfer.mode
-    ));
-    s.push_str(
-        r#"if [ -e "$dst" ]; then
+        );
+        s.push_str(&format!(
+            "chmod {} \"$tmp\" || fail \"cannot chmod $tmp\"\n",
+            transfer.mode
+        ));
+        s.push_str(
+            r#"if [ -e "$dst" ]; then
   cur=$(fd_sha256 "$dst") || cur=
   cur=${cur%% *}
   if [ "$cur" != "$want" ]; then
@@ -549,6 +555,47 @@ got=${got%% *}
   fi
 fi
 mv -f "$tmp" "$dst" || fail "cannot move $tmp into place"
+"#,
+        );
+        return Ok(s);
+    }
+
+    s.push_str(
+        r#"stage_dir=$(mktemp -d) || { echo "cannot create staging dir" >&2; exit 1; }
+stage="$stage_dir/payload"
+cleanup_stage() { rm -rf "$stage_dir"; }
+trap cleanup_stage EXIT
+tmp="$dst.new"
+staged_dest=0
+fail() {
+  if [ "$staged_dest" = "1" ]; then
+    sudo -n rm -f "$tmp" "$dst.prev.new" 2>/dev/null || true
+  fi
+  echo "$1" >&2
+  exit 1
+}
+cat >"$stage" || fail "cannot write staging file"
+got=$(fd_sha256 "$stage") || fail "cannot hash staging file"
+got=${got%% *}
+[ "$got" = "$want" ] || fail "sha256 mismatch on $tmp: got $got, want $want"
+sudo -n mkdir -p "$(dirname "$dst")" || fail "cannot create directory for $dst"
+staged_dest=1
+"#,
+    );
+    s.push_str(&format!(
+        "sudo -n install -m {} \"$stage\" \"$tmp\" || fail \"cannot install $tmp\"\n",
+        transfer.mode
+    ));
+    s.push_str(
+        r#"if [ -e "$dst" ]; then
+  cur=$(fd_sha256 "$dst") || cur=
+  cur=${cur%% *}
+  if [ "$cur" != "$want" ]; then
+    sudo -n cp -p "$dst" "$dst.prev.new" || fail "cannot back up $dst"
+    sudo -n mv -f "$dst.prev.new" "$dst.prev" || fail "cannot back up $dst"
+  fi
+fi
+sudo -n mv -f "$tmp" "$dst" || fail "cannot move $tmp into place"
 "#,
     );
     Ok(s)
@@ -561,6 +608,9 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 }
 
 fn install_local(transfer: &FileTransfer) -> Result<()> {
+    if transfer.use_sudo {
+        return install_local_with_sudo(transfer, std::ffi::OsStr::new("sudo"));
+    }
     use std::os::unix::fs::PermissionsExt as _;
     let mode = validate_mode(&transfer.mode)?;
     let want = transfer.sha256.to_ascii_lowercase();
@@ -604,6 +654,112 @@ fn install_local(transfer: &FileTransfer) -> Result<()> {
     if staged.is_err() {
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(with_suffix(&dst, ".prev.new"));
+    }
+    staged
+}
+
+/// Local atomic install using non-interactive `sudo -n` (`sudo_bin` is
+/// parameterized so unit tests can exercise it with a mock `sudo` binary).
+pub fn install_local_with_sudo(transfer: &FileTransfer, sudo_bin: &std::ffi::OsStr) -> Result<()> {
+    let want = transfer.sha256.to_ascii_lowercase();
+    if !is_sha256_hex(&want) {
+        bail!("invalid sha256 {:?}", transfer.sha256);
+    }
+    validate_mode(&transfer.mode)?;
+    let got = sha256_file(&transfer.local_src)?;
+    if got != want {
+        bail!(
+            "sha256 mismatch on {}: got {got}, want {want}",
+            transfer.local_src.display()
+        );
+    }
+
+    let bin_dir = expand_tilde(&transfer.remote_bin_dir);
+    let dst = bin_dir.join(&transfer.remote_dst_rel);
+    let tmp = with_suffix(&dst, ".new");
+    let prev_new = with_suffix(&dst, ".prev.new");
+    let prev = with_suffix(&dst, ".prev");
+
+    let run_sudo = |args: &[&std::ffi::OsStr], desc: &str| -> Result<()> {
+        let out = Command::new(sudo_bin)
+            .arg("-n")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .with_context(|| format!("spawning sudo -n for {desc}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            bail!(
+                "sudo -n {desc} failed (exit {}): {}",
+                out.status.code().unwrap_or(1),
+                err.trim()
+            );
+        }
+        Ok(())
+    };
+
+    if let Some(parent) = dst.parent() {
+        run_sudo(
+            &[
+                std::ffi::OsStr::new("mkdir"),
+                std::ffi::OsStr::new("-p"),
+                parent.as_os_str(),
+            ],
+            &format!("mkdir -p {}", parent.display()),
+        )?;
+    }
+
+    let staged = (|| -> Result<()> {
+        run_sudo(
+            &[
+                std::ffi::OsStr::new("install"),
+                std::ffi::OsStr::new("-m"),
+                std::ffi::OsStr::new(&transfer.mode),
+                transfer.local_src.as_os_str(),
+                tmp.as_os_str(),
+            ],
+            &format!("install -m {} {}", transfer.mode, tmp.display()),
+        )?;
+        if dst.exists() && sha256_file(&dst)? != want {
+            run_sudo(
+                &[
+                    std::ffi::OsStr::new("cp"),
+                    std::ffi::OsStr::new("-p"),
+                    dst.as_os_str(),
+                    prev_new.as_os_str(),
+                ],
+                &format!("cp -p {} {}", dst.display(), prev_new.display()),
+            )?;
+            run_sudo(
+                &[
+                    std::ffi::OsStr::new("mv"),
+                    std::ffi::OsStr::new("-f"),
+                    prev_new.as_os_str(),
+                    prev.as_os_str(),
+                ],
+                &format!("mv -f {} {}", prev_new.display(), prev.display()),
+            )?;
+        }
+        run_sudo(
+            &[
+                std::ffi::OsStr::new("mv"),
+                std::ffi::OsStr::new("-f"),
+                tmp.as_os_str(),
+                dst.as_os_str(),
+            ],
+            &format!("mv -f {} {}", tmp.display(), dst.display()),
+        )
+    })();
+
+    if staged.is_err() {
+        let _ = Command::new(sudo_bin)
+            .args(["-n", "rm", "-f"])
+            .arg(&tmp)
+            .arg(&prev_new)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
     staged
 }

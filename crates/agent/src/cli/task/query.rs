@@ -2,26 +2,22 @@
 //! `artifacts`, `export`, `import`.
 
 use std::fmt::Write as _;
-use std::str::FromStr as _;
 
 use agent_base::gostd::os;
 use agent_bus::{
-    DEFAULT_RPC_TIMEOUT, RpcClient, TaskAction, TaskArtifactKind, TaskArtifactsRequest,
-    TaskImportRequest, TaskListRequest, TaskReply, TaskState,
+    DEFAULT_RPC_TIMEOUT, RpcClient, TaskAction, TaskArtifactsRequest, TaskImportRequest, TaskKind,
+    TaskListRequest, TaskReply, TaskState,
 };
 use anyhow::Context as _;
 
 use crate::cli::command::{ArgRule, Def, Doc};
-use crate::cli::flags;
 use crate::cli::root::Ctx;
 use crate::cli::task_route::{
     call_task_artifacts, call_task_list, call_task_op, clean_line, local_holds_task_store,
     local_verified_host,
 };
 
-use super::format::{
-    format_artifact_table, format_task_detail, format_task_table_with_cfg, waiting_target_count,
-};
+use super::format::{format_task_detail, format_task_table_with_cfg, waiting_target_count};
 use super::parse_cli_state;
 
 // `agent task list`
@@ -29,10 +25,12 @@ use super::parse_cli_state;
 pub const LIST: Doc = Doc {
     use_line: "list",
     short: "List fleet work items",
-    long: r#"List prints open, active and blocked items by default (pass `--all` to include
-done and cancelled), with their badges: the check (passed at a revision, stale
+    long: r#"List prints open, active and blocked tasks by default (pass `--kind report`
+or `--kind all` to include friction reports, and `--all` to include done and
+cancelled items), with their badges: the check (passed at a revision, stale
 against a newer head, or none), the landing, and installs still waiting."#,
     example: r#"  agent task list
+  agent task list --kind all
   agent task list --source glyph3d-rs --state active --json"#,
     args: ArgRule::None,
     ..Doc::DEFAULT
@@ -47,6 +45,13 @@ pub struct ListArgs {
         help = "Filter by state: open, active, blocked, done, cancelled"
     )]
     pub state: String,
+    #[arg(
+        long = "kind",
+        value_name = "string",
+        default_value = "task",
+        help = "Filter by kind: task, report, or all"
+    )]
+    pub kind: String,
     #[arg(
         long = "owner",
         value_name = "string",
@@ -89,14 +94,25 @@ pub fn list_def() -> Def {
     leaf!(LIST, ListArgs, run_list)
 }
 
+fn parse_cli_list_kind(raw: &str) -> anyhow::Result<Option<TaskKind>> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "" | "task" => Ok(Some(TaskKind::Task)),
+        "report" => Ok(Some(TaskKind::Report)),
+        "all" => Ok(None),
+        other => anyhow::bail!("unknown --kind {other:?} (want task, report, or all)"),
+    }
+}
+
 pub fn run_list(ctx: &Ctx, args: &ListArgs) -> anyhow::Result<()> {
     let state = parse_cli_state(&args.state)?;
+    let kind = parse_cli_list_kind(&args.kind)?;
     let req = TaskListRequest {
         state,
         owner: args.owner.clone(),
         source: args.source.clone(),
         parent_id: args.parent.clone(),
         all: args.all,
+        kind,
         ..Default::default()
     };
     let items = call_task_list(ctx, &args.store, req)?;
@@ -341,135 +357,6 @@ pub fn run_show(ctx: &Ctx, args: &ShowArgs) -> anyhow::Result<()> {
         return ctx.print_json(&detail);
     }
     ctx.write_out(&format_task_detail(&detail))
-}
-
-// `agent task artifacts`
-
-pub const ARTIFACTS: Doc = Doc {
-    use_line: "artifacts [id]",
-    short: "List cleanup artifacts or mark one cleaned",
-    long: "Artifacts lists tracked checkouts, lines, agents, jobs, and friction items linked to tasks (for cleanup queries; nothing is deleted automatically), or marks an artifact cleaned with `--mark-cleaned ID`.",
-    example: r#"  agent task artifacts hub-t1
-  agent task artifacts --landed --uncleaned
-  agent task artifacts --landed --uncleaned --host laptop --source rmuxai --json
-  agent task artifacts --mark-cleaned 4"#,
-    args: ArgRule::Range(0, 1),
-    ..Doc::DEFAULT
-};
-
-#[derive(clap::Args, Debug, Clone)]
-pub struct ArtifactsArgs {
-    #[arg(long = "landed", help = "Only artifacts on done tasks")]
-    pub landed: bool,
-    #[arg(long = "uncleaned", help = "Only artifacts not yet marked cleaned")]
-    pub uncleaned: bool,
-    #[arg(
-        long = "host",
-        value_name = "string",
-        default_value = "",
-        help = "Filter by host"
-    )]
-    pub host: String,
-    // TODO(task-source): remove "repo" flag alias one release after task-source.
-    #[arg(
-        long = "source",
-        alias = "repo",
-        value_name = "string",
-        default_value = "",
-        help = "Filter by source name"
-    )]
-    pub source: String,
-    #[arg(
-        long = "kind",
-        value_name = "string",
-        default_value = "",
-        help = "Filter by kind: checkout, line, agent, job, friction"
-    )]
-    pub kind: String,
-    #[arg(
-        long = "mark-cleaned",
-        value_name = "int",
-        default_value = "0",
-        value_parser = flags::parse_int,
-        help = "Mark this artifact ID as cleaned"
-    )]
-    pub mark_cleaned: i64,
-    #[arg(
-        long = "store",
-        value_name = "string",
-        default_value = "",
-        help = "Target task store host (default: local store or active stores)"
-    )]
-    pub store: String,
-    #[arg(long = "json", help = "Print as JSON")]
-    pub json: bool,
-    #[arg(hide = true)]
-    pub args: Vec<String>,
-}
-
-pub fn artifacts_def() -> Def {
-    leaf!(ARTIFACTS, ArtifactsArgs, run_artifacts)
-}
-
-pub fn run_artifacts(ctx: &Ctx, args: &ArtifactsArgs) -> anyhow::Result<()> {
-    if ctx.changed("mark-cleaned") || args.mark_cleaned > 0 {
-        if args.mark_cleaned <= 0 {
-            anyhow::bail!("--mark-cleaned requires a positive artifact ID");
-        }
-        let target_id = args
-            .args
-            .first()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty());
-        let reply = call_task_op(
-            ctx,
-            &args.store,
-            target_id,
-            TaskAction::MarkArtifactCleaned {
-                artifact_id: args.mark_cleaned,
-            },
-            None,
-        )?;
-        let TaskReply::Artifact(art) = reply else {
-            anyhow::bail!("unexpected mark-cleaned reply: {reply:?}");
-        };
-        if args.json {
-            return ctx.print_json(&art);
-        }
-        return ctx.write_out(&format!(
-            "Marked artifact #{} ({}, {}) on {} cleaned.\n",
-            art.id,
-            art.kind.as_str(),
-            clean_line(&art.ref_value),
-            clean_line(&art.item_id),
-        ));
-    }
-
-    let kind = if args.kind.trim().is_empty() {
-        None
-    } else {
-        Some(TaskArtifactKind::from_str(args.kind.trim())?)
-    };
-    let req = TaskArtifactsRequest {
-        item_id: args
-            .args
-            .first()
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default(),
-        landed: args.landed,
-        uncleaned: args.uncleaned,
-        host: args.host.clone(),
-        source: args.source.clone(),
-        kind,
-    };
-    let arts = call_task_artifacts(ctx, &args.store, req)?;
-    if args.json {
-        return ctx.print_json(&arts);
-    }
-    if arts.is_empty() {
-        return ctx.write_out("No artifacts match.\n");
-    }
-    ctx.write_out(&format_artifact_table(&arts))
 }
 
 // `agent task export`

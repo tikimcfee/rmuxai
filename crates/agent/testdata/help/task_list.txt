@@ -1,5 +1,6 @@
-List prints open, active and blocked items by default (pass `--all` to include
-done and cancelled), with their badges: the check (passed at a revision, stale
+List prints open, active and blocked tasks by default (pass `--kind report`
+or `--kind all` to include friction reports, and `--all` to include done and
+cancelled items), with their badges: the check (passed at a revision, stale
 against a newer head, or none), the landing, and installs still waiting.
 
 Usage:
@@ -7,12 +8,14 @@ Usage:
 
 Examples:
   agent task list
+  agent task list --kind all
   agent task list --source glyph3d-rs --state active --json
 
 Flags:
       --all             Include terminal states (done, cancelled)
   -h, --help            help for list
       --json            Print tasks as JSON
+      --kind string     Filter by kind: task, report, or all (default "task")
       --owner string    Filter by owner (name@host)
       --parent string   Filter by parent task ID
       --source string   Filter by source name

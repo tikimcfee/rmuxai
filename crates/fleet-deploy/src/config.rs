@@ -201,6 +201,11 @@ pub struct EndpointPackage {
     /// Optional override of `endpoint.bin_dir` for `push` strategy.
     #[serde(default)]
     pub bin_dir: Option<String>,
+    /// When true (with `strategy = "push"`), install outputs via non-interactive
+    /// `sudo -n` (`sudo -n install`, `.prev` backup, atomic `sudo -n mv -f`) so
+    /// root-owned `bin_dir` paths such as `/usr/local/bin` can be deployed safely.
+    #[serde(default)]
+    pub use_sudo: bool,
     /// Execution host for `command` strategy (`endpoint` or `controller`).
     #[serde(default)]
     pub run_on: RunOn,
@@ -526,6 +531,11 @@ pub fn validate_config(cfg: &DeployConfig) -> Result<()> {
                     })?;
                 }
                 Strategy::RemoteBuild | Strategy::Command => {
+                    if binding.use_sudo {
+                        bail!(
+                            "endpoint {ep_name:?} package {pkg_name:?} sets use_sudo = true, which is only supported with strategy \"push\""
+                        );
+                    }
                     let cmd = binding
                         .cmd
                         .as_deref()
@@ -1004,5 +1014,65 @@ mod tests {
         )
         .unwrap();
         assert!(validate_config(&on_push).is_err());
+    }
+
+    #[test]
+    fn validate_use_sudo_defaults_false_and_only_allows_push() {
+        let default_cfg: DeployConfig = toml::from_str(
+            r#"
+            [packages.tool]
+            [packages.tool.builds.linux]
+            cmd = "true"
+            outputs = [{ src = "a", dst = "a" }]
+            [endpoints.box1]
+            transport = "ssh"
+            target = "linux"
+            bin_dir = "/usr/local/bin"
+            [endpoints.box1.packages.tool]
+            strategy = "push"
+            "#,
+        )
+        .unwrap();
+        validate_config(&default_cfg).unwrap();
+        assert!(!default_cfg.endpoints["box1"].packages["tool"].use_sudo);
+
+        let sudo_push: DeployConfig = toml::from_str(
+            r#"
+            [packages.tool]
+            [packages.tool.builds.linux]
+            cmd = "true"
+            outputs = [{ src = "a", dst = "a" }]
+            [endpoints.box1]
+            transport = "ssh"
+            target = "linux"
+            bin_dir = "/usr/local/bin"
+            [endpoints.box1.packages.tool]
+            strategy = "push"
+            use_sudo = true
+            "#,
+        )
+        .unwrap();
+        validate_config(&sudo_push).unwrap();
+        assert!(sudo_push.endpoints["box1"].packages["tool"].use_sudo);
+
+        for strategy in ["remote-build", "command"] {
+            let bad: DeployConfig = toml::from_str(&format!(
+                r#"
+                [packages.tool]
+                [endpoints.box1]
+                transport = "ssh"
+                [endpoints.box1.packages.tool]
+                strategy = "{strategy}"
+                cmd = "true"
+                use_sudo = true
+                "#
+            ))
+            .unwrap();
+            let err = validate_config(&bad).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("use_sudo"),
+                "{strategy}: {err:#}"
+            );
+        }
     }
 }

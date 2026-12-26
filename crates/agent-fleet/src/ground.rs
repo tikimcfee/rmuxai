@@ -50,6 +50,9 @@ pub struct LinkedWorktreeState {
 pub struct RepoGroundState {
     pub name: String,
     pub path: String,
+    /// True when the repository has no `origin` remote configured (genuinely local-only).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -519,16 +522,8 @@ pub fn inspect_repos(repo_dirs: &[PathBuf]) -> Vec<RepoGroundState> {
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_else(|| dir.display().to_string()),
                     path: dir.display().to_string(),
-                    remote_url: None,
-                    branch: None,
-                    head_sha: None,
-                    origin_main_ref: None,
-                    origin_main_sha: None,
-                    ahead: None,
-                    behind: None,
-                    dirty_count: None,
-                    linked_worktrees: Vec::new(),
                     error: Some("repo inspection worker panicked".to_string()),
+                    ..Default::default()
                 })
             })
             .collect()
@@ -550,16 +545,8 @@ pub fn inspect_one_repo(dir: &Path) -> RepoGroundState {
             return RepoGroundState {
                 name,
                 path: path_str,
-                remote_url: None,
-                branch: None,
-                head_sha: None,
-                origin_main_ref: None,
-                origin_main_sha: None,
-                ahead: None,
-                behind: None,
-                dirty_count: None,
-                linked_worktrees: Vec::new(),
                 error: Some(format!("{e:#}")),
+                ..Default::default()
             };
         }
     };
@@ -570,11 +557,12 @@ pub fn inspect_one_repo(dir: &Path) -> RepoGroundState {
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or(name);
-    let remote_url = match git.remote_url() {
-        Ok(u) => u,
+    let (remote_url, local_only) = match git.remote_url() {
+        Ok(Some(u)) => (Some(u), false),
+        Ok(None) => (None, true),
         Err(e) => {
             errors.push(format!("remote_url: {e:#}"));
-            None
+            (None, false)
         }
     };
     let branch = match git.current_line() {
@@ -592,11 +580,15 @@ pub fn inspect_one_repo(dir: &Path) -> RepoGroundState {
         }
     };
 
-    let (origin_main_ref, origin_main_sha) = match git.published_default_line() {
-        Ok(pl) => (Some(pl.name), Some(pl.tip)),
-        Err(e) => {
-            errors.push(format!("published_default_line: {e:#}"));
-            (None, None)
+    let (origin_main_ref, origin_main_sha) = if local_only {
+        (None, None)
+    } else {
+        match git.published_default_line() {
+            Ok(pl) => (Some(pl.name), Some(pl.tip)),
+            Err(e) => {
+                errors.push(format!("published_default_line: {e:#}"));
+                (None, None)
+            }
         }
     };
 
@@ -641,6 +633,7 @@ pub fn inspect_one_repo(dir: &Path) -> RepoGroundState {
     RepoGroundState {
         name: repo_name,
         path: root.display().to_string(),
+        local_only,
         remote_url,
         branch,
         head_sha,
@@ -917,15 +910,6 @@ pub fn format_ground_text(s: &GroundSnapshot) -> String {
     } else {
         for r in &s.repos {
             let br = r.branch.as_deref().unwrap_or("(detached)");
-            let om = r.origin_main_sha.as_deref().map(short).unwrap_or("-");
-            let ahead_s = r
-                .ahead
-                .map(|n| format!("+{n}"))
-                .unwrap_or_else(|| "+?".to_string());
-            let behind_s = r
-                .behind
-                .map(|n| format!("-{n}"))
-                .unwrap_or_else(|| "-?".to_string());
             let dirty_s = r
                 .dirty_count
                 .map(|n| n.to_string())
@@ -935,18 +919,29 @@ pub fn format_ground_text(s: &GroundSnapshot) -> String {
             } else {
                 format!(", {} wt", r.linked_worktrees.len())
             };
+            let status_part = if r.local_only {
+                let head = r.head_sha.as_deref().map(short).unwrap_or("-");
+                format!("local-only (head={head}, dirty {dirty_s}{wt})")
+            } else {
+                let om = r.origin_main_sha.as_deref().map(short).unwrap_or("-");
+                let ahead_s = r
+                    .ahead
+                    .map(|n| format!("+{n}"))
+                    .unwrap_or_else(|| "+?".to_string());
+                let behind_s = r
+                    .behind
+                    .map(|n| format!("-{n}"))
+                    .unwrap_or_else(|| "-?".to_string());
+                format!("origin/main={om} ({ahead_s}/{behind_s}, dirty {dirty_s}{wt})")
+            };
             if let Some(ref err) = r.error {
                 let _ = writeln!(
                     out,
-                    "  {:<16} {:<18} origin/main={om} ({ahead_s}/{behind_s}, dirty {dirty_s}{wt}) ERROR: {err}",
+                    "  {:<16} {:<18} {status_part} ERROR: {err}",
                     r.name, br
                 );
             } else {
-                let _ = writeln!(
-                    out,
-                    "  {:<16} {:<18} origin/main={om} ({ahead_s}/{behind_s}, dirty {dirty_s}{wt})",
-                    r.name, br
-                );
+                let _ = writeln!(out, "  {:<16} {:<18} {status_part}", r.name, br);
             }
         }
     }
@@ -1193,6 +1188,7 @@ rev = "feed567890abcdef1234567890abcdef12345678"
             RepoGroundState {
                 name: "consumer".into(),
                 path: "/work/consumer".into(),
+                local_only: false,
                 remote_url: Some("https://github.com/example/consumer".into()),
                 branch: Some("main".into()),
                 head_sha: Some("aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111".into()),
@@ -1207,6 +1203,7 @@ rev = "feed567890abcdef1234567890abcdef12345678"
             RepoGroundState {
                 name: "librepo".into(),
                 path: "/work/librepo".into(),
+                local_only: false,
                 remote_url: Some("https://github.com/example/librepo".into()),
                 branch: Some("main".into()),
                 head_sha: Some("519eba8031fb6a2c53446db5fa4e8200ea1007e0".into()),
@@ -1261,6 +1258,7 @@ lib-fresh = { git = "https://github.com/example/librepo", rev = "519eba8031fb6a2
         let repos = vec![RepoGroundState {
             name: "librepo".into(),
             path: "/work/librepo".into(),
+            local_only: false,
             remote_url: Some("noreply@github.com:me/librepo.git".into()),
             branch: Some("main".into()),
             head_sha: Some("519eba8031fb6a2c53446db5fa4e8200ea1007e0".into()),
@@ -1632,6 +1630,7 @@ prunable gitdir file points to non-existent location
             ],
         );
         let st1 = inspect_one_repo(&r1);
+        assert!(!st1.local_only, "repo with origin must not be local_only");
         assert!(st1.origin_main_sha.is_none());
         assert!(
             st1.error
@@ -1845,5 +1844,92 @@ prunable gitdir file points to non-existent location
         let text_err = format_ground_text(&hc_err);
         assert!(!text_err.contains(": clean"), "{text_err}");
         assert!(text_err.contains("ERROR read failed"), "{text_err}");
+    }
+
+    #[test]
+    fn inspect_one_repo_distinguishes_local_only_from_broken_origin() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Genuinely local-only repo (no `origin` remote configured): clean status, no error.
+        let local_repo = tmp.path().join("local-notes");
+        std::fs::create_dir_all(&local_repo).unwrap();
+        run_git_ok(&local_repo, &["init", "-b", "main"]);
+        std::fs::write(local_repo.join("notes.md"), "hello\n").unwrap();
+        run_git_ok(&local_repo, &["add", "."]);
+        run_git_ok(&local_repo, &["commit", "-m", "initial"]);
+
+        let local_state = inspect_one_repo(&local_repo);
+        assert!(local_state.local_only, "{local_state:#?}");
+        assert!(local_state.remote_url.is_none());
+        assert!(local_state.origin_main_ref.is_none());
+        assert!(local_state.origin_main_sha.is_none());
+        assert!(local_state.ahead.is_none());
+        assert!(local_state.behind.is_none());
+        assert_eq!(local_state.dirty_count, Some(0));
+        assert!(local_state.head_sha.is_some());
+        assert!(
+            local_state.error.is_none(),
+            "local-only repo must not error: {local_state:#?}"
+        );
+
+        // 2. Repo WITH `origin` configured, but missing origin/HEAD and origin/main (never fetched):
+        //    MUST NOT classify as local-only and MUST surface published_default_line error.
+        let bare = tmp.path().join("empty.git");
+        let with_origin = tmp.path().join("unfetched");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&with_origin).unwrap();
+        run_git_ok(&bare, &["init", "--bare", "-b", "main"]);
+        run_git_ok(&with_origin, &["init", "-b", "main"]);
+        run_git_ok(
+            &with_origin,
+            &["remote", "add", "origin", bare.to_str().unwrap()],
+        );
+        std::fs::write(with_origin.join("a.txt"), "v1\n").unwrap();
+        run_git_ok(&with_origin, &["add", "."]);
+        run_git_ok(&with_origin, &["commit", "-m", "v1"]);
+
+        let unfetched_state = inspect_one_repo(&with_origin);
+        assert!(!unfetched_state.local_only, "{unfetched_state:#?}");
+        assert!(unfetched_state.remote_url.is_some());
+        assert!(
+            unfetched_state
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("published_default_line")),
+            "repo with origin must fail loud when published default line cannot be resolved: {unfetched_state:#?}"
+        );
+
+        // 3. Text rendering shows clean `local-only` status with no ERROR for local repos,
+        //    and ERROR for broken origin repos.
+        let snap = GroundSnapshot {
+            generated_at: "2026-12-26T12:00:00Z".into(),
+            elapsed_ms: 5,
+            repos: vec![local_state, unfetched_state],
+            pin_drift: Vec::new(),
+            pin_summary: PinCheckSummary::default(),
+            fleet: FleetGroundSummary::unavailable("none".into()),
+            tasks: TaskGroundSummary::unavailable("none".into()),
+            handoff_claims: None,
+            disk_sweep: DiskSweepSummary::unavailable("none".into()),
+        };
+        let rendered = format_ground_text(&snap);
+        let local_line = rendered
+            .lines()
+            .find(|l| l.contains("local-notes"))
+            .expect("local-notes line");
+        assert!(
+            local_line.contains("local-only") && !local_line.contains("ERROR:"),
+            "unexpected local-only rendering: {local_line}"
+        );
+        let unfetched_line = rendered
+            .lines()
+            .find(|l| l.contains("unfetched"))
+            .expect("unfetched line");
+        assert!(
+            !unfetched_line.contains("local-only")
+                && unfetched_line.contains("ERROR:")
+                && unfetched_line.contains("published_default_line"),
+            "unexpected broken-origin rendering: {unfetched_line}"
+        );
     }
 }

@@ -5,6 +5,7 @@ use crate::follow::{BusLine, ItemAnswer, MAX_IN_FLIGHT_ITEM_READS};
 #[test]
 fn changed_tasks_with_id_re_read_only_that_item() {
     let mut m = following();
+    m.unwant_slice(Slice::Friction);
     let orig_hosts = m.view.hosts.clone();
     let orig_t1 = m
         .view
@@ -85,6 +86,7 @@ fn changed_tasks_with_id_re_read_only_that_item() {
 #[test]
 fn single_item_and_full_fleet_read_sequence_ordering() {
     let mut m = following();
+    m.unwant_slice(Slice::Friction);
     let orig_hosts = m.view.hosts.clone();
 
     // Fleet-only refresh preserves existing hosts untouched.
@@ -382,6 +384,7 @@ fn queued_item_refreshes_drain_on_host_error_and_skip_the_full_read() {
 #[test]
 fn item_read_isnt_held_by_another_hosts_slow_full_read() {
     let mut m = following();
+    m.unwant_slice(Slice::Friction);
 
     // A whole read runs (waiting on its slowest host) when hub-t2 changes: its item read
     // starts at once, and answers first.
@@ -594,6 +597,7 @@ fn rewanted_tasks_read_fresh() {
 #[test]
 fn changed_item_id_validation_concurrency_cap_and_mismatched_reply_drop() {
     let mut m = following();
+    m.unwant_slice(Slice::Friction);
 
     // 1) Invalid ChangedEvent.id shapes are ignored (never spawn item reads).
     for bad in [
@@ -703,4 +707,103 @@ fn failed_item_read_surfaces_reason_on_selected_row() {
         Effect::None
     );
     assert_eq!(m.task_detail_error(), None);
+}
+
+#[test]
+fn changed_tasks_refreshes_compat_friction_slice_when_wanted() {
+    // 1. Friction wanted WITHOUT Tasks: Changed("tasks") still refreshes Slice::Friction.
+    let mut m = following();
+    m.set_wanted_slices([Slice::Agents, Slice::Friction]);
+    let r = one_read(m.on_bus(&changed_id("hub", "tasks", "hub-t42")));
+    assert_eq!(r.host, "hub");
+    assert_eq!(r.slices, vec![Slice::Friction]);
+    assert!(r.fresh);
+    assert_eq!(
+        m.host_read_done(&r, Ok(host_view("hub")), now()),
+        Effect::None
+    );
+
+    let r_empty = one_read(m.on_bus(&changed("hub", "tasks")));
+    assert_eq!(r_empty.host, "hub");
+    assert_eq!(r_empty.slices, vec![Slice::Friction]);
+    assert_eq!(
+        m.host_read_done(&r_empty, Ok(host_view("hub")), now()),
+        Effect::None
+    );
+
+    // 2. BOTH Tasks and Friction wanted: Changed("tasks", id) emits BOTH ItemRead and Friction host read.
+    let mut both = following();
+    both.set_wanted_slices([Slice::Tasks, Slice::Friction]);
+    let eff = both.on_bus(&changed_id("hub", "tasks", "hub-t2"));
+    let items = read_items(&eff);
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].id, "hub-t2");
+    assert_eq!(read_hosts(&eff), vec!["hub"]);
+    let Effect::Batch(parts) = eff else {
+        panic!("expected Batch(ReadItems, ReadHosts), got {eff:?}");
+    };
+    let fric_read = parts
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::ReadHosts(mut rs) => Some(rs.remove(0)),
+            _ => None,
+        })
+        .expect("expected Friction host read");
+    assert_eq!(fric_read.slices, vec![Slice::Friction]);
+    assert_eq!(
+        both.host_read_done(&fric_read, Ok(host_view("hub")), now()),
+        Effect::None
+    );
+
+    // Empty id refreshes BOTH fleet Tasks and host Friction.
+    let eff_all = both.on_bus(&changed("hub", "tasks"));
+    assert_eq!(refresh_effects(&eff_all), vec![(vec![Slice::Tasks], true)]);
+    assert_eq!(read_hosts(&eff_all), vec!["hub"]);
+
+    // 3. Stamped host_ver gates Slice::Friction refresh on Changed("tasks").
+    let mut ver_m = following();
+    ver_m.set_wanted_slices([Slice::Friction]);
+    let r0 = ver_m.begin_refresh(&[Slice::Friction]).unwrap();
+    let mut init = quiet_view();
+    for h in &mut init.hosts {
+        if h.host == "hub" {
+            h.bus_instance = "inst-f".into();
+            h.host_ver = 20;
+        }
+    }
+    assert_eq!(ver_m.full_read_done(&r0, Ok(init), now()), Effect::None);
+    assert_eq!(
+        ver_m.on_bus_at(&changed_id("hub", "tasks", "hub-t7"), "inst-f", 20),
+        Effect::None
+    );
+    let r_v = one_read(ver_m.on_bus_at(&changed_id("hub", "tasks", "hub-t7"), "inst-f", 21));
+    assert_eq!(r_v.slices, vec![Slice::Friction]);
+    assert!(!r_v.fresh);
+
+    // 4. Neither Tasks nor Friction wanted -> Effect::None.
+    let mut agents_only = following();
+    agents_only.set_wanted_slices([Slice::Agents]);
+    assert_eq!(
+        agents_only.on_bus(&changed_id("hub", "tasks", "hub-t2")),
+        Effect::None
+    );
+
+    // 5. Malformed task id on Changed("tasks") must NOT trigger a Friction refresh either.
+    let mut fric_only = following();
+    fric_only.set_wanted_slices([Slice::Friction]);
+    assert_eq!(
+        fric_only.on_bus(&changed_id("hub", "tasks", "--help")),
+        Effect::None
+    );
+
+    // 6. Changed("tasks") arriving during an in-flight full read marks Friction stale
+    //    and triggers a follow-up Friction host read once the full read lands.
+    let full = fric_only.begin_refresh(&[Slice::Friction]).unwrap();
+    assert_eq!(
+        fric_only.on_bus(&changed_id("hub", "tasks", "hub-t9")),
+        Effect::None
+    );
+    let follow = one_read(fric_only.full_read_done(&full, Ok(quiet_view()), now()));
+    assert_eq!(follow.host, "hub");
+    assert_eq!(follow.slices, vec![Slice::Friction]);
 }
