@@ -272,6 +272,7 @@ fn run_brief_pg(
         origin: a.origin.clone(),
         caller_host: ctx.cfg().host.clone(),
         local_host: ctx.cfg().host.clone(),
+        skip_stage2: false,
     };
     let resp = pg_answer(ctx, cfg, &req, a.cold)?;
     nudge_watcher(ctx, cfg, &resp.stale);

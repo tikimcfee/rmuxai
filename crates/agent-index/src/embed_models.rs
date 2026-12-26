@@ -54,6 +54,36 @@ pub fn model_dir(repo: &str, given: Option<&Path>) -> Result<PathBuf> {
         .ok_or_else(|| anyhow!("no complete snapshot of {repo} under {}", snaps.display()))
 }
 
+/// Like [`model_dir`], but only requires `tokenizer.json` (no `model.safetensors`),
+/// so HTTP-only hosts with just a tokenizer file still cut at exact token boundaries.
+fn tokenizer_dir(repo: &str, given: Option<&Path>) -> Option<PathBuf> {
+    if let Some(d) = given {
+        return d.join("tokenizer.json").exists().then(|| d.to_path_buf());
+    }
+    let hub = if let Some(c) = std::env::var_os("HF_HUB_CACHE") {
+        PathBuf::from(c)
+    } else if let Some(h) = std::env::var_os("HF_HOME") {
+        PathBuf::from(h).join("hub")
+    } else {
+        PathBuf::from(std::env::var_os("HOME")?).join(".cache/huggingface/hub")
+    };
+    let dir = hub.join(format!("models--{}", repo.replace('/', "--")));
+    let has_tok = |p: &Path| p.join("tokenizer.json").exists();
+    if let Ok(main) = std::fs::read_to_string(dir.join("refs/main")) {
+        let p = dir.join("snapshots").join(main.trim());
+        if has_tok(&p) {
+            return Some(p);
+        }
+    }
+    let mut found: Vec<PathBuf> = std::fs::read_dir(dir.join("snapshots"))
+        .ok()?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| has_tok(p))
+        .collect();
+    found.sort();
+    found.pop()
+}
+
 /// A text cut at a token boundary to at most `limit` tokens (without the
 /// special tokens): what the model reads of it. The server and candle both
 /// embed the cut text, so an over-long window gives one vector either way
@@ -371,11 +401,17 @@ impl Encode for Nomic {
     }
 }
 
-/// Any model behind an OpenAI-compatible `/v1/embeddings` (vLLM's pooling
-/// runner): the query instruction is added here, as for the local models.
+/// Any model behind an OpenAI-compatible `/v1/embeddings` endpoint (vLLM's
+/// pooling runner, `llama-server --embeddings`, or a hosted OpenAI-compatible
+/// API): the query instruction is added here, as for the local models.
 pub struct Http {
     pub endpoint: String,
     pub served: String,
+    /// Wire dialect: `"vllm"` (default; sends `truncate_prompt_tokens`) or
+    /// `"openai"` (strict OpenAI `/v1/embeddings` payload).
+    pub protocol: String,
+    /// Environment variable holding the Bearer API key (empty: no auth header).
+    pub api_key_env: String,
     spec: &'static Spec,
     instruction: String,
     pub dims: usize,
@@ -387,6 +423,7 @@ pub struct Http {
     /// the same way).
     pub tokenizer: Option<Arc<Tokenizer>>,
     agent: ureq::Agent,
+    query_agent: Option<ureq::Agent>,
 }
 
 impl Http {
@@ -401,6 +438,8 @@ impl Http {
             endpoint: endpoint.trim_end_matches('/').to_string(),
             // The name the server knows it by: the model's own, unless given.
             served: if served.is_empty() { model } else { served }.to_string(),
+            protocol: "vllm".into(),
+            api_key_env: String::new(),
             spec: spec(model)?,
             instruction: instruction.to_string(),
             dims,
@@ -408,12 +447,36 @@ impl Http {
             max_tokens: 2048,
             tokenizer: None,
             agent: agent_with(std::time::Duration::from_secs(300)),
+            query_agent: None,
         })
+    }
+
+    /// Wire dialect (`""` / `"vllm"` or `"openai"`).
+    pub fn with_protocol(mut self, protocol: &str) -> Http {
+        self.protocol = if protocol.is_empty() {
+            "vllm".into()
+        } else {
+            protocol.to_string()
+        };
+        self
+    }
+
+    /// Environment variable holding the Bearer API key (empty: none).
+    pub fn with_api_key_env(mut self, env_name: &str) -> Http {
+        self.api_key_env = env_name.to_string();
+        self
     }
 
     /// Requests give up after `t`.
     pub fn with_timeout(mut self, t: std::time::Duration) -> Http {
         self.agent = agent_with(t);
+        self
+    }
+
+    /// Interactive query requests (`query = true`) give up after `t` while bulk
+    /// document batches keep [`Self::with_timeout`].
+    pub fn with_query_timeout(mut self, t: std::time::Duration) -> Http {
+        self.query_agent = Some(agent_with(t));
         self
     }
 
@@ -426,6 +489,70 @@ impl Http {
             self.tokenizer = Some(Arc::new(t));
         }
         Ok(self)
+    }
+
+    /// Resolves the `/v1/embeddings` URL without doubling `/v1` when the
+    /// configured endpoint already includes `/v1` or `/v1/openai`.
+    pub fn embeddings_url(&self) -> String {
+        embeddings_url(&self.endpoint)
+    }
+
+    /// Health check for `Served::server_back`: probes `/health` first for local
+    /// unauthenticated servers (vLLM and `llama-server`), and `/models` first
+    /// (with Bearer auth only on `/models`) for authenticated `"openai"` APIs.
+    pub fn health_ok(&self) -> bool {
+        let key = match crate::config::resolve_api_key(&self.api_key_env) {
+            Ok(k) => k,
+            Err(_) => return false,
+        };
+        let check = |url: &str, send_auth: bool| {
+            let mut req = self.agent.get(url);
+            if send_auth && let Some(k) = &key {
+                req = req.header("authorization", &format!("Bearer {k}"));
+            }
+            req.call().is_ok_and(|r| r.status().is_success())
+        };
+        for url in health_urls(&self.endpoint, &self.protocol, key.is_some()) {
+            let send_auth = url.ends_with("/models") || self.protocol != "openai";
+            if check(&url, send_auth) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+pub(crate) fn embeddings_url(endpoint: &str) -> String {
+    let ep = endpoint.trim_end_matches('/');
+    if ep.ends_with("/embeddings") {
+        ep.to_string()
+    } else if ep.ends_with("/v1") || ep.ends_with("/v1/openai") {
+        format!("{ep}/embeddings")
+    } else {
+        format!("{ep}/v1/embeddings")
+    }
+}
+
+pub(crate) fn health_urls(endpoint: &str, protocol: &str, has_key: bool) -> Vec<String> {
+    let ep = endpoint.trim_end_matches('/');
+    let api_base = ep.strip_suffix("/embeddings").unwrap_or(ep);
+    let root = api_base
+        .strip_suffix("/v1/openai")
+        .or_else(|| api_base.strip_suffix("/v1"))
+        .unwrap_or(api_base);
+    let health = format!("{root}/health");
+    if protocol != "openai" {
+        return vec![health];
+    }
+    let models = if api_base.ends_with("/v1") || api_base.ends_with("/v1/openai") {
+        format!("{api_base}/models")
+    } else {
+        format!("{api_base}/v1/models")
+    };
+    if has_key {
+        vec![models, health]
+    } else {
+        vec![health, models]
     }
 }
 
@@ -478,7 +605,19 @@ impl Encode for Http {
 impl Http {
     /// One request: `part`'s vectors.
     fn request(&self, part: &[String], query: bool) -> Result<Vec<Vec<f32>>> {
-        let mut out = Vec::with_capacity(part.len());
+        self.request_with_key(
+            part,
+            query,
+            crate::config::resolve_api_key(&self.api_key_env)?.as_deref(),
+        )
+    }
+
+    fn request_with_key(
+        &self,
+        part: &[String],
+        query: bool,
+        bearer: Option<&str>,
+    ) -> Result<Vec<Vec<f32>>> {
         let input: Vec<String> = part
             .iter()
             .map(|t| {
@@ -490,19 +629,43 @@ impl Http {
                 match &self.tokenizer {
                     // One token is the pooled end token the server adds.
                     Some(tok) => fit(tok, &t, self.max_tokens.saturating_sub(1).max(1)).to_string(),
+                    // Without a local tokenizer, strict OpenAI-protocol servers do not
+                    // receive `truncate_prompt_tokens`, so cap conservatively (~3 chars/token)
+                    // to prevent HTTP 400 context-length errors on oversized blobs.
+                    None if self.protocol == "openai" => {
+                        let max_chars = self.max_tokens.saturating_mul(3);
+                        if t.chars().count() > max_chars {
+                            t.chars().take(max_chars).collect()
+                        } else {
+                            t
+                        }
+                    }
                     None => t,
                 }
             })
             .collect();
-        // The server cuts as candle does: at the configured tokens.
-        let body = serde_json::json!({"model": self.served, "input": input,
-                                      "truncate_prompt_tokens": self.max_tokens});
-        let text = self
-            .agent
-            .post(&format!("{}/v1/embeddings", self.endpoint))
-            .header("content-type", "application/json")
+        // The server cuts as candle does for vLLM; strict OpenAI-compatible
+        // servers (`llama-server`, DeepInfra, Voyage) receive the clean body
+        // without vLLM-specific fields (local `fit` or char cap cuts to `max_tokens`).
+        let body = if self.protocol == "openai" {
+            serde_json::json!({"model": self.served, "input": input})
+        } else {
+            serde_json::json!({"model": self.served, "input": input,
+                               "truncate_prompt_tokens": self.max_tokens})
+        };
+        let url = self.embeddings_url();
+        let agent = if query {
+            self.query_agent.as_ref().unwrap_or(&self.agent)
+        } else {
+            &self.agent
+        };
+        let mut req = agent.post(&url).header("content-type", "application/json");
+        if let Some(key) = bearer {
+            req = req.header("authorization", &format!("Bearer {key}"));
+        }
+        let text = req
             .send(serde_json::to_vec(&body)?.as_slice())
-            .with_context(|| format!("asking {} for embeddings", self.endpoint))?
+            .with_context(|| format!("asking {url} for embeddings"))?
             .body_mut()
             .read_to_string()?;
         let v: serde_json::Value = serde_json::from_str(&text)?;
@@ -512,16 +675,27 @@ impl Http {
         if data.len() != part.len() {
             bail!("{} embeddings for {} texts", data.len(), part.len());
         }
-        for d in data {
+        let mut out: Vec<Option<Vec<f32>>> = vec![None; part.len()];
+        for (pos, d) in data.iter().enumerate() {
+            let idx = d["index"].as_u64().map(|i| i as usize).unwrap_or(pos);
+            if idx >= part.len() {
+                bail!(
+                    "embedding index {idx} out of range for {} texts",
+                    part.len()
+                );
+            }
             let e: Vec<f32> = d["embedding"]
                 .as_array()
                 .ok_or_else(|| anyhow!("no embedding"))?
                 .iter()
                 .map(|x| x.as_f64().unwrap_or(0.0) as f32)
                 .collect();
-            out.push(cut(e, self.dims));
+            out[idx] = Some(cut(e, self.dims));
         }
-        Ok(out)
+        out.into_iter()
+            .enumerate()
+            .map(|(i, v)| v.ok_or_else(|| anyhow!("missing embedding for input {i}")))
+            .collect()
     }
 }
 
@@ -591,15 +765,10 @@ impl Encode for Served {
     fn degraded(&self) -> bool {
         self.backing_off().is_some() || self.fell_back.load(std::sync::atomic::Ordering::Relaxed)
     }
-    /// GET /health with the query timeout; when it answers, the back-off
-    /// and the fallen-back mark are cleared.
+    /// Checks the embedding server's health with the query timeout; when it
+    /// answers, the back-off and the fallen-back mark are cleared.
     fn server_back(&self) -> Option<bool> {
-        let up = self
-            .query
-            .agent
-            .get(&format!("{}/health", self.query.endpoint))
-            .call()
-            .is_ok_and(|r| r.status().is_success());
+        let up = self.query.health_ok();
         if up {
             *self.down_until.lock().unwrap_or_else(|e| e.into_inner()) = None;
             self.fell_back
@@ -728,16 +897,20 @@ pub fn load_model(
             &cfg.query_instruction,
             cfg.dims,
         )?
+        .with_protocol(&cfg.protocol)
+        .with_api_key_env(&cfg.api_key_env)
         .with_timeout(timeout);
         h.max_tokens = cfg.max_tokens.clamp(16, s.max_tokens);
-        // Cut as candle does, when the model's files are here.
-        if let Ok(dir) = model_dir(s.repo, given.as_deref()) {
+        // Cut as candle does, when the tokenizer file is here (even without safetensors).
+        if let Some(dir) = tokenizer_dir(s.repo, given.as_deref()) {
             h = h.with_tokenizer(&dir)?;
         }
         Ok(h)
     };
     if cfg.backend == "http" {
-        return Ok(Arc::new(http(std::time::Duration::from_secs(300))?));
+        let h = http(std::time::Duration::from_secs(cfg.batch_timeout_s))?
+            .with_query_timeout(std::time::Duration::from_millis(cfg.timeout_ms));
+        return Ok(Arc::new(h));
     }
     if !cfg.endpoint.is_empty() {
         let local_cfg = {
@@ -946,5 +1119,140 @@ mod tests {
         assert!(long.starts_with(cut) && cut.len() < long.len());
         let n = tok.encode(cut, false).unwrap().len();
         assert!(n <= 512 && n > 500, "{n}");
+    }
+
+    #[test]
+    fn http_openai_protocol_omits_vllm_fields_sends_bearer_auth_and_reorders_by_index() {
+        assert_eq!(
+            embeddings_url("http://127.0.0.1:8201"),
+            "http://127.0.0.1:8201/v1/embeddings"
+        );
+        assert_eq!(
+            embeddings_url("https://api.deepinfra.com/v1/openai"),
+            "https://api.deepinfra.com/v1/openai/embeddings"
+        );
+        assert_eq!(
+            embeddings_url("https://api.openai.com/v1"),
+            "https://api.openai.com/v1/embeddings"
+        );
+        assert_eq!(
+            health_urls("http://127.0.0.1:8201/v1", "vllm", false),
+            vec!["http://127.0.0.1:8201/health"]
+        );
+        assert_eq!(
+            health_urls("http://127.0.0.1:8201/v1", "openai", false),
+            vec![
+                "http://127.0.0.1:8201/health",
+                "http://127.0.0.1:8201/v1/models",
+            ]
+        );
+        assert_eq!(
+            health_urls(
+                "https://api.deepinfra.com/v1/openai/embeddings",
+                "openai",
+                true
+            ),
+            vec![
+                "https://api.deepinfra.com/v1/openai/models",
+                "https://api.deepinfra.com/health",
+            ]
+        );
+        assert_eq!(
+            crate::config::resolve_api_key_with("EMBED_KEY", |k| {
+                assert_eq!(k, "EMBED_KEY");
+                Ok(" embed-secret-123 ".into())
+            })
+            .unwrap()
+            .as_deref(),
+            Some("embed-secret-123")
+        );
+        assert!(
+            crate::config::resolve_api_key_with("EMBED_KEY", |_| Err(
+                std::env::VarError::NotPresent
+            ))
+            .is_err()
+        );
+
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut head = String::new();
+            let mut len = 0usize;
+            loop {
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    len = v.trim().parse().unwrap_or(0);
+                }
+                head.push_str(&line);
+            }
+            let mut body = vec![0u8; len];
+            r.read_exact(&mut body).unwrap();
+            let ans = r#"{"data":[{"index":1,"embedding":[0.0,0.0,1.0,0.0]},{"index":0,"embedding":[0.6,0.8,0.0,0.0]}]}"#;
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ans}",
+                ans.len()
+            )
+            .unwrap();
+            (head, String::from_utf8(body).unwrap())
+        });
+
+        let mut http = Http::new(
+            &format!("http://127.0.0.1:{port}/v1/openai"),
+            "Qwen/Qwen3-Embedding-0.6B",
+            "qwen3-embedding-0.6b",
+            "",
+            4,
+        )
+        .unwrap()
+        .with_protocol("openai");
+        http.max_tokens = 16; // char cap fallback = 48 chars without local tokenizer
+        let long_doc = "x".repeat(120);
+        let vecs = http
+            .request_with_key(&["first".into(), long_doc], false, Some("embed-secret-123"))
+            .unwrap();
+        assert_eq!(vecs.len(), 2);
+        assert!((vecs[0][0] - 0.6).abs() < 1e-5);
+        assert!((vecs[1][2] - 1.0).abs() < 1e-5);
+        let (head, body) = h.join().unwrap();
+        assert!(head.starts_with("POST /v1/openai/embeddings "), "{head}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("authorization: bearer embed-secret-123"),
+            "{head}"
+        );
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(
+            v.get("truncate_prompt_tokens").is_none(),
+            "openai protocol must omit vLLM-only fields: {body}"
+        );
+        assert_eq!(
+            v["input"][1].as_str().unwrap().len(),
+            48,
+            "openai without local tokenizer must apply char-cap fallback"
+        );
+
+        let missing = Http::new(
+            &format!("http://127.0.0.1:{port}"),
+            "",
+            "qwen3-embedding-0.6b",
+            "",
+            4,
+        )
+        .unwrap()
+        .with_api_key_env("AGENT_INDEX_MISSING_EMBED_KEY_XYZ");
+        let err = format!("{:#}", missing.embed(&["x".into()], false).unwrap_err());
+        assert!(
+            err.contains("AGENT_INDEX_MISSING_EMBED_KEY_XYZ"),
+            "expected missing env var error before network I/O, got: {err}"
+        );
     }
 }

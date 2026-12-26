@@ -275,7 +275,7 @@ fn ask_index<Req: serde::Serialize + Sync, T>(
             "nothing is indexed on this host, and no host on the bus says it serves an index (its bus holds rmux/HOST/serves/index while it does): {TO_INDEX_HERE}"
         );
     }
-    let rpc = RpcClient::new(nc.clone(), Duration::ZERO);
+    let rpc = RpcClient::new(nc.clone(), Duration::from_secs(30));
     let replies: Vec<(String, anyhow::Result<serde_json::Value>)> = std::thread::scope(|s| {
         let handles: Vec<_> = hosts
             .iter()
@@ -905,6 +905,7 @@ pub(crate) fn answer_ask(ctx: &Ctx, cfg: &Config, ask: &Ask) -> anyhow::Result<A
         origin: ask.origin.clone(),
         caller_host: ask.host.clone(),
         local_host: ctx.cfg().host.clone(),
+        skip_stage2: false,
     };
     let res = pg_answer(ctx, &cfg, &req, false).and_then(|resp| {
         nudge_watcher(ctx, &cfg, &resp.stale);

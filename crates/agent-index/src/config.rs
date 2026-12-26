@@ -800,6 +800,15 @@ pub struct Embedder {
     /// How long a query waits for the server before the CPU takes it.
     #[serde(skip_serializing_if = "is_default_timeout_ms")]
     pub timeout_ms: u64,
+    /// HTTP wire dialect for `endpoint`: `""` / `"vllm"` (default; sends
+    /// vLLM's `truncate_prompt_tokens`) or `"openai"` (strict OpenAI
+    /// `/v1/embeddings` payload for `llama-server`, DeepInfra, Voyage, etc.).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub protocol: String,
+    /// Environment variable holding the Bearer API key for `endpoint`
+    /// (empty: unauthenticated local server). Never store secrets in TOML.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub api_key_env: String,
     /// How long a batch of cards or windows (the watcher's, the sync's)
     /// waits for the server.
     #[serde(skip_serializing_if = "is_default_batch_timeout")]
@@ -894,6 +903,8 @@ const EMBEDDER_NOT_FINGERPRINTED: &[&str] = &[
     "backend",
     "endpoint",
     "served",
+    "protocol",
+    "api_key_env",
     "timeout_ms",
     "batch_timeout_s",
     "recheck_s",
@@ -911,6 +922,8 @@ impl Default for Embedder {
             backend: "candle".into(),
             endpoint: String::new(),
             served: String::new(),
+            protocol: String::new(),
+            api_key_env: String::new(),
             timeout_ms: 1500,
             batch_timeout_s: 60,
             recheck_s: 30,
@@ -922,6 +935,68 @@ impl Default for Embedder {
     }
 }
 
+/// Optional second-stage cascade reranker (`[reranker.stage2]`): re-scores
+/// only the top `top_k` candidates picked by Stage 1 on eligible corpora,
+/// allowing a fast Stage 1 (e.g. ModernBERT on CPU) to filter before a heavier
+/// Stage 2 (e.g. Qwen3-Reranker-4B on CPU or a remote API).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RerankerStage2 {
+    pub enabled: bool,
+    pub endpoint: String,
+    pub model: String,
+    /// Wire dialect: `""` / `"vllm"` (`POST /score`), `"rerank"` (`POST /v1/rerank`),
+    /// or `"deepinfra"` (`POST /v1/inference/<model>`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub protocol: String,
+    /// Environment variable holding the Bearer API key (empty: no auth header).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub api_key_env: String,
+    /// Score post-processing: `""` / `"none"` or `"sigmoid"`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub activation: String,
+    /// Task instruction (used by vLLM `/score`; empty inherits `[reranker].instruction`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub instruction: String,
+    pub timeout_ms: u64,
+    /// Top candidates per eligible corpus (or flat pool) passed to Stage 2.
+    pub top_k: usize,
+    /// Corpora eligible for Stage 2 in grouped search (empty: `["code", "prose"]`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub corpora: Vec<String>,
+    /// Max characters per candidate sent to Stage 2 (0: inherit `[reranker].doc_chars`).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub doc_chars: usize,
+    /// Max tokens per doc for vLLM `/score` (0: inherit `[reranker].max_tokens_per_doc`).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub max_tokens_per_doc: usize,
+}
+
+impl Default for RerankerStage2 {
+    fn default() -> Self {
+        RerankerStage2 {
+            enabled: false,
+            endpoint: String::new(),
+            model: String::new(),
+            protocol: String::new(),
+            api_key_env: String::new(),
+            activation: String::new(),
+            instruction: String::new(),
+            timeout_ms: 15_000,
+            top_k: 6,
+            corpora: Vec::new(),
+            doc_chars: 0,
+            max_tokens_per_doc: 0,
+        }
+    }
+}
+
+impl RerankerStage2 {
+    fn is_default(&self) -> bool {
+        *self == RerankerStage2::default()
+    }
+}
+
 /// The cross-encoder (docs/INDEX-V2.md, "Reranker"): after fusion and the
 /// priors, the top `depth` candidates of a corpus are scored by it and put
 /// in its order; on a timeout or an error the fused order stands, and the
@@ -930,9 +1005,21 @@ impl Default for Embedder {
 #[serde(default, deny_unknown_fields)]
 pub struct Reranker {
     pub enabled: bool,
-    /// The server's base URL (`/score` on it: vLLM's pooling runner).
+    /// The server's base URL (`/score` for vLLM, `/v1/rerank` for `protocol = "rerank"`,
+    /// or `/v1/inference/<model>` for `protocol = "deepinfra"`).
     pub endpoint: String,
     pub model: String,
+    /// Wire dialect: `""` / `"vllm"` (default), `"rerank"` (`llama-server`, Jina,
+    /// Voyage, Cohere), or `"deepinfra"`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub protocol: String,
+    /// Environment variable holding the Bearer API key (empty: no auth header).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub api_key_env: String,
+    /// Score post-processing: `""` / `"none"` (already `[0, 1]`) or `"sigmoid"`
+    /// (`1 / (1 + exp(-x))`, for raw-logit cross-encoders such as ModernBERT on `llama-server`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub activation: String,
     /// The task instruction sent with each query.
     pub instruction: String,
     pub timeout_ms: u64,
@@ -953,6 +1040,9 @@ pub struct Reranker {
     /// this score (unless pinned) are suppressed instead of filling a group
     /// with low-relevance noise. Set `0.0` to disable filtering.
     pub min_score: f64,
+    /// Optional second-stage cascade reranker (`[reranker.stage2]`).
+    #[serde(skip_serializing_if = "RerankerStage2::is_default")]
+    pub stage2: RerankerStage2,
 }
 
 impl Default for Reranker {
@@ -961,6 +1051,9 @@ impl Default for Reranker {
             enabled: false,
             endpoint: "http://127.0.0.1:8100".into(),
             model: "Qwen/Qwen3-Reranker-4B".into(),
+            protocol: String::new(),
+            api_key_env: String::new(),
+            activation: String::new(),
             instruction: "Given a code or technical search query, retrieve relevant code entities, SQL statements, or documentation passages that answer the query".into(),
             timeout_ms: 5000,
             doc_chars: 1500,
@@ -977,6 +1070,7 @@ impl Default for Reranker {
             ]
             .map(|(k, v)| (k.to_string(), v))
             .into(),
+            stage2: RerankerStage2::default(),
         }
     }
 }
@@ -1117,6 +1211,14 @@ impl Config {
         alias_friction(&mut c.corpora);
         alias_friction(&mut c.embedder.corpus);
         alias_friction(&mut c.reranker.depth);
+        let mut seen_s2 = Vec::new();
+        for corpus in std::mem::take(&mut c.reranker.stage2.corpora) {
+            let norm = corpus_name(&corpus).to_string();
+            if !seen_s2.contains(&norm) {
+                seen_s2.push(norm);
+            }
+        }
+        c.reranker.stage2.corpora = seen_s2;
         c.check()?;
         Ok(c)
     }
@@ -1134,6 +1236,74 @@ impl Config {
         }
         if !self.reranker.min_score.is_finite() || !(0.0..=1.0).contains(&self.reranker.min_score) {
             bail!("reranker.min_score must be between 0 and 1");
+        }
+        if !["", "vllm", "rerank", "deepinfra"].contains(&self.reranker.protocol.as_str()) {
+            bail!(
+                "reranker.protocol takes vllm, rerank or deepinfra, not {:?}",
+                self.reranker.protocol
+            );
+        }
+        if !["", "none", "sigmoid"].contains(&self.reranker.activation.as_str()) {
+            bail!(
+                "reranker.activation takes none or sigmoid, not {:?}",
+                self.reranker.activation
+            );
+        }
+        if !self.reranker.api_key_env.is_empty() && !valid_env_name(&self.reranker.api_key_env) {
+            bail!(
+                "reranker.api_key_env must be an environment variable name ([A-Za-z_][A-Za-z0-9_]*), never a raw key"
+            );
+        }
+        if self.reranker.protocol == "deepinfra"
+            && self.reranker.model.is_empty()
+            && !has_deepinfra_model_path(&self.reranker.endpoint)
+        {
+            bail!(
+                "reranker.protocol = \"deepinfra\" needs reranker.model or an explicit /v1/inference/<model> endpoint"
+            );
+        }
+        let s2 = &self.reranker.stage2;
+        if !["", "vllm", "rerank", "deepinfra"].contains(&s2.protocol.as_str()) {
+            bail!(
+                "reranker.stage2.protocol takes vllm, rerank or deepinfra, not {:?}",
+                s2.protocol
+            );
+        }
+        if !["", "none", "sigmoid"].contains(&s2.activation.as_str()) {
+            bail!(
+                "reranker.stage2.activation takes none or sigmoid, not {:?}",
+                s2.activation
+            );
+        }
+        if !s2.api_key_env.is_empty() && !valid_env_name(&s2.api_key_env) {
+            bail!(
+                "reranker.stage2.api_key_env must be an environment variable name ([A-Za-z_][A-Za-z0-9_]*), never a raw key"
+            );
+        }
+        if let Some(c) = s2.corpora.iter().find(|c| !CORPORA.contains(&c.as_str())) {
+            bail!(
+                "reranker.stage2.corpora: {c:?} isn't a corpus ({})",
+                CORPORA.join(", ")
+            );
+        }
+        if s2.enabled {
+            if s2.endpoint.is_empty() {
+                bail!("reranker.stage2.enabled needs reranker.stage2.endpoint");
+            }
+            if s2.timeout_ms < 10 || s2.top_k < 1 {
+                bail!("reranker.stage2: timeout_ms must be at least 10 and top_k at least 1");
+            }
+            if (s2.protocol.is_empty() || s2.protocol == "vllm") && s2.model.is_empty() {
+                bail!("reranker.stage2 with vllm protocol needs reranker.stage2.model");
+            }
+            if s2.protocol == "deepinfra"
+                && s2.model.is_empty()
+                && !has_deepinfra_model_path(&s2.endpoint)
+            {
+                bail!(
+                    "reranker.stage2.protocol = \"deepinfra\" needs reranker.stage2.model or an explicit /v1/inference/<model> endpoint"
+                );
+            }
         }
         if !["", "auto", "fts", "bm25", "both"].contains(&s.lexical.as_str()) {
             bail!(
@@ -1161,6 +1331,17 @@ impl Config {
             );
         }
         let e = &self.embedder;
+        if !["", "vllm", "openai"].contains(&e.protocol.as_str()) {
+            bail!(
+                "embedder.protocol takes vllm or openai, not {:?}",
+                e.protocol
+            );
+        }
+        if !e.api_key_env.is_empty() && !valid_env_name(&e.api_key_env) {
+            bail!(
+                "embedder.api_key_env must be an environment variable name ([A-Za-z_][A-Za-z0-9_]*), never a raw key"
+            );
+        }
         if e.backend == "http" && e.endpoint.is_empty() {
             bail!("embedder.backend = \"http\" needs embedder.endpoint");
         }
@@ -1328,7 +1509,28 @@ impl Config {
     /// from before them keeps its fingerprint); so is `[cross]` while it is
     /// at its defaults.
     pub fn fingerprint(&self) -> String {
-        let mut v = serde_json::to_value(self).unwrap_or_default();
+        let mut clean = self.clone();
+        clean.embedder.protocol.clear();
+        clean.embedder.api_key_env.clear();
+        clean.reranker.api_key_env.clear();
+        if clean.reranker.protocol == "vllm" {
+            clean.reranker.protocol.clear();
+        }
+        if clean.reranker.activation == "none" {
+            clean.reranker.activation.clear();
+        }
+        if !clean.reranker.stage2.enabled {
+            clean.reranker.stage2 = RerankerStage2::default();
+        } else {
+            clean.reranker.stage2.api_key_env.clear();
+            if clean.reranker.stage2.protocol == "vllm" {
+                clean.reranker.stage2.protocol.clear();
+            }
+            if clean.reranker.stage2.activation == "none" {
+                clean.reranker.stage2.activation.clear();
+            }
+        }
+        let mut v = serde_json::to_value(&clean).unwrap_or_default();
         if let Some(m) = v.as_object_mut() {
             for k in NOT_FINGERPRINTED {
                 m.remove(*k);
@@ -1400,6 +1602,52 @@ impl Config {
         let d = Chunks::default();
         self.chunks.max_lines == d.max_lines && self.chunks.max_bytes == d.max_bytes
     }
+}
+
+/// Validates an environment variable identifier so accidentally pasted API
+/// tokens (`sk-...`) are rejected at config load instead of echoed in errors.
+pub(crate) fn valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Whether `endpoint` already carries a non-empty model path after `/v1/inference/`.
+pub(crate) fn has_deepinfra_model_path(endpoint: &str) -> bool {
+    endpoint
+        .split_once("/v1/inference/")
+        .is_some_and(|(_, rest)| !rest.trim_matches('/').is_empty())
+}
+
+/// Resolves an optional Bearer API key from `env_name` via `lookup`.
+pub(crate) fn resolve_api_key_with(
+    env_name: &str,
+    lookup: impl Fn(&str) -> std::result::Result<String, std::env::VarError>,
+) -> Result<Option<String>> {
+    if env_name.is_empty() {
+        return Ok(None);
+    }
+    if !valid_env_name(env_name) {
+        bail!("invalid API key env var name (expected [A-Za-z_][A-Za-z0-9_]*)");
+    }
+    let val =
+        lookup(env_name).with_context(|| format!("reading API key from env var {env_name}"))?;
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        bail!("API key env var {env_name} is empty");
+    }
+    if trimmed.bytes().any(|b| b == b'\r' || b == b'\n') {
+        bail!("API key env var {env_name} contains a newline");
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Resolves an optional Bearer API key from the process environment.
+pub(crate) fn resolve_api_key(env_name: &str) -> Result<Option<String>> {
+    resolve_api_key_with(env_name, |k| std::env::var(k))
 }
 
 #[cfg(test)]
@@ -1530,5 +1778,83 @@ mod tests {
         assert!(Config::parse("[embedder]\nkeep = [\"bge-small-en-v1.5\"]\n").is_err());
         assert!(Config::parse("[embedder]\nbackend = \"http\"\n").is_err());
         assert!(Config::parse("[embedder]\ntimeout_ms = 1\n").is_err());
+        assert!(Config::parse("[embedder]\nprotocol = \"bogus\"\n").is_err());
+        // protocol and api_key_env stay outside the embedder fingerprint.
+        let with_proto = Config::parse(&format!(
+            "{base}endpoint = \"http://127.0.0.1:8201\"\nprotocol = \"openai\"\napi_key_env = \"EMBED_KEY\"\n"
+        ))
+        .unwrap();
+        assert_eq!(a.fingerprint(), with_proto.fingerprint());
+    }
+
+    #[test]
+    fn reranker_protocols_activation_and_stage2_config() {
+        let d = Config::default();
+        // Default fingerprint unchanged when new fields are at defaults.
+        assert_eq!(d.fingerprint(), "3b32ec4dc231");
+
+        // api_key_env doesn't change the reranker fingerprint.
+        let r1 = Config::parse(
+            "[reranker]\nenabled = true\nprotocol = \"rerank\"\nactivation = \"sigmoid\"\n",
+        )
+        .unwrap();
+        let r2 = Config::parse(
+            "[reranker]\nenabled = true\nprotocol = \"rerank\"\nactivation = \"sigmoid\"\napi_key_env = \"RERANK_KEY\"\n",
+        )
+        .unwrap();
+        assert_eq!(r1.fingerprint(), r2.fingerprint());
+        assert_ne!(r1.fingerprint(), d.fingerprint());
+
+        // Stage 2 valid config + friction -> work alias + deduplication.
+        let c = Config::parse(
+            "[reranker]\nenabled = true\nprotocol = \"rerank\"\nactivation = \"sigmoid\"\n\
+             [reranker.stage2]\nenabled = true\nendpoint = \"http://127.0.0.1:8102\"\n\
+             model = \"Qwen/Qwen3-Reranker-4B\"\nprotocol = \"rerank\"\ntop_k = 6\n\
+             corpora = [\"code\", \"work\", \"friction\"]\n",
+        )
+        .unwrap();
+        assert!(c.reranker.stage2.enabled);
+        assert_eq!(c.reranker.stage2.corpora, vec!["code", "work"]);
+        assert_ne!(c.fingerprint(), r1.fingerprint());
+
+        // Explicit default protocol/activation and disabled stage2 keep the default fingerprint.
+        let explicit_defaults = Config::parse(
+            "[reranker]\nprotocol = \"vllm\"\nactivation = \"none\"\n\
+             [reranker.stage2]\nenabled = false\nendpoint = \"http://127.0.0.1:8102\"\ntop_k = 8\n",
+        )
+        .unwrap();
+        assert_eq!(explicit_defaults.fingerprint(), d.fingerprint());
+
+        // Validation catches bad values, raw tokens in api_key_env, and trailing-slash-only deepinfra.
+        assert!(Config::parse("[reranker]\nprotocol = \"bad\"\n").is_err());
+        assert!(Config::parse("[reranker]\nactivation = \"tanh\"\n").is_err());
+        assert!(Config::parse("[reranker]\napi_key_env = \"sk-raw-secret\"\n").is_err());
+        assert!(Config::parse("[embedder]\napi_key_env = \"sk-raw-secret\"\n").is_err());
+        assert!(Config::parse("[reranker]\nprotocol = \"deepinfra\"\nmodel = \"\"\n").is_err());
+        assert!(
+            Config::parse(
+                "[reranker]\nprotocol = \"deepinfra\"\nendpoint = \"https://api.deepinfra.com/v1/inference/\"\nmodel = \"\"\n"
+            )
+            .is_err()
+        );
+        assert!(Config::parse("[reranker.stage2]\nenabled = true\n").is_err());
+        assert!(
+            Config::parse(
+                "[reranker.stage2]\nenabled = true\nendpoint = \"http://127.0.0.1:8102\"\n"
+            )
+            .is_err()
+        );
+        assert!(
+            Config::parse(
+                "[reranker.stage2]\nenabled = true\nendpoint = \"http://127.0.0.1:8102\"\nprotocol = \"rerank\"\ntop_k = 0\n"
+            )
+            .is_err()
+        );
+        assert!(
+            Config::parse(
+                "[reranker.stage2]\nenabled = true\nendpoint = \"http://127.0.0.1:8102\"\nprotocol = \"rerank\"\ncorpora = [\"nope\"]\n"
+            )
+            .is_err()
+        );
     }
 }

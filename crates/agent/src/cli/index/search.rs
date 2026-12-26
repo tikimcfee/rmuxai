@@ -269,6 +269,7 @@ fn run_search_sqlite(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<SqliteSearchOu
         origin: String::new(),
         caller_host: String::new(),
         local_host: String::new(),
+        skip_stage2: false,
     };
     let o = SearchOptions {
         query: agent_index::pg::serve::split_query(&o.query, &a.queries).0,
@@ -363,6 +364,7 @@ fn run_search_pg(ctx: &Ctx, a: &SearchArgs) -> anyhow::Result<PgSearchOutcome> {
         origin: a.origin.clone(),
         caller_host: ctx.cfg().host.clone(),
         local_host: ctx.cfg().host.clone(),
+        skip_stage2: false,
     };
     let resp = pg_answer(ctx, &loaded.config, &req, a.cold)?;
     nudge_watcher(ctx, &loaded.config, &resp.stale);
@@ -469,6 +471,7 @@ fn seen_before(
         who: std::env::var("AGENT_NAME").unwrap_or_default(),
         fingerprint: cfg.fingerprint(),
         build: serve::build_id(),
+        skip_stage2: true,
         ..Default::default()
     };
     // The index server only, briefly: intake never waits on Postgres, the
@@ -633,14 +636,30 @@ pub(crate) fn answer_text(
                     "The reranker didn't answer ({e}): this is the fused order."
                 );
             }
-            None if a.explain => {
-                let _ = writeln!(
-                    out,
-                    "Reranked {} candidates with {} in {:.0} ms.",
-                    ri.scored, ri.model, ri.ms
-                );
+            None => {
+                if a.explain {
+                    let _ = writeln!(
+                        out,
+                        "Reranked {} candidates with {} in {:.0} ms.",
+                        ri.scored, ri.model, ri.ms
+                    );
+                }
+                if a.explain
+                    && let (Some(n), Some(m), Some(ms)) =
+                        (ri.stage2_scored, &ri.stage2_model, ri.stage2_ms)
+                {
+                    let _ = writeln!(
+                        out,
+                        "Stage 2 reranked {n} candidates with {m} in {ms:.0} ms."
+                    );
+                }
+                if let Some(e) = &ri.stage2_error {
+                    let _ = writeln!(
+                        out,
+                        "Stage 2 reranker didn't answer ({e}): Stage 1 order kept."
+                    );
+                }
             }
-            None => {}
         }
     }
     if left > 0 {
@@ -714,13 +733,39 @@ fn render_groups(
             );
         }
     }
-    if let Some(ri) = &r.rerank
-        && let Some(e) = &ri.error
-    {
-        let _ = writeln!(
-            out,
-            "The reranker didn't answer ({e}): this is the fused order."
-        );
+    if let Some(ri) = &r.rerank {
+        match &ri.error {
+            Some(e) => {
+                let _ = writeln!(
+                    out,
+                    "The reranker didn't answer ({e}): this is the fused order."
+                );
+            }
+            None => {
+                if explain {
+                    let _ = writeln!(
+                        out,
+                        "Reranked {} candidates with {} in {:.0} ms.",
+                        ri.scored, ri.model, ri.ms
+                    );
+                }
+                if explain
+                    && let (Some(n), Some(m), Some(ms)) =
+                        (ri.stage2_scored, &ri.stage2_model, ri.stage2_ms)
+                {
+                    let _ = writeln!(
+                        out,
+                        "Stage 2 reranked {n} candidates with {m} in {ms:.0} ms."
+                    );
+                }
+                if let Some(e) = &ri.stage2_error {
+                    let _ = writeln!(
+                        out,
+                        "Stage 2 reranker didn't answer ({e}): Stage 1 order kept."
+                    );
+                }
+            }
+        }
     }
     out
 }

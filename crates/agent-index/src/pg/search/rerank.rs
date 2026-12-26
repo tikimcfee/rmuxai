@@ -1,12 +1,14 @@
 //! Cross-encoder reranking over top candidates per corpus (or one shared flat
-//! pool), batched into a single text fetch and `/score` round-trip per query.
+//! pool), batched into a single text fetch and Stage 1 call per query, with an
+//! optional Stage 2 cascade reranker over the top `top_k` candidates of
+//! eligible corpora.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 use anyhow::Result;
 
-use crate::config::Reranker;
+use crate::config::{Reranker, RerankerStage2};
 use crate::pg::{Pg, rerank as pg_rerank};
 use crate::query::RerankInfo;
 
@@ -22,6 +24,7 @@ struct CorpusSlots {
 
 /// Reranked scores paired with one corpus's chosen and target slots.
 struct ScoredCorpus {
+    corpus: String,
     slots: Vec<usize>,
     target_slots: Vec<usize>,
     scores: Vec<f64>,
@@ -47,13 +50,37 @@ pub(super) struct RerankRequest<'a> {
     pub(super) rerank_near: Option<&'a HashMap<String, f64>>,
     pub(super) caller_project: &'a str,
     pub(super) max_per_project: Option<usize>,
+    pub(super) corpora: &'a [String],
+    pub(super) skip_stage2: bool,
+}
+
+/// One candidate's ranked state inside a corpus before placement.
+#[derive(Debug, Clone)]
+struct RankedEntry {
+    /// Index into `target.order`.
+    order_idx: usize,
+    /// Stage 1 raw calibrated score (`[0, 1]`).
+    s1_raw: f64,
+    /// Stage 1 rank within this corpus (1-indexed).
+    s1_rank: usize,
+    /// Effective score (`raw * near_mult`) used to order slots.
+    effective: f64,
+    /// Own-project / dependency multiplier applied on top of raw score.
+    mult: f64,
+    /// Final raw score (Stage 2 when rescored, else Stage 1).
+    final_raw: f64,
+    /// Whether Stage 2 scored this entry.
+    stage2: bool,
 }
 
 impl RerankRequest<'_> {
     /// Reorders each corpus's top `[reranker].depth` candidates by the
     /// reranker's scores, in the places they held (another corpus's candidates
-    /// keep theirs); pins, when kept, keep their places and aren't sent. On a
-    /// timeout or an error nothing moves, and the report says why.
+    /// keep theirs); pins, when kept, keep their places and aren't sent. When
+    /// `[reranker.stage2]` is enabled (and `!self.skip_stage2`), re-scores the
+    /// top `top_k` candidates of eligible corpora with Stage 2 in a single
+    /// batched call; on a Stage 2 error Stage 1's order stands and
+    /// `stage2_error` records why. On a Stage 1 error nothing moves.
     pub(super) fn apply(
         &self,
         pg: &Pg,
@@ -62,7 +89,11 @@ impl RerankRequest<'_> {
     ) -> RerankInfo {
         let cfg = &pg.cfg.reranker;
         let mut info = RerankInfo {
-            model: cfg.model.clone(),
+            model: if cfg.model.is_empty() {
+                cfg.endpoint.clone()
+            } else {
+                cfg.model.clone()
+            },
             depth: self.depth_report(cfg),
             ..Default::default()
         };
@@ -71,8 +102,8 @@ impl RerankRequest<'_> {
         let result = self.score_batches(pg, rc, &by_corpus, target.order);
         info.ms = round1(t0.elapsed().as_secs_f64() * 1000.0);
         match result {
-            Ok(scored) => {
-                self.apply_scored(scored, target, &mut info);
+            Ok((scored, doc_texts)) => {
+                self.apply_scored(cfg, rc, scored, &doc_texts, target, &mut info);
                 info.ok = true;
             }
             Err(e) => {
@@ -236,15 +267,17 @@ impl RerankRequest<'_> {
     }
 
     /// Batches all candidates across corpora that share the same query into ONE
-    /// SQL text fetch + ONE reranker HTTP `/score` call (collapses 4 serial
+    /// SQL text fetch + ONE Stage 1 reranker HTTP call (collapses 4 serial
     /// side-corpus round-trips into 1 while keeping per-corpus slot sorting).
+    /// Returns the per-corpus Stage 1 scores and the fetched candidate texts
+    /// (reused by Stage 2 without a second SQL query).
     fn score_batches(
         &self,
         pg: &Pg,
         rc: &pg_rerank::Client,
         by_corpus: &BTreeMap<String, CorpusSlots>,
         order: &[(String, f64)],
-    ) -> Result<Vec<ScoredCorpus>> {
+    ) -> Result<(Vec<ScoredCorpus>, HashMap<usize, String>)> {
         let mut by_query: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
         for slots in by_corpus.values() {
             for &i in &slots.chosen {
@@ -255,49 +288,62 @@ impl RerankRequest<'_> {
                 by_query.entry(q).or_default().push(i);
             }
         }
+        let s1_chars = pg.cfg.reranker.doc_chars;
+        let fetch_chars = rc
+            .stage2_cfg()
+            .filter(|_| !self.skip_stage2)
+            .map_or(s1_chars, |s2| s1_chars.max(s2.doc_chars));
         let mut scores: HashMap<usize, f64> = HashMap::new();
+        let mut doc_texts: HashMap<usize, String> = HashMap::new();
         for (q, qs) in &by_query {
             let ids: Vec<String> = qs.iter().map(|&i| order[i].0.clone()).collect();
-            let docs = pg_rerank::texts(pg, &ids, self.terms)?;
-            for (&i, s) in qs.iter().zip(rc.score(q, &docs)?) {
+            let raw_docs = pg_rerank::texts_clipped(pg, &ids, self.terms, fetch_chars)?;
+            let s1_docs: Vec<String> = if fetch_chars > s1_chars {
+                raw_docs
+                    .iter()
+                    .map(|d| d.chars().take(s1_chars).collect())
+                    .collect()
+            } else {
+                raw_docs.clone()
+            };
+            for ((&i, s), doc) in qs.iter().zip(rc.score(q, &s1_docs)?).zip(raw_docs) {
                 scores.insert(i, s);
+                doc_texts.insert(i, doc);
             }
         }
         let mut out = Vec::with_capacity(by_corpus.len());
-        for slots in by_corpus.values() {
+        for (corpus, slots) in by_corpus {
             let s: Vec<f64> = slots.chosen.iter().map(|i| scores[i]).collect();
             out.push(ScoredCorpus {
+                corpus: corpus.clone(),
                 slots: slots.chosen.clone(),
                 target_slots: slots.target.clone(),
                 scores: s,
             });
         }
-        Ok(out)
+        Ok((out, doc_texts))
     }
 
     fn apply_scored(
         &self,
+        cfg: &Reranker,
+        rc: &pg_rerank::Client,
         scored: Vec<ScoredCorpus>,
+        doc_texts: &HashMap<usize, String>,
         target: &mut RerankTarget<'_>,
         info: &mut RerankInfo,
     ) {
-        for ScoredCorpus {
-            slots,
-            target_slots,
-            scores,
-        } in scored
-        {
-            info.scored += slots.len();
-            for &s in &scores {
-                info.top = Some(info.top.map_or(s, |t: f64| t.max(s)));
-            }
-            // The slots' entities, best effective rerank score first (ties by fused place).
-            // Raw reranker probability is preserved in `rerank_of` and `--explain`.
-            let mut ranked: Vec<(usize, f64, f64, f64)> = slots
+        // 1. Build Stage 1 ranked entries per corpus.
+        let mut ranked_corpora: Vec<(ScoredCorpus, Vec<RankedEntry>)> =
+            Vec::with_capacity(scored.len());
+        for sc in scored {
+            info.scored += sc.slots.len();
+            let mut ranked: Vec<RankedEntry> = sc
+                .slots
                 .iter()
                 .copied()
-                .zip(scores)
-                .map(|(i, raw)| {
+                .zip(&sc.scores)
+                .map(|(i, &raw)| {
                     let mult = self
                         .rerank_near
                         .and_then(|near| {
@@ -308,48 +354,405 @@ impl RerankRequest<'_> {
                         })
                         .copied()
                         .unwrap_or(1.0);
-                    (i, raw, raw * mult, mult)
+                    RankedEntry {
+                        order_idx: i,
+                        s1_raw: raw,
+                        s1_rank: 0,
+                        effective: if raw > 0.0 { raw * mult } else { raw },
+                        mult,
+                        final_raw: raw,
+                        stage2: false,
+                    }
                 })
                 .collect();
-            ranked.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.0.cmp(&b.0)));
+            ranked.sort_by(|a, b| {
+                b.effective
+                    .total_cmp(&a.effective)
+                    .then(a.order_idx.cmp(&b.order_idx))
+            });
+            for (k, e) in ranked.iter_mut().enumerate() {
+                e.s1_rank = k + 1;
+            }
+            ranked_corpora.push((sc, ranked));
+        }
+
+        // 2. Optional Stage 2 cascade over the top `top_k` of eligible corpora.
+        let mut s2_failed_indices: HashSet<usize> = HashSet::new();
+        let mut s2_applied_k: Vec<usize> = vec![0; ranked_corpora.len()];
+        if !self.skip_stage2
+            && let Some(s2_cfg) = rc.stage2_cfg()
+        {
+            let mut s2_by_query: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+            let mut eligible_k: Vec<usize> = Vec::with_capacity(ranked_corpora.len());
+            for (sc, ranked) in &ranked_corpora {
+                let s1_best = ranked
+                    .iter()
+                    .map(|e| e.s1_raw)
+                    .fold(f64::NEG_INFINITY, f64::max);
+                let k = if stage2_eligible(&sc.corpus, self.corpora, s2_cfg, s1_best, cfg.min_score)
+                {
+                    s2_cfg.top_k.min(ranked.len())
+                } else {
+                    0
+                };
+                eligible_k.push(k);
+                for e in ranked.iter().take(k) {
+                    let q = self
+                        .query_of
+                        .get(&target.order[e.order_idx].0)
+                        .map_or(self.query, String::as_str);
+                    s2_by_query.entry(q).or_default().push(e.order_idx);
+                }
+            }
+            if !s2_by_query.is_empty() {
+                let s2_chars = if s2_cfg.doc_chars == 0 {
+                    cfg.doc_chars
+                } else {
+                    s2_cfg.doc_chars
+                };
+                let t2 = Instant::now();
+                let mut s2_scores: HashMap<usize, f64> = HashMap::new();
+                let mut s2_err: Option<String> = None;
+                let mut total_s2 = 0usize;
+                for (q, idxs) in &s2_by_query {
+                    let docs: Vec<String> = idxs
+                        .iter()
+                        .map(|i| {
+                            let d = doc_texts
+                                .get(i)
+                                .map(String::as_str)
+                                .unwrap_or(target.order[*i].0.as_str());
+                            d.chars().take(s2_chars).collect()
+                        })
+                        .collect();
+                    total_s2 += docs.len();
+                    match rc.score_stage2(q, &docs) {
+                        Ok(scores) => {
+                            for (&i, s) in idxs.iter().zip(scores) {
+                                s2_scores.insert(i, s);
+                            }
+                        }
+                        Err(e) => {
+                            s2_err = Some(format!("{e:#}"));
+                            break;
+                        }
+                    }
+                }
+                let s2_ms = round1(t2.elapsed().as_secs_f64() * 1000.0);
+                info.stage2_model = Some(if s2_cfg.model.is_empty() {
+                    s2_cfg.endpoint.clone()
+                } else {
+                    s2_cfg.model.clone()
+                });
+                info.stage2_ms = Some(s2_ms);
+                match s2_err {
+                    None => {
+                        info.stage2_scored = Some(total_s2);
+                        for (((_, ranked), k), applied) in ranked_corpora
+                            .iter_mut()
+                            .zip(eligible_k)
+                            .zip(s2_applied_k.iter_mut())
+                        {
+                            if k == 0 {
+                                continue;
+                            }
+                            apply_stage2_slice(ranked, k, &s2_scores);
+                            *applied = k;
+                        }
+                    }
+                    Some(err) => {
+                        info.stage2_error = Some(err);
+                        for idxs in s2_by_query.values() {
+                            s2_failed_indices.extend(idxs.iter().copied());
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Write final ranked candidates into target slots and record calibrated scores.
+        for ((sc, ranked), s2_k) in ranked_corpora.into_iter().zip(s2_applied_k) {
+            // For corpora where Stage 2 ran, `info.top` reflects Stage 2's
+            // calibrated top score rather than un-rescored Stage 1 tail scores.
+            let top_slice = if s2_k > 0 {
+                &ranked[..s2_k]
+            } else {
+                &ranked[..]
+            };
+            for e in top_slice {
+                info.top = Some(info.top.map_or(e.final_raw, |t: f64| t.max(e.final_raw)));
+            }
             let moved: Vec<(String, f64)> = ranked
                 .iter()
-                .map(|(i, _, _, _)| target.order[*i].clone())
+                .map(|e| target.order[e.order_idx].clone())
                 .collect();
-            let chosen_set: HashSet<usize> = slots.iter().copied().collect();
-            let target_set: HashSet<usize> = target_slots.iter().copied().collect();
-            let displaced: Vec<(String, f64)> = target_slots
+            let chosen_set: HashSet<usize> = sc.slots.iter().copied().collect();
+            let target_set: HashSet<usize> = sc.target_slots.iter().copied().collect();
+            let displaced: Vec<(String, f64)> = sc
+                .target_slots
                 .iter()
                 .filter(|i| !chosen_set.contains(i))
                 .map(|&i| target.order[i].clone())
                 .collect();
-            let vacated: Vec<usize> = slots
+            let vacated: Vec<usize> = sc
+                .slots
                 .iter()
                 .copied()
                 .filter(|i| !target_set.contains(i))
                 .collect();
             debug_assert_eq!(displaced.len(), vacated.len());
-            for (k, (&dst, (id_score, (_, s, _, mult)))) in target_slots
+            for (k, (&dst, (id_score, entry))) in sc
+                .target_slots
                 .iter()
                 .zip(moved.into_iter().zip(&ranked))
                 .enumerate()
             {
-                let note = if *mult > 1.0 {
-                    format!("rerank #{} ({s:.3}, own project ×{mult})", k + 1)
+                let note = if entry.stage2 {
+                    if entry.mult > 1.0 {
+                        format!(
+                            "rerank #{} ({:.3}, s2 from s1 #{} {:.3}, own project ×{})",
+                            k + 1,
+                            entry.final_raw,
+                            entry.s1_rank,
+                            entry.s1_raw,
+                            entry.mult
+                        )
+                    } else {
+                        format!(
+                            "rerank #{} ({:.3}, s2 from s1 #{} {:.3})",
+                            k + 1,
+                            entry.final_raw,
+                            entry.s1_rank,
+                            entry.s1_raw
+                        )
+                    }
+                } else if s2_k > 0 {
+                    if entry.mult > 1.0 {
+                        format!(
+                            "rerank #{} ({:.3}, s1 tail, own project ×{})",
+                            k + 1,
+                            entry.final_raw,
+                            entry.mult
+                        )
+                    } else {
+                        format!("rerank #{} ({:.3}, s1 tail)", k + 1, entry.final_raw)
+                    }
+                } else if entry.mult > 1.0 {
+                    format!(
+                        "rerank #{} ({:.3}, own project ×{})",
+                        k + 1,
+                        entry.final_raw,
+                        entry.mult
+                    )
                 } else {
-                    format!("rerank #{} ({s:.3})", k + 1)
+                    format!("rerank #{} ({:.3})", k + 1, entry.final_raw)
                 };
-                target
-                    .explain
-                    .entry(id_score.0.clone())
-                    .or_default()
-                    .insert(0, note);
-                target.rerank_of.insert(id_score.0.clone(), *s);
+                let exp = target.explain.entry(id_score.0.clone()).or_default();
+                if s2_failed_indices.contains(&entry.order_idx) {
+                    exp.insert(0, "rerank stage2 failed: stage1 order kept".into());
+                }
+                exp.insert(0, note);
+                target.rerank_of.insert(id_score.0.clone(), entry.final_raw);
                 target.order[dst] = id_score;
             }
             for (dst, val) in vacated.into_iter().zip(displaced) {
                 target.order[dst] = val;
             }
         }
+    }
+}
+
+/// Whether `corpus` runs Stage 2. When `corpus == "flat"`, eligibility is
+/// checked against `active_corpora` so `[reranker.stage2].corpora` is honored
+/// on single-corpus (`--corpus prose`) and `--kind` searches too. Side corpora
+/// (`session`, `memory`, `work`) short-circuit when Stage 1's best score is
+/// already below `min_score`.
+fn stage2_eligible(
+    corpus: &str,
+    active_corpora: &[String],
+    s2: &RerankerStage2,
+    s1_best: f64,
+    min_score: f64,
+) -> bool {
+    let eligible_name = |c: &str| {
+        if s2.corpora.is_empty() {
+            CRAWLED.contains(&c)
+        } else {
+            s2.corpora.iter().any(|x| x == c)
+        }
+    };
+    if corpus == "flat" {
+        return active_corpora.iter().any(|c| eligible_name(c));
+    }
+    if !eligible_name(corpus) {
+        return false;
+    }
+    if !CRAWLED.contains(&corpus) && min_score > 0.0 && s1_best < min_score {
+        return false;
+    }
+    true
+}
+
+/// Reorders the top-`k` slice in place by Stage 2 effective score, preserving
+/// Stage 1 rank on ties, and clamps un-rescored Stage 1 tail scores (`ranked[k..]`)
+/// strictly descending below `s2_min` (preserving Stage 1 rank order without
+/// ties or `min_score` inversions against Stage 2 hits).
+fn apply_stage2_slice(ranked: &mut [RankedEntry], k: usize, s2_scores: &HashMap<usize, f64>) {
+    let (head, tail) = ranked.split_at_mut(k.min(ranked.len()));
+    for e in head.iter_mut() {
+        if let Some(&s2) = s2_scores.get(&e.order_idx) {
+            e.final_raw = s2;
+            e.effective = if s2 > 0.0 { s2 * e.mult } else { s2 };
+            e.stage2 = true;
+        }
+    }
+    head.sort_by(|a, b| {
+        b.effective
+            .total_cmp(&a.effective)
+            .then(a.s1_rank.cmp(&b.s1_rank))
+    });
+    if tail.is_empty() || head.is_empty() {
+        return;
+    }
+    let s2_min = head
+        .iter()
+        .map(|e| e.final_raw)
+        .fold(f64::INFINITY, f64::min);
+    let mut prev = s2_min;
+    for e in tail.iter_mut() {
+        let step = 1e-5_f64.max(prev.abs() * 1e-9);
+        let ceil = prev - step;
+        let clamped = e.s1_raw.min(ceil);
+        e.final_raw = clamped;
+        prev = clamped;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage2_eligibility_honors_corpora_on_flat_and_short_circuits_weak_side() {
+        let code_prose = vec!["code".to_string(), "prose".to_string()];
+        let prose_only = vec!["prose".to_string()];
+        let s2 = RerankerStage2 {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(stage2_eligible("flat", &code_prose, &s2, 0.05, 0.15));
+        assert!(stage2_eligible("code", &code_prose, &s2, 0.05, 0.15));
+        assert!(stage2_eligible("prose", &code_prose, &s2, 0.05, 0.15));
+        assert!(!stage2_eligible("session", &code_prose, &s2, 0.9, 0.15));
+        assert!(!stage2_eligible("memory", &code_prose, &s2, 0.9, 0.15));
+
+        let s2_side = RerankerStage2 {
+            enabled: true,
+            corpora: vec!["code".into(), "memory".into()],
+            ..Default::default()
+        };
+        assert!(!stage2_eligible("flat", &prose_only, &s2_side, 0.9, 0.15));
+        assert!(stage2_eligible("flat", &code_prose, &s2_side, 0.9, 0.15));
+        assert!(!stage2_eligible("prose", &code_prose, &s2_side, 0.9, 0.15));
+        assert!(!stage2_eligible(
+            "memory",
+            &code_prose,
+            &s2_side,
+            0.10,
+            0.15
+        ));
+        assert!(stage2_eligible("memory", &code_prose, &s2_side, 0.40, 0.15));
+    }
+
+    #[test]
+    fn stage2_reorders_top_k_and_clamps_stage1_tail_scales() {
+        let make = || {
+            [
+                RankedEntry {
+                    order_idx: 0,
+                    s1_raw: 0.95,
+                    s1_rank: 1,
+                    effective: 0.95,
+                    mult: 1.0,
+                    final_raw: 0.95,
+                    stage2: false,
+                },
+                RankedEntry {
+                    order_idx: 1,
+                    s1_raw: 0.88,
+                    s1_rank: 2,
+                    effective: 0.88,
+                    mult: 1.0,
+                    final_raw: 0.88,
+                    stage2: false,
+                },
+                RankedEntry {
+                    order_idx: 2,
+                    s1_raw: 0.73,
+                    s1_rank: 3,
+                    effective: 0.73,
+                    mult: 1.0,
+                    final_raw: 0.73,
+                    stage2: false,
+                },
+            ]
+        };
+
+        // Case 1: Stage 2 has a passing hit (0.525) and a rejected hit (0.10).
+        // Tail item (s1=0.73) must be clamped below s2_min (0.10) so it cannot
+        // invert r.hits or sneak past min_score ahead of Stage 2's rejected #2.
+        let mut entries = make();
+        let s2_scores = HashMap::from([(0usize, 0.10), (1usize, 0.525)]);
+        apply_stage2_slice(&mut entries, 2, &s2_scores);
+        assert_eq!(entries[0].order_idx, 1);
+        assert!(entries[0].stage2);
+        assert!((entries[0].final_raw - 0.525).abs() < 1e-9);
+        assert_eq!(entries[1].order_idx, 0);
+        assert!((entries[1].final_raw - 0.10).abs() < 1e-9);
+        assert_eq!(entries[2].order_idx, 2);
+        assert!(!entries[2].stage2);
+        assert!(
+            entries[2].final_raw < entries[1].final_raw,
+            "tail {} must stay below Stage 2 min {}",
+            entries[2].final_raw,
+            entries[1].final_raw
+        );
+
+        // Case 2: Own-project tail hit above min_score is NOT penalized below
+        // min_score, and multiple clamped tail items stay strictly descending
+        // in Stage 1 order (no ties falling back to pre-rerank RRF order).
+        let mut multi_tail = vec![
+            make()[0].clone(),
+            make()[1].clone(),
+            RankedEntry {
+                order_idx: 2,
+                s1_raw: 0.80,
+                s1_rank: 3,
+                effective: 1.0,
+                mult: 1.25,
+                final_raw: 0.80,
+                stage2: false,
+            },
+            RankedEntry {
+                order_idx: 3,
+                s1_raw: 0.70,
+                s1_rank: 4,
+                effective: 0.70,
+                mult: 1.0,
+                final_raw: 0.70,
+                stage2: false,
+            },
+        ];
+        let s2_pass = HashMap::from([(0usize, 0.17), (1usize, 0.50)]);
+        apply_stage2_slice(&mut multi_tail, 2, &s2_pass);
+        assert!(multi_tail[2].final_raw >= 0.15 && multi_tail[2].final_raw < 0.17);
+        assert!(multi_tail[3].final_raw < multi_tail[2].final_raw);
+
+        // Case 3: Stage 2 rejects ALL top-k (including <= 0.0 raw logits).
+        // Tail items stay strictly below s2_min with no ties.
+        let mut rejected = make();
+        let s2_rej = HashMap::from([(0usize, 0.0), (1usize, -0.5)]);
+        apply_stage2_slice(&mut rejected, 2, &s2_rej);
+        assert!(rejected[2].final_raw < -0.5);
     }
 }

@@ -71,6 +71,9 @@ pub struct SearchOptions {
     /// This hub's own host name, so `--origin <hub>` and `caller_host == <hub>`
     /// normalize to `origin_host = ''`.
     pub local_host: String,
+    /// Skip `[reranker.stage2]` cascade reranking (used by latency-bounded
+    /// background probes and intake `seen_before` checks).
+    pub skip_stage2: bool,
 }
 
 /// One label the query matched, and the entity it named.
@@ -262,6 +265,18 @@ pub struct RerankInfo {
     /// scored anything: what says an answer is weak (`crate::remote::miss`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top: Option<f64>,
+    /// Stage 2 cascade model name, when `[reranker.stage2]` ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage2_model: Option<String>,
+    /// Candidates scored by Stage 2, when `[reranker.stage2]` ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage2_scored: Option<usize>,
+    /// Stage 2 elapsed time in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage2_ms: Option<f64>,
+    /// Non-fatal Stage 2 error (Stage 1 order and scores were kept).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage2_error: Option<String>,
 }
 
 /// Reciprocal rank fusion: each list adds 1 / (k + rank) to every id in it

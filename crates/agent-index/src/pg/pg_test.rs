@@ -869,6 +869,200 @@ fn rerank_reorders_and_falls_back() {
     );
 }
 
+fn fake_rerank_v1(scores_for: fn(usize) -> Vec<f64>) -> String {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = l.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for s in l.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut w = s;
+                loop {
+                    let mut len = 0usize;
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    loop {
+                        let mut h = String::new();
+                        r.read_line(&mut h).unwrap();
+                        if h.trim().is_empty() {
+                            break;
+                        }
+                        if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                            len = v.trim().parse().unwrap();
+                        }
+                    }
+                    let mut body = vec![0; len];
+                    r.read_exact(&mut body).unwrap();
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let n = v["documents"].as_array().unwrap().len();
+                    let results: Vec<_> = scores_for(n)
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, s)| serde_json::json!({"index": i, "relevance_score": s}))
+                        .collect();
+                    let out = serde_json::json!({"results": results}).to_string();
+                    write!(
+                        w,
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{out}",
+                        out.len()
+                    )
+                    .unwrap();
+                }
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[test]
+fn rerank_stage2_cascade_skip_and_fallback() {
+    let Some(t) = throwaway("rerank_s2") else {
+        return;
+    };
+    let pg = &t.0;
+    let (_dir, ix) = fixture();
+    super::sync::sync(&ix.conn, pg, false).unwrap();
+    let (url, _) = Pg::from_env().unwrap();
+
+    // Stage 1 (/v1/rerank + sigmoid): reverses candidate order (raw logits 0..n -> ~0.50..0.95).
+    // Stage 2 (/v1/rerank): reverses Stage 1's top 2 with lower-scale probabilities (0.10, 0.525)
+    // to exercise both reordering and Stage 1 tail score clamping.
+    let s1_ep = fake_rerank_v1(|n| (0..n).map(|i| i as f64).collect());
+    let s2_ep = fake_rerank_v1(|n| {
+        (0..n)
+            .map(|i| 0.1 + 0.85 * (i as f64 / n.max(1) as f64))
+            .collect()
+    });
+
+    let mut cfg = crate::config::Config::default();
+    cfg.reranker.enabled = true;
+    cfg.reranker.endpoint = s1_ep.clone();
+    cfg.reranker.model = "gte-distill".into();
+    cfg.reranker.protocol = "rerank".into();
+    cfg.reranker.activation = "sigmoid".into();
+    cfg.reranker.flat_depth = 4;
+    cfg.reranker.depth.insert("code".into(), 4);
+    cfg.reranker.stage2.enabled = true;
+    cfg.reranker.stage2.endpoint = s2_ep;
+    cfg.reranker.stage2.model = "Qwen3-Reranker-4B".into();
+    cfg.reranker.stage2.protocol = "rerank".into();
+    cfg.reranker.stage2.top_k = 2;
+
+    let rc = super::rerank::Client::new(&cfg.reranker);
+    let pg2 = Pg::connect_with(&url, &pg.schema, cfg.clone()).unwrap();
+    let o = opts("deliver held message");
+
+    // 1. With skip_stage2 = true (probe path): only Stage 1 runs, sigmoid scores in (0, 1).
+    let o_skip = SearchOptions {
+        skip_stage2: true,
+        ..o.clone()
+    };
+    let r_s1 = super::search::search(&pg2, &o_skip, None, Default::default(), Some(&rc)).unwrap();
+    let info_s1 = r_s1.rerank.as_ref().unwrap();
+    assert!(info_s1.ok && info_s1.stage2_scored.is_none(), "{info_s1:?}");
+    let s1_top2: Vec<String> = r_s1.hits.iter().take(2).map(|h| h.id.clone()).collect();
+    assert!(s1_top2.len() == 2);
+    for h in r_s1.hits.iter().take(2) {
+        let s = h.rerank.unwrap();
+        assert!(s > 0.0 && s < 1.0, "sigmoid score out of (0,1): {s}");
+    }
+
+    // 2. Full cascade (flat + grouped): Stage 2 flips Stage 1's top 2, info.top reflects Stage 2's
+    // max (not higher Stage 1 tail scores), and grouped r.hits stays in Stage 2 order.
+    let r_s2 = super::search::search(&pg2, &o, None, Default::default(), Some(&rc)).unwrap();
+    let info_s2 = r_s2.rerank.as_ref().unwrap();
+    assert!(
+        info_s2.ok && info_s2.stage2_scored == Some(2),
+        "{info_s2:?}"
+    );
+    assert_eq!(info_s2.stage2_model.as_deref(), Some("Qwen3-Reranker-4B"));
+    assert!(
+        (info_s2.top.unwrap() - 0.525).abs() < 1e-6,
+        "info.top must reflect Stage 2 max (0.525), not Stage 1 tail: {:?}",
+        info_s2.top
+    );
+    let s2_top2: Vec<String> = r_s2.hits.iter().take(2).map(|h| h.id.clone()).collect();
+    assert_eq!(s2_top2, vec![s1_top2[1].clone(), s1_top2[0].clone()]);
+    assert!(
+        r_s2.hits[0].explain[0].starts_with("rerank #1 (")
+            && r_s2.hits[0].explain[0].contains("s2 from s1 #"),
+        "{:?}",
+        r_s2.hits[0].explain
+    );
+
+    // Grouped cascade: each crawled corpus runs Stage 2 independently and
+    // Stage 1 tail items stay clamped below Stage 2's minimum (neither
+    // overtaking Stage 2 hits in r.hits nor sneaking past min_score behind
+    // Stage 2 rejections).
+    let r_grp_s1 =
+        super::search::search_grouped(&pg2, &o_skip, None, Default::default(), Some(&rc)).unwrap();
+    let code_s1_top2: Vec<String> = r_grp_s1
+        .groups
+        .as_deref()
+        .unwrap()
+        .iter()
+        .find(|g| g.corpus == "code")
+        .unwrap()
+        .hits
+        .iter()
+        .take(2)
+        .map(|h| h.id.clone())
+        .collect();
+    assert_eq!(code_s1_top2.len(), 2);
+
+    let r_grp =
+        super::search::search_grouped(&pg2, &o, None, Default::default(), Some(&rc)).unwrap();
+    let code_grp = r_grp
+        .groups
+        .as_deref()
+        .unwrap()
+        .iter()
+        .find(|g| g.corpus == "code")
+        .unwrap();
+    assert_eq!(
+        code_grp.hits.len(),
+        1,
+        "code Stage 1 tail must not bypass min_score past Stage 2's rejected #2: {:#?}",
+        code_grp.hits
+    );
+    assert_eq!(code_grp.hits[0].id, code_s1_top2[1]);
+    assert!(
+        r_grp
+            .hits
+            .iter()
+            .all(|h| h.explain[0].contains("s2 from s1 #")),
+        "grouped r.hits must not let unclamped Stage 1 tail outrank or sneak past Stage 2: {:#?}",
+        r_grp.hits
+    );
+
+    // 3. Stage 2 endpoint dead (unbound ephemeral port): keeps Stage 1 order with ok=true.
+    let dead = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    cfg.reranker.stage2.endpoint = format!("http://127.0.0.1:{dead}");
+    cfg.reranker.stage2.timeout_ms = 500;
+    let rc_bad = super::rerank::Client::new(&cfg.reranker);
+    let pg3 = Pg::connect_with(&url, &pg.schema, cfg).unwrap();
+    let r_fb = super::search::search(&pg3, &o, None, Default::default(), Some(&rc_bad)).unwrap();
+    let info_fb = r_fb.rerank.as_ref().unwrap();
+    assert!(info_fb.ok && info_fb.stage2_error.is_some(), "{info_fb:?}");
+    let fb_top2: Vec<String> = r_fb.hits.iter().take(2).map(|h| h.id.clone()).collect();
+    assert_eq!(fb_top2, s1_top2);
+    assert!(
+        r_fb.hits[0]
+            .explain
+            .iter()
+            .any(|e| e.contains("rerank stage2 failed: stage1 order kept")),
+        "{:?}",
+        r_fb.hits[0].explain
+    );
+}
+
 /// `[cross]`: off, a search says nothing of it; on, a question over both
 /// projects is routed to both, searched again in each, gives each a place
 /// in the reranker's pool, and answers with each near the top; a question

@@ -348,6 +348,7 @@ fn friction_add_prints_seen_before_from_the_index() {
     let req = server.join().unwrap();
     assert_eq!(req.corpus, "work");
     assert_eq!(req.query, "wombat flag still ignored");
+    assert!(req.skip_stage2, "seen_before checks must skip Stage 2");
     assert_eq!(
         out,
         "Filed report local-t2 (other).\nSeen before:\n  hub-t7 [DONE:commit] Problem: read the wombat flag. Fix: deliver reads it now (0123456789ab)\n  local-t1 [OPEN:report] Problem: wombat flag ignored.\n"

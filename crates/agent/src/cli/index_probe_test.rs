@@ -121,6 +121,7 @@ fn hints_what_the_search_missed_once() {
     assert_eq!(req.query, "foo_bar");
     assert_eq!(req.corpus, CORPORA);
     assert_eq!(req.who, "probe:lead");
+    assert!(req.skip_stage2, "latency-bounded probes must skip Stage 2");
     let out: serde_json::Value = serde_json::from_slice(&o.output.unwrap()).unwrap();
     assert_eq!(out["hookSpecificOutput"]["hookEventName"], "PostToolUse");
     let text = out["hookSpecificOutput"]["additionalContext"]

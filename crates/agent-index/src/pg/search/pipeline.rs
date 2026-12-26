@@ -20,7 +20,7 @@ use super::retrieve::{
 use super::scoring::{
     GlobalRerankBias, PinInputs, PriorScope, RerankFloor, ScoredPool, SelectionConfig, TierPolicy,
 };
-use super::{CRAWLED, Lexical, QueryEmbed, StageTimer, corpora_of};
+use super::{CRAWLED, Lexical, QueryEmbed, StageTimer, corpora_of, round1};
 
 /// A grouped search (docs/INDEX-V2.md, "Corpora, composed"): one answer per
 /// corpus asked for (`o.corpora`; empty: every one), in [`CORPORA`] order,
@@ -170,6 +170,11 @@ pub fn search_grouped(
                 // The best score over every group, and a failure in either:
                 // a group the reranker never read can't be called weak.
                 if let (Some(a), Some(b)) = (main.rerank.as_mut(), r.rerank.as_ref()) {
+                    a.scored += b.scored;
+                    a.ms = round1(a.ms + b.ms);
+                    if a.model.is_empty() {
+                        a.model = b.model.clone();
+                    }
                     if let Some(t) = b.top {
                         a.top = Some(a.top.map_or(t, |x| x.max(t)));
                     }
@@ -178,6 +183,18 @@ pub fn search_grouped(
                         if a.error.is_none() {
                             a.error = b.error.clone();
                         }
+                    }
+                    if a.stage2_model.is_none() {
+                        a.stage2_model = b.stage2_model.clone();
+                    }
+                    if let Some(n) = b.stage2_scored {
+                        a.stage2_scored = Some(a.stage2_scored.unwrap_or(0) + n);
+                    }
+                    if let Some(ms) = b.stage2_ms {
+                        a.stage2_ms = Some(round1(a.stage2_ms.unwrap_or(0.0) + ms));
+                    }
+                    if a.stage2_error.is_none() {
+                        a.stage2_error = b.stage2_error.clone();
                     }
                 }
             }
@@ -299,9 +316,11 @@ pub fn search_grouped(
                     let eff = |h: &Hit| -> f64 {
                         let base = h.rerank.unwrap_or(-1.0);
                         if base > 0.0
-                            && h.explain
-                                .iter()
-                                .any(|e| e.starts_with("rerank #") && e.contains("own project ×"))
+                            && h.explain.iter().any(|e| {
+                                e.starts_with("rerank #")
+                                    && e.contains("own project ×")
+                                    && !e.contains("s1 tail")
+                            })
                         {
                             base * own_mult
                         } else {
@@ -573,6 +592,8 @@ pub(super) fn search_entities(
             rerank_near: (!global_bias.rerank_near.is_empty()).then_some(&global_bias.rerank_near),
             caller_project: &o.caller_project,
             max_per_project,
+            corpora: &corpora,
+            skip_stage2: o.skip_stage2,
         };
         let mut target = RerankTarget {
             order: &mut order,

@@ -76,6 +76,9 @@ pub struct Request {
     /// The hub's own host name (so `--origin <hub>` normalizes to `""`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub local_host: String,
+    /// Skip `[reranker.stage2]` cascade reranking (probes and intake checks).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_stage2: bool,
 }
 
 /// The server's health, for `agent index serve --status`.
@@ -194,6 +197,7 @@ pub fn answer(
         origin: req.origin.clone(),
         caller_host: req.caller_host.clone(),
         local_host: req.local_host.clone(),
+        skip_stage2: req.skip_stage2,
         corpora: {
             // `friction` is the work corpus's old name.
             let mut cs: Vec<String> = Vec::new();

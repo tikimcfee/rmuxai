@@ -296,6 +296,7 @@ impl Ask<'_> {
             who: format!("probe:{}", e.agent.as_deref().unwrap_or_default()),
             fingerprint: self.cfg.fingerprint(),
             build: serve::build_id(),
+            skip_stage2: true,
             ..Default::default()
         };
         let timeout = Duration::from_millis(self.cfg.probe.timeout_ms.max(1));
