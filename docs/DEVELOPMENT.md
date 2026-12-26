@@ -247,6 +247,19 @@ cargo test -p <crate>
   missing or empty file exits 2 unless `--builtin-only` is passed). Usable from
   any git repository. Run `make test-scripts` to test the repository's own tools (`xtask`, `push-scan`, `disk-sweep`, `fleet-deploy`).
 
+- **Disk sweeper (`disk-sweep`).** Dry-run by default (`make disk-sweep`; pass
+  `APPLY=1` or `--apply` to delete). Sweeps four fail-closed phases across
+  `$DISK_SWEEP_DEV` (default `$HOME/dev`) and `$DISK_SWEEP_VT` (default
+  `/var/tmp`): merged clean linked worktrees, orphan `*-target` / `*-target-*`
+  build directories (honoring `.sweep-keep`), stale test scratch, and **Cargo
+  target-GC** (`--target-age-days <N>` / `TARGET_AGE_DAYS`, default `7`; disable
+  with `--no-target-gc`, opt out per target with `.sweep-no-gc`). Target-GC
+  acquires non-blocking `flock(LOCK_EX | LOCK_NB)` on existing Cargo lock files
+  (never creating them) and prunes stale `incremental/` sessions, old-`rustc`
+  or superseded `.fingerprint/` units (preserving distinct crate versions/targets
+  and `run-build-script` `path=0` units under B2), and orphaned hashed entries
+  in `deps/` and `build/`.
+
 - **Fleet deployment (`fleet-deploy`).** Build and install the standalone
   workspace helper tools (`push-scan`, `disk-sweep`, and `fleet-deploy`) with
   `make build-tools` or `make install-tools`. `fleet-deploy` reads an explicit

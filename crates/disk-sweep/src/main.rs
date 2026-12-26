@@ -4,16 +4,21 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::SystemTime;
 
-use disk_sweep::{SweepConfig, collect_active_cwds, format_report, sweep};
+use disk_sweep::{
+    DEFAULT_IDLE_DAYS, DEFAULT_TARGET_AGE_DAYS, SweepConfig, collect_active_cwds, format_report,
+    sweep,
+};
 
 const USAGE: &str = "\
-Usage: disk-sweep [--apply] [--json] [--dev <dir>] [--vt <dir>] [--idle-days <N>] [-h|--help]
+Usage: disk-sweep [--apply] [--json] [--dev <dir>] [--vt <dir>] [--idle-days <N>] [--target-age-days <N>] [--no-target-gc] [-h|--help]
 
-Dry run by default; pass --apply to remove eligible worktrees, orphan build dirs, and scratch.
+Dry run by default; pass --apply to remove eligible worktrees, orphan build dirs,
+stale Cargo target artifacts, and test scratch.
 Environment (used when the matching flag is omitted):
-  IDLE_DAYS       Minimum idle age in days (default: 2)
-  DISK_SWEEP_DEV  Repos root (default: $HOME/dev)
-  DISK_SWEEP_VT   Temp/build dir root (default: /var/tmp)";
+  IDLE_DAYS        Minimum idle age in days (default: 2)
+  TARGET_AGE_DAYS  Minimum stale artifact age in days for Cargo target GC (default: 7)
+  DISK_SWEEP_DEV   Repos root (default: $HOME/dev)
+  DISK_SWEEP_VT    Temp/build dir root (default: /var/tmp)";
 
 enum Parsed {
     Help,
@@ -30,15 +35,18 @@ where
 
     let mut apply = false;
     let mut json = false;
+    let mut target_gc = true;
     let mut dev_override: Option<PathBuf> = None;
     let mut vt_override: Option<PathBuf> = None;
     let mut idle_override: Option<u64> = None;
+    let mut target_age_override: Option<u64> = None;
 
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-h" | "--help" => return Ok(Parsed::Help),
             "--apply" => apply = true,
             "--json" => json = true,
+            "--no-target-gc" => target_gc = false,
             "--dev" => {
                 let v = it.next().ok_or("--dev requires a path")?;
                 dev_override = Some(PathBuf::from(v));
@@ -66,6 +74,20 @@ where
                     format!("--idle-days must be a non-negative integer (got {v:?})")
                 })?;
                 idle_override = Some(parsed);
+            }
+            "--target-age-days" => {
+                let v = it.next().ok_or("--target-age-days requires an integer")?;
+                let parsed = v.parse::<u64>().map_err(|_| {
+                    format!("--target-age-days must be a non-negative integer (got {v:?})")
+                })?;
+                target_age_override = Some(parsed);
+            }
+            s if s.starts_with("--target-age-days=") => {
+                let v = &s["--target-age-days=".len()..];
+                let parsed = v.parse::<u64>().map_err(|_| {
+                    format!("--target-age-days must be a non-negative integer (got {v:?})")
+                })?;
+                target_age_override = Some(parsed);
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -102,7 +124,21 @@ where
                 s.parse::<u64>()
                     .map_err(|_| format!("IDLE_DAYS must be a non-negative integer (got {s:?})"))?
             }
-            _ => 2,
+            _ => DEFAULT_IDLE_DAYS,
+        },
+    };
+    let target_age_days = match target_age_override {
+        Some(n) => n,
+        None => match std::env::var_os("TARGET_AGE_DAYS") {
+            Some(raw) if !raw.is_empty() => {
+                let s = raw.into_string().map_err(|_| {
+                    "TARGET_AGE_DAYS must be valid UTF-8 non-negative integer".to_string()
+                })?;
+                s.parse::<u64>().map_err(|_| {
+                    format!("TARGET_AGE_DAYS must be a non-negative integer (got {s:?})")
+                })?
+            }
+            _ => DEFAULT_TARGET_AGE_DAYS,
         },
     };
 
@@ -111,6 +147,8 @@ where
             dev_dir,
             vt_dir,
             idle_days,
+            target_gc,
+            target_age_days,
             apply,
             now: SystemTime::now(),
         },

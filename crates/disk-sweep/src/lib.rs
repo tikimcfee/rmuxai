@@ -1,18 +1,23 @@
 //! Standalone zero-DB cross-platform sweeper for merged linked git worktrees,
-//! orphan Rust build directories (`*-target`, `*-target-*`), and stale test scratch.
+//! orphan Rust build directories (`*-target`, `*-target-*`), stale Cargo target
+//! artifacts, and stale test scratch.
 //!
 //! Dry-run by default (`apply: false`); pass `--apply` to actually delete.
 //!
 //! Safety invariants (fail-closed):
 //! - Never removes a main checkout, a locked/dirty/unmerged worktree, or a worktree
 //!   without a resolvable origin default branch.
-//! - Never removes anything marked `.sweep-keep`.
+//! - Never removes anything marked `.sweep-keep` (target-GC honors `.sweep-no-gc`).
 //! - Never removes anything with an active process cwd inside it (Linux `/proc/<pid>/cwd`,
 //!   macOS `proc_listallpids` + `proc_pidinfo(PROC_PIDVNODEPATHINFO)`).
-//! - Never removes anything containing a file modified within `idle_days` (or if walking
-//!   the tree hits an I/O error).
+//! - Never removes anything containing a file modified within `idle_days` (or
+//!   `target_age_days` for Cargo target-GC), or if walking the tree hits an I/O error.
 //! - Guards against cross-repo checkout basename collisions (`kept_wt_names`, `kept_wt_paths`,
 //!   live `dev/<name>` or `vt/<name>`).
+//! - Cargo target-GC acquires exclusive `flock(LOCK_EX | LOCK_NB)` on existing Cargo
+//!   lock files without creating them and holds locks across the unlink pass.
+
+mod target_gc;
 
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::CString;
@@ -25,12 +30,22 @@ use std::time::{Duration, SystemTime};
 
 use serde::Serialize;
 
+pub use target_gc::extract_unit_hash;
+
+/// Default minimum idle age in days for worktrees, orphan build dirs, and scratch.
+pub const DEFAULT_IDLE_DAYS: u64 = 2;
+
+/// Default minimum stale artifact age in days for Cargo target-GC.
+pub const DEFAULT_TARGET_AGE_DAYS: u64 = 7;
+
 /// Sweep parameters.
 #[derive(Clone, Debug)]
 pub struct SweepConfig {
     pub dev_dir: PathBuf,
     pub vt_dir: PathBuf,
     pub idle_days: u64,
+    pub target_gc: bool,
+    pub target_age_days: u64,
     pub apply: bool,
     pub now: SystemTime,
 }
@@ -53,6 +68,8 @@ pub struct SweepReport {
     pub dev_dir: String,
     pub vt_dir: String,
     pub idle_days: u64,
+    pub target_gc: bool,
+    pub target_age_days: u64,
     pub freed_kb: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk_before: Option<String>,
@@ -154,7 +171,7 @@ fn proc_cwd_macos(pid: libc::pid_t) -> Option<PathBuf> {
     Some(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))
 }
 
-fn normalize_path_for_prefix(path: &Path) -> PathBuf {
+pub(crate) fn normalize_path_for_prefix(path: &Path) -> PathBuf {
     let s = path.as_os_str().as_bytes();
     let mut end = s.len();
     while end > 1 && s[end - 1] == b'/' {
@@ -369,7 +386,7 @@ pub fn extract_target_owner_name(dir_name: &str) -> Option<&str> {
     None
 }
 
-fn sorted_child_dirs(dir: &Path, follow_symlinks: bool) -> Vec<PathBuf> {
+pub(crate) fn sorted_child_dirs(dir: &Path, follow_symlinks: bool) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -445,6 +462,7 @@ pub fn sweep(cfg: &SweepConfig, active_cwds: &[PathBuf]) -> SweepReport {
     let mut kept_wt_paths: HashSet<PathBuf> = HashSet::new();
     let mut removed_wt_names: HashSet<String> = HashSet::new();
     let mut removed_paths: HashSet<PathBuf> = HashSet::new();
+    let mut removed_canon: HashSet<PathBuf> = HashSet::new();
 
     // 1. Linked git worktrees of repos under DEV (follows symlinked repo dirs under DEV,
     //    matching `disk-sweep.sh`, so linked worktrees of symlinked repos stay protected).
@@ -550,6 +568,9 @@ pub fn sweep(cfg: &SweepConfig, active_cwds: &[PathBuf]) -> SweepReport {
                 continue;
             }
 
+            let wt_canon = fs::canonicalize(&wt.path)
+                .ok()
+                .map(|p| normalize_path_for_prefix(&p));
             if record_remove(
                 &mut items,
                 &mut freed_kb,
@@ -559,6 +580,9 @@ pub fn sweep(cfg: &SweepConfig, active_cwds: &[PathBuf]) -> SweepReport {
                 format!("merged into {base_ref}, clean"),
             ) {
                 removed_paths.insert(wt.path.clone());
+                if let Some(c) = wt_canon {
+                    removed_canon.insert(c);
+                }
                 removed_wt_names.insert(name);
                 if cfg.apply {
                     let _ = git_ok(&repo, &["worktree", "prune"]);
@@ -628,14 +652,22 @@ pub fn sweep(cfg: &SweepConfig, active_cwds: &[PathBuf]) -> SweepReport {
         } else {
             format!("no checkout named {owner_name}")
         };
-        let _ = record_remove(
+        let target_canon = fs::canonicalize(&target_dir)
+            .ok()
+            .map(|p| normalize_path_for_prefix(&p));
+        if record_remove(
             &mut items,
             &mut freed_kb,
             cfg.apply,
             "build-dirs",
             &target_dir,
             reason,
-        );
+        ) {
+            removed_paths.insert(target_dir.clone());
+            if let Some(c) = target_canon {
+                removed_canon.insert(c);
+            }
+        }
     }
 
     // 3. Test scratch in VT (`agent-cli-e2e-*`, `agent-service-test-*`); never follow symlinks.
@@ -660,6 +692,21 @@ pub fn sweep(cfg: &SweepConfig, active_cwds: &[PathBuf]) -> SweepReport {
         );
     }
 
+    // 4. Cargo target GC inside standing target dirs under DEV and VT.
+    if cfg.target_gc {
+        target_gc::run_target_gc(
+            cfg,
+            &dev,
+            &vt,
+            active_cwds,
+            &kept_wt_paths,
+            &removed_paths,
+            &removed_canon,
+            &mut items,
+            &mut freed_kb,
+        );
+    }
+
     let disk_after = if cfg.apply {
         format_disk_usage(&vt).or_else(|| format_disk_usage(Path::new("/")))
     } else {
@@ -671,6 +718,8 @@ pub fn sweep(cfg: &SweepConfig, active_cwds: &[PathBuf]) -> SweepReport {
         dev_dir: dev.display().to_string(),
         vt_dir: vt.display().to_string(),
         idle_days: cfg.idle_days,
+        target_gc: cfg.target_gc,
+        target_age_days: cfg.target_age_days,
         freed_kb,
         disk_before,
         disk_after,
@@ -685,6 +734,11 @@ pub fn format_report(report: &SweepReport) -> String {
     if let Some(ref before) = report.disk_before {
         let _ = writeln!(out, "== disk before: {before}");
     }
+    let target_gc_header = if report.target_gc {
+        format!("== cargo target gc (age > {}d)", report.target_age_days)
+    } else {
+        "== cargo target gc (disabled)".to_string()
+    };
     let sections = [
         ("worktrees", "== worktrees".to_string()),
         (
@@ -695,6 +749,7 @@ pub fn format_report(report: &SweepReport) -> String {
             "test-scratch",
             format!("== test scratch in {}", report.vt_dir),
         ),
+        ("target-gc", target_gc_header),
     ];
     for (sec_key, header) in sections {
         let _ = writeln!(out, "{header}");

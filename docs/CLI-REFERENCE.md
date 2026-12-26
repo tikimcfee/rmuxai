@@ -887,7 +887,8 @@ agent code sprawl [--repo DIR] [--top N] [--threshold LOC] [--json]
   `unknown_rev`, `invalid_rev`, and `unchecked` pins plus stale adjacent SHA
   comments), live fleet + task + uncleaned landed artifact counts (degrading
   gracefully when the bus is unreachable), factual claim verification on
-  `--handoff FILE`, and a `disk-sweep` dry-run reclaimable summary.
+  `--handoff FILE`, and a `disk-sweep` dry-run reclaimable summary (worktrees,
+  orphan build dirs, test scratch, and Cargo target-GC).
 - **`agent task preflight`:** deterministic pre-land gate (`PreflightReport`,
   exiting 0 only when all checks pass) verifying clean tree, linear rebase on
   `origin/main` within the inspection cap, valid bottom `Task: t<N>` /

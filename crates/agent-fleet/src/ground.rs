@@ -400,7 +400,7 @@ impl DiskSweepSummary {
             .items
             .iter()
             .map(|i| {
-                if i.action == "would-rm" || i.action == "rm" {
+                if matches!(i.action, "would-rm" | "rm" | "would-gc" | "gc") {
                     reclaimable_count += 1;
                 } else if i.action == "keep" {
                     kept_count += 1;
@@ -884,6 +884,8 @@ pub fn run_disk_sweep_dry_run(dev_dir: &Path, vt_dir: &Path, idle_days: u64) -> 
         dev_dir: dev_dir.to_path_buf(),
         vt_dir: vt_dir.to_path_buf(),
         idle_days,
+        target_gc: true,
+        target_age_days: disk_sweep::DEFAULT_TARGET_AGE_DAYS,
         apply: false,
         now: SystemTime::now(),
     };
@@ -1486,6 +1488,8 @@ prunable gitdir file points to non-existent location
             dev_dir: dev,
             vt_dir: vt,
             idle_days: 0,
+            target_gc: true,
+            target_age_days: disk_sweep::DEFAULT_TARGET_AGE_DAYS,
             apply: false,
             now: SystemTime::now() + Duration::from_secs(60),
         };
@@ -1494,6 +1498,69 @@ prunable gitdir file points to non-existent location
         assert!(summary.available);
         assert_eq!(summary.reclaimable_count, 1);
         assert!(orphan.exists(), "dry-run must never delete");
+    }
+
+    #[test]
+    fn disk_sweep_summary_counts_both_would_rm_and_would_gc_and_sums_reclaimable_kb() {
+        let report = disk_sweep::SweepReport {
+            apply: false,
+            dev_dir: "/work/dev".into(),
+            vt_dir: "/var/tmp".into(),
+            idle_days: 2,
+            target_gc: true,
+            target_age_days: 7,
+            freed_kb: 3_072,
+            disk_before: Some("100.0G free (50% used)".into()),
+            disk_after: None,
+            items: vec![
+                disk_sweep::SweepItem {
+                    section: "build-dirs",
+                    action: "would-rm",
+                    path: "/var/tmp/ghost-target".into(),
+                    reason: "no checkout named ghost".into(),
+                    size_kb: Some(1_024),
+                },
+                disk_sweep::SweepItem {
+                    section: "target-gc",
+                    action: "would-gc",
+                    path: "/var/tmp/rmuxai-target".into(),
+                    reason: "2 stale incremental, 3 superseded/orphan units".into(),
+                    size_kb: Some(2_048),
+                },
+                disk_sweep::SweepItem {
+                    section: "target-gc",
+                    action: "keep",
+                    path: "/var/tmp/active-target".into(),
+                    reason: "cargo build active".into(),
+                    size_kb: None,
+                },
+            ],
+        };
+        let summary = DiskSweepSummary::from_report(&report);
+        assert!(summary.available);
+        assert_eq!(summary.reclaimable_count, 2);
+        assert_eq!(summary.kept_count, 1);
+        assert_eq!(summary.reclaimable_kb, 3_072);
+        assert_eq!(summary.items.len(), 3);
+        assert_eq!(summary.items[1].section, "target-gc");
+        assert_eq!(summary.items[1].action, "would-gc");
+
+        let snap = GroundSnapshot {
+            generated_at: "2026-12-26T12:00:00Z".into(),
+            elapsed_ms: 12,
+            repos: Vec::new(),
+            pin_drift: Vec::new(),
+            pin_summary: PinCheckSummary::default(),
+            fleet: FleetGroundSummary::unavailable("none".into()),
+            tasks: TaskGroundSummary::unavailable("none".into()),
+            handoff_claims: None,
+            disk_sweep: summary,
+        };
+        let rendered = format_ground_text(&snap);
+        assert!(
+            rendered.contains("reclaimable across 2 item(s) (1 kept)"),
+            "{rendered}"
+        );
     }
 
     fn run_git_ok(dir: &Path, args: &[&str]) -> String {
