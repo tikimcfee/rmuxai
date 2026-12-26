@@ -4,22 +4,25 @@ again with the --listen, --remote-ops, --task-store and
 to apply.
 
 Give any of those flags to change just that setting, e.g. --remote-ops
-with the whole list peers may call, --task-store on|off for the fleet
-task store role (default: on when --listen is set, off otherwise), or
---non-agent-namespaces on|off for serving non-agent termd namespaces
-(rs-stage, default, etc.) over stream (default: on; agents is
-always served). The settings it restarts with are saved, as agent bus
-start saves them, so a later agent bus start (after a reboot, say) runs
-the same way. A list saved by an earlier agent stays as saved: give the
-whole list to serve what the default now serves (every op).
+with `default` (or `all`) to serve every op and automatically inherit new
+default ops across future upgrades, an explicit comma list to restrict
+peers, --task-store on|off for the fleet task store role (default: on
+when --listen is set, off otherwise), or --non-agent-namespaces on|off
+for serving non-agent termd namespaces (rs-stage, default, etc.) over
+stream (default: on; agents is always served). The settings it restarts
+with are saved, as agent bus start saves them, so a later agent bus
+start (after a reboot, say) runs the same way. An explicit list saved by
+an earlier agent stays as saved until changed; pass `--remote-ops default`
+to switch to the rolling default set.
 
-  every op:   --remote-ops status,capture,send,respond,keys,spawn,logs,resume,fleet,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript,read_file,dp_nudge,doctor
+  every op:   --remote-ops default (or all; currently: status,capture,send,respond,keys,spawn,logs,resume,fleet,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript,read_file,dp_nudge,doctor)
 
 Usage:
   agent bus restart [flags]
 
 Examples:
   agent bus restart
+  agent bus restart --remote-ops default  # rolling default set (tracks new ops on upgrade)
   agent bus restart --task-store on
   agent bus restart --non-agent-namespaces off
   agent bus restart --remote-ops status,capture,send,respond,logs,fleet,manage,roster,state,stream   # narrowed: no keys, spawn, resume or cleanup
@@ -33,7 +36,7 @@ Flags:
   -h, --help                          help for restart
       --listen string                 Accept peer links on this address instead ("" stops accepting them)
       --non-agent-namespaces string   Serve non-agent termd namespaces (rs-stage, default, etc.) over stream instead: on or off (default: on)
-      --remote-ops strings            The ops peers may call on this host instead: the whole list
+      --remote-ops strings            The ops peers may call on this host instead: default, all, or an explicit list
       --task-store string             Serve the fleet task store role instead: on or off (default: on when --listen is set, off otherwise)
 
 Global Flags:

@@ -65,8 +65,8 @@ pub struct BusRunArgs {
         value_name = "strings",
         value_delimiter = ',',
         action = ArgAction::Append,
-        default_values = agent_bus::DEFAULT_REMOTE_OPS,
-        help = "Ops peers may call on this host",
+        default_values = [agent_bus::REMOTE_OPS_DEFAULT],
+        help = "Ops peers may call on this host: default, all, or an explicit list",
     )]
     pub remote_ops: Vec<String>,
     #[arg(
@@ -300,6 +300,10 @@ pub fn serve_bus_with_log(
     let cfg = ctx.cfg();
     let scfg = ServeConfig::from_args(ctx, args)?;
     let host = scfg.host.clone();
+    let resolved_remote_ops = agent_bus::resolve_remote_ops(&args.remote_ops);
+    let remote_ops_mode = agent_bus::symbolic_remote_ops_mode(&args.remote_ops)
+        .unwrap_or("")
+        .to_string();
     // On macOS the daemon spawns agent-busd as its own responsible process
     // when it can hold the Local Network permission (Go: runBusDisclaimed,
     // for the agent binary itself), and agent-busd watches this process
@@ -309,7 +313,7 @@ pub fn serve_bus_with_log(
             dir: cfg.bus_dir().into(),
             host: host.clone(),
             leaf_listen: args.listen.clone(),
-            remote_ops: Some(args.remote_ops.clone()),
+            remote_ops: Some(resolved_remote_ops.clone()),
             busd_path: busd.clone(),
         },
         scfg.daemon_dp.clone(),
@@ -361,7 +365,7 @@ pub fn serve_bus_with_log(
         ctx.share()?,
         bus_gone::stderr_log(),
     );
-    ctx.service()?.set_remote_ops(args.remote_ops.clone());
+    ctx.service()?.set_remote_ops(resolved_remote_ops.clone());
     let dp_nudge_handler: agent_service::DpNudgeFn = {
         let bus_dir = scfg.bus_dir.clone();
         let own_host = host.clone();
@@ -433,7 +437,7 @@ pub fn serve_bus_with_log(
     // bus): held while it runs, when peers may call index and the index
     // configuration names the pg store (Postgres itself isn't asked: a bus up
     // before its database still says so, and a search meanwhile gets an error).
-    let mut serves_index = if args.remote_ops.iter().any(|o| o == agent_bus::OP_INDEX)
+    let mut serves_index = if resolved_remote_ops.iter().any(|o| o == agent_bus::OP_INDEX)
         && index_remote::serves_an_index()
     {
         Some(nc.declare_alive(&agent_bus::subject_serves(&host, agent_bus::OP_INDEX))?)
@@ -545,7 +549,8 @@ pub fn serve_bus_with_log(
         d: Arc::clone(&d),
         host: host.clone(),
         trusted: trusted.clone(),
-        remote_ops: args.remote_ops.clone(),
+        remote_ops: resolved_remote_ops,
+        remote_ops_mode,
         listen: args.listen.clone(),
         serve_tasks: scfg.serve_tasks,
         task_store_setting: scfg.task_store_setting,

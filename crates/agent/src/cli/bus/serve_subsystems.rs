@@ -67,7 +67,7 @@ impl ServeConfig {
         // the role is enabled and `tasks` is in `--remote-ops`. Without it, callers
         // get NoRespondersError instead of an application error reply.
         let serve_tasks =
-            task_store_wanted && args.remote_ops.iter().any(|o| o == agent_bus::OP_TASKS);
+            task_store_wanted && agent_bus::remote_ops_allows(&args.remote_ops, agent_bus::OP_TASKS);
         let data_dir = PathBuf::from(agent_base::gostd::filepath::dir(&cfg.database_path));
         // The `practice` queryable is declared whenever `practice` is in
         // `--remote-ops`: every host answers `status` (the handler refuses
@@ -87,7 +87,7 @@ impl ServeConfig {
                     (false, true)
                 }
             };
-        let practice_allowed = args.remote_ops.iter().any(|o| o == agent_bus::OP_PRACTICE);
+        let practice_allowed = agent_bus::remote_ops_allows(&args.remote_ops, agent_bus::OP_PRACTICE);
         let serve_practice = practice_source_configured && practice_allowed;
         let bus_dir = PathBuf::from(cfg.bus_dir());
         // Check all bus Unix socket path lengths up front (`bus.sock`,
@@ -206,7 +206,8 @@ pub(super) fn start_stream_server(
     // alongside the bus, stopping cleanly when `serve_bus` stops.
     let stream_lock = bus_stream::stream_lock_path(&scfg.bus_dir);
     let stream_svc = Arc::clone(ctx.service()?);
-    let serve_remote_transcript = args.remote_ops.iter().any(|o| o == agent_bus::OP_TRANSCRIPT);
+    let serve_remote_transcript =
+        agent_bus::remote_ops_allows(&args.remote_ops, agent_bus::OP_TRANSCRIPT);
     let stream_resolver: Arc<dyn agent_bus::ServiceResolver> = Arc::new(
         bus_stream::BusServiceResolver::new(
             scfg.host.clone(),
@@ -475,6 +476,7 @@ pub(super) struct BusInfoBuilder<F, S, C> {
     pub(super) host: String,
     pub(super) trusted: Vec<String>,
     pub(super) remote_ops: Vec<String>,
+    pub(super) remote_ops_mode: String,
     pub(super) listen: String,
     pub(super) serve_tasks: bool,
     pub(super) task_store_setting: Option<bool>,
@@ -549,6 +551,7 @@ where
             linked_peers: self.d.linked_peers() as i64,
             trusted: self.trusted.clone(),
             remote_ops: self.remote_ops.clone(),
+            remote_ops_mode: self.remote_ops_mode.clone(),
             listen: self.listen.clone(),
             task_store: self.serve_tasks,
             task_store_setting: self.task_store_setting,

@@ -638,10 +638,7 @@ fn unit_settings(
     Ok((
         BusSettings {
             listen: String::new(),
-            remote_ops: agent_bus::DEFAULT_REMOTE_OPS
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
+            remote_ops: vec![agent_bus::REMOTE_OPS_DEFAULT.to_string()],
             task_store: None,
             non_agent_namespaces: None,
             ..Default::default()

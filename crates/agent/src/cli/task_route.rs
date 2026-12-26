@@ -91,7 +91,8 @@ pub(crate) fn local_holds_task_store(ctx: &Ctx) -> bool {
     }
     match load_bus_settings(ctx) {
         Ok(Some(saved)) => {
-            saved.effective_task_store() && saved.remote_ops.iter().any(|o| o == OP_TASKS)
+            saved.effective_task_store()
+                && agent_bus::remote_ops_allows(&saved.remote_ops, OP_TASKS)
         }
         _ => false,
     }

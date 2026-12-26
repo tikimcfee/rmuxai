@@ -317,6 +317,15 @@ fn test_stage_remote_run_needs_keys() {
 
     std::fs::write(
         std::path::Path::new(&bus_dir).join("settings.json"),
+        r#"{"remote_ops":["default"]}"#,
+    )
+    .unwrap();
+    let resp = env.service.stage_remote(&run, Some(&caller)).unwrap();
+    assert_eq!(resp.reason, "", "{resp:?}");
+    assert!(resp.staged.is_some_and(|s| s.ran));
+
+    std::fs::write(
+        std::path::Path::new(&bus_dir).join("settings.json"),
         r#"{"remote_ops":["stage","keys"]}"#,
     )
     .unwrap();

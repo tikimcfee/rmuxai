@@ -577,10 +577,10 @@ fn bus_start_settings() {
     );
 }
 
-// --remote-ops defaults to agent_bus::DEFAULT_REMOTE_OPS: every op, keys,
-// spawn and resume too. A list saved before that, an old default without
-// them, is still what start runs with: a person chose it, and only a flag
-// changes it.
+// --remote-ops defaults to symbolic `"default"` (which resolves to
+// agent_bus::DEFAULT_REMOTE_OPS at runtime so upgrades inherit new default
+// ops automatically). An explicit list saved earlier stays as saved: a person
+// chose it, and only a flag changes it.
 #[test]
 fn bus_start_keeps_saved_ops_without_the_new_defaults() {
     use crate::cli::testenv::parse_args;
@@ -590,10 +590,11 @@ fn bus_start_keeps_saved_ops_without_the_new_defaults() {
         .collect();
     let all: Vec<String> = agent_bus::ALL_OPS.iter().map(|s| s.to_string()).collect();
     assert_eq!(defaults, all, "the default is every op");
+    let sym_default = vec![agent_bus::REMOTE_OPS_DEFAULT.to_string()];
     let args: BusStartArgs = parse_args("bus start", &[]);
-    assert_eq!(args.remote_ops, defaults, "bus start's default");
+    assert_eq!(args.remote_ops, sym_default, "bus start's default");
     let run: crate::cli::bus::BusRunArgs = parse_args("bus run", &[]);
-    assert_eq!(run.remote_ops, defaults, "bus run's default");
+    assert_eq!(run.remote_ops, sym_default, "bus run's default");
 
     let b = BusEnv::new(TestEnv::new());
     let ctx = b.ctx();
@@ -601,11 +602,8 @@ fn bus_start_keeps_saved_ops_without_the_new_defaults() {
     let (s, from) = start_settings(ctx, &args, &none).unwrap();
     assert_eq!(
         (s.to_string(), from.as_str()),
-        (
-            "--remote-ops status,capture,send,respond,keys,spawn,logs,resume,fleet,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript,read_file,dp_nudge,doctor".to_string(),
-            ""
-        ),
-        "nothing saved: the new defaults (retired ops filtered out)"
+        ("--remote-ops default".to_string(), ""),
+        "nothing saved: symbolic rolling default"
     );
 
     let old = ["status", "capture", "send", "respond", "logs"];
@@ -630,11 +628,138 @@ fn bus_start_keeps_saved_ops_without_the_new_defaults() {
         "a saved list is used as saved"
     );
     let (s, _) = start_settings(ctx, &args, &|f| f == "remote-ops").unwrap();
-    assert!(
-        s.to_string().ends_with(
-            ",logs,resume,fleet,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript,read_file,dp_nudge,doctor"
-        ),
+    assert_eq!(
+        s.to_string(),
+        "--remote-ops default",
         "--remote-ops given: {s}"
+    );
+}
+
+#[test]
+fn symbolic_default_and_all_persist_resolve_and_reject_mixing() {
+    use crate::cli::bus::{BusRunArgs, bus_run_command, run_settings};
+    use crate::cli::testenv::parse_args;
+
+    let mut b = BusEnv::new(TestEnv::new());
+    let ctx = b.ctx();
+    let none = |_: &str| false;
+    let ops_given = |f: &str| f == "remote-ops";
+
+    // 1. Symbolic `all` persists cleanly through start_settings, bus/settings.json,
+    //    `bus run --saved`, `bus_run_command`, `router_json`, and task/practice checks.
+    let start_all: BusStartArgs = parse_args("bus start", &["--remote-ops", "all"]);
+    let (s, _) = start_settings(ctx, &start_all, &ops_given).unwrap();
+    assert_eq!(s.remote_ops, ["all"]);
+    assert_eq!(s.to_string(), "--remote-ops all");
+    assert!(
+        task_store_missing_op_warning(&BusSettings {
+            listen: "0.0.0.0:7422".into(),
+            remote_ops: vec!["all".into()],
+            ..Default::default()
+        })
+        .is_none()
+    );
+    save_bus_settings(ctx, &s).unwrap();
+
+    let saved_run: BusRunArgs = parse_args("bus run", &["--saved"]);
+    let eff = run_settings(ctx, &saved_run, &none).unwrap();
+    assert_eq!(eff.remote_ops, ["all"]);
+    assert_eq!(
+        agent_bus::resolve_remote_ops(&eff.remote_ops),
+        agent_bus::ALL_OPS
+    );
+
+    let mut cmd_cfg = ctx.cfg().clone();
+    cmd_cfg.agent_binary = "/usr/local/bin/agent".into();
+    let cmd_ctx = Ctx::new(Box::new(std::io::sink()), Box::new(std::io::sink()));
+    cmd_ctx.set_cfg(cmd_cfg);
+    let cmd = bus_run_command(&cmd_ctx, "local", &s).unwrap();
+    assert!(cmd.contains("bus run --remote-ops 'all'"), "cmd={cmd}");
+
+    // 2. Live bus reporting `remote_ops_mode: "default"` preserves symbolic `"default"`
+    //    across `running_bus_settings` and plain `bus restart` (no --remote-ops flag).
+    let Some(()) = b.running_bus(BusInfo {
+        host: "local".into(),
+        client_url: "unixsock-stream/bus.sock".into(),
+        remote_ops: agent_bus::DEFAULT_REMOTE_OPS
+            .iter()
+            .map(|o| (*o).to_string())
+            .collect(),
+        remote_ops_mode: "default".into(),
+        ..Default::default()
+    }) else {
+        return;
+    };
+    let live = running_bus_settings(b.ctx()).unwrap().unwrap();
+    assert_eq!(live.remote_ops, ["default"]);
+
+    let restarted = std::rc::Rc::new(std::cell::RefCell::new(Vec::<BusSettings>::new()));
+    let r = std::rc::Rc::clone(&restarted);
+    set_test_restart_bus(Some(Box::new(move |cfg| {
+        r.borrow_mut().push(cfg.clone());
+        Ok(())
+    })));
+    let plain_restart: BusRestartArgs = parse_args("bus restart", &[]);
+    bus_restart(b.ctx(), &plain_restart, &none).unwrap();
+    assert_eq!(restarted.borrow()[0].remote_ops, ["default"]);
+    assert_eq!(
+        load_bus_settings(b.ctx()).unwrap().unwrap().remote_ops,
+        ["default"]
+    );
+
+    // 3. Explicit narrowing still overrides symbolic mode, and `--remote-ops default`
+    //    restores symbolic mode from a narrowed bus.
+    let narrow: BusRestartArgs = parse_args("bus restart", &["--remote-ops", "fleet,status"]);
+    bus_restart(b.ctx(), &narrow, &ops_given).unwrap();
+    assert_eq!(restarted.borrow()[1].remote_ops, ["fleet", "status"]);
+    assert_eq!(
+        load_bus_settings(b.ctx()).unwrap().unwrap().remote_ops,
+        ["fleet", "status"]
+    );
+
+    let back_to_default: BusRestartArgs = parse_args("bus restart", &["--remote-ops", "default"]);
+    bus_restart(b.ctx(), &back_to_default, &ops_given).unwrap();
+    assert_eq!(restarted.borrow()[2].remote_ops, ["default"]);
+    set_test_restart_bus(None);
+
+    // 4. Mixing symbolic tokens with explicit op names is refused loudly.
+    let mixed: BusStartArgs = parse_args("bus start", &["--remote-ops", "default,fleet"]);
+    let err = err_text(start_settings(b.ctx(), &mixed, &ops_given));
+    assert!(
+        err.contains("cannot be combined with explicit op names"),
+        "expected mixed-symbolic error: {err}"
+    );
+    let mixed_all: BusRunArgs = parse_args("bus run", &["--remote-ops", "all,status"]);
+    let err_all = err_text(run_settings(b.ctx(), &mixed_all, &ops_given));
+    assert!(
+        err_all.contains("cannot be combined with explicit op names"),
+        "expected mixed-symbolic error: {err_all}"
+    );
+
+    // 5. `zconfig::router_json` accepts symbolic `["default"]` and `["all"]` and refuses mixed.
+    let bus_dir = b.ctx().cfg().bus_dir();
+    let id = agent_bus::load_identity(&bus_dir, "local").unwrap();
+    for mode in ["default", "all"] {
+        let sym = [mode.to_string()];
+        agent_bus::zconfig::router_json(&agent_bus::zconfig::RouterSpec {
+            dir: std::path::Path::new(&bus_dir),
+            id: &id,
+            peers: &[],
+            listen: None,
+            remote_ops: Some(&sym),
+        })
+        .expect("router_json must expand symbolic remote_ops");
+    }
+    let bad = ["default".to_string(), "fleet".to_string()];
+    assert!(
+        agent_bus::zconfig::router_json(&agent_bus::zconfig::RouterSpec {
+            dir: std::path::Path::new(&bus_dir),
+            id: &id,
+            peers: &[],
+            listen: None,
+            remote_ops: Some(&bad),
+        })
+        .is_err()
     );
 }
 
@@ -1296,11 +1421,16 @@ fn bus_restart_help_every_op_line_matches_all_ops() {
         .lines()
         .find(|l| l.contains("every op:"))
         .expect("bus restart help must contain an `every op:` line");
+    assert!(
+        line.contains("--remote-ops default (or all;"),
+        "every op line must document symbolic default/all: {line}"
+    );
     let listed = line
-        .split("--remote-ops")
+        .split("currently:")
         .nth(1)
-        .expect("every op line must include --remote-ops")
-        .trim();
+        .expect("every op line must include current op list")
+        .trim()
+        .trim_end_matches(')');
     assert_eq!(listed, agent_bus::ALL_OPS.join(","));
 }
 
@@ -1444,11 +1574,11 @@ fn invalid_ops_name_source_and_cleaned_fix_and_config_check_catches_them() {
         "apply_trust_change must validate ops before stopping bus: {trust_apply_err}"
     );
 
-    // 4. left_out_ops filters unknown ops out of its suggested restart command.
+    // 4. left_out_ops filters unknown ops out and recommends rolling `--remote-ops default`.
     let msg = left_out_ops(&["list".into(), "status".into(), "template".into()])
         .expect("missing ops line");
     assert!(
-        !msg.contains("list") && !msg.contains("template") && msg.contains("--remote-ops status,"),
+        !msg.contains("list") && !msg.contains("template") && msg.contains("--remote-ops default"),
         "left_out_ops = {msg}"
     );
 }

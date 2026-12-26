@@ -278,7 +278,7 @@ fn service_runs_the_bus() {
     let saved = load_bus_settings(&env.ctx)
         .unwrap()
         .expect("settings saved");
-    assert_eq!(saved.remote_ops, agent_bus::DEFAULT_REMOTE_OPS);
+    assert_eq!(saved.remote_ops, [agent_bus::REMOTE_OPS_DEFAULT]);
     assert_eq!(own_unit(&env.ctx).as_deref(), Some("rmuxai-bus.service"));
 
     let out = run(&mut env, &["bus", "status"]);
@@ -289,7 +289,7 @@ fn service_runs_the_bus() {
     let out = run(&mut env, &["bus", "service", "status"]);
     for want in [
         "rmuxai-bus.service: active, enabled",
-        "saved settings: --remote-ops status,capture,",
+        "saved settings: --remote-ops default",
         "rmuxai-resume.service: enabled; at boot it resumes every agent",
         "Linger is on",
     ] {

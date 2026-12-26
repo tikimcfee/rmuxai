@@ -83,7 +83,7 @@ impl BusDataPlaneStatus {
 /// Derives whether incoming stream serving (both Zenoh `StreamTarget` and QUIC
 /// `dp.sock` target resolver) is enabled from the effective `--remote-ops` list.
 pub(crate) fn remote_ops_serves_stream(ops: &[String]) -> bool {
-    ops.iter().any(|o| o == agent_bus::OP_STREAM)
+    agent_bus::remote_ops_allows(ops, agent_bus::OP_STREAM)
 }
 
 /// The bus's answer on its local-only status subject (Go: busInfo).
@@ -107,6 +107,11 @@ pub struct BusInfo {
     pub trusted: Vec<String>,
     #[serde(default, deserialize_with = "null_as_empty")]
     pub remote_ops: Vec<String>,
+    /// Symbolic `--remote-ops` mode when configured symbolically (`"default"` or `"all"`),
+    /// preserved across `agent bus restart` and `agent bus service` so upgrades automatically
+    /// inherit new default ops instead of freezing an older op list.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub remote_ops_mode: String,
     /// The --listen it runs with, so agent bus restart can start it again the
     /// same way.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -190,6 +195,7 @@ impl Default for BusInfo {
             linked_peers: 0,
             trusted: Vec::new(),
             remote_ops: Vec::new(),
+            remote_ops_mode: String::new(),
             listen: String::new(),
             task_store: false,
             task_store_setting: None,
@@ -266,6 +272,8 @@ struct BusStatusOut {
     linked_peers: i64,
     trusted: Vec<String>,
     remote_ops: Vec<String>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    remote_ops_mode: String,
     /// Fleet task store role when running: "on", "off", or
     /// "off (tasks not in --remote-ops)".
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -345,7 +353,7 @@ fn task_store_status_label(info: &BusInfo) -> &'static str {
     } else if info
         .task_store_setting
         .unwrap_or(!info.listen.is_empty() || !info.leaf_addr.is_empty())
-        && !info.remote_ops.iter().any(|o| o == agent_bus::OP_TASKS)
+        && !agent_bus::remote_ops_allows(&info.remote_ops, agent_bus::OP_TASKS)
     {
         "off (tasks not in --remote-ops)"
     } else {
@@ -372,24 +380,19 @@ pub(crate) fn control_status_label(info: &BusInfo) -> &str {
 /// those ops existed): which ones, and the restart that serves every op.
 /// None when it serves them all.
 pub(crate) fn left_out_ops(remote_ops: &[String]) -> Option<String> {
+    let resolved = agent_bus::resolve_remote_ops(remote_ops);
     let missing: Vec<&str> = agent_bus::DEFAULT_REMOTE_OPS
         .iter()
         .copied()
-        .filter(|op| !remote_ops.iter().any(|o| o == op))
+        .filter(|op| !resolved.iter().any(|o| o == op))
         .collect();
     if missing.is_empty() {
         return None;
     }
-    let mut all: Vec<String> = remote_ops
-        .iter()
-        .filter(|o| agent_bus::ALL_OPS.contains(&o.as_str()))
-        .cloned()
-        .collect();
-    all.extend(missing.iter().map(|s| s.to_string()));
     Some(format!(
         "  not served to peers (the default serves them): {}; to serve every op: agent bus restart --remote-ops {}\n",
         missing.join(", "),
-        all.join(",")
+        agent_bus::REMOTE_OPS_DEFAULT,
     ))
 }
 
@@ -469,6 +472,7 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         out.linked_peers = info.linked_peers;
         out.trusted = info.trusted;
         out.remote_ops = info.remote_ops;
+        out.remote_ops_mode = info.remote_ops_mode;
         out.unit = bus_service::running_unit(ctx).unwrap_or_default();
         if let Some((pid, _exe)) = stale_busd_binary(std::path::Path::new(&cfg.bus_dir())) {
             out.busd_stale_binary = true;
@@ -521,7 +525,15 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         info.linked_peers,
         info.trusted.join(", ")
     );
-    out += &format!("  remote ops allowed: {}\n", info.remote_ops.join(", "));
+    if !info.remote_ops_mode.is_empty() {
+        out += &format!(
+            "  remote ops allowed: {} ({})\n",
+            info.remote_ops_mode,
+            info.remote_ops.join(", ")
+        );
+    } else {
+        out += &format!("  remote ops allowed: {}\n", info.remote_ops.join(", "));
+    }
     if let Some(line) = left_out_ops(&info.remote_ops) {
         out += &line;
     }

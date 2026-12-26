@@ -275,7 +275,7 @@ impl AgentService {
     /// (bus/settings.json; with none, the default ops). An unreadable file counts as no.
     pub(crate) fn serves_remote_op(&self, op: &str) -> bool {
         if let Some(ops) = self.remote_ops.get() {
-            return ops.iter().any(|o| o == op);
+            return agent_bus::remote_ops_allows(ops, op);
         }
         #[derive(Deserialize)]
         struct Saved {
@@ -293,7 +293,7 @@ impl AgentService {
                 Err(_) => return false,
             },
         };
-        ops.iter().any(|o| o == op)
+        agent_bus::remote_ops_allows(&ops, op)
     }
 
     /// recordSessionReport stores the report the event makes for the session it

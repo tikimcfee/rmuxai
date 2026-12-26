@@ -129,8 +129,8 @@ fn flag_defaults() {
         (
             "bus start",
             "remote-ops",
-            // agent_bus::DEFAULT_REMOTE_OPS: every op.
-            "[status,capture,send,respond,keys,spawn,logs,resume,fleet,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript,read_file,dp_nudge,doctor]",
+            // Symbolic rolling default (`agent_bus::REMOTE_OPS_DEFAULT`).
+            "[default]",
         ),
     ];
     for (path, flag, want) in tests {

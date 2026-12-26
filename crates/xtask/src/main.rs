@@ -4,6 +4,7 @@
 //! tested: release builds that name no machine path ([`release`]), the install ([`install`]),
 //! macOS signing ([`signing`]) and seeded worktrees ([`wt`]).
 
+mod check;
 mod install;
 mod release;
 mod run;
@@ -45,6 +46,8 @@ enum Cmd {
     Wt(wt::WtCmd),
     /// Sweep orphaned Postgres `idx_test_*` test schemas whose owner PID has exited.
     SweepTestSchemas(sweep_schemas::SweepSchemasArgs),
+    /// Run the full repo check suite (fmt, clippy, build agent-busd, nextest + doctests, vendor tests).
+    Check(check::CheckArgs),
 }
 
 fn main() -> ExitCode {
@@ -57,6 +60,7 @@ fn main() -> ExitCode {
         Cmd::SigningSession { identity } => signing::probe_session(identity.as_deref()),
         Cmd::Wt(cmd) => wt::run(cmd),
         Cmd::SweepTestSchemas(args) => sweep_schemas::run(&args),
+        Cmd::Check(args) => check::run(&args),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,

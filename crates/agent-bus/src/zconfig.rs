@@ -34,7 +34,8 @@ use serde_json::{Value, json};
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::contract::{
-    ALL_OPS, DEFAULT_REMOTE_OPS, OP_STREAM, STREAM_DIR_C2S, STREAM_DIR_S2C, SUBJECT_ROOT,
+    DEFAULT_REMOTE_OPS, OP_STREAM, RemoteOpsError, STREAM_DIR_C2S, STREAM_DIR_S2C, SUBJECT_ROOT,
+    resolve_remote_ops, validate_remote_ops_tokens,
 };
 use crate::identity::{Identity, PeerBundle, spki_sha256};
 
@@ -115,14 +116,17 @@ pub fn router_config(spec: &RouterSpec<'_>) -> anyhow::Result<zenoh::Config> {
 pub fn router_json(spec: &RouterSpec<'_>) -> anyhow::Result<Value> {
     let self_host = spec.id.host.as_str();
     let remote_ops: Vec<String> = match spec.remote_ops {
-        Some(ops) => ops.to_vec(),
+        Some(ops) => match validate_remote_ops_tokens(ops) {
+            Ok(()) => resolve_remote_ops(ops),
+            Err(RemoteOpsError::MixedSymbolic(sym)) => {
+                anyhow::bail!("symbolic remote op {sym:?} cannot be combined with other ops");
+            }
+            Err(RemoteOpsError::Unknown(bad)) => {
+                anyhow::bail!("unknown op {:?} in remote ops", bad[0]);
+            }
+        },
         None => DEFAULT_REMOTE_OPS.iter().map(|s| s.to_string()).collect(),
     };
-    for op in &remote_ops {
-        if !ALL_OPS.contains(&op.as_str()) {
-            anyhow::bail!("unknown op {op:?} in remote ops");
-        }
-    }
     let self_cn = cert_common_name(&spec.id.cert_der)?;
     // This host's name and the ones it had: no peer may bear one.
     let mut own_names = crate::identity::previous_hosts(spec.dir);

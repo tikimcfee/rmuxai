@@ -1,4 +1,4 @@
-.PHONY: all build build-tools read-back test test-vendor install install-tools macos signing-session arm64 clean lint fmt lint-embed test-embed wt-start wt-clean push-scan disk-sweep test-scripts
+.PHONY: all build build-tools read-back check test test-vendor install install-tools macos signing-session arm64 clean lint fmt lint-embed test-embed wt-start wt-clean push-scan disk-sweep test-scripts
 
 # `agent` (the CLI) and `agent-busd` (the Zenoh bus server it starts) live in one Cargo
 # workspace at the repository root (`crates/`). These targets name what there is to do and its
@@ -31,6 +31,11 @@ build-tools:
 # The same check on any files: make read-back DIR=<dir> NAMES="<file> ..."
 read-back:
 	$(XTASK) read-back $(addprefix $(DIR)/,$(NAMES))
+
+# Unified repo check gate: PG socket discovery + pre/post schema sweep, fmt, clippy,
+# build agent-busd, workspace tests + doctests, and vendored Zenoh unit tests.
+check:
+	$(CARGO) run --quiet --locked -p xtask -- check
 
 # Build agent-busd first so the tests that need a real bus (`agent_bus::installed_busd()`)
 # find the workspace build in `$(CARGO_TARGET_DIR)/debug/agent-busd` (`AGENT_BUSD` overrides).

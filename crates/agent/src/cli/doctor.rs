@@ -596,6 +596,22 @@ fn check_termd_daemons(
     )
 }
 
+fn termd_upgrade_hint(socket_path: &Path, role: &str, expected_path: &Path) -> String {
+    if role == "holder" {
+        format!(
+            "g3d --socket {} upgrade --holder --binary {}",
+            socket_path.display(),
+            expected_path.display()
+        )
+    } else {
+        format!(
+            "g3d --socket {} upgrade --binary {}",
+            socket_path.display(),
+            expected_path.display()
+        )
+    }
+}
+
 fn check_termd_daemons_in(
     expected_path: &Path,
     g3d_bin: &str,
@@ -641,17 +657,15 @@ fn check_termd_daemons_in(
                     && let Some(msg) = classify_termd_exe_drift(ns, role, expected_path, &exe)
                 {
                     drifts.push(msg);
-                    upgrade_hints.push(format!(
-                        "g3d --socket {} upgrade --binary {}",
-                        path.display(),
-                        expected_path.display()
-                    ));
+                    upgrade_hints.push(termd_upgrade_hint(&path, role, expected_path));
                 }
             }
         }
     }
 
     // macOS LaunchAgent audit: detect unloaded plists on disk (e.g. com.rmuxai.termd-default.plist).
+    // Never suggest `launchctl bootstrap` while a live non-launchd holder already owns the
+    // namespace's socket lock (that causes KeepAlive crash-loops).
     if platform == Some(Platform::LaunchdAqua)
         && let Some(dir) = units_dir
     {
@@ -663,14 +677,25 @@ fn check_termd_daemons_in(
             if plist.exists() {
                 let state = query_unit_state(Platform::LaunchdAqua, &label, uid, runner);
                 if state == UnitState::NotLoaded {
-                    drifts.push(format!(
-                        "{} exists on disk but is not loaded in gui/{uid}",
-                        plist.display()
-                    ));
-                    upgrade_hints.push(format!(
-                        "launchctl bootstrap gui/{uid} {}",
-                        plist.display()
-                    ));
+                    let ns_is_live = live_ns.iter().any(|live| live == ns);
+                    if ns_is_live {
+                        drifts.push(format!(
+                            "{} exists on disk but is not loaded in gui/{uid} while a non-launchd g3d-termd already serves ns={ns}",
+                            plist.display()
+                        ));
+                        upgrade_hints.push(format!(
+                            "either remove unused plist (`agent doctor termd-service remove --ns {ns}`) or stop the ad-hoc daemon (`g3d --ns {ns} stop`) before `agent doctor termd-service install --ns {ns}`"
+                        ));
+                    } else {
+                        drifts.push(format!(
+                            "{} exists on disk but is not loaded in gui/{uid}",
+                            plist.display()
+                        ));
+                        upgrade_hints.push(format!(
+                            "launchctl bootstrap gui/{uid} {}",
+                            plist.display()
+                        ));
+                    }
                 }
             }
         }
@@ -1314,6 +1339,88 @@ mod tests {
 
         let strict = DoctorReport::from_checks("test-host", "linux", checks, true);
         assert!(!strict.ok, "--strict must set ok=false when warnings > 0");
+    }
+
+    #[test]
+    fn termd_fix_hint_includes_holder_flag_for_holder_drift_and_avoids_unsafe_launchd_bootstrap() {
+        let sock = Path::new("/tmp/g3d-501/termd-default.sock");
+        let expected = Path::new("/opt/rmuxai/bin/g3d-termd");
+        assert_eq!(
+            termd_upgrade_hint(sock, "holder", expected),
+            "g3d --socket /tmp/g3d-501/termd-default.sock upgrade --holder --binary /opt/rmuxai/bin/g3d-termd"
+        );
+        assert_eq!(
+            termd_upgrade_hint(sock, "brain", expected),
+            "g3d --socket /tmp/g3d-501/termd-default.sock upgrade --binary /opt/rmuxai/bin/g3d-termd"
+        );
+
+        // End-to-end check on LaunchdAqua: live ad-hoc holder + unloaded plist on disk must
+        // emit `--holder` for holder drift and MUST NOT chain `launchctl bootstrap` over the live
+        // socket lock.
+        let sock_dir = tempfile::tempdir().unwrap();
+        let units_dir = tempfile::tempdir().unwrap();
+        let live_sock = sock_dir.path().join("termd-default.sock");
+        let _listener = UnixListener::bind(&live_sock).unwrap();
+        let prefix = unit_prefix();
+        let plist = units_dir.path().join(format!("com.{prefix}.termd-default.plist"));
+        std::fs::write(&plist, "<plist/>").unwrap();
+
+        let self_pid = std::process::id();
+        let runner = FnRunner(move |argv: &[String]| {
+            if argv.iter().any(|a| a == "status") {
+                return (
+                    true,
+                    format!(r#"{{"daemon":{{"holder":{{"pid":{self_pid}}},"brain":{{}}}}}}"#),
+                );
+            }
+            if argv.first().map(String::as_str) == Some("ps") {
+                return (true, "/Applications/Stage.app/Contents/MacOS/g3d-termd\n".into());
+            }
+            if argv.first().map(String::as_str) == Some("launchctl") {
+                return (false, "Could not find service".into());
+            }
+            (false, String::new())
+        });
+        let check = check_termd_daemons_in(
+            expected,
+            "/opt/rmuxai/bin/g3d",
+            sock_dir.path(),
+            Some(Platform::LaunchdAqua),
+            Some(units_dir.path()),
+            &runner,
+        );
+        assert_eq!(check.status, CheckStatus::Warn);
+        let hint = check.fix_hint.as_deref().unwrap_or("");
+        assert!(
+            hint.contains("upgrade --holder --binary /opt/rmuxai/bin/g3d-termd"),
+            "holder drift must emit --holder: {hint}"
+        );
+        assert!(
+            !hint.contains("launchctl bootstrap"),
+            "must never advise launchctl bootstrap over a live ad-hoc daemon: {hint}"
+        );
+        assert!(
+            hint.contains("agent doctor termd-service remove --ns default")
+                && hint.contains("g3d --ns default stop"),
+            "expected safe plist removal or stop-first guidance: {hint}"
+        );
+
+        // When no live ad-hoc daemon serves the namespace, unloaded plist MAY advise bootstrap.
+        let empty_sock_dir = tempfile::tempdir().unwrap();
+        let idle_check = check_termd_daemons_in(
+            expected,
+            "/opt/rmuxai/bin/g3d",
+            empty_sock_dir.path(),
+            Some(Platform::LaunchdAqua),
+            Some(units_dir.path()),
+            &runner,
+        );
+        assert_eq!(idle_check.status, CheckStatus::Warn);
+        let idle_hint = idle_check.fix_hint.as_deref().unwrap_or("");
+        assert!(
+            idle_hint.contains("launchctl bootstrap"),
+            "idle namespace with unloaded plist should advise bootstrap: {idle_hint}"
+        );
     }
 
     #[test]

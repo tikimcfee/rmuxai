@@ -585,7 +585,7 @@ impl StreamServing {
     pub fn from_settings(saved: Option<&super::bus_identity::BusSettings>) -> Self {
         match saved {
             Some(s) => Self {
-                stream: s.remote_ops.iter().any(|o| o == agent_bus::OP_STREAM),
+                stream: agent_bus::remote_ops_allows(&s.remote_ops, agent_bus::OP_STREAM),
                 non_agent_namespaces: s.effective_non_agent_namespaces(),
             },
             None => Self {

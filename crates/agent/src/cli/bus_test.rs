@@ -367,7 +367,7 @@ fn bus_run_serves_until_stopped() {
     assert!(
         out.contains("  not served to peers (the default serves them): capture, send, ")
             && out.contains(
-                ", cleanup, revive, restart, stream, transcript, read_file, dp_nudge, doctor; to serve every op: agent bus restart --remote-ops fleet,status,capture,"
+                ", cleanup, revive, restart, stream, transcript, read_file, dp_nudge, doctor; to serve every op: agent bus restart --remote-ops default\n"
             ),
         "{out}"
     );
@@ -2102,19 +2102,19 @@ fn left_out_ops_names_what_a_saved_list_lacks() {
         .map(|s| s.to_string())
         .collect();
     assert_eq!(left_out_ops(&all), None);
+    assert_eq!(left_out_ops(&[agent_bus::REMOTE_OPS_DEFAULT.into()]), None);
+    assert_eq!(left_out_ops(&[agent_bus::REMOTE_OPS_ALL.into()]), None);
     let old: Vec<String> = all
         .iter()
         .filter(|o| *o != agent_bus::OP_STREAM)
         .cloned()
         .collect();
-    let mut expected = old.clone();
-    expected.push(agent_bus::OP_STREAM.to_string());
     let line = left_out_ops(&old).unwrap();
     assert!(
         line.starts_with(&format!(
             "  not served to peers (the default serves them): {}; ",
             agent_bus::OP_STREAM
-        )) && line.ends_with(&format!("--remote-ops {}\n", expected.join(","))),
+        )) && line.ends_with("--remote-ops default\n"),
         "{line}"
     );
 }
@@ -3642,4 +3642,90 @@ fn format_data_plane_status_includes_channels_and_listeners_when_active() {
         active_s.contains("channels: 3 (2 in, 1 out); listeners: 4"),
         "expected channel & listener counts in status: {active_s}"
     );
+}
+
+#[test]
+fn serve_bus_symbolic_default_resolves_ops_and_preserves_mode_in_status_and_restart() {
+    let Some(busd) = busd_binary() else {
+        eprintln!("skipping: no agent-busd binary (run `cargo build -p agent-busd` or `make test`)");
+        return;
+    };
+    let env = TestEnv::new();
+    env.ctx.set_termd(Arc::new(NoTerm));
+    env.ctx.set_caller_chain(|| Ok(Vec::new()));
+    let cfg = env.ctx.cfg().clone();
+    agent_bus::init_identity(cfg.bus_dir(), "local").unwrap();
+
+    struct ReadyWriter(Option<std::sync::mpsc::SyncSender<()>>);
+    impl std::io::Write for ReadyWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let mut serve_ctx = Ctx::new(
+        Box::new(ReadyWriter(Some(ready_tx))),
+        Box::new(std::io::sink()),
+    );
+    serve_ctx.base_cfg = Some(cfg.clone());
+    serve_ctx.set_cfg(cfg);
+    serve_ctx.set_termd(Arc::new(NoTerm));
+    serve_ctx.set_caller_chain(|| Ok(Vec::new()));
+
+    let stop = BusStop::new().unwrap();
+    let args = BusRunArgs {
+        remote_ops: vec![agent_bus::REMOTE_OPS_DEFAULT.to_string()],
+        dp_disabled: true,
+        ..Default::default()
+    };
+
+    std::thread::scope(|s| {
+        let stop_ref = &stop;
+        let args_ref = &args;
+        let run = s.spawn(move || serve_bus(&serve_ctx, args_ref, Some(busd), stop_ref));
+        let _stop_on_panic = StopOnDrop(&stop);
+
+        ready_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("serve_bus ready");
+
+        let info = query_bus(&env.ctx, Duration::from_secs(2)).expect("query local bus");
+        assert_eq!(info.remote_ops_mode, "default");
+        assert_eq!(info.remote_ops, agent_bus::DEFAULT_REMOTE_OPS);
+
+        let live = super::super::bus_identity::running_bus_settings(&env.ctx)
+            .unwrap()
+            .expect("running bus settings");
+        assert_eq!(live.remote_ops, ["default"]);
+
+        env.take_out();
+        bus_status(&env.ctx, false).unwrap();
+        let text = env.take_out();
+        assert!(
+            text.contains("  remote ops allowed: default (status, capture,"),
+            "text status should show symbolic mode + resolved ops:\n{text}"
+        );
+        assert!(
+            !text.contains("not served to peers"),
+            "symbolic default must not report missing ops:\n{text}"
+        );
+
+        bus_status(&env.ctx, true).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&env.take_out()).unwrap();
+        assert_eq!(json["remote_ops_mode"], serde_json::json!("default"));
+        assert_eq!(
+            json["remote_ops"].as_array().unwrap().len(),
+            agent_bus::DEFAULT_REMOTE_OPS.len()
+        );
+
+        stop.stop();
+        run.join().unwrap().unwrap();
+    });
 }

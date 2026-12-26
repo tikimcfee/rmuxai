@@ -159,17 +159,20 @@ again with the --listen, --remote-ops, --task-store and
 to apply.
 
 Give any of those flags to change just that setting, e.g. --remote-ops
-with the whole list peers may call, --task-store on|off for the fleet
-task store role (default: on when --listen is set, off otherwise), or
---non-agent-namespaces on|off for serving non-agent termd namespaces
-(rs-stage, default, etc.) over stream (default: on; agents is
-always served). The settings it restarts with are saved, as agent bus
-start saves them, so a later agent bus start (after a reboot, say) runs
-the same way. A list saved by an earlier agent stays as saved: give the
-whole list to serve what the default now serves (every op).
+with `default` (or `all`) to serve every op and automatically inherit new
+default ops across future upgrades, an explicit comma list to restrict
+peers, --task-store on|off for the fleet task store role (default: on
+when --listen is set, off otherwise), or --non-agent-namespaces on|off
+for serving non-agent termd namespaces (rs-stage, default, etc.) over
+stream (default: on; agents is always served). The settings it restarts
+with are saved, as agent bus start saves them, so a later agent bus
+start (after a reboot, say) runs the same way. An explicit list saved by
+an earlier agent stays as saved until changed; pass `--remote-ops default`
+to switch to the rolling default set.
 
-  every op:   --remote-ops {all_bus_ops}"#,
+  every op:   --remote-ops default (or all; currently: {all_bus_ops})"#,
     example: r#"  agent bus restart
+  agent bus restart --remote-ops default  # rolling default set (tracks new ops on upgrade)
   agent bus restart --task-store on
   agent bus restart --non-agent-namespaces off
   agent bus restart --remote-ops status,capture,send,respond,logs,fleet,manage,roster,state,stream   # narrowed: no keys, spawn, resume or cleanup"#,
@@ -192,7 +195,7 @@ pub struct BusRestartArgs {
         value_name = "strings",
         value_delimiter = ',',
         action = ArgAction::Append,
-        help = "The ops peers may call on this host instead: the whole list",
+        help = "The ops peers may call on this host instead: default, all, or an explicit list",
     )]
     pub remote_ops: Vec<String>,
     #[arg(
@@ -382,7 +385,8 @@ impl BusSettings {
 /// via `--task-store on` or by default via `--listen`) but `remote_ops`
 /// excludes `tasks`, naming the `agent bus restart --remote-ops` fix.
 pub fn task_store_missing_op_warning(s: &BusSettings) -> Option<String> {
-    if !s.effective_task_store() || s.remote_ops.iter().any(|o| o == agent_bus::OP_TASKS) {
+    if !s.effective_task_store() || agent_bus::remote_ops_allows(&s.remote_ops, agent_bus::OP_TASKS)
+    {
         return None;
     }
     let next_ops = if s.remote_ops.is_empty() {
@@ -413,7 +417,7 @@ pub fn practice_store_missing_op_warning(
     let configured = agent_practice::snapshot::load_host_config(data_dir)
         .ok()
         .is_some_and(|c| !c.source.trim().is_empty());
-    if !configured || s.remote_ops.iter().any(|o| o == agent_bus::OP_PRACTICE) {
+    if !configured || agent_bus::remote_ops_allows(&s.remote_ops, agent_bus::OP_PRACTICE) {
         return None;
     }
     let next_ops = if s.remote_ops.is_empty() {
@@ -539,19 +543,25 @@ pub fn check_bus_settings_from(s: &BusSettings, source: BusOpsSource<'_>) -> any
     if !s.dp_gso.is_empty() {
         let _ = parse_dp_gso_value(&s.dp_gso)?;
     }
-    let unknown: Vec<&str> = s
-        .remote_ops
-        .iter()
-        .map(String::as_str)
-        .filter(|op| !agent_bus::ALL_OPS.contains(op))
-        .collect();
-    if unknown.is_empty() {
-        return Ok(());
-    }
+    let unknown: Vec<String> = match agent_bus::validate_remote_ops_tokens(&s.remote_ops) {
+        Ok(()) => return Ok(()),
+        Err(agent_bus::RemoteOpsError::MixedSymbolic(sym)) => {
+            let where_from = match source {
+                BusOpsSource::Flag => "--remote-ops".to_string(),
+                BusOpsSource::SavedFile(path) => format!("bus/settings.json ({path})"),
+                BusOpsSource::RunningBus => "the running bus".to_string(),
+            };
+            anyhow::bail!(
+                "symbolic {} in {where_from} cannot be combined with explicit op names (use `--remote-ops default`, `--remote-ops all`, or an explicit list)",
+                quote(&sym)
+            );
+        }
+        Err(agent_bus::RemoteOpsError::Unknown(bad)) => bad,
+    };
     match source {
         BusOpsSource::Flag => anyhow::bail!(
-            "unknown op {} in --remote-ops: the ops are {}",
-            quote(unknown[0]),
+            "unknown op {} in --remote-ops: the ops are {} (or default, all)",
+            quote(&unknown[0]),
             agent_bus::ALL_OPS.join(", ")
         ),
         BusOpsSource::SavedFile(path) => {
@@ -607,9 +617,14 @@ pub fn running_bus_settings(ctx: &Ctx) -> anyhow::Result<Option<BusSettings>> {
         Err(e) => return Err(e),
         Ok(i) => i,
     };
+    let remote_ops = if !info.remote_ops_mode.is_empty() {
+        vec![info.remote_ops_mode]
+    } else {
+        info.remote_ops
+    };
     Ok(Some(BusSettings {
         listen: info.listen,
-        remote_ops: info.remote_ops,
+        remote_ops,
         task_store: info.task_store_setting,
         non_agent_namespaces: info.non_agent_namespaces_setting,
         dp_listen: info.dp_listen,

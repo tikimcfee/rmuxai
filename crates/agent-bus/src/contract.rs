@@ -114,6 +114,81 @@ pub const ALL_OPS: &[&str] = &[
 /// `--remote-ops` narrows the list.
 pub const DEFAULT_REMOTE_OPS: &[&str] = ALL_OPS;
 
+/// Symbolic `--remote-ops` token meaning "serve every op in [`DEFAULT_REMOTE_OPS`]".
+/// Saved symbolically in `bus/settings.json` so hosts automatically inherit newly
+/// added default ops on upgrade instead of freezing a static op list.
+pub const REMOTE_OPS_DEFAULT: &str = "default";
+
+/// Symbolic `--remote-ops` token meaning "serve every op in [`ALL_OPS`]".
+/// Saved symbolically in `bus/settings.json` so hosts automatically serve newly
+/// added ops on upgrade.
+pub const REMOTE_OPS_ALL: &str = "all";
+
+/// Validation failure for a `--remote-ops` list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteOpsError {
+    /// A symbolic token (`default` or `all`) was combined with other op names.
+    MixedSymbolic(String),
+    /// One or more op names are not in [`ALL_OPS`].
+    Unknown(Vec<String>),
+}
+
+/// Returns `Some("default")` or `Some("all")` when `ops` is a single symbolic
+/// `--remote-ops` policy token.
+pub fn symbolic_remote_ops_mode(ops: &[String]) -> Option<&'static str> {
+    match ops {
+        [single] if single == REMOTE_OPS_DEFAULT => Some(REMOTE_OPS_DEFAULT),
+        [single] if single == REMOTE_OPS_ALL => Some(REMOTE_OPS_ALL),
+        _ => None,
+    }
+}
+
+/// Validates a `--remote-ops` list (symbolic `["default"]`/`["all"]`, empty `[]`,
+/// or explicit subset of [`ALL_OPS`]). Rejects mixing symbolic tokens with explicit
+/// op names or unknown ops.
+pub fn validate_remote_ops_tokens(ops: &[String]) -> Result<(), RemoteOpsError> {
+    if symbolic_remote_ops_mode(ops).is_some() {
+        return Ok(());
+    }
+    if let Some(sym) = ops
+        .iter()
+        .find(|o| o.as_str() == REMOTE_OPS_DEFAULT || o.as_str() == REMOTE_OPS_ALL)
+    {
+        return Err(RemoteOpsError::MixedSymbolic(sym.clone()));
+    }
+    let unknown: Vec<String> = ops
+        .iter()
+        .filter(|op| !ALL_OPS.contains(&op.as_str()))
+        .cloned()
+        .collect();
+    if !unknown.is_empty() {
+        return Err(RemoteOpsError::Unknown(unknown));
+    }
+    Ok(())
+}
+
+/// Expands symbolic `["default"]` / `["all"]` into the concrete op list for this
+/// build; explicit lists (including `[]`) are returned unchanged.
+pub fn resolve_remote_ops(ops: &[String]) -> Vec<String> {
+    match symbolic_remote_ops_mode(ops) {
+        Some(REMOTE_OPS_DEFAULT) => DEFAULT_REMOTE_OPS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        Some(REMOTE_OPS_ALL) => ALL_OPS.iter().map(|s| (*s).to_string()).collect(),
+        _ => ops.to_vec(),
+    }
+}
+
+/// Reports whether `ops` (symbolic `default`/`all` or explicit list) allows `op`.
+pub fn remote_ops_allows(ops: &[String], op: &str) -> bool {
+    match symbolic_remote_ops_mode(ops) {
+        Some(REMOTE_OPS_DEFAULT) => DEFAULT_REMOTE_OPS.contains(&op),
+        Some(REMOTE_OPS_ALL) => ALL_OPS.contains(&op),
+        _ => ops.iter().any(|o| o == op),
+    }
+}
+
 pub(crate) fn is_valid_name(s: &str) -> bool {
     agent_wire::is_valid_name(s)
 }
@@ -1674,5 +1749,47 @@ mod task_contract_tests {
             serde_json::to_string(&StreamOpenReply::err("not_ready", "down")).unwrap(),
             r#"{"ok":false,"code":"not_ready","message":"down"}"#
         );
+    }
+
+    #[test]
+    fn symbolic_remote_ops_validate_resolve_and_check_membership() {
+        let def = vec![REMOTE_OPS_DEFAULT.to_string()];
+        let all = vec![REMOTE_OPS_ALL.to_string()];
+        let subset = vec![OP_STATUS.to_string(), OP_DOCTOR.to_string()];
+        let empty: Vec<String> = Vec::new();
+
+        assert_eq!(symbolic_remote_ops_mode(&def), Some("default"));
+        assert_eq!(symbolic_remote_ops_mode(&all), Some("all"));
+        assert_eq!(symbolic_remote_ops_mode(&subset), None);
+        assert_eq!(symbolic_remote_ops_mode(&empty), None);
+
+        validate_remote_ops_tokens(&def).unwrap();
+        validate_remote_ops_tokens(&all).unwrap();
+        validate_remote_ops_tokens(&subset).unwrap();
+        validate_remote_ops_tokens(&empty).unwrap();
+
+        assert_eq!(
+            validate_remote_ops_tokens(&["default".into(), "fleet".into()]),
+            Err(RemoteOpsError::MixedSymbolic("default".into()))
+        );
+        assert_eq!(
+            validate_remote_ops_tokens(&["all".into(), "default".into()]),
+            Err(RemoteOpsError::MixedSymbolic("all".into()))
+        );
+        assert_eq!(
+            validate_remote_ops_tokens(&["fleet".into(), "bogus".into()]),
+            Err(RemoteOpsError::Unknown(vec!["bogus".into()]))
+        );
+
+        assert_eq!(resolve_remote_ops(&def), DEFAULT_REMOTE_OPS);
+        assert_eq!(resolve_remote_ops(&all), ALL_OPS);
+        assert_eq!(resolve_remote_ops(&subset), subset);
+        assert!(resolve_remote_ops(&empty).is_empty());
+
+        assert!(remote_ops_allows(&def, OP_DOCTOR));
+        assert!(remote_ops_allows(&all, OP_TASKS));
+        assert!(remote_ops_allows(&subset, OP_DOCTOR));
+        assert!(!remote_ops_allows(&subset, OP_TASKS));
+        assert!(!remote_ops_allows(&empty, OP_STATUS));
     }
 }

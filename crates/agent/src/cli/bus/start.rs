@@ -70,8 +70,8 @@ pub struct BusStartArgs {
         value_name = "strings",
         value_delimiter = ',',
         action = ArgAction::Append,
-        default_values = agent_bus::DEFAULT_REMOTE_OPS,
-        help = "Ops peers may call on this host",
+        default_values = [agent_bus::REMOTE_OPS_DEFAULT],
+        help = "Ops peers may call on this host: default, all, or an explicit list",
     )]
     pub remote_ops: Vec<String>,
     #[arg(
