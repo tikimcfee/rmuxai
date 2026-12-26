@@ -212,15 +212,20 @@ cargo test -p <crate>
   deletes remote branches (printing the `git push origin --delete` command when
   merged).
 
-- **Full test suite.** From your worktree, run the promoted check directly:
+- **Full test suite.** From your worktree, run the promoted check (or the
+  pure-Rust `xtask check` gate directly via `make check`):
 
   ```bash
   agent run rmuxai-check
+  make check                            # runs `cargo run -q --locked -p xtask -- check`
   ```
 
   Do not write throwaway wrapper scripts around `cargo test` or `cargo nextest`;
-  `rmuxai-check` picks `/var/tmp/<worktree-folder>-target` automatically. To
-  update and pin a check on the store host and sync it to other hosts:
+  `make check` / `xtask check` (and `rmuxai-check`) pick
+  `/var/tmp/<worktree-folder>-target` automatically, sweep orphaned Postgres test
+  schemas pre/post, and run `fmt`, `clippy`, `agent-busd`, `nextest` + doctests,
+  and vendored Zenoh unit tests. To update and pin a check on the store host and
+  sync it to other hosts:
 
   ```bash
   agent task config checks set rmuxai rmuxai-check --pin --promote <file> --force

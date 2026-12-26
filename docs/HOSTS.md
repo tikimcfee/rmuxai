@@ -152,10 +152,12 @@ The bus runs in `g3d-termd` session `rmux-bus`. `agent bus restart` restarts it
 with the settings it runs with (`--listen`, `--remote-ops`); run it after
 `trust`. The bus reads trust when it starts, so every trust change applies on
 a restart. Give restart one of those flags
-to change just that setting (`--remote-ops` takes the whole list). `start`
-and `restart` save the settings (`bus/settings.json`), and a later `agent
-bus start` without flags uses them, so after a reboot the hub listens and
-peers may call the same ops as before.
+to change just that setting (`--remote-ops` takes `default`, `all`, or an
+explicit comma list). `start` and `restart` save the settings
+(`bus/settings.json`), and a later `agent bus start` without flags uses them,
+so after a reboot the hub listens and peers may call the same ops as before
+(symbolic `default`/`all` automatically picks up newly added default ops on
+future upgrades, while an explicit list stays pinned until changed).
 
 To have the bus come back by itself after a reboot (Linux `systemd --user` or
 macOS `Aqua` LaunchAgent):

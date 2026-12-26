@@ -307,17 +307,20 @@ agent logs builder@hub --talk        # what it did and said, from its transcript
 agent logs builder@hub --screen      # its screen
 ```
 
-Peers may call only the ops in `--remote-ops`, which by default is every op
-(`agent bus ops` lists them). Open `keys`, `spawn` and `resume` are served to
-peers by default: a linked host can type into terminals on the hub and start
-processes there as the bus's user (spawn an agent, then answer its prompts).
-To narrow that, give the hub a shorter list: `agent bus restart --remote-ops
-status,capture,send,respond,logs,fleet,manage,roster,state,tasks,stream`
+Peers may call only the ops in `--remote-ops`, which defaults to symbolic
+`default` (every op in `DEFAULT_REMOTE_OPS`; `agent bus ops` lists them, and
+`all` also resolves symbolically to every op). Open `keys`, `spawn` and `resume`
+are served to peers by default: a linked host can type into terminals on the hub
+and start processes there as the bus's user (spawn an agent, then answer its
+prompts). To narrow that, give the hub an explicit list: `agent bus restart
+--remote-ops status,capture,send,respond,logs,fleet,manage,roster,state,tasks,stream`
 (`remote ops allowed` then lists it). The bus saves its settings, so a later
-`agent bus start`, after a reboot say, runs with the same ops (on Linux,
+`agent bus start`, after a reboot say, runs with the same policy (on Linux,
 `agent bus service install` makes a systemd user unit start it at boot, and
-`--resume a,b` resumes those agents after it); a saved list stays as saved, so
-restart with the whole list to serve every op.
+`--resume a,b` resumes those agents after it): symbolic `default`/`all` stays
+symbolic across upgrades so new default ops are served automatically, while an
+explicit saved list stays as saved until changed (`agent bus restart --remote-ops
+default` switches back to the rolling default set).
 `agent spawn builder@hub --backend claude --cwd /home/user/project` starts
 one on the hub; `--cwd` and a task file are paths on the hub.
 `agent resume builder@hub` starts an
@@ -392,7 +395,7 @@ add` found a similar entry (`agent run` exits with its script's exit code).
 | Bus on the Mac never links; `.rmuxai/bus/bus.log` says `no route to host` | macOS blocks LAN connections from `agent-busd` in a background daemon without its own Local Network permission | `make macos && make install` on the Mac, allow the alert on the first `agent bus start` |
 | `make macos` fails in `codesign` with `errSecInternalComponent` | The shell isn't in the Mac's GUI login session (where the login keychain is unlocked) | Build in a terminal on the Mac, or in a `g3d-termd` daemon started in the GUI session |
 | `no bus answering for host "X"` | X's bus is down, not linked to yours, or doesn't allow that op | `agent bus status` on both machines; check the firewall and the `--url` in the hub's bundle |
-| `agent fleet` shows a linked host as `unreachable` | Its bus doesn't list `fleet` in `--remote-ops` (a saved list wins over the defaults) | On that host: `agent bus restart --remote-ops <its list>,fleet,manage,roster` |
+| `agent fleet` shows a linked host as `unreachable` | Its bus doesn't list `fleet` in `--remote-ops` (an explicit saved list wins over the defaults) | On that host: `agent bus restart --remote-ops default` (or `<its list>,fleet,manage,roster` to stay narrowed) |
 | `agent bus status` says not running, though `rmux-bus` exists | The session name is shared by every data dir; another copy of `agent` owns it | Use that copy, or stop its bus first |
 | A held message hasn't arrived | The agent's turn (agy: its current step) is still running, or ended with no hook (Esc, Ctrl+C, deny), or something covers its input line (`it isn't on screen`) | `agent status NAME -v` shows `held:`; a deliverer types it 10s after the turn ends; `agent deliver NAME` (or `NAME@host`, over the bus) types it now if the agent is at its prompt; `agent logs NAME --screen` shows what covers the input line |
 | Agent stays `waiting` | A permission prompt, or a question for the user | `agent status NAME -v`, then `agent respond NAME approve\|deny`; for a question (e.g. AskUserQuestion), `agent logs NAME --screen` and `agent respond NAME <reply>` |

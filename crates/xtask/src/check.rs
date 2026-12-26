@@ -3,17 +3,24 @@
 //! Replaces the multi-step bash logic in `rmuxai-check` with one typed, tested
 //! command that runs in order:
 //! 1. Optional `--clean` pre-check (`git status --porcelain` empty)
-//! 2. `AGENT_INDEX_PG` socket auto-discovery + pre/post `sweep-test-schemas --apply`
-//!    via an RAII `Drop` guard (so orphaned schemas are swept even on early failure)
+//! 2. `AGENT_INDEX_PG` socket auto-discovery + fail-loud pre-sweep and post-sweep
+//!    `sweep-test-schemas --apply` via an RAII `Drop` guard (so orphaned schemas
+//!    are swept even on early failure)
 //! 3. `cargo fmt --all --check`
 //! 4. `cargo clippy --workspace --all-targets -- -D warnings`
 //! 5. `cargo build -p agent-busd`
 //! 6. `cargo nextest run --workspace --no-fail-fast` + `cargo test --workspace --doc`
-//!    (falling back to `cargo test --workspace` when `cargo-nextest` is absent)
+//!    (loudly warning when falling back to `cargo test --workspace` if `cargo-nextest`
+//!    is absent)
 //! 7. Vendored Zenoh deterministic unit tests (`vendor/zenoh/Cargo.toml`)
 //! 8. Optional `--clean` post-check (`git status --porcelain` empty)
+//!
+//! Note on direct runs: invoke via `make check` or export `CARGO_TARGET_DIR` (as
+//! `rmuxai-check` does) so building `xtask` itself also shares the per-checkout
+//! `/var/tmp/<checkout>-target` directory instead of creating `<checkout>/target`.
 
 use std::ffi::OsString;
+use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -48,7 +55,8 @@ pub struct PgEnv {
 }
 
 /// Resolves `AGENT_INDEX_PG`: prefers an explicit non-empty `explicit_env`, otherwise
-/// probes `<home>/.local/share/pg-index/socket/.s.PGSQL.5432`.
+/// probes `<home>/.local/share/pg-index/socket/.s.PGSQL.5432` and requires a Unix socket
+/// (matching bash `[ -S ... ]`, `F4`).
 pub fn discover_pg_env(explicit_env: Option<&str>, home: Option<&Path>) -> Option<PgEnv> {
     if let Some(dsn) = explicit_env.map(str::trim).filter(|s| !s.is_empty()) {
         return Some(PgEnv {
@@ -58,7 +66,10 @@ pub fn discover_pg_env(explicit_env: Option<&str>, home: Option<&Path>) -> Optio
     }
     let socket_dir = home?.join(DEFAULT_PG_SOCKET_REL);
     let sock_file = socket_dir.join(DEFAULT_PG_SOCKET_FILE);
-    if sock_file.exists() {
+    let is_socket = std::fs::symlink_metadata(&sock_file)
+        .map(|m| m.file_type().is_socket())
+        .unwrap_or(false);
+    if is_socket {
         Some(PgEnv {
             dsn: format!("postgresql:///devindex?host={}", socket_dir.display()),
             socket_dir: Some(socket_dir),
@@ -184,25 +195,120 @@ fn repo_root() -> Result<PathBuf, String> {
         .ok_or_else(|| format!("cannot derive repo root from {}", manifest_dir.display()))
 }
 
-fn run_sweep(pg: &PgEnv) {
+fn run_sweep(pg: &PgEnv) -> Result<(), String> {
     let args = SweepSchemasArgs {
         socket_dir: pg.socket_dir.clone(),
         apply: true,
         json: false,
     };
-    if let Err(e) = sweep_schemas::run(&args) {
-        eprintln!("xtask check: warning: sweep-test-schemas failed: {e}");
+    sweep_schemas::run(&args)
+}
+
+struct PipelineCfg<'a> {
+    target_dir: &'a Path,
+    vendor_target_dir: &'a Path,
+    pg: Option<&'a PgEnv>,
+    use_nextest: bool,
+    skip_vendor: bool,
+}
+
+/// Core check pipeline parameterized by its pre/post PG sweep and cargo step runner
+/// so unit tests can pin step ordering, fail-loud pre-sweep, DropGuard post-sweep on
+/// failure, and `--skip-vendor` without spawning real cargo builds.
+fn run_pipeline<StepFn, PreSweepFn, PostSweepFn>(
+    cfg: &PipelineCfg<'_>,
+    mut run_cargo: StepFn,
+    pre_sweep: PreSweepFn,
+    post_sweep: PostSweepFn,
+) -> Result<(), String>
+where
+    StepFn: FnMut(&str, &Path, &[&str]) -> Result<(), String>,
+    PreSweepFn: FnOnce(&PgEnv) -> Result<(), String>,
+    PostSweepFn: FnOnce(&PgEnv),
+{
+    let _pg_guard = if let Some(pg_env) = cfg.pg {
+        println!("xtask check: the index's Postgres tests run (AGENT_INDEX_PG set)");
+        // Fail loud on pre-sweep failure (matching bash `set -e`, `F4`) before running checks.
+        pre_sweep(pg_env).map_err(|e| format!("pre-check sweep-test-schemas failed: {e}"))?;
+        let pg_exit = pg_env.clone();
+        Some(DropGuard::new(move || post_sweep(&pg_exit)))
+    } else {
+        println!("xtask check: no index Postgres cluster here: its tests skip");
+        None
+    };
+
+    // 1. fmt
+    run_cargo("1/5 fmt", cfg.target_dir, &["fmt", "--all", "--check"])?;
+
+    // 2. clippy
+    run_cargo(
+        "2/5 clippy",
+        cfg.target_dir,
+        &[
+            "clippy",
+            "--workspace",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    )?;
+
+    // 3. build agent-busd so integration tests find the workspace daemon binary
+    run_cargo(
+        "3/5 build-busd",
+        cfg.target_dir,
+        &["build", "-p", "agent-busd"],
+    )?;
+
+    // 4. workspace tests (nextest + doctests when installed, else loud fallback to cargo test)
+    if cfg.use_nextest {
+        run_cargo(
+            "4/5 nextest",
+            cfg.target_dir,
+            &["nextest", "run", "--workspace", "--no-fail-fast"],
+        )?;
+        run_cargo(
+            "4/5 doctest",
+            cfg.target_dir,
+            &["test", "--workspace", "--doc"],
+        )?;
+    } else {
+        eprintln!(
+            "xtask check: warning: cargo-nextest not found on PATH; falling back to `cargo test --workspace`"
+        );
+        run_cargo("4/5 cargo-test", cfg.target_dir, &["test", "--workspace"])?;
     }
+
+    // 5. vendored Zenoh deterministic unit tests
+    if !cfg.skip_vendor {
+        run_cargo(
+            "5/5 test-vendor",
+            cfg.vendor_target_dir,
+            &[
+                "test",
+                "--manifest-path",
+                "vendor/zenoh/Cargo.toml",
+                "--locked",
+                "--features",
+                "test",
+                "--lib",
+                "--",
+                "network::tests",
+                "net::tests::regions::interest",
+                "api::session::tests",
+            ],
+        )?;
+    }
+
+    Ok(())
 }
 
 pub fn run(args: &CheckArgs) -> Result<(), String> {
-    // Tighten umask to at least 0077 so temp bus directories created by unit/integration tests
-    // satisfy the 0700 privacy check even when invoked from umask-0022 shells (CI, macOS, remote).
+    // Tighten umask by ORing 0o077 (preserving any extra caller bits such as 0o127 -> 0o177, `F4`)
+    // so temp bus dirs created by tests satisfy the 0700 privacy check even from umask-0022 shells.
     let prev = rustix::process::umask(Mode::from_raw_mode(0o077));
-    if (prev.bits() & 0o077) == 0o077 {
-        // Restore a stricter caller umask (e.g. 0177) unchanged.
-        rustix::process::umask(prev);
-    }
+    rustix::process::umask(Mode::from_raw_mode(prev.bits() | 0o077));
 
     let repo = repo_root()?;
 
@@ -221,101 +327,25 @@ pub fn run(args: &CheckArgs) -> Result<(), String> {
     let explicit_pg = std::env::var("AGENT_INDEX_PG").ok();
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let pg = discover_pg_env(explicit_pg.as_deref(), home.as_deref());
-
-    let _pg_guard = if let Some(ref pg_env) = pg {
-        println!("xtask check: the index's Postgres tests run (AGENT_INDEX_PG set)");
-        run_sweep(pg_env);
-        let pg_exit = pg_env.clone();
-        Some(DropGuard::new(move || run_sweep(&pg_exit)))
-    } else {
-        println!("xtask check: no index Postgres cluster here: its tests skip");
-        None
-    };
-
     let pg_dsn = pg.as_ref().map(|p| p.dsn.as_str());
 
-    // 1. fmt
-    run_step(
-        "1/5 fmt",
-        &repo,
-        &target_dir,
-        pg_dsn,
-        &["fmt", "--all", "--check"],
+    let pipeline_cfg = PipelineCfg {
+        target_dir: &target_dir,
+        vendor_target_dir: &vendor_target_dir,
+        pg: pg.as_ref(),
+        use_nextest: has_cargo_nextest(),
+        skip_vendor: args.skip_vendor,
+    };
+    run_pipeline(
+        &pipeline_cfg,
+        |label, td, cargo_args| run_step(label, &repo, td, pg_dsn, cargo_args),
+        run_sweep,
+        |pg_env| {
+            if let Err(e) = run_sweep(pg_env) {
+                eprintln!("xtask check: warning: post-check sweep-test-schemas failed: {e}");
+            }
+        },
     )?;
-
-    // 2. clippy
-    run_step(
-        "2/5 clippy",
-        &repo,
-        &target_dir,
-        pg_dsn,
-        &[
-            "clippy",
-            "--workspace",
-            "--all-targets",
-            "--",
-            "-D",
-            "warnings",
-        ],
-    )?;
-
-    // 3. build agent-busd so integration tests find the workspace daemon binary
-    run_step(
-        "3/5 build-busd",
-        &repo,
-        &target_dir,
-        pg_dsn,
-        &["build", "-p", "agent-busd"],
-    )?;
-
-    // 4. workspace tests (nextest + doctests when installed, else plain cargo test)
-    if has_cargo_nextest() {
-        run_step(
-            "4/5 nextest",
-            &repo,
-            &target_dir,
-            pg_dsn,
-            &["nextest", "run", "--workspace", "--no-fail-fast"],
-        )?;
-        run_step(
-            "4/5 doctest",
-            &repo,
-            &target_dir,
-            pg_dsn,
-            &["test", "--workspace", "--doc"],
-        )?;
-    } else {
-        run_step(
-            "4/5 cargo-test",
-            &repo,
-            &target_dir,
-            pg_dsn,
-            &["test", "--workspace"],
-        )?;
-    }
-
-    // 5. vendored Zenoh deterministic unit tests
-    if !args.skip_vendor {
-        run_step(
-            "5/5 test-vendor",
-            &repo,
-            &vendor_target_dir,
-            pg_dsn,
-            &[
-                "test",
-                "--manifest-path",
-                "vendor/zenoh/Cargo.toml",
-                "--locked",
-                "--features",
-                "test",
-                "--lib",
-                "--",
-                "network::tests",
-                "net::tests::regions::interest",
-                "api::session::tests",
-            ],
-        )?;
-    }
 
     if args.clean {
         println!("==> xtask check [clean-post]: git status --porcelain");
@@ -329,11 +359,12 @@ pub fn run(args: &CheckArgs) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::fs;
+    use std::os::unix::net::UnixListener;
 
     #[test]
-    fn discover_pg_env_prefers_explicit_env_and_auto_detects_socket_file() {
+    fn discover_pg_env_prefers_explicit_env_and_requires_real_unix_socket() {
         let tmp = tempfile::tempdir().unwrap();
         // Absent socket -> None.
         assert_eq!(discover_pg_env(None, Some(tmp.path())), None);
@@ -343,10 +374,16 @@ mod tests {
         assert_eq!(explicit.dsn, "postgresql:///custom");
         assert_eq!(explicit.socket_dir, None);
 
-        // Auto-detects `<home>/.local/share/pg-index/socket/.s.PGSQL.5432`.
+        // Regular file at `.s.PGSQL.5432` is rejected (`F4`: must be a Unix socket).
         let sock_dir = tmp.path().join(DEFAULT_PG_SOCKET_REL);
         fs::create_dir_all(&sock_dir).unwrap();
-        fs::write(sock_dir.join(DEFAULT_PG_SOCKET_FILE), b"").unwrap();
+        let sock_path = sock_dir.join(DEFAULT_PG_SOCKET_FILE);
+        fs::write(&sock_path, b"").unwrap();
+        assert_eq!(discover_pg_env(Some(""), Some(tmp.path())), None);
+        fs::remove_file(&sock_path).unwrap();
+
+        // Real Unix socket at `<home>/.local/share/pg-index/socket/.s.PGSQL.5432` is detected.
+        let _listener = UnixListener::bind(&sock_path).unwrap();
         let found = discover_pg_env(Some(""), Some(tmp.path())).unwrap();
         assert_eq!(found.socket_dir.as_deref(), Some(sock_dir.as_path()));
         assert_eq!(
@@ -382,6 +419,120 @@ mod tests {
         let ran = Cell::new(false);
         assert!(failing_step(&ran).is_err());
         assert!(ran.get(), "DropGuard must run cleanup on early Err return");
+    }
+
+    #[test]
+    fn pipeline_pins_step_order_fail_loud_presweep_drop_guard_and_skip_vendor() {
+        let target = Path::new("/t/main");
+        let vendor = Path::new("/t/main-vendor");
+        let pg = PgEnv {
+            dsn: "postgresql:///devindex".into(),
+            socket_dir: None,
+        };
+
+        // 1. Full run: pre-sweep -> fmt -> clippy -> build-busd -> nextest -> doctest -> vendor -> post-sweep.
+        let events = RefCell::new(Vec::<String>::new());
+        let full_cfg = PipelineCfg {
+            target_dir: target,
+            vendor_target_dir: vendor,
+            pg: Some(&pg),
+            use_nextest: true,
+            skip_vendor: false,
+        };
+        run_pipeline(
+            &full_cfg,
+            |label, td, _args| {
+                events
+                    .borrow_mut()
+                    .push(format!("{label}@{}", td.display()));
+                Ok(())
+            },
+            |_| {
+                events.borrow_mut().push("pre-sweep".into());
+                Ok(())
+            },
+            |_| {
+                events.borrow_mut().push("post-sweep".into());
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                "pre-sweep",
+                "1/5 fmt@/t/main",
+                "2/5 clippy@/t/main",
+                "3/5 build-busd@/t/main",
+                "4/5 nextest@/t/main",
+                "4/5 doctest@/t/main",
+                "5/5 test-vendor@/t/main-vendor",
+                "post-sweep",
+            ]
+        );
+
+        // 2. Pre-sweep error fails loud BEFORE any cargo step and does not run post-sweep.
+        let pre_events = RefCell::new(Vec::<String>::new());
+        let err = run_pipeline(
+            &full_cfg,
+            |label, _, _| {
+                pre_events.borrow_mut().push(label.to_string());
+                Ok(())
+            },
+            |_| Err("pg unreachable".into()),
+            |_| pre_events.borrow_mut().push("post-sweep".into()),
+        )
+        .unwrap_err();
+        assert!(err.contains("pre-check sweep-test-schemas failed"), "{err}");
+        assert!(pre_events.borrow().is_empty(), "{pre_events:?}");
+
+        // 3. Mid-run step failure still executes post-sweep via DropGuard.
+        let fail_events = RefCell::new(Vec::<String>::new());
+        let err = run_pipeline(
+            &full_cfg,
+            |label, _, _| {
+                fail_events.borrow_mut().push(label.to_string());
+                if label == "2/5 clippy" {
+                    Err("clippy failed".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {
+                fail_events.borrow_mut().push("pre-sweep".into());
+                Ok(())
+            },
+            |_| fail_events.borrow_mut().push("post-sweep".into()),
+        )
+        .unwrap_err();
+        assert!(err.contains("clippy failed"), "{err}");
+        assert_eq!(
+            *fail_events.borrow(),
+            vec!["pre-sweep", "1/5 fmt", "2/5 clippy", "post-sweep"]
+        );
+
+        // 4. `--skip-vendor` skips ONLY step 5.
+        let skip_events = RefCell::new(Vec::<String>::new());
+        let skip_cfg = PipelineCfg {
+            target_dir: target,
+            vendor_target_dir: vendor,
+            pg: None,
+            use_nextest: false,
+            skip_vendor: true,
+        };
+        run_pipeline(
+            &skip_cfg,
+            |label, _, _| {
+                skip_events.borrow_mut().push(label.to_string());
+                Ok(())
+            },
+            |_| Ok(()),
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(
+            *skip_events.borrow(),
+            vec!["1/5 fmt", "2/5 clippy", "3/5 build-busd", "4/5 cargo-test"]
+        );
     }
 
     #[test]

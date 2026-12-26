@@ -676,7 +676,47 @@ fn symbolic_default_and_all_persist_resolve_and_reject_mixing() {
     let cmd = bus_run_command(&cmd_ctx, "local", &s).unwrap();
     assert!(cmd.contains("bus run --remote-ops 'all'"), "cmd={cmd}");
 
-    // 2. Live bus reporting `remote_ops_mode: "default"` preserves symbolic `"default"`
+    // 2. Mixing symbolic tokens with explicit op names is refused loudly (runs even without busd).
+    let mixed: BusStartArgs = parse_args("bus start", &["--remote-ops", "default,fleet"]);
+    let err = err_text(start_settings(b.ctx(), &mixed, &ops_given));
+    assert!(
+        err.contains("cannot be combined with explicit op names"),
+        "expected mixed-symbolic error: {err}"
+    );
+    let mixed_all: BusRunArgs = parse_args("bus run", &["--remote-ops", "all,status"]);
+    let err_all = err_text(run_settings(b.ctx(), &mixed_all, &ops_given));
+    assert!(
+        err_all.contains("cannot be combined with explicit op names"),
+        "expected mixed-symbolic error: {err_all}"
+    );
+
+    // 3. `zconfig::router_json` accepts symbolic `["default"]` and `["all"]` and refuses mixed.
+    let bus_dir = b.ctx().cfg().bus_dir();
+    let id = agent_bus::load_identity(&bus_dir, "local").unwrap();
+    for mode in ["default", "all"] {
+        let sym = [mode.to_string()];
+        agent_bus::zconfig::router_json(&agent_bus::zconfig::RouterSpec {
+            dir: std::path::Path::new(&bus_dir),
+            id: &id,
+            peers: &[],
+            listen: None,
+            remote_ops: Some(&sym),
+        })
+        .expect("router_json must expand symbolic remote_ops");
+    }
+    let bad = ["default".to_string(), "fleet".to_string()];
+    assert!(
+        agent_bus::zconfig::router_json(&agent_bus::zconfig::RouterSpec {
+            dir: std::path::Path::new(&bus_dir),
+            id: &id,
+            peers: &[],
+            listen: None,
+            remote_ops: Some(&bad),
+        })
+        .is_err()
+    );
+
+    // 4. Live bus reporting `remote_ops_mode: "default"` preserves symbolic `"default"`
     //    across `running_bus_settings` and plain `bus restart` (no --remote-ops flag).
     let Some(()) = b.running_bus(BusInfo {
         host: "local".into(),
@@ -707,7 +747,7 @@ fn symbolic_default_and_all_persist_resolve_and_reject_mixing() {
         ["default"]
     );
 
-    // 3. Explicit narrowing still overrides symbolic mode, and `--remote-ops default`
+    // 5. Explicit narrowing still overrides symbolic mode, and `--remote-ops default`
     //    restores symbolic mode from a narrowed bus.
     let narrow: BusRestartArgs = parse_args("bus restart", &["--remote-ops", "fleet,status"]);
     bus_restart(b.ctx(), &narrow, &ops_given).unwrap();
@@ -721,46 +761,6 @@ fn symbolic_default_and_all_persist_resolve_and_reject_mixing() {
     bus_restart(b.ctx(), &back_to_default, &ops_given).unwrap();
     assert_eq!(restarted.borrow()[2].remote_ops, ["default"]);
     set_test_restart_bus(None);
-
-    // 4. Mixing symbolic tokens with explicit op names is refused loudly.
-    let mixed: BusStartArgs = parse_args("bus start", &["--remote-ops", "default,fleet"]);
-    let err = err_text(start_settings(b.ctx(), &mixed, &ops_given));
-    assert!(
-        err.contains("cannot be combined with explicit op names"),
-        "expected mixed-symbolic error: {err}"
-    );
-    let mixed_all: BusRunArgs = parse_args("bus run", &["--remote-ops", "all,status"]);
-    let err_all = err_text(run_settings(b.ctx(), &mixed_all, &ops_given));
-    assert!(
-        err_all.contains("cannot be combined with explicit op names"),
-        "expected mixed-symbolic error: {err_all}"
-    );
-
-    // 5. `zconfig::router_json` accepts symbolic `["default"]` and `["all"]` and refuses mixed.
-    let bus_dir = b.ctx().cfg().bus_dir();
-    let id = agent_bus::load_identity(&bus_dir, "local").unwrap();
-    for mode in ["default", "all"] {
-        let sym = [mode.to_string()];
-        agent_bus::zconfig::router_json(&agent_bus::zconfig::RouterSpec {
-            dir: std::path::Path::new(&bus_dir),
-            id: &id,
-            peers: &[],
-            listen: None,
-            remote_ops: Some(&sym),
-        })
-        .expect("router_json must expand symbolic remote_ops");
-    }
-    let bad = ["default".to_string(), "fleet".to_string()];
-    assert!(
-        agent_bus::zconfig::router_json(&agent_bus::zconfig::RouterSpec {
-            dir: std::path::Path::new(&bus_dir),
-            id: &id,
-            peers: &[],
-            listen: None,
-            remote_ops: Some(&bad),
-        })
-        .is_err()
-    );
 }
 
 // A restart keeps the bus's session, getting a fresh shell under the same

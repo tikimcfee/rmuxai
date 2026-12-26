@@ -651,21 +651,36 @@ fn check_termd_daemons_in(
                 continue;
             };
             live_ns.push(ns.to_string());
+            let mut holder_drifted = false;
+            let mut brain_drifted = false;
             for (role, pid_opt) in [("holder", holder_pid), ("brain", brain_pid)] {
                 if let Some(pid) = pid_opt
                     && let Some(exe) = process_exe_path(pid, runner)
                     && let Some(msg) = classify_termd_exe_drift(ns, role, expected_path, &exe)
                 {
                     drifts.push(msg);
-                    upgrade_hints.push(termd_upgrade_hint(&path, role, expected_path));
+                    if role == "holder" {
+                        holder_drifted = true;
+                    } else {
+                        brain_drifted = true;
+                    }
                 }
+            }
+            // `g3d upgrade --holder` replaces both holder and brain (`F2`), so emit only
+            // the `--holder` command when the holder drifts.
+            if holder_drifted {
+                upgrade_hints.push(termd_upgrade_hint(&path, "holder", expected_path));
+            } else if brain_drifted {
+                upgrade_hints.push(termd_upgrade_hint(&path, "brain", expected_path));
             }
         }
     }
 
     // macOS LaunchAgent audit: detect unloaded plists on disk (e.g. com.rmuxai.termd-default.plist).
     // Never suggest `launchctl bootstrap` while a live non-launchd holder already owns the
-    // namespace's socket lock (that causes KeepAlive crash-loops).
+    // namespace's socket lock (that causes KeepAlive crash-loops). Keep prose guidance separate
+    // from runnable `&&` command chains (`F3`).
+    let mut prose_hints = Vec::new();
     if platform == Some(Platform::LaunchdAqua)
         && let Some(dir) = units_dir
     {
@@ -683,8 +698,8 @@ fn check_termd_daemons_in(
                             "{} exists on disk but is not loaded in gui/{uid} while a non-launchd g3d-termd already serves ns={ns}",
                             plist.display()
                         ));
-                        upgrade_hints.push(format!(
-                            "either remove unused plist (`agent doctor termd-service remove --ns {ns}`) or stop the ad-hoc daemon (`g3d --ns {ns} stop`) before `agent doctor termd-service install --ns {ns}`"
+                        prose_hints.push(format!(
+                            "either remove unused plist (`agent doctor termd-service remove --ns {ns}`) or stop the ad-hoc daemon (`g3d --ns {ns} stop`, which ends terminals in {ns:?}; use `agent resume --all` afterwards) before `agent doctor termd-service install --ns {ns}`"
                         ));
                     } else {
                         drifts.push(format!(
@@ -704,6 +719,16 @@ fn check_termd_daemons_in(
     live_ns.sort();
     upgrade_hints.sort();
     upgrade_hints.dedup();
+    let fix_hint = match (upgrade_hints.is_empty(), prose_hints.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(upgrade_hints.join(" && ")),
+        (true, false) => Some(prose_hints.join("; ")),
+        (false, false) => Some(format!(
+            "{}; {}",
+            upgrade_hints.join(" && "),
+            prose_hints.join("; ")
+        )),
+    };
     if !drifts.is_empty() {
         return DoctorCheck {
             id: "termd".into(),
@@ -714,7 +739,7 @@ fn check_termd_daemons_in(
                 live_ns.len()
             ),
             detail: Some(drifts.join("; ")),
-            fix_hint: (!upgrade_hints.is_empty()).then(|| upgrade_hints.join(" && ")),
+            fix_hint,
         };
     }
 
@@ -1354,9 +1379,13 @@ mod tests {
             "g3d --socket /tmp/g3d-501/termd-default.sock upgrade --binary /opt/rmuxai/bin/g3d-termd"
         );
 
-        // End-to-end check on LaunchdAqua: live ad-hoc holder + unloaded plist on disk must
-        // emit `--holder` for holder drift and MUST NOT chain `launchctl bootstrap` over the live
-        // socket lock.
+        // End-to-end check on LaunchdAqua: BOTH holder AND brain drifting on one live socket
+        // plus an unloaded plist on disk must:
+        // - report both drifts in `detail`,
+        // - emit ONLY the `--holder` upgrade command (no redundant plain `upgrade --binary`, F2),
+        // - keep prose guidance separated with `; ` instead of chaining into `&&` (F3),
+        // - warn explicitly that `g3d --ns default stop` ends terminals + mention `agent resume --all` (F1),
+        // - NEVER advise `launchctl bootstrap` over the live socket lock.
         let sock_dir = tempfile::tempdir().unwrap();
         let units_dir = tempfile::tempdir().unwrap();
         let live_sock = sock_dir.path().join("termd-default.sock");
@@ -1370,7 +1399,9 @@ mod tests {
             if argv.iter().any(|a| a == "status") {
                 return (
                     true,
-                    format!(r#"{{"daemon":{{"holder":{{"pid":{self_pid}}},"brain":{{}}}}}}"#),
+                    format!(
+                        r#"{{"daemon":{{"holder":{{"pid":{self_pid}}},"brain":{{"pid":{self_pid}}}}}}}"#
+                    ),
                 );
             }
             if argv.first().map(String::as_str) == Some("ps") {
@@ -1390,10 +1421,23 @@ mod tests {
             &runner,
         );
         assert_eq!(check.status, CheckStatus::Warn);
+        let detail = check.detail.as_deref().unwrap_or("");
+        assert!(
+            detail.contains("holder ns=default") && detail.contains("brain ns=default"),
+            "both holder and brain drifts should appear in detail: {detail}"
+        );
         let hint = check.fix_hint.as_deref().unwrap_or("");
         assert!(
             hint.contains("upgrade --holder --binary /opt/rmuxai/bin/g3d-termd"),
             "holder drift must emit --holder: {hint}"
+        );
+        assert!(
+            !hint.contains("upgrade --binary /opt/rmuxai/bin/g3d-termd"),
+            "holder+brain drift must not emit redundant plain brain upgrade (F2): {hint}"
+        );
+        assert!(
+            !hint.contains("&&"),
+            "prose guidance must be separated with `; ` instead of chained with `&&` (F3): {hint}"
         );
         assert!(
             !hint.contains("launchctl bootstrap"),
@@ -1401,8 +1445,10 @@ mod tests {
         );
         assert!(
             hint.contains("agent doctor termd-service remove --ns default")
-                && hint.contains("g3d --ns default stop"),
-            "expected safe plist removal or stop-first guidance: {hint}"
+                && hint.contains("g3d --ns default stop")
+                && hint.contains("which ends terminals in \"default\"")
+                && hint.contains("agent resume --all"),
+            "expected safe plist removal or terminal-ending stop guidance (F1): {hint}"
         );
 
         // When no live ad-hoc daemon serves the namespace, unloaded plist MAY advise bootstrap.

@@ -2418,13 +2418,16 @@ against a trusted leaf whose router has no list of its own. A control test shows
 forgeries crossing when the hub's list is off too.
 
 The bus serves local clients every op (`ALL_OPS`). Peers get `--remote-ops`, default
-`DEFAULT_REMOTE_OPS`, which is `ALL_OPS` too:
-`status,capture,send,respond,keys,spawn,logs,resume,fleet,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript,read_file`.
-A shorter `--remote-ops` narrows what peers may call, and the access list enforces it.
-A list saved in `bus/settings.json` stays as saved: `agent bus start`
-saves the whole list it ran with, and unknown ops in `bus/settings.json` fail fast
-so removed ops are never silently accepted (`agent bus restart --remote-ops ...`
-updates the saved list).
+symbolic `default` (resolving to `DEFAULT_REMOTE_OPS`, which is `ALL_OPS` too:
+`status,capture,send,respond,keys,spawn,logs,resume,fleet,manage,roster,stage,state,index,tasks,practice,cleanup,revive,restart,stream,transcript,read_file,dp_nudge,doctor`;
+`all` also resolves symbolically to `ALL_OPS`).
+A shorter explicit `--remote-ops` narrows what peers may call, and the access list enforces it.
+`agent bus start` and `agent bus restart` save the configured value in `bus/settings.json`:
+symbolic `default`/`all` stays symbolic across restarts so hosts automatically inherit newly
+added default ops on upgrade, while an explicit list saved in `bus/settings.json` stays as
+saved (`agent bus restart --remote-ops default` switches a host to the rolling default set).
+Unknown ops or mixing symbolic tokens with explicit op names fail fast so removed ops are
+never silently accepted.
 - `keys` types anything, and `spawn` and `resume` start a process on the host as the
   bus's user; served by default, so a linked host can do both.
 - `keys` with a `terminal` (`agent keys --terminal T [--ns NS] --host H`) types into any
