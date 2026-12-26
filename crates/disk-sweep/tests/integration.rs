@@ -2,6 +2,7 @@
 
 use std::ffi::CString;
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -632,6 +633,27 @@ fn symlinked_repo_under_dev_protects_worktrees_and_failed_remove_reports_zero_fr
     );
 }
 
+fn default_cfg(dev: &Path, vt: &Path, apply: bool, now: SystemTime) -> SweepConfig {
+    SweepConfig {
+        dev_dir: dev.to_path_buf(),
+        vt_dir: vt.to_path_buf(),
+        idle_days: 2,
+        target_gc: true,
+        target_age_days: 7,
+        apply,
+        now,
+    }
+}
+
+fn init_classic_profile(profile: &Path, with_lock: bool) {
+    for sub in [".fingerprint", "deps", "build", "examples", "incremental"] {
+        fs::create_dir_all(profile.join(sub)).unwrap();
+    }
+    if with_lock {
+        fs::write(profile.join(".cargo-lock"), "").unwrap();
+    }
+}
+
 fn write_fp(profile: &Path, dir_name: &str, json_name: &str, json_body: &str, mtime: SystemTime) {
     let dir = profile.join(".fingerprint").join(dir_name);
     fs::create_dir_all(&dir).unwrap();
@@ -649,8 +671,102 @@ fn write_inc(profile: &Path, dir_name: &str, bytes: usize, mtime: SystemTime) ->
     dir
 }
 
+fn hold_flock(path: &Path, shared: bool) -> fs::File {
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(!shared)
+        .open(path)
+        .unwrap();
+    let op = if shared { libc::LOCK_SH } else { libc::LOCK_EX } | libc::LOCK_NB;
+    // SAFETY: `file` owns a live open file descriptor.
+    assert_eq!(
+        unsafe { libc::flock(file.as_raw_fd(), op) },
+        0,
+        "flock failed on {}",
+        path.display()
+    );
+    file
+}
+
+fn list_sorted_entries(dir: &Path) -> Vec<String> {
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
 #[test]
-fn target_gc_rules_a_b1_b2_c_and_dry_run_apply_parity() {
+fn rule_a_prunes_only_stale_incremental() {
+    let (_tmp, root) = scratch();
+    let dev = root.join("dev");
+    let vt = root.join("vt");
+    fs::create_dir_all(&dev).unwrap();
+    fs::create_dir_all(&vt).unwrap();
+
+    let now = SystemTime::now();
+    let d1 = now - Duration::from_secs(86_400);
+    let d4 = now - Duration::from_secs(4 * 86_400);
+    let d10 = now - Duration::from_secs(10 * 86_400);
+
+    let target = dev.join("app").join("target");
+    let debug = target.join("debug");
+    init_classic_profile(&debug, true);
+
+    let inc_old = write_inc(&debug, "crate_a-111aaa", 8192, d10); // > 7d -> PRUNE
+    // Older sibling at 4d alongside 1d sibling MUST survive (no 2d superseded rule!).
+    let inc_sibling_4d = write_inc(&debug, "crate_b-old222", 8192, d4);
+    let inc_sibling_1d = write_inc(&debug, "crate_b-new333", 8192, d1);
+    let inc_sole_4d = write_inc(&debug, "crate_c-sole4d", 4096, d4);
+
+    let dry = sweep(&default_cfg(&dev, &vt, false, now), &[]);
+    let item = dry
+        .items
+        .iter()
+        .find(|i| i.section == "target-gc" && i.path == target.to_str().unwrap())
+        .expect("target-gc dry-run item");
+    assert_eq!(item.action, "would-gc");
+    assert_eq!(item.reason, "1 stale incremental");
+    assert!(item.size_kb.unwrap_or(0) > 0);
+    assert!(inc_old.exists(), "dry-run must not delete");
+
+    let applied = sweep(&default_cfg(&dev, &vt, true, now), &[]);
+    let app_item = applied
+        .items
+        .iter()
+        .find(|i| i.section == "target-gc" && i.path == target.to_str().unwrap())
+        .expect("target-gc apply item");
+    assert_eq!(app_item.action, "gc");
+    assert_eq!(app_item.reason, item.reason);
+    assert_eq!(app_item.size_kb, item.size_kb);
+    assert_eq!(applied.freed_kb, dry.freed_kb);
+
+    assert!(!inc_old.exists(), "stale > 7d incremental should be pruned");
+    assert!(
+        inc_sibling_4d.exists(),
+        "4d sibling incremental must survive target_age_days=7"
+    );
+    assert!(
+        inc_sibling_1d.exists(),
+        "fresh incremental session must survive"
+    );
+    assert!(inc_sole_4d.exists(), "4d sole incremental must survive");
+
+    // Idempotent second pass reports zero target-gc items.
+    let second = sweep(&default_cfg(&dev, &vt, false, now), &[]);
+    assert!(
+        second.items.iter().all(|i| i.section != "target-gc"),
+        "expected clean second pass, got: {:?}",
+        second.items
+    );
+}
+
+#[test]
+fn rule_b1_prunes_only_old_rustc_units() {
     let (_tmp, root) = scratch();
     let dev = root.join("dev");
     let vt = root.join("vt");
@@ -660,38 +776,14 @@ fn target_gc_rules_a_b1_b2_c_and_dry_run_apply_parity() {
     let now = SystemTime::now();
     let d1 = now - Duration::from_secs(86_400);
     let d3 = now - Duration::from_secs(3 * 86_400);
-    let d4 = now - Duration::from_secs(4 * 86_400);
     let d10 = now - Duration::from_secs(10 * 86_400);
     let d20 = now - Duration::from_secs(20 * 86_400);
 
-    // Standing repo with in-tree `<dev>/app/target` (depth-1 `debug` + depth-2 triple `release`).
-    let repo = dev.join("app");
-    let target = repo.join("target");
+    let target = dev.join("app").join("target");
     let debug = target.join("debug");
-    let cross_rel = target.join("aarch64-unknown-linux-gnu").join("release");
-    for p in [&debug, &cross_rel] {
-        fs::create_dir_all(p.join(".fingerprint")).unwrap();
-        fs::create_dir_all(p.join("deps")).unwrap();
-        fs::create_dir_all(p.join("build")).unwrap();
-        fs::create_dir_all(p.join("examples")).unwrap();
-        fs::create_dir_all(p.join("incremental")).unwrap();
-    }
-    fs::write(
-        target.join("CACHEDIR.TAG"),
-        "Signature: 8a477f597d28d172789f06886806bc55\n",
-    )
-    .unwrap();
+    init_classic_profile(&debug, true);
 
-    // --- Rule A: incremental ---
-    let inc_old_sole = write_inc(&debug, "crate_a-111aaa", 8192, d10); // > 7d -> PRUNE
-    let inc_superseded = write_inc(&debug, "crate_b-old222", 8192, d4); // superseded & > 2d -> PRUNE
-    let inc_fresh = write_inc(&debug, "crate_b-new333", 8192, d1); // newest -> KEEP
-    let inc_too_fresh = write_inc(&debug, "crate_b-mid444", 8192, d1); // within idle_days (2d) -> KEEP
-    let inc_tied_1 = write_inc(&debug, "crate_c-tied1", 4096, d4); // tied at 4d -> KEEP
-    let inc_tied_2 = write_inc(&debug, "crate_c-tied2", 4096, d4); // tied at 4d -> KEEP
-    let inc_sole_4d = write_inc(&debug, "crate_d-sole4d", 4096, d4); // sole & <= 7d -> KEEP
-
-    // --- Rule B1: old rustc (latest_rustc = 2000 at d1) ---
+    // Old rustc=1000 unit (10d > 7d) + correlated deps/build/examples -> PRUNE.
     write_fp(
         &debug,
         "oldcrate-1111111111111111",
@@ -712,7 +804,7 @@ fn target_gc_rules_a_b1_b2_c_and_dry_run_apply_parity() {
         set_mtime_recursive(p, d10);
     }
 
-    // Old `run-build-script` (path=0) with old rustc -> STILL pruned by Rule B1!
+    // Old `run-build-script` (path=0) with old rustc=1000 -> PRUNE via Rule B1.
     write_fp(
         &debug,
         "bsold-2222222222222222",
@@ -737,7 +829,7 @@ fn target_gc_rules_a_b1_b2_c_and_dry_run_apply_parity() {
     fs::write(&recentold_rlib, vec![3u8; 4096]).unwrap();
     set_mtime_recursive(&recentold_rlib, d3);
 
-    // Warm current-rustc unit (20d old, sole unit) -> KEEP!
+    // Warm current-rustc unit (20d old, rustc=2000) -> KEEP.
     write_fp(
         &debug,
         "warmdep-4444444444444444",
@@ -749,137 +841,201 @@ fn target_gc_rules_a_b1_b2_c_and_dry_run_apply_parity() {
     fs::write(&warm_rlib, vec![4u8; 4096]).unwrap();
     set_mtime_recursive(&warm_rlib, d20);
 
-    // --- Rule B2: superseded `(pkg, unit_key)` + safety invariants ---
-    // Old syn 2.0 (path=2002, d10) superseded by new syn 2.0 (path=2002, d1) -> PRUNE old!
+    // Two current-rustc units with byte-identical metadata (different hashes via dep feature
+    // unification / clippy wrapper) -> BOTH MUST SURVIVE (Rule B2 removed!).
+    let same_json =
+        r#"{"rustc":2000,"path":2002,"target":10,"profile":20,"compile_kind":0,"features":"[]"}"#;
     write_fp(
         &debug,
-        "syn-aaaa111111111111",
-        "lib-syn.json",
-        r#"{"rustc":2000,"path":2002,"target":10,"profile":20,"compile_kind":0,"features":"[\"full\"]"}"#,
+        "mid-aaaa111111111111",
+        "lib-mid.json",
+        same_json,
         d10,
     );
-    let syn2_old_rlib = debug.join("deps/libsyn-aaaa111111111111.rlib");
-    fs::write(&syn2_old_rlib, vec![5u8; 8192]).unwrap();
-    set_mtime_recursive(&syn2_old_rlib, d10);
+    let mid_a_rlib = debug.join("deps/libmid-aaaa111111111111.rlib");
+    fs::write(&mid_a_rlib, vec![5u8; 8192]).unwrap();
+    set_mtime_recursive(&mid_a_rlib, d10);
 
     write_fp(
         &debug,
-        "syn-bbbb222222222222",
-        "lib-syn.json",
-        r#"{"rustc":2000,"path":2002,"target":10,"profile":20,"compile_kind":0,"features":"[\"full\"]"}"#,
+        "mid-bbbb222222222222",
+        "lib-mid.json",
+        same_json,
         d1,
     );
-    let syn2_new_rlib = debug.join("deps/libsyn-bbbb222222222222.rlib");
-    fs::write(&syn2_new_rlib, vec![6u8; 8192]).unwrap();
-    set_mtime_recursive(&syn2_new_rlib, d1);
+    let mid_b_rlib = debug.join("deps/libmid-bbbb222222222222.rlib");
+    fs::write(&mid_b_rlib, vec![6u8; 8192]).unwrap();
+    set_mtime_recursive(&mid_b_rlib, d1);
 
-    // syn 1.0 (distinct path=1001, d20) -> MUST BE KEPT alongside syn 2.0!
-    write_fp(
-        &debug,
-        "syn-cccc333333333333",
-        "lib-syn.json",
-        r#"{"rustc":2000,"path":1001,"target":10,"profile":20,"compile_kind":0,"features":"[\"full\"]"}"#,
-        d20,
-    );
-    let syn1_rlib = debug.join("deps/libsyn-cccc333333333333.rlib");
-    fs::write(&syn1_rlib, vec![7u8; 4096]).unwrap();
-    set_mtime_recursive(&syn1_rlib, d20);
-
-    // lib vs test-lib of same crate -> BOTH KEPT!
-    write_fp(
-        &debug,
-        "mycrate-dddd444444444444",
-        "lib-mycrate.json",
-        r#"{"rustc":2000,"path":7000,"target":10,"profile":20,"compile_kind":0,"features":"[]"}"#,
-        d10,
-    );
-    write_fp(
-        &debug,
-        "mycrate-eeee555555555555",
-        "test-lib-mycrate.json",
-        r#"{"rustc":2000,"path":7000,"target":20,"profile":20,"compile_kind":0,"features":"[]"}"#,
-        d1,
-    );
-
-    // `run-build-script` (path=0) with SAME rustc -> NEVER pruned by Rule B2!
-    write_fp(
-        &debug,
-        "proc-macro2-f000111111111111",
-        "run-build-script-build-script-build.json",
-        r#"{"rustc":2000,"path":0,"target":0,"profile":0,"compile_kind":0,"features":""}"#,
-        d10,
-    );
-    let rbs_old_build = debug.join("build/proc-macro2-f000111111111111");
-    fs::create_dir_all(&rbs_old_build).unwrap();
-    set_mtime_recursive(&rbs_old_build, d10);
-
-    write_fp(
-        &debug,
-        "proc-macro2-f000222222222222",
-        "run-build-script-build-script-build.json",
-        r#"{"rustc":2000,"path":0,"target":0,"profile":0,"compile_kind":0,"features":""}"#,
-        d1,
-    );
-
-    // Missing `path` field (path=None) -> NEVER pruned by Rule B2!
-    write_fp(
-        &debug,
-        "nopath-f111111111111111",
-        "lib-nopath.json",
-        r#"{"rustc":2000,"target":10,"profile":20,"compile_kind":0,"features":"[]"}"#,
-        d10,
-    );
-    write_fp(
-        &debug,
-        "nopath-f111222222222222",
-        "lib-nopath.json",
-        r#"{"rustc":2000,"target":10,"profile":20,"compile_kind":0,"features":"[]"}"#,
-        d1,
-    );
-
-    // Corrupt / unparseable fingerprint dir -> fail-closed KEEP, hash stays in `kept_hashes`!
+    // Corrupt fingerprint JSON -> fail-closed KEEP, hash stays protected from Rule C.
     write_fp(
         &debug,
         "corrupt-f222111111111111",
         "lib-corrupt.json",
-        "not valid json {{{",
+        "{bad",
         d10,
     );
     let corrupt_rlib = debug.join("deps/libcorrupt-f222111111111111.rlib");
-    fs::write(&corrupt_rlib, vec![8u8; 4096]).unwrap();
+    fs::write(&corrupt_rlib, vec![7u8; 4096]).unwrap();
     set_mtime_recursive(&corrupt_rlib, d10);
 
-    // --- Rule C: orphan `deps/` and `build/` ---
+    // Second target where two distinct `rustc` hashes tie at max mtime -> fail-closed KEEP ALL.
+    let tied_target = dev.join("tied").join("target");
+    let tied_dbg = tied_target.join("debug");
+    init_classic_profile(&tied_dbg, true);
+    write_fp(
+        &tied_dbg,
+        "a-1111111111111111",
+        "lib-a.json",
+        r#"{"rustc":2000}"#,
+        d1,
+    );
+    write_fp(
+        &tied_dbg,
+        "b-2222222222222222",
+        "lib-b.json",
+        r#"{"rustc":3000}"#,
+        d1,
+    );
+    write_fp(
+        &tied_dbg,
+        "old-3333333333333333",
+        "lib-old.json",
+        r#"{"rustc":1000}"#,
+        d10,
+    );
+
+    let dry = sweep(&default_cfg(&dev, &vt, false, now), &[]);
+    let gc_items: Vec<_> = dry
+        .items
+        .iter()
+        .filter(|i| i.section == "target-gc")
+        .collect();
+    assert_eq!(
+        gc_items.len(),
+        1,
+        "tied target must not prune: {gc_items:?}"
+    );
+    assert_eq!(gc_items[0].action, "would-gc");
+    assert_eq!(gc_items[0].path, target.to_str().unwrap());
+    assert_eq!(gc_items[0].reason, "2 old-rustc units");
+    assert!(gc_items[0].size_kb.unwrap_or(0) > 0);
+
+    let applied = sweep(&default_cfg(&dev, &vt, true, now), &[]);
+    let app_item = applied
+        .items
+        .iter()
+        .find(|i| i.section == "target-gc" && i.path == target.to_str().unwrap())
+        .expect("applied item");
+    assert_eq!(app_item.action, "gc");
+    assert_eq!(app_item.reason, gc_items[0].reason);
+    assert_eq!(app_item.size_kb, gc_items[0].size_kb);
+
+    for gone in [
+        &debug.join(".fingerprint/oldcrate-1111111111111111"),
+        &b1_dep_rlib,
+        &b1_dep_d,
+        &b1_build,
+        &b1_ex,
+        &debug.join(".fingerprint/bsold-2222222222222222"),
+        &b1_bs_build,
+    ] {
+        assert!(!gone.exists(), "expected pruned: {}", gone.display());
+    }
+
+    for kept in [
+        &debug.join(".fingerprint/recentold-3333333333333333"),
+        &recentold_rlib,
+        &debug.join(".fingerprint/warmdep-4444444444444444"),
+        &warm_rlib,
+        &debug.join(".fingerprint/mid-aaaa111111111111"),
+        &mid_a_rlib,
+        &debug.join(".fingerprint/mid-bbbb222222222222"),
+        &mid_b_rlib,
+        &debug.join(".fingerprint/corrupt-f222111111111111"),
+        &corrupt_rlib,
+        &tied_dbg.join(".fingerprint/old-3333333333333333"),
+    ] {
+        assert!(kept.exists(), "expected kept: {}", kept.display());
+    }
+
+    let second = sweep(&default_cfg(&dev, &vt, false, now), &[]);
+    assert!(
+        second.items.iter().all(|i| i.section != "target-gc"),
+        "expected clean second pass, got: {:?}",
+        second.items
+    );
+}
+
+#[test]
+fn rule_c_prunes_only_orphan_hashed_artifacts() {
+    let (_tmp, root) = scratch();
+    let dev = root.join("dev");
+    let vt = root.join("vt");
+    fs::create_dir_all(&dev).unwrap();
+    fs::create_dir_all(&vt).unwrap();
+
+    let now = SystemTime::now();
+    let d3 = now - Duration::from_secs(3 * 86_400);
+    let d10 = now - Duration::from_secs(10 * 86_400);
+
+    let target = dev.join("app").join("target");
+    let debug = target.join("debug");
+    let cross_rel = target.join("aarch64-unknown-linux-gnu").join("release");
+    init_classic_profile(&debug, true);
+    init_classic_profile(&cross_rel, true);
+
+    // Live fingerprint protects its deps artifact even at 10d.
+    write_fp(
+        &debug,
+        "live-aaaa111111111111",
+        "lib-live.json",
+        r#"{"rustc":2000}"#,
+        d10,
+    );
+    let live_rlib = debug.join("deps/liblive-aaaa111111111111.rlib");
+    fs::write(&live_rlib, vec![1u8; 4096]).unwrap();
+    set_mtime_recursive(&live_rlib, d10);
+
+    // Stale orphans (> 7d) across depth-1 and depth-2 profiles -> PRUNE (5 artifacts total).
     let orphan_rlib = debug.join("deps/liborphan-9999888877776666.rlib");
     let orphan_bin = debug.join("deps/orphan_test-9999888877776666");
     let orphan_rcgu = debug.join("deps/orphan-9999888877776666.3k4j5h.rcgu.o");
     let orphan_build = debug.join("build/orphanpkg-9999888877776666");
-    fs::write(&orphan_rlib, vec![9u8; 8192]).unwrap();
-    fs::write(&orphan_bin, vec![9u8; 4096]).unwrap();
-    fs::write(&orphan_rcgu, vec![9u8; 4096]).unwrap();
+    let cross_orphan = cross_rel.join("deps/libcross_old-abcdef0123456789.rlib");
+    fs::write(&orphan_rlib, vec![2u8; 8192]).unwrap();
+    fs::write(&orphan_bin, vec![2u8; 4096]).unwrap();
+    fs::write(&orphan_rcgu, vec![2u8; 4096]).unwrap();
     fs::create_dir_all(&orphan_build).unwrap();
-    fs::write(orphan_build.join("out.bin"), vec![9u8; 4096]).unwrap();
-    for p in [&orphan_rlib, &orphan_bin, &orphan_rcgu, &orphan_build] {
+    fs::write(orphan_build.join("out.bin"), vec![2u8; 4096]).unwrap();
+    fs::write(&cross_orphan, vec![3u8; 8192]).unwrap();
+    for p in [
+        &orphan_rlib,
+        &orphan_bin,
+        &orphan_rcgu,
+        &orphan_build,
+        &cross_orphan,
+    ] {
         set_mtime_recursive(p, d10);
     }
 
-    // Recent orphans (3d < 7d) -> KEEP!
-    let recent_orphan_rlib = debug.join("deps/librecentorphan-8888777766665555.rlib");
-    let recent_orphan_build = debug.join("build/recentorphan-8888777766665555");
-    fs::write(&recent_orphan_rlib, vec![10u8; 4096]).unwrap();
+    // Recent orphans (3d < 7d) -> KEEP.
+    let recent_orphan_rlib = debug.join("deps/librecent-8888777766665555.rlib");
+    let recent_orphan_build = debug.join("build/recent-8888777766665555");
+    fs::write(&recent_orphan_rlib, vec![4u8; 4096]).unwrap();
     fs::create_dir_all(&recent_orphan_build).unwrap();
     set_mtime_recursive(&recent_orphan_rlib, d3);
     set_mtime_recursive(&recent_orphan_build, d3);
 
-    // Unhashed files/dirs -> NEVER touched!
+    // Unhashed files/dirs + examples binary (never Rule C) -> KEEP.
     let unhashed_dep = debug.join("deps/unhashed_tool");
     let unhashed_so = debug.join("deps/libcustom.so");
     let unhashed_build = debug.join("build/not-a-hash-dir");
     let orphan_example = debug.join("examples/orphan_ex-7777666655554444");
-    fs::write(&unhashed_dep, vec![11u8; 4096]).unwrap();
-    fs::write(&unhashed_so, vec![11u8; 4096]).unwrap();
+    fs::write(&unhashed_dep, vec![5u8; 4096]).unwrap();
+    fs::write(&unhashed_so, vec![5u8; 4096]).unwrap();
     fs::create_dir_all(&unhashed_build).unwrap();
-    fs::write(&orphan_example, vec![11u8; 4096]).unwrap();
+    fs::write(&orphan_example, vec![5u8; 4096]).unwrap();
     for p in [
         &unhashed_dep,
         &unhashed_so,
@@ -889,196 +1045,357 @@ fn target_gc_rules_a_b1_b2_c_and_dry_run_apply_parity() {
         set_mtime_recursive(p, d10);
     }
 
-    // Depth-2 cross-target profile (`aarch64-unknown-linux-gnu/release`): 1 stale orphan -> PRUNE.
-    let cross_orphan = cross_rel.join("deps/libcross_old-abcdef0123456789.rlib");
-    fs::write(&cross_orphan, vec![12u8; 8192]).unwrap();
-    set_mtime_recursive(&cross_orphan, d10);
-
-    // Standing `.sweep-keep` target in `<vt>/pinned-target`: Phase 2 keeps whole dir,
-    // while Target-GC STILL prunes provably stale incremental cache inside it!
-    let pinned_vt = vt.join("pinned-target");
-    let pinned_dbg = pinned_vt.join("debug");
-    fs::create_dir_all(pinned_dbg.join(".fingerprint")).unwrap();
-    fs::write(pinned_vt.join(".sweep-keep"), "standing\n").unwrap();
-    let pinned_stale_inc = write_inc(&pinned_dbg, "pinned_crate-old999", 8192, d10);
-    set_mtime_recursive(&pinned_vt, d10);
-
-    // An interactive shell sitting in `<dev>/app` (parent repo!) MUST NOT block target-GC!
-    let active_cwds = vec![repo.clone()];
-
-    // 1. Dry-run: verifies exact counts, size_kb, formatting, and zero deletions.
-    let dry = sweep(
-        &SweepConfig {
-            dev_dir: dev.clone(),
-            vt_dir: vt.clone(),
-            idle_days: 2,
-            target_gc: true,
-            target_age_days: 7,
-            apply: false,
-            now,
-        },
-        &active_cwds,
-    );
-    let dry_txt = format_report(&dry);
-    assert!(
-        dry_txt.contains("== cargo target gc (age > 7d)"),
-        "{dry_txt}"
-    );
-
-    let gc_items: Vec<_> = dry
-        .items
-        .iter()
-        .filter(|i| i.section == "target-gc")
-        .collect();
-    assert_eq!(gc_items.len(), 2, "expected 2 target-gc items:\n{dry_txt}");
-
-    let app_dry = gc_items
-        .iter()
-        .find(|i| i.path == target.to_str().unwrap())
-        .expect("app target item");
-    assert_eq!(app_dry.action, "would-gc");
-    // 2 stale incremental (`crate_a-111aaa`, `crate_b-old222`)
-    // 5 units: B1 `oldcrate`, B1 `bsold`, B2 `syn-aaaa...`, C `9999888877776666`, C cross `abcdef0123456789`
-    assert_eq!(
-        app_dry.reason, "2 stale incremental, 5 superseded/orphan units",
-        "{dry_txt}"
-    );
-    assert!(app_dry.size_kb.unwrap_or(0) > 0);
-
-    let pinned_dry = gc_items
-        .iter()
-        .find(|i| i.path == pinned_vt.to_str().unwrap())
-        .expect("pinned target item");
-    assert_eq!(pinned_dry.action, "would-gc");
-    assert_eq!(
-        pinned_dry.reason,
-        "1 stale incremental, 0 superseded/orphan units"
-    );
-
-    // Phase 2 must have kept `pinned-target` because of `.sweep-keep`.
-    assert!(dry.items.iter().any(|i| i.section == "build-dirs"
-        && i.action == "keep"
-        && i.path == pinned_vt.to_str().unwrap()));
-    // Dry-run must not delete anything!
-    assert!(inc_old_sole.exists());
-    assert!(b1_dep_rlib.exists());
-    assert!(syn2_old_rlib.exists());
-    assert!(orphan_rlib.exists());
-    assert!(cross_orphan.exists());
-    assert!(pinned_stale_inc.exists());
-
-    // 2. `--apply`: deletes ONLY prunable items and matches dry-run bytes/counts exactly!
-    let applied = sweep(
-        &SweepConfig {
-            dev_dir: dev.clone(),
-            vt_dir: vt.clone(),
-            idle_days: 2,
-            target_gc: true,
-            target_age_days: 7,
-            apply: true,
-            now,
-        },
-        &active_cwds,
-    );
-    let app_applied = applied
+    let dry = sweep(&default_cfg(&dev, &vt, false, now), &[]);
+    let item = dry
         .items
         .iter()
         .find(|i| i.section == "target-gc" && i.path == target.to_str().unwrap())
-        .expect("applied app target item");
-    assert_eq!(app_applied.action, "gc");
-    assert_eq!(app_applied.reason, app_dry.reason);
-    assert_eq!(app_applied.size_kb, app_dry.size_kb);
-    assert_eq!(applied.freed_kb, dry.freed_kb);
+        .expect("rule C dry-run item");
+    assert_eq!(item.action, "would-gc");
+    assert_eq!(item.reason, "5 orphan artifacts");
+    assert!(item.size_kb.unwrap_or(0) > 0);
 
-    // Pruned items MUST be gone:
+    let applied = sweep(&default_cfg(&dev, &vt, true, now), &[]);
+    let app_item = applied
+        .items
+        .iter()
+        .find(|i| i.section == "target-gc" && i.path == target.to_str().unwrap())
+        .expect("rule C apply item");
+    assert_eq!(app_item.action, "gc");
+    assert_eq!(app_item.reason, item.reason);
+    assert_eq!(app_item.size_kb, item.size_kb);
+
     for gone in [
-        &inc_old_sole,
-        &inc_superseded,
-        &debug.join(".fingerprint/oldcrate-1111111111111111"),
-        &b1_dep_rlib,
-        &b1_dep_d,
-        &b1_build,
-        &b1_ex,
-        &debug.join(".fingerprint/bsold-2222222222222222"),
-        &b1_bs_build,
-        &debug.join(".fingerprint/syn-aaaa111111111111"),
-        &syn2_old_rlib,
         &orphan_rlib,
         &orphan_bin,
         &orphan_rcgu,
         &orphan_build,
         &cross_orphan,
-        &pinned_stale_inc,
     ] {
-        assert!(
-            !gone.exists(),
-            "expected pruned path gone: {}",
-            gone.display()
-        );
+        assert!(!gone.exists(), "expected orphan pruned: {}", gone.display());
     }
-
-    // Preserved items MUST all survive:
     for kept in [
-        &inc_fresh,
-        &inc_too_fresh,
-        &inc_tied_1,
-        &inc_tied_2,
-        &inc_sole_4d,
-        &debug.join(".fingerprint/recentold-3333333333333333"),
-        &recentold_rlib,
-        &debug.join(".fingerprint/warmdep-4444444444444444"),
-        &warm_rlib,
-        &debug.join(".fingerprint/syn-bbbb222222222222"),
-        &syn2_new_rlib,
-        &debug.join(".fingerprint/syn-cccc333333333333"),
-        &syn1_rlib,
-        &debug.join(".fingerprint/mycrate-dddd444444444444"),
-        &debug.join(".fingerprint/mycrate-eeee555555555555"),
-        &debug.join(".fingerprint/proc-macro2-f000111111111111"),
-        &rbs_old_build,
-        &debug.join(".fingerprint/proc-macro2-f000222222222222"),
-        &debug.join(".fingerprint/nopath-f111111111111111"),
-        &debug.join(".fingerprint/nopath-f111222222222222"),
-        &debug.join(".fingerprint/corrupt-f222111111111111"),
-        &corrupt_rlib,
+        &live_rlib,
         &recent_orphan_rlib,
         &recent_orphan_build,
         &unhashed_dep,
         &unhashed_so,
         &unhashed_build,
         &orphan_example,
-        &pinned_vt,
     ] {
         assert!(
             kept.exists(),
-            "expected kept path to survive: {}",
+            "expected non-orphan kept: {}",
             kept.display()
         );
     }
 
-    // 3. Idempotence: a follow-up dry-run reports zero target-gc items.
-    let second = sweep(
-        &SweepConfig {
-            dev_dir: dev,
-            vt_dir: vt,
-            idle_days: 2,
-            target_gc: true,
-            target_age_days: 7,
-            apply: false,
-            now,
-        },
-        &active_cwds,
-    );
+    let second = sweep(&default_cfg(&dev, &vt, false, now), &[]);
     assert!(
         second.items.iter().all(|i| i.section != "target-gc"),
-        "expected clean second pass: {:?}",
+        "expected clean second pass, got: {:?}",
         second.items
     );
 }
 
 #[test]
-fn target_gc_respects_flock_contention_no_gc_marker_symlinks_dedup_and_phase2_skip() {
-    use std::os::fd::AsRawFd;
+fn flock_contention_skips_active_profile() {
+    let (_tmp, root) = scratch();
+    let dev = root.join("dev");
+    let vt = root.join("vt");
+    fs::create_dir_all(&dev).unwrap();
+    fs::create_dir_all(&vt).unwrap();
+
+    let now = SystemTime::now();
+    let d10 = now - Duration::from_secs(10 * 86_400);
+
+    // 1. Partial lock: `debug/.cargo-lock` held LOCK_SH (real Cargo behavior); `release` unlocked.
+    let partial_target = dev.join("partial").join("target");
+    let p_dbg = partial_target.join("debug");
+    let p_rel = partial_target.join("release");
+    init_classic_profile(&p_dbg, true);
+    init_classic_profile(&p_rel, true);
+    let dbg_stale = p_dbg.join("deps/liblocked-1111222233334444.rlib");
+    let rel_stale = p_rel.join("deps/libunlocked-5555666677778888.rlib");
+    fs::write(&dbg_stale, vec![1u8; 4096]).unwrap();
+    fs::write(&rel_stale, vec![2u8; 4096]).unwrap();
+    set_mtime_recursive(&partial_target, d10);
+    let _dbg_lock = hold_flock(&p_dbg.join(".cargo-lock"), true);
+
+    // 2. `P/.cargo-build-lock` held LOCK_EX -> skip whole target.
+    let build_locked = dev.join("build_locked").join("target");
+    let bl_dbg = build_locked.join("debug");
+    init_classic_profile(&bl_dbg, false);
+    let bl_lock_path = bl_dbg.join(".cargo-build-lock");
+    fs::write(&bl_lock_path, "").unwrap();
+    let bl_stale = bl_dbg.join("deps/libbl-aaaa111122223333.rlib");
+    fs::write(&bl_stale, vec![3u8; 4096]).unwrap();
+    set_mtime_recursive(&build_locked, d10);
+    let _bl_lock = hold_flock(&bl_lock_path, false);
+
+    // 3. `P/.cargo-artifact-lock` held LOCK_EX -> skip whole target (D2).
+    let artifact_locked = dev.join("artifact_locked").join("target");
+    let al_dbg = artifact_locked.join("debug");
+    init_classic_profile(&al_dbg, true);
+    let al_lock_path = al_dbg.join(".cargo-artifact-lock");
+    fs::write(&al_lock_path, "").unwrap();
+    let al_stale = al_dbg.join("deps/libal-bbbb111122223333.rlib");
+    fs::write(&al_stale, vec![4u8; 4096]).unwrap();
+    set_mtime_recursive(&artifact_locked, d10);
+    let _al_lock = hold_flock(&al_lock_path, false);
+
+    // 4. Root `T/.cargo-lock` held LOCK_EX -> skip whole target.
+    let root_locked = dev.join("root_locked").join("target");
+    let rl_dbg = root_locked.join("debug");
+    init_classic_profile(&rl_dbg, false);
+    let rl_lock_path = root_locked.join(".cargo-lock");
+    fs::write(&rl_lock_path, "").unwrap();
+    let rl_stale = rl_dbg.join("deps/librl-cccc111122223333.rlib");
+    fs::write(&rl_stale, vec![5u8; 4096]).unwrap();
+    set_mtime_recursive(&root_locked, d10);
+    let _rl_lock = hold_flock(&rl_lock_path, false);
+
+    let dry = sweep(&default_cfg(&dev, &vt, false, now), &[]);
+
+    assert!(
+        !p_rel.join(".cargo-build-lock").exists() && !p_rel.join(".cargo-artifact-lock").exists(),
+        "dry-run must never create missing Cargo lock files"
+    );
+
+    let partial_dry = dry
+        .items
+        .iter()
+        .find(|i| i.section == "target-gc" && i.path == partial_target.to_str().unwrap())
+        .expect("partial target item");
+    assert_eq!(partial_dry.action, "would-gc");
+    assert_eq!(
+        partial_dry.reason,
+        "1 orphan artifact, 1 profile(s) skipped: cargo build active"
+    );
+
+    for locked_target in [&build_locked, &artifact_locked, &root_locked] {
+        assert!(
+            dry.items.iter().any(|i| {
+                i.section == "target-gc"
+                    && i.action == "keep"
+                    && i.path == locked_target.to_str().unwrap()
+                    && i.reason == "cargo build active"
+            }),
+            "expected cargo build active keep for {}: {:?}",
+            locked_target.display(),
+            dry.items
+        );
+    }
+
+    let applied = sweep(&default_cfg(&dev, &vt, true, now), &[]);
+    assert!(applied.items.iter().all(|i| i.action != "error"));
+    assert!(
+        !rel_stale.exists(),
+        "unlocked release orphan should be pruned"
+    );
+    assert!(
+        dbg_stale.exists(),
+        "shared-locked debug must stay untouched"
+    );
+    assert!(
+        bl_stale.exists(),
+        "build-locked profile must stay untouched"
+    );
+    assert!(
+        al_stale.exists(),
+        "artifact-locked profile must stay untouched"
+    );
+    assert!(rl_stale.exists(), "root-locked target must stay untouched");
+}
+
+#[test]
+fn missing_lock_file_fails_closed() {
+    let (_tmp, root) = scratch();
+    let dev = root.join("dev");
+    let vt = root.join("vt");
+    fs::create_dir_all(&dev).unwrap();
+    fs::create_dir_all(&vt).unwrap();
+
+    let now = SystemTime::now();
+    let d10 = now - Duration::from_secs(10 * 86_400);
+
+    // 1. Target whose only profile has ZERO Cargo lock files -> fail-closed keep.
+    let no_lock_target = dev.join("nolock").join("target");
+    let nl_dbg = no_lock_target.join("debug");
+    init_classic_profile(&nl_dbg, false);
+    let nl_inc = write_inc(&nl_dbg, "crate_a-old111", 8192, d10);
+    let nl_orphan = nl_dbg.join("deps/libnl-1111222233334444.rlib");
+    fs::write(&nl_orphan, vec![1u8; 4096]).unwrap();
+    set_mtime_recursive(&no_lock_target, d10);
+
+    // 2. Target with one locked-present profile (`debug`) and one lockless profile (`release`).
+    let mixed_target = dev.join("mixed").join("target");
+    let m_dbg = mixed_target.join("debug");
+    let m_rel = mixed_target.join("release");
+    init_classic_profile(&m_dbg, true);
+    init_classic_profile(&m_rel, false);
+    let m_dbg_orphan = m_dbg.join("deps/libdbg-aaaa111122223333.rlib");
+    let m_rel_orphan = m_rel.join("deps/librel-bbbb111122223333.rlib");
+    fs::write(&m_dbg_orphan, vec![2u8; 4096]).unwrap();
+    fs::write(&m_rel_orphan, vec![3u8; 4096]).unwrap();
+    set_mtime_recursive(&mixed_target, d10);
+
+    let dry = sweep(&default_cfg(&dev, &vt, false, now), &[]);
+    assert!(
+        dry.items.iter().any(|i| {
+            i.section == "target-gc"
+                && i.action == "keep"
+                && i.path == no_lock_target.to_str().unwrap()
+                && i.reason == "no cargo lock file"
+        }),
+        "lockless target must report keep (no cargo lock file): {:?}",
+        dry.items
+    );
+
+    let mixed_dry = dry
+        .items
+        .iter()
+        .find(|i| i.section == "target-gc" && i.path == mixed_target.to_str().unwrap())
+        .expect("mixed target item");
+    assert_eq!(mixed_dry.action, "would-gc");
+    assert_eq!(
+        mixed_dry.reason,
+        "1 orphan artifact, 1 profile(s) skipped: no cargo lock file"
+    );
+
+    let applied = sweep(&default_cfg(&dev, &vt, true, now), &[]);
+    assert!(applied.items.iter().all(|i| i.action != "error"));
+    assert!(
+        nl_inc.exists(),
+        "lockless incremental must never be deleted"
+    );
+    assert!(nl_orphan.exists(), "lockless orphan must never be deleted");
+    assert!(
+        !nl_dbg.join(".cargo-lock").exists()
+            && !nl_dbg.join(".cargo-build-lock").exists()
+            && !nl_dbg.join(".cargo-artifact-lock").exists(),
+        "sweeper must never synthesize lock files"
+    );
+    assert!(!m_dbg_orphan.exists(), "profile with lock should prune");
+    assert!(
+        m_rel_orphan.exists(),
+        "lockless sibling profile must stay untouched"
+    );
+}
+
+#[test]
+fn new_cargo_build_dir_layout_runs_incremental_gc_and_reports_visibility() {
+    let (_tmp, root) = scratch();
+    let dev = root.join("dev");
+    let vt = root.join("vt");
+    fs::create_dir_all(&dev).unwrap();
+    fs::create_dir_all(&vt).unwrap();
+
+    let now = SystemTime::now();
+    let d1 = now - Duration::from_secs(86_400);
+    let d10 = now - Duration::from_secs(10 * 86_400);
+
+    // 1. Cargo >= 1.99 target with depth-1 `debug` + depth-2 cross `debug` (no `.fingerprint/`).
+    let stale_target = dev.join("new_stale").join("target");
+    let ns_dbg = stale_target.join("debug");
+    let ns_cross = stale_target.join("aarch64-unknown-linux-gnu").join("debug");
+    let ns_build_unit = ns_dbg.join("build/demo/ddeb22115ddda348/out");
+    fs::create_dir_all(&ns_build_unit).unwrap();
+    fs::write(ns_build_unit.join("demo.rlib"), vec![1u8; 4096]).unwrap();
+    fs::create_dir_all(ns_dbg.join("incremental")).unwrap();
+    fs::write(ns_dbg.join(".cargo-lock"), "").unwrap();
+    fs::write(ns_dbg.join(".cargo-build-lock"), "").unwrap();
+    fs::write(ns_dbg.join(".cargo-artifact-lock"), "").unwrap();
+    let ns_inc_stale = write_inc(&ns_dbg, "demo-old111", 8192, d10);
+    let ns_inc_fresh = write_inc(&ns_dbg, "demo-fresh222", 8192, d1);
+    set_mtime_recursive(&ns_build_unit, d10);
+
+    fs::create_dir_all(ns_cross.join("incremental")).unwrap();
+    fs::write(ns_cross.join(".cargo-artifact-lock"), "").unwrap();
+    let ns_cross_stale = write_inc(&ns_cross, "demo-cross333", 8192, d10);
+
+    // 2. Cargo >= 1.99 release-only target (no `.fingerprint/`, no `incremental/`, only `build/`).
+    let clean_target = dev.join("new_clean").join("target");
+    let nc_rel = clean_target.join("release");
+    fs::create_dir_all(nc_rel.join("build/demo/0123456789abcdef")).unwrap();
+    fs::write(nc_rel.join(".cargo-build-lock"), "").unwrap();
+    set_mtime_recursive(&clean_target, d10);
+
+    // 3. Cargo >= 1.99 target with active `.cargo-artifact-lock` -> skipped (`cargo build active`).
+    let locked_target = dev.join("new_locked").join("target");
+    let nl_dbg = locked_target.join("debug");
+    fs::create_dir_all(nl_dbg.join("incremental")).unwrap();
+    let nl_lock_path = nl_dbg.join(".cargo-artifact-lock");
+    fs::write(&nl_lock_path, "").unwrap();
+    let nl_inc_stale = write_inc(&nl_dbg, "locked-old444", 8192, d10);
+    let _nl_lock = hold_flock(&nl_lock_path, false);
+
+    // Dry-run checks visibility for all 3 targets.
+    let dry = sweep(&default_cfg(&dev, &vt, false, now), &[]);
+    let stale_dry = dry
+        .items
+        .iter()
+        .find(|i| i.section == "target-gc" && i.path == stale_target.to_str().unwrap())
+        .expect("new_stale dry-run item");
+    assert_eq!(stale_dry.action, "would-gc");
+    assert_eq!(
+        stale_dry.reason,
+        "2 stale incremental, new build-dir layout: incremental GC only"
+    );
+
+    assert!(
+        dry.items.iter().any(|i| {
+            i.section == "target-gc"
+                && i.action == "keep"
+                && i.path == clean_target.to_str().unwrap()
+                && i.reason == "new build-dir layout (incremental GC only, none stale)"
+        }),
+        "clean new-layout target must never be silently ignored: {:?}",
+        dry.items
+    );
+
+    assert!(
+        dry.items.iter().any(|i| {
+            i.section == "target-gc"
+                && i.action == "keep"
+                && i.path == locked_target.to_str().unwrap()
+                && i.reason == "cargo build active"
+        }),
+        "locked new-layout target must report cargo build active: {:?}",
+        dry.items
+    );
+
+    // Apply prunes only stale incremental dirs; `build/` and fresh incremental survive.
+    let applied = sweep(&default_cfg(&dev, &vt, true, now), &[]);
+    assert!(applied.items.iter().all(|i| i.action != "error"));
+    assert!(!ns_inc_stale.exists());
+    assert!(!ns_cross_stale.exists());
+    assert!(ns_inc_fresh.exists(), "fresh incremental must survive");
+    assert!(
+        ns_build_unit.join("demo.rlib").exists(),
+        "new build-dir layout `build/` artifacts must never be touched"
+    );
+    assert!(
+        nl_inc_stale.exists(),
+        "locked new-layout incremental must survive"
+    );
+
+    // Follow-up sweep reports `new_stale` as visible keep (none stale).
+    let second = sweep(&default_cfg(&dev, &vt, false, now), &[]);
+    assert!(
+        second.items.iter().any(|i| {
+            i.section == "target-gc"
+                && i.action == "keep"
+                && i.path == stale_target.to_str().unwrap()
+                && i.reason == "new build-dir layout (incremental GC only, none stale)"
+        }),
+        "second pass on new-layout target should report visible keep: {:?}",
+        second.items
+    );
+}
+
+#[test]
+fn symlink_traps_never_followed() {
     use std::os::unix::fs::symlink;
 
     let (_tmp, root) = scratch();
@@ -1092,80 +1409,17 @@ fn target_gc_respects_flock_contention_no_gc_marker_symlinks_dedup_and_phase2_sk
     let now = SystemTime::now();
     let d10 = now - Duration::from_secs(10 * 86_400);
 
-    // 1. Target with 2 profiles (`debug` locked via real flock, `release` unlocked with stale file).
-    let partial_target = dev.join("partial").join("target");
-    let p_dbg = partial_target.join("debug");
-    let p_rel = partial_target.join("release");
-    for p in [&p_dbg, &p_rel] {
-        fs::create_dir_all(p.join(".fingerprint")).unwrap();
-        fs::create_dir_all(p.join("deps")).unwrap();
-    }
-    let dbg_lock_path = p_dbg.join(".cargo-lock");
-    fs::write(&dbg_lock_path, "").unwrap();
-    let dbg_stale = p_dbg.join("deps/liblocked-1111222233334444.rlib");
-    let rel_stale = p_rel.join("deps/libunlocked-5555666677778888.rlib");
-    fs::write(&dbg_stale, vec![1u8; 4096]).unwrap();
-    fs::write(&rel_stale, vec![2u8; 4096]).unwrap();
-    set_mtime_recursive(&partial_target, d10);
-
-    // Hold real exclusive flock on `debug/.cargo-lock`.
-    let lock_file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&dbg_lock_path)
-        .unwrap();
-    // SAFETY: `lock_file` owns a live open fd.
-    assert_eq!(
-        unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
-    );
-
-    // 2. Target with ALL profiles locked via `P/.cargo-build-lock` -> `keep` (`cargo build active`).
-    let all_locked_target = dev.join("all_locked").join("target");
-    let al_dbg = all_locked_target.join("debug");
-    fs::create_dir_all(al_dbg.join(".fingerprint")).unwrap();
-    fs::create_dir_all(al_dbg.join("deps")).unwrap();
-    let build_lock_path = al_dbg.join(".cargo-build-lock");
-    fs::write(&build_lock_path, "").unwrap();
-    let al_stale = al_dbg.join("deps/libbusy-aaaa111122223333.rlib");
-    fs::write(&al_stale, vec![3u8; 4096]).unwrap();
-    set_mtime_recursive(&all_locked_target, d10);
-
-    let build_lock_file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&build_lock_path)
-        .unwrap();
-    // SAFETY: `build_lock_file` owns a live open fd.
-    assert_eq!(
-        unsafe { libc::flock(build_lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
-    );
-
-    // 3. Target with `.sweep-no-gc` -> skipped with `keep` (`.sweep-no-gc`).
-    let no_gc_target = dev.join("opted_out").join("target");
-    let ng_dbg = no_gc_target.join("debug");
-    fs::create_dir_all(ng_dbg.join(".fingerprint")).unwrap();
-    fs::create_dir_all(ng_dbg.join("deps")).unwrap();
-    fs::write(no_gc_target.join(".sweep-no-gc"), "").unwrap();
-    let ng_stale = ng_dbg.join("deps/libnogc-bbbb111122223333.rlib");
-    fs::write(&ng_stale, vec![4u8; 4096]).unwrap();
-    set_mtime_recursive(&no_gc_target, d10);
-
-    // 4. Symlink safety:
-    //    (a) `<dev>/symt/target` is a symlink to external Cargo target -> MUST be skipped.
-    //    (b) Symlinks inside `deps/`, `build/`, `incremental/` pointing to external victim -> NEVER deleted.
-    //    (c) Symlinked `.cargo-lock` -> fail-closed (profile skipped as `cargo build active`).
+    // (a) `<dev>/symt/target` symlinked to external Cargo target -> skipped.
     let ext_target = external.join("real-target");
     let ext_dbg = ext_target.join("debug");
-    fs::create_dir_all(ext_dbg.join(".fingerprint")).unwrap();
-    fs::create_dir_all(ext_dbg.join("deps")).unwrap();
+    init_classic_profile(&ext_dbg, true);
     let ext_stale = ext_dbg.join("deps/libext-cccc111122223333.rlib");
-    fs::write(&ext_stale, vec![5u8; 4096]).unwrap();
+    fs::write(&ext_stale, vec![1u8; 4096]).unwrap();
     set_mtime_recursive(&ext_target, d10);
     fs::create_dir_all(dev.join("symt")).unwrap();
     symlink(&ext_target, dev.join("symt").join("target")).unwrap();
 
+    // (b) Symlinks inside `deps/`, `build/`, `incremental/` pointing to external victim.
     let victim_file = external.join("victim.txt");
     let victim_dir = external.join("victim_dir");
     fs::write(&victim_file, "precious").unwrap();
@@ -1177,191 +1431,52 @@ fn target_gc_respects_flock_contention_no_gc_marker_symlinks_dedup_and_phase2_sk
     let sym_entries_target = dev.join("sym_entries").join("target");
     let se_dbg = sym_entries_target.join("debug");
     let se_rel = sym_entries_target.join("release");
-    for p in [&se_dbg, &se_rel] {
-        fs::create_dir_all(p.join(".fingerprint")).unwrap();
-        fs::create_dir_all(p.join("deps")).unwrap();
-        fs::create_dir_all(p.join("build")).unwrap();
-        fs::create_dir_all(p.join("incremental")).unwrap();
-    }
+    init_classic_profile(&se_dbg, true);
+    init_classic_profile(&se_rel, false);
     symlink(&victim_file, se_dbg.join("deps/libv-dddd111122223333.rlib")).unwrap();
     symlink(&victim_dir, se_dbg.join("build/vpkg-dddd111122223333")).unwrap();
     symlink(&victim_dir, se_dbg.join("incremental/vcrate-12345")).unwrap();
-    // Symlinked lock file in `release` -> fail-closed skip!
+
+    // (c) Symlinked `.cargo-lock` in `release` -> fail-closed skip.
     symlink(&victim_file, se_rel.join(".cargo-lock")).unwrap();
     let se_rel_stale = se_rel.join("deps/librel-eeee111122223333.rlib");
-    fs::write(&se_rel_stale, vec![6u8; 4096]).unwrap();
+    fs::write(&se_rel_stale, vec![2u8; 4096]).unwrap();
     set_mtime_recursive(&se_rel_stale, d10);
 
-    // 5. Deduplication: two symlinks under `<dev>` pointing to the same repo -> scanned ONCE.
-    let real_shared = external.join("shared-repo");
-    let shared_target = real_shared.join("target");
-    let shared_dbg = shared_target.join("debug");
-    fs::create_dir_all(shared_dbg.join(".fingerprint")).unwrap();
-    fs::create_dir_all(shared_dbg.join("deps")).unwrap();
-    let shared_stale = shared_dbg.join("deps/libshared-ffff111122223333.rlib");
-    fs::write(&shared_stale, vec![7u8; 4096]).unwrap();
-    set_mtime_recursive(&shared_target, d10);
-    symlink(&real_shared, dev.join("alias_a")).unwrap();
-    symlink(&real_shared, dev.join("alias_b")).unwrap();
+    // (d) Symlinked `.fingerprint` alongside `build/` + `.cargo-lock` + stale `incremental/`
+    //     MUST NOT be misclassified as a new build-dir layout profile.
+    let sym_fp_target = dev.join("sym_fp").join("target");
+    let sf_dbg = sym_fp_target.join("debug");
+    fs::create_dir_all(sf_dbg.join("build")).unwrap();
+    fs::create_dir_all(sf_dbg.join("incremental")).unwrap();
+    fs::write(sf_dbg.join(".cargo-lock"), "").unwrap();
+    symlink(&victim_dir, sf_dbg.join(".fingerprint")).unwrap();
+    let sf_stale_inc = write_inc(&sf_dbg, "trap-12345", 4096, d10);
 
-    // 6. Phase 2 orphan Cargo target in `<vt>/ghost-target`: removed by Phase 2, MUST NOT
-    //    also appear in Phase 4 (`target-gc`) in dry-run!
-    let ghost_vt = vt.join("ghost-target");
-    let ghost_dbg = ghost_vt.join("debug");
-    fs::create_dir_all(ghost_dbg.join(".fingerprint")).unwrap();
-    fs::create_dir_all(ghost_dbg.join("deps")).unwrap();
-    fs::write(
-        ghost_vt.join("CACHEDIR.TAG"),
-        "Signature: 8a477f597d28d172789f06886806bc55\n",
-    )
-    .unwrap();
-    fs::write(
-        ghost_dbg.join("deps/libghost-1234123412341234.rlib"),
-        vec![8u8; 4096],
-    )
-    .unwrap();
-    set_mtime_recursive(&ghost_vt, d10);
-
-    // 7. Active cwd inside `cwd_target` skips it cleanly.
-    let cwd_target = dev.join("cwd_busy").join("target");
-    let cwd_dbg = cwd_target.join("debug");
-    fs::create_dir_all(cwd_dbg.join(".fingerprint")).unwrap();
-    fs::create_dir_all(cwd_dbg.join("deps")).unwrap();
-    let cwd_stale = cwd_dbg.join("deps/libcwd-5678567856785678.rlib");
-    fs::write(&cwd_stale, vec![9u8; 4096]).unwrap();
-    set_mtime_recursive(&cwd_target, d10);
-
-    let active_cwds = vec![cwd_target.clone()];
-
-    // Dry-run first: must NOT create `.cargo-lock` in unlocked `p_rel`!
-    let dry = sweep(
-        &SweepConfig {
-            dev_dir: dev.clone(),
-            vt_dir: vt.clone(),
-            idle_days: 2,
-            target_gc: true,
-            target_age_days: 7,
-            apply: false,
-            now,
-        },
-        &active_cwds,
-    );
-    assert!(
-        !p_rel.join(".cargo-lock").exists(),
-        "dry-run must never create .cargo-lock"
-    );
-    assert!(
-        !p_rel.join(".cargo-build-lock").exists(),
-        "dry-run must never create .cargo-build-lock"
-    );
-
-    // Check `partial_target` dry-run summary: 1 unit pruned in release, 1 profile skipped for lock.
-    let partial_dry = dry
-        .items
-        .iter()
-        .find(|i| i.section == "target-gc" && i.path == partial_target.to_str().unwrap())
-        .expect("partial target item");
-    assert_eq!(partial_dry.action, "would-gc");
-    assert_eq!(
-        partial_dry.reason,
-        "0 stale incremental, 1 superseded/orphan units, 1 profile(s) skipped: cargo build active"
-    );
-
-    // Check `all_locked_target` -> keep (`cargo build active`).
-    assert!(dry.items.iter().any(|i| {
-        i.section == "target-gc"
-            && i.action == "keep"
-            && i.path == all_locked_target.to_str().unwrap()
-            && i.reason == "cargo build active"
-    }));
-
-    // Check `no_gc_target` -> keep (`.sweep-no-gc`).
-    assert!(dry.items.iter().any(|i| {
-        i.section == "target-gc"
-            && i.action == "keep"
-            && i.path == no_gc_target.to_str().unwrap()
-            && i.reason == ".sweep-no-gc"
-    }));
-
-    // Check `sym_entries_target` -> keep (`cargo build active`) due to symlinked `.cargo-lock`,
-    // and zero symlinked artifacts planned for deletion!
-    assert!(dry.items.iter().any(|i| {
-        i.section == "target-gc"
-            && i.action == "keep"
-            && i.path == sym_entries_target.to_str().unwrap()
-            && i.reason == "cargo build active"
-    }));
-
-    // Check deduplication of `alias_a` / `alias_b`: only ONE target-gc item for shared target!
-    let shared_items: Vec<_> = dry
-        .items
-        .iter()
-        .filter(|i| {
-            i.section == "target-gc" && (i.path.contains("alias_a") || i.path.contains("alias_b"))
-        })
-        .collect();
-    assert_eq!(
-        shared_items.len(),
-        1,
-        "canonical dedup must scan shared target only once: {shared_items:?}"
-    );
-
-    // Check `ghost-target`: appears in `build-dirs` ONLY, NOT in `target-gc`!
-    assert!(dry.items.iter().any(|i| {
-        i.section == "build-dirs" && i.action == "would-rm" && i.path == ghost_vt.to_str().unwrap()
-    }));
-    assert!(
-        !dry.items
-            .iter()
-            .any(|i| i.section == "target-gc" && i.path == ghost_vt.to_str().unwrap()),
-        "phase-2 removed target must not be double-counted in target-gc"
-    );
-
-    // Check `cwd_target` skipped as `process inside`.
-    assert!(dry.items.iter().any(|i| {
-        i.section == "target-gc"
-            && i.action == "keep"
-            && i.path == cwd_target.to_str().unwrap()
-            && i.reason == "process inside"
-    }));
-
-    // Apply: unlocks nothing we held; prunes only unlocked eligible artifacts.
-    let applied = sweep(
-        &SweepConfig {
-            dev_dir: dev,
-            vt_dir: vt,
-            idle_days: 2,
-            target_gc: true,
-            target_age_days: 7,
-            apply: true,
-            now,
-        },
-        &active_cwds,
-    );
+    let applied = sweep(&default_cfg(&dev, &vt, true, now), &[]);
     assert!(applied.items.iter().all(|i| i.action != "error"));
-
-    // Pruned:
-    assert!(!rel_stale.exists());
-    assert!(!shared_stale.exists());
-    assert!(!ghost_vt.exists());
-
-    // Untouched:
     assert!(
-        dbg_stale.exists(),
-        "flocked debug profile must stay untouched"
+        applied.items.iter().any(|i| {
+            i.section == "target-gc"
+                && i.action == "keep"
+                && i.path == sym_entries_target.to_str().unwrap()
+                && i.reason == "cargo build active"
+        }),
+        "symlinked .cargo-lock must fail closed: {:?}",
+        applied.items
     );
-    assert!(
-        al_stale.exists(),
-        "flocked build-lock profile must stay untouched"
-    );
-    assert!(ng_stale.exists(), ".sweep-no-gc target must stay untouched");
+
     assert!(
         ext_stale.exists(),
         "symlinked target dir must stay untouched"
     );
     assert!(
         se_rel_stale.exists(),
-        "symlinked .cargo-lock must fail closed"
+        "symlinked lock profile must stay untouched"
+    );
+    assert!(
+        sf_stale_inc.exists(),
+        "symlinked .fingerprint must fail closed"
     );
     assert!(
         victim_file.exists(),
@@ -1375,27 +1490,84 @@ fn target_gc_respects_flock_contention_no_gc_marker_symlinks_dedup_and_phase2_sk
         fs::symlink_metadata(se_dbg.join("deps/libv-dddd111122223333.rlib")).is_ok(),
         "symlink in deps/ must not be deleted"
     );
-    assert!(
-        cwd_stale.exists(),
-        "target with active cwd must stay untouched"
-    );
-
-    drop(lock_file);
-    drop(build_lock_file);
 }
 
 #[test]
-fn target_gc_handles_root_cargo_lock_phase1_worktree_skip_disabled_and_delete_errors() {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::PermissionsExt;
+fn sweep_no_gc_and_sweep_keep_markers() {
+    let (_tmp, root) = scratch();
+    let dev = root.join("dev");
+    let vt = root.join("vt");
+    fs::create_dir_all(&dev).unwrap();
+    fs::create_dir_all(&vt).unwrap();
+
+    let now = SystemTime::now();
+    let d10 = now - Duration::from_secs(10 * 86_400);
+
+    // 1. `.sweep-no-gc` opts out of Phase 4 completely.
+    let no_gc_target = dev.join("opted_out").join("target");
+    let ng_dbg = no_gc_target.join("debug");
+    init_classic_profile(&ng_dbg, true);
+    fs::write(no_gc_target.join(".sweep-no-gc"), "").unwrap();
+    let ng_stale = ng_dbg.join("deps/libnogc-bbbb111122223333.rlib");
+    fs::write(&ng_stale, vec![1u8; 4096]).unwrap();
+    set_mtime_recursive(&no_gc_target, d10);
+
+    // 2. `.sweep-keep` protects `<vt>/pinned-target` from Phase 2 whole-dir removal,
+    //    while Phase 4 still prunes stale incremental inside it.
+    let pinned_vt = vt.join("pinned-target");
+    let pinned_dbg = pinned_vt.join("debug");
+    init_classic_profile(&pinned_dbg, true);
+    fs::write(pinned_vt.join(".sweep-keep"), "standing\n").unwrap();
+    let pinned_stale_inc = write_inc(&pinned_dbg, "pinned-old999", 8192, d10);
+    set_mtime_recursive(&pinned_vt, d10);
+
+    let dry = sweep(&default_cfg(&dev, &vt, false, now), &[]);
+    assert!(dry.items.iter().any(|i| {
+        i.section == "target-gc"
+            && i.action == "keep"
+            && i.path == no_gc_target.to_str().unwrap()
+            && i.reason == ".sweep-no-gc"
+    }));
+    assert!(dry.items.iter().any(|i| {
+        i.section == "build-dirs"
+            && i.action == "keep"
+            && i.path == pinned_vt.to_str().unwrap()
+            && i.reason == ".sweep-keep"
+    }));
+    let pinned_dry = dry
+        .items
+        .iter()
+        .find(|i| i.section == "target-gc" && i.path == pinned_vt.to_str().unwrap())
+        .expect("pinned target-gc item");
+    assert_eq!(pinned_dry.action, "would-gc");
+    assert_eq!(pinned_dry.reason, "1 stale incremental");
+
+    let applied = sweep(&default_cfg(&dev, &vt, true, now), &[]);
+    assert!(applied.items.iter().all(|i| i.action != "error"));
+    assert!(ng_stale.exists(), ".sweep-no-gc target must stay untouched");
+    assert!(
+        pinned_vt.exists(),
+        ".sweep-keep target dir itself must stay"
+    );
+    assert!(
+        !pinned_stale_inc.exists(),
+        "stale incremental inside .sweep-keep target should be pruned"
+    );
+}
+
+#[test]
+fn dedup_and_phase_interaction_skip_removed_targets() {
+    use std::os::unix::fs::symlink;
 
     let (_tmp, root) = scratch();
     let dev = root.join("dev");
     let vt = root.join("vt");
+    let external = root.join("external");
     let origin = root.join("origin.git");
     let repo = dev.join("wtgc");
     fs::create_dir_all(&dev).unwrap();
     fs::create_dir_all(&vt).unwrap();
+    fs::create_dir_all(&external).unwrap();
 
     git(
         &root,
@@ -1422,8 +1594,18 @@ fn target_gc_handles_root_cargo_lock_phase1_worktree_skip_disabled_and_delete_er
     let now = SystemTime::now();
     let d10 = now - Duration::from_secs(10 * 86_400);
 
-    // 1. Clean merged worktree containing a real Cargo target with stale files:
-    //    Phase 1 removes the worktree; dry-run MUST NOT double-count its `target/` in Phase 4!
+    // 1. Canonical dedup: two symlinks under `<dev>` pointing to one real repo -> scanned ONCE.
+    let real_shared = external.join("shared-repo");
+    let shared_target = real_shared.join("target");
+    let shared_dbg = shared_target.join("debug");
+    init_classic_profile(&shared_dbg, true);
+    let shared_stale = shared_dbg.join("deps/libshared-ffff111122223333.rlib");
+    fs::write(&shared_stale, vec![1u8; 4096]).unwrap();
+    set_mtime_recursive(&shared_target, d10);
+    symlink(&real_shared, dev.join("alias_a")).unwrap();
+    symlink(&real_shared, dev.join("alias_b")).unwrap();
+
+    // 2. Phase 1 merged worktree with a Cargo target -> NOT double-counted in Phase 4.
     let wt = dev.join("wtgc-wt-merged");
     git(
         &repo,
@@ -1438,122 +1620,154 @@ fn target_gc_handles_root_cargo_lock_phase1_worktree_skip_disabled_and_delete_er
         ],
     );
     let wt_dbg = wt.join("target/debug");
-    fs::create_dir_all(wt_dbg.join(".fingerprint")).unwrap();
-    fs::create_dir_all(wt_dbg.join("deps")).unwrap();
+    init_classic_profile(&wt_dbg, true);
     fs::write(
         wt_dbg.join("deps/libwt-1111222233334444.rlib"),
-        vec![1u8; 8192],
+        vec![2u8; 8192],
     )
     .unwrap();
     set_mtime_recursive(&wt, d10);
 
-    // 2. Target locked at root `T/.cargo-lock` -> skipped (`cargo build active`).
-    let root_locked = dev.join("root_locked").join("target");
-    let rl_dbg = root_locked.join("debug");
-    fs::create_dir_all(rl_dbg.join(".fingerprint")).unwrap();
-    fs::create_dir_all(rl_dbg.join("deps")).unwrap();
-    let root_lock_path = root_locked.join(".cargo-lock");
-    fs::write(&root_lock_path, "").unwrap();
-    let rl_stale = rl_dbg.join("deps/librootlock-aaaa111122223333.rlib");
-    fs::write(&rl_stale, vec![2u8; 4096]).unwrap();
-    set_mtime_recursive(&root_locked, d10);
+    // 3. Phase 2 orphan target in `<vt>/ghost-target` -> NOT double-counted in Phase 4.
+    let ghost_vt = vt.join("ghost-target");
+    let ghost_dbg = ghost_vt.join("debug");
+    init_classic_profile(&ghost_dbg, true);
+    fs::write(
+        ghost_vt.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .unwrap();
+    fs::write(
+        ghost_dbg.join("deps/libghost-1234123412341234.rlib"),
+        vec![3u8; 4096],
+    )
+    .unwrap();
+    set_mtime_recursive(&ghost_vt, d10);
 
-    let root_lock_file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&root_lock_path)
-        .unwrap();
-    // SAFETY: `root_lock_file` owns a live open fd.
+    let dry = sweep(&default_cfg(&dev, &vt, false, now), &[]);
+
+    let shared_items: Vec<_> = dry
+        .items
+        .iter()
+        .filter(|i| {
+            i.section == "target-gc" && (i.path.contains("alias_a") || i.path.contains("alias_b"))
+        })
+        .collect();
     assert_eq!(
-        unsafe { libc::flock(root_lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-        0
+        shared_items.len(),
+        1,
+        "shared target must scan once: {shared_items:?}"
     );
 
-    // 3. Dry-run verifies Phase 1 worktree target is NOT in `target-gc`, and root lock skips.
-    let dry = sweep(
-        &SweepConfig {
-            dev_dir: dev.clone(),
-            vt_dir: vt.clone(),
-            idle_days: 2,
-            target_gc: true,
-            target_age_days: 7,
-            apply: false,
-            now,
-        },
-        &[],
-    );
-    assert!(dry.items.iter().any(|i| i.section == "worktrees"
-        && i.action == "would-rm"
-        && i.path == wt.to_str().unwrap()));
+    assert!(dry.items.iter().any(|i| {
+        i.section == "worktrees" && i.action == "would-rm" && i.path == wt.to_str().unwrap()
+    }));
     assert!(
         !dry.items
             .iter()
             .any(|i| i.section == "target-gc" && i.path.starts_with(wt.to_str().unwrap())),
-        "worktree removed in phase 1 must not be double-counted in phase 4: {:?}",
-        dry.items
+        "phase-1 worktree target must not be double-counted"
     );
-    assert!(dry.items.iter().any(|i| {
-        i.section == "target-gc"
-            && i.action == "keep"
-            && i.path == root_locked.to_str().unwrap()
-            && i.reason == "cargo build active"
-    }));
 
-    // 4. `target_gc: false` skips phase 4 completely.
-    let disabled = sweep(
-        &SweepConfig {
-            dev_dir: dev.clone(),
-            vt_dir: vt.clone(),
-            idle_days: 2,
-            target_gc: false,
-            target_age_days: 7,
-            apply: false,
-            now,
-        },
-        &[],
+    assert!(dry.items.iter().any(|i| {
+        i.section == "build-dirs" && i.action == "would-rm" && i.path == ghost_vt.to_str().unwrap()
+    }));
+    assert!(
+        !dry.items
+            .iter()
+            .any(|i| i.section == "target-gc" && i.path == ghost_vt.to_str().unwrap()),
+        "phase-2 orphan target must not be double-counted"
     );
+
+    // `target_gc: false` skips Phase 4 completely.
+    let mut disabled_cfg = default_cfg(&dev, &vt, false, now);
+    disabled_cfg.target_gc = false;
+    let disabled = sweep(&disabled_cfg, &[]);
     assert!(disabled.items.iter().all(|i| i.section != "target-gc"));
     assert!(format_report(&disabled).contains("== cargo target gc (disabled)"));
+}
 
-    // 5. Failed deletion under `--apply` records `action: "error"` and adds 0 bytes to `freed_kb`.
-    drop(root_lock_file);
-    let err_dev = root.join("err_dev");
-    let err_vt = root.join("err_vt");
-    let err_target = err_dev.join("ro_app").join("target");
-    let err_dbg = err_target.join("debug");
-    let err_deps = err_dbg.join("deps");
-    fs::create_dir_all(err_dbg.join(".fingerprint")).unwrap();
-    fs::create_dir_all(&err_deps).unwrap();
-    fs::create_dir_all(&err_vt).unwrap();
+#[test]
+fn active_cwd_blocks_target_not_parent_repo() {
+    let (_tmp, root) = scratch();
+    let dev = root.join("dev");
+    let vt = root.join("vt");
+    fs::create_dir_all(&dev).unwrap();
+    fs::create_dir_all(&vt).unwrap();
+
+    let now = SystemTime::now();
+    let d10 = now - Duration::from_secs(10 * 86_400);
+
+    let ok_repo = dev.join("app");
+    let ok_target = ok_repo.join("target");
+    let ok_dbg = ok_target.join("debug");
+    init_classic_profile(&ok_dbg, true);
+    let ok_stale = ok_dbg.join("deps/libok-1111222233334444.rlib");
+    fs::write(&ok_stale, vec![1u8; 4096]).unwrap();
+    set_mtime_recursive(&ok_target, d10);
+
+    let busy_target = dev.join("busy").join("target");
+    let busy_dbg = busy_target.join("debug");
+    init_classic_profile(&busy_dbg, true);
+    let busy_stale = busy_dbg.join("deps/libbusy-5678567856785678.rlib");
+    fs::write(&busy_stale, vec![2u8; 4096]).unwrap();
+    set_mtime_recursive(&busy_target, d10);
+
+    let active_cwds = vec![ok_repo.clone(), busy_target.clone()];
+
+    let applied = sweep(&default_cfg(&dev, &vt, true, now), &active_cwds);
+    assert!(applied.items.iter().all(|i| i.action != "error"));
+    assert!(
+        !ok_stale.exists(),
+        "cwd in parent repo must not block target-gc"
+    );
+    assert!(
+        busy_stale.exists(),
+        "cwd inside target must block target-gc"
+    );
+    assert!(applied.items.iter().any(|i| {
+        i.section == "target-gc"
+            && i.action == "keep"
+            && i.path == busy_target.to_str().unwrap()
+            && i.reason == "process inside"
+    }));
+}
+
+#[test]
+fn failed_target_gc_delete_reports_error_and_zero_freed_kb() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, root) = scratch();
+    let dev = root.join("dev");
+    let vt = root.join("vt");
+    fs::create_dir_all(&dev).unwrap();
+    fs::create_dir_all(&vt).unwrap();
+
+    let now = SystemTime::now();
+    let d10 = now - Duration::from_secs(10 * 86_400);
+
+    let target = dev.join("ro_app").join("target");
+    let dbg = target.join("debug");
+    let deps = dbg.join("deps");
+    init_classic_profile(&dbg, true);
     fs::write(
-        err_deps.join("libstuck-deadbeefcafebabe.rlib"),
+        deps.join("libstuck-deadbeefcafebabe.rlib"),
         vec![9u8; 65_536],
     )
     .unwrap();
-    set_mtime_recursive(&err_target, d10);
+    set_mtime_recursive(&target, d10);
 
     // SAFETY: `geteuid` has no preconditions.
     let is_root = unsafe { libc::geteuid() } == 0;
     if !is_root {
-        fs::set_permissions(&err_deps, fs::Permissions::from_mode(0o555)).unwrap();
-        let rep = sweep(
-            &SweepConfig {
-                dev_dir: err_dev.clone(),
-                vt_dir: err_vt.clone(),
-                idle_days: 2,
-                target_gc: true,
-                target_age_days: 7,
-                apply: true,
-                now,
-            },
-            &[],
-        );
-        fs::set_permissions(&err_deps, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&deps, fs::Permissions::from_mode(0o555)).unwrap();
+        let rep = sweep(&default_cfg(&dev, &vt, true, now), &[]);
+        fs::set_permissions(&deps, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(
             rep.items.iter().any(|i| {
                 i.section == "target-gc"
                     && i.action == "error"
-                    && i.path == err_target.to_str().unwrap()
+                    && i.path == target.to_str().unwrap()
             }),
             "expected error item for failed target-gc delete: {:?}",
             rep.items
@@ -1563,4 +1777,253 @@ fn target_gc_handles_root_cargo_lock_phase1_worktree_skip_disabled_and_delete_er
             "failed target-gc removal must not add bytes to freed_kb"
         );
     }
+}
+
+fn run_cargo_offline(ws_dir: &Path, args: &[&str]) -> String {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let out = Command::new(cargo)
+        .current_dir(ws_dir)
+        .args(args)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("RUSTFLAGS")
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .env("CARGO_INCREMENTAL", "1")
+        .output()
+        .expect("spawn cargo");
+    assert!(
+        out.status.success(),
+        "cargo {args:?} failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("cargo stdout utf-8")
+}
+
+fn assert_all_artifacts_fresh(cmd_label: &str, json_stdout: &str) {
+    let mut artifact_count = 0usize;
+    let mut recompiled: Vec<String> = Vec::new();
+    for line in json_stdout.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v["reason"] == "compiler-artifact" {
+            artifact_count += 1;
+            if v["fresh"] != serde_json::Value::Bool(true) {
+                let pkg = v["package_id"].as_str().unwrap_or("?");
+                let target = v["target"]["name"].as_str().unwrap_or("?");
+                recompiled.push(format!("{pkg} ({target})"));
+            }
+        }
+    }
+    assert!(
+        artifact_count > 0,
+        "{cmd_label}: expected at least one compiler-artifact message"
+    );
+    assert!(
+        recompiled.is_empty(),
+        "{cmd_label}: expected 0 crates recompiled, but recompiled: {recompiled:?}"
+    );
+}
+
+#[test]
+fn real_cargo_multi_crate_sweep_converges_with_zero_rebuilds() {
+    let (_tmp, root) = scratch();
+    let dev = root.join("dev");
+    let vt = root.join("vt");
+    let ws = dev.join("ws");
+    fs::create_dir_all(&vt).unwrap();
+
+    // Offline path-only multi-crate Cargo workspace exercising feature unification
+    // (`common` with and without `extra`), a build script (`mid/build.rs`), lib + bin + test + check.
+    for dir in [
+        ws.join("common/src"),
+        ws.join("mid/src"),
+        ws.join("app_a/src"),
+        ws.join("app_b/src"),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+
+    fs::write(
+        ws.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"common\", \"mid\", \"app_a\", \"app_b\"]\nresolver = \"2\"\n",
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("common/Cargo.toml"),
+        "[package]\nname = \"common\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[features]\nextra = []\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("common/src/lib.rs"),
+        "pub fn base() -> usize { 1 }\n#[cfg(feature = \"extra\")]\npub fn extra_val() -> usize { 42 }\n",
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("mid/Cargo.toml"),
+        "[package]\nname = \"mid\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncommon = { path = \"../common\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("mid/build.rs"),
+        "fn main() { println!(\"cargo:rerun-if-changed=build.rs\"); }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("mid/src/lib.rs"),
+        "pub fn combined() -> usize { common::base() + 10 }\n",
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("app_a/Cargo.toml"),
+        "[package]\nname = \"app_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncommon = { path = \"../common\" }\nmid = { path = \"../mid\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("app_a/src/lib.rs"),
+        "pub fn compute() -> usize { mid::combined() + common::base() }\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn works() { assert_eq!(super::compute(), 12); }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("app_a/src/main.rs"),
+        "fn main() { println!(\"{}\", app_a::compute()); }\n",
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("app_b/Cargo.toml"),
+        "[package]\nname = \"app_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ncommon = { path = \"../common\", features = [\"extra\"] }\nmid = { path = \"../mid\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("app_b/src/main.rs"),
+        "fn main() { println!(\"{}\", mid::combined() + common::extra_val()); }\n",
+    )
+    .unwrap();
+
+    // Build in both single-crate (without `extra`) and full-workspace (unified `extra`) modes,
+    // plus test harness and check, populating multiple live hashes for `mid` and `app_a`.
+    run_cargo_offline(&ws, &["build", "--offline", "-p", "app_a"]);
+    run_cargo_offline(&ws, &["build", "--offline", "--workspace"]);
+    run_cargo_offline(&ws, &["test", "--offline", "--no-run", "--workspace"]);
+    run_cargo_offline(&ws, &["check", "--offline", "--workspace"]);
+
+    let target = ws.join("target");
+    let debug = target.join("debug");
+    let is_classic = debug.join(".fingerprint").is_dir();
+
+    let fp_before = list_sorted_entries(&debug.join(".fingerprint"));
+    let deps_before = list_sorted_entries(&debug.join("deps"));
+    let build_before = list_sorted_entries(&debug.join("build"));
+    let inc_before = list_sorted_entries(&debug.join("incremental"));
+    assert!(
+        !inc_before.is_empty(),
+        "expected real Cargo build to populate incremental/ caches"
+    );
+
+    let sweep_now = SystemTime::now() + Duration::from_secs(10);
+    let zero_age_cfg = SweepConfig {
+        dev_dir: dev.clone(),
+        vt_dir: vt.clone(),
+        idle_days: 0,
+        target_gc: true,
+        target_age_days: 0,
+        apply: true,
+        now: sweep_now,
+    };
+
+    // Pass 1: prunes ONLY `incremental/` dirs; 0 units pruned from `.fingerprint/`/`deps/`/`build/`.
+    let pass1 = sweep(&zero_age_cfg, &[]);
+    assert!(
+        pass1.items.iter().all(|i| i.action != "error"),
+        "pass 1 errors: {:?}",
+        pass1.items
+    );
+    let p1_gc = pass1
+        .items
+        .iter()
+        .find(|i| i.section == "target-gc" && i.path == target.to_str().unwrap())
+        .expect("pass 1 target-gc item");
+    assert_eq!(p1_gc.action, "gc");
+    assert!(
+        p1_gc.reason.contains("stale incremental"),
+        "expected stale incremental pruned: {}",
+        p1_gc.reason
+    );
+    assert!(
+        !p1_gc.reason.contains("old-rustc") && !p1_gc.reason.contains("orphan"),
+        "must prune 0 units/orphans on live workspace: {}",
+        p1_gc.reason
+    );
+    assert!(
+        list_sorted_entries(&debug.join("incremental")).is_empty(),
+        "all incremental dirs should be pruned at target_age_days=0"
+    );
+    assert_eq!(
+        list_sorted_entries(&debug.join(".fingerprint")),
+        fp_before,
+        ".fingerprint/ must be completely untouched"
+    );
+    assert_eq!(
+        list_sorted_entries(&debug.join("deps")),
+        deps_before,
+        "deps/ must be completely untouched"
+    );
+    assert_eq!(
+        list_sorted_entries(&debug.join("build")),
+        build_before,
+        "build/ must be completely untouched"
+    );
+
+    // Pass 2: converges with 0 items pruned!
+    let pass2 = sweep(&zero_age_cfg, &[]);
+    assert!(
+        pass2
+            .items
+            .iter()
+            .all(|i| !matches!(i.action, "gc" | "would-gc" | "rm" | "would-rm" | "error")),
+        "pass 2 must prune 0 items: {:?}",
+        pass2.items
+    );
+    if is_classic {
+        assert!(
+            pass2.items.iter().all(|i| i.section != "target-gc"),
+            "classic layout pass 2 must emit zero target-gc items: {:?}",
+            pass2.items
+        );
+    }
+
+    // Re-running build, test --no-run, and check reports fresh == true for EVERY artifact!
+    let build_a_json = run_cargo_offline(
+        &ws,
+        &["build", "--offline", "-p", "app_a", "--message-format=json"],
+    );
+    assert_all_artifacts_fresh("cargo build -p app_a", &build_a_json);
+
+    let build_ws_json = run_cargo_offline(
+        &ws,
+        &["build", "--offline", "--workspace", "--message-format=json"],
+    );
+    assert_all_artifacts_fresh("cargo build --workspace", &build_ws_json);
+
+    let test_ws_json = run_cargo_offline(
+        &ws,
+        &[
+            "test",
+            "--offline",
+            "--no-run",
+            "--workspace",
+            "--message-format=json",
+        ],
+    );
+    assert_all_artifacts_fresh("cargo test --no-run --workspace", &test_ws_json);
+
+    let check_ws_json = run_cargo_offline(
+        &ws,
+        &["check", "--offline", "--workspace", "--message-format=json"],
+    );
+    assert_all_artifacts_fresh("cargo check --workspace", &check_ws_json);
 }

@@ -254,11 +254,21 @@ cargo test -p <crate>
   build directories (honoring `.sweep-keep`), stale test scratch, and **Cargo
   target-GC** (`--target-age-days <N>` / `TARGET_AGE_DAYS`, default `7`; disable
   with `--no-target-gc`, opt out per target with `.sweep-no-gc`). Target-GC
-  acquires non-blocking `flock(LOCK_EX | LOCK_NB)` on existing Cargo lock files
-  (never creating them) and prunes stale `incremental/` sessions, old-`rustc`
-  or superseded `.fingerprint/` units (preserving distinct crate versions/targets
-  and `run-build-script` `path=0` units under B2), and orphaned hashed entries
-  in `deps/` and `build/`.
+  acquires non-blocking `flock(LOCK_EX | LOCK_NB)` on existing `T/.cargo-lock`,
+  `P/.cargo-lock`, `P/.cargo-build-lock`, and `P/.cargo-artifact-lock` files
+  without creating lock files, failing closed (`no cargo lock file`) when none
+  exist for a profile (dropping dry-run probes immediately before scanning and
+  holding descriptors across the `--apply` unlink pass). On classic
+  `.fingerprint/` layouts it runs **Rule A** (`incremental/` caches older than
+  `target_age_days`), **Rule B1** (old-`rustc` `.fingerprint/` units strictly
+  older than the profile's latest `rustc` and older than `target_age_days`, plus
+  correlated `deps/`, `build/`, and `examples/` entries), and **Rule C**
+  (orphaned `-<16-hex>` regular files in `deps/` and directories in `build/`
+  older than `target_age_days`). On Cargo >= 1.99 new build-dir layouts
+  (`build/` or `incremental/` + a profile Cargo lock file, without
+  `.fingerprint/`), it runs **Rule A** (`incremental/` > `target_age_days`) only
+  and explicitly reports the layout (including a `keep` line when nothing is
+  stale).
 
 - **Fleet deployment (`fleet-deploy`).** Build and install the standalone
   workspace helper tools (`push-scan`, `disk-sweep`, and `fleet-deploy`) with

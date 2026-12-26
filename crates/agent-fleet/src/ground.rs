@@ -1524,7 +1524,7 @@ prunable gitdir file points to non-existent location
                     section: "target-gc",
                     action: "would-gc",
                     path: "/var/tmp/rmuxai-target".into(),
-                    reason: "2 stale incremental, 3 superseded/orphan units".into(),
+                    reason: "2 stale incremental, 1 old-rustc unit, 3 orphan artifacts".into(),
                     size_kb: Some(2_048),
                 },
                 disk_sweep::SweepItem {

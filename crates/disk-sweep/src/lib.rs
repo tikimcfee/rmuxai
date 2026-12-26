@@ -14,8 +14,9 @@
 //!   `target_age_days` for Cargo target-GC), or if walking the tree hits an I/O error.
 //! - Guards against cross-repo checkout basename collisions (`kept_wt_names`, `kept_wt_paths`,
 //!   live `dev/<name>` or `vt/<name>`).
-//! - Cargo target-GC acquires exclusive `flock(LOCK_EX | LOCK_NB)` on existing Cargo
-//!   lock files without creating them and holds locks across the unlink pass.
+//! - Cargo target-GC probes exclusive `flock(LOCK_EX | LOCK_NB)` on existing Cargo
+//!   lock files without creating them (failing closed when none exist, dropping
+//!   probes immediately on dry-run, and holding locks across the `--apply` unlink pass).
 
 mod target_gc;
 

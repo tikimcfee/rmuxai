@@ -3,24 +3,32 @@
 //! Scans standing Cargo target directories discovered under `<dev>/<child>/target`
 //! and `<vt>/<owner>-target*` (skipping anything already removed by phases 1-2 or
 //! opted out via `.sweep-no-gc`) and reclaims:
-//! - Rule A: stale or superseded `P/incremental/<dir>` session caches
-//! - Rule B: old-`rustc` or superseded `P/.fingerprint/<pkg>-<hash16>` units and
-//!   their correlated entries in `P/deps/`, `P/build/`, and `P/examples/`
-//! - Rule C: orphaned hashed entries in `P/deps/` (regular files) and `P/build/`
-//!   (directories) whose `<hash16>` is absent from `kept_hashes` and older than
-//!   `target_age_days`
+//! - Rule A (classic + Cargo >= 1.99 new build-dir layouts): non-symlink
+//!   `P/incremental/<dir>` session caches older than `target_age_days`
+//! - Rule B1 (classic `.fingerprint/` layout only): old-`rustc`
+//!   `P/.fingerprint/<pkg>-<hash16>` units strictly older than the profile's
+//!   latest `rustc` hash and older than `target_age_days`, plus their correlated
+//!   entries in `P/deps/`, `P/build/`, and `P/examples/`
+//! - Rule C (classic `.fingerprint/` layout only): orphaned hashed entries in
+//!   `P/deps/` (regular files) and `P/build/` (directories) whose `<hash16>` is
+//!   absent from `kept_hashes` and older than `target_age_days`
 //!
 //! Safety invariants (fail-closed):
 //! - Never follows or traverses symlinks; never removes symlinks.
-//! - Never creates Cargo lock files; exclusively flocks (`LOCK_EX | LOCK_NB`) all
-//!   existing `.cargo-lock` / `.cargo-build-lock` files and holds those descriptors
-//!   across the entire `--apply` unlink pass for each profile.
+//! - Never creates Cargo lock files; acquires non-blocking exclusive
+//!   `flock(LOCK_EX | LOCK_NB)` on existing `T/.cargo-lock`, `P/.cargo-lock`,
+//!   `P/.cargo-build-lock`, and `P/.cargo-artifact-lock` files, failing closed
+//!   (`no cargo lock file`) when zero lock files exist for a profile.
+//! - On dry-run (`apply == false`, including `agent ground`), lock handles are
+//!   dropped immediately after probing so concurrent Cargo builds are not blocked
+//!   across the directory walk; on `--apply`, all acquired lock descriptors stay
+//!   held across the profile's entire planning and unlink pass.
 //! - Skips profiles whose directory or target directory holds an active process cwd
 //!   (without blocking on a shell sitting in the parent repo checkout).
-//! - Never prunes `run-build-script` (`path == 0` or missing) via Rule B2, and never
-//!   touches `deps/` or `build/` entries lacking a valid `-<16-lowercase-hex>` hash.
+//! - Never touches `deps/` or `build/` entries lacking a valid `-<16-lowercase-hex>`
+//!   hash, and never silently ignores Cargo >= 1.99 new build-dir layouts.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read};
 use std::os::fd::AsRawFd;
@@ -42,35 +50,55 @@ const MAX_FINGERPRINT_JSON_BYTES: u64 = 16 * 1024 * 1024;
 struct FingerprintJson {
     #[serde(default)]
     rustc: Option<u64>,
-    #[serde(default)]
-    path: Option<u64>,
-    #[serde(default)]
-    target: Option<u64>,
-    #[serde(default)]
-    profile: Option<u64>,
-    #[serde(default)]
-    compile_kind: Option<u64>,
-    #[serde(default)]
-    features: Option<String>,
 }
-
-type UnitKeyEntry = (
-    String,
-    Option<u64>,
-    Option<u64>,
-    Option<u64>,
-    Option<u64>,
-    Option<String>,
-);
 
 struct ParsedFingerprint {
     path: PathBuf,
-    pkg: String,
     hash: String,
     mtime: SystemTime,
     rustc: Option<u64>,
-    unit_key: Vec<UnitKeyEntry>,
-    all_nonzero_path: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProfileLayout {
+    Classic,
+    NewBuildDir,
+}
+
+#[derive(Clone, Debug)]
+struct DiscoveredProfile {
+    path: PathBuf,
+    layout: ProfileLayout,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LockError {
+    Busy,
+    NoLockFile,
+}
+
+/// RAII guard for acquired Cargo `flock(LOCK_EX | LOCK_NB)` descriptors.
+///
+/// Explicitly issues `flock(LOCK_UN)` on every descriptor before closing so the
+/// lock is released on the underlying open file description immediately — even
+/// if another thread in the same process (such as `agent ground`'s concurrent
+/// `git` spawns) forked a child that briefly inherited the `O_CLOEXEC` fd pre-`exec`.
+struct CargoLockGuard {
+    files: Vec<fs::File>,
+}
+
+impl Drop for CargoLockGuard {
+    fn drop(&mut self) {
+        for file in &self.files {
+            loop {
+                // SAFETY: `file.as_raw_fd()` is a live open descriptor owned by `file`.
+                let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+                if rc == 0 || std::io::Error::last_os_error().kind() != ErrorKind::Interrupted {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,10 +107,17 @@ enum DeleteKind {
     Dir,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PruneRule {
+    OldRustc,
+    OrphanArtifact,
+}
+
 #[derive(Clone, Debug)]
 struct PlannedDelete {
     path: PathBuf,
     kind: DeleteKind,
+    rule: PruneRule,
     unit_hash: Option<String>,
 }
 
@@ -111,11 +146,6 @@ fn split_pkg_hash16(dir_name: &str) -> Option<(&str, &str)> {
     Some((pkg, hash))
 }
 
-fn incremental_crate_prefix(dir_name: &str) -> Option<&str> {
-    let (prefix, _suffix) = dir_name.rsplit_once('-')?;
-    (!prefix.is_empty()).then_some(prefix)
-}
-
 /// Extracts Cargo's 16-lowercase-hex unit hash from an artifact filename:
 /// the last `-<16-lowercase-hex>` (preceded by a non-empty prefix) followed by
 /// end-of-string or `.` (handling `.rlib`, `.rmeta`, `.d`, `.so`, `.dylib`,
@@ -142,38 +172,6 @@ pub fn extract_unit_hash(file_name: &str) -> Option<&str> {
         }
     }
     None
-}
-
-/// Returns the maximum mtime across `root` and all same-device descendants using
-/// `symlink_metadata` (never follows symlinks). Fail-closed: returns `None` on
-/// any metadata or `read_dir` error.
-fn max_mtime_recursive(root: &Path) -> Option<SystemTime> {
-    let root_meta = fs::symlink_metadata(root).ok()?;
-    let root_dev = root_meta.dev();
-    let mut max_mt = root_meta.modified().ok()?;
-    if !root_meta.file_type().is_dir() {
-        return Some(max_mt);
-    }
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let entries = fs::read_dir(&dir).ok()?;
-        for entry in entries {
-            let entry = entry.ok()?;
-            let path = entry.path();
-            let meta = fs::symlink_metadata(&path).ok()?;
-            if meta.dev() != root_dev {
-                continue;
-            }
-            let mt = meta.modified().ok()?;
-            if mt > max_mt {
-                max_mt = mt;
-            }
-            if meta.file_type().is_dir() {
-                stack.push(path);
-            }
-        }
-    }
-    Some(max_mt)
 }
 
 /// Computes single-filesystem 512-byte disk blocks for `root` without mutating
@@ -304,19 +302,47 @@ fn discover_target_candidates(
     candidates
 }
 
+fn has_profile_cargo_lock(dir: &Path) -> bool {
+    fs::symlink_metadata(dir.join(".cargo-lock")).is_ok()
+        || fs::symlink_metadata(dir.join(".cargo-build-lock")).is_ok()
+        || fs::symlink_metadata(dir.join(".cargo-artifact-lock")).is_ok()
+}
+
+/// Classifies a non-symlink directory as either a classic Cargo profile
+/// (`P/.fingerprint` is a real directory) or a Cargo >= 1.99 new build-dir
+/// profile (`P/.fingerprint` absent, `P/build` or `P/incremental` is a real dir,
+/// and at least one profile Cargo lock file exists).
+fn detect_profile_layout(dir: &Path) -> Option<ProfileLayout> {
+    let fp_path = dir.join(".fingerprint");
+    match fs::symlink_metadata(&fp_path) {
+        Ok(meta) if meta.file_type().is_dir() => return Some(ProfileLayout::Classic),
+        Ok(_) => return None, // Symlink or non-dir `.fingerprint` fails closed.
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+
+    if (is_real_dir(&dir.join("build")) || is_real_dir(&dir.join("incremental")))
+        && has_profile_cargo_lock(dir)
+    {
+        return Some(ProfileLayout::NewBuildDir);
+    }
+
+    None
+}
+
 /// Discovers Cargo profile directories inside `target_dir` at depth 1 (`T/<profile>`)
-/// and depth 2 (`T/<triple_or_sub>/<profile>`) where `P` is a non-symlink directory
-/// containing a non-symlink `.fingerprint` directory.
-fn discover_profile_dirs(target_dir: &Path) -> Vec<PathBuf> {
+/// and depth 2 (`T/<triple_or_sub>/<profile>`), supporting both classic
+/// `.fingerprint/` profiles and Cargo >= 1.99 new build-dir layouts.
+fn discover_profile_dirs(target_dir: &Path) -> Vec<DiscoveredProfile> {
     let mut seen_canon: HashSet<PathBuf> = HashSet::new();
-    let mut profiles: Vec<PathBuf> = Vec::new();
+    let mut profiles: Vec<DiscoveredProfile> = Vec::new();
 
     for d1 in sorted_child_dirs(target_dir, false) {
-        if is_real_dir(&d1.join(".fingerprint")) {
+        if let Some(layout) = detect_profile_layout(&d1) {
             if let Ok(c) = fs::canonicalize(&d1)
                 && seen_canon.insert(c)
             {
-                profiles.push(d1);
+                profiles.push(DiscoveredProfile { path: d1, layout });
             }
             continue;
         }
@@ -328,11 +354,11 @@ fn discover_profile_dirs(target_dir: &Path) -> Vec<PathBuf> {
             continue;
         }
         for d2 in sorted_child_dirs(&d1, false) {
-            if is_real_dir(&d2.join(".fingerprint"))
+            if let Some(layout) = detect_profile_layout(&d2)
                 && let Ok(c) = fs::canonicalize(&d2)
                 && seen_canon.insert(c)
             {
-                profiles.push(d2);
+                profiles.push(DiscoveredProfile { path: d2, layout });
             }
         }
     }
@@ -368,27 +394,34 @@ fn profile_in_use(target_dir: &Path, profile_dir: &Path, active_cwds: &[PathBuf]
 }
 
 /// Acquires non-blocking exclusive `flock(LOCK_EX | LOCK_NB)` on whichever of
-/// `T/.cargo-lock`, `P/.cargo-lock`, and `P/.cargo-build-lock` exist as regular
-/// non-symlink files. Never creates lock files; skips only `ENOENT`.
-/// Fail-closed: any symlink, non-regular file, open error, or lock contention
-/// returns `Err(())` and drops any already-acquired locks.
-fn acquire_cargo_locks(target_dir: &Path, profile_dir: &Path) -> Result<Vec<fs::File>, ()> {
+/// `T/.cargo-lock`, `P/.cargo-lock`, `P/.cargo-build-lock`, and
+/// `P/.cargo-artifact-lock` exist as regular non-symlink files.
+/// Never creates lock files.
+///
+/// Fail-closed:
+/// - Any symlink, non-regular file, open error, or lock contention returns
+///   `Err(LockError::Busy)` and drops any already-acquired locks.
+/// - Zero existing lock files (`ENOENT` on all candidate paths) returns
+///   `Err(LockError::NoLockFile)` so an unlocked/unrecognized profile is never
+///   collected without a lock.
+fn acquire_cargo_locks(target_dir: &Path, profile_dir: &Path) -> Result<CargoLockGuard, LockError> {
     let lock_paths = [
         target_dir.join(".cargo-lock"),
         profile_dir.join(".cargo-lock"),
         profile_dir.join(".cargo-build-lock"),
+        profile_dir.join(".cargo-artifact-lock"),
     ];
-    let mut held: Vec<fs::File> = Vec::new();
+    let mut guard = CargoLockGuard { files: Vec::new() };
     let mut locked_inodes: HashSet<(u64, u64)> = HashSet::new();
 
     for lock_path in &lock_paths {
         let meta = match fs::symlink_metadata(lock_path) {
             Ok(m) => m,
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            Err(_) => return Err(()),
+            Err(_) => return Err(LockError::Busy),
         };
         if !meta.file_type().is_file() {
-            return Err(());
+            return Err(LockError::Busy);
         }
         let key = (meta.dev(), meta.ino());
         if locked_inodes.contains(&key) {
@@ -401,13 +434,13 @@ fn acquire_cargo_locks(target_dir: &Path, profile_dir: &Path) -> Result<Vec<fs::
         {
             Ok(f) => f,
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
-            Err(_) => return Err(()),
+            Err(_) => return Err(LockError::Busy),
         };
         let Ok(fd_meta) = file.metadata() else {
-            return Err(());
+            return Err(LockError::Busy);
         };
         if !fd_meta.file_type().is_file() {
-            return Err(());
+            return Err(LockError::Busy);
         }
         let fd_key = (fd_meta.dev(), fd_meta.ino());
         if locked_inodes.contains(&fd_key) {
@@ -423,13 +456,17 @@ fn acquire_cargo_locks(target_dir: &Path, profile_dir: &Path) -> Result<Vec<fs::
             if err.kind() == ErrorKind::Interrupted {
                 continue;
             }
-            return Err(());
+            return Err(LockError::Busy);
         }
         locked_inodes.insert(fd_key);
-        held.push(file);
+        guard.files.push(file);
     }
 
-    Ok(held)
+    if guard.files.is_empty() {
+        return Err(LockError::NoLockFile);
+    }
+
+    Ok(guard)
 }
 
 fn read_regular_file_nofollow(path: &Path) -> Option<Vec<u8>> {
@@ -451,12 +488,9 @@ fn read_regular_file_nofollow(path: &Path) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-/// Rule A: identifies prunable non-symlink child directories of `P/incremental/`.
-fn plan_rule_a_incremental(
-    profile_dir: &Path,
-    target_cutoff: SystemTime,
-    idle_cutoff: SystemTime,
-) -> Vec<PathBuf> {
+/// Rule A: identifies non-symlink child directories of `P/incremental/` older
+/// than `target_cutoff` (`!is_recently_modified(&dir, target_cutoff)`).
+fn plan_rule_a_incremental(profile_dir: &Path, target_cutoff: SystemTime) -> Vec<PathBuf> {
     let inc_root = profile_dir.join("incremental");
     if !is_real_dir(&inc_root) {
         return Vec::new();
@@ -474,15 +508,7 @@ fn plan_rule_a_incremental(
     }
     raw_paths.sort();
 
-    struct IncEntry {
-        path: PathBuf,
-        crate_prefix: Option<String>,
-        max_mtime: SystemTime,
-    }
-
-    let mut entries: Vec<IncEntry> = Vec::new();
-    let mut group_max_mtime: HashMap<String, SystemTime> = HashMap::new();
-
+    let mut prunable = Vec::new();
     for path in raw_paths {
         let Ok(meta) = fs::symlink_metadata(&path) else {
             continue;
@@ -490,43 +516,8 @@ fn plan_rule_a_incremental(
         if !meta.file_type().is_dir() {
             continue;
         }
-        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-            continue;
-        };
-        let Some(max_mtime) = max_mtime_recursive(&path) else {
-            // Fail-closed: metadata/readdir error keeps this dir and never supersedes peers.
-            continue;
-        };
-        let crate_prefix = incremental_crate_prefix(name).map(ToString::to_string);
-        if let Some(ref prefix) = crate_prefix {
-            group_max_mtime
-                .entry(prefix.clone())
-                .and_modify(|cur| {
-                    if max_mtime > *cur {
-                        *cur = max_mtime;
-                    }
-                })
-                .or_insert(max_mtime);
-        }
-        entries.push(IncEntry {
-            path,
-            crate_prefix,
-            max_mtime,
-        });
-    }
-
-    let mut prunable = Vec::new();
-    for entry in entries {
-        // Because `max_mtime` is the exact max across `entry` and all same-device
-        // descendants, `max_mtime <= cutoff` is identical to `!is_recently_modified(path, cutoff)`.
-        let stale_by_age = entry.max_mtime <= target_cutoff;
-        let superseded = entry.crate_prefix.as_deref().is_some_and(|prefix| {
-            group_max_mtime
-                .get(prefix)
-                .is_some_and(|&group_mt| group_mt > entry.max_mtime)
-        }) && entry.max_mtime <= idle_cutoff;
-        if stale_by_age || superseded {
-            prunable.push(entry.path);
+        if !is_recently_modified(&path, target_cutoff) {
+            prunable.push(path);
         }
     }
     prunable
@@ -535,12 +526,11 @@ fn plan_rule_a_incremental(
 /// Inspects one `P/.fingerprint/<pkg>-<hash16>` directory.
 /// Fail-closed: returns `None` on any metadata/readdir/read/JSON error or when no
 /// `*.json` direct child files exist.
-fn inspect_fingerprint_dir(fp_dir: &Path, pkg: String, hash: String) -> Option<ParsedFingerprint> {
+fn inspect_fingerprint_dir(fp_dir: &Path, hash: String) -> Option<ParsedFingerprint> {
     let entries = fs::read_dir(fp_dir).ok()?;
     let mut max_child_mtime: Option<SystemTime> = None;
-    let mut unit_key: Vec<UnitKeyEntry> = Vec::new();
+    let mut saw_json = false;
     let mut rustc_seen: Option<Option<u64>> = None;
-    let mut all_nonzero_path = true;
 
     for entry in entries {
         let entry = entry.ok()?;
@@ -557,46 +547,32 @@ fn inspect_fingerprint_dir(fp_dir: &Path, pkg: String, hash: String) -> Option<P
         if name_str.ends_with(".json") {
             let bytes = read_regular_file_nofollow(&child_path)?;
             let parsed: FingerprintJson = serde_json::from_slice(&bytes).ok()?;
+            saw_json = true;
             rustc_seen = match (rustc_seen, parsed.rustc) {
                 (None, r) => Some(r),
                 (Some(Some(prev)), Some(cur)) if prev == cur => Some(Some(prev)),
                 _ => Some(None),
             };
-            if !parsed.path.is_some_and(|p| p != 0) {
-                all_nonzero_path = false;
-            }
-            unit_key.push((
-                name_str.to_string(),
-                parsed.path,
-                parsed.target,
-                parsed.profile,
-                parsed.compile_kind,
-                parsed.features,
-            ));
         }
     }
 
     let mtime = max_child_mtime?;
-    if unit_key.is_empty() {
+    if !saw_json {
         return None;
     }
-    unit_key.sort();
 
     Some(ParsedFingerprint {
         path: fp_dir.to_path_buf(),
-        pkg,
         hash,
         mtime,
         rustc: rustc_seen.flatten(),
-        unit_key,
-        all_nonzero_path,
     })
 }
 
-/// Rules B + C: plans deletions for superseded/old-`rustc` `.fingerprint/` units,
-/// their correlated `deps/`/`build/`/`examples/` entries, and orphan hashed entries
+/// Rules B1 + C: plans deletions for old-`rustc` `.fingerprint/` units, their
+/// correlated `deps/`/`build/`/`examples/` entries, and orphan hashed entries
 /// in `deps/` and `build/`.
-fn plan_rules_b_and_c(profile_dir: &Path, target_cutoff: SystemTime) -> Vec<PlannedDelete> {
+fn plan_rules_b1_and_c(profile_dir: &Path, target_cutoff: SystemTime) -> Vec<PlannedDelete> {
     let fp_root = profile_dir.join(".fingerprint");
     if !is_real_dir(&fp_root) {
         return Vec::new();
@@ -608,7 +584,7 @@ fn plan_rules_b_and_c(profile_dir: &Path, target_cutoff: SystemTime) -> Vec<Plan
     for entry in rd {
         let Ok(entry) = entry else {
             // Fail-closed: an incomplete `.fingerprint/` scan must abort BOTH
-            // Rule B and Rule C so live hashes are never misclassified as orphans.
+            // Rule B1 and Rule C so live hashes are never misclassified as orphans.
             return Vec::new();
         };
         fp_paths.push(entry.path());
@@ -630,8 +606,8 @@ fn plan_rules_b_and_c(profile_dir: &Path, target_cutoff: SystemTime) -> Vec<Plan
             }
             continue;
         }
-        if let Some((pkg, hash)) = name.and_then(split_pkg_hash16) {
-            match inspect_fingerprint_dir(&path, pkg.to_string(), hash.to_string()) {
+        if let Some((_pkg, hash)) = name.and_then(split_pkg_hash16) {
+            match inspect_fingerprint_dir(&path, hash.to_string()) {
                 Some(fp) => parsed_fps.push(fp),
                 None => {
                     // Fail-closed: unparseable fingerprint dir stays kept.
@@ -659,22 +635,6 @@ fn plan_rules_b_and_c(profile_dir: &Path, target_cutoff: SystemTime) -> Vec<Plan
             rustcs.all(|r| r == first).then_some((first, max_mt))
         });
 
-    // Rule B2 group max mtime per `(pkg, unit_key)` among `all_nonzero_path` units.
-    let mut unit_max_mtime: HashMap<(&str, &[UnitKeyEntry]), SystemTime> = HashMap::new();
-    for fp in &parsed_fps {
-        if !fp.all_nonzero_path {
-            continue;
-        }
-        unit_max_mtime
-            .entry((fp.pkg.as_str(), fp.unit_key.as_slice()))
-            .and_modify(|cur| {
-                if fp.mtime > *cur {
-                    *cur = fp.mtime;
-                }
-            })
-            .or_insert(fp.mtime);
-    }
-
     let mut prunable_fps: Vec<&ParsedFingerprint> = Vec::new();
     let mut pruned_hashes: HashSet<String> = HashSet::new();
 
@@ -683,12 +643,8 @@ fn plan_rules_b_and_c(profile_dir: &Path, target_cutoff: SystemTime) -> Vec<Plan
             (Some(r), Some((lr, lr_mtime))) => r != lr && lr_mtime > fp.mtime,
             _ => false,
         };
-        let rule_b2 = fp.all_nonzero_path
-            && unit_max_mtime
-                .get(&(fp.pkg.as_str(), fp.unit_key.as_slice()))
-                .is_some_and(|&max_mt| max_mt > fp.mtime);
 
-        if (rule_b1 || rule_b2) && !is_recently_modified(&fp.path, target_cutoff) {
+        if rule_b1 && !is_recently_modified(&fp.path, target_cutoff) {
             pruned_hashes.insert(fp.hash.clone());
             prunable_fps.push(fp);
         } else {
@@ -710,12 +666,13 @@ fn plan_rules_b_and_c(profile_dir: &Path, target_cutoff: SystemTime) -> Vec<Plan
             deletes.push(PlannedDelete {
                 path: fp.path.clone(),
                 kind: DeleteKind::Dir,
+                rule: PruneRule::OldRustc,
                 unit_hash: Some(fp.hash.clone()),
             });
         }
     }
 
-    // 2. Correlated + orphan entries in `P/deps/`.
+    // 2. Correlated Rule B1 + orphan Rule C entries in `P/deps/`.
     let deps_dir = profile_dir.join("deps");
     if is_real_dir(&deps_dir)
         && let Ok(rd) = fs::read_dir(&deps_dir)
@@ -742,18 +699,20 @@ fn plan_rules_b_and_c(profile_dir: &Path, target_cutoff: SystemTime) -> Vec<Plan
             if ft.is_symlink() {
                 continue;
             }
-            let unit_hash = Some(hash.to_string());
             if in_pruned {
+                let unit_hash = Some(hash.to_string());
                 if ft.is_file() {
                     deletes.push(PlannedDelete {
                         path,
                         kind: DeleteKind::File,
+                        rule: PruneRule::OldRustc,
                         unit_hash,
                     });
                 } else if ft.is_dir() {
                     deletes.push(PlannedDelete {
                         path,
                         kind: DeleteKind::Dir,
+                        rule: PruneRule::OldRustc,
                         unit_hash,
                     });
                 }
@@ -763,14 +722,15 @@ fn plan_rules_b_and_c(profile_dir: &Path, target_cutoff: SystemTime) -> Vec<Plan
                     deletes.push(PlannedDelete {
                         path,
                         kind: DeleteKind::File,
-                        unit_hash,
+                        rule: PruneRule::OrphanArtifact,
+                        unit_hash: None,
                     });
                 }
             }
         }
     }
 
-    // 3. Correlated + orphan entries in `P/build/`.
+    // 3. Correlated Rule B1 + orphan Rule C entries in `P/build/`.
     let build_dir = profile_dir.join("build");
     if is_real_dir(&build_dir)
         && let Ok(rd) = fs::read_dir(&build_dir)
@@ -796,18 +756,20 @@ fn plan_rules_b_and_c(profile_dir: &Path, target_cutoff: SystemTime) -> Vec<Plan
             if ft.is_symlink() {
                 continue;
             }
-            let unit_hash = Some(hash.to_string());
             if in_pruned {
+                let unit_hash = Some(hash.to_string());
                 if ft.is_dir() {
                     deletes.push(PlannedDelete {
                         path,
                         kind: DeleteKind::Dir,
+                        rule: PruneRule::OldRustc,
                         unit_hash,
                     });
                 } else if ft.is_file() {
                     deletes.push(PlannedDelete {
                         path,
                         kind: DeleteKind::File,
+                        rule: PruneRule::OldRustc,
                         unit_hash,
                     });
                 }
@@ -816,13 +778,14 @@ fn plan_rules_b_and_c(profile_dir: &Path, target_cutoff: SystemTime) -> Vec<Plan
                 deletes.push(PlannedDelete {
                     path,
                     kind: DeleteKind::Dir,
-                    unit_hash,
+                    rule: PruneRule::OrphanArtifact,
+                    unit_hash: None,
                 });
             }
         }
     }
 
-    // 4. Correlated Rule B entries in `P/examples/` (never Rule C).
+    // 4. Correlated Rule B1 entries in `P/examples/` (never Rule C).
     if !final_pruned_hashes.is_empty() {
         let examples_dir = profile_dir.join("examples");
         if is_real_dir(&examples_dir)
@@ -852,12 +815,14 @@ fn plan_rules_b_and_c(profile_dir: &Path, target_cutoff: SystemTime) -> Vec<Plan
                     deletes.push(PlannedDelete {
                         path,
                         kind: DeleteKind::File,
+                        rule: PruneRule::OldRustc,
                         unit_hash,
                     });
                 } else if ft.is_dir() {
                     deletes.push(PlannedDelete {
                         path,
                         kind: DeleteKind::Dir,
+                        rule: PruneRule::OldRustc,
                         unit_hash,
                     });
                 }
@@ -868,13 +833,12 @@ fn plan_rules_b_and_c(profile_dir: &Path, target_cutoff: SystemTime) -> Vec<Plan
     deletes
 }
 
-fn plan_profile_gc(
-    profile_dir: &Path,
-    target_cutoff: SystemTime,
-    idle_cutoff: SystemTime,
-) -> ProfilePlan {
-    let incremental_dirs = plan_rule_a_incremental(profile_dir, target_cutoff, idle_cutoff);
-    let unit_deletes = plan_rules_b_and_c(profile_dir, target_cutoff);
+fn plan_profile_gc(profile: &DiscoveredProfile, target_cutoff: SystemTime) -> ProfilePlan {
+    let incremental_dirs = plan_rule_a_incremental(&profile.path, target_cutoff);
+    let unit_deletes = match profile.layout {
+        ProfileLayout::Classic => plan_rules_b1_and_c(&profile.path, target_cutoff),
+        ProfileLayout::NewBuildDir => Vec::new(),
+    };
     ProfilePlan {
         incremental_dirs,
         unit_deletes,
@@ -899,6 +863,56 @@ fn delete_path_checked(path: &Path, kind: DeleteKind) -> Result<(), String> {
     }
 }
 
+fn format_gc_reason(
+    stale_incremental_count: usize,
+    old_rustc_unit_count: usize,
+    orphan_artifact_count: usize,
+    scanned_new_layout_profiles: usize,
+    skipped_lock_profiles: usize,
+    skipped_no_lock_profiles: usize,
+    skipped_cwd_profiles: usize,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if stale_incremental_count > 0 {
+        parts.push(format!("{stale_incremental_count} stale incremental"));
+    }
+    if old_rustc_unit_count > 0 {
+        let noun = if old_rustc_unit_count == 1 {
+            "unit"
+        } else {
+            "units"
+        };
+        parts.push(format!("{old_rustc_unit_count} old-rustc {noun}"));
+    }
+    if orphan_artifact_count > 0 {
+        let noun = if orphan_artifact_count == 1 {
+            "artifact"
+        } else {
+            "artifacts"
+        };
+        parts.push(format!("{orphan_artifact_count} orphan {noun}"));
+    }
+    if scanned_new_layout_profiles > 0 {
+        parts.push("new build-dir layout: incremental GC only".to_string());
+    }
+    if skipped_lock_profiles > 0 {
+        parts.push(format!(
+            "{skipped_lock_profiles} profile(s) skipped: cargo build active"
+        ));
+    }
+    if skipped_no_lock_profiles > 0 {
+        parts.push(format!(
+            "{skipped_no_lock_profiles} profile(s) skipped: no cargo lock file"
+        ));
+    }
+    if skipped_cwd_profiles > 0 {
+        parts.push(format!(
+            "{skipped_cwd_profiles} profile(s) skipped: process inside"
+        ));
+    }
+    parts.join(", ")
+}
+
 /// Executes Phase 4 (`section: "target-gc"`) over standing Cargo target directories.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_target_gc(
@@ -917,10 +931,6 @@ pub(crate) fn run_target_gc(
         .checked_sub(Duration::from_secs(
             cfg.target_age_days.saturating_mul(86_400),
         ))
-        .unwrap_or(SystemTime::UNIX_EPOCH);
-    let idle_cutoff = cfg
-        .now
-        .checked_sub(Duration::from_secs(cfg.idle_days.saturating_mul(86_400)))
         .unwrap_or(SystemTime::UNIX_EPOCH);
 
     let candidates =
@@ -950,24 +960,47 @@ pub(crate) fn run_target_gc(
         let mut seen_inodes: HashSet<(u64, u64)> = HashSet::new();
         let mut target_blocks_512: u64 = 0;
         let mut stale_incremental_count: usize = 0;
-        let mut unit_count: usize = 0;
+        let mut old_rustc_unit_count: usize = 0;
+        let mut orphan_artifact_count: usize = 0;
+        let mut scanned_new_layout_profiles: usize = 0;
         let mut skipped_lock_profiles: usize = 0;
+        let mut skipped_no_lock_profiles: usize = 0;
         let mut skipped_cwd_profiles: usize = 0;
         let mut error_count: usize = 0;
         let mut first_error: Option<String> = None;
 
-        for profile_dir in profiles {
-            if profile_in_use(&target_dir, &profile_dir, active_cwds) {
+        for profile in profiles {
+            if profile_in_use(&target_dir, &profile.path, active_cwds) {
                 skipped_cwd_profiles += 1;
                 continue;
             }
-            let Ok(_held_locks) = acquire_cargo_locks(&target_dir, &profile_dir) else {
-                skipped_lock_profiles += 1;
-                continue;
+            let locks = match acquire_cargo_locks(&target_dir, &profile.path) {
+                Ok(locks) => locks,
+                Err(LockError::Busy) => {
+                    skipped_lock_profiles += 1;
+                    continue;
+                }
+                Err(LockError::NoLockFile) => {
+                    skipped_no_lock_profiles += 1;
+                    continue;
+                }
             };
 
-            // Lock handles stay alive across both planning and the full `--apply` unlink pass.
-            let plan = plan_profile_gc(&profile_dir, target_cutoff, idle_cutoff);
+            // On dry-run (`agent ground`), drop exclusive lock probes immediately before
+            // walking files so concurrent `cargo` builds are not blocked for the scan.
+            // On `--apply`, hold all lock descriptors across planning and unlinking.
+            let held_locks = if cfg.apply {
+                Some(locks)
+            } else {
+                drop(locks);
+                None
+            };
+
+            if profile.layout == ProfileLayout::NewBuildDir {
+                scanned_new_layout_profiles += 1;
+            }
+
+            let plan = plan_profile_gc(&profile, target_cutoff);
 
             for inc_dir in &plan.incremental_dirs {
                 let (blocks, new_inodes) = measure_blocks_512(inc_dir, &seen_inodes);
@@ -992,52 +1025,56 @@ pub(crate) fn run_target_gc(
                 }
             }
 
-            let mut profile_pruned_units: HashSet<String> = HashSet::new();
+            let mut profile_old_rustc_units: HashSet<String> = HashSet::new();
             for item in &plan.unit_deletes {
                 let (blocks, new_inodes) = measure_blocks_512(&item.path, &seen_inodes);
-                if cfg.apply {
+                let ok = if cfg.apply {
                     match delete_path_checked(&item.path, item.kind) {
-                        Ok(()) => {
-                            seen_inodes.extend(new_inodes);
-                            target_blocks_512 = target_blocks_512.saturating_add(blocks);
-                            if let Some(ref h) = item.unit_hash {
-                                profile_pruned_units.insert(h.clone());
-                            }
-                        }
+                        Ok(()) => true,
                         Err(e) => {
                             error_count += 1;
                             if first_error.is_none() {
                                 first_error = Some(e);
                             }
+                            false
                         }
                     }
                 } else {
+                    true
+                };
+                if ok {
                     seen_inodes.extend(new_inodes);
                     target_blocks_512 = target_blocks_512.saturating_add(blocks);
-                    if let Some(ref h) = item.unit_hash {
-                        profile_pruned_units.insert(h.clone());
+                    match item.rule {
+                        PruneRule::OldRustc => {
+                            if let Some(ref h) = item.unit_hash {
+                                profile_old_rustc_units.insert(h.clone());
+                            }
+                        }
+                        PruneRule::OrphanArtifact => {
+                            orphan_artifact_count += 1;
+                        }
                     }
                 }
             }
-            unit_count += profile_pruned_units.len();
+            old_rustc_unit_count += profile_old_rustc_units.len();
+
+            drop(held_locks);
         }
 
         let target_kb = target_blocks_512 / 2;
-        let pruned_any = stale_incremental_count > 0 || unit_count > 0;
+        let pruned_any =
+            stale_incremental_count > 0 || old_rustc_unit_count > 0 || orphan_artifact_count > 0;
         if pruned_any {
-            let mut reason = format!(
-                "{stale_incremental_count} stale incremental, {unit_count} superseded/orphan units"
+            let reason = format_gc_reason(
+                stale_incremental_count,
+                old_rustc_unit_count,
+                orphan_artifact_count,
+                scanned_new_layout_profiles,
+                skipped_lock_profiles,
+                skipped_no_lock_profiles,
+                skipped_cwd_profiles,
             );
-            if skipped_lock_profiles > 0 {
-                reason.push_str(&format!(
-                    ", {skipped_lock_profiles} profile(s) skipped: cargo build active"
-                ));
-            }
-            if skipped_cwd_profiles > 0 {
-                reason.push_str(&format!(
-                    ", {skipped_cwd_profiles} profile(s) skipped: process inside"
-                ));
-            }
             *freed_kb = freed_kb.saturating_add(target_kb);
             items.push(SweepItem {
                 section: "target-gc",
@@ -1046,22 +1083,29 @@ pub(crate) fn run_target_gc(
                 reason,
                 size_kb: Some(target_kb),
             });
-        } else if skipped_lock_profiles > 0 {
-            items.push(SweepItem {
-                section: "target-gc",
-                action: "keep",
-                path: target_dir.display().to_string(),
-                reason: "cargo build active".to_string(),
-                size_kb: None,
-            });
-        } else if skipped_cwd_profiles > 0 {
-            items.push(SweepItem {
-                section: "target-gc",
-                action: "keep",
-                path: target_dir.display().to_string(),
-                reason: "process inside".to_string(),
-                size_kb: None,
-            });
+        } else {
+            let mut keep_reasons: Vec<&str> = Vec::new();
+            if skipped_lock_profiles > 0 {
+                keep_reasons.push("cargo build active");
+            }
+            if skipped_no_lock_profiles > 0 {
+                keep_reasons.push("no cargo lock file");
+            }
+            if skipped_cwd_profiles > 0 {
+                keep_reasons.push("process inside");
+            }
+            if scanned_new_layout_profiles > 0 && error_count == 0 {
+                keep_reasons.push("new build-dir layout (incremental GC only, none stale)");
+            }
+            if !keep_reasons.is_empty() {
+                items.push(SweepItem {
+                    section: "target-gc",
+                    action: "keep",
+                    path: target_dir.display().to_string(),
+                    reason: keep_reasons.join(", "),
+                    size_kb: None,
+                });
+            }
         }
 
         if error_count > 0 {
@@ -1144,16 +1188,19 @@ mod tests {
     }
 
     #[test]
-    fn extracts_incremental_crate_prefix() {
+    fn formats_per_rule_gc_reasons_omitting_zeros() {
         assert_eq!(
-            incremental_crate_prefix("agb_macros-2b0vs3k1i9r3y"),
-            Some("agb_macros")
+            format_gc_reason(25, 12, 3, 0, 0, 0, 0),
+            "25 stale incremental, 12 old-rustc units, 3 orphan artifacts"
+        );
+        assert_eq!(format_gc_reason(0, 1, 0, 0, 0, 0, 0), "1 old-rustc unit");
+        assert_eq!(
+            format_gc_reason(0, 0, 1, 0, 1, 0, 0),
+            "1 orphan artifact, 1 profile(s) skipped: cargo build active"
         );
         assert_eq!(
-            incremental_crate_prefix("my-crate-name-0m96j5iq3muqn"),
-            Some("my-crate-name")
+            format_gc_reason(2, 0, 0, 1, 0, 1, 0),
+            "2 stale incremental, new build-dir layout: incremental GC only, 1 profile(s) skipped: no cargo lock file"
         );
-        assert_eq!(incremental_crate_prefix("-hashonly"), None);
-        assert_eq!(incremental_crate_prefix("nodash"), None);
     }
 }

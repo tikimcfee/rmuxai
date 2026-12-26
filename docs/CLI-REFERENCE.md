@@ -888,7 +888,12 @@ agent code sprawl [--repo DIR] [--top N] [--threshold LOC] [--json]
   comments), live fleet + task + uncleaned landed artifact counts (degrading
   gracefully when the bus is unreachable), factual claim verification on
   `--handoff FILE`, and a `disk-sweep` dry-run reclaimable summary (worktrees,
-  orphan build dirs, test scratch, and Cargo target-GC).
+  orphan build dirs, test scratch, and Cargo target-GC: Rule A stale
+  `incremental/` caches, Rule B1 old-`rustc` `.fingerprint/` units, Rule C
+  orphan hashed `deps/`/`build/` artifacts on classic layouts, and
+  incremental-only GC on Cargo >= 1.99 build-dir layouts, failing closed when no
+  Cargo lock file exists and dropping dry-run lock probes immediately after
+  checking `.cargo-lock` / `.cargo-build-lock` / `.cargo-artifact-lock`).
 - **`agent task preflight`:** deterministic pre-land gate (`PreflightReport`,
   exiting 0 only when all checks pass) verifying clean tree, linear rebase on
   `origin/main` within the inspection cap, valid bottom `Task: t<N>` /
