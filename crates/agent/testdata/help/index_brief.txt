@@ -14,6 +14,10 @@ Runs over the warm index server when up (cold otherwise), uses warm lspmux
 for Rust identifier grounding when reachable (never spawning cold rust-analyzer
 unless --direct is passed), and fits the output to --budget tokens.
 
+On a host with no local index (or with --host naming another host, or when a
+local SQLite index lacks --project or returns no hits), queries the remote
+index over the agent bus and skips local LSP grounding.
+
 Usage:
   agent index brief <QUERY>... [flags]
 
@@ -21,6 +25,7 @@ Examples:
   agent index brief "reranker flat_depth"
   agent index brief "why did we build data.sock QUIC"
   agent index brief "terminal resize double pop" --project glyph3d-rs --budget 1000
+  agent index brief "window focus events" --host hub
   agent index brief "Fingerprint::key" --json
 
 Flags:
@@ -29,6 +34,7 @@ Flags:
       --config string    The index configuration (TOML; default: AGENT_INDEX_CONFIG, else ~/.config/rmuxai/index.toml, else built-in defaults)
       --direct           Spawn rust-analyzer directly instead of connecting via lspmux
   -h, --help             help for brief
+      --host string      Ask this host's index over the agent bus (default: this host's own index; with none here, every host on the bus that has one)
       --json             Print the compiled brief packet as JSON
       --no-git           Skip recent git commit history for top files
       --no-lsp           Skip LSP grounding (use ast-grep + git + index only)

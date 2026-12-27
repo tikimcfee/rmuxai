@@ -726,3 +726,359 @@ fn work_upsert_ids_add_note_ids_and_drop_duplicates() {
         ]
     );
 }
+
+/// Separate test tree for `index brief` tests so their query-log entries never
+/// collide with `index_root_crawl_search_show_tree`'s `place_words` assertion.
+fn brief_tree(env: &TestEnv) -> PathBuf {
+    let root = std::fs::canonicalize(env.dir.path())
+        .unwrap()
+        .join("brief-dev");
+    let alpha = root.join("alpha");
+    std::fs::create_dir_all(&alpha).unwrap();
+    git(&alpha, &["init", "-q", "-b", "main"]);
+    write(
+        &alpha,
+        "README.md",
+        "# Alpha\n\nAlpha builds the brief anchor.\n",
+    );
+    write(
+        &alpha,
+        "src/anchor.rs",
+        "//! Brief anchor helpers.\n\n/// Renders the brief anchor.\npub fn render_brief_anchor() {}\n",
+    );
+    git(&alpha, &["add", "-A"]);
+    git(&alpha, &["commit", "-q", "-m", "first"]);
+    write(
+        &root.join("beta"),
+        "notes.md",
+        "# Beta\n\nPlain notes, no git.\n",
+    );
+    root
+}
+
+#[test]
+fn index_brief_sqlite_notice_quiet_and_offline_fallback_behavior() {
+    let mut env = TestEnv::new();
+    env.no_bus();
+
+    // 1. No local index and no bus: routes to remote (like search) without
+    //    creating an empty index.db.
+    let err = fails(&mut env, &["index", "brief", "brief anchor"]);
+    assert!(err.contains("nothing is indexed on this host"), "{err}");
+    assert!(
+        !env.dir.path().join("index.db").exists(),
+        "brief with no local index must not create index.db"
+    );
+
+    // 2. Explicit remote --host without bus, and --under rejection.
+    let err = fails(&mut env, &["index", "brief", "brief anchor", "--host", "hub"]);
+    assert!(
+        err.contains("asking hub's index needs the agent bus"),
+        "{err}"
+    );
+    let err = fails(
+        &mut env,
+        &[
+            "index",
+            "brief",
+            "brief anchor",
+            "--host",
+            "hub",
+            "--under",
+            "/tmp",
+        ],
+    );
+    assert!(err.contains("--under"), "{err}");
+
+    // 3. Populate local SQLite with alpha and beta.
+    let root = brief_tree(&env);
+    must(&mut env, &["index", "root", "add", root.to_str().unwrap()]);
+    must(&mut env, &["index", "crawl"]);
+
+    // Local SQLite hit emits a single stderr notice naming projects & --host <hub>.
+    let _ = env.take_err();
+    let out = must(
+        &mut env,
+        &["index", "brief", "render_brief_anchor", "--no-lsp", "--no-git"],
+    );
+    let err_out = env.take_err();
+    assert!(out.contains("Brief: \"render_brief_anchor\""), "{out}");
+    assert!(!out.contains("Host:"), "{out}");
+    assert!(
+        err_out.contains(
+            "Local SQLite index covers 2 projects (alpha, beta); use --host <hub> to query fleet repos."
+        ),
+        "expected local sqlite notice on stderr, got: {err_out:?}"
+    );
+
+    // --quiet suppresses the notice.
+    let out_q = must(
+        &mut env,
+        &[
+            "index",
+            "brief",
+            "render_brief_anchor",
+            "--no-lsp",
+            "--no-git",
+            "--quiet",
+        ],
+    );
+    let err_q = env.take_err();
+    assert!(out_q.contains("Brief: \"render_brief_anchor\""), "{out_q}");
+    assert!(
+        !err_q.contains("Local SQLite index covers"),
+        "expected --quiet to suppress notice, got: {err_q:?}"
+    );
+
+    // --json omits source_host locally while still writing the notice to stderr.
+    let out_json = must(
+        &mut env,
+        &[
+            "index",
+            "brief",
+            "render_brief_anchor",
+            "--no-lsp",
+            "--no-git",
+            "--json",
+        ],
+    );
+    let err_json = env.take_err();
+    let v: serde_json::Value = serde_json::from_str(&out_json).unwrap();
+    assert!(v.get("source_host").is_none(), "{v}");
+    assert!(
+        err_json.contains("Local SQLite index covers 2 projects"),
+        "{err_json:?}"
+    );
+
+    // Missing --project with no bus keeps local empty behavior (no error, no notice).
+    let out_missing = must(
+        &mut env,
+        &[
+            "index",
+            "brief",
+            "render_brief_anchor",
+            "--project",
+            "nope",
+            "--no-lsp",
+            "--no-git",
+        ],
+    );
+    let err_missing = env.take_err();
+    assert!(out_missing.contains("No strong matches"), "{out_missing}");
+    assert!(
+        !err_missing.contains("Local SQLite index covers"),
+        "{err_missing:?}"
+    );
+
+    // 0 local hits with no bus keeps local empty behavior (no error, no notice).
+    let out_empty = must(
+        &mut env,
+        &["index", "brief", "qqzzx_brief", "--no-lsp", "--no-git"],
+    );
+    let err_empty = env.take_err();
+    assert!(out_empty.contains("No strong matches"), "{out_empty}");
+    assert!(
+        !err_empty.contains("Local SQLite index covers"),
+        "{err_empty:?}"
+    );
+}
+
+/// Minimal `agent_bus::Handler` answering `OP_INDEX` for end-to-end remote brief tests.
+struct BriefIndexStub(
+    Box<dyn Fn(serde_json::Value) -> anyhow::Result<serde_json::Value> + Send + Sync>,
+);
+
+impl agent_bus::Handler for BriefIndexStub {
+    fn status(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::StatusRequest,
+    ) -> anyhow::Result<agent_bus::StatusResponse> {
+        anyhow::bail!("unused")
+    }
+    fn capture(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::CaptureRequest,
+    ) -> anyhow::Result<agent_bus::CaptureResponse> {
+        anyhow::bail!("unused")
+    }
+    fn send(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::SendRequest,
+    ) -> anyhow::Result<agent_bus::SendResponse> {
+        anyhow::bail!("unused")
+    }
+    fn respond(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::RespondRequest,
+    ) -> anyhow::Result<agent_bus::RespondResponse> {
+        anyhow::bail!("unused")
+    }
+    fn deliver(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::RespondRequest,
+    ) -> anyhow::Result<agent_bus::DeliverResponse> {
+        anyhow::bail!("unused")
+    }
+    fn keys(&self, _: &agent_bus::Context, _: agent_bus::KeysRequest) -> anyhow::Result<()> {
+        anyhow::bail!("unused")
+    }
+    fn spawn(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::SpawnRequest,
+    ) -> anyhow::Result<agent_bus::SpawnResponse> {
+        anyhow::bail!("unused")
+    }
+    fn logs(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::LogsRequest,
+    ) -> anyhow::Result<agent_bus::LogsResponse> {
+        anyhow::bail!("unused")
+    }
+    fn resume(
+        &self,
+        _: &agent_bus::Context,
+        _: agent_bus::ResumeRequest,
+    ) -> anyhow::Result<agent_bus::ResumeResponse> {
+        anyhow::bail!("unused")
+    }
+    fn index(
+        &self,
+        _: &agent_bus::Context,
+        req: serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        (self.0)(req)
+    }
+}
+
+#[test]
+fn index_brief_remote_bus_fallback_and_explicit_host() {
+    let mut env = TestEnv::new();
+    let stub = std::sync::Arc::new(BriefIndexStub(Box::new(|req| {
+        let ask: agent_index::remote::Ask = serde_json::from_value(req)?;
+        let mut res = agent_index::remote::empty_result(&ask.query);
+        let proj = if ask.project.is_empty() {
+            "gamma".to_string()
+        } else {
+            ask.project.clone()
+        };
+        res.candidates = 1;
+        res.groups = Some(vec![agent_index::query::Group {
+            corpus: "code".into(),
+            hits: vec![agent_index::query::Hit {
+                rank: 1,
+                id: format!("{proj}:src/remote_mod.rs"),
+                corpus: "code".into(),
+                kind: "file".into(),
+                project: proj.clone(),
+                path: format!("/srv/dev/{proj}/src/remote_mod.rs"),
+                snippet: format!("pub fn matched_{}() {{}}", ask.query.replace(' ', "_")),
+                snippet_start: 10,
+                snippet_end: 12,
+                rerank: Some(0.91),
+                ..Default::default()
+            }],
+            candidates: 1,
+            budget: 500,
+            note: None,
+        }]);
+        Ok(serde_json::to_value(agent_index::remote::Answer {
+            indexed: true,
+            result: Some(res),
+            limit: 10,
+            ..Default::default()
+        })?)
+    })));
+    crate::require_bus!(env.serve_handler("h1", stub, agent_bus::DEFAULT_REMOTE_OPS));
+
+    // Advertise h1 as serving index and wait for the CLI connection to see it.
+    let key = agent_bus::subject_serves("h1", agent_bus::OP_INDEX);
+    let asker = env.ctx.bus_connect().expect("CLI bus");
+    let mut seen = asker.follow_alive(&key).unwrap();
+    let _token = env
+        .bus()
+        .expect("test bus")
+        .conn
+        .declare_alive(&key)
+        .unwrap();
+    loop {
+        let msg = seen
+            .next_msg(std::time::Duration::from_secs(15))
+            .expect("serves token");
+        if !msg.is_delete() && msg.subject == key {
+            break;
+        }
+    }
+
+    // 1. No local index -> auto-routes to h1 over the bus and sets Host: h1.
+    let out = must(&mut env, &["index", "brief", "remote_topic", "--no-git"]);
+    assert!(out.contains("Host: h1\n"), "{out}");
+    assert!(out.contains("slice://gamma/src/remote_mod.rs:L10-L12"), "{out}");
+
+    let out_json = must(
+        &mut env,
+        &["index", "brief", "remote_topic", "--no-git", "--json"],
+    );
+    let v: serde_json::Value = serde_json::from_str(&out_json).unwrap();
+    assert_eq!(v["source_host"], "h1", "{v}");
+
+    // 2. Add local SQLite index (alpha, beta).
+    let root = brief_tree(&env);
+    must(&mut env, &["index", "root", "add", root.to_str().unwrap()]);
+    must(&mut env, &["index", "crawl"]);
+
+    // 2a. Missing --project gamma falls back to h1 over the bus.
+    let _ = env.take_err();
+    let out_proj = must(
+        &mut env,
+        &[
+            "index",
+            "brief",
+            "remote_topic",
+            "--project",
+            "gamma",
+            "--no-git",
+        ],
+    );
+    let err_proj = env.take_err();
+    assert!(out_proj.contains("Host: h1\n"), "{out_proj}");
+    assert!(
+        !err_proj.contains("Local SQLite index covers"),
+        "{err_proj:?}"
+    );
+
+    // 2b. 0 local hits falls back to h1 over the bus.
+    let out_zero = must(&mut env, &["index", "brief", "only_on_hub", "--no-git"]);
+    let err_zero = env.take_err();
+    assert!(out_zero.contains("Host: h1\n"), "{out_zero}");
+    assert!(
+        !err_zero.contains("Local SQLite index covers"),
+        "{err_zero:?}"
+    );
+
+    // 2c. Explicit --host h1 bypasses local SQLite even when local has hits.
+    let out_host = must(
+        &mut env,
+        &[
+            "index",
+            "brief",
+            "render_brief_anchor",
+            "--host",
+            "h1",
+            "--no-git",
+        ],
+    );
+    assert!(out_host.contains("Host: h1\n"), "{out_host}");
+    assert!(
+        out_host.contains("matched_render_brief_anchor"),
+        "expected remote hit from h1, got: {out_host}"
+    );
+
+    asker.close();
+}

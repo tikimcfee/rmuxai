@@ -47,10 +47,15 @@ instead of a raw search listing:
 
 Runs over the warm index server when up (cold otherwise), uses warm lspmux
 for Rust identifier grounding when reachable (never spawning cold rust-analyzer
-unless --direct is passed), and fits the output to --budget tokens."#,
+unless --direct is passed), and fits the output to --budget tokens.
+
+On a host with no local index (or with --host naming another host, or when a
+local SQLite index lacks --project or returns no hits), queries the remote
+index over the agent bus and skips local LSP grounding."#,
     example: r#"  agent index brief "reranker flat_depth"
   agent index brief "why did we build data.sock QUIC"
   agent index brief "terminal resize double pop" --project glyph3d-rs --budget 1000
+  agent index brief "window focus events" --host hub
   agent index brief "Fingerprint::key" --json"#,
     args: ArgRule::Min(1),
     ..Doc::DEFAULT
@@ -79,6 +84,13 @@ pub struct BriefArgs {
         help = "Restrict retrieval to entities at or under this path"
     )]
     pub under: String,
+    #[arg(
+        long = "host",
+        value_name = "string",
+        default_value = "",
+        help = "Ask this host's index over the agent bus (default: this host's own index; with none here, every host on the bus that has one)"
+    )]
+    pub host: String,
     #[arg(
         long = "origin",
         value_name = "string",
@@ -123,6 +135,8 @@ pub fn brief_def() -> Def {
 #[derive(Debug, Clone, Serialize)]
 pub struct BriefPacket {
     pub query: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_host: Option<String>,
     pub budget: usize,
     pub code_anchors: Vec<CodeAnchor>,
     pub decisions_docs: Vec<DocAnchor>,
@@ -218,13 +232,107 @@ fn is_zero_usize(n: &usize) -> bool {
     *n == 0
 }
 
+/// Initial retrieval route selected before running a brief query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum BriefRoute {
+    /// `--host` explicitly names a remote host.
+    RemoteExplicit,
+    /// Local Postgres store is configured.
+    LocalPg,
+    /// `--host` explicitly named this host (stay local, no remote fallback).
+    LocalSqliteOnly,
+    /// `--host` is empty and this host has no local index (no pg, 0 sqlite projects).
+    RemoteNoLocalIndex,
+    /// `--host` is empty, local SQLite has projects, and `--project <P>` is absent locally.
+    LocalSqliteMissingProject,
+    /// `--host` is empty and local SQLite has projects (`--project` is empty or present locally).
+    LocalSqlite,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BriefStore {
+    LocalPg,
+    LocalSqlite,
+    Remote,
+}
+
+fn plan_brief_route(
+    host_arg: &str,
+    host_is_remote: bool,
+    pg_configured: bool,
+    local_sqlite_projects: &[String],
+    project_arg: &str,
+) -> BriefRoute {
+    if !host_arg.is_empty() {
+        if host_is_remote {
+            return BriefRoute::RemoteExplicit;
+        }
+        return if pg_configured {
+            BriefRoute::LocalPg
+        } else {
+            BriefRoute::LocalSqliteOnly
+        };
+    }
+    if pg_configured {
+        return BriefRoute::LocalPg;
+    }
+    if local_sqlite_projects.is_empty() {
+        return BriefRoute::RemoteNoLocalIndex;
+    }
+    if !project_arg.is_empty() && !local_sqlite_projects.iter().any(|p| p == project_arg) {
+        return BriefRoute::LocalSqliteMissingProject;
+    }
+    BriefRoute::LocalSqlite
+}
+
+fn search_has_hits(res: &SearchResult) -> bool {
+    !res.hits.is_empty()
+        || res
+            .groups
+            .as_ref()
+            .is_some_and(|gs| gs.iter().any(|g| !g.hits.is_empty()))
+}
+
+fn local_sqlite_notice(projects: &[String]) -> Option<String> {
+    if projects.is_empty() {
+        return None;
+    }
+    const MAX_SHOWN: usize = 5;
+    let listed = if projects.len() <= MAX_SHOWN {
+        projects.join(", ")
+    } else {
+        format!(
+            "{}, +{} more",
+            projects[..MAX_SHOWN].join(", "),
+            projects.len() - MAX_SHOWN
+        )
+    };
+    let noun = if projects.len() == 1 {
+        "project"
+    } else {
+        "projects"
+    };
+    Some(format!(
+        "Local SQLite index covers {} {noun} ({listed}); use --host <hub> to query fleet repos.",
+        projects.len()
+    ))
+}
+
+fn should_use_lsp(
+    a: &BriefArgs,
+    source_host: Option<&str>,
+    lspmux_up: impl FnOnce() -> bool,
+) -> bool {
+    source_host.is_none() && !a.no_lsp && (a.direct || lspmux_up())
+}
+
 fn log_brief_call(
     host: &str,
     cfg: &agent_index::config::Config,
     a: &BriefArgs,
     query: &str,
     t0: Instant,
-    pg: bool,
+    store: BriefStore,
     search_res: &anyhow::Result<SearchResult>,
 ) {
     let mut e = agent_index::qlog::Entry::new("brief", query);
@@ -236,18 +344,22 @@ fn log_brief_call(
     }
     e.flag("project", a.project.as_str(), a.project.is_empty());
     e.flag("under", a.under.as_str(), a.under.is_empty());
+    e.flag("host", a.host.as_str(), a.host.is_empty());
     e.flag("origin", a.origin.as_str(), a.origin.is_empty());
     e.flag("budget", a.budget, a.budget == 1200);
     e.flag("no_lsp", a.no_lsp, !a.no_lsp);
     e.flag("direct", a.direct, !a.direct);
     e.flag("no_git", a.no_git, !a.no_git);
     e.flag("cold", a.cold, !a.cold);
+    if store == BriefStore::Remote {
+        e.flag("bus", true, false);
+    }
     log_common(&mut e, "", &a.config, a.json);
     let top_res: anyhow::Result<Vec<String>> = match search_res {
         Ok(r) => Ok(top_paths(r)),
         Err(err) => Err(anyhow::anyhow!("{err:#}")),
     };
-    log_call(cfg, e, t0, pg, &top_res);
+    log_call(cfg, e, t0, store == BriefStore::LocalPg, &top_res);
 }
 
 fn run_brief(ctx: &Ctx, a: &BriefArgs) -> anyhow::Result<()> {
@@ -258,29 +370,147 @@ fn run_brief(ctx: &Ctx, a: &BriefArgs) -> anyhow::Result<()> {
         anyhow::bail!("empty brief query");
     }
 
+    let host_is_remote = if !a.host.is_empty() {
+        agent_bus::validate_host(&a.host)?;
+        super::remote::is_remote_host(ctx, &a.host)
+    } else {
+        false
+    };
+
     let loaded = load_config(&a.config)?;
     let pg = loaded.config.wants_pg("")?;
-    let search_res = if pg {
-        run_brief_pg(ctx, &loaded.config, a, &query)
+    let local_projects = if !host_is_remote && !pg {
+        super::index_remote::local_sqlite_projects(ctx, &loaded.config)?
     } else {
-        run_brief_sqlite(ctx, &loaded.config, a, &query)
+        Vec::new()
+    };
+    let route = plan_brief_route(&a.host, host_is_remote, pg, &local_projects, &a.project);
+
+    let remote_req = super::index_remote::RemoteBriefAsk {
+        query: &query,
+        project: &a.project,
+        under: &a.under,
+        origin: &a.origin,
+        limit: 10,
+    };
+
+    let mut source_host: Option<String> = None;
+    let mut remote_hints: Vec<String> = Vec::new();
+    let mut used_local_sqlite_with_notice = false;
+
+    let search_res: anyhow::Result<SearchResult> = match route {
+        BriefRoute::RemoteExplicit => {
+            super::index_remote::query_remote_for_brief(ctx, &loaded.config, &a.host, &remote_req)
+                .map(|r| {
+                    source_host = Some(r.host);
+                    remote_hints = r.hints;
+                    r.result
+                })
+        }
+        BriefRoute::RemoteNoLocalIndex => {
+            super::index_remote::query_remote_for_brief(ctx, &loaded.config, "", &remote_req).map(
+                |r| {
+                    source_host = Some(r.host);
+                    remote_hints = r.hints;
+                    r.result
+                },
+            )
+        }
+        BriefRoute::LocalPg => run_brief_pg(ctx, &loaded.config, a, &query),
+        BriefRoute::LocalSqliteOnly => {
+            if local_projects.is_empty() {
+                Err(anyhow::anyhow!(
+                    "nothing is indexed yet: agent index root add DIR adds a tree, then agent index crawl reads it"
+                ))
+            } else {
+                run_brief_sqlite(ctx, &loaded.config, a, &query)
+            }
+        }
+        BriefRoute::LocalSqliteMissingProject => {
+            match super::index_remote::try_query_remote_for_brief(ctx, &loaded.config, &remote_req)
+            {
+                Ok(Some(r)) => {
+                    source_host = Some(r.host);
+                    remote_hints = r.hints;
+                    Ok(r.result)
+                }
+                Ok(None) => run_brief_sqlite(ctx, &loaded.config, a, &query),
+                Err(e) => {
+                    ctx.hint(format!("remote index fallback failed: {e:#}"));
+                    run_brief_sqlite(ctx, &loaded.config, a, &query)
+                }
+            }
+        }
+        BriefRoute::LocalSqlite => match run_brief_sqlite(ctx, &loaded.config, a, &query) {
+            Ok(local_res) if search_has_hits(&local_res) => {
+                used_local_sqlite_with_notice = true;
+                Ok(local_res)
+            }
+            Ok(local_res) => {
+                match super::index_remote::try_query_remote_for_brief(
+                    ctx,
+                    &loaded.config,
+                    &remote_req,
+                ) {
+                    Ok(Some(r)) if search_has_hits(&r.result) => {
+                        source_host = Some(r.host);
+                        remote_hints = r.hints;
+                        Ok(r.result)
+                    }
+                    Ok(_) => Ok(local_res),
+                    Err(e) => {
+                        ctx.hint(format!("remote index fallback failed: {e:#}"));
+                        Ok(local_res)
+                    }
+                }
+            }
+            Err(e) => Err(e),
+        },
+    };
+
+    let log_store = if source_host.is_some()
+        || matches!(
+            route,
+            BriefRoute::RemoteExplicit | BriefRoute::RemoteNoLocalIndex
+        ) {
+        BriefStore::Remote
+    } else if pg {
+        BriefStore::LocalPg
+    } else {
+        BriefStore::LocalSqlite
     };
     let host = &ctx.cfg().host;
     let packet = match &search_res {
         Ok(r) => {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            Some(compile_brief(r, &query, budget, &cwd, a, t0))
+            Some(compile_brief(
+                r,
+                &query,
+                budget,
+                &cwd,
+                a,
+                source_host.as_deref(),
+                t0,
+            ))
         }
         Err(_) => None,
     };
-    log_brief_call(host, &loaded.config, a, &query, t0, pg, &search_res);
+    log_brief_call(host, &loaded.config, a, &query, t0, log_store, &search_res);
     search_res?;
     let packet = packet.expect("packet compiled on Ok(search_res)");
 
     if a.json {
-        return ctx.print_json(&packet);
+        ctx.print_json(&packet)?;
+    } else {
+        ctx.write_out(&render_brief(&packet))?;
     }
-    ctx.write_out(&render_brief(&packet))
+    if used_local_sqlite_with_notice && let Some(notice) = local_sqlite_notice(&local_projects) {
+        ctx.notice(notice);
+    }
+    if !a.json && !remote_hints.is_empty() {
+        ctx.hint(remote_hints.join("; "));
+    }
+    Ok(())
 }
 
 fn run_brief_pg(
@@ -352,6 +582,7 @@ fn compile_brief(
     budget: usize,
     cwd: &Path,
     a: &BriefArgs,
+    source_host: Option<&str>,
     t0: Instant,
 ) -> BriefPacket {
     let mut code_hits: Vec<&Hit> = Vec::new();
@@ -439,6 +670,8 @@ fn compile_brief(
         .collect();
 
     // Stage 2a: Resolve explicit Rust identifiers from the query via warm LSP.
+    // Skipped automatically when answering from a remote host to prevent futile
+    // local rust-analyzer spawns on remote paths.
     // Dedup by both handle and canonical `(abs_path, sel_line)` so documented
     // symbols (where rust-analyzer's `start_line` begins on `///` while
     // ast-grep's starts on `pub fn`) never appear twice.
@@ -446,7 +679,7 @@ fn compile_brief(
     let mut seen_handles: HashSet<String> = HashSet::new();
     let mut seen_sel: HashSet<(String, PathBuf, u32)> = HashSet::new();
     let idents = extract_query_identifiers(query);
-    let use_lsp = !a.no_lsp && (a.direct || lsp::lspmux_reachable());
+    let use_lsp = should_use_lsp(a, source_host, lsp::lspmux_reachable);
     if use_lsp && !idents.is_empty() && !candidate_roots.is_empty() {
         // Strict `LspMode::Lspmux` when `--direct` is not passed, upholding
         // the guarantee that `brief` never spawns a cold direct rust-analyzer.
@@ -711,6 +944,7 @@ fn compile_brief(
 
     BriefPacket {
         query: query.to_string(),
+        source_host: source_host.filter(|h| !h.is_empty()).map(str::to_string),
         budget,
         code_anchors,
         decisions_docs,
@@ -1237,7 +1471,10 @@ fn collect_recent_commits(
 pub fn render_brief(p: &BriefPacket) -> String {
     let budget = p.budget;
     let mut out = String::new();
-    let header = format!("Brief: {:?}  ({} ms)\n", p.query, p.ms);
+    let mut header = format!("Brief: {:?}  ({} ms)\n", p.query, p.ms);
+    if let Some(host) = p.source_host.as_deref().filter(|h| !h.is_empty()) {
+        let _ = writeln!(header, "Host: {host}");
+    }
     out.push_str(&header);
     let mut used = tokens(&header);
 
@@ -1332,7 +1569,11 @@ pub fn render_brief(p: &BriefPacket) -> String {
         .iter()
         .map(|d| {
             let mut b = String::new();
-            let loc = if !d.origin_host.is_empty() {
+            let already_prefixed = !d.origin_host.is_empty()
+                && d.path
+                    .split_once(':')
+                    .is_some_and(|(pfx, _)| pfx.eq_ignore_ascii_case(&d.origin_host));
+            let loc = if !d.origin_host.is_empty() && !already_prefixed {
                 if d.line > 0 {
                     format!("{}:{}:{}", d.origin_host, d.path, d.line)
                 } else {
@@ -1626,6 +1867,7 @@ mod tests {
             budget: 1200,
             project: String::new(),
             under: String::new(),
+            host: String::new(),
             origin: "laptop".into(),
             no_lsp: true,
             direct: false,
@@ -1641,6 +1883,7 @@ mod tests {
             1200,
             Path::new("/tmp"),
             &args,
+            None,
             Instant::now(),
         );
         assert_eq!(pkt.code_anchors.len(), 1);
@@ -1714,6 +1957,7 @@ mod tests {
             budget: 1200,
             project: String::new(),
             under: String::new(),
+            host: String::new(),
             origin: String::new(),
             no_lsp: true,
             direct: false,
@@ -1729,6 +1973,7 @@ mod tests {
             1200,
             Path::new("/tmp"),
             &args,
+            None,
             Instant::now(),
         );
         assert_eq!(pkt.code_anchors.len(), 1, "{:#?}", pkt.code_anchors);
@@ -1761,6 +2006,7 @@ mod tests {
     fn render_brief_respects_token_budget_and_all_four_sections() {
         let pkt = BriefPacket {
             query: "reranker flat_depth".into(),
+            source_host: None,
             budget: 300,
             code_anchors: vec![CodeAnchor {
                 handle: "sym://rmuxai/crates/agent-index/src/config.rs#flat_depth".into(),
@@ -1835,6 +2081,7 @@ mod tests {
             budget: 1200,
             project: "rmuxai".into(),
             under: String::new(),
+            host: String::new(),
             origin: String::new(),
             no_lsp: true,
             direct: false,
@@ -1857,7 +2104,7 @@ mod tests {
             &args,
             "stage2 cascade",
             Instant::now(),
-            true,
+            BriefStore::LocalPg,
             &Ok(r),
         );
         // Empty result logs as a miss, and Err logs as a failed call.
@@ -1868,7 +2115,7 @@ mod tests {
             &args,
             "missing topic",
             Instant::now(),
-            true,
+            BriefStore::LocalPg,
             &Ok(empty),
         );
         log_brief_call(
@@ -1877,7 +2124,7 @@ mod tests {
             &args,
             "broken brief",
             Instant::now(),
-            true,
+            BriefStore::LocalPg,
             &Err(anyhow::anyhow!("index server down")),
         );
 
@@ -1893,5 +2140,216 @@ mod tests {
         assert_eq!(misses.len(), 1);
         assert_eq!(misses[0].command, "brief");
         assert_eq!(misses[0].query, "missing topic");
+    }
+
+    #[test]
+    fn brief_args_parses_host_flag() {
+        use clap::FromArgMatches as _;
+
+        let cmd = crate::cli::root::command("index brief");
+        let parsed = crate::cli::root::parse_flags(
+            &cmd,
+            &[
+                "window".into(),
+                "focus".into(),
+                "--host".into(),
+                "hub".into(),
+                "--project".into(),
+                "alpha".into(),
+            ],
+        )
+        .unwrap();
+        let a = BriefArgs::from_arg_matches(&parsed).unwrap();
+        assert_eq!(a.host, "hub");
+        assert_eq!(a.project, "alpha");
+        assert_eq!(a.args, vec!["window", "focus"]);
+
+        let def_parsed = crate::cli::root::parse_flags(&cmd, &["query".into()]).unwrap();
+        let def_a = BriefArgs::from_arg_matches(&def_parsed).unwrap();
+        assert_eq!(def_a.host, "");
+    }
+
+    #[test]
+    fn local_sqlite_notice_formats_count_and_names() {
+        assert_eq!(local_sqlite_notice(&[]), None);
+        assert_eq!(
+            local_sqlite_notice(&["alpha".into()]).as_deref(),
+            Some(
+                "Local SQLite index covers 1 project (alpha); use --host <hub> to query fleet repos."
+            )
+        );
+        assert_eq!(
+            local_sqlite_notice(&["alpha".into(), "beta".into()]).as_deref(),
+            Some(
+                "Local SQLite index covers 2 projects (alpha, beta); use --host <hub> to query fleet repos."
+            )
+        );
+        let seven: Vec<String> = (1..=7).map(|i| format!("p{i}")).collect();
+        assert_eq!(
+            local_sqlite_notice(&seven).as_deref(),
+            Some(
+                "Local SQLite index covers 7 projects (p1, p2, p3, p4, p5, +2 more); use --host <hub> to query fleet repos."
+            )
+        );
+    }
+
+    #[test]
+    fn plan_brief_route_covers_all_routing_rules() {
+        let local = vec!["alpha".to_string()];
+        // Explicit remote host always routes remotely, even with local pg or sqlite.
+        assert_eq!(
+            plan_brief_route("hub", true, true, &local, ""),
+            BriefRoute::RemoteExplicit
+        );
+        assert_eq!(
+            plan_brief_route("hub", true, false, &local, "alpha"),
+            BriefRoute::RemoteExplicit
+        );
+        // Explicit local host stays local (no remote fallback).
+        assert_eq!(
+            plan_brief_route("workstation", false, true, &[], ""),
+            BriefRoute::LocalPg
+        );
+        assert_eq!(
+            plan_brief_route("workstation", false, false, &local, "beta"),
+            BriefRoute::LocalSqliteOnly
+        );
+        // Empty --host with local pg routes to pg.
+        assert_eq!(
+            plan_brief_route("", false, true, &[], ""),
+            BriefRoute::LocalPg
+        );
+        // Empty --host with no local index (no pg, 0 sqlite projects) routes remotely.
+        assert_eq!(
+            plan_brief_route("", false, false, &[], ""),
+            BriefRoute::RemoteNoLocalIndex
+        );
+        // Empty --host with local sqlite and missing --project triggers missing-project fallback.
+        assert_eq!(
+            plan_brief_route("", false, false, &local, "beta"),
+            BriefRoute::LocalSqliteMissingProject
+        );
+        // Empty --host with local sqlite and empty or matching --project searches local sqlite first.
+        assert_eq!(
+            plan_brief_route("", false, false, &local, ""),
+            BriefRoute::LocalSqlite
+        );
+        assert_eq!(
+            plan_brief_route("", false, false, &local, "alpha"),
+            BriefRoute::LocalSqlite
+        );
+    }
+
+    #[test]
+    fn should_use_lsp_skips_for_remote_source_host() {
+        let args = BriefArgs {
+            budget: 1200,
+            project: String::new(),
+            under: String::new(),
+            host: "hub".into(),
+            origin: String::new(),
+            no_lsp: false,
+            direct: true,
+            no_git: true,
+            cold: false,
+            config: String::new(),
+            json: false,
+            args: vec!["Engine::run".into()],
+        };
+        assert!(!should_use_lsp(&args, Some("hub"), || {
+            panic!("lspmux_reachable must not be called for remote brief")
+        }));
+        assert!(should_use_lsp(&args, None, || false));
+        let mut no_direct = args.clone();
+        no_direct.direct = false;
+        assert!(should_use_lsp(&no_direct, None, || true));
+        assert!(!should_use_lsp(&no_direct, None, || false));
+        let mut no_lsp = args;
+        no_lsp.no_lsp = true;
+        assert!(!should_use_lsp(&no_lsp, None, || true));
+    }
+
+    #[test]
+    fn render_brief_and_json_handle_source_host_and_doc_prefix() {
+        let mut pkt = BriefPacket {
+            query: "remote topic".into(),
+            source_host: Some("hub".into()),
+            budget: 1200,
+            code_anchors: vec![],
+            decisions_docs: vec![DocAnchor {
+                id: "laptop/proj:docs/a.md".into(),
+                corpus: "prose".into(),
+                origin_host: "laptop".into(),
+                path: "laptop:/srv/proj/docs/a.md".into(),
+                line: 14,
+                heading: String::new(),
+                excerpt: "Synced doc note.".into(),
+                secondary: false,
+                rerank: Some(0.88),
+            }],
+            work_items: vec![],
+            recent_commits: vec![],
+            session_excerpts: vec![],
+            next_calls: vec![],
+            notes: vec![],
+            ms: 42,
+        };
+        let rendered = render_brief(&pkt);
+        assert!(
+            rendered.starts_with("Brief: \"remote topic\"  (42 ms)\nHost: hub\n"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("laptop:/srv/proj/docs/a.md:14"),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.contains("laptop:laptop:"),
+            "must not double-prefix origin_host: {rendered}"
+        );
+        let v = serde_json::to_value(&pkt).unwrap();
+        assert_eq!(v["source_host"], "hub");
+
+        pkt.source_host = None;
+        let local_rendered = render_brief(&pkt);
+        assert!(
+            !local_rendered.contains("Host:"),
+            "local brief omits Host header: {local_rendered}"
+        );
+        let local_v = serde_json::to_value(&pkt).unwrap();
+        assert!(
+            local_v.get("source_host").is_none(),
+            "local JSON omits source_host: {local_v}"
+        );
+    }
+
+    #[test]
+    fn compile_brief_with_source_host_sets_field_and_skips_local_lsp() {
+        let res = agent_index::remote::empty_result("Engine::run");
+        let args = BriefArgs {
+            budget: 1200,
+            project: String::new(),
+            under: String::new(),
+            host: "hub".into(),
+            origin: String::new(),
+            no_lsp: false,
+            direct: true,
+            no_git: true,
+            cold: false,
+            config: String::new(),
+            json: false,
+            args: vec!["Engine::run".into()],
+        };
+        let pkt = compile_brief(
+            &res,
+            "Engine::run",
+            1200,
+            Path::new("/tmp"),
+            &args,
+            Some("hub"),
+            Instant::now(),
+        );
+        assert_eq!(pkt.source_host.as_deref(), Some("hub"));
+        assert!(pkt.code_anchors.is_empty());
     }
 }

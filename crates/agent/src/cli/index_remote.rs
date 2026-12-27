@@ -33,6 +33,9 @@ pub(crate) fn logged_query(query: &str, queries: &[String]) -> String {
 use super::remote::{canonical_host, is_remote_host, trusted_hosts};
 use super::root::Ctx;
 
+/// Timeout for cross-host `index` RPC calls (search, brief, and view queries).
+pub(crate) const REMOTE_INDEX_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Whether this search asks another host's index: `--host` names another
 /// host, or this host has no index of its own.
 pub(crate) fn wants_remote(ctx: &Ctx, a: &SearchArgs, cfg: &Config) -> anyhow::Result<bool> {
@@ -43,23 +46,33 @@ pub(crate) fn wants_remote(ctx: &Ctx, a: &SearchArgs, cfg: &Config) -> anyhow::R
     Ok(!has_local_index(ctx, &a.store, cfg)?)
 }
 
+/// Project names currently indexed in this host's local SQLite ledger, sorted
+/// alphabetically. Returns an empty list without creating the database file
+/// when no local ledger exists yet.
+pub(crate) fn local_sqlite_projects(ctx: &Ctx, cfg: &Config) -> anyhow::Result<Vec<String>> {
+    let path = cfg.ledger_path(agent_index::path_beside(&ctx.cfg().database_path));
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let ix = agent_index::Index::open(&path)?;
+    let mut st = ix
+        .conn
+        .prepare("SELECT name FROM entities WHERE kind = 'project' ORDER BY name")?;
+    let mut rows = st.query([])?;
+    let mut names = Vec::new();
+    while let Some(r) = rows.next()? {
+        names.push(r.get::<_, String>(0)?);
+    }
+    Ok(names)
+}
+
 /// This host has an index: the pg store is configured, or the SQLite one
 /// holds a project.
 fn has_local_index(ctx: &Ctx, store: &str, cfg: &Config) -> anyhow::Result<bool> {
     if cfg.wants_pg(store)? {
         return Ok(true);
     }
-    let path = cfg.ledger_path(agent_index::path_beside(&ctx.cfg().database_path));
-    if !path.exists() {
-        return Ok(false);
-    }
-    let ix = agent_index::Index::open(&path)?;
-    let n: i64 = ix.conn.query_row(
-        "SELECT count(*) FROM entities WHERE kind = 'project'",
-        [],
-        |r| r.get(0),
-    )?;
-    Ok(n > 0)
+    Ok(!local_sqlite_projects(ctx, cfg)?.is_empty())
 }
 
 /// Exposed for `agent index push` hub discovery.
@@ -229,6 +242,252 @@ pub(crate) fn run_remote_search(ctx: &Ctx, a: &SearchArgs, cfg: &Config) -> anyh
     Ok(())
 }
 
+/// Parameters for querying remote host(s) over the bus on behalf of
+/// `agent index brief`.
+pub(crate) struct RemoteBriefAsk<'a> {
+    pub query: &'a str,
+    pub project: &'a str,
+    pub under: &'a str,
+    pub origin: &'a str,
+    pub limit: usize,
+}
+
+/// Result of a remote index search compiled for `agent index brief`.
+#[derive(Debug, Clone)]
+pub(crate) struct RemoteBriefResult {
+    /// Answering host name(s), comma-separated when multiple hosts answered.
+    pub host: String,
+    /// Search result after [`mark_here_for_host`].
+    pub result: agent_index::query::SearchResult,
+    /// Non-fatal hints returned by answering host(s).
+    pub hints: Vec<String>,
+}
+
+fn brief_ask(ctx: &Ctx, cfg: &Config, req: &RemoteBriefAsk<'_>) -> Ask {
+    Ask {
+        query: req.query.to_string(),
+        queries: Vec::new(),
+        kind: String::new(),
+        project: req.project.to_string(),
+        limit: req.limit,
+        corpus: String::new(),
+        lexical: std::env::var("AGENT_INDEX_LEXICAL").unwrap_or_default(),
+        rerank: false,
+        caller_project: caller_project(cfg),
+        who: std::env::var("AGENT_NAME").unwrap_or_default(),
+        host: ctx.cfg().host.clone(),
+        origin: req.origin.to_string(),
+    }
+}
+
+fn finish_remote_brief_answers(
+    ctx: &Ctx,
+    cfg: &Config,
+    query: &str,
+    mut answers: Vec<Answer>,
+) -> anyhow::Result<RemoteBriefResult> {
+    let home = dirs_home();
+    let this_host = ctx.cfg().host.clone();
+    for ans in &mut answers {
+        mark_here_for_host(cfg, ans, &home, &this_host);
+    }
+    merge_remote_answers(query, answers)
+        .ok_or_else(|| anyhow::anyhow!("remote index search returned no result"))
+}
+
+/// Queries remote index host(s) over the bus for `agent index brief`
+/// (explicit `--host`, or automatic routing when this host has no local index).
+pub(crate) fn query_remote_for_brief(
+    ctx: &Ctx,
+    cfg: &Config,
+    host: &str,
+    req: &RemoteBriefAsk<'_>,
+) -> anyhow::Result<RemoteBriefResult> {
+    if !req.under.is_empty() {
+        anyhow::bail!(
+            "--under names a path on this host, and the answer comes from another host's index: --project P narrows it there"
+        );
+    }
+    let ask = brief_ask(ctx, cfg, req);
+    let answers: Vec<Answer> = ask_index(ctx, host, &ask, |h, v| {
+        let mut ans: Answer = serde_json::from_value(v)?;
+        ans.host = h.to_string();
+        Ok(ans.indexed.then_some(ans))
+    })?;
+    finish_remote_brief_answers(ctx, cfg, req.query, answers)
+}
+
+/// Opportunistically queries remote index host(s) over the agent bus when a
+/// bus and at least one remote host advertising `serves/index` are available.
+/// Returns `Ok(None)` when `--under` is set, no bus runs locally, or no remote
+/// host serves an index.
+pub(crate) fn try_query_remote_for_brief(
+    ctx: &Ctx,
+    cfg: &Config,
+    req: &RemoteBriefAsk<'_>,
+) -> anyhow::Result<Option<RemoteBriefResult>> {
+    if !req.under.is_empty() {
+        return Ok(None);
+    }
+    let nc = match ctx.bus_connect() {
+        Ok(nc) => nc,
+        Err(e) if agent_bus::is_no_bus(&e) => return Ok(None),
+        Err(e) => return Err(e.context("connecting to the agent bus")),
+    };
+    let hosts = match index_hosts(ctx, &nc) {
+        Ok(h) => h,
+        Err(e) => {
+            nc.close();
+            return Err(e);
+        }
+    };
+    if hosts.is_empty() {
+        nc.close();
+        return Ok(None);
+    }
+    let ask = brief_ask(ctx, cfg, req);
+    let answers: Vec<Answer> = ask_hosts(ctx, nc, hosts, false, &ask, |h, v| {
+        let mut ans: Answer = serde_json::from_value(v)?;
+        ans.host = h.to_string();
+        Ok(ans.indexed.then_some(ans))
+    })?;
+    finish_remote_brief_answers(ctx, cfg, req.query, answers).map(Some)
+}
+
+/// Combines one or more remote [`Answer`]s into a single [`RemoteBriefResult`].
+/// Single-host answers preserve the original [`agent_index::query::SearchResult`]
+/// verbatim.
+pub(crate) fn merge_remote_answers(query: &str, answers: Vec<Answer>) -> Option<RemoteBriefResult> {
+    let mut with_res: Vec<(String, agent_index::query::SearchResult, Option<String>)> = answers
+        .into_iter()
+        .filter_map(|a| a.result.map(|r| (a.host, r, a.hint)))
+        .collect();
+    if with_res.is_empty() {
+        return None;
+    }
+    if with_res.len() == 1 {
+        let (host, result, hint) = with_res.remove(0);
+        return Some(RemoteBriefResult {
+            host,
+            result,
+            hints: hint.into_iter().collect(),
+        });
+    }
+    let mut hosts: Vec<String> = Vec::new();
+    let mut hints: Vec<String> = Vec::new();
+    let mut merged = remote::empty_result(query);
+    let any_groups = with_res.iter().any(|(_, r, _)| r.groups.is_some());
+    let mut group_order: Vec<String> = Vec::new();
+    let mut group_map: std::collections::HashMap<String, agent_index::query::Group> =
+        std::collections::HashMap::new();
+    let mut seen_flat: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
+    let mut seen_group: std::collections::HashSet<(String, String, String)> =
+        std::collections::HashSet::new();
+
+    for (host, r, hint) in with_res {
+        if !host.is_empty() && !hosts.contains(&host) {
+            hosts.push(host.clone());
+        }
+        if let Some(h) = hint {
+            hints.push(format!("{host}: {h}"));
+        }
+        merged.candidates += r.candidates;
+        if merged.terms.is_empty() {
+            merged.terms = r.terms;
+        }
+        if merged.embedder.is_none() {
+            merged.embedder = r.embedder;
+        }
+        if merged.rerank.is_none() {
+            merged.rerank = r.rerank;
+        }
+        if any_groups {
+            if let Some(gs) = r.groups {
+                for g in gs {
+                    let entry = group_map.entry(g.corpus.clone()).or_insert_with(|| {
+                        group_order.push(g.corpus.clone());
+                        agent_index::query::Group {
+                            corpus: g.corpus.clone(),
+                            hits: Vec::new(),
+                            candidates: 0,
+                            budget: g.budget,
+                            note: g.note.clone(),
+                        }
+                    });
+                    entry.candidates += g.candidates;
+                    entry.budget = entry.budget.max(g.budget);
+                    for h in g.hits {
+                        if seen_group.insert((
+                            g.corpus.clone(),
+                            h.origin_host.clone(),
+                            h.id.clone(),
+                        )) {
+                            entry.hits.push(h);
+                        }
+                    }
+                    if !entry.hits.is_empty() {
+                        entry.note = None;
+                    } else if entry.note.is_none() {
+                        entry.note = g.note;
+                    }
+                }
+            } else {
+                for h in &r.hits {
+                    let corpus = if h.file_kind == "doc" || h.kind == "section" {
+                        "prose"
+                    } else {
+                        "code"
+                    };
+                    let entry = group_map.entry(corpus.to_string()).or_insert_with(|| {
+                        group_order.push(corpus.to_string());
+                        agent_index::query::Group {
+                            corpus: corpus.to_string(),
+                            hits: Vec::new(),
+                            candidates: 0,
+                            budget: 500,
+                            note: None,
+                        }
+                    });
+                    entry.candidates += 1;
+                    if seen_group.insert((corpus.to_string(), h.origin_host.clone(), h.id.clone()))
+                    {
+                        entry.hits.push(h.clone());
+                        entry.note = None;
+                    }
+                }
+            }
+        }
+        for h in r.hits {
+            if seen_flat.insert((h.origin_host.clone(), h.id.clone())) {
+                merged.hits.push(h);
+            }
+        }
+    }
+    let cmp_hits = |a: &agent_index::query::Hit, b: &agent_index::query::Hit| {
+        b.rerank
+            .unwrap_or(f64::NEG_INFINITY)
+            .total_cmp(&a.rerank.unwrap_or(f64::NEG_INFINITY))
+            .then_with(|| b.score.total_cmp(&a.score))
+    };
+    merged.hits.sort_by(cmp_hits);
+    if any_groups {
+        let mut groups = Vec::with_capacity(group_order.len());
+        for corpus in group_order {
+            if let Some(mut g) = group_map.remove(&corpus) {
+                g.hits.sort_by(cmp_hits);
+                groups.push(g);
+            }
+        }
+        merged.groups = Some(groups);
+    }
+    Some(RemoteBriefResult {
+        host: hosts.join(", "),
+        result: merged,
+        hints,
+    })
+}
+
 /// What to run to index this host, said when no index answers.
 const TO_INDEX_HERE: &str = "to index this host: agent index root add DIR, then agent index crawl";
 
@@ -241,7 +500,7 @@ fn ask_index<Req: serde::Serialize + Sync, T>(
     ctx: &Ctx,
     host: &str,
     req: &Req,
-    mut read: impl FnMut(&str, serde_json::Value) -> anyhow::Result<Option<T>>,
+    read: impl FnMut(&str, serde_json::Value) -> anyhow::Result<Option<T>>,
 ) -> anyhow::Result<Vec<T>> {
     let named = !host.is_empty();
     let nc = match ctx.bus_connect() {
@@ -275,7 +534,18 @@ fn ask_index<Req: serde::Serialize + Sync, T>(
             "nothing is indexed on this host, and no host on the bus says it serves an index (its bus holds rmux/HOST/serves/index while it does): {TO_INDEX_HERE}"
         );
     }
-    let rpc = RpcClient::new(nc.clone(), Duration::from_secs(30));
+    ask_hosts(ctx, nc, hosts, named, req, read)
+}
+
+fn ask_hosts<Req: serde::Serialize + Sync, T>(
+    ctx: &Ctx,
+    nc: agent_bus::Conn,
+    hosts: Vec<String>,
+    named: bool,
+    req: &Req,
+    mut read: impl FnMut(&str, serde_json::Value) -> anyhow::Result<Option<T>>,
+) -> anyhow::Result<Vec<T>> {
+    let rpc = RpcClient::new(nc.clone(), REMOTE_INDEX_TIMEOUT);
     let replies: Vec<(String, anyhow::Result<serde_json::Value>)> = std::thread::scope(|s| {
         let handles: Vec<_> = hosts
             .iter()
@@ -977,3 +1247,134 @@ pub(crate) fn answer_ask(ctx: &Ctx, cfg: &Config, ask: &Ask) -> anyhow::Result<A
 #[cfg(test)]
 #[path = "index_remote_test.rs"]
 mod index_remote_test;
+
+#[cfg(test)]
+mod remote_brief_tests {
+    use super::*;
+    use agent_index::query::{Group, Hit};
+
+    #[test]
+    fn remote_index_timeout_is_60s() {
+        assert_eq!(REMOTE_INDEX_TIMEOUT, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn merge_remote_answers_single_and_multi_host() {
+        assert!(merge_remote_answers("q", Vec::new()).is_none());
+
+        let mut r1 = remote::empty_result("q");
+        r1.candidates = 2;
+        r1.groups = Some(vec![Group {
+            corpus: "code".into(),
+            hits: vec![Hit {
+                rank: 1,
+                id: "alpha:src/a.rs".into(),
+                corpus: "code".into(),
+                kind: "file".into(),
+                project: "alpha".into(),
+                path: "h1:/srv/alpha/src/a.rs".into(),
+                rerank: Some(0.80),
+                score: 0.5,
+                ..Default::default()
+            }],
+            candidates: 2,
+            budget: 500,
+            note: None,
+        }]);
+        let single = merge_remote_answers(
+            "q",
+            vec![Answer {
+                host: "h1".into(),
+                indexed: true,
+                result: Some(r1.clone()),
+                hint: Some("warm".into()),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        assert_eq!(single.host, "h1");
+        assert_eq!(single.hints, vec!["warm"]);
+        assert_eq!(
+            single.result.groups.as_ref().unwrap()[0].hits[0].id,
+            "alpha:src/a.rs"
+        );
+
+        let mut r2 = remote::empty_result("q");
+        r2.candidates = 3;
+        r2.groups = Some(vec![
+            Group {
+                corpus: "code".into(),
+                hits: vec![
+                    Hit {
+                        rank: 1,
+                        id: "beta:src/b.rs".into(),
+                        corpus: "code".into(),
+                        kind: "file".into(),
+                        project: "beta".into(),
+                        path: "h2:/srv/beta/src/b.rs".into(),
+                        rerank: Some(0.95),
+                        score: 0.7,
+                        ..Default::default()
+                    },
+                    Hit {
+                        rank: 2,
+                        id: "alpha:src/a.rs".into(),
+                        corpus: "code".into(),
+                        kind: "file".into(),
+                        project: "alpha".into(),
+                        path: "h2:/srv/alpha/src/a.rs".into(),
+                        rerank: Some(0.75),
+                        score: 0.4,
+                        ..Default::default()
+                    },
+                ],
+                candidates: 3,
+                budget: 500,
+                note: None,
+            },
+            Group {
+                corpus: "work".into(),
+                hits: vec![Hit {
+                    rank: 1,
+                    id: "work:hub-t1".into(),
+                    corpus: "work".into(),
+                    kind: "task".into(),
+                    rerank: Some(0.70),
+                    ..Default::default()
+                }],
+                candidates: 1,
+                budget: 200,
+                note: None,
+            },
+        ]);
+        let multi = merge_remote_answers(
+            "q",
+            vec![
+                Answer {
+                    host: "h1".into(),
+                    indexed: true,
+                    result: Some(r1),
+                    hint: Some("h1 note".into()),
+                    ..Default::default()
+                },
+                Answer {
+                    host: "h2".into(),
+                    indexed: true,
+                    result: Some(r2),
+                    ..Default::default()
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(multi.host, "h1, h2");
+        assert_eq!(multi.hints, vec!["h1: h1 note"]);
+        assert_eq!(multi.result.candidates, 5);
+        let groups = multi.result.groups.as_ref().unwrap();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].corpus, "code");
+        let code_ids: Vec<&str> = groups[0].hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(code_ids, vec!["beta:src/b.rs", "alpha:src/a.rs"]);
+        assert_eq!(groups[1].corpus, "work");
+        assert_eq!(groups[1].hits[0].id, "work:hub-t1");
+    }
+}
