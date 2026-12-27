@@ -5015,7 +5015,7 @@ async fn p2_1_quic_loopback_rt_channel_preserves_32_datagrams_emits_zero_telemet
         .await
         .unwrap();
 
-    let (saw_dgram, saw_telem) = tokio::task::spawn_blocking(move || {
+    let (scene_std, saw_dgram, saw_telem) = tokio::task::spawn_blocking(move || {
         let mut rd = scene_std;
         let mut saw_dgram = false;
         let mut saw_telem = None;
@@ -5034,7 +5034,7 @@ async fn p2_1_quic_loopback_rt_channel_preserves_32_datagrams_emits_zero_telemet
                 break;
             }
         }
-        (saw_dgram, saw_telem)
+        (rd, saw_dgram, saw_telem)
     })
     .await
     .unwrap();
@@ -5055,6 +5055,7 @@ async fn p2_1_quic_loopback_rt_channel_preserves_32_datagrams_emits_zero_telemet
         .await
         .expect("scene pump cancel")
         .unwrap();
+    drop(scene_std);
     cli_ep.close(quinn::VarInt::from_u32(0), b"done");
     srv_ep.close(quinn::VarInt::from_u32(0), b"done");
 }
