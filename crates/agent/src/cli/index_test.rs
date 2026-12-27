@@ -178,6 +178,55 @@ fn index_root_crawl_search_show_tree() {
     assert!(out.starts_with("Removed root @dev ") && out.contains("2 projects found under it: alpha, beta."), "{out}");
 }
 
+/// `agent index stale --config FILE` reads `[ledger].path` from `FILE` on
+/// sqlite instead of opening the default `index.db` beside `rmuxai.db`.
+#[test]
+fn index_stale_respects_config_on_sqlite() {
+    let mut env = TestEnv::new();
+    let root = tree(&env);
+
+    // Populate a separate sqlite ledger named by `--config`; leave the default
+    // `index.db` beside `rmuxai.db` absent.
+    let alt_dir = env.dir.path().join("alt");
+    std::fs::create_dir_all(&alt_dir).unwrap();
+    let alt_db = alt_dir.join("custom-index.db");
+    let ix = agent_index::Index::open(&alt_db).unwrap();
+    agent_index::roots::add_root(&ix, &root, "full").unwrap();
+    drop(ix);
+
+    let cfg_path = env.dir.path().join("index.toml");
+    let alt_db_toml = serde_json::to_string(&alt_db.to_string_lossy()).unwrap();
+    std::fs::write(
+        &cfg_path,
+        format!("[store]\nkind = \"sqlite\"\n\n[ledger]\npath = {alt_db_toml}\n"),
+    )
+    .unwrap();
+    let cfg_str = cfg_path.to_str().unwrap();
+
+    must(&mut env, &["index", "crawl", "--config", cfg_str]);
+    let out = must(
+        &mut env,
+        &[
+            "index",
+            "stale",
+            "--config",
+            cfg_str,
+            "--project",
+            "alpha",
+            "--json",
+        ],
+    );
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(
+        v["counts"]["seed"].as_u64().unwrap_or(0) > 0,
+        "expected seed freshness counts from configured ledger, got: {out}"
+    );
+    assert!(
+        !env.dir.path().join("index.db").exists(),
+        "stale --config must not open or create the default index.db"
+    );
+}
+
 /// The work corpus from the task store: every report (an imported one keeps
 /// its legacy record in its text), closed tasks only, human notes only
 /// (no transitions or claims), the task → report link as a note edge; read

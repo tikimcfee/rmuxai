@@ -424,7 +424,7 @@ fn run_stale(ctx: &Ctx, a: &StaleArgs) -> anyhow::Result<()> {
     let s = if let Some(pg) = pg_read(&a.store, &a.config)? {
         agent_index::pg::view::stale(&pg, &a.project, limit)?
     } else {
-        let ix = open(ctx)?;
+        let ix = open_with(ctx, &a.config)?;
         require_projects(&ix)?;
         view::stale(&ix.conn, &a.project, limit)?
     };
