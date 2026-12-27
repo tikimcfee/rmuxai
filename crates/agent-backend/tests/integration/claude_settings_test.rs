@@ -61,6 +61,15 @@ fn test_install_claude_hooks() {
     for event in namedagents::CLAUDE_HOOK_EVENTS {
         assert_eq!(ours.get(*event), Some(&vec![want.clone()]), "{event}");
     }
+    // PostToolUse gets 25 s (above default 20 s index probe timeout); others stay at 10 s.
+    assert_eq!(
+        got["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"], 25,
+        "PostToolUse timeout"
+    );
+    assert_eq!(
+        got["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"], 10,
+        "PreToolUse timeout"
+    );
     // The person's own hook stays, beside ours.
     let stop = got["hooks"]["Stop"].as_array().unwrap();
     assert!(
@@ -88,6 +97,18 @@ fn test_install_claude_hooks() {
         std::fs::read(&path).unwrap(),
         before,
         "a second install rewrote the file"
+    );
+
+    // Existing PostToolUse with legacy timeout 10 is upgraded to 25 without --force.
+    let downgraded = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("\"timeout\": 25", "\"timeout\": 10");
+    std::fs::write(&path, &downgraded).unwrap();
+    let r = namedagents::install_claude_hooks(&path, bin, &backups, false).unwrap();
+    assert!(r.changed, "expected PostToolUse timeout upgrade");
+    assert_eq!(
+        read_json(&path)["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"],
+        25
     );
     let st = namedagents::claude_hooks_status(&path, bin).unwrap();
     for event in namedagents::CLAUDE_HOOK_EVENTS {

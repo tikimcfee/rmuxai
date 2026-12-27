@@ -199,7 +199,7 @@ pub struct Ledger {
     pub path: String,
 }
 
-/// The query log: one JSON line per search, show, tree and related, for
+/// The query log: one JSON line per search, brief, show, tree and related, for
 /// `agent index usage`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -246,7 +246,7 @@ impl Default for ProbeConfig {
             hint: true,
             max_files: 3,
             max_per_session: 8,
-            timeout_ms: 2000,
+            timeout_ms: 20_000,
         }
     }
 }

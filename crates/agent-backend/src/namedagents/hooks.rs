@@ -11,6 +11,11 @@ use crate::gojson;
 /// Bounds each hook; `agent report` is a local DB write.
 pub(crate) const HOOK_TIMEOUT_SEC: i64 = 10;
 
+/// Bounds Claude Code's `PostToolUse` hook, which also runs the index probe
+/// (`[probe].timeout_ms`, default 20 s) so CPU reranking completes before the
+/// harness kills the hook.
+pub(crate) const POST_TOOL_USE_HOOK_TIMEOUT_SEC: i64 = 25;
+
 /// A hook entry both CLIs' settings take.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct HookCommand {

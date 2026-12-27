@@ -25,7 +25,8 @@ use serde::Serialize;
 
 use super::command::{ArgRule, Def, Doc};
 use super::index::{
-    abs_dir, caller_project, cwd_string, int_flag, load_config, nudge_watcher, pg_answer,
+    abs_dir, caller_project, corpus_tops, cwd_string, int_flag, load_config, log_call, log_common,
+    nudge_watcher, pg_answer, top_paths,
 };
 use super::root::Ctx;
 
@@ -217,6 +218,38 @@ fn is_zero_usize(n: &usize) -> bool {
     *n == 0
 }
 
+fn log_brief_call(
+    host: &str,
+    cfg: &agent_index::config::Config,
+    a: &BriefArgs,
+    query: &str,
+    t0: Instant,
+    pg: bool,
+    search_res: &anyhow::Result<SearchResult>,
+) {
+    let mut e = agent_index::qlog::Entry::new("brief", query);
+    e.host = host.to_string();
+    if let Ok(r) = search_res {
+        e.embed_on = r.embedder.as_ref().map(|x| x.on.clone());
+        e.miss = agent_index::remote::miss(r);
+        e.corpus_top = corpus_tops(r);
+    }
+    e.flag("project", a.project.as_str(), a.project.is_empty());
+    e.flag("under", a.under.as_str(), a.under.is_empty());
+    e.flag("origin", a.origin.as_str(), a.origin.is_empty());
+    e.flag("budget", a.budget, a.budget == 1200);
+    e.flag("no_lsp", a.no_lsp, !a.no_lsp);
+    e.flag("direct", a.direct, !a.direct);
+    e.flag("no_git", a.no_git, !a.no_git);
+    e.flag("cold", a.cold, !a.cold);
+    log_common(&mut e, "", &a.config, a.json);
+    let top_res: anyhow::Result<Vec<String>> = match search_res {
+        Ok(r) => Ok(top_paths(r)),
+        Err(err) => Err(anyhow::anyhow!("{err:#}")),
+    };
+    log_call(cfg, e, t0, pg, &top_res);
+}
+
 fn run_brief(ctx: &Ctx, a: &BriefArgs) -> anyhow::Result<()> {
     let t0 = Instant::now();
     let budget = int_flag(a.budget, "budget")?;
@@ -226,14 +259,23 @@ fn run_brief(ctx: &Ctx, a: &BriefArgs) -> anyhow::Result<()> {
     }
 
     let loaded = load_config(&a.config)?;
-    let search_res = if loaded.config.wants_pg("")? {
-        run_brief_pg(ctx, &loaded.config, a, &query)?
+    let pg = loaded.config.wants_pg("")?;
+    let search_res = if pg {
+        run_brief_pg(ctx, &loaded.config, a, &query)
     } else {
-        run_brief_sqlite(ctx, &loaded.config, a, &query)?
+        run_brief_sqlite(ctx, &loaded.config, a, &query)
     };
-
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let packet = compile_brief(&search_res, &query, budget, &cwd, a, t0);
+    let host = &ctx.cfg().host;
+    let packet = match &search_res {
+        Ok(r) => {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            Some(compile_brief(r, &query, budget, &cwd, a, t0))
+        }
+        Err(_) => None,
+    };
+    log_brief_call(host, &loaded.config, a, &query, t0, pg, &search_res);
+    search_res?;
+    let packet = packet.expect("packet compiled on Ok(search_res)");
 
     if a.json {
         return ctx.print_json(&packet);
@@ -1779,5 +1821,77 @@ mod tests {
         assert!(rendered.contains("## History & Open Work"), "{rendered}");
         assert!(rendered.contains("## Next Calls"), "{rendered}");
         assert!(tokens(&rendered) <= 300, "tok={}", tokens(&rendered));
+    }
+
+    #[test]
+    fn brief_logs_to_query_log_for_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("queries.jsonl");
+        let mut cfg = agent_index::config::Config::default();
+        cfg.log.enabled = true;
+        cfg.log.path = log_path.to_string_lossy().into_owned();
+
+        let args = BriefArgs {
+            budget: 1200,
+            project: "rmuxai".into(),
+            under: String::new(),
+            origin: String::new(),
+            no_lsp: true,
+            direct: false,
+            no_git: false,
+            cold: false,
+            config: String::new(),
+            json: false,
+            args: vec!["stage2".into(), "cascade".into()],
+        };
+        let mut r = agent_index::remote::empty_result("stage2 cascade");
+        r.hits.push(Hit {
+            path: "/repo/crates/agent-index/src/pg/rerank.rs".into(),
+            line: 42,
+            corpus: "code".into(),
+            ..Default::default()
+        });
+        log_brief_call(
+            "workstation",
+            &cfg,
+            &args,
+            "stage2 cascade",
+            Instant::now(),
+            true,
+            &Ok(r),
+        );
+        // Empty result logs as a miss, and Err logs as a failed call.
+        let empty = agent_index::remote::empty_result("missing topic");
+        log_brief_call(
+            "workstation",
+            &cfg,
+            &args,
+            "missing topic",
+            Instant::now(),
+            true,
+            &Ok(empty),
+        );
+        log_brief_call(
+            "workstation",
+            &cfg,
+            &args,
+            "broken brief",
+            Instant::now(),
+            true,
+            &Err(anyhow::anyhow!("index server down")),
+        );
+
+        let usage = agent_index::qlog::usage(&log_path, None, true).unwrap();
+        assert_eq!(usage.entries, 3);
+        assert_eq!(usage.errors, 1);
+        let counts: usize = usage.by_day.values().filter_map(|m| m.get("brief")).sum();
+        assert_eq!(
+            counts, 3,
+            "expected brief to be tallied in usage: {usage:?}"
+        );
+        let misses = agent_index::qlog::misses(&log_path, None, None, true).unwrap();
+        assert_eq!(misses.len(), 1);
+        assert_eq!(misses[0].command, "brief");
+        assert_eq!(misses[0].query, "missing topic");
     }
 }

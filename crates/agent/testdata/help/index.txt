@@ -53,7 +53,7 @@ Available Commands:
   tree        Print a map of a project or directory, with one-line summaries
   related     List an entity's neighbors by edge: dependencies, docs, tests, co-changes
   stale       List what needs a summary, by importance, and doc references that resolve nowhere
-  usage       Count the logged searches, shows, trees and relateds, by agent and by day
+  usage       Count the logged searches, briefs, shows, trees and relateds, by agent and by day
   misses      List the searches that found nothing useful, with the host that asked
   gaps        List the text searches that found files the index's answer missed
   eval        Measure the index against rg and fd on graded questions and session episodes

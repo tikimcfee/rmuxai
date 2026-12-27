@@ -12,8 +12,8 @@ use super::load_config;
 
 pub const USAGE: Doc = Doc {
     use_line: "usage",
-    short: "Count the logged searches, shows, trees and relateds, by agent and by day",
-    long: r#"Usage reads the query log (one JSON line per search, show, tree and
+    short: "Count the logged searches, briefs, shows, trees and relateds, by agent and by day",
+    long: r#"Usage reads the query log (one JSON line per search, brief, show, tree and
 related: when, which agent from AGENT_NAME, the command, query and flags,
 the top five paths, the time taken and the configuration's fingerprint),
 and counts the calls by agent and command and by day, with each
@@ -397,7 +397,7 @@ fn run_gaps(ctx: &Ctx, a: &GapsArgs) -> anyhow::Result<()> {
 
 /// Logs one read command to the query log ([log]; agent_index::qlog):
 /// how long it took, its top paths or its error. Never fails.
-pub(super) fn log_call(
+pub(crate) fn log_call(
     cfg: &agent_index::config::Config,
     mut e: agent_index::qlog::Entry,
     t0: std::time::Instant,
@@ -444,7 +444,7 @@ pub(crate) fn corpus_tops(r: &agent_index::SearchResult) -> BTreeMap<String, Str
 }
 
 /// The flags every read command shares, for the log.
-pub(super) fn log_common(e: &mut agent_index::qlog::Entry, store: &str, config: &str, json: bool) {
+pub(crate) fn log_common(e: &mut agent_index::qlog::Entry, store: &str, config: &str, json: bool) {
     e.flag("store", store, store.is_empty());
     e.flag("config", config, config.is_empty());
     e.flag("json", json, !json);

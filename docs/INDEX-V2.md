@@ -422,7 +422,7 @@ copy.
 
 **The ask.** Only the warm server (`agent index serve`) is asked, for the
 `code`, `prose` and `work` corpora, as caller `probe:<agent>`, within
-`[probe].timeout_ms` (2,000; the hook's own limit is 10 s); no server (no
+`[probe].timeout_ms` (20,000; the `PostToolUse` hook's own limit is 25 s); no server (no
 socket, or a refused connection) is `index server down`, any other
 failure `index error`. The answer's first 8 file hits (files, symbols,
 sections; never a directory or project) are compared with the search's.
@@ -1534,7 +1534,7 @@ the code:
   which older binaries refuse; it comes with the next one). `[store]`,
   `[ledger]` and `[log]` are left out of it: they say where things are,
   not what a search answers.
-- **The query log**: each `search`, `show`, `tree` and `related` appends
+- **The query log**: each `search`, `brief`, `show`, `tree` and `related` appends
   one JSON line to `~/.local/share/rmuxai/index-queries.jsonl`: the
   time, the agent (`AGENT_NAME`, else null), the command, its query and
   the flags given, the top five paths, the time taken, the store and the
@@ -1565,7 +1565,7 @@ The sections:
 | `[store]` | the store a command uses when neither `--store` nor `AGENT_INDEX_STORE` says: `kind` ("" is sqlite, or `pg`), and the pg store's `url` and `schema` when `AGENT_INDEX_PG` and `AGENT_INDEX_PG_SCHEMA` aren't set ("" is `idx`); not in the fingerprint |
 | `[ledger]` | `path`: the crawl's ledger ("" is `index.db` beside the binary's `rmuxai.db`, which ties it to one copy of the binary); every sync of a schema should use the ledger the schema was built from; not in the fingerprint |
 | `[log]` | the query log: `enabled` (true) and `path` ("" is `$XDG_DATA_HOME/rmuxai/index-queries.jsonl`); not in the fingerprint |
-| `[probe]` | the hook's probes of agents' own text searches: `enabled` (true), `hint` (true), `max_files` (3), `max_per_session` (8), `timeout_ms` (2,000); not in the fingerprint; see "Probes" |
+| `[probe]` | the hook's probes of agents' own text searches: `enabled` (true), `hint` (true), `max_files` (3), `max_per_session` (8), `timeout_ms` (20,000); not in the fingerprint; see "Probes" |
 | `[watch]` | `agent index watch`: `socket` ("" is `index-watch.sock` beside the ledger), `settle_ms` (1,000), `max_wait_ms` (10,000), `git_lock_ms` (60,000), `tidy_quiet_s` (600), `tidy_every_s` (3,600), `embed_workers` (4: the embedder's threads in the watcher, with bge alone; a bulk `agent index embed` takes half the logical CPUs), `cpu_texts` (2: with the embedder's server down, the cards and windows a flush embeds on the CPU; the rest wait); not in the fingerprint |
 | `[cross]` | answers that span projects, every switch off: `route` (`route_cards` 60, `route_per_project` 3, `route_summary_best` 3, the lists' weights `route_summary` 0, `route_dense` 0, `route_fused` 1, `route_names` 1, `route_fused_depth` 100, `route_projects` 2, `route_ratio` 0.5, `route_caller` false), `split` (`split_depth` 30, `split_raise` 1), `slots` (`slot_min` 5, `slot_cap` 0.6, `slot_projects` 2, `pool_depth` 0: the reranker's `flat_depth`), `top_cap` (0), `own_project` (0: the priors stand), `touched` (`touched_seeds` 10, `touched_max` 10, `touched_weight` 1, `touched_cross` 1); at its defaults the fingerprint is the one from before the section; see "Across projects" |
 | `[remote]` | where another host's answers are on this host: `roots` (each root there by id, `@dev`, to the directory here; `~` is home; a root not named is looked for at its path there) and `projects` (a project named differently here, by its name there, to its directory under its root here, or absolute); not in the fingerprint; see "Across hosts" |

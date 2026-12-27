@@ -13,7 +13,7 @@ use agent_base::gostd::{filepath, os};
 use agent_base::util::{shell_quote, split_shell_words, write_file_atomic};
 use anyhow::Context;
 
-use super::hooks::HOOK_TIMEOUT_SEC;
+use super::hooks::{HOOK_TIMEOUT_SEC, POST_TOOL_USE_HOOK_TIMEOUT_SEC};
 use crate::gojson::{self, Value};
 
 /// The events rmuxai's hook is registered on.
@@ -117,6 +117,14 @@ pub fn remove_claude_hooks(
     edit_hooks(path, binary, backup_dir, false, true)
 }
 
+fn hook_timeout_sec(event: &str) -> i64 {
+    if event == "PostToolUse" {
+        POST_TOOL_USE_HOOK_TIMEOUT_SEC
+    } else {
+        HOOK_TIMEOUT_SEC
+    }
+}
+
 fn edit_hooks(
     path: &str,
     binary: &str,
@@ -137,7 +145,8 @@ fn edit_hooks(
     }
     let mut changed = false;
     let want = claude_hook_command(binary);
-    for groups in hooks.values_mut() {
+    for (event, groups) in hooks.iter_mut() {
+        let want_timeout = Value::Number(hook_timeout_sec(event).to_string());
         let mut kept = Vec::new();
         for mut g in groups.drain(..) {
             let Value::Object(group) = &mut g else {
@@ -151,19 +160,23 @@ fn edit_hooks(
             };
             let mut keep_inner = Vec::new();
             for h in &inner {
-                let c = match h {
-                    Value::Object(cmd) => cmd.get("command").and_then(Value::as_str).unwrap_or(""),
-                    _ => "",
+                let (c, cur_timeout) = match h {
+                    Value::Object(cmd) => (
+                        cmd.get("command").and_then(Value::as_str).unwrap_or(""),
+                        cmd.get("timeout"),
+                    ),
+                    _ => ("", None),
                 };
                 if !is_our_hook(c, binary) {
                     keep_inner.push(h.clone());
                     continue;
                 }
-                changed = changed || !install || c != want;
+                changed = changed || !install || c != want || cur_timeout != Some(&want_timeout);
                 if install {
                     let mut cmd = h.clone();
                     if let Value::Object(m) = &mut cmd {
                         m.insert("command".to_string(), Value::String(want.clone()));
+                        m.insert("timeout".to_string(), want_timeout.clone());
                     }
                     keep_inner.push(cmd);
                 }
@@ -184,7 +197,7 @@ fn edit_hooks(
                 cmd.insert("command".to_string(), Value::String(want.clone()));
                 cmd.insert(
                     "timeout".to_string(),
-                    Value::Number(HOOK_TIMEOUT_SEC.to_string()),
+                    Value::Number(hook_timeout_sec(event).to_string()),
                 );
                 let mut group = BTreeMap::new();
                 group.insert("matcher".to_string(), Value::String(String::new()));

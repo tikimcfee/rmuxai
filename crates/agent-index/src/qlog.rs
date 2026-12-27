@@ -1,5 +1,5 @@
 //! The query log (docs/INDEX-V2.md, "Usage"): one JSON line per search,
-//! show, tree and related call, appended to a file in the user's data
+//! brief, show, tree and related call, appended to a file in the user's data
 //! directory (`[log]` in the configuration), so `agent index usage` can say
 //! who asks what, how often and how fast. Writing it never fails or slows a
 //! command: one append, and any error is dropped.
@@ -17,7 +17,7 @@ pub struct Entry {
     pub time: String,
     /// The agent that asked (`AGENT_NAME`), else null.
     pub agent: Option<String>,
-    /// search, show, tree, related.
+    /// search, brief, show, tree, related.
     pub command: String,
     /// The query, or the id or path asked about.
     pub query: String,

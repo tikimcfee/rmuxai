@@ -435,8 +435,9 @@ fn search_notes(
 const SEEN_BEFORE: usize = 3;
 
 /// How long intake waits for the index server's answer (a bound on a
-/// command a person is waiting for, not a liveness wait).
-const SEEN_BEFORE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// command a person is waiting for, not a liveness wait; large enough for
+/// CPU Stage 1 reranking even under concurrent load).
+const SEEN_BEFORE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// A work item intake found like the one being filed: its id, its state
 /// label (`DONE:commit`) and its seed (problem and fix).

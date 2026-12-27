@@ -44,7 +44,7 @@ pub use watch::{TOUCH, TouchArgs, WATCH, WatchArgs};
 
 // Crate-internal re-exports used by sibling CLI modules (`index_brief`,
 // `index_remote`, `index_probe`, `dream_proposals`, `task`, `friction`, `spawn`).
-pub(crate) use qlog::{corpus_tops, top_paths};
+pub(crate) use qlog::{corpus_tops, log_call, log_common, top_paths};
 pub(crate) use roots::skip_edit;
 pub(crate) use search::{answer_text, pg_answer, print_seen_before, print_seen_before_task};
 pub(crate) use views::related_text;
