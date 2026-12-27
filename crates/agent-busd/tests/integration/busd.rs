@@ -911,30 +911,55 @@ fn already_exited_and_mismatched_parent_pid_exit_cleanly() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn busd_runtime_uses_fixed_two_worker_pool() {
+fn busd_runtime_uses_fixed_worker_pool() {
+    let count_workers = |pid: u32| -> (usize, usize) {
+        let task_dir = format!("/proc/{pid}/task");
+        let mut busd_rt = 0usize;
+        let mut default_tokio = 0usize;
+        for entry in std::fs::read_dir(&task_dir).expect("read /proc/<pid>/task") {
+            let entry = entry.expect("task entry");
+            let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
+            match comm.trim() {
+                "busd-rt" => busd_rt += 1,
+                "tokio-rt-worker" => default_tokio += 1,
+                _ => {}
+            }
+        }
+        (busd_rt, default_tokio)
+    };
+
+    // Desktop/hub default uses a fixed 4-worker pool (Zenoh glue + QUIC DP pumps).
     let host = HostDir::new("pool");
     let mut proc = RunningBusd::start(&["--dir", host.dir().to_str().unwrap(), "--host", "pool"]);
-
-    let task_dir = format!("/proc/{}/task", proc.ready.pid);
-    let mut busd_rt = 0usize;
-    let mut default_tokio = 0usize;
-    for entry in std::fs::read_dir(&task_dir).expect("read /proc/<pid>/task") {
-        let entry = entry.expect("task entry");
-        let comm = std::fs::read_to_string(entry.path().join("comm")).unwrap_or_default();
-        match comm.trim() {
-            "busd-rt" => busd_rt += 1,
-            "tokio-rt-worker" => default_tokio += 1,
-            _ => {}
-        }
-    }
-    assert_eq!(busd_rt, 2, "expected exactly 2 busd-rt worker threads");
+    let (busd_rt, default_tokio) = count_workers(proc.ready.pid);
+    assert_eq!(busd_rt, 4, "expected exactly 4 busd-rt worker threads");
     assert_eq!(
         default_tokio, 0,
         "expected no default tokio-rt-worker threads"
     );
-
     assert_eq!(proc.sigterm_and_wait().code(), Some(0));
     assert_runtime_files_removed(host.dir());
+
+    // Tight-RAM `--dp-edge` profile stays on a fixed 2-worker pool.
+    let edge_host = HostDir::new("pool-edge");
+    let mut edge_proc = RunningBusd::start(&[
+        "--dir",
+        edge_host.dir().to_str().unwrap(),
+        "--host",
+        "pool-edge",
+        "--dp-edge",
+    ]);
+    let (edge_rt, edge_default) = count_workers(edge_proc.ready.pid);
+    assert_eq!(
+        edge_rt, 2,
+        "expected exactly 2 busd-rt worker threads under --dp-edge"
+    );
+    assert_eq!(
+        edge_default, 0,
+        "expected no default tokio-rt-worker threads under --dp-edge"
+    );
+    assert_eq!(edge_proc.sigterm_and_wait().code(), Some(0));
+    assert_runtime_files_removed(edge_host.dir());
 }
 
 // Even with kernel parent watch disabled (`--parent-pid 1`, yielding

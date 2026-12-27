@@ -42,8 +42,10 @@ mod tests;
 pub use channel::{
     ChannelAuditSink, ChannelInboundEvent, ChannelMux, ERR_SUPERSEDED, ERR_UNKNOWN_CHANNEL,
     ListenerAcceptNotice, ListenerRegistry, ListenerSlotGuard, ListenerSpec, MAX_PENDING_DATAGRAMS,
-    RegisteredListener, SplitChannelPumpParams, TelemetryTracker, TokenBucket,
-    effective_datagram_max_bps, run_split_channel_data_fd_pump, usable_datagram_payload,
+    OutboundDatagramQueue, RegisteredListener, SplitChannelPumpParams, TelemetryTracker,
+    TokenBucket, datagram_policy_for_capability, effective_datagram_max_bps,
+    is_sequential_rt_capability, run_split_channel_data_fd_pump, telemetry_enabled_for_policy,
+    usable_datagram_payload,
 };
 pub use close::{
     BridgeExitReason, BridgeOutcome, BridgeRole, ERR_BRIDGE_ERROR, ERR_CLIENT_CLOSED,
@@ -56,20 +58,25 @@ pub use config::{
     DEFAULT_KEEP_ALIVE_INTERVAL, DEFAULT_MAX_ACK_DELAY, DEFAULT_MAX_IDLE_TIMEOUT, DEFAULT_MIN_MTU,
     DEFAULT_MTU_MINIMUM_CHANGE, DEFAULT_MTU_UPPER_BOUND, DEFAULT_PACKET_THRESHOLD,
     DEFAULT_REORDERING_THRESHOLD, DEFAULT_RESOLVE_TIMEOUT, DESKTOP_DATAGRAM_RECEIVE_BUFFER,
-    DESKTOP_RECEIVE_WINDOW, DESKTOP_SEND_WINDOW, DESKTOP_STREAM_RECEIVE_WINDOW, DpConfig,
-    EDGE_DATAGRAM_RECEIVE_BUFFER, EDGE_RECEIVE_WINDOW, EDGE_SEND_WINDOW,
-    EDGE_STREAM_RECEIVE_WINDOW, HARD_MAX_DATAGRAM_BPS, MAX_ADHOC_PER_CALLER,
-    MAX_CHANNELS_PER_CALLER, MAX_CHANNELS_PER_HOST, PRIO_BACKGROUND, PRIO_CONTROL,
-    PRIO_INTERACTIVE, PRIO_MEDIA_STATE, PRIO_TRANSCRIPT, peer_dp_addr, priority_for_capability,
-    priority_for_service, priority_for_uni_stream,
+    DESKTOP_RECEIVE_WINDOW, DESKTOP_SEND_WINDOW, DESKTOP_STREAM_RECEIVE_WINDOW,
+    DESKTOP_UDP_SOCKET_BUFFER, DpConfig, EDGE_DATAGRAM_RECEIVE_BUFFER, EDGE_RECEIVE_WINDOW,
+    EDGE_SEND_WINDOW, EDGE_STREAM_RECEIVE_WINDOW, EDGE_UDP_SOCKET_BUFFER, HARD_MAX_DATAGRAM_BPS,
+    MAX_ADHOC_PER_CALLER, MAX_CHANNELS_PER_CALLER, MAX_CHANNELS_PER_HOST, PRIO_BACKGROUND,
+    PRIO_CONTROL, PRIO_INTERACTIVE, PRIO_MEDIA_STATE, PRIO_TRANSCRIPT, peer_dp_addr,
+    priority_for_capability, priority_for_service, priority_for_uni_stream,
 };
 pub use data_frame::{
-    DATA_FRAME_HEADER_LEN, DataFrame, DataFrameError, DataFrameOp, DataFrameOutbox,
-    DataFrameOutboxTokioExt, DataFrameReadStep, DataFrameReader, DataFrameReaderState,
+    DATA_FRAME_HEADER_LEN, DEFAULT_RT_DATAGRAM_FIFO_CAP, DEFAULT_RT_DATAGRAM_MAX_AGE, DataFrame,
+    DataFrameError, DataFrameOp, DataFrameOutbox, DataFrameOutboxTokioExt, DataFrameReadStep,
+    DataFrameReader, DataFrameReaderState, DatagramQueuePolicy, FactoredPathMetrics,
     MAX_DATA_FRAME_PAYLOAD, OP_DATAGRAM, OP_PATH_TELEMETRY, OP_STREAM_APPEND, OP_STREAM_NEW,
     OP_STREAM_RESET, PATH_TELEMETRY_WIRE_LEN, PathTelemetry, RESET_BOTH, RESET_INBOUND,
-    RESET_OUTBOUND, ResetDirection, STREAM_RESET_WIRE_LEN, TELEMETRY_FLAG_CONGESTED,
-    TELEMETRY_FLAG_MTU_CHANGED, TELEMETRY_FLAG_STALLED_50MS, read_data_frame, write_data_frame,
+    RESET_OUTBOUND, ResetDirection, STREAM_RESET_WIRE_LEN, TELEMETRY_CC_EVENTS_MASK,
+    TELEMETRY_CC_EVENTS_MAX, TELEMETRY_CC_EVENTS_SHIFT, TELEMETRY_FLAG_CONGESTED,
+    TELEMETRY_FLAG_HAS_FACTORED, TELEMETRY_FLAG_MTU_CHANGED, TELEMETRY_FLAG_STALLED_50MS,
+    TELEMETRY_LEGACY_FLAGS_MASK, TELEMETRY_LOSS_PERMILLE_MASK, TELEMETRY_LOSS_PERMILLE_MAX,
+    TELEMETRY_LOSS_PERMILLE_SHIFT, TELEMETRY_QUEUE_DELAY_MASK, TELEMETRY_QUEUE_DELAY_MAX,
+    TELEMETRY_QUEUE_DELAY_SHIFT, read_data_frame, write_data_frame,
 };
 pub use data_sock::{DATA_SOCKET_FILE, DataSockServer, data_socket_path};
 pub use endpoint::{

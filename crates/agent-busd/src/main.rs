@@ -274,6 +274,10 @@ fn launched_by(ppid: i32) -> String {
     format!("pid {ppid}")
 }
 
+const fn busd_worker_threads(edge_profile: bool) -> usize {
+    if edge_profile { 2 } else { 4 }
+}
+
 fn run_checked(cli: &CliArgs, parent_pid: i32) -> anyhow::Result<()> {
     // Check `bus.sock` against `sockaddr_un.sun_path` before touching the dir
     // or starting Zenoh so an overlong `--dir` fails fast with a clear error
@@ -338,15 +342,16 @@ fn run_checked(cli: &CliArgs, parent_pid: i32) -> anyhow::Result<()> {
     }
 
     // Zenoh runs all router networking, TLS links, and forwarding on its own
-    // `ZRuntime` pools (`app`, `acc`, `tx`, `rx`, `net`). This runtime only
-    // drives the main select loop, local `flush`/`probe` queryables, and the
-    // Linux logind listener, so a fixed 2-worker pool avoids spawning one
-    // worker per CPU core. `current_thread` cannot be used because Zenoh 1.10.2
-    // calls `tokio::task::block_in_place` inside `ZRuntime::block_in_place`
-    // (which panics on `RuntimeFlavor::CurrentThread`); 2 workers also prevent
-    // replacement-thread churn when `probe` runs `block_in_place`.
+    // `ZRuntime` pools (`app`, `acc`, `tx`, `rx`, `net`). This runtime drives
+    // the main select loop, local `flush`/`probe` queryables, the Linux logind
+    // listener, and the QUIC Data Plane (`quinn` drivers + concurrent video/audio
+    // `data_fd` pumps), so desktop/hub nodes use 4 workers (avoiding starvation
+    // when `probe` runs `block_in_place` alongside active media pumps) while
+    // tight-RAM `--dp-edge` nodes stay on 2 workers. `current_thread` cannot be
+    // used because Zenoh 1.10.2 calls `tokio::task::block_in_place` inside
+    // `ZRuntime::block_in_place` (which panics on `RuntimeFlavor::CurrentThread`).
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(busd_worker_threads(cli.dp_edge))
         .thread_name("busd-rt")
         .enable_all()
         .build()
@@ -2412,5 +2417,11 @@ mod tests {
             ]))
             .is_err()
         );
+    }
+
+    #[test]
+    fn busd_runtime_worker_threads_profile() {
+        assert_eq!(busd_worker_threads(false), 4);
+        assert_eq!(busd_worker_threads(true), 2);
     }
 }

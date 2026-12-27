@@ -70,9 +70,19 @@ pub const EDGE_DATAGRAM_RECEIVE_BUFFER: usize = 128 * 1024;
 /// Bounded QUIC connection send window for edge devices.
 pub const EDGE_SEND_WINDOW: u64 = 256 * 1024;
 
-/// Small datagram send buffer (`16-32 KiB` range per `I9`) so datagrams never
-/// accumulate hundreds of milliseconds of stale Wi-Fi queue.
-pub const DEFAULT_DATAGRAM_SEND_BUFFER: usize = 24 * 1024;
+/// Target kernel UDP `SO_RCVBUF`/`SO_SNDBUF` size for desktop/hub Data Plane sockets (`4 MiB`).
+///
+/// Linux defaults to `212 KiB`, which overflows under high-bitrate video IDR bursts with QUIC
+/// GSO (`UdpSndbufErrors`/`UdpRcvbufErrors`). Applied best-effort via `setsockopt` without
+/// failing startup if the OS clamps smaller.
+pub const DESKTOP_UDP_SOCKET_BUFFER: usize = 4 * 1024 * 1024;
+/// Target kernel UDP `SO_RCVBUF`/`SO_SNDBUF` size for tight-RAM edge devices (`512 KiB`).
+pub const EDGE_UDP_SOCKET_BUFFER: usize = 512 * 1024;
+
+/// Compact QUIC datagram send buffer (`8 KiB`) — fits 5+ full-MTU (`1472 B`) datagrams while
+/// preventing tiny `~70 B` real-time audio packets from accumulating hundreds of milliseconds
+/// of stale queue inside QUIC during Wi-Fi stalls.
+pub const DEFAULT_DATAGRAM_SEND_BUFFER: usize = 8 * 1024;
 
 /// Internal stream priority constants (`J10`; higher values drain first).
 pub const PRIO_CONTROL: i32 = 20;
@@ -239,6 +249,16 @@ impl DpConfig {
             listen_addr: Some(listen_addr),
             is_hub: true,
             ..Self::default()
+        }
+    }
+
+    /// Target kernel UDP `SO_RCVBUF`/`SO_SNDBUF` size for this endpoint profile.
+    #[must_use]
+    pub const fn udp_socket_buffer_bytes(&self) -> usize {
+        if self.edge_profile {
+            EDGE_UDP_SOCKET_BUFFER
+        } else {
+            DESKTOP_UDP_SOCKET_BUFFER
         }
     }
 

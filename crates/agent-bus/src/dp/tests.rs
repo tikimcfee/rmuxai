@@ -1859,12 +1859,18 @@ fn data_frame_wire_layout_exact_match_i10_outbox_i8_bucket_and_m5_telemetry() {
     assert!(!bucket.try_consume_at(200, t0 + Duration::from_millis(100)));
     assert!(bucket.try_consume_at(200, t0 + Duration::from_millis(200)));
 
-    // 5. `M5` TelemetryTracker zero-timer event triggers.
+    // 5. `M5` TelemetryTracker zero-timer event triggers + P2-2 factored metrics.
+    use crate::dp::data_frame::{FactoredPathMetrics, TELEMETRY_LEGACY_FLAGS_MASK};
     let mut tracker = TelemetryTracker::new();
     let first = tracker
-        .maybe_build(10_000, 65_536, 0, 0, 1_190, 5, false, false, t0)
+        .maybe_build(10_000, 65_536, 100, 0, 0, 1_190, 5, false, false, t0)
         .expect("first event emits");
-    assert_eq!(first.flags, 0);
+    // Legacy bits 0..=2 are clear; bit 3 (HAS_FACTORED) is set with zeroed initial factored metrics.
+    assert_eq!(first.flags & TELEMETRY_LEGACY_FLAGS_MASK, 0);
+    assert_eq!(
+        first.factored_metrics(),
+        Some(FactoredPathMetrics::default())
+    );
     assert_eq!(first.pacing_rate_kbps, 52_428);
     // Same metrics 10ms later -> no duplicate spam.
     assert!(
@@ -1872,6 +1878,7 @@ fn data_frame_wire_layout_exact_match_i10_outbox_i8_bucket_and_m5_telemetry() {
             .maybe_build(
                 10_000,
                 65_536,
+                110,
                 0,
                 0,
                 1_190,
@@ -1887,6 +1894,7 @@ fn data_frame_wire_layout_exact_match_i10_outbox_i8_bucket_and_m5_telemetry() {
         .maybe_build(
             10_000,
             65_536,
+            120,
             0,
             0,
             1_414,
@@ -1902,6 +1910,7 @@ fn data_frame_wire_layout_exact_match_i10_outbox_i8_bucket_and_m5_telemetry() {
         .maybe_build(
             10_000,
             32_768,
+            140,
             1,
             1,
             1_414,
@@ -1913,6 +1922,14 @@ fn data_frame_wire_layout_exact_match_i10_outbox_i8_bucket_and_m5_telemetry() {
         .expect("stall emits");
     assert_ne!(stall_ev.flags & TELEMETRY_FLAG_STALLED_50MS, 0);
     assert_ne!(stall_ev.flags & TELEMETRY_FLAG_CONGESTED, 0);
+    assert_eq!(
+        stall_ev.factored_metrics(),
+        Some(FactoredPathMetrics {
+            queue_delay_ms: 0,
+            loss_permille: 50, // 1 / 20 = 50 permille
+            cc_events_delta: 1,
+        })
+    );
 }
 
 fn read_json_line_bytewise(stream: &mut StdUnixStream) -> serde_json::Value {
@@ -4487,6 +4504,557 @@ async fn m5_oversized_stream_new_cancels_prior_outbound_uni_and_inbound_protocol
 
     ch_cancel_tx.send(true).unwrap();
     let _ = tokio::time::timeout(TEST_TIMEOUT, pump_task).await.unwrap();
+    cli_ep.close(quinn::VarInt::from_u32(0), b"done");
+    srv_ep.close(quinn::VarInt::from_u32(0), b"done");
+}
+
+// ---------------------------------------------------------------------------
+// 8. Phase 2 Stage 2A + P2-1 + P2-2 Transport Fixes Verification
+// ---------------------------------------------------------------------------
+
+#[test]
+fn p2_2_telemetry_tracker_factored_metrics_and_congested_semantics() {
+    use std::time::Instant;
+
+    use crate::dp::channel::TelemetryTracker;
+    use crate::dp::data_frame::{
+        FactoredPathMetrics, TELEMETRY_FLAG_CONGESTED, TELEMETRY_LEGACY_FLAGS_MASK,
+    };
+
+    let t0 = Instant::now();
+    let mut tracker = TelemetryTracker::new();
+
+    // 1. Opening a channel on an already-active QUIC connection with historical losses/CC
+    //    must establish a clean baseline without falsely alarming CONGESTED on frame 0.
+    let first = tracker
+        .maybe_build(6_000, 128_000, 5_000, 42, 7, 1_200, 0, false, false, t0)
+        .expect("initial snapshot emits");
+    assert_eq!(first.flags & TELEMETRY_LEGACY_FLAGS_MASK, 0);
+    assert!(!first.is_congested());
+    assert_eq!(
+        first.factored_metrics(),
+        Some(FactoredPathMetrics {
+            queue_delay_ms: 0,
+            loss_permille: 0,
+            cc_events_delta: 0,
+        })
+    );
+
+    // 2. Queuing delay buildup (6 ms -> 24 ms) with 0 packet loss reports real queue_delay_ms = 18
+    //    without falsely setting CONGESTED.
+    let q_ev = tracker
+        .maybe_build(
+            24_000,
+            128_000,
+            5_100,
+            42,
+            7,
+            1_200,
+            0,
+            false,
+            false,
+            t0 + Duration::from_millis(100),
+        )
+        .expect("routine 100ms snapshot emits");
+    assert!(!q_ev.is_congested());
+    assert_eq!(
+        q_ev.factored_metrics(),
+        Some(FactoredPathMetrics {
+            queue_delay_ms: 18,
+            loss_permille: 0,
+            cc_events_delta: 0,
+        })
+    );
+
+    // 3. Isolated single wireless packet drop (`delta_lost == 1`, `delta_cc == 0`) MUST NOT
+    //    spuriously fire immediate CONGESTED — even on a small sub-100ms `delta_sent = 20` window
+    //    where `1 / 20 = 50 permille >= 15`!
+    assert!(
+        tracker
+            .maybe_build(
+                8_000,
+                128_000,
+                5_120,
+                43,
+                7,
+                1_200,
+                0,
+                false,
+                false,
+                t0 + Duration::from_millis(116),
+            )
+            .is_none(),
+        "single isolated drop on small delta_sent must not fire immediate CONGESTED"
+    );
+    let minor_loss = tracker
+        .maybe_build(
+            8_000,
+            128_000,
+            5_300,
+            43,
+            7,
+            1_200,
+            0,
+            false,
+            false,
+            t0 + Duration::from_millis(200),
+        )
+        .expect("routine emit after isolated single loss");
+    assert!(!minor_loss.is_congested());
+    assert_eq!(
+        minor_loss.factored_metrics(),
+        Some(FactoredPathMetrics {
+            queue_delay_ms: 2,
+            loss_permille: 5,
+            cc_events_delta: 0,
+        })
+    );
+
+    // 4. Elevated interval loss (2 / 100 = 20 permille >= 15 with delta_lost >= 2) fires immediately
+    //    with CONGESTED.
+    let elev_loss = tracker
+        .maybe_build(
+            16_000,
+            96_000,
+            5_400,
+            45,
+            7,
+            1_200,
+            0,
+            false,
+            false,
+            t0 + Duration::from_millis(220),
+        )
+        .expect("elevated loss emits immediately");
+    assert_ne!(elev_loss.flags & TELEMETRY_FLAG_CONGESTED, 0);
+    assert_eq!(
+        elev_loss.factored_metrics(),
+        Some(FactoredPathMetrics {
+            queue_delay_ms: 10,
+            loss_permille: 20,
+            cc_events_delta: 0,
+        })
+    );
+
+    // 5. Real CC event delta fires immediately and packs cc_events_delta cleanly.
+    let cc_ev = tracker
+        .maybe_build(
+            12_000,
+            64_000,
+            5_500,
+            45,
+            10,
+            1_200,
+            0,
+            false,
+            false,
+            t0 + Duration::from_millis(230),
+        )
+        .expect("CC event emits immediately");
+    assert!(cc_ev.is_congested());
+    assert_eq!(
+        cc_ev.factored_metrics(),
+        Some(FactoredPathMetrics {
+            queue_delay_ms: 6,
+            loss_permille: 0,
+            cc_events_delta: 3,
+        })
+    );
+
+    // 6. Zero delta_sent division-by-zero safety: never panics and yields loss_permille == 0.
+    let zero_sent = tracker
+        .maybe_build(
+            6_000,
+            64_000,
+            5_500,
+            45,
+            10,
+            1_200,
+            0,
+            false,
+            true,
+            t0 + Duration::from_millis(240),
+        )
+        .expect("forced emit");
+    assert!(!zero_sent.is_congested());
+    assert_eq!(zero_sent.loss_permille(), Some(0));
+
+    // 7. Rolling 10s min_rtt window adapts cleanly after a permanent route shift (> 20 s).
+    let adapted = tracker
+        .maybe_build(
+            25_000,
+            64_000,
+            6_000,
+            45,
+            10,
+            1_200,
+            0,
+            false,
+            false,
+            t0 + Duration::from_secs(25),
+        )
+        .expect("post-route-shift routine emit");
+    assert_eq!(
+        adapted.queue_delay_ms(),
+        Some(0),
+        "rolling min_rtt window must adapt after > 2 * MIN_RTT_WINDOW"
+    );
+}
+
+#[test]
+fn p2_1_policy_resolution_and_outbound_queue_fixes_evicted_or_true_bug() {
+    use std::time::Instant;
+
+    use crate::dp::channel::{
+        MAX_PENDING_DATAGRAMS, OutboundDatagramQueue, datagram_policy_for_capability,
+        is_sequential_rt_capability, telemetry_enabled_for_policy,
+    };
+    use crate::dp::config::DEFAULT_DATAGRAM_SEND_BUFFER;
+    use crate::dp::data_frame::{
+        DEFAULT_RT_DATAGRAM_FIFO_CAP, DEFAULT_RT_DATAGRAM_MAX_AGE, DatagramQueuePolicy,
+    };
+
+    // Capability -> policy + telemetry gating.
+    assert!(is_sequential_rt_capability("stage.desk.rt/v1"));
+    assert!(!is_sequential_rt_capability("stage.desk.screen/v1"));
+    assert!(!is_sequential_rt_capability("stage.scene/v1"));
+    assert!(!is_sequential_rt_capability("adhoc/a/b/v1"));
+
+    let rt_policy = datagram_policy_for_capability("stage.desk.rt/v1");
+    assert_eq!(
+        rt_policy,
+        DatagramQueuePolicy::BoundedFifo {
+            cap: DEFAULT_RT_DATAGRAM_FIFO_CAP,
+            max_age: DEFAULT_RT_DATAGRAM_MAX_AGE,
+        }
+    );
+    assert!(!telemetry_enabled_for_policy(rt_policy));
+
+    for cap in ["stage.scene/v1", "stage.desk.screen/v1", "adhoc/a/b/v1"] {
+        let p = datagram_policy_for_capability(cap);
+        assert_eq!(p, DatagramQueuePolicy::LatestWins);
+        assert!(telemetry_enabled_for_policy(p));
+    }
+
+    // Compact 8 KiB QUIC datagram send buffer (down from 24 KiB = 607 ms of audio).
+    assert_eq!(DEFAULT_DATAGRAM_SEND_BUFFER, 8 * 1024);
+
+    // Counterfactual check for the `evicted || true` bug: non-evicting queue pushes MUST return
+    // `false` so callers do not falsely flag `extra_congested`.
+    let t0 = Instant::now();
+    let mut lw_q = OutboundDatagramQueue::for_policy(DatagramQueuePolicy::LatestWins);
+    for i in 0..MAX_PENDING_DATAGRAMS {
+        assert!(
+            !lw_q.push_at(vec![i as u8; 16], t0),
+            "non-evicting push #{i} must not claim eviction"
+        );
+    }
+    assert_eq!(lw_q.evicted_count(), 0);
+    assert!(
+        lw_q.push_at(vec![99u8; 16], t0),
+        "push at capacity must evict oldest and return true"
+    );
+    assert_eq!(lw_q.evicted_count(), 1);
+    assert_eq!(lw_q.front(), Some(&[1u8; 16][..]));
+
+    // BoundedFifo outbound queue expires stale frames > max_age cleanly.
+    let mut rt_q = OutboundDatagramQueue::for_policy(rt_policy);
+    assert!(!rt_q.push_at(vec![1u8; 64], t0));
+    assert!(!rt_q.push_at(vec![2u8; 64], t0 + Duration::from_millis(5)));
+    assert_eq!(rt_q.expire_stale(t0 + Duration::from_millis(20)), 0);
+    assert_eq!(rt_q.len(), 2);
+    // At t0 + 27 ms, frame #1 (age 27ms > 25ms) expires while frame #2 (age 22ms) stays.
+    assert_eq!(rt_q.expire_stale(t0 + Duration::from_millis(27)), 1);
+    assert_eq!(rt_q.len(), 1);
+    assert_eq!(rt_q.front(), Some(&[2u8; 64][..]));
+    // Pushing at t0 + 35 ms expires frame #2 (age 30ms > 25ms) and returns true.
+    assert!(rt_q.push_at(vec![3u8; 64], t0 + Duration::from_millis(35)));
+    assert_eq!(rt_q.len(), 1);
+    assert_eq!(rt_q.front(), Some(&[3u8; 64][..]));
+}
+
+#[tokio::test]
+async fn stage_2a_bound_dp_udp_sockets_enlarge_rcvbuf_and_sndbuf() {
+    use crate::dp::config::{DESKTOP_UDP_SOCKET_BUFFER, EDGE_UDP_SOCKET_BUFFER};
+
+    // Baseline unconfigured UDP socket on this OS so the test verifies real enlargement.
+    let baseline_sock = UdpSocket::bind("127.0.0.1:0").expect("bind baseline udp");
+    let read_opt = |sock: &UdpSocket, opt: libc::c_int| -> usize {
+        let mut val: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: valid open socket fd and valid out-params.
+        let rc = unsafe {
+            libc::getsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                opt,
+                (&raw mut val).cast(),
+                &raw mut len,
+            )
+        };
+        assert_eq!(rc, 0);
+        val as usize
+    };
+    let base_rcv = read_opt(&baseline_sock, libc::SO_RCVBUF);
+    let base_snd = read_opt(&baseline_sock, libc::SO_SNDBUF);
+    drop(baseline_sock);
+
+    let (_d1, hub_id) = make_identity("hub");
+    let (_d2, leaf_id) = make_identity("workstation");
+
+    let hub_cfg = DpConfig::hub("127.0.0.1:0".parse().unwrap());
+    assert_eq!(hub_cfg.udp_socket_buffer_bytes(), DESKTOP_UDP_SOCKET_BUFFER);
+    let hub_ep = DpEndpoint::bind(&hub_id, trust_of(&[&leaf_id]), hub_cfg).expect("bind hub");
+
+    let leaf_cfg = DpConfig::leaf();
+    assert_eq!(
+        leaf_cfg.udp_socket_buffer_bytes(),
+        DESKTOP_UDP_SOCKET_BUFFER
+    );
+    let leaf_ep = DpEndpoint::bind(&leaf_id, trust_of(&[&hub_id]), leaf_cfg).expect("bind leaf");
+
+    let mut edge_cfg = DpConfig::leaf();
+    edge_cfg.edge_profile = true;
+    assert_eq!(edge_cfg.udp_socket_buffer_bytes(), EDGE_UDP_SOCKET_BUFFER);
+    let edge_ep = DpEndpoint::bind(&leaf_id, trust_of(&[&hub_id]), edge_cfg).expect("bind edge");
+
+    #[cfg(target_os = "linux")]
+    let (want_rcv_min, want_snd_min) = {
+        let read_sysctl = |path: &str| -> Option<usize> {
+            std::fs::read_to_string(path).ok()?.trim().parse().ok()
+        };
+        let rmem_max = read_sysctl("/proc/sys/net/core/rmem_max")
+            .unwrap_or(DESKTOP_UDP_SOCKET_BUFFER)
+            .min(DESKTOP_UDP_SOCKET_BUFFER);
+        let wmem_max = read_sysctl("/proc/sys/net/core/wmem_max")
+            .unwrap_or(DESKTOP_UDP_SOCKET_BUFFER)
+            .min(DESKTOP_UDP_SOCKET_BUFFER);
+        // Linux doubles SO_RCVBUF/SO_SNDBUF in getsockopt.
+        (rmem_max * 2, wmem_max * 2)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let (want_rcv_min, want_snd_min) = (512 * 1024, 512 * 1024);
+
+    for (label, ep) in [("hub", &hub_ep), ("leaf", &leaf_ep)] {
+        let (rcv, snd) = ep.udp_socket_buffers();
+        let rcv = rcv.expect("SO_RCVBUF readback");
+        let snd = snd.expect("SO_SNDBUF readback");
+        assert!(
+            rcv >= base_rcv && rcv >= want_rcv_min,
+            "{label} SO_RCVBUF ({rcv}) should reach target floor ({want_rcv_min}, baseline {base_rcv})"
+        );
+        assert!(
+            snd >= base_snd && snd >= want_snd_min,
+            "{label} SO_SNDBUF ({snd}) should reach target floor ({want_snd_min}, baseline {base_snd})"
+        );
+    }
+
+    // Rebinding a leaf socket on network change must also configure enlarged buffers.
+    assert!(leaf_ep.rebind_on_network_change().unwrap());
+    let (rebound_rcv, rebound_snd) = leaf_ep.udp_socket_buffers();
+    assert!(rebound_rcv.unwrap() >= want_rcv_min);
+    assert!(rebound_snd.unwrap() >= want_snd_min);
+
+    // Edge profile socket succeeds cleanly without startup failure.
+    let (edge_rcv, edge_snd) = edge_ep.udp_socket_buffers();
+    assert!(edge_rcv.is_some());
+    assert!(edge_snd.is_some());
+
+    edge_ep.shutdown().await;
+    leaf_ep.shutdown().await;
+    hub_ep.shutdown().await;
+}
+
+#[tokio::test]
+async fn p2_1_quic_loopback_rt_channel_preserves_32_datagrams_emits_zero_telemetry_and_cancels_under_backpressure()
+ {
+    use crate::dp::channel::{
+        ChannelInboundEvent, SplitChannelPumpParams, run_split_channel_data_fd_pump,
+    };
+
+    let (_d1, hub_id) = make_identity("hub");
+    let (_d2, ws_id) = make_identity("workstation");
+    let (cli_ep, srv_ep, cli_conn, srv_conn) = setup_raw_quic_pair(&ws_id, &hub_id).await;
+
+    // --- Part A: `stage.desk.rt/v1` preserves all 32 sequential datagrams & emits 0 PathTelemetry ---
+    let (pump_fd, app_fd) = UnixStream::pair().unwrap();
+    let (inbound_tx, inbound_rx) = mpsc::channel(64);
+    let (ch_cancel_tx, ch_cancel_rx) = watch::channel(false);
+    let (_ep_shut_tx, ep_shut_rx) = watch::channel(false);
+
+    let pump_task = tokio::spawn(run_split_channel_data_fd_pump(
+        SplitChannelPumpParams {
+            channel_id: 11,
+            capability: "stage.desk.rt/v1".into(),
+            max_bandwidth_bps: None,
+            max_msg_bytes: None,
+        },
+        pump_fd,
+        cli_conn.clone(),
+        inbound_rx,
+        ch_cancel_rx,
+        ep_shut_rx,
+    ));
+
+    let app_std = app_fd.into_std().unwrap();
+    app_std.set_nonblocking(false).unwrap();
+    app_std.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    app_std.set_write_timeout(Some(TEST_TIMEOUT)).unwrap();
+
+    // Send 32 sequential ~67 B audio-sized outbound datagrams through `data_fd -> QUIC`.
+    let mut app_wr = app_std.try_clone().unwrap();
+    let out_writer = tokio::task::spawn_blocking(move || {
+        for seq in 0..32u8 {
+            let mut pkt = vec![seq; 67];
+            pkt[0] = seq;
+            write_data_frame(&mut app_wr, &DataFrame::Datagram(pkt)).unwrap();
+        }
+    });
+
+    let mut received_out = Vec::with_capacity(32);
+    for _ in 0..32 {
+        let dgram = tokio::time::timeout(TEST_TIMEOUT, srv_conn.read_datagram())
+            .await
+            .expect("outbound RT datagram timed out")
+            .expect("read_datagram");
+        assert!(dgram.len() == 2 + 67);
+        assert_eq!(u16::from_le_bytes([dgram[0], dgram[1]]), 11);
+        received_out.push(dgram[2]);
+    }
+    out_writer.await.unwrap();
+    let want_seq: Vec<u8> = (0..32u8).collect();
+    assert_eq!(received_out, want_seq);
+
+    // Inject 32 sequential inbound datagrams back-to-back into `inbound_tx`.
+    for seq in 0..32u8 {
+        inbound_tx
+            .send(ChannelInboundEvent::Datagram(vec![seq; 67]))
+            .await
+            .unwrap();
+    }
+
+    // Read all 32 inbound frames from `app_std` and assert ZERO unsolicited PathTelemetry frames!
+    let app_std = tokio::task::spawn_blocking(move || {
+        let mut rd = app_std;
+        for seq in 0..32u8 {
+            match read_data_frame(&mut rd).expect("read inbound RT datagram") {
+                DataFrame::Datagram(p) => {
+                    assert_eq!(p.len(), 67);
+                    assert_eq!(p[0], seq);
+                }
+                DataFrame::PathTelemetry(t) => {
+                    panic!(
+                        "stage.desk.rt/v1 must emit 0 unsolicited PathTelemetry frames, got: {t:?}"
+                    );
+                }
+                other => panic!("unexpected RT frame: {other:?}"),
+            }
+        }
+        rd
+    })
+    .await
+    .unwrap();
+
+    // --- Part B: Fill kernel `data_fd` to `WouldBlock` + fill BoundedFifo -> cancel cleanly ---
+    // Push large frames without reading `app_std` until the local Unix socket buffer hits WouldBlock
+    // and the BoundedFifo fills; cancellation must still terminate `pump_task` with zero deadlock.
+    let mut queued_full = false;
+    for seq in 0..512u32 {
+        let payload = vec![(seq & 0xFF) as u8; 4096];
+        if inbound_tx
+            .try_send(ChannelInboundEvent::Datagram(payload))
+            .is_err()
+        {
+            queued_full = true;
+            break;
+        }
+        // Yield periodically so the pump drains up to data_fd WouldBlock + BoundedFifo(32).
+        if seq % 16 == 15 {
+            tokio::task::yield_now().await;
+        }
+    }
+    assert!(
+        queued_full,
+        "expected backpressure on inbound_tx once data_fd is WouldBlock and BoundedFifo is full"
+    );
+
+    ch_cancel_tx.send(true).unwrap();
+    tokio::time::timeout(TEST_TIMEOUT, pump_task)
+        .await
+        .expect("RT pump deadlocked on cancel while BoundedFifo + data_fd were full!")
+        .unwrap();
+    drop(app_std);
+
+    // --- Part C: Contrast with `stage.scene/v1` (`LatestWins`), which DOES emit factored PathTelemetry ---
+    let (scene_pump_fd, scene_app_fd) = UnixStream::pair().unwrap();
+    let (scene_in_tx, scene_in_rx) = mpsc::channel(16);
+    let (scene_cancel_tx, scene_cancel_rx) = watch::channel(false);
+    let (_scene_shut_tx, scene_shut_rx) = watch::channel(false);
+
+    let scene_pump = tokio::spawn(run_split_channel_data_fd_pump(
+        SplitChannelPumpParams {
+            channel_id: 13,
+            capability: "stage.scene/v1".into(),
+            max_bandwidth_bps: None,
+            max_msg_bytes: None,
+        },
+        scene_pump_fd,
+        cli_conn.clone(),
+        scene_in_rx,
+        scene_cancel_rx,
+        scene_shut_rx,
+    ));
+
+    let scene_std = scene_app_fd.into_std().unwrap();
+    scene_std.set_nonblocking(false).unwrap();
+    scene_std.set_read_timeout(Some(TEST_TIMEOUT)).unwrap();
+    scene_std.set_write_timeout(Some(TEST_TIMEOUT)).unwrap();
+
+    scene_in_tx
+        .send(ChannelInboundEvent::Datagram(b"scene-state-1".to_vec()))
+        .await
+        .unwrap();
+
+    let (saw_dgram, saw_telem) = tokio::task::spawn_blocking(move || {
+        let mut rd = scene_std;
+        let mut saw_dgram = false;
+        let mut saw_telem = None;
+        for _ in 0..4 {
+            match read_data_frame(&mut rd).expect("read scene frame") {
+                DataFrame::Datagram(p) => {
+                    assert_eq!(p, b"scene-state-1");
+                    saw_dgram = true;
+                }
+                DataFrame::PathTelemetry(t) => {
+                    saw_telem = Some(t);
+                }
+                other => panic!("unexpected scene frame: {other:?}"),
+            }
+            if saw_dgram && saw_telem.is_some() {
+                break;
+            }
+        }
+        (saw_dgram, saw_telem)
+    })
+    .await
+    .unwrap();
+
+    assert!(saw_dgram, "scene:// channel must deliver datagram");
+    let telem = saw_telem.expect("scene:// (LatestWins) must still emit M5 PathTelemetry");
+    assert!(
+        telem.has_factored_metrics(),
+        "emitted PathTelemetry must pack P2-2 factored metrics"
+    );
+    assert!(
+        !telem.is_congested(),
+        "healthy scene:// datagram must not falsely flag CONGESTED"
+    );
+
+    scene_cancel_tx.send(true).unwrap();
+    tokio::time::timeout(TEST_TIMEOUT, scene_pump)
+        .await
+        .expect("scene pump cancel")
+        .unwrap();
     cli_ep.close(quinn::VarInt::from_u32(0), b"done");
     srv_ep.close(quinn::VarInt::from_u32(0), b"done");
 }

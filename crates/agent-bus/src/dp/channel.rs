@@ -14,13 +14,17 @@
 //! - `I8`: Per-channel `max_bandwidth_bps` [`TokenBucket`] enforced BEFORE
 //!   `conn.send_datagram(...)` (`quinn-proto` sends DATAGRAM frames ahead of all
 //!   STREAM frames).
-//! - `I9`: Outbound datagrams paced against `conn.datagram_send_buffer_space()`
-//!   with a small bounded drop-oldest userspace queue (`MAX_PENDING_DATAGRAMS = 4`).
-//! - `I10`: `data_fd` uses [`DataFrameOutbox`] (1 partial active + 1 newest pending +
-//!   dedicated reset/telemetry slots; never corrupts mid-frame).
-//! - `M5` / `J9`: `0x05 PATH_TELEMETRY` (24 B LE) is strictly piggybacked on sends,
-//!   MTU changes, congestion, and `>= 50 ms` TX queue stall crossings — ZERO
-//!   periodic timers!
+//! - `I9`: Outbound datagrams on `LatestWins` channels are paced against
+//!   `conn.datagram_send_buffer_space()` with [`OutboundDatagramQueue`]
+//!   (`MAX_PENDING_DATAGRAMS = 4`); `BoundedFifo` sequential RT channels send
+//!   directly into QUIC's compact drop-oldest `8 KiB` send buffer (zero drop-tail,
+//!   zero extra `datagram_send_buffer_space()` lock per audio packet).
+//! - `I10`: `data_fd` uses [`DataFrameOutbox`] with per-channel [`DatagramQueuePolicy`]
+//!   (`LatestWins` 1+1 overwrite for state channels; `BoundedFifo { cap: 32, max_age: 25 ms }`
+//!   for `stage.desk.rt/*` sequential RT audio; never corrupts mid-frame).
+//! - `M5` / `J9`: `0x05 PATH_TELEMETRY` (24 B LE, packing [`FactoredPathMetrics`] in
+//!   `flags` bits `3..=31`) is strictly piggybacked on `LatestWins` channels — ZERO
+//!   periodic timers and gated off `BoundedFifo` RT audio channels (`0` `conn.stats()` locks/s).
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -42,9 +46,11 @@ use crate::dp::config::{
     priority_for_uni_stream,
 };
 use crate::dp::data_frame::{
-    DataFrame, DataFrameOutbox, DataFrameOutboxTokioExt as _, DataFrameReadStep,
-    DataFrameReaderState, MAX_DATA_FRAME_PAYLOAD, PathTelemetry, ResetDirection,
-    TELEMETRY_FLAG_CONGESTED, TELEMETRY_FLAG_MTU_CHANGED, TELEMETRY_FLAG_STALLED_50MS,
+    DEFAULT_RT_DATAGRAM_FIFO_CAP, DEFAULT_RT_DATAGRAM_MAX_AGE, DataFrame, DataFrameOutbox,
+    DataFrameOutboxTokioExt as _, DataFrameReadStep, DataFrameReaderState, DatagramQueuePolicy,
+    FactoredPathMetrics, MAX_DATA_FRAME_PAYLOAD, PathTelemetry, ResetDirection,
+    TELEMETRY_CC_EVENTS_MAX, TELEMETRY_FLAG_CONGESTED, TELEMETRY_FLAG_MTU_CHANGED,
+    TELEMETRY_FLAG_STALLED_50MS, TELEMETRY_LOSS_PERMILLE_MAX, TELEMETRY_QUEUE_DELAY_MAX,
 };
 use crate::dp::ipc::send_with_fds_async;
 use crate::dp::preamble::{DataChannelMode, DpChannelOpenReq, is_adhoc_capability};
@@ -72,6 +78,148 @@ const STALL_THRESHOLD_MS: u16 = 50;
 /// Maximum `data_fd` frames processed per `readable()` wakeup before yielding
 /// back to the `tokio::select!` loop so outbound/inbound flushes stay fair (`M6`).
 const MAX_READ_FRAMES_PER_WAKE: usize = 64;
+
+/// Rolling window for `min_rtt_us` baseline tracking inside [`TelemetryTracker`] (`10 s`,
+/// using a 2-bucket sliding minimum so route shifts adapt cleanly without forgetting lows).
+const MIN_RTT_WINDOW: Duration = Duration::from_secs(10);
+
+/// Returns `true` when `capability` carries sequential real-time datagrams
+/// (`stage.desk.rt/*`) rather than idempotent state-replacement snapshots.
+#[must_use]
+pub fn is_sequential_rt_capability(capability: &str) -> bool {
+    capability.starts_with("stage.desk.rt/")
+}
+
+/// Resolves the per-channel [`DatagramQueuePolicy`] for `capability`.
+///
+/// Sequential real-time audio/control channels (`stage.desk.rt/*`) use
+/// [`DatagramQueuePolicy::BoundedFifo`] (`cap = 32`, `max_age = 25 ms`) so Wi-Fi
+/// bursts or transient `data_fd` `WouldBlock` events never evict sequential Opus
+/// frames. All other datagram channels (`stage.scene.*`, `adhoc/*`, `stage.desk.screen/*`)
+/// keep [`DatagramQueuePolicy::LatestWins`].
+#[must_use]
+pub fn datagram_policy_for_capability(capability: &str) -> DatagramQueuePolicy {
+    if is_sequential_rt_capability(capability) {
+        DatagramQueuePolicy::BoundedFifo {
+            cap: DEFAULT_RT_DATAGRAM_FIFO_CAP,
+            max_age: DEFAULT_RT_DATAGRAM_MAX_AGE,
+        }
+    } else {
+        DatagramQueuePolicy::LatestWins
+    }
+}
+
+/// Returns whether piggybacked `M5` `0x05 PATH_TELEMETRY` frames are emitted on a
+/// split channel using `policy`.
+///
+/// Disabled on [`DatagramQueuePolicy::BoundedFifo`] real-time audio channels
+/// (`stage.desk.rt/*`) so audio pays **0 `conn.stats()` locks/s** and emits zero
+/// unsolicited `PathTelemetry` frames on `data_fd`.
+#[must_use]
+pub const fn telemetry_enabled_for_policy(policy: DatagramQueuePolicy) -> bool {
+    matches!(policy, DatagramQueuePolicy::LatestWins)
+}
+
+/// Bounded userspace outbound datagram queue (`I9`) used when QUIC's datagram
+/// send buffer cannot immediately accept a frame.
+#[derive(Debug)]
+pub struct OutboundDatagramQueue {
+    cap: usize,
+    max_age: Option<Duration>,
+    queue: VecDeque<(Vec<u8>, Instant)>,
+    evicted_count: u64,
+}
+
+impl OutboundDatagramQueue {
+    /// Creates an outbound queue configured for `policy`.
+    #[must_use]
+    pub fn for_policy(policy: DatagramQueuePolicy) -> Self {
+        let max_age = match policy {
+            DatagramQueuePolicy::LatestWins => None,
+            DatagramQueuePolicy::BoundedFifo { max_age, .. } => Some(max_age),
+        };
+        Self {
+            cap: MAX_PENDING_DATAGRAMS,
+            max_age,
+            queue: VecDeque::with_capacity(MAX_PENDING_DATAGRAMS),
+            evicted_count: 0,
+        }
+    }
+
+    /// Drops queued head datagrams older than `max_age`, returning how many expired.
+    pub fn expire_stale(&mut self, now: Instant) -> u64 {
+        let Some(max_age) = self.max_age else {
+            return 0;
+        };
+        let mut expired = 0u64;
+        while let Some((_, enqueued_at)) = self.queue.front() {
+            if now.saturating_duration_since(*enqueued_at) > max_age {
+                self.queue.pop_front();
+                self.evicted_count += 1;
+                expired += 1;
+            } else {
+                break;
+            }
+        }
+        expired
+    }
+
+    /// Enqueues `wire` at timestamp `now`, expiring stale frames first and dropping
+    /// the oldest frame only when at capacity. Returns `true` iff any frame was
+    /// evicted or expired (never falsely flagging non-evicting pushes as congested).
+    pub fn push_at(&mut self, wire: Vec<u8>, now: Instant) -> bool {
+        let mut evicted = self.expire_stale(now) > 0;
+        if self.queue.len() >= self.cap {
+            self.queue.pop_front();
+            self.evicted_count += 1;
+            evicted = true;
+        }
+        self.queue.push_back((wire, now));
+        evicted
+    }
+
+    /// Returns the front queued wire payload without removing it.
+    #[must_use]
+    pub fn front(&self) -> Option<&[u8]> {
+        self.queue.front().map(|(wire, _)| wire.as_slice())
+    }
+
+    /// Removes and returns the front queued `(wire, enqueued_at)`.
+    pub fn pop_front(&mut self) -> Option<(Vec<u8>, Instant)> {
+        self.queue.pop_front()
+    }
+
+    /// Age in milliseconds of the oldest queued datagram at `now` (`0` if empty).
+    #[must_use]
+    pub fn oldest_age_ms(&self, now: Instant) -> u16 {
+        self.queue
+            .front()
+            .map(|(_, t)| {
+                now.saturating_duration_since(*t)
+                    .as_millis()
+                    .min(u128::from(u16::MAX)) as u16
+            })
+            .unwrap_or(0)
+    }
+
+    /// Returns `true` when no outbound datagrams are queued.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+
+    /// Number of queued outbound datagrams.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Total frames dropped due to capacity or `max_age` expiration.
+    #[must_use]
+    pub const fn evicted_count(&self) -> u64 {
+        self.evicted_count
+    }
+}
 
 /// Resolves the mandatory `I8` datagram bandwidth cap for a channel (`bps`).
 ///
@@ -202,12 +350,21 @@ impl TokenBucket {
 // ---------------------------------------------------------------------------
 
 /// Event-driven piggybacked [`PathTelemetry`] builder (ZERO timers).
+///
+/// Tracks a rolling 2-bucket `min_rtt_us` floor (`MIN_RTT_WINDOW` = 10 s) and
+/// interval deltas for `sent_packets`, `lost_packets`, and `congestion_events`
+/// so every emitted [`PathTelemetry`] packs [`FactoredPathMetrics`] into bits
+/// `3..=31` of `flags` without adding any wire bytes.
 #[derive(Debug, Default)]
 pub struct TelemetryTracker {
     last_mtu: Option<u16>,
     last_stalled: bool,
+    prev_sent_packets: u64,
     prev_lost_packets: u64,
     prev_congestion_events: u64,
+    min_rtt_window_start: Option<Instant>,
+    min_rtt_cur_us: Option<u32>,
+    min_rtt_prev_us: Option<u32>,
     last_emitted_at: Option<Instant>,
 }
 
@@ -217,9 +374,59 @@ impl TelemetryTracker {
         Self {
             last_mtu: None,
             last_stalled: false,
+            prev_sent_packets: 0,
             prev_lost_packets: 0,
             prev_congestion_events: 0,
+            min_rtt_window_start: None,
+            min_rtt_cur_us: None,
+            min_rtt_prev_us: None,
             last_emitted_at: None,
+        }
+    }
+
+    fn seed_min_rtt(&mut self, rtt_us: u32, now: Instant) {
+        if rtt_us == 0 {
+            return;
+        }
+        self.min_rtt_window_start = Some(now);
+        self.min_rtt_cur_us = Some(rtt_us);
+        self.min_rtt_prev_us = None;
+    }
+
+    fn update_min_rtt(&mut self, srtt_us: u32, now: Instant) -> u32 {
+        if srtt_us == 0 {
+            return match (self.min_rtt_cur_us, self.min_rtt_prev_us) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) | (None, Some(a)) => a,
+                (None, None) => 0,
+            };
+        }
+        match self.min_rtt_window_start {
+            None => {
+                self.min_rtt_window_start = Some(now);
+                self.min_rtt_cur_us = Some(srtt_us);
+                self.min_rtt_prev_us = None;
+            }
+            Some(start) => {
+                let elapsed = now.saturating_duration_since(start);
+                if elapsed >= MIN_RTT_WINDOW.saturating_mul(2) {
+                    self.min_rtt_prev_us = None;
+                    self.min_rtt_cur_us = Some(srtt_us);
+                    self.min_rtt_window_start = Some(now);
+                } else if elapsed >= MIN_RTT_WINDOW {
+                    self.min_rtt_prev_us = self.min_rtt_cur_us;
+                    self.min_rtt_cur_us = Some(srtt_us);
+                    self.min_rtt_window_start = Some(now);
+                } else {
+                    self.min_rtt_cur_us =
+                        Some(self.min_rtt_cur_us.map_or(srtt_us, |m| m.min(srtt_us)));
+                }
+            }
+        }
+        match (self.min_rtt_cur_us, self.min_rtt_prev_us) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => srtt_us,
         }
     }
 
@@ -231,6 +438,7 @@ impl TelemetryTracker {
         &mut self,
         srtt_us: u32,
         cwnd_bytes: u32,
+        sent_packets: u64,
         lost_packets: u64,
         congestion_events: u64,
         max_datagram_payload: u16,
@@ -239,14 +447,42 @@ impl TelemetryTracker {
         force: bool,
         now: Instant,
     ) -> Option<PathTelemetry> {
+        let min_rtt_us = self.update_min_rtt(srtt_us, now);
+        let is_first = self.last_emitted_at.is_none();
+
+        let (delta_sent, delta_lost, delta_cc) = if is_first {
+            (0u64, 0u64, 0u64)
+        } else {
+            (
+                sent_packets.saturating_sub(self.prev_sent_packets),
+                lost_packets.saturating_sub(self.prev_lost_packets),
+                congestion_events.saturating_sub(self.prev_congestion_events),
+            )
+        };
+
+        let queue_delay_ms = if srtt_us > 0 {
+            (srtt_us.saturating_sub(min_rtt_us) / 1_000).min(u32::from(TELEMETRY_QUEUE_DELAY_MAX))
+                as u16
+        } else {
+            0
+        };
+        let loss_permille = delta_lost
+            .saturating_mul(1_000)
+            .checked_div(delta_sent)
+            .map_or(0, |v| v.min(u64::from(TELEMETRY_LOSS_PERMILLE_MAX)) as u16);
+        let cc_events_delta = delta_cc.min(u64::from(TELEMETRY_CC_EVENTS_MAX)) as u8;
+
         let mtu_changed = self
             .last_mtu
             .is_some_and(|prev| prev != max_datagram_payload);
         let stalled = tx_queue_age_ms >= STALL_THRESHOLD_MS;
         let stall_crossed = stalled != self.last_stalled;
-        let newly_lost = lost_packets > self.prev_lost_packets;
-        let newly_congested_cc = congestion_events > self.prev_congestion_events;
-        let congested = extra_congested || newly_lost || newly_congested_cc;
+        // Set CONGESTED on real CC events, explicit local congestion (`I8`/`I9` eviction),
+        // or elevated interval loss (`>= 3` lost packets, or `>= 2` lost packets at `>= 1.5%`),
+        // avoiding false alarms on 0-delta intervals or an isolated single wireless drop
+        // without CC intervention (even on small `delta_sent` sub-100 ms windows).
+        let elevated_loss = delta_lost >= 3 || (delta_lost >= 2 && loss_permille >= 15);
+        let congested = extra_congested || delta_cc > 0 || elevated_loss;
 
         let routine_due = match self.last_emitted_at {
             None => true,
@@ -257,7 +493,12 @@ impl TelemetryTracker {
             return None;
         }
 
-        let mut flags = 0u32;
+        let mut flags = FactoredPathMetrics {
+            queue_delay_ms,
+            loss_permille,
+            cc_events_delta,
+        }
+        .pack_flags();
         if stalled {
             flags |= TELEMETRY_FLAG_STALLED_50MS;
         }
@@ -277,6 +518,7 @@ impl TelemetryTracker {
 
         self.last_mtu = Some(max_datagram_payload);
         self.last_stalled = stalled;
+        self.prev_sent_packets = sent_packets;
         self.prev_lost_packets = lost_packets;
         self.prev_congestion_events = congestion_events;
         self.last_emitted_at = Some(now);
@@ -306,6 +548,19 @@ impl TelemetryTracker {
         let stats = conn.stats();
         let srtt_us = stats.path.rtt.as_micros().min(u128::from(u32::MAX)) as u32;
         let cwnd_bytes = stats.path.cwnd.min(u64::from(u32::MAX)) as u32;
+        let sent_packets = stats
+            .path
+            .sent_packets
+            .saturating_sub(stats.path.sent_plpmtud_probes);
+        // If quinn already observed a lower min_rtt before this channel opened, seed our
+        // rolling floor so initial queuing delay is immediately visible on the first sample.
+        if self.min_rtt_cur_us.is_none()
+            && !stats.path.min_rtt.is_zero()
+            && stats.path.min_rtt < stats.path.rtt
+        {
+            let quinn_min_us = stats.path.min_rtt.as_micros().min(u128::from(u32::MAX)) as u32;
+            self.seed_min_rtt(quinn_min_us, now);
+        }
         let max_datagram_payload = usable_datagram_payload(conn);
         // Fold in estimated QUIC drain time when outbound data is backed up behind
         // a constrained congestion window so real stalls surface past QUIC's buffer.
@@ -320,6 +575,7 @@ impl TelemetryTracker {
         self.maybe_build(
             srtt_us,
             cwnd_bytes,
+            sent_packets,
             stats.path.lost_packets,
             stats.path.congestion_events,
             max_datagram_payload,
@@ -688,12 +944,13 @@ pub async fn run_split_channel_data_fd_pump(
 
     let effective_bps = effective_datagram_max_bps(&params.capability, params.max_bandwidth_bps);
     let mut rate_limiter = TokenBucket::new(effective_bps);
+    let dgram_policy = datagram_policy_for_capability(&params.capability);
+    let emit_telemetry = telemetry_enabled_for_policy(dgram_policy);
 
-    let mut outbox = DataFrameOutbox::new();
+    let mut outbox = DataFrameOutbox::with_datagram_policy(dgram_policy);
     let mut reader = DataFrameReaderState::new();
     let mut telemetry = TelemetryTracker::new();
-    let mut dgram_queue: VecDeque<(Vec<u8>, Instant)> =
-        VecDeque::with_capacity(MAX_PENDING_DATAGRAMS);
+    let mut dgram_queue = OutboundDatagramQueue::for_policy(dgram_policy);
 
     struct PendingOutboundUni {
         wire: Vec<u8>,
@@ -720,6 +977,9 @@ pub async fn run_split_channel_data_fd_pump(
                                 pending_bytes: usize,
                                 extra_congested: bool,
                                 force: bool| {
+        if !emit_telemetry {
+            return;
+        }
         if let Some(t) = telemetry.sample_conn(
             conn,
             tx_age_ms,
@@ -737,6 +997,10 @@ pub async fn run_split_channel_data_fd_pump(
             break;
         }
 
+        let loop_now = Instant::now();
+        outbox.expire_stale_datagrams(loop_now);
+        dgram_queue.expire_stale(loop_now);
+
         // Flush any queued bytes to `data_fd` non-blockingly before parking.
         if outbox.has_pending() {
             match outbox.flush_tokio_unix(&data_fd) {
@@ -746,6 +1010,7 @@ pub async fn run_split_channel_data_fd_pump(
         }
 
         let want_data_write = outbox.has_pending();
+        let want_inbound_recv = !outbox.is_datagram_queue_full();
         let want_data_read = outbound_uni
             .as_ref()
             .is_none_or(|u| u.pending_len() < MAX_OUTBOUND_UNI_BUF_BYTES)
@@ -817,7 +1082,11 @@ pub async fn run_split_channel_data_fd_pump(
             }
 
             // 2. Receive demuxed inbound datagrams and newly opened uni-streams.
-            ev = inbound_rx.recv() => {
+            //    Guarded by `want_inbound_recv` (`!outbox.is_datagram_queue_full()`) so
+            //    `BoundedFifo` RT channels apply backpressure instead of blindly draining
+            //    `mpsc(64)` into a full outbox when `data_fd` is `WouldBlock`. Always true
+            //    for `LatestWins` so state snapshots and `UniStream` opens never stall.
+            ev = inbound_rx.recv(), if want_inbound_recv => {
                 let Some(ev) = ev else {
                     break;
                 };
@@ -993,8 +1262,8 @@ pub async fn run_split_channel_data_fd_pump(
 
             // 6. Event-driven `I9` drain of queued outbound datagram when QUIC buffer frees space.
             dg_res = async {
-                if let Some((wire, _)) = dgram_queue.front() {
-                    conn.send_datagram_wait(wire.clone().into()).await
+                if let Some(wire) = dgram_queue.front() {
+                    conn.send_datagram_wait(wire.to_vec().into()).await
                 } else {
                     std::future::pending().await
                 }
@@ -1103,9 +1372,28 @@ pub async fn run_split_channel_data_fd_pump(
                                         continue;
                                     }
 
-                                    // `I9` Guard: pace against `datagram_send_buffer_space()`;
-                                    // drop-oldest in bounded userspace queue rather than piling stale datagrams into QUIC.
-                                    if dgram_queue.is_empty() && wire.len() <= conn.datagram_send_buffer_space() {
+                                    // Sequential RT (`BoundedFifo`) channels send directly through
+                                    // QUIC's compact drop-oldest `8 KiB` datagram buffer: never
+                                    // drop-tail newest audio, never detour through `send_datagram_wait`,
+                                    // and avoid an extra `datagram_send_buffer_space()` mutex lock/pkt.
+                                    if matches!(dgram_policy, DatagramQueuePolicy::BoundedFifo { .. })
+                                    {
+                                        if let Err(quinn::SendDatagramError::ConnectionLost(_)) =
+                                            conn.send_datagram(wire.into())
+                                        {
+                                            closed = true;
+                                            break;
+                                        }
+                                        continue;
+                                    }
+
+                                    // `I9` Guard (`LatestWins` channels): pace against
+                                    // `datagram_send_buffer_space()` with a bounded drop-oldest
+                                    // userspace queue, only signaling congestion when an actual
+                                    // eviction occurs.
+                                    dgram_queue.expire_stale(now);
+                                    let space = conn.datagram_send_buffer_space();
+                                    if dgram_queue.is_empty() && wire.len() <= space {
                                         match conn.send_datagram(wire.into()) {
                                             Ok(()) => {
                                                 last_tx_queue_age_ms = 0;
@@ -1137,16 +1425,8 @@ pub async fn run_split_channel_data_fd_pump(
                                             Err(_) => {}
                                         }
                                     } else {
-                                        let mut evicted = false;
-                                        if dgram_queue.len() >= MAX_PENDING_DATAGRAMS {
-                                            dgram_queue.pop_front();
-                                            evicted = true;
-                                        }
-                                        dgram_queue.push_back((wire, now));
-                                        let oldest_age = dgram_queue
-                                            .front()
-                                            .map(|(_, t)| now.saturating_duration_since(*t).as_millis().min(u128::from(u16::MAX)) as u16)
-                                            .unwrap_or(0);
+                                        let evicted = dgram_queue.push_at(wire, now);
+                                        let oldest_age = dgram_queue.oldest_age_ms(now);
                                         last_tx_queue_age_ms = oldest_age;
                                         maybe_emit_telemetry(
                                             &conn,
@@ -1154,7 +1434,7 @@ pub async fn run_split_channel_data_fd_pump(
                                             &mut outbox,
                                             oldest_age,
                                             pending_bytes,
-                                            evicted || true,
+                                            evicted,
                                             false,
                                         );
                                     }

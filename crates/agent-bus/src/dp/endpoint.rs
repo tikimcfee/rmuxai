@@ -55,6 +55,9 @@ use crate::dp::tls::{PeerTrustTable, sni_for_host, verified_peer_host};
 use crate::identity::Identity;
 use crate::stream::{StreamDialError, StreamErrorCode};
 
+/// Observed kernel `(SO_RCVBUF, SO_SNDBUF)` byte sizes on a bound UDP socket.
+pub(crate) type UdpSocketBuffers = (Option<usize>, Option<usize>);
+
 /// Close audit callback invoked once when an inbound target stream finishes.
 pub type TargetCloseHook = Box<dyn FnOnce(&str, Duration) + Send + 'static>;
 
@@ -593,6 +596,7 @@ struct DpEndpointInner {
     trust: PeerTrustTable,
     endpoint: quinn::Endpoint,
     listen_addr: Option<SocketAddr>,
+    udp_socket_buffers: Mutex<UdpSocketBuffers>,
     peers: Mutex<HashMap<String, Arc<PeerConn>>>,
     outbound_dials: Mutex<HashMap<String, OutboundDialEntry>>,
     next_dial_id: AtomicU64,
@@ -838,15 +842,16 @@ impl DpEndpoint {
         let client_cfg = config.build_client_config(id, trust.clone())?;
         let endpoint_cfg = config.build_endpoint_config();
 
-        let (udp_sock, server_cfg, listening) = match config.listen_addr {
+        let udp_buf_bytes = config.udp_socket_buffer_bytes();
+        let ((udp_sock, udp_bufs), server_cfg, listening) = match config.listen_addr {
             Some(addr) => {
                 let server_cfg = config.build_server_config(id, trust.clone())?;
-                let sock = bind_udp_socket(addr)?;
-                (sock, Some(server_cfg), true)
+                let bound = bind_udp_socket(addr, udp_buf_bytes)?;
+                (bound, Some(server_cfg), true)
             }
             None => {
-                let sock = bind_ephemeral_udp_socket()?;
-                (sock, None, false)
+                let bound = bind_ephemeral_udp_socket(udp_buf_bytes)?;
+                (bound, None, false)
             }
         };
 
@@ -866,6 +871,7 @@ impl DpEndpoint {
             trust,
             endpoint,
             listen_addr: listening.then_some(bound_addr),
+            udp_socket_buffers: Mutex::new(udp_bufs),
             peers: Mutex::new(HashMap::new()),
             outbound_dials: Mutex::new(HashMap::new()),
             next_dial_id: AtomicU64::new(1),
@@ -909,6 +915,17 @@ impl DpEndpoint {
     /// Returns this endpoint's configuration.
     pub fn config(&self) -> &DpConfig {
         &self.inner.config
+    }
+
+    /// Returns the `(SO_RCVBUF, SO_SNDBUF)` sizes read back from this endpoint's
+    /// active UDP socket (used by transport verification tests).
+    #[cfg(test)]
+    pub(crate) fn udp_socket_buffers(&self) -> UdpSocketBuffers {
+        *self
+            .inner
+            .udp_socket_buffers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     /// Registers a peer's Data Plane `host:port` dial address (used on leaves
@@ -1081,8 +1098,13 @@ impl DpEndpoint {
         if self.inner.config.is_hub {
             return Ok(false);
         }
-        let sock = bind_ephemeral_udp_socket()?;
+        let (sock, bufs) = bind_ephemeral_udp_socket(self.inner.config.udp_socket_buffer_bytes())?;
         self.inner.endpoint.rebind(sock)?;
+        *self
+            .inner
+            .udp_socket_buffers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = bufs;
         Ok(true)
     }
 
@@ -2774,22 +2796,123 @@ fn make_busd_app_pair() -> io::Result<(UnixStream, std::os::unix::net::UnixStrea
     Ok((busd_tokio, app_std))
 }
 
-fn bind_udp_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
-    if addr.is_ipv6()
+/// Best-effort kernel UDP `SO_RCVBUF`/`SO_SNDBUF` sizing (`4 MiB` desktop / `512 KiB` edge).
+///
+/// Linux silently clamps `setsockopt` to `net.core.{r,w}mem_max` (and reports `2 * effective`
+/// from `getsockopt`), whereas macOS/BSD can return `ENOBUFS` above `kern.ipc.maxsockbuf`.
+/// Stepping down a fallback ladder and logging when clamped keeps both platforms safe without
+/// ever failing endpoint startup.
+pub(crate) fn configure_udp_socket_buffers(
+    sock: &UdpSocket,
+    target_bytes: usize,
+) -> UdpSocketBuffers {
+    let fd = sock.as_raw_fd();
+    let rcv = set_udp_socket_buf_best_effort(fd, libc::SO_RCVBUF, "SO_RCVBUF", target_bytes);
+    let snd = set_udp_socket_buf_best_effort(fd, libc::SO_SNDBUF, "SO_SNDBUF", target_bytes);
+    (rcv, snd)
+}
+
+fn set_udp_socket_buf_best_effort(
+    fd: std::os::fd::RawFd,
+    opt: libc::c_int,
+    opt_name: &str,
+    target_bytes: usize,
+) -> Option<usize> {
+    let fallbacks = [target_bytes, 2 * 1024 * 1024, 1024 * 1024, 512 * 1024];
+    let mut prev_tried = usize::MAX;
+    for size in fallbacks {
+        if size == 0 || size > target_bytes || size >= prev_tried {
+            continue;
+        }
+        prev_tried = size;
+        let val = size.min(libc::c_int::MAX as usize) as libc::c_int;
+        // SAFETY: `fd` is an open owned UDP socket and `val` is a valid `c_int`.
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                opt,
+                (&raw const val).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        if rc == 0 {
+            break;
+        }
+    }
+
+    let mut actual: libc::c_int = 0;
+    let mut opt_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `fd` is an open owned UDP socket and `actual`/`opt_len` are valid out-params.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            opt,
+            (&raw mut actual).cast(),
+            &raw mut opt_len,
+        )
+    };
+    if rc != 0 || actual < 0 {
+        tracing::debug!(
+            option = opt_name,
+            requested_bytes = target_bytes,
+            error = %io::Error::last_os_error(),
+            "data plane UDP getsockopt failed after buffer sizing"
+        );
+        return None;
+    }
+    let actual_bytes = actual as usize;
+    // Linux doubles `SO_RCVBUF`/`SO_SNDBUF` in `getsockopt` to account for `sk_buff` overhead.
+    #[cfg(target_os = "linux")]
+    let effective_bytes = actual_bytes / 2;
+    #[cfg(not(target_os = "linux"))]
+    let effective_bytes = actual_bytes;
+
+    if effective_bytes < target_bytes {
+        tracing::info!(
+            option = opt_name,
+            requested_bytes = target_bytes,
+            actual_bytes,
+            effective_bytes,
+            "data plane UDP socket buffer clamped below target by OS"
+        );
+    } else {
+        tracing::debug!(
+            option = opt_name,
+            requested_bytes = target_bytes,
+            actual_bytes,
+            "configured data plane UDP socket buffer"
+        );
+    }
+    Some(actual_bytes)
+}
+
+fn bind_udp_socket(
+    addr: SocketAddr,
+    buf_bytes: usize,
+) -> io::Result<(UdpSocket, UdpSocketBuffers)> {
+    let sock = if addr.is_ipv6()
         && addr.ip().is_unspecified()
         && let Ok(sock) = bind_dual_stack_ipv6(addr)
     {
-        return Ok(sock);
-    }
-    UdpSocket::bind(addr)
+        sock
+    } else {
+        UdpSocket::bind(addr)?
+    };
+    let bufs = configure_udp_socket_buffers(&sock, buf_bytes);
+    Ok((sock, bufs))
 }
 
-fn bind_ephemeral_udp_socket() -> io::Result<UdpSocket> {
+fn bind_ephemeral_udp_socket(buf_bytes: usize) -> io::Result<(UdpSocket, UdpSocketBuffers)> {
     let v6_any = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
-    if let Ok(sock) = bind_dual_stack_ipv6(v6_any) {
-        return Ok(sock);
-    }
-    UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))
+    let sock = if let Ok(sock) = bind_dual_stack_ipv6(v6_any) {
+        sock
+    } else {
+        UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)))?
+    };
+    let bufs = configure_udp_socket_buffers(&sock, buf_bytes);
+    Ok((sock, bufs))
 }
 
 fn bind_dual_stack_ipv6(addr: SocketAddr) -> io::Result<UdpSocket> {
