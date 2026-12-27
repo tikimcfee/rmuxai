@@ -566,18 +566,19 @@ impl GlobalRerankBias {
             Vec::new()
         };
         // When `local_lists` is active and the query did not name another project,
-        // apply a gentle own-project tie-breaker (capped at 1.25×) during rerank
-        // sorting so genuine cwd matches stay #1 without letting a mediocre cwd hit
-        // (0.35) outrank a near-exact cross-project match (0.99).
+        // apply a bounded Bayesian log-odds prior (capped at +1.5 logit) during
+        // rerank sorting so genuine cwd matches pull ahead without letting weak
+        // own-project noise (0.05 -> 0.19) overtake strong cross-project matches
+        // (0.80) or starving the second project on cross-project queries.
         let rerank_near: HashMap<String, f64> = if !global_scores.is_empty()
             && named_other.is_empty()
             && !o.caller_project.is_empty()
         {
+            let delta = super::rerank::own_project_logit_delta(cfg.priors.own_project);
             let mut m = HashMap::new();
-            m.insert(
-                o.caller_project.clone(),
-                cfg.priors.own_project.clamp(1.0, 1.25),
-            );
+            if delta > 0.0 {
+                m.insert(o.caller_project.clone(), delta);
+            }
             m
         } else {
             HashMap::new()

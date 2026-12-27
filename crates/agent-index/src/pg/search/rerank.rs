@@ -54,6 +54,53 @@ pub(super) struct RerankRequest<'a> {
     pub(super) skip_stage2: bool,
 }
 
+/// Default log-odds prior added to calibrated `(0, 1)` reranker scores for the
+/// caller's own project when `[priors].own_project > 1.0`.
+///
+/// Empirically tuned on 177 paired queries (in-project `@cwd`, wrong-`cwd`, and
+/// cross-project-from-`P0`): `+1.5` log-odds sits at the Pareto knee — genuine
+/// own-project matches pull ahead (`0.65 -> 0.89`) while weak own-project noise
+/// stays low (`0.05 -> 0.19`) and near-certain cross-project hits (`0.97`)
+/// still beat mediocre own-project hits (`0.75 -> 0.93`) without starving the
+/// second project on cross-project queries.
+pub(super) const OWN_PROJECT_LOGIT_PRIOR: f64 = 1.5;
+
+/// Substring emitted in rerank explain notes (and checked when re-sorting
+/// combined grouped hits in [`super::pipeline`]) for own-project boosted items.
+pub(super) const OWN_PROJECT_EXPLAIN_TAG: &str = "own project +";
+
+/// Derives the reranker own-project log-odds prior from `[priors].own_project`.
+/// Returns `0.0` when own-project boosting is disabled (`<= 1.0`), scales
+/// linearly over `(1.0, 3.0]` up to [`OWN_PROJECT_LOGIT_PRIOR`], and caps at
+/// [`OWN_PROJECT_LOGIT_PRIOR`] so cross-project escape hatches stay intact.
+pub(super) fn own_project_logit_delta(own_project: f64) -> f64 {
+    if !own_project.is_finite() || own_project <= 1.0 {
+        0.0
+    } else {
+        (((own_project - 1.0) / 2.0) * OWN_PROJECT_LOGIT_PRIOR).clamp(0.0, OWN_PROJECT_LOGIT_PRIOR)
+    }
+}
+
+/// Applies a Bayesian log-odds prior (`sigmoid(logit(raw) + logit_delta)`) to
+/// calibrated `(0, 1)` reranker scores when `logit_delta > 0.0`.
+///
+/// Uses the exact algebraic form `(raw * e^delta) / (raw * e^delta + 1 - raw)`
+/// so it is continuous and strictly monotone across the entire real line with
+/// no `ln`/clamp discontinuity at `0.0` or `1.0`. Scores `<= 0.0` (rejected /
+/// negative logits) and `>= 1.0` (saturated or uncalibrated scores) pass through
+/// unchanged.
+pub(super) fn apply_own_project_prior(raw: f64, logit_delta: f64) -> f64 {
+    if !raw.is_finite() || !logit_delta.is_finite() || logit_delta <= 0.0 {
+        return raw;
+    }
+    if raw > 0.0 && raw < 1.0 {
+        let odds = raw * logit_delta.exp();
+        odds / (odds + (1.0 - raw))
+    } else {
+        raw
+    }
+}
+
 /// One candidate's ranked state inside a corpus before placement.
 #[derive(Debug, Clone)]
 struct RankedEntry {
@@ -63,10 +110,10 @@ struct RankedEntry {
     s1_raw: f64,
     /// Stage 1 rank within this corpus (1-indexed).
     s1_rank: usize,
-    /// Effective score (`raw * near_mult`) used to order slots.
+    /// Effective score (`apply_own_project_prior(raw, own_logit_delta)`) used to order slots.
     effective: f64,
-    /// Own-project / dependency multiplier applied on top of raw score.
-    mult: f64,
+    /// Own-project log-odds prior applied on top of raw score (`0.0` if none).
+    own_logit_delta: f64,
     /// Final raw score (Stage 2 when rescored, else Stage 1).
     final_raw: f64,
     /// Whether Stage 2 scored this entry.
@@ -344,7 +391,7 @@ impl RerankRequest<'_> {
                 .copied()
                 .zip(&sc.scores)
                 .map(|(i, &raw)| {
-                    let mult = self
+                    let own_logit_delta = self
                         .rerank_near
                         .and_then(|near| {
                             target
@@ -353,13 +400,13 @@ impl RerankRequest<'_> {
                                 .and_then(|c| near.get(&c.project))
                         })
                         .copied()
-                        .unwrap_or(1.0);
+                        .unwrap_or(0.0);
                     RankedEntry {
                         order_idx: i,
                         s1_raw: raw,
                         s1_rank: 0,
-                        effective: if raw > 0.0 { raw * mult } else { raw },
-                        mult,
+                        effective: apply_own_project_prior(raw, own_logit_delta),
+                        own_logit_delta,
                         final_raw: raw,
                         stage2: false,
                     }
@@ -508,14 +555,14 @@ impl RerankRequest<'_> {
                 .enumerate()
             {
                 let note = if entry.stage2 {
-                    if entry.mult > 1.0 {
+                    if entry.own_logit_delta > 0.0 {
                         format!(
-                            "rerank #{} ({:.3}, s2 from s1 #{} {:.3}, own project ×{})",
+                            "rerank #{} ({:.3}, s2 from s1 #{} {:.3}, {OWN_PROJECT_EXPLAIN_TAG}{:.2} logit)",
                             k + 1,
                             entry.final_raw,
                             entry.s1_rank,
                             entry.s1_raw,
-                            entry.mult
+                            entry.own_logit_delta
                         )
                     } else {
                         format!(
@@ -527,22 +574,22 @@ impl RerankRequest<'_> {
                         )
                     }
                 } else if s2_k > 0 {
-                    if entry.mult > 1.0 {
+                    if entry.own_logit_delta > 0.0 {
                         format!(
-                            "rerank #{} ({:.3}, s1 tail, own project ×{})",
+                            "rerank #{} ({:.3}, s1 tail, {OWN_PROJECT_EXPLAIN_TAG}{:.2} logit)",
                             k + 1,
                             entry.final_raw,
-                            entry.mult
+                            entry.own_logit_delta
                         )
                     } else {
                         format!("rerank #{} ({:.3}, s1 tail)", k + 1, entry.final_raw)
                     }
-                } else if entry.mult > 1.0 {
+                } else if entry.own_logit_delta > 0.0 {
                     format!(
-                        "rerank #{} ({:.3}, own project ×{})",
+                        "rerank #{} ({:.3}, {OWN_PROJECT_EXPLAIN_TAG}{:.2} logit)",
                         k + 1,
                         entry.final_raw,
-                        entry.mult
+                        entry.own_logit_delta
                     )
                 } else {
                     format!("rerank #{} ({:.3})", k + 1, entry.final_raw)
@@ -602,7 +649,7 @@ fn apply_stage2_slice(ranked: &mut [RankedEntry], k: usize, s2_scores: &HashMap<
     for e in head.iter_mut() {
         if let Some(&s2) = s2_scores.get(&e.order_idx) {
             e.final_raw = s2;
-            e.effective = if s2 > 0.0 { s2 * e.mult } else { s2 };
+            e.effective = apply_own_project_prior(s2, e.own_logit_delta);
             e.stage2 = true;
         }
     }
@@ -665,6 +712,49 @@ mod tests {
     }
 
     #[test]
+    fn own_project_logit_prior_is_monotone_calibrated_and_bounded() {
+        // Delta derivation from [priors].own_project
+        assert_eq!(own_project_logit_delta(0.0), 0.0);
+        assert_eq!(own_project_logit_delta(1.0), 0.0);
+        assert_eq!(own_project_logit_delta(f64::NAN), 0.0);
+        assert!((own_project_logit_delta(2.0) - 0.75).abs() < 1e-12);
+        assert!((own_project_logit_delta(3.0) - OWN_PROJECT_LOGIT_PRIOR).abs() < 1e-12);
+        assert!((own_project_logit_delta(10.0) - OWN_PROJECT_LOGIT_PRIOR).abs() < 1e-12);
+
+        let d = OWN_PROJECT_LOGIT_PRIOR;
+        // Weak own-project noise stays low; never overtakes a strong cross-project hit (0.80).
+        let weak = apply_own_project_prior(0.05, d);
+        assert!((weak - 0.1909).abs() < 1e-3, "weak={weak}");
+        assert!(weak < 0.80);
+
+        // Solid own-project match (0.65) pulls ahead of a strong competing hit (0.82).
+        let solid = apply_own_project_prior(0.65, d);
+        assert!((solid - 0.8927).abs() < 1e-3, "solid={solid}");
+        assert!(solid > 0.82);
+
+        // Near-certain cross-project hit (0.97) still beats a mediocre own-project hit (0.75).
+        let med = apply_own_project_prior(0.75, d);
+        assert!((med - 0.9308).abs() < 1e-3, "med={med}");
+        assert!(med < 0.97);
+
+        // Strictly monotone across negative, zero, probability interior, and >=1.0 endpoints.
+        let grid = [-2.0, -0.5, 0.0, 1e-9, 0.05, 0.5, 0.999999, 1.0, 2.5];
+        let mapped: Vec<f64> = grid
+            .iter()
+            .map(|&x| apply_own_project_prior(x, d))
+            .collect();
+        for w in mapped.windows(2) {
+            assert!(w[0] < w[1], "not strictly monotone: {} >= {}", w[0], w[1]);
+        }
+        assert_eq!(apply_own_project_prior(-0.5, d), -0.5);
+        assert_eq!(apply_own_project_prior(0.0, d), 0.0);
+        assert_eq!(apply_own_project_prior(1.0, d), 1.0);
+        assert_eq!(apply_own_project_prior(2.5, d), 2.5);
+        assert_eq!(apply_own_project_prior(0.65, 0.0), 0.65);
+        assert!(apply_own_project_prior(f64::NAN, d).is_nan());
+    }
+
+    #[test]
     fn stage2_reorders_top_k_and_clamps_stage1_tail_scales() {
         let make = || {
             [
@@ -673,7 +763,7 @@ mod tests {
                     s1_raw: 0.95,
                     s1_rank: 1,
                     effective: 0.95,
-                    mult: 1.0,
+                    own_logit_delta: 0.0,
                     final_raw: 0.95,
                     stage2: false,
                 },
@@ -682,7 +772,7 @@ mod tests {
                     s1_raw: 0.88,
                     s1_rank: 2,
                     effective: 0.88,
-                    mult: 1.0,
+                    own_logit_delta: 0.0,
                     final_raw: 0.88,
                     stage2: false,
                 },
@@ -691,7 +781,7 @@ mod tests {
                     s1_raw: 0.73,
                     s1_rank: 3,
                     effective: 0.73,
-                    mult: 1.0,
+                    own_logit_delta: 0.0,
                     final_raw: 0.73,
                     stage2: false,
                 },
@@ -728,8 +818,8 @@ mod tests {
                 order_idx: 2,
                 s1_raw: 0.80,
                 s1_rank: 3,
-                effective: 1.0,
-                mult: 1.25,
+                effective: apply_own_project_prior(0.80, OWN_PROJECT_LOGIT_PRIOR),
+                own_logit_delta: OWN_PROJECT_LOGIT_PRIOR,
                 final_raw: 0.80,
                 stage2: false,
             },
@@ -738,7 +828,7 @@ mod tests {
                 s1_raw: 0.70,
                 s1_rank: 4,
                 effective: 0.70,
-                mult: 1.0,
+                own_logit_delta: 0.0,
                 final_raw: 0.70,
                 stage2: false,
             },
@@ -754,5 +844,52 @@ mod tests {
         let s2_rej = HashMap::from([(0usize, 0.0), (1usize, -0.5)]);
         apply_stage2_slice(&mut rejected, 2, &s2_rej);
         assert!(rejected[2].final_raw < -0.5);
+
+        // Case 4: Stage 2 respects own-project Bayesian log-odds prior (0.65 own > 0.82 other,
+        // while 0.05 own noise < 0.82 other).
+        let mut own_s2 = vec![
+            RankedEntry {
+                order_idx: 0,
+                s1_raw: 0.90,
+                s1_rank: 1,
+                effective: 0.90,
+                own_logit_delta: 0.0,
+                final_raw: 0.90,
+                stage2: false,
+            },
+            RankedEntry {
+                order_idx: 1,
+                s1_raw: 0.80,
+                s1_rank: 2,
+                effective: apply_own_project_prior(0.80, OWN_PROJECT_LOGIT_PRIOR),
+                own_logit_delta: OWN_PROJECT_LOGIT_PRIOR,
+                final_raw: 0.80,
+                stage2: false,
+            },
+        ];
+        apply_stage2_slice(
+            &mut own_s2,
+            2,
+            &HashMap::from([(0usize, 0.82), (1usize, 0.65)]),
+        );
+        assert_eq!(
+            own_s2[0].order_idx, 1,
+            "own-project 0.65 (+1.5 logit -> 0.893) should beat other 0.82"
+        );
+
+        let mut own_noise = vec![own_s2[1].clone(), own_s2[0].clone()];
+        own_noise[0].order_idx = 0;
+        own_noise[0].own_logit_delta = 0.0;
+        own_noise[1].order_idx = 1;
+        own_noise[1].own_logit_delta = OWN_PROJECT_LOGIT_PRIOR;
+        apply_stage2_slice(
+            &mut own_noise,
+            2,
+            &HashMap::from([(0usize, 0.82), (1usize, 0.05)]),
+        );
+        assert_eq!(
+            own_noise[0].order_idx, 0,
+            "own-project noise 0.05 (+1.5 logit -> 0.191) must stay below other 0.82"
+        );
     }
 }

@@ -194,7 +194,7 @@ answer.
 - **Search on intake**: `friction add`, `task create` and `spawn
   --task-id` list up to three `work` items like the new one (by its
   title and error) under `Seen before:`, one line each (id, state, seed),
-  from this host's index server (`agent index serve`, given 2 s; never
+  from this host's index server (`agent index serve`, given 20 s; never
   Postgres directly). With no server, an error or no answer in time, one
   line on stderr and the command goes on; `-q` and `--json` leave it out,
   and `spawn` skips it when the task store just didn't answer.

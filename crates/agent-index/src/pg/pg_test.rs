@@ -918,6 +918,195 @@ fn fake_rerank_v1(scores_for: fn(usize) -> Vec<f64>) -> String {
 }
 
 #[test]
+fn rerank_own_project_logit_prior_flat_and_grouped() {
+    let Some(t) = throwaway("rerank_own_logit") else {
+        return;
+    };
+    let pg = &t.0;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("dev");
+    write(
+        &root,
+        "alpha/Cargo.toml",
+        "[package]\nname = \"alpha\"\ndescription = \"Alpha service\"\n",
+    );
+    write(
+        &root,
+        "alpha/src/monitor.rs",
+        "//! Alpha monitor.\n/// Detects stalled peers when heartbeats stop arriving.\npub fn watch_peers() {}\n",
+    );
+    write(
+        &root,
+        "beta/Cargo.toml",
+        "[package]\nname = \"beta\"\ndescription = \"Beta service\"\n",
+    );
+    write(
+        &root,
+        "beta/src/monitor.rs",
+        "//! Beta monitor.\n/// Detects stalled peers when heartbeats stop arriving.\npub fn watch_peers() {}\n",
+    );
+    write(
+        &root,
+        "beta/docs/OVERVIEW.md",
+        "# Overview\n\nHow monitoring detects stalled peers when heartbeats stop arriving.\n",
+    );
+    let mut ix = Index::open(&dir.path().join("index.db")).unwrap();
+    crate::roots::add_root(&ix, &root, "full").unwrap();
+    crawl(&mut ix, &CrawlOptions::default()).unwrap();
+    super::sync::sync(&ix.conn, pg, false).unwrap();
+    let (url, _) = Pg::from_env().unwrap();
+
+    // Helper server that scores each document by its project/doc text.
+    let spawn_by_doc = |alpha_score: f64, beta_score: f64| -> String {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for s in l.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(s.try_clone().unwrap());
+                    let mut w = s;
+                    loop {
+                        let mut len = 0usize;
+                        let mut line = String::new();
+                        if r.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        loop {
+                            let mut h = String::new();
+                            r.read_line(&mut h).unwrap();
+                            if h.trim().is_empty() {
+                                break;
+                            }
+                            if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:")
+                            {
+                                len = v.trim().parse().unwrap();
+                            }
+                        }
+                        let mut body = vec![0; len];
+                        r.read_exact(&mut body).unwrap();
+                        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        let results: Vec<_> = v["documents"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .enumerate()
+                            .map(|(i, d)| {
+                                let txt = d.as_str().unwrap_or("");
+                                let sc = if txt.starts_with("alpha/") {
+                                    alpha_score
+                                } else {
+                                    beta_score
+                                };
+                                serde_json::json!({"index": i, "relevance_score": sc})
+                            })
+                            .collect();
+                        let out = serde_json::json!({"results": results}).to_string();
+                        write!(
+                            w,
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{out}",
+                            out.len()
+                        )
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        format!("http://{addr}")
+    };
+
+    let make_pg = |ep: String| {
+        let mut cfg = crate::config::Config::default();
+        cfg.reranker.enabled = true;
+        cfg.reranker.endpoint = ep;
+        cfg.reranker.model = "mock-ce".into();
+        cfg.reranker.protocol = "rerank".into();
+        cfg.reranker.flat_depth = 10;
+        cfg.reranker.depth.insert("code".into(), 10);
+        cfg.reranker.depth.insert("prose".into(), 10);
+        cfg.reranker.min_score = 0.0;
+        let rc = super::rerank::Client::new(&cfg.reranker);
+        let pg2 = Pg::connect_with(&url, &pg.schema, cfg).unwrap();
+        (pg2, rc)
+    };
+
+    // 1. Solid own-project match (0.65 -> 0.893 with +1.5 logit) beats competing beta (0.82)
+    // in BOTH flat @cwd search and grouped combined `r.hits` (where alpha code competes
+    // directly with beta prose in `pipeline.rs`).
+    let (pg_solid, rc_solid) = make_pg(spawn_by_doc(0.65, 0.82));
+    let o_cwd = SearchOptions {
+        query: "how monitoring detects stalled peers".into(),
+        caller_project: "alpha".into(),
+        limit: 10,
+        ..Default::default()
+    };
+    let r_flat = super::search::search(
+        &pg_solid,
+        &SearchOptions {
+            kind: "file".into(),
+            ..o_cwd.clone()
+        },
+        None,
+        Default::default(),
+        Some(&rc_solid),
+    )
+    .unwrap();
+    assert_eq!(
+        r_flat.hits[0].project, "alpha",
+        "flat @cwd: alpha 0.65 (+1.5 logit) must beat beta 0.82: {:#?}",
+        r_flat.hits
+    );
+    assert!(
+        r_flat.hits[0].explain[0].contains("own project +1.50 logit"),
+        "{:?}",
+        r_flat.hits[0].explain
+    );
+
+    let r_grp =
+        super::search::search_grouped(&pg_solid, &o_cwd, None, Default::default(), Some(&rc_solid))
+            .unwrap();
+    assert_eq!(
+        r_grp.hits[0].project, "alpha",
+        "grouped @cwd r.hits: alpha code 0.65 (+1.5 logit) must beat beta prose/code 0.82: {:#?}",
+        r_grp.hits
+    );
+    assert!(
+        r_grp.hits[0].explain[0].contains("own project +1.50 logit"),
+        "{:?}",
+        r_grp.hits[0].explain
+    );
+
+    // 2. Weak own-project noise (0.05 -> 0.191) must stay below strong beta (0.82)
+    // in BOTH flat and grouped search.
+    let (pg_noise, rc_noise) = make_pg(spawn_by_doc(0.05, 0.82));
+    let r_flat_noise = super::search::search(
+        &pg_noise,
+        &SearchOptions {
+            kind: "file".into(),
+            ..o_cwd.clone()
+        },
+        None,
+        Default::default(),
+        Some(&rc_noise),
+    )
+    .unwrap();
+    assert_eq!(
+        r_flat_noise.hits[0].project, "beta",
+        "flat @cwd: beta 0.82 must beat alpha noise 0.05: {:#?}",
+        r_flat_noise.hits
+    );
+
+    let r_grp_noise =
+        super::search::search_grouped(&pg_noise, &o_cwd, None, Default::default(), Some(&rc_noise))
+            .unwrap();
+    assert_eq!(
+        r_grp_noise.hits[0].project, "beta",
+        "grouped @cwd: beta 0.82 must beat alpha noise 0.05: {:#?}",
+        r_grp_noise.hits
+    );
+}
+
+#[test]
 fn rerank_stage2_cascade_skip_and_fallback() {
     let Some(t) = throwaway("rerank_s2") else {
         return;

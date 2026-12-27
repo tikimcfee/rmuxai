@@ -288,10 +288,10 @@ pub fn search_grouped(
                 .retain(|h| h.pinned || h.rerank.is_some_and(|s| s >= min_score));
         }
         // Re-order combined crawled hits (`code` + `prose`) by cross-encoder
-        // score (with the same bounded own-project tie-breaker when present)
-        // before truncating to `limit`, so per-corpus reranking cannot leave a
-        // low-scoring prose hit ahead of a high-scoring code hit.
-        let own_mult = cfg.priors.own_project.clamp(1.0, 1.25);
+        // score (with the same bounded Bayesian log-odds own-project prior when
+        // present) before truncating to `limit`, so per-corpus reranking cannot
+        // leave a low-scoring prose hit ahead of a high-scoring code hit.
+        let own_delta = super::rerank::own_project_logit_delta(cfg.priors.own_project);
         let keep_pins = cfg.reranker.keep_pins;
         let hit_band = |h: &Hit| -> u8 {
             if h.explain.iter().any(|e| {
@@ -315,14 +315,14 @@ pub fn search_grouped(
                 .then_with(|| {
                     let eff = |h: &Hit| -> f64 {
                         let base = h.rerank.unwrap_or(-1.0);
-                        if base > 0.0
+                        if own_delta > 0.0
                             && h.explain.iter().any(|e| {
                                 e.starts_with("rerank #")
-                                    && e.contains("own project ×")
+                                    && e.contains(super::rerank::OWN_PROJECT_EXPLAIN_TAG)
                                     && !e.contains("s1 tail")
                             })
                         {
-                            base * own_mult
+                            super::rerank::apply_own_project_prior(base, own_delta)
                         } else {
                             base
                         }
