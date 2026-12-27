@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 
-use crate::workspace::{path_to_uri, uri_to_path};
+use crate::workspace::{is_ephemeral_tmp_root, path_to_uri, uri_to_path};
 
 /// How [`LspClient`] chooses between `lspmux` and a direct language server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -133,11 +133,27 @@ impl LspClient {
     /// Connects to `lspmux` (when `mode == Auto` and reachable) or spawns
     /// `rust-analyzer` directly for `root`. In `Auto` mode, falls back cleanly
     /// to direct `rust-analyzer` if `lspmux` fails to connect or initialize.
+    ///
+    /// In `Auto` and `Lspmux` modes, refuses ephemeral temporary roots (see
+    /// [`is_ephemeral_tmp_root`]) so `lspmux` / `rust-analyzer` is never
+    /// cold-started on scratch directories. `LspMode::Direct` remains allowed
+    /// everywhere.
     pub fn start(root: &Path, mode: LspMode, timeout: Duration) -> Result<Self> {
         if mode == LspMode::Off {
             bail!("LSP is disabled");
         }
         let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        if refuses_ephemeral_root(mode, &root) {
+            let mode_label = match mode {
+                LspMode::Auto => "auto",
+                LspMode::Lspmux => "lspmux",
+                _ => unreachable!(),
+            };
+            bail!(
+                "skipping LSP ({mode_label}) for ephemeral temp root {}: run on a standing checkout, or pass --direct or --no-lsp",
+                root.display()
+            );
+        }
         match mode {
             LspMode::Auto => {
                 if lspmux_reachable()
@@ -831,6 +847,10 @@ impl Drop for LspClient {
     }
 }
 
+fn refuses_ephemeral_root(mode: LspMode, root: &Path) -> bool {
+    matches!(mode, LspMode::Auto | LspMode::Lspmux) && is_ephemeral_tmp_root(root)
+}
+
 fn is_settled(st: &SharedState) -> bool {
     if st.quiescent == Some(true) && st.active_progress.is_empty() {
         return true;
@@ -1408,5 +1428,49 @@ mod tests {
         assert!(!is_transient_lsp_retryable(&anyhow!(
             "LSP error -32603: internal error"
         )));
+    }
+
+    #[test]
+    fn start_refuses_ephemeral_tmp_root_in_auto_and_lspmux_modes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let timeout = Duration::from_secs(1);
+
+        for mode in [LspMode::Auto, LspMode::Lspmux] {
+            let err = LspClient::start(tmp.path(), mode, timeout)
+                .err()
+                .expect("ephemeral tmp root must be refused");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("ephemeral") && msg.contains("--direct") && msg.contains("--no-lsp"),
+                "unexpected error for {mode:?}: {msg}"
+            );
+
+            let synthetic = LspClient::start(Path::new("/tmp/scratch-worktree"), mode, timeout)
+                .err()
+                .expect("synthetic /tmp root must be refused");
+            let smsg = format!("{synthetic:#}");
+            assert!(
+                smsg.contains("ephemeral"),
+                "unexpected synthetic error for {mode:?}: {smsg}"
+            );
+        }
+
+        let off_err = LspClient::start(tmp.path(), LspMode::Off, timeout)
+            .err()
+            .expect("Off mode must still fail");
+        assert!(format!("{off_err:#}").contains("LSP is disabled"));
+
+        assert!(refuses_ephemeral_root(LspMode::Auto, tmp.path()));
+        assert!(refuses_ephemeral_root(LspMode::Lspmux, tmp.path()));
+        assert!(!refuses_ephemeral_root(LspMode::Direct, tmp.path()));
+        assert!(!refuses_ephemeral_root(LspMode::Off, tmp.path()));
+        assert!(!refuses_ephemeral_root(
+            LspMode::Auto,
+            Path::new("/srv/repo")
+        ));
+        assert!(!refuses_ephemeral_root(
+            LspMode::Lspmux,
+            Path::new("/srv/repo")
+        ));
     }
 }

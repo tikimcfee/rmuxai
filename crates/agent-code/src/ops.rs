@@ -23,7 +23,9 @@ use crate::diag::{self, CargoDiagOptions, Diagnostic};
 use crate::git::{self, Commit};
 use crate::handles;
 use crate::lsp::{DocSymbol, LspClient, LspMode, WorkspaceSymbol};
-use crate::workspace::{Target, find_root, parse_target, rel_path, resolve_existing_path};
+use crate::workspace::{
+    Target, find_root, is_ephemeral_tmp_root, parse_target, rel_path, resolve_existing_path,
+};
 
 /// Shared options for `agent-code` operations.
 #[derive(Debug, Clone)]
@@ -257,6 +259,19 @@ struct ResolvedSymbol {
     others: Vec<CandidateMatch>,
 }
 
+/// Resolves the effective [`LspMode`] for `root`. In [`LspMode::Auto`],
+/// ephemeral temporary roots automatically fall back to [`LspMode::Off`] (the
+/// instant AST-only path) so `lspmux` / `rust-analyzer` is never cold-started
+/// on scratch worktrees or temporary exports. Explicit [`LspMode::Direct`]
+/// remains enabled everywhere.
+fn effective_lsp_mode(mode: LspMode, root: &Path) -> LspMode {
+    if mode == LspMode::Auto && is_ephemeral_tmp_root(root) {
+        LspMode::Off
+    } else {
+        mode
+    }
+}
+
 fn resolve_workspace_root(opts: &Options, path_hint: Option<&Path>) -> Result<PathBuf> {
     if let Some(r) = &opts.root {
         let expanded = expand_tilde_path(r);
@@ -299,6 +314,7 @@ pub fn inspect(
         Target::Symbol { .. } => probe_root,
     };
     let project = handles::project_name(&root);
+    let lsp_mode = effective_lsp_mode(opts.lsp, &root);
 
     let (
         backend_name,
@@ -310,7 +326,7 @@ pub fn inspect(
         total_refs,
         references,
         diagnostics,
-    ) = if opts.lsp != LspMode::Off {
+    ) = if lsp_mode != LspMode::Off {
         let client = session.client(&root)?;
         let backend = client.backend().as_str().to_string();
         let mut res = resolve_symbol_lsp(client, &root, &project, &target)?;
@@ -499,10 +515,11 @@ pub fn outline(
     let project = handles::project_name(&root);
     let rel_target = rel_path(&root, &target_path);
     let handle = handles::outline_handle(&project, &rel_target);
+    let lsp_mode = effective_lsp_mode(opts.lsp, &root);
 
     if target_path.is_file() {
         let lines = count_lines(&target_path);
-        let (backend, items) = if opts.lsp != LspMode::Off
+        let (backend, items) = if lsp_mode != LspMode::Off
             && target_path.extension().and_then(|e| e.to_str()) == Some("rs")
             && let Ok(client) = session.client(&root)
             && let Ok(syms) = client.document_symbols(&target_path)
@@ -590,6 +607,7 @@ pub fn slice(
         Target::Symbol { .. } => probe_root,
     };
     let project = handles::project_name(&root);
+    let lsp_mode = effective_lsp_mode(opts.lsp, &root);
 
     let requested_line = match &target {
         Target::FileLine { line, .. } => Some(*line),
@@ -610,7 +628,7 @@ pub fn slice(
                     found.end_line,
                     Some(found.name.clone()),
                 )
-            } else if opts.lsp != LspMode::Off {
+            } else if lsp_mode != LspMode::Off {
                 let client = session.client(&root)?;
                 let syms = client.document_symbols(path)?;
                 let found = find_doc_symbol(&syms, symbol)
@@ -641,7 +659,7 @@ pub fn slice(
             }
         }
         Target::Symbol { .. } => {
-            if opts.lsp == LspMode::Off {
+            if lsp_mode == LspMode::Off {
                 bail!("bare symbol slice requires LSP (or specify file:symbol)");
             }
             let client = session.client(&root)?;
@@ -1947,4 +1965,156 @@ pub fn group_refs_by_file(refs: &[RefSite]) -> BTreeMap<&str, Vec<&RefSite>> {
         by_file.entry(r.path.as_str()).or_default().push(r);
     }
     by_file
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_tmp_rust_crate() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"tmp_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/lib.rs"),
+            "/// Adds one.\npub fn compute(x: i32) -> i32 {\n    x + 1\n}\n\npub struct Demo {\n    pub val: i32,\n}\n",
+        )
+        .unwrap();
+        (dir, root)
+    }
+
+    #[test]
+    fn effective_lsp_mode_disables_auto_on_ephemeral_tmp_but_keeps_direct() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(effective_lsp_mode(LspMode::Auto, tmp.path()), LspMode::Off);
+        assert_eq!(
+            effective_lsp_mode(LspMode::Direct, tmp.path()),
+            LspMode::Direct
+        );
+        assert_eq!(
+            effective_lsp_mode(LspMode::Lspmux, tmp.path()),
+            LspMode::Lspmux
+        );
+        assert_eq!(effective_lsp_mode(LspMode::Off, tmp.path()), LspMode::Off);
+        assert_eq!(
+            effective_lsp_mode(LspMode::Auto, Path::new("/srv/repo")),
+            LspMode::Auto
+        );
+    }
+
+    #[test]
+    fn outline_slice_and_inspect_use_ast_fallback_in_auto_mode_on_tempdir() {
+        let (_dir, root) = make_tmp_rust_crate();
+        let opts = Options {
+            root: Some(root.clone()),
+            cwd: root.clone(),
+            lsp: LspMode::Auto,
+            timeout: Duration::from_secs(5),
+        };
+        let mut session = Session::new(LspMode::Auto, Duration::from_secs(5));
+
+        let out = outline(&mut session, &opts, "src/lib.rs", 10).unwrap();
+        assert!(
+            matches!(out.backend.as_str(), "ast-grep" | "fallback"),
+            "expected AST backend, got: {}",
+            out.backend
+        );
+        assert!(
+            out.files[0].items.iter().any(|i| i.name == "compute"),
+            "expected compute in outline: {:?}",
+            out.files[0].items
+        );
+        assert!(session.clients.is_empty());
+
+        let sl = slice(&mut session, &opts, "src/lib.rs:compute", 0).unwrap();
+        assert_eq!(sl.symbol.as_deref(), Some("compute"));
+        assert!(sl.code.contains("/// Adds one."), "{}", sl.code);
+        assert!(sl.code.contains("x + 1"), "{}", sl.code);
+        assert!(session.clients.is_empty());
+
+        let missing = slice(&mut session, &opts, "src/lib.rs:no_such_symbol", 0)
+            .expect_err("missing symbol must fail");
+        let missing_msg = format!("{missing:#}");
+        assert!(
+            missing_msg.contains("not found") && !missing_msg.contains("ephemeral"),
+            "slice should not touch LSP on AST miss in Auto mode on tempdir: {missing_msg}"
+        );
+        assert!(session.clients.is_empty());
+
+        let bare_slice =
+            slice(&mut session, &opts, "compute", 0).expect_err("bare symbol slice requires LSP");
+        let bare_msg = format!("{bare_slice:#}");
+        assert!(
+            bare_msg.contains("requires LSP") && !bare_msg.contains("ephemeral"),
+            "bare symbol slice should take AST-only branch on tempdir: {bare_msg}"
+        );
+        assert!(session.clients.is_empty());
+
+        let ins = inspect(
+            &mut session,
+            &opts,
+            "src/lib.rs:compute",
+            &InspectOptions {
+                include_git: false,
+                include_diag: false,
+                ..InspectOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ins.backend, "ast-only");
+        assert_eq!(ins.name, "compute");
+        assert!(session.clients.is_empty());
+    }
+
+    #[test]
+    fn refs_and_lsp_diag_fail_fast_in_auto_mode_on_tempdir() {
+        let (_dir, root) = make_tmp_rust_crate();
+        let opts = Options {
+            root: Some(root.clone()),
+            cwd: root.clone(),
+            lsp: LspMode::Auto,
+            timeout: Duration::from_secs(5),
+        };
+        let mut session = Session::new(LspMode::Auto, Duration::from_secs(5));
+
+        let refs_err = refs(
+            &mut session,
+            &opts,
+            "src/lib.rs:compute",
+            &RefsOptions::default(),
+        )
+        .expect_err("refs on tempdir in Auto mode must fail fast");
+        let refs_msg = format!("{refs_err:#}");
+        assert!(
+            refs_msg.contains("ephemeral")
+                && refs_msg.contains("--direct")
+                && refs_msg.contains("--no-lsp"),
+            "unexpected refs error: {refs_msg}"
+        );
+        assert!(session.clients.is_empty());
+
+        let diag_err = diag(
+            &mut session,
+            &opts,
+            Some("src/lib.rs"),
+            None,
+            false,
+            true,
+            true,
+        )
+        .expect_err("diag --lsp on tempdir in Auto mode must fail fast");
+        let diag_msg = format!("{diag_err:#}");
+        assert!(
+            diag_msg.contains("ephemeral")
+                && diag_msg.contains("--direct")
+                && diag_msg.contains("--no-lsp"),
+            "unexpected diag --lsp error: {diag_msg}"
+        );
+        assert!(session.clients.is_empty());
+    }
 }

@@ -1,7 +1,7 @@
 //! Workspace root discovery and target parsing (`file:line`, `file:symbol`,
 //! `file:start-end`, `Container::symbol`, bare `symbol`).
 
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
@@ -79,6 +79,63 @@ fn has_workspace_table(toml: &str) -> bool {
         let line = raw.split('#').next().unwrap_or("").trim();
         line == "[workspace]" || line.starts_with("[workspace.")
     })
+}
+
+/// Returns `true` when `root` resides inside an ephemeral temporary directory
+/// (`/tmp`, `/private/tmp`, `/var/tmp`, `/private/var/tmp`, or
+/// [`std::env::temp_dir`]).
+///
+/// Canonicalizes `root` when possible and falls back to lexical normalization
+/// so nonexistent or synthetic paths are classified consistently.
+pub fn is_ephemeral_tmp_root(root: &Path) -> bool {
+    let norm = std::fs::canonicalize(root).unwrap_or_else(|_| lexical_normalize(root));
+    if !norm.is_absolute() {
+        return false;
+    }
+
+    const STATIC_TMP_PREFIXES: &[&str] = &["/tmp", "/private/tmp", "/var/tmp", "/private/var/tmp"];
+    if STATIC_TMP_PREFIXES
+        .iter()
+        .any(|p| norm.starts_with(Path::new(p)))
+    {
+        return true;
+    }
+
+    let env_tmp = std::env::temp_dir();
+    let raw_tmp = lexical_normalize(&env_tmp);
+    if is_valid_tmp_prefix(&raw_tmp) && norm.starts_with(&raw_tmp) {
+        return true;
+    }
+    if let Ok(canon_tmp) = std::fs::canonicalize(&env_tmp)
+        && is_valid_tmp_prefix(&canon_tmp)
+        && norm.starts_with(&canon_tmp)
+    {
+        return true;
+    }
+
+    false
+}
+
+fn is_valid_tmp_prefix(path: &Path) -> bool {
+    !path.as_os_str().is_empty() && path.is_absolute() && path.parent().is_some()
+}
+
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => out.push(comp.as_os_str()),
+            },
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// Returns a path relative to `root` using forward slashes, or the full path
@@ -467,5 +524,38 @@ mod tests {
         std::fs::write(inner.join("a/src/lib.rs"), "").unwrap();
 
         assert_eq!(find_root(&inner.join("a/src/lib.rs")).unwrap(), inner);
+    }
+
+    #[test]
+    fn ephemeral_tmp_root_classifies_tmp_and_standing_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        assert!(is_ephemeral_tmp_root(Path::new("/tmp")));
+        assert!(is_ephemeral_tmp_root(Path::new("/tmp/worktree")));
+        assert!(is_ephemeral_tmp_root(Path::new("/private/tmp/worktree")));
+        assert!(is_ephemeral_tmp_root(Path::new("/var/tmp/export")));
+        assert!(is_ephemeral_tmp_root(Path::new("/private/var/tmp/export")));
+        assert!(is_ephemeral_tmp_root(tmp.path()));
+        assert!(is_ephemeral_tmp_root(&tmp.path().join("nested/repo")));
+        assert!(is_ephemeral_tmp_root(
+            &std::env::temp_dir().join("scratch-export")
+        ));
+
+        assert!(!is_ephemeral_tmp_root(Path::new("/home/user/dev/repo")));
+        assert!(!is_ephemeral_tmp_root(Path::new("/srv/repo")));
+        assert!(!is_ephemeral_tmp_root(Path::new("/tmp2/repo")));
+        assert!(!is_ephemeral_tmp_root(Path::new("/home/user/tmp/repo")));
+        assert!(!is_ephemeral_tmp_root(Path::new(
+            "/tmp/../home/user/dev/repo"
+        )));
+        assert!(!is_ephemeral_tmp_root(Path::new("/")));
+        assert!(!is_ephemeral_tmp_root(Path::new("")));
+
+        assert!(!is_valid_tmp_prefix(Path::new("")));
+        assert!(!is_valid_tmp_prefix(Path::new("/")));
+        assert!(!is_valid_tmp_prefix(Path::new(".")));
+        assert!(!is_valid_tmp_prefix(Path::new("relative/tmp")));
+        assert!(is_valid_tmp_prefix(Path::new("/tmp")));
+        assert!(is_valid_tmp_prefix(Path::new("/var/tmp")));
     }
 }
