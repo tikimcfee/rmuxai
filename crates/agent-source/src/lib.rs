@@ -238,6 +238,16 @@ pub trait Source {
     /// not be parsed).
     fn head_timestamp(&self) -> Result<Option<i64>>;
 
+    /// Committer timestamp (Unix seconds) of the latest commit reachable from
+    /// `HEAD` touching `rel_path` (relative to [`root`]), or `Ok(None)` when
+    /// unborn or no commit has touched `rel_path`. Empty / `.` delegates to
+    /// [`head_timestamp`]. Any failure, timeout, invalid path, corrupt `HEAD`,
+    /// or unparsable timestamp is `Err`.
+    ///
+    /// [`root`]: Source::root
+    /// [`head_timestamp`]: Source::head_timestamp
+    fn head_timestamp_for_path(&self, rel_path: &Path) -> Result<Option<i64>>;
+
     /// Resolves a user-supplied revision specification to its canonical ID and
     /// one-line subject.
     fn resolve_revision(&self, rev: &str) -> Result<ResolvedRevision>;
@@ -420,6 +430,12 @@ impl Source for LocalSource {
     fn head_timestamp(&self) -> Result<Option<i64>> {
         match self {
             Self::Git(g) => g.head_timestamp(),
+        }
+    }
+
+    fn head_timestamp_for_path(&self, rel_path: &Path) -> Result<Option<i64>> {
+        match self {
+            Self::Git(g) => g.head_timestamp_for_path(rel_path),
         }
     }
 

@@ -16,6 +16,35 @@ fn unreadable_peer_environ_fails_closed() {
     assert!(read_peer_agent_env(std::process::id() as i32).is_ok());
 }
 
+#[cfg(target_os = "linux")]
+fn spawn_env_peer(key: &str, val: &std::ffi::OsStr) -> std::process::Child {
+    use std::io::Read as _;
+    use std::process::{Command, Stdio};
+
+    // Wait for a readiness byte written by the child *after* execve finishes
+    // and user-space starts running. On Linux, posix_spawn/vfork can unblock
+    // the parent before the kernel populates mm->env_start..env_end, making an
+    // immediate /proc/<pid>/environ read racy under parallel load.
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "printf R; read x"])
+        .env_clear()
+        .env(key, val)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut ready = [0u8; 1];
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_exact(&mut ready)
+        .expect("child readiness byte after execve");
+    assert_eq!(ready, *b"R");
+    child
+}
+
 #[test]
 fn antigravity_agent_peer_env_resolves_as_ai_session() {
     use std::os::unix::ffi::OsStrExt;
@@ -55,12 +84,7 @@ fn antigravity_agent_peer_env_resolves_as_ai_session() {
             std::ffi::OsStr::new("   "),
             std::ffi::OsStr::from_bytes(b"\xff"),
         ] {
-            let mut child = std::process::Command::new("sleep")
-                .arg("30")
-                .env_clear()
-                .env("ANTIGRAVITY_AGENT", raw)
-                .spawn()
-                .unwrap();
+            let mut child = spawn_env_peer("ANTIGRAVITY_AGENT", raw);
             let pid = child.id() as i32;
             let got = read_peer_agent_env(pid);
             let _ = child.kill();
@@ -257,12 +281,7 @@ fn dead_pid_resolves_unknown_peer_caller() {
             std::ffi::OsStr::new("   "),
             std::ffi::OsStr::from_bytes(b"\xff"),
         ] {
-            let mut agy_child = std::process::Command::new("sleep")
-                .arg("30")
-                .env_clear()
-                .env("ANTIGRAVITY_AGENT", raw)
-                .spawn()
-                .unwrap();
+            let mut agy_child = spawn_env_peer("ANTIGRAVITY_AGENT", raw);
             let agy_pid = agy_child.id() as i32;
             let got = resolve_peer_caller_for_pid(Some(agy_pid), &shared);
             let _ = agy_child.kill();

@@ -311,7 +311,7 @@ pub fn build_host_snapshot(
                 .get_state(&raw.name, handoff::STATE_KEY_HANDOFF)?
                 .map(|e| e.value);
             if let Some(ho_path) = handoff::find(&raw.cwd, &raw.name, state_handoff.as_deref()) {
-                match handoff::stale(&ho_path) {
+                match handoff::stale(&ho_path, Some(std::path::Path::new(&raw.cwd))) {
                     Ok(Some(st)) => handoffs.push(st.into_fleet_handoff(&raw.name, &ho_path)),
                     Ok(None) => {}
                     Err(err) => handoffs.push(handoff::unknown_fleet_handoff(

@@ -1638,10 +1638,15 @@ mod tests {
         assert_eq!(works.recv_timeout(bound).unwrap(), ["hub-t9"]);
         ask_work(&[ALL_WORK]);
         assert_eq!(works.recv_timeout(bound).unwrap(), [ALL_WORK]);
-        // The feed ends; a reload's tidy starts it again.
+        // The feed ends; status reports it stopped until a reload's tidy starts
+        // it again. Query status before triggering reload (the socket thread
+        // enqueues Msg::Reload before snapshotting Status, so a reload's own
+        // reply can legitimately observe the restarted "following" state).
         end_tx.send(()).unwrap();
         wait_log(&logs, "task events stopped");
-        let st = ask(
+        let st = ask(&socket, &Request::default(), Duration::from_secs(5)).unwrap();
+        assert!(st.task_events.starts_with("stopped"), "{st:?}");
+        ask(
             &socket,
             &Request {
                 reload: true,
@@ -1650,10 +1655,11 @@ mod tests {
             Duration::from_secs(5),
         )
         .unwrap();
-        assert!(st.task_events.starts_with("stopped"), "{st:?}");
         tidied.recv_timeout(bound).expect("the reload's tidy");
         assert_eq!(works.recv_timeout(bound).unwrap(), ["hub-t2"], "fed again");
         assert_eq!(*runs.lock().unwrap(), 2);
+        let st = ask(&socket, &Request::default(), Duration::from_secs(5)).unwrap();
+        assert_eq!(st.task_events, "following", "{st:?}");
     }
 
     /// A feed that ended because the bus wasn't there (a watcher started

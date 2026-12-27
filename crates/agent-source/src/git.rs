@@ -1303,6 +1303,70 @@ impl GitSource {
         Ok(Some(secs))
     }
 
+    /// Committer timestamp (Unix seconds) of the latest commit reachable from
+    /// `HEAD` that touched `rel_path` (relative to the repository root), or
+    /// `Ok(None)` when the repository is unborn or no commit has touched
+    /// `rel_path`.
+    ///
+    /// Empty or `.` `rel_path` delegates to [`Self::head_timestamp`]. Rejects
+    /// absolute paths and `..` traversal components. Any failure, timeout,
+    /// corrupt `HEAD`, or unparsable timestamp is `Err`, never `None`.
+    pub fn head_timestamp_for_path(&self, rel_path: &Path) -> Result<Option<i64>> {
+        let mut parts: Vec<&str> = Vec::new();
+        for comp in rel_path.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::Normal(seg) => {
+                    let s = seg.to_str().ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "non-UTF-8 relative path {:?} in {:?}",
+                            rel_path,
+                            self.root.display().to_string()
+                        )
+                    })?;
+                    parts.push(s);
+                }
+                std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_) => {
+                    bail!(
+                        "path {:?} must be relative within repository {:?}",
+                        rel_path,
+                        self.root.display().to_string()
+                    );
+                }
+            }
+        }
+        if parts.is_empty() {
+            return self.head_timestamp();
+        }
+        let Some(rev) = self.head()? else {
+            return Ok(None);
+        };
+        let joined = parts.join("/");
+        let pathspec = format!(":(literal){joined}");
+        let out = self.readonly(&[
+            "log",
+            "-1",
+            "--format=%ct",
+            "--end-of-options",
+            &rev,
+            "--",
+            &pathspec,
+        ])?;
+        let raw = out.trim();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let secs: i64 = raw.parse().with_context(|| {
+            format!(
+                "parsing HEAD timestamp {raw:?} for {joined:?} in {:?}",
+                self.root.display().to_string()
+            )
+        })?;
+        Ok(Some(secs))
+    }
+
     /// First-parent root revision: source identity when no remote is set.
     /// `None` when unborn.
     pub fn root_revision(&self) -> Result<Option<String>> {
@@ -2291,6 +2355,10 @@ impl Source for GitSource {
 
     fn head_timestamp(&self) -> Result<Option<i64>> {
         GitSource::head_timestamp(self)
+    }
+
+    fn head_timestamp_for_path(&self, rel_path: &Path) -> Result<Option<i64>> {
+        GitSource::head_timestamp_for_path(self, rel_path)
     }
 
     fn resolve_revision(&self, rev: &str) -> Result<ResolvedRevision> {

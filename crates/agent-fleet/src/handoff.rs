@@ -178,16 +178,32 @@ pub fn find(
     resolve(agent_cwd, agent_name, state_handoff).ok().flatten()
 }
 
-/// Checks whether the handoff document at `path` is older than the latest
-/// revision of the source repository containing it, via [`agent_source`].
+/// Checks whether the handoff document at `path` is older than relevant git
+/// history for `agent_cwd`, via [`agent_source`].
 ///
-/// - Returns `Ok(None)` when `path` does not exist, is not a regular file, sits
-///   outside any source repository, sits in an unborn repository (no revisions
-///   yet), or has a modification time at or after `HEAD`'s revision timestamp.
-/// - Returns `Ok(Some(Stale))` when the document is strictly older than `HEAD`.
-/// - Returns `Err` when reading metadata, opening the repository, or reading
-///   `HEAD`'s timestamp fails or times out (never hiding a failure as "not stale").
-pub fn stale(path: impl AsRef<Path>) -> Result<Option<Stale>> {
+/// Returns `Ok(None)` when `path` does not exist, is not a regular file, sits
+/// outside any git repository, sits in an unborn repository (with no relevant
+/// revisions), or has a modification time at or after the reference commit
+/// timestamp. Returns `Err` when reading metadata, opening a repository, or
+/// reading a commit timestamp fails or times out (never hiding a failure as
+/// "not stale").
+///
+/// How the reference commit timestamp is chosen:
+/// - When `agent_cwd` sits inside the **same** git repository as `path`:
+///   - If `agent_cwd` is a strict subdirectory of the repository root and
+///     contains `path`'s directory (e.g. a monorepo crate or shared-notes
+///     subdirectory), checks the latest commit touching `agent_cwd`.
+///   - Otherwise (the standard code-repo layout, e.g. `cwd = <repo>` and
+///     `path = <repo>/docs/lanes/<agent>.md`), checks the repository's `HEAD`.
+/// - When `agent_cwd` is absent, outside git, or sits in a **different** git
+///   repository than `path` (e.g. a handoff stored in a shared notes
+///   repository `<notes>/<lead>/handoff.md` while `cwd` is a workspace root or
+///   a separate code repo):
+///   - Scopes the check in `path`'s repository to `path`'s own directory so
+///     commits under unrelated directories do not mark this handoff stale.
+///   - If `agent_cwd` itself sits in a git repository, also checks that code
+///     repository's `HEAD` and uses the newer of the two timestamps.
+pub fn stale(path: impl AsRef<Path>, agent_cwd: Option<&Path>) -> Result<Option<Stale>> {
     let path = path.as_ref();
     let meta = match fs::metadata(path) {
         Ok(m) => m,
@@ -210,17 +226,84 @@ pub fn stale(path: impl AsRef<Path>) -> Result<Option<Stale>> {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
-    let abs_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    if !has_git_ancestor(&abs_dir)? {
+    let abs_doc_dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    if !has_git_ancestor(&abs_doc_dir)? {
         return Ok(None);
     }
-    let Some(commit_at) = latest_revision_at(&abs_dir)? else {
+    let doc_src = agent_source::open(&abs_doc_dir)?;
+    let doc_root =
+        fs::canonicalize(doc_src.root()).unwrap_or_else(|_| doc_src.root().to_path_buf());
+    let cwd_repo = resolve_cwd_repo(agent_cwd)?;
+
+    let commit_at = match cwd_repo {
+        Some((abs_cwd, cwd_root, _)) if cwd_root == doc_root => {
+            if abs_cwd != doc_root && abs_doc_dir.starts_with(&abs_cwd) {
+                let rel_dir = abs_cwd.strip_prefix(&doc_root).unwrap_or(Path::new(""));
+                latest_revision_at_path(&doc_src, rel_dir)?
+            } else {
+                latest_revision_at(&doc_src)?
+            }
+        }
+        other_cwd => {
+            let rel_dir = abs_doc_dir.strip_prefix(&doc_root).unwrap_or(Path::new(""));
+            let doc_commit = latest_revision_at_path(&doc_src, rel_dir)?;
+            let cwd_commit = match other_cwd {
+                Some((_, _, cwd_src)) => latest_revision_at(&cwd_src)?,
+                None => None,
+            };
+            newer_time(doc_commit, cwd_commit)
+        }
+    };
+
+    let Some(commit_at) = commit_at else {
         return Ok(None);
     };
     if doc_at.before(&commit_at) {
         Ok(Some(Stale { doc_at, commit_at }))
     } else {
         Ok(None)
+    }
+}
+
+/// Resolves `agent_cwd`'s canonical directory, canonical repo root, and opened
+/// [`agent_source::LocalSource`] when `agent_cwd` is a non-empty existing
+/// directory inside a git repository. Missing or non-directory `agent_cwd`
+/// returns `Ok(None)`; non-NotFound filesystem or repository errors fail closed.
+fn resolve_cwd_repo(
+    agent_cwd: Option<&Path>,
+) -> Result<Option<(PathBuf, PathBuf, agent_source::LocalSource)>> {
+    let Some(cwd) = agent_cwd.filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(None);
+    };
+    let abs_cwd = match fs::canonicalize(cwd) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(anyhow::Error::new(e))
+                .with_context(|| format!("canonicalizing {}", cwd.display()));
+        }
+    };
+    let meta = match fs::metadata(&abs_cwd) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(anyhow::Error::new(e))
+                .with_context(|| format!("stat {}", abs_cwd.display()));
+        }
+    };
+    if !meta.is_dir() || !has_git_ancestor(&abs_cwd)? {
+        return Ok(None);
+    }
+    let src = agent_source::open(&abs_cwd)?;
+    let root = fs::canonicalize(src.root()).unwrap_or_else(|_| src.root().to_path_buf());
+    Ok(Some((abs_cwd, root, src)))
+}
+
+fn newer_time(a: Option<Time>, b: Option<Time>) -> Option<Time> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(if x.before(&y) { y } else { x }),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
     }
 }
 
@@ -243,13 +326,33 @@ fn has_git_ancestor(dir: &Path) -> Result<bool> {
     Ok(false)
 }
 
-fn latest_revision_at(dir: &Path) -> Result<Option<Time>> {
-    let src = agent_source::open(dir)?;
+fn latest_revision_at(src: &agent_source::LocalSource) -> Result<Option<Time>> {
     let Some(secs) = src.head_timestamp()? else {
         return Ok(None);
     };
-    let ts = Timestamp::from_second(secs)
-        .map_err(|_| anyhow!("HEAD timestamp {secs} out of range in {}", dir.display()))?;
+    let ts = Timestamp::from_second(secs).map_err(|_| {
+        anyhow!(
+            "HEAD timestamp {secs} out of range in {}",
+            src.root().display()
+        )
+    })?;
+    Ok(Some(Time::from_utc(ts)))
+}
+
+fn latest_revision_at_path(
+    src: &agent_source::LocalSource,
+    rel_dir: &Path,
+) -> Result<Option<Time>> {
+    let Some(secs) = src.head_timestamp_for_path(rel_dir)? else {
+        return Ok(None);
+    };
+    let ts = Timestamp::from_second(secs).map_err(|_| {
+        anyhow!(
+            "HEAD timestamp {secs} out of range in {} for {}",
+            src.root().display(),
+            rel_dir.display()
+        )
+    })?;
     Ok(Some(Time::from_utc(ts)))
 }
 

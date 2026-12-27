@@ -1144,6 +1144,105 @@ fn head_timestamp_returns_secs_none_for_unborn_and_err_for_corrupt_head() {
     );
 }
 
+#[test]
+fn head_timestamp_for_path_scopes_to_subdir_and_fails_closed() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("notes");
+    std::fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["config", "user.email", "noreply@example.com"]);
+    run_git(&repo, &["config", "user.name", "Test User"]);
+
+    let commit_at = |rel: &str, body: &str, secs: i64| {
+        let p = repo.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, body).unwrap();
+        run_git(&repo, &["add", rel]);
+        let mut cmd = Command::new("git");
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().starts_with("GIT_") {
+                cmd.env_remove(k);
+            }
+        }
+        let date = format!("{secs} +0000");
+        let out = cmd
+            .arg("-C")
+            .arg(&repo)
+            .args(["commit", "-m", rel])
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+    };
+
+    let src = open(&repo).unwrap();
+    // Unborn repo -> Ok(None).
+    assert_eq!(
+        src.head_timestamp_for_path(Path::new("lead-a")).unwrap(),
+        None
+    );
+
+    // Reject absolute and traversal paths before running git.
+    assert!(src.head_timestamp_for_path(Path::new("../escape")).is_err());
+    assert!(src.head_timestamp_for_path(Path::new("/abs/path")).is_err());
+
+    // Commit in lead-a, then a later commit in lead-b, then a literal glob-like dir.
+    commit_at("lead-a/handoff.md", "a1\n", 1_762_001_000);
+    commit_at("lead-b/handoff.md", "b1\n", 1_762_002_000);
+    commit_at("lead-a/topic/sub.md", "sub1\n", 1_762_001_500);
+    commit_at("lead-c[1]/handoff.md", "c1\n", 1_762_003_000);
+
+    // Empty and "." delegate to full HEAD.
+    assert_eq!(
+        src.head_timestamp_for_path(Path::new("")).unwrap(),
+        Some(1_762_003_000)
+    );
+    assert_eq!(
+        src.head_timestamp_for_path(Path::new(".")).unwrap(),
+        Some(1_762_003_000)
+    );
+    // Subdirs only see commits under their own subtree.
+    assert_eq!(
+        src.head_timestamp_for_path(Path::new("lead-a")).unwrap(),
+        Some(1_762_001_500)
+    );
+    assert_eq!(
+        src.head_timestamp_for_path(Path::new("lead-a/topic"))
+            .unwrap(),
+        Some(1_762_001_500)
+    );
+    assert_eq!(
+        src.head_timestamp_for_path(Path::new("lead-b")).unwrap(),
+        Some(1_762_002_000)
+    );
+    // Literal pathspec matches glob metacharacters literally.
+    assert_eq!(
+        src.head_timestamp_for_path(Path::new("lead-c[1]")).unwrap(),
+        Some(1_762_003_000)
+    );
+    // Untouched directory -> Ok(None).
+    assert_eq!(
+        src.head_timestamp_for_path(Path::new("untouched")).unwrap(),
+        None
+    );
+
+    // Corrupt HEAD still fails closed with Err (never None).
+    std::fs::write(
+        repo.join(".git/HEAD"),
+        "0000000000000000000000000000000000000001\n",
+    )
+    .unwrap();
+    let err = src
+        .head_timestamp_for_path(Path::new("lead-a"))
+        .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("detached"),
+        "expected corrupt HEAD error, got: {err:#}"
+    );
+}
+
 /// Commits `name` with `text` in `dir`, by hand (the scene, not the subject).
 fn commit_file(dir: &Path, name: &str, text: &str) -> String {
     std::fs::write(dir.join(name), text).unwrap();

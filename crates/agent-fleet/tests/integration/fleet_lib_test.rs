@@ -181,7 +181,7 @@ fn handoff_stale_against_git_commits() {
     fs::create_dir_all(outside.parent().unwrap()).unwrap();
     fs::write(&outside, "outside\n").unwrap();
     set_mtime(&outside, 1_700_000_000, 0);
-    assert_eq!(handoff::stale(&outside).unwrap(), None);
+    assert_eq!(handoff::stale(&outside, None).unwrap(), None);
 
     // 2. Git repository with no commits yet -> not stale.
     let repo = dir.path().join("repo");
@@ -191,7 +191,7 @@ fn handoff_stale_against_git_commits() {
     let doc = lanes.join("builder.md");
     fs::write(&doc, "# Builder\n").unwrap();
     set_mtime(&doc, 1_762_000_000, 0);
-    assert_eq!(handoff::stale(&doc).unwrap(), None);
+    assert_eq!(handoff::stale(&doc, Some(&repo)).unwrap(), None);
 
     // 3. Commit at t = 1_762_000_600 while doc mtime is 1_762_000_000 -> stale!
     fs::write(repo.join("src.txt"), "v1\n").unwrap();
@@ -201,7 +201,7 @@ fn handoff_stale_against_git_commits() {
 
     let want_doc = Time::from_utc(jiff::Timestamp::new(1_762_000_000, 250_000_000).unwrap());
     let want_commit = Time::from_utc(jiff::Timestamp::from_second(1_762_000_600).unwrap());
-    let st = handoff::stale(&doc).unwrap();
+    let st = handoff::stale(&doc, Some(&repo)).unwrap();
     assert_eq!(
         st,
         Some(Stale {
@@ -216,25 +216,28 @@ fn handoff_stale_against_git_commits() {
 
     // 4. Doc updated to exact commit timestamp -> not older -> not stale.
     set_mtime(&doc, 1_762_000_600, 0);
-    assert_eq!(handoff::stale(&doc).unwrap(), None);
+    assert_eq!(handoff::stale(&doc, Some(&repo)).unwrap(), None);
 
     // 5. Doc updated after commit (t = 1_762_001_200) -> not stale.
     set_mtime(&doc, 1_762_001_200, 0);
-    assert_eq!(handoff::stale(&doc).unwrap(), None);
+    assert_eq!(handoff::stale(&doc, Some(&repo)).unwrap(), None);
 
     // 6. Newer commit lands at t = 1_762_002_000 without updating doc -> stale again.
     fs::write(repo.join("src.txt"), "v2\n").unwrap();
     run_git(&repo, &["add", "src.txt"], None);
     run_git(&repo, &["commit", "-m", "second"], Some(1_762_002_000));
-    let st2 = handoff::stale(&doc).unwrap().unwrap();
+    let st2 = handoff::stale(&doc, Some(&repo)).unwrap().unwrap();
     assert_eq!(
         st2.commit_at,
         Time::from_utc(jiff::Timestamp::from_second(1_762_002_000).unwrap())
     );
 
     // 7. Missing file and directory -> Ok(None).
-    assert_eq!(handoff::stale(lanes.join("missing.md")).unwrap(), None);
-    assert_eq!(handoff::stale(&lanes).unwrap(), None);
+    assert_eq!(
+        handoff::stale(lanes.join("missing.md"), Some(&repo)).unwrap(),
+        None
+    );
+    assert_eq!(handoff::stale(&lanes, Some(&repo)).unwrap(), None);
 
     // 8. Corrupt HEAD in a git repo -> Err (never quietly "not stale").
     fs::write(
@@ -242,10 +245,175 @@ fn handoff_stale_against_git_commits() {
         "0000000000000000000000000000000000000001\n",
     )
     .unwrap();
-    let err = handoff::stale(&doc).unwrap_err();
+    let err = handoff::stale(&doc, Some(&repo)).unwrap_err();
     assert!(
         format!("{err:#}").contains("detached"),
         "expected corrupt HEAD error, got: {err:#}"
+    );
+}
+
+#[test]
+fn handoff_stale_scopes_shared_notes_repo_to_subdir_and_code_repo() {
+    let dir = temp_dir("agent-fleet-handoff-shared-");
+    let workspace = dir.path().join("dev"); // non-git workspace root
+    let notes = workspace.join("fleet-notes");
+    let lead_a = notes.join("lead-a");
+    let lead_a_topic = lead_a.join("topic-1");
+    let lead_a_other = lead_a.join("topic-2");
+    let lead_b = notes.join("lead-b");
+    fs::create_dir_all(&lead_a_topic).unwrap();
+    fs::create_dir_all(&lead_a_other).unwrap();
+    fs::create_dir_all(&lead_b).unwrap();
+    run_git(&notes, &["init"], None);
+
+    // Initial handoff for lead-a at t = 1_762_001_000.
+    let doc_a = lead_a.join("handoff.md");
+    fs::write(&doc_a, "# Lead A\n").unwrap();
+    run_git(&notes, &["add", "lead-a/handoff.md"], None);
+    run_git(
+        &notes,
+        &["commit", "-m", "lead-a init"],
+        Some(1_762_001_000),
+    );
+    set_mtime(&doc_a, 1_762_001_000, 0);
+
+    // Unrelated lead-b commits much later (t = 1_762_005_000).
+    let doc_b = lead_b.join("notes.md");
+    fs::write(&doc_b, "# Lead B\n").unwrap();
+    run_git(&notes, &["add", "lead-b/notes.md"], None);
+    run_git(
+        &notes,
+        &["commit", "-m", "lead-b update"],
+        Some(1_762_005_000),
+    );
+
+    // 1. With non-git cwd (or None), lead-b's commit must NOT mark lead-a stale.
+    assert_eq!(handoff::stale(&doc_a, Some(&workspace)).unwrap(), None);
+    assert_eq!(handoff::stale(&doc_a, None).unwrap(), None);
+
+    // 2. Same-repo strict-subdir cwd (cwd = fleet-notes/lead-a) also ignores lead-b.
+    assert_eq!(handoff::stale(&doc_a, Some(&lead_a)).unwrap(), None);
+
+    // 3. Nested topic handoff ignores sibling topic commits until its own dir advances.
+    let topic_doc = lead_a_topic.join("handoff.md");
+    fs::write(&topic_doc, "# Topic 1\n").unwrap();
+    set_mtime(&topic_doc, 1_762_001_000, 0);
+    fs::write(lead_a_other.join("notes.md"), "other\n").unwrap();
+    run_git(&notes, &["add", "lead-a/topic-2/notes.md"], None);
+    run_git(
+        &notes,
+        &["commit", "-m", "topic-2 update"],
+        Some(1_762_006_000),
+    );
+    assert_eq!(handoff::stale(&topic_doc, Some(&workspace)).unwrap(), None);
+
+    // Meanwhile lead-a/handoff.md sits in parent dir lead-a/, which topic-2 is under -> stale!
+    let st_parent = handoff::stale(&doc_a, Some(&workspace)).unwrap().unwrap();
+    assert_eq!(
+        st_parent.commit_at,
+        Time::from_utc(jiff::Timestamp::from_second(1_762_006_000).unwrap())
+    );
+    // Strict-subdir cwd = lead-a also detects the commit inside lead-a/.
+    let st_same_sub = handoff::stale(&doc_a, Some(&lead_a)).unwrap().unwrap();
+    assert_eq!(st_same_sub.commit_at, st_parent.commit_at);
+
+    // Commit inside lead-a/topic-1/ marks topic_doc stale.
+    fs::write(lead_a_topic.join("review.md"), "ok\n").unwrap();
+    run_git(&notes, &["add", "lead-a/topic-1/review.md"], None);
+    run_git(
+        &notes,
+        &["commit", "-m", "topic-1 review"],
+        Some(1_762_007_000),
+    );
+    let st_topic = handoff::stale(&topic_doc, Some(&workspace))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        st_topic.commit_at,
+        Time::from_utc(jiff::Timestamp::from_second(1_762_007_000).unwrap())
+    );
+
+    // 4. Separate code repo cwd: ignores unrelated lead-b commits, flags code-repo
+    //    commits, and picks the newer of code-repo HEAD vs own notes subdir.
+    let code_repo = workspace.join("app");
+    fs::create_dir_all(&code_repo).unwrap();
+    run_git(&code_repo, &["init"], None);
+    fs::write(code_repo.join("main.rs"), "fn main() {}\n").unwrap();
+    run_git(&code_repo, &["add", "main.rs"], None);
+    run_git(&code_repo, &["commit", "-m", "app v1"], Some(1_762_006_500));
+    set_mtime(&topic_doc, 1_762_007_000, 0);
+    // Another unrelated lead-b commit at t = 1_762_009_000 must NOT mark topic_doc stale.
+    fs::write(lead_b.join("later.md"), "later\n").unwrap();
+    run_git(&notes, &["add", "lead-b/later.md"], None);
+    run_git(
+        &notes,
+        &["commit", "-m", "lead-b later"],
+        Some(1_762_009_000),
+    );
+    assert_eq!(handoff::stale(&topic_doc, Some(&code_repo)).unwrap(), None);
+
+    // Commit in the agent's own code repo at t = 1_762_010_000 marks topic_doc stale.
+    fs::write(code_repo.join("main.rs"), "fn main() { /* v2 */ }\n").unwrap();
+    run_git(&code_repo, &["add", "main.rs"], None);
+    run_git(&code_repo, &["commit", "-m", "app v2"], Some(1_762_010_000));
+    let st_code = handoff::stale(&topic_doc, Some(&code_repo))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        st_code.commit_at,
+        Time::from_utc(jiff::Timestamp::from_second(1_762_010_000).unwrap())
+    );
+
+    // 5. Deleted cwd degrades cleanly to doc-subdir scoped check (never errors).
+    let deleted_cwd = workspace.join("deleted-worktree");
+    set_mtime(&topic_doc, 1_762_007_000, 0);
+    assert_eq!(
+        handoff::stale(&topic_doc, Some(&deleted_cwd)).unwrap(),
+        None
+    );
+
+    // 6. Monorepo strict-subdir cwd with default `<cwd>/docs/lanes/<name>.md`:
+    //    commits in `<cwd>/src` mark stale, while sibling crate commits do not.
+    let mono = workspace.join("monorepo");
+    let crate_foo = mono.join("crates/foo");
+    let crate_foo_lanes = crate_foo.join("docs/lanes");
+    let crate_bar = mono.join("crates/bar");
+    fs::create_dir_all(&crate_foo_lanes).unwrap();
+    fs::create_dir_all(&crate_bar).unwrap();
+    run_git(&mono, &["init"], None);
+    let foo_doc = crate_foo_lanes.join("builder.md");
+    fs::write(&foo_doc, "# Foo builder\n").unwrap();
+    run_git(&mono, &["add", "crates/foo/docs/lanes/builder.md"], None);
+    run_git(&mono, &["commit", "-m", "foo init"], Some(1_762_020_000));
+    set_mtime(&foo_doc, 1_762_020_000, 0);
+
+    // Sibling crate commit must not mark crates/foo handoff stale.
+    fs::write(crate_bar.join("lib.rs"), "pub fn bar() {}\n").unwrap();
+    run_git(&mono, &["add", "crates/bar/lib.rs"], None);
+    run_git(&mono, &["commit", "-m", "bar work"], Some(1_762_021_000));
+    assert_eq!(handoff::stale(&foo_doc, Some(&crate_foo)).unwrap(), None);
+
+    // Commit in crates/foo/src DOES mark crates/foo/docs/lanes/builder.md stale.
+    fs::create_dir_all(crate_foo.join("src")).unwrap();
+    fs::write(crate_foo.join("src/lib.rs"), "pub fn foo() {}\n").unwrap();
+    run_git(&mono, &["add", "crates/foo/src/lib.rs"], None);
+    run_git(&mono, &["commit", "-m", "foo src"], Some(1_762_022_000));
+    let st_foo = handoff::stale(&foo_doc, Some(&crate_foo)).unwrap().unwrap();
+    assert_eq!(
+        st_foo.commit_at,
+        Time::from_utc(jiff::Timestamp::from_second(1_762_022_000).unwrap())
+    );
+
+    // 7. Corrupt HEAD in code_repo fails closed (never silently ignored).
+    fs::write(
+        code_repo.join(".git/HEAD"),
+        "0000000000000000000000000000000000000001\n",
+    )
+    .unwrap();
+    let err = handoff::stale(&topic_doc, Some(&code_repo)).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("detached"),
+        "expected corrupt cwd repo HEAD error, got: {err:#}"
     );
 }
 

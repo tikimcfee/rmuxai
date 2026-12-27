@@ -2076,3 +2076,121 @@ fn friction_slice_compat_read_projects_hub_reports_and_stays_empty_on_leaf() {
     .unwrap();
     assert!(leaf_snap.friction_rows.is_empty());
 }
+
+#[test]
+fn fleet_and_reconciler_ignore_unrelated_subdirs_in_shared_notes_repo() {
+    let th = TestHost::new("hub-notes");
+    let now = fixed_time(2026, 12, 27, 15, 0, 0);
+
+    // Non-git workspace root containing a shared notes git repo with two lead subdirs.
+    let workspace = th.dir.path().join("dev");
+    let notes = workspace.join("fleet-notes");
+    let lead_a = notes.join("lead-a");
+    let lead_b = notes.join("lead-b");
+    fs::create_dir_all(&lead_a).unwrap();
+    fs::create_dir_all(&lead_b).unwrap();
+    run_git(&notes, &["init"], None);
+
+    let doc_a = lead_a.join("handoff.md");
+    fs::write(&doc_a, "# Lead A handoff\n").unwrap();
+    run_git(&notes, &["add", "lead-a/handoff.md"], None);
+    let init_at = Time::from(now.timestamp() - SignedDuration::from_hours(4));
+    run_git(&notes, &["commit", "-m", "lead-a init"], Some(init_at));
+    set_mtime(&doc_a, init_at);
+
+    // Unrelated lead-b commits 2 hours later.
+    let doc_b = lead_b.join("notes.md");
+    fs::write(&doc_b, "# Lead B notes\n").unwrap();
+    run_git(&notes, &["add", "lead-b/notes.md"], None);
+    run_git(
+        &notes,
+        &["commit", "-m", "lead-b work"],
+        Some(Time::from(now.timestamp() - SignedDuration::from_hours(2))),
+    );
+
+    th.store
+        .create_agent(&Agent {
+            name: "lead-a".into(),
+            session_name: "agent-lead-a".into(),
+            backend: "agy".into(),
+            cwd: workspace.to_string_lossy().into_owned(),
+            created_at: store_time(init_at),
+            ..Default::default()
+        })
+        .unwrap();
+    th.store
+        .set_state(&StateEntry {
+            agent_name: "lead-a".into(),
+            key: handoff::STATE_KEY_HANDOFF.into(),
+            value: doc_a.to_string_lossy().into_owned(),
+            updated_at: store_time(init_at),
+        })
+        .unwrap();
+
+    // 1. Unrelated commit in lead-b/ must produce zero stale handoffs and zero reconciler alerts.
+    let fh1 = fleet::local(
+        &th.service,
+        &th.store,
+        &th.cfg,
+        &fleet::HostBuild::default(),
+        &FleetOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        fh1.handoffs.is_empty(),
+        "unrelated lead-b commit should not mark lead-a stale: {:?}",
+        fh1.handoffs
+    );
+    let plan1 = agent_fleet::reconcile::reconcile_plan(
+        &[],
+        &[fh1],
+        &std::collections::BTreeSet::new(),
+        now,
+        &agent_fleet::reconcile::ReconcileConfig::default(),
+    );
+    assert!(
+        plan1
+            .findings
+            .iter()
+            .all(|f| f.kind != agent_fleet::reconcile::ReconcileKind::StaleHandoff),
+        "unexpected stale_handoff finding: {:?}",
+        plan1.findings
+    );
+
+    // 2. A commit inside lead-a/'s own subdir DOES surface as a stale handoff.
+    fs::write(lead_a.join("review.md"), "# Review\n").unwrap();
+    run_git(&notes, &["add", "lead-a/review.md"], None);
+    run_git(
+        &notes,
+        &["commit", "-m", "lead-a review"],
+        Some(Time::from(now.timestamp() - SignedDuration::from_hours(1))),
+    );
+    let fh2 = fleet::local(
+        &th.service,
+        &th.store,
+        &th.cfg,
+        &fleet::HostBuild::default(),
+        &FleetOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        fh2.handoffs.len(),
+        1,
+        "expected lead-a stale handoff: {fh2:?}"
+    );
+    assert_eq!(fh2.handoffs[0].agent, "lead-a");
+    let plan2 = agent_fleet::reconcile::reconcile_plan(
+        &[],
+        &[fh2],
+        &std::collections::BTreeSet::new(),
+        now,
+        &agent_fleet::reconcile::ReconcileConfig::default(),
+    );
+    assert!(
+        plan2.findings.iter().any(|f| f.kind
+            == agent_fleet::reconcile::ReconcileKind::StaleHandoff
+            && f.agent.as_deref() == Some("lead-a")),
+        "expected stale_handoff finding for lead-a: {:?}",
+        plan2.findings
+    );
+}
