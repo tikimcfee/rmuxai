@@ -162,6 +162,59 @@ pub struct RepoBuildHit {
 }
 
 // ---------------------------------------------------------------------------
+// Append-only historical record paths
+// ---------------------------------------------------------------------------
+
+/// Directory segments that mark a file as an append-only historical record
+/// rather than a living doc (compared case-insensitively after `\` -> `/`).
+const APPEND_ONLY_DIR_SEGMENTS: &[&str] = &["history", "archive", "archives", "retro", "retros"];
+
+/// Exact lowercase markdown basenames treated as append-only historical records.
+const APPEND_ONLY_BASENAMES: &[&str] = &["changelog.md", "history.md"];
+
+/// Lowercase markdown basename suffixes treated as append-only historical records.
+const APPEND_ONLY_BASENAME_SUFFIXES: &[&str] =
+    &["_report.md", "-report.md", "_retro.md", "-retro.md"];
+
+/// Returns `true` when `path` names an append-only historical record rather
+/// than a living doc or memory file.
+///
+/// Paths are normalized (`\` -> `/`) and compared ASCII case-insensitively.
+/// Matches:
+/// - Any path containing directory segment `history`, `archive`, `archives`,
+///   `retro`, or `retros` (including `out/history/`, `docs/history/`,
+///   `history/`, `archive/`, `archives/`, `retro/`, `retros/`, and
+///   `memory/archive/`).
+/// - Basenames `changelog.md` or `history.md`, or basenames ending in
+///   `_report.md`, `-report.md`, `_retro.md`, or `-retro.md`.
+///
+/// Returns `false` for living docs and memory files such as `AGENTS.md`,
+/// `CLAUDE.md`, `README.md`, `start_here.md`, `MEMORY.md`,
+/// `docs/CLI-REFERENCE.md`, `docs/ARCHITECTURE.md`, `notes.md`,
+/// `memory/*.md` (outside an explicit `archive/` or `history/` subdir or
+/// historical basename), and `skills/*/SKILL.md`.
+pub fn is_append_only_record_path(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let norm = path.replace('\\', "/").to_ascii_lowercase();
+    let (dir_part, base) = match norm.rsplit_once('/') {
+        Some((dir, file)) => (dir, file),
+        None => ("", norm.as_str()),
+    };
+    if dir_part
+        .split('/')
+        .any(|seg| APPEND_ONLY_DIR_SEGMENTS.contains(&seg))
+    {
+        return true;
+    }
+    APPEND_ONLY_BASENAMES.contains(&base)
+        || APPEND_ONLY_BASENAME_SUFFIXES
+            .iter()
+            .any(|suf| base.ends_with(suf))
+}
+
+// ---------------------------------------------------------------------------
 // Check 1: Agent names
 // ---------------------------------------------------------------------------
 
@@ -202,7 +255,8 @@ fn is_distinctive_agent_name(s: &str) -> bool {
 }
 
 /// Finds whole-token mentions of known-but-not-live agent names in `doc`.
-/// Skips single plain lowercase words (names without `-`, `_`, or a digit,
+/// Skips append-only historical records (`is_append_only_record_path`),
+/// single plain lowercase words (names without `-`, `_`, or a digit,
 /// such as `export` or `survey`, which collide with prose and subcommands),
 /// `name@host`, path segments (`/name`, `name/`), filenames (`name.ext`),
 /// `[source: ...]` provenance brackets, and lines with history markers.
@@ -211,7 +265,7 @@ pub fn find_departed_agent_mentions(
     departed: &BTreeSet<String>,
     live_in_project: &[String],
 ) -> Vec<AgentLead> {
-    if departed.is_empty() {
+    if departed.is_empty() || is_append_only_record_path(&doc.path) {
         return Vec::new();
     }
     // agent_name -> (first_line, count)
@@ -440,9 +494,10 @@ pub fn parse_git_grep_builds(output: &str) -> HashMap<String, Vec<RepoBuildHit>>
 }
 
 /// Compares build/bundle ids claimed in `docs` against `repo_hits` from non-doc
-/// files at `repo` HEAD. Emits a lead when a doc's claimed `N` is not among the
-/// repo's numbers and the repo has a strictly higher one (and the doc does not
-/// already mention any current or higher `N` for that prefix).
+/// files at `repo` HEAD. Skips append-only historical records
+/// (`is_append_only_record_path`). Emits a lead when a doc's claimed `N` is not
+/// among the repo's numbers and the repo has a strictly higher one (and the doc
+/// does not already mention any current or higher `N` for that prefix).
 pub fn match_build_leads(
     docs: &[&DocText],
     repo: &str,
@@ -478,6 +533,9 @@ pub fn match_build_leads(
 
     let mut out = Vec::new();
     for doc in docs {
+        if is_append_only_record_path(&doc.path) {
+            continue;
+        }
         // prefix -> Vec<(lineno, BuildId)>
         let mut by_prefix: BTreeMap<String, Vec<(usize, BuildId)>> = BTreeMap::new();
         for (idx, line) in doc.text.lines().enumerate() {
@@ -854,7 +912,8 @@ pub fn extract_abs_and_home_paths(text: &str) -> Vec<(usize, String)> {
     extract_local_abs_and_home_paths("", text, "", &[], &RemoteCues::default())
 }
 
-/// Like [`extract_abs_and_home_paths`], but also skips paths whose file, active
+/// Like [`extract_abs_and_home_paths`], but also skips append-only historical
+/// records (`is_append_only_record_path`) and paths whose file, active
 /// markdown section heading, or line explicitly names another host (`other_hosts`
 /// or `cues`), unless the prose names `this_host`. Backticked spans and tokens
 /// containing `/` are stripped before matching host names so paths cannot mark
@@ -866,7 +925,9 @@ pub fn extract_local_abs_and_home_paths(
     other_hosts: &[String],
     cues: &RemoteCues,
 ) -> Vec<(usize, String)> {
-    if file_is_other_host(doc_path, text, this_host, other_hosts, cues) {
+    if is_append_only_record_path(doc_path)
+        || file_is_other_host(doc_path, text, this_host, other_hosts, cues)
+    {
         return Vec::new();
     }
     let mut first_line: BTreeMap<String, usize> = BTreeMap::new();

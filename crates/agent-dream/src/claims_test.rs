@@ -497,3 +497,208 @@ fn other_host_lines_headings_and_files_are_skipped_for_paths() {
         "custom heading and line cues should skip Deployment and over ssh"
     );
 }
+
+#[test]
+fn append_only_record_path_matches_history_records_and_keeps_living_docs() {
+    for path in [
+        "out/history/foo.md",
+        "/home/user/dev/app/out/history/2026-12/foo.md",
+        r"out\history\foo.md",
+        "docs/history/v1.md",
+        "/home/user/dev/app/docs/history/v1.md",
+        "history/log.md",
+        "/home/user/dev/app/history/log.md",
+        "archive/old.md",
+        "docs/archive/old.md",
+        "/home/user/dev/app/docs/archive/old.md",
+        "archives/old.md",
+        "/home/user/dev/app/archives/2025/old.md",
+        "retros/2026-12.md",
+        "retro/sprint-1.md",
+        "/home/user/dev/app/docs/retros/q4.md",
+        r"docs\RETRO\sprint.md",
+        "CHANGELOG.md",
+        "changelog.md",
+        "/home/user/dev/app/CHANGELOG.md",
+        "docs/Changelog.MD",
+        "HISTORY.md",
+        "docs/history.md",
+        "out/STAGE_REPORT.md",
+        "docs/q4-report.md",
+        "docs/sprint_retro.md",
+        "docs/2026-12-retro.md",
+        "memory/archive/old.md",
+        "memory/history/log.md",
+        "memory/changelog.md",
+        "memory/sprint_retro.md",
+    ] {
+        assert!(
+            is_append_only_record_path(path),
+            "expected append-only record path to be skipped: {path}"
+        );
+    }
+
+    for path in [
+        "",
+        "AGENTS.md",
+        "/home/user/dev/app/AGENTS.md",
+        "CLAUDE.md",
+        "/home/user/dev/app/CLAUDE.md",
+        "README.md",
+        "/home/user/dev/app/README.md",
+        "start_here.md",
+        "/home/user/.claude/projects/-home-user-dev-app/memory/start_here.md",
+        "MEMORY.md",
+        "/home/user/.claude/projects/-home-user-dev-app/memory/MEMORY.md",
+        "docs/CLI-REFERENCE.md",
+        "docs/ARCHITECTURE.md",
+        "notes.md",
+        "memory/notes.md",
+        "/home/user/.claude/projects/-home-user-dev-app/memory/notes.md",
+        "skills/agent/SKILL.md",
+        "/home/user/dev/app/skills/deploy/SKILL.md",
+        "HANDOFF.md",
+        "docs/my_history/notes.md",
+        "docs/retrospective/notes.md",
+        "docs/archived/notes.md",
+        "docs/changelog_guide.md",
+        "docs/report.md",
+        "docs/retro.md",
+    ] {
+        assert!(
+            !is_append_only_record_path(path),
+            "expected living doc path NOT to be skipped: {path}"
+        );
+    }
+}
+
+#[test]
+fn departed_agent_mentions_skips_append_only_records_but_flags_living_docs() {
+    let departed: BTreeSet<String> = ["old-builder"].into_iter().map(String::from).collect();
+    let live = vec!["new-lead".to_string()];
+    let body = "Ask `old-builder` to run the release checklist.\n";
+
+    for path in [
+        "/home/user/dev/app/out/history/2026-12-run.md",
+        "out/history/session.md",
+        "/home/user/dev/app/CHANGELOG.md",
+        "/home/user/dev/app/out/FOO_REPORT.md",
+        "/home/user/dev/app/docs/archive/old.md",
+        "/home/user/dev/app/retros/2026-12.md",
+        "/home/user/.claude/projects/-home-user-dev-app/memory/archive/old.md",
+    ] {
+        let doc = DocText {
+            path: path.into(),
+            project: Some("/home/user/dev/app".into()),
+            text: body.into(),
+            ..Default::default()
+        };
+        let leads = find_departed_agent_mentions(&doc, &departed, &live);
+        assert!(
+            leads.is_empty(),
+            "append-only record {path} must be skipped, got: {leads:?}"
+        );
+    }
+
+    for path in [
+        "/home/user/dev/app/AGENTS.md",
+        "/home/user/.claude/projects/-home-user-dev-app/memory/start_here.md",
+        "/home/user/.claude/projects/-home-user-dev-app/memory/MEMORY.md",
+        "/home/user/dev/app/docs/CLI-REFERENCE.md",
+    ] {
+        let doc = DocText {
+            path: path.into(),
+            project: Some("/home/user/dev/app".into()),
+            text: body.into(),
+            ..Default::default()
+        };
+        let leads = find_departed_agent_mentions(&doc, &departed, &live);
+        assert_eq!(
+            leads.len(),
+            1,
+            "living doc {path} must be flagged: {leads:?}"
+        );
+        assert_eq!(leads[0].agent, "old-builder");
+        assert_eq!(leads[0].path, path);
+    }
+}
+
+#[test]
+fn local_paths_and_build_leads_skip_append_only_records_but_flag_living_docs() {
+    let defaults = default_remote_cues();
+    let body = "Stale config: `/var/tmp/old-missing.json` and `~/.config/app/old.conf`.\n";
+
+    for path in [
+        "out/history/foo.md",
+        "/home/user/dev/app/CHANGELOG.md",
+        "/home/user/dev/app/out/STAGE_REPORT.md",
+        "/home/user/dev/app/docs/archive/old.md",
+        "/home/user/dev/app/retros/2026-12.md",
+    ] {
+        let got = extract_local_abs_and_home_paths(path, body, "workstation", &[], &defaults);
+        assert!(
+            got.is_empty(),
+            "append-only record {path} must skip stale paths, got: {got:?}"
+        );
+    }
+
+    for path in [
+        "/home/user/dev/app/AGENTS.md",
+        "/home/user/dev/app/README.md",
+        "/home/user/.claude/projects/-home-user-dev-app/memory/start_here.md",
+        "/home/user/.claude/projects/-home-user-dev-app/memory/MEMORY.md",
+        "/home/user/.claude/projects/-home-user-dev-app/memory/notes.md",
+    ] {
+        let got = extract_local_abs_and_home_paths(path, body, "workstation", &[], &defaults);
+        assert_eq!(
+            got,
+            vec![
+                (1, "/var/tmp/old-missing.json".to_string()),
+                (1, "~/.config/app/old.conf".to_string()),
+            ],
+            "living doc {path} must still extract local paths"
+        );
+    }
+
+    // Build leads also skip append-only records while keeping living-doc checks intact.
+    let repo_hits =
+        parse_git_grep_builds("HEAD:port/rootfs/pinned-base.manifest:12:tb-shell-61-abcdef123\n");
+    let hist_report = DocText {
+        path: "/home/user/dev/app/out/STAGE_REPORT.md".into(),
+        project: Some("/home/user/dev/app".into()),
+        text: "Tested `tb-shell-36-6e0b2eb9c` during stage 1.\n".into(),
+        ..Default::default()
+    };
+    let hist_changelog = DocText {
+        path: "/home/user/dev/app/CHANGELOG.md".into(),
+        project: Some("/home/user/dev/app".into()),
+        text: "Initial release pinned `tb-shell-36-6e0b2eb9c`.\n".into(),
+        ..Default::default()
+    };
+    let living_current = DocText {
+        path: "/home/user/dev/app/docs/NOTES.md".into(),
+        project: Some("/home/user/dev/app".into()),
+        text: "Upgraded from `tb-shell-36` to `tb-shell-61-abcdef123`.\n".into(),
+        ..Default::default()
+    };
+    let living_stale = DocText {
+        path: "/home/user/dev/app/HANDOFF.md".into(),
+        project: Some("/home/user/dev/app".into()),
+        text: "Current bundle: `tb-shell-36-6e0b2eb9c`.\n".into(),
+        ..Default::default()
+    };
+
+    let leads = match_build_leads(
+        &[
+            &hist_report,
+            &hist_changelog,
+            &living_current,
+            &living_stale,
+        ],
+        "/home/user/dev/app",
+        &repo_hits,
+    );
+    assert_eq!(leads.len(), 1, "expected only HANDOFF.md lead: {leads:?}");
+    assert_eq!(leads[0].path, "/home/user/dev/app/HANDOFF.md");
+    assert_eq!(leads[0].claimed, "tb-shell-36-6e0b2eb9c");
+}

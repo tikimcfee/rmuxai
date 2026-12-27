@@ -19,8 +19,8 @@ use agent_base::gostd::filepath;
 use agent_dream::claims::{
     DocText, Leads, PathLead, RemoteCues, RenameRule, RetiredLead, UnitLead, count_retired_in_docs,
     default_remote_cues, default_renames, extract_build_ids, extract_local_abs_and_home_paths,
-    extract_unit_names, find_departed_agent_mentions, format, match_build_leads,
-    parse_git_grep_builds, parse_git_grep_retired, unit_exists,
+    extract_unit_names, find_departed_agent_mentions, format, is_append_only_record_path,
+    match_build_leads, parse_git_grep_builds, parse_git_grep_retired, unit_exists,
 };
 use agent_dream::gather::{self, Item, KIND_DOC, KIND_HANDOFF, KIND_MEMORY};
 use agent_fleet::handoff::STATE_KEY_HANDOFF;
@@ -358,6 +358,9 @@ pub(crate) fn check_with(
     leads.notes.extend(unit_notes);
     if let Some(known) = known_units {
         for doc in &docs {
+            if is_append_only_record_path(&doc.path) {
+                continue;
+            }
             for (line, unit) in extract_unit_names(&doc.text) {
                 if !unit_exists(&unit, &known) {
                     leads.units.push(UnitLead {
@@ -743,6 +746,9 @@ fn check_builds(
 ) -> (Vec<agent_dream::claims::BuildLead>, Vec<String>) {
     let mut by_repo: BTreeMap<String, Vec<&DocText>> = BTreeMap::new();
     for doc in docs {
+        if is_append_only_record_path(&doc.path) {
+            continue;
+        }
         if let Some(repo) = &doc.project {
             by_repo.entry(repo.clone()).or_default().push(doc);
         }
