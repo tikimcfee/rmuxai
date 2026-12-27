@@ -173,31 +173,33 @@ const APPEND_ONLY_DIR_SEGMENTS: &[&str] = &["history", "archive", "archives", "r
 const APPEND_ONLY_BASENAMES: &[&str] = &["changelog.md", "history.md"];
 
 /// Lowercase markdown basename suffixes treated as append-only historical records.
-const APPEND_ONLY_BASENAME_SUFFIXES: &[&str] =
-    &["_report.md", "-report.md", "_retro.md", "-retro.md"];
+const APPEND_ONLY_BASENAME_SUFFIXES: &[&str] = &["_retro.md", "-retro.md"];
+
+/// Case-sensitive uppercase report suffixes (`STAGE_REPORT.md`, `FOO-REPORT.md`),
+/// avoiding living lowercase templates like `bug-report.md` or `change-report.md`.
+const APPEND_ONLY_UPPER_REPORT_SUFFIXES: &[&str] = &["_REPORT.md", "-REPORT.md"];
+
+/// Lowercase markdown basename prefixes treated as append-only historical logs
+/// (e.g. `history_2026-12-04.md`, `history-2026.md`).
+const APPEND_ONLY_BASENAME_PREFIXES: &[&str] = &["history_", "history-"];
 
 /// Returns `true` when `path` names an append-only historical record rather
 /// than a living doc or memory file.
 ///
-/// Paths are normalized (`\` -> `/`) and compared ASCII case-insensitively.
-/// Matches:
-/// - Any path containing directory segment `history`, `archive`, `archives`,
-///   `retro`, or `retros` (including `out/history/`, `docs/history/`,
-///   `history/`, `archive/`, `archives/`, `retro/`, `retros/`, and
-///   `memory/archive/`).
-/// - Basenames `changelog.md` or `history.md`, or basenames ending in
-///   `_report.md`, `-report.md`, `_retro.md`, or `-retro.md`.
-///
-/// Returns `false` for living docs and memory files such as `AGENTS.md`,
-/// `CLAUDE.md`, `README.md`, `start_here.md`, `MEMORY.md`,
-/// `docs/CLI-REFERENCE.md`, `docs/ARCHITECTURE.md`, `notes.md`,
-/// `memory/*.md` (outside an explicit `archive/` or `history/` subdir or
-/// historical basename), and `skills/*/SKILL.md`.
+/// Paths are normalized (`\` -> `/`). Directory segments and retro/changelog/history
+/// basenames are matched ASCII case-insensitively; report suffixes require uppercase
+/// `_REPORT.md` / `-REPORT.md` so living lowercase templates (`bug-report.md`,
+/// `change-report.md`) remain checked.
 pub fn is_append_only_record_path(path: &str) -> bool {
     if path.is_empty() {
         return false;
     }
-    let norm = path.replace('\\', "/").to_ascii_lowercase();
+    let norm_raw = path.replace('\\', "/");
+    let raw_base = norm_raw
+        .rsplit_once('/')
+        .map(|(_, file)| file)
+        .unwrap_or(norm_raw.as_str());
+    let norm = norm_raw.to_ascii_lowercase();
     let (dir_part, base) = match norm.rsplit_once('/') {
         Some((dir, file)) => (dir, file),
         None => ("", norm.as_str()),
@@ -208,10 +210,44 @@ pub fn is_append_only_record_path(path: &str) -> bool {
     {
         return true;
     }
-    APPEND_ONLY_BASENAMES.contains(&base)
+    if APPEND_ONLY_BASENAMES.contains(&base)
         || APPEND_ONLY_BASENAME_SUFFIXES
             .iter()
             .any(|suf| base.ends_with(suf))
+        || (base.ends_with(".md")
+            && APPEND_ONLY_BASENAME_PREFIXES
+                .iter()
+                .any(|pre| base.starts_with(pre)))
+    {
+        return true;
+    }
+    APPEND_ONLY_UPPER_REPORT_SUFFIXES
+        .iter()
+        .any(|suf| raw_base.ends_with(suf))
+}
+
+/// Like [`is_append_only_record_path`], but strips `doc.memory_dir` (for memory
+/// files) or `doc.project` when present so ancestor directories outside the
+/// project/memory root (e.g. `/srv/archive/proj/AGENTS.md`) never exempt
+/// living docs.
+pub fn is_append_only_record_for_doc(doc: &DocText) -> bool {
+    let norm_path = doc.path.replace('\\', "/");
+    let root = if doc.is_memory {
+        doc.memory_dir.as_deref().or(doc.project.as_deref())
+    } else {
+        doc.project.as_deref().or(doc.memory_dir.as_deref())
+    };
+    if let Some(r) = root {
+        let norm_root = r.replace('\\', "/");
+        let trimmed = norm_root.trim_end_matches('/');
+        if !trimmed.is_empty()
+            && let Some(rest) = norm_path.strip_prefix(trimmed)
+            && let Some(rel) = rest.strip_prefix('/')
+        {
+            return is_append_only_record_path(rel);
+        }
+    }
+    is_append_only_record_path(&norm_path)
 }
 
 // ---------------------------------------------------------------------------
@@ -265,7 +301,7 @@ pub fn find_departed_agent_mentions(
     departed: &BTreeSet<String>,
     live_in_project: &[String],
 ) -> Vec<AgentLead> {
-    if departed.is_empty() || is_append_only_record_path(&doc.path) {
+    if departed.is_empty() || is_append_only_record_for_doc(doc) {
         return Vec::new();
     }
     // agent_name -> (first_line, count)
@@ -533,7 +569,7 @@ pub fn match_build_leads(
 
     let mut out = Vec::new();
     for doc in docs {
-        if is_append_only_record_path(&doc.path) {
+        if is_append_only_record_for_doc(doc) {
             continue;
         }
         // prefix -> Vec<(lineno, BuildId)>

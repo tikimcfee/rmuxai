@@ -19,7 +19,7 @@ use agent_base::gostd::filepath;
 use agent_dream::claims::{
     DocText, Leads, PathLead, RemoteCues, RenameRule, RetiredLead, UnitLead, count_retired_in_docs,
     default_remote_cues, default_renames, extract_build_ids, extract_local_abs_and_home_paths,
-    extract_unit_names, find_departed_agent_mentions, format, is_append_only_record_path,
+    extract_unit_names, find_departed_agent_mentions, format, is_append_only_record_for_doc,
     match_build_leads, parse_git_grep_builds, parse_git_grep_retired, unit_exists,
 };
 use agent_dream::gather::{self, Item, KIND_DOC, KIND_HANDOFF, KIND_MEMORY};
@@ -358,7 +358,7 @@ pub(crate) fn check_with(
     leads.notes.extend(unit_notes);
     if let Some(known) = known_units {
         for doc in &docs {
-            if is_append_only_record_path(&doc.path) {
+            if is_append_only_record_for_doc(doc) {
                 continue;
             }
             for (line, unit) in extract_unit_names(&doc.text) {
@@ -427,9 +427,24 @@ pub(crate) fn check_with(
             headings: not_own(&remote_cues.headings),
             files: not_own(&remote_cues.files),
         };
-        for (line, claimed) in
-            extract_local_abs_and_home_paths(&doc.path, &doc.text, &this_host, &other_hosts, &cues)
-        {
+        if is_append_only_record_for_doc(doc) {
+            continue;
+        }
+        let rel_doc_path = doc
+            .memory_dir
+            .as_deref()
+            .filter(|_| doc.is_memory)
+            .or(doc.project.as_deref())
+            .and_then(|r| doc.path.strip_prefix(r.trim_end_matches('/')))
+            .and_then(|s| s.strip_prefix('/'))
+            .unwrap_or(&doc.path);
+        for (line, claimed) in extract_local_abs_and_home_paths(
+            rel_doc_path,
+            &doc.text,
+            &this_host,
+            &other_hosts,
+            &cues,
+        ) {
             if Instant::now() >= deadline {
                 path_budget_hit = true;
                 break 'docs;
@@ -746,7 +761,7 @@ fn check_builds(
 ) -> (Vec<agent_dream::claims::BuildLead>, Vec<String>) {
     let mut by_repo: BTreeMap<String, Vec<&DocText>> = BTreeMap::new();
     for doc in docs {
-        if is_append_only_record_path(&doc.path) {
+        if is_append_only_record_for_doc(doc) {
             continue;
         }
         if let Some(repo) = &doc.project {

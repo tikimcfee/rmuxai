@@ -26,8 +26,8 @@ fn departed_agent_matching_respects_boundaries_remote_and_history() {
     .collect();
 
     let doc = DocText {
-        path: "/home/user/dev/app/HANDOFF.md".into(),
-        project: Some("/home/user/dev/app".into()),
+        path: "/srvser/dev/app/HANDOFF.md".into(),
+        project: Some("/srvser/dev/app".into()),
         is_memory: false,
         memory_dir: None,
         text: [
@@ -110,8 +110,8 @@ HEAD:docs/OLD.md:2:tb-shell-999\n";
     );
 
     let doc_stale = DocText {
-        path: "/home/user/dev/app/HANDOFF.md".into(),
-        project: Some("/home/user/dev/app".into()),
+        path: "/srvser/dev/app/HANDOFF.md".into(),
+        project: Some("/srvser/dev/app".into()),
         text: [
             "Current stack:",
             "line 2: tb-shell-36-6e0b2eb9c",
@@ -122,22 +122,18 @@ HEAD:docs/OLD.md:2:tb-shell-999\n";
         ..Default::default()
     };
     let doc_current = DocText {
-        path: "/home/user/dev/app/CHANGELOG.md".into(),
-        project: Some("/home/user/dev/app".into()),
+        path: "/srvser/dev/app/CHANGELOG.md".into(),
+        project: Some("/srvser/dev/app".into()),
         text: "Upgraded from tb-shell-36 to tb-shell-61-abcdef123.\n".into(),
         ..Default::default()
     };
 
-    let leads = match_build_leads(
-        &[&doc_stale, &doc_current],
-        "/home/user/dev/app",
-        &repo_hits,
-    );
+    let leads = match_build_leads(&[&doc_stale, &doc_current], "/srvser/dev/app", &repo_hits);
     assert_eq!(leads.len(), 2, "leads: {leads:?}");
 
     // Sorted by largest gap first: tb-shell (61 - 36 = 25), then layer (45 - 43 = 2).
     assert_eq!(leads[0].prefix, "tb-shell");
-    assert_eq!(leads[0].path, "/home/user/dev/app/HANDOFF.md");
+    assert_eq!(leads[0].path, "/srvser/dev/app/HANDOFF.md");
     assert_eq!(leads[0].line, 2);
     assert_eq!(leads[0].claimed, "tb-shell-36-6e0b2eb9c");
     assert_eq!(leads[0].repo_token, "tb-shell-61-abcdef123");
@@ -178,16 +174,16 @@ HEAD:docs/extra.md:7:gomuxai status\n";
     );
 
     let mem1 = DocText {
-        path: "/home/user/memory/notes.md".into(),
+        path: "/srvser/memory/notes.md".into(),
         is_memory: true,
-        memory_dir: Some("/home/user/memory".into()),
+        memory_dir: Some("/srvser/memory".into()),
         text: "Still uses gomuxai here.\nWas called gomuxai.\nRenamed from gomuxai.\nFormerly gomuxai.\nAnd GOMUXAI-bus.\n".into(),
         ..Default::default()
     };
     let mem2 = DocText {
-        path: "/home/user/memory/archive/old.md".into(),
+        path: "/srvser/memory/archive/old.md".into(),
         is_memory: true,
-        memory_dir: Some("/home/user/memory".into()),
+        memory_dir: Some("/srvser/memory".into()),
         text: "gomuxai kept by keep rule\n".into(),
         ..Default::default()
     };
@@ -252,19 +248,19 @@ fn format_caps_each_group_and_names_read_commands() {
     let mut leads = Leads::default();
     for i in 0..(MAX_AGENT_LEADS + 2) {
         leads.agents.push(AgentLead {
-            path: "/home/user/app/HANDOFF.md".into(),
+            path: "/srvser/app/HANDOFF.md".into(),
             line: i + 1,
             mentions: if i == 0 { 3 } else { 1 },
             agent: format!("old-{i}"),
-            project: Some("/home/user/app".into()),
+            project: Some("/srvser/app".into()),
             live_in_project: vec!["live-lead".into()],
         });
     }
     for i in 0..(MAX_BUILD_LEADS + 1) {
         leads.builds.push(BuildLead {
-            path: "/home/user/app/HANDOFF.md".into(),
+            path: "/srvser/app/HANDOFF.md".into(),
             line: i + 1,
-            repo: "/home/user/app".into(),
+            repo: "/srvser/app".into(),
             prefix: format!("pkg-{i}"),
             claimed: format!("pkg-{i}-1"),
             claimed_num: 1,
@@ -275,34 +271,34 @@ fn format_caps_each_group_and_names_read_commands() {
         });
     }
     leads.retired.push(RetiredLead {
-        target: "/home/user/app".into(),
+        target: "/srvser/app".into(),
         target_kind: "repo".into(),
-        project: Some("/home/user/app".into()),
+        project: Some("/srvser/app".into()),
         from: "gomuxai".into(),
         to: "rmuxai".into(),
         count: 3,
         examples: vec!["src/a.rs:1".into(), "src/b.rs:2".into()],
     });
     leads.retired.push(RetiredLead {
-        target: "/home/user/.claude/projects/-home-user-app/memory".into(),
+        target: "/srvser/.claude/projects/-home-user-app/memory".into(),
         target_kind: "memory".into(),
-        project: Some("/home/user/app".into()),
+        project: Some("/srvser/app".into()),
         from: "gomuxai".into(),
         to: "rmuxai".into(),
         count: 2,
         examples: vec!["notes.md:4".into()],
     });
     leads.units.push(UnitLead {
-        path: "/home/user/app/README.md".into(),
+        path: "/srvser/app/README.md".into(),
         line: 9,
         unit: "old-bus.service".into(),
-        project: Some("/home/user/app".into()),
+        project: Some("/srvser/app".into()),
     });
     leads.paths.push(PathLead {
-        path: "/home/user/app/README.md".into(),
+        path: "/srvser/app/README.md".into(),
         line: 14,
         claimed: "~/.config/app/missing.conf".into(),
-        project: Some("/home/user/app".into()),
+        project: Some("/srvser/app".into()),
     });
     leads.notes.push("units: systemctl not found".into());
 
@@ -313,11 +309,11 @@ fn format_caps_each_group_and_names_read_commands() {
         "(+2 more) names `old-0` (not live; live in project: `live-lead`) — `agent fleet`",
         "(2 more departed-agent leads — `agent dream claims`)",
         "### build and bundle ids",
-        "says `pkg-0-1`; `manifest.txt:10` pins `pkg-0-5` — `git -C /home/user/app grep -n pkg-0- HEAD -- ':!*.md'`",
+        "says `pkg-0-1`; `manifest.txt:10` pins `pkg-0-5` — `git -C /srvser/app grep -n pkg-0- HEAD -- ':!*.md'`",
         "(1 more build-id leads — `agent dream claims`)",
         "### retired names",
-        "3 mentions of `gomuxai` (renamed `rmuxai`), e.g. `src/a.rs:1`, `src/b.rs:2` — `git -C /home/user/app grep -n -i -w gomuxai HEAD`",
-        "2 mentions of `gomuxai` (renamed `rmuxai`), e.g. `notes.md:4` — `agent dream claims --project /home/user/app`",
+        "3 mentions of `gomuxai` (renamed `rmuxai`), e.g. `src/a.rs:1`, `src/b.rs:2` — `git -C /srvser/app grep -n -i -w gomuxai HEAD`",
+        "2 mentions of `gomuxai` (renamed `rmuxai`), e.g. `notes.md:4` — `agent dream claims --project /srvser/app`",
         "### missing units",
         "names unit `old-bus.service` (not in systemd user unit files) — `agent dream state`",
         "### missing paths",
@@ -340,10 +336,10 @@ fn per_project_cap_and_seed_rotation_spread_and_rotate_leads() {
     for p in ["alpha", "beta", "gamma", "delta"] {
         for i in 0..6 {
             leads.paths.push(PathLead {
-                path: format!("/home/user/dev/{p}/README.md"),
+                path: format!("/srvser/dev/{p}/README.md"),
                 line: i + 1,
                 claimed: format!("/var/tmp/{p}-missing-{i}"),
-                project: Some(format!("/home/user/dev/{p}")),
+                project: Some(format!("/srvser/dev/{p}")),
             });
         }
     }
@@ -410,7 +406,7 @@ fn other_host_lines_headings_and_files_are_skipped_for_paths() {
     .join("\n");
 
     let got = extract_local_abs_and_home_paths(
-        "/home/user/memory/machines.md",
+        "/srvser/memory/machines.md",
         &mixed,
         "workstation",
         &other_hosts,
@@ -433,7 +429,7 @@ fn other_host_lines_headings_and_files_are_skipped_for_paths() {
     let remote_file = "---\nname: mac-access\ndescription: Accessing laptop-2 remotely\n---\nPath: `~/localdev/foo`.\n";
     assert!(
         extract_local_abs_and_home_paths(
-            "/home/user/memory/notes.md",
+            "/srvser/memory/notes.md",
             remote_file,
             "workstation",
             &other_hosts,
@@ -453,7 +449,7 @@ fn other_host_lines_headings_and_files_are_skipped_for_paths() {
     ]
     .join("\n");
     let got_default = extract_local_abs_and_home_paths(
-        "/home/user/memory/reference_deployment.md",
+        "/srvser/memory/reference_deployment.md",
         &deploy_file,
         "workstation",
         &other_hosts,
@@ -475,7 +471,7 @@ fn other_host_lines_headings_and_files_are_skipped_for_paths() {
     };
     assert!(
         extract_local_abs_and_home_paths(
-            "/home/user/memory/reference_deployment.md",
+            "/srvser/memory/reference_deployment.md",
             &deploy_file,
             "workstation",
             &other_hosts,
@@ -485,7 +481,7 @@ fn other_host_lines_headings_and_files_are_skipped_for_paths() {
         "custom file cue should skip matching basename"
     );
     let got_custom = extract_local_abs_and_home_paths(
-        "/home/user/memory/plain.md",
+        "/srvser/memory/plain.md",
         &deploy_file,
         "workstation",
         &other_hosts,
@@ -502,29 +498,29 @@ fn other_host_lines_headings_and_files_are_skipped_for_paths() {
 fn append_only_record_path_matches_history_records_and_keeps_living_docs() {
     for path in [
         "out/history/foo.md",
-        "/home/user/dev/app/out/history/2026-12/foo.md",
+        "/srvser/dev/app/out/history/2026-12/foo.md",
         r"out\history\foo.md",
         "docs/history/v1.md",
-        "/home/user/dev/app/docs/history/v1.md",
+        "/srvser/dev/app/docs/history/v1.md",
         "history/log.md",
-        "/home/user/dev/app/history/log.md",
+        "/srvser/dev/app/history/log.md",
         "archive/old.md",
         "docs/archive/old.md",
-        "/home/user/dev/app/docs/archive/old.md",
+        "/srvser/dev/app/docs/archive/old.md",
         "archives/old.md",
-        "/home/user/dev/app/archives/2025/old.md",
+        "/srvser/dev/app/archives/2025/old.md",
         "retros/2026-12.md",
         "retro/sprint-1.md",
-        "/home/user/dev/app/docs/retros/q4.md",
+        "/srvser/dev/app/docs/retros/q4.md",
         r"docs\RETRO\sprint.md",
         "CHANGELOG.md",
         "changelog.md",
-        "/home/user/dev/app/CHANGELOG.md",
+        "/srvser/dev/app/CHANGELOG.md",
         "docs/Changelog.MD",
         "HISTORY.md",
         "docs/history.md",
         "out/STAGE_REPORT.md",
-        "docs/q4-report.md",
+        "docs/Q4-REPORT.md",
         "docs/sprint_retro.md",
         "docs/2026-12-retro.md",
         "memory/archive/old.md",
@@ -541,22 +537,22 @@ fn append_only_record_path_matches_history_records_and_keeps_living_docs() {
     for path in [
         "",
         "AGENTS.md",
-        "/home/user/dev/app/AGENTS.md",
+        "/srvser/dev/app/AGENTS.md",
         "CLAUDE.md",
-        "/home/user/dev/app/CLAUDE.md",
+        "/srvser/dev/app/CLAUDE.md",
         "README.md",
-        "/home/user/dev/app/README.md",
+        "/srvser/dev/app/README.md",
         "start_here.md",
-        "/home/user/.claude/projects/-home-user-dev-app/memory/start_here.md",
+        "/srvser/.claude/projects/-home-user-dev-app/memory/start_here.md",
         "MEMORY.md",
-        "/home/user/.claude/projects/-home-user-dev-app/memory/MEMORY.md",
+        "/srvser/.claude/projects/-home-user-dev-app/memory/MEMORY.md",
         "docs/CLI-REFERENCE.md",
         "docs/ARCHITECTURE.md",
         "notes.md",
         "memory/notes.md",
-        "/home/user/.claude/projects/-home-user-dev-app/memory/notes.md",
+        "/srvser/.claude/projects/-home-user-dev-app/memory/notes.md",
         "skills/agent/SKILL.md",
-        "/home/user/dev/app/skills/deploy/SKILL.md",
+        "/srvser/dev/app/skills/deploy/SKILL.md",
         "HANDOFF.md",
         "docs/my_history/notes.md",
         "docs/retrospective/notes.md",
@@ -579,17 +575,17 @@ fn departed_agent_mentions_skips_append_only_records_but_flags_living_docs() {
     let body = "Ask `old-builder` to run the release checklist.\n";
 
     for path in [
-        "/home/user/dev/app/out/history/2026-12-run.md",
+        "/srvser/dev/app/out/history/2026-12-run.md",
         "out/history/session.md",
-        "/home/user/dev/app/CHANGELOG.md",
-        "/home/user/dev/app/out/FOO_REPORT.md",
-        "/home/user/dev/app/docs/archive/old.md",
-        "/home/user/dev/app/retros/2026-12.md",
-        "/home/user/.claude/projects/-home-user-dev-app/memory/archive/old.md",
+        "/srvser/dev/app/CHANGELOG.md",
+        "/srvser/dev/app/out/FOO_REPORT.md",
+        "/srvser/dev/app/docs/archive/old.md",
+        "/srvser/dev/app/retros/2026-12.md",
+        "/srvser/.claude/projects/-home-user-dev-app/memory/archive/old.md",
     ] {
         let doc = DocText {
             path: path.into(),
-            project: Some("/home/user/dev/app".into()),
+            project: Some("/srvser/dev/app".into()),
             text: body.into(),
             ..Default::default()
         };
@@ -601,14 +597,14 @@ fn departed_agent_mentions_skips_append_only_records_but_flags_living_docs() {
     }
 
     for path in [
-        "/home/user/dev/app/AGENTS.md",
-        "/home/user/.claude/projects/-home-user-dev-app/memory/start_here.md",
-        "/home/user/.claude/projects/-home-user-dev-app/memory/MEMORY.md",
-        "/home/user/dev/app/docs/CLI-REFERENCE.md",
+        "/srvser/dev/app/AGENTS.md",
+        "/srvser/.claude/projects/-home-user-dev-app/memory/start_here.md",
+        "/srvser/.claude/projects/-home-user-dev-app/memory/MEMORY.md",
+        "/srvser/dev/app/docs/CLI-REFERENCE.md",
     ] {
         let doc = DocText {
             path: path.into(),
-            project: Some("/home/user/dev/app".into()),
+            project: Some("/srvser/dev/app".into()),
             text: body.into(),
             ..Default::default()
         };
@@ -630,10 +626,10 @@ fn local_paths_and_build_leads_skip_append_only_records_but_flag_living_docs() {
 
     for path in [
         "out/history/foo.md",
-        "/home/user/dev/app/CHANGELOG.md",
-        "/home/user/dev/app/out/STAGE_REPORT.md",
-        "/home/user/dev/app/docs/archive/old.md",
-        "/home/user/dev/app/retros/2026-12.md",
+        "/srvser/dev/app/CHANGELOG.md",
+        "/srvser/dev/app/out/STAGE_REPORT.md",
+        "/srvser/dev/app/docs/archive/old.md",
+        "/srvser/dev/app/retros/2026-12.md",
     ] {
         let got = extract_local_abs_and_home_paths(path, body, "workstation", &[], &defaults);
         assert!(
@@ -643,11 +639,11 @@ fn local_paths_and_build_leads_skip_append_only_records_but_flag_living_docs() {
     }
 
     for path in [
-        "/home/user/dev/app/AGENTS.md",
-        "/home/user/dev/app/README.md",
-        "/home/user/.claude/projects/-home-user-dev-app/memory/start_here.md",
-        "/home/user/.claude/projects/-home-user-dev-app/memory/MEMORY.md",
-        "/home/user/.claude/projects/-home-user-dev-app/memory/notes.md",
+        "/srvser/dev/app/AGENTS.md",
+        "/srvser/dev/app/README.md",
+        "/srvser/.claude/projects/-home-user-dev-app/memory/start_here.md",
+        "/srvser/.claude/projects/-home-user-dev-app/memory/MEMORY.md",
+        "/srvser/.claude/projects/-home-user-dev-app/memory/notes.md",
     ] {
         let got = extract_local_abs_and_home_paths(path, body, "workstation", &[], &defaults);
         assert_eq!(
@@ -664,26 +660,26 @@ fn local_paths_and_build_leads_skip_append_only_records_but_flag_living_docs() {
     let repo_hits =
         parse_git_grep_builds("HEAD:port/rootfs/pinned-base.manifest:12:tb-shell-61-abcdef123\n");
     let hist_report = DocText {
-        path: "/home/user/dev/app/out/STAGE_REPORT.md".into(),
-        project: Some("/home/user/dev/app".into()),
+        path: "/srvser/dev/app/out/STAGE_REPORT.md".into(),
+        project: Some("/srvser/dev/app".into()),
         text: "Tested `tb-shell-36-6e0b2eb9c` during stage 1.\n".into(),
         ..Default::default()
     };
     let hist_changelog = DocText {
-        path: "/home/user/dev/app/CHANGELOG.md".into(),
-        project: Some("/home/user/dev/app".into()),
+        path: "/srvser/dev/app/CHANGELOG.md".into(),
+        project: Some("/srvser/dev/app".into()),
         text: "Initial release pinned `tb-shell-36-6e0b2eb9c`.\n".into(),
         ..Default::default()
     };
     let living_current = DocText {
-        path: "/home/user/dev/app/docs/NOTES.md".into(),
-        project: Some("/home/user/dev/app".into()),
+        path: "/srvser/dev/app/docs/NOTES.md".into(),
+        project: Some("/srvser/dev/app".into()),
         text: "Upgraded from `tb-shell-36` to `tb-shell-61-abcdef123`.\n".into(),
         ..Default::default()
     };
     let living_stale = DocText {
-        path: "/home/user/dev/app/HANDOFF.md".into(),
-        project: Some("/home/user/dev/app".into()),
+        path: "/srvser/dev/app/HANDOFF.md".into(),
+        project: Some("/srvser/dev/app".into()),
         text: "Current bundle: `tb-shell-36-6e0b2eb9c`.\n".into(),
         ..Default::default()
     };
@@ -695,10 +691,43 @@ fn local_paths_and_build_leads_skip_append_only_records_but_flag_living_docs() {
             &living_current,
             &living_stale,
         ],
-        "/home/user/dev/app",
+        "/srvser/dev/app",
         &repo_hits,
     );
     assert_eq!(leads.len(), 1, "expected only HANDOFF.md lead: {leads:?}");
-    assert_eq!(leads[0].path, "/home/user/dev/app/HANDOFF.md");
+    assert_eq!(leads[0].path, "/srvser/dev/app/HANDOFF.md");
     assert_eq!(leads[0].claimed, "tb-shell-36-6e0b2eb9c");
+}
+
+#[test]
+fn append_only_for_doc_ignores_ancestor_dirs_and_matches_history_logs() {
+    let living_under_archive_root = DocText {
+        path: "/srv/archive/proj/AGENTS.md".into(),
+        project: Some("/srv/archive/proj".into()),
+        text: "See old-worker for details.".into(),
+        ..Default::default()
+    };
+    assert!(
+        !is_append_only_record_for_doc(&living_under_archive_root),
+        "ancestor archive/ above project root must not exempt living AGENTS.md"
+    );
+    let departed: BTreeSet<String> = ["old-worker".to_string()].into_iter().collect();
+    let leads = find_departed_agent_mentions(&living_under_archive_root, &departed, &[]);
+    assert_eq!(leads.len(), 1);
+
+    let dated_history = DocText {
+        path: "/srv/.claude/projects/proj/memory/history_2026-12-04.md".into(),
+        is_memory: true,
+        memory_dir: Some("/srv/.claude/projects/proj/memory".into()),
+        text: "old-worker finished stage 4.".into(),
+        ..Default::default()
+    };
+    assert!(is_append_only_record_for_doc(&dated_history));
+    assert!(find_departed_agent_mentions(&dated_history, &departed, &[]).is_empty());
+
+    assert!(!is_append_only_record_path("docs/agents/change-report.md"));
+    assert!(!is_append_only_record_path(
+        ".github/ISSUE_TEMPLATE/bug_report.md"
+    ));
+    assert!(is_append_only_record_path("out/STAGE_REPORT.md"));
 }

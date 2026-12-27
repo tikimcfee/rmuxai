@@ -2093,7 +2093,8 @@ mod tests {
         assert!(
             refs_msg.contains("ephemeral")
                 && refs_msg.contains("--direct")
-                && refs_msg.contains("--no-lsp"),
+                && refs_msg.contains("standing checkout")
+                && !refs_msg.contains("--no-lsp"),
             "unexpected refs error: {refs_msg}"
         );
         assert!(session.clients.is_empty());
@@ -2112,7 +2113,8 @@ mod tests {
         assert!(
             diag_msg.contains("ephemeral")
                 && diag_msg.contains("--direct")
-                && diag_msg.contains("--no-lsp"),
+                && diag_msg.contains("standing checkout")
+                && !diag_msg.contains("--no-lsp"),
             "unexpected diag --lsp error: {diag_msg}"
         );
         assert!(session.clients.is_empty());

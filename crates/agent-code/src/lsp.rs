@@ -150,7 +150,7 @@ impl LspClient {
                 _ => unreachable!(),
             };
             bail!(
-                "skipping LSP ({mode_label}) for ephemeral temp root {}: run on a standing checkout, or pass --direct or --no-lsp",
+                "skipping LSP ({mode_label}) for ephemeral temp root {}: run on a standing checkout instead, or pass --direct",
                 root.display()
             );
         }
@@ -1441,7 +1441,10 @@ mod tests {
                 .expect("ephemeral tmp root must be refused");
             let msg = format!("{err:#}");
             assert!(
-                msg.contains("ephemeral") && msg.contains("--direct") && msg.contains("--no-lsp"),
+                msg.contains("ephemeral")
+                    && msg.contains("standing checkout")
+                    && msg.contains("--direct")
+                    && !msg.contains("--no-lsp"),
                 "unexpected error for {mode:?}: {msg}"
             );
 
