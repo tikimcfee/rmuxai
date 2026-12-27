@@ -1,6 +1,6 @@
 Check validates practice.toml, store file hygiene (no symlinks),
-frontmatter, unique rule IDs, override targets, and per-host always-on byte
-budgets (<20 KB).
+frontmatter, unique rule IDs, override targets, referenced `agent` CLI
+commands/flags, and per-host always-on byte budgets (<20 KB).
 
 With --repo, also audits one repository for AGENTS.md size, CLAUDE.md
 `@AGENTS.md` bridge, cross-harness skill parity, and its project `start_here.md`

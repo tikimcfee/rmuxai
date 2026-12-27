@@ -388,3 +388,141 @@ fn practice_apply_refreshes_live_agy_session_but_dry_run_does_not() {
         "expected live agy session cleared from stale_agents after apply: {st_out2}"
     );
 }
+
+#[test]
+fn practice_check_cli_lint_validates_against_live_command_tree() {
+    use agent_practice::store::{IssueSeverity, PracticeCheckReport};
+
+    let mut env = TestEnv::with_termd_private();
+    let store_dir = env.dir.path().join("store");
+    write(
+        &store_dir,
+        "practice.toml",
+        "schema_version = 1\nstore_id = \"cli-lint-test\"\n",
+    );
+    // Representative real-world valid practice markdown across rules, skills, and roles
+    // (optional brackets, pipe subcommands, aliases, global -q, child-script passthrough,
+    // quoted flags, backslash continuations, GFM escaped table pipes, and anti-pattern prose).
+    write(
+        &store_dir,
+        "rules/10-workflow.md",
+        r#"---
+id: 10-workflow
+scope: global
+trigger: always
+harnesses: [claude, agy, shell]
+priority: 10
+---
+
+# Workflow
+
+- Pick check-in (`agent task claim --budget`), inspect `agent friction show <id>`, and close with `agent friction resolve <id> --resolution "<root cause + fix + rev/path>"`.
+- Use `agent code outline|slice|inspect --no-lsp`, `agent logs --scrub`, `agent transcript --scrub`, and `agent stage "<cmd>"`.
+- Never run `agent friction claim t1` — use `agent task claim t1` instead.
+- Alias + global + passthrough: `agent task add "item"`, `agent config --json -q`, `agent run script.sh --child-flag`, `agent send helper "text --not-a-flag"`.
+- Remote apply is real: `agent practice apply --host peer [--dry-run]`, `agent practice apply --fleet [--dry-run]`.
+- Wait with `agent wait --any --for idle,waiting --next --timeout 30m` (never polling loops).
+"#,
+    );
+    write(
+        &store_dir,
+        "skills/lens/SKILL.md",
+        r#"---
+name: lens
+description: Code and rollout procedures using `agent code` and `agent index push`.
+---
+
+# Lens
+
+| Purpose | Command |
+|---|---|
+| Map & inspect | `agent code <outline\|inspect\|slice\|refs\|diag>` |
+| Parity | `agent code parity <base>..<head> [--repo DIR] [--json]` |
+| Sprawl | `agent code sprawl [--repo DIR] [--top N] [--threshold N] [--json]` |
+
+1. Run examples:
+   ```bash
+   agent code outline crates/demo/src/lib.rs   # syntax-only fallback
+   agent code diag -p agent-code --all-targets
+   agent task update t1 \
+     --revision abc123 \
+     --cwd ~/src/demo
+   agent run --slot heavy --task <ID> --dir <DIR> check-name --release
+   ```
+- Run `agent code <cmd> --help` for options.
+- Rollout: `agent practice check [--all-repos --docs]` → `agent practice publish`, `agent task preflight [ID] --post-land --dir <DIR>`, `agent doctor [--fleet]`.
+- Sync: `agent index project add /path/to/repo`, `agent index push --dry-run`, `agent bus status`.
+"#,
+    );
+    write(
+        &store_dir,
+        "roles/lead.md",
+        r#"---
+name: lead
+description: Coordinates parallel work
+---
+
+Probe with `agent ground --repos DIR,... [--handoff FILE] [--json]` and `agent fleet`/`agent task list`.
+Reuse helpers via `agent send` and clean up via `agent cleanup <helper>`.
+"#,
+    );
+
+    let src_str = store_dir.to_string_lossy().into_owned();
+    let (out, res) = env.run(&["practice", "check", "--source", &src_str, "--json"]);
+    assert!(
+        res.is_ok(),
+        "valid practice store must pass cli lint with 0 issues: {out}"
+    );
+    let report: PracticeCheckReport = serde_json::from_str(&out).unwrap();
+    assert_eq!(report.errors, 0, "{report:?}");
+    assert!(report.issues.is_empty(), "{report:?}");
+
+    // Inject real past drift bugs across rule, skill, and role files and verify
+    // each produces an Error with exact file:line and bad verb/flag.
+    write(
+        &store_dir,
+        "rules/20-bad.md",
+        "\
+---
+id: 20-bad
+scope: global
+trigger: always
+harnesses: [claude, agy]
+priority: 20
+---
+
+Bad subcommand: `agent index status`
+Bad friction verb: `agent friction claim t1`
+Bad task list flag: `agent task list --limit 10`
+Bad sync flag: `agent practice sync --host hub`
+Bad spawn flag: `agent spawn helper --budget 2h`
+",
+    );
+
+    let (bad_out, bad_res) = env.run(&["practice", "check", "--source", &src_str, "--json"]);
+    assert!(
+        bad_res.is_err(),
+        "drifted CLI references must fail practice check: {bad_out}"
+    );
+    let bad_report: PracticeCheckReport = serde_json::from_str(&bad_out).unwrap();
+    assert_eq!(bad_report.errors, 5, "{bad_report:#?}");
+
+    let expected = [
+        ("rules/20-bad.md:9", "status"),
+        ("rules/20-bad.md:10", "claim"),
+        ("rules/20-bad.md:11", "--limit"),
+        ("rules/20-bad.md:12", "--host"),
+        ("rules/20-bad.md:13", "--budget"),
+    ];
+    for (want_path, want_needle) in expected {
+        assert!(
+            bad_report.issues.iter().any(|i| {
+                i.severity == IssueSeverity::Error
+                    && i.path == want_path
+                    && i.message.contains(want_needle)
+            }),
+            "missing expected issue at {want_path} mentioning {want_needle:?} in: {:#?}",
+            bad_report.issues
+        );
+    }
+}

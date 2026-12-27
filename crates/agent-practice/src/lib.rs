@@ -7,6 +7,7 @@
 //! - Harness files (`~/.claude/*`, `~/.gemini/config/plugins/*`, etc.) are
 //!   deterministically rendered downstream views tracked by `applied.json`.
 
+pub mod cli_lint;
 pub mod cli_ver;
 pub mod frontmatter;
 pub mod materialize;

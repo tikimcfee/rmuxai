@@ -9,6 +9,7 @@ use agent_base::gostd::filepath;
 use agent_bus::{
     FleetPracticeApplyReport, PracticeApplyChange, PracticeApplyRequest, PracticeApplyResponse,
 };
+use agent_practice::cli_lint::{CliCommandSpec, lint_store_cli_refs};
 use agent_practice::materialize::{ApplyChange, ApplyOptions, ApplyOutcome, apply};
 use agent_practice::render::{RenderOptions, render_bundle};
 use agent_practice::snapshot::{
@@ -259,8 +260,8 @@ pub const CHECK_DOC: Doc = Doc {
     use_line: "check",
     short: "Validate the practice store and optionally audit repositories and docs",
     long: r#"Check validates practice.toml, store file hygiene (no symlinks),
-frontmatter, unique rule IDs, override targets, and per-host always-on byte
-budgets (<20 KB).
+frontmatter, unique rule IDs, override targets, referenced `agent` CLI
+commands/flags, and per-host always-on byte budgets (<20 KB).
 
 With --repo, also audits one repository for AGENTS.md size, CLAUDE.md
 `@AGENTS.md` bridge, cross-harness skill parity, and its project `start_here.md`
@@ -446,6 +447,124 @@ fn leads_to_docs_report(
     (report, issues)
 }
 
+/// Builds the live [`CliCommandSpec`] tree directly from the compiled
+/// [`super::root::root_def`] + clap definitions (`<1 ms`, zero subprocesses).
+pub(crate) fn agent_cli_spec() -> CliCommandSpec {
+    use clap::Args as _;
+
+    // Compute the persistent global flags (`Globals` + `-h`/`--help`) so
+    // root-only flags (`--version`, `--json`) stay scoped to root `agent`.
+    let globals_cmd = super::flags::go_syntax(
+        super::root::Globals::augment_args(clap::Command::new("globals")).arg(
+            clap::Arg::new("help")
+                .short('h')
+                .long("help")
+                .action(clap::ArgAction::SetTrue),
+        ),
+    );
+    let mut global_flags = BTreeSet::new();
+    for arg in globals_cmd.get_arguments().filter(|a| !a.is_positional()) {
+        if let Some(long) = arg.get_long() {
+            global_flags.insert(format!("--{long}"));
+        }
+        if let Some(aliases) = arg.get_all_aliases() {
+            for alias in aliases {
+                global_flags.insert(format!("--{alias}"));
+            }
+        }
+        if let Some(short) = arg.get_short() {
+            global_flags.insert(format!("-{short}"));
+        }
+        if let Some(short_aliases) = arg.get_all_short_aliases() {
+            for alias in short_aliases {
+                global_flags.insert(format!("-{alias}"));
+            }
+        }
+    }
+
+    fn build(def: &Def, is_root: bool, global_flags: &BTreeSet<String>) -> CliCommandSpec {
+        let parser = def.clap_command();
+        let mut long_flags = BTreeSet::new();
+        let mut short_flags = BTreeSet::new();
+        let mut value_flags = BTreeSet::new();
+        let mut non_inherited_flags = BTreeSet::new();
+        let mut passthrough_after_positional = parser.is_allow_external_subcommands_set();
+
+        for arg in parser.get_arguments() {
+            if arg.is_positional() {
+                if arg.is_trailing_var_arg_set() {
+                    passthrough_after_positional = true;
+                }
+                continue;
+            }
+            let takes_value = !super::flags::is_bool(arg);
+            if let Some(long) = arg.get_long() {
+                let flag = format!("--{long}");
+                if is_root && !global_flags.contains(&flag) {
+                    non_inherited_flags.insert(flag.clone());
+                }
+                if takes_value {
+                    value_flags.insert(flag.clone());
+                }
+                long_flags.insert(flag);
+            }
+            if let Some(aliases) = arg.get_all_aliases() {
+                for alias in aliases {
+                    let flag = format!("--{alias}");
+                    if is_root && !global_flags.contains(&flag) {
+                        non_inherited_flags.insert(flag.clone());
+                    }
+                    if takes_value {
+                        value_flags.insert(flag.clone());
+                    }
+                    long_flags.insert(flag);
+                }
+            }
+            if let Some(short) = arg.get_short() {
+                let flag = format!("-{short}");
+                if is_root && !global_flags.contains(&flag) {
+                    non_inherited_flags.insert(flag.clone());
+                }
+                if takes_value {
+                    value_flags.insert(flag.clone());
+                }
+                short_flags.insert(flag);
+            }
+            if let Some(short_aliases) = arg.get_all_short_aliases() {
+                for alias in short_aliases {
+                    let flag = format!("-{alias}");
+                    if is_root && !global_flags.contains(&flag) {
+                        non_inherited_flags.insert(flag.clone());
+                    }
+                    if takes_value {
+                        value_flags.insert(flag.clone());
+                    }
+                    short_flags.insert(flag);
+                }
+            }
+        }
+
+        let subcommands = def
+            .subs
+            .iter()
+            .map(|sub| build(sub, false, global_flags))
+            .collect();
+
+        CliCommandSpec {
+            name: def.name().to_string(),
+            aliases: def.doc.aliases.iter().map(|s| (*s).to_string()).collect(),
+            long_flags,
+            short_flags,
+            subcommands,
+            value_flags,
+            passthrough_after_positional,
+            non_inherited_flags,
+        }
+    }
+
+    build(&super::root::root_def(), true, &global_flags)
+}
+
 fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
     if args.all_repos && !args.repo.is_empty() {
         bail!("pass either --repo <dir> or --all-repos, not both");
@@ -463,6 +582,7 @@ fn run_check(ctx: &Ctx, args: &CheckArgs) -> anyhow::Result<()> {
     collect_store_files(&store_root)?;
     let store = PracticeStore::load(&store_root)?;
     let mut issues = store.validate();
+    issues.extend(lint_store_cli_refs(&store, &agent_cli_spec()));
     let mut notes = Vec::new();
     let mut repos_to_check: Vec<PathBuf> = Vec::new();
 
