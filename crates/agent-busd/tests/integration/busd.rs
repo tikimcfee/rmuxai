@@ -37,36 +37,36 @@ fn tempdir() -> TempDir {
     dir
 }
 
-struct HostDir {
+pub(super) struct HostDir {
     temp: TempDir,
     id: Identity,
 }
 
 impl HostDir {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let temp = tempdir();
         let id = init_identity(temp.path(), name).expect("init_identity");
         Self { temp, id }
     }
 
-    fn dir(&self) -> &Path {
+    pub(super) fn dir(&self) -> &Path {
         self.temp.path()
     }
 
-    fn bundle(&self, url: &str) -> PeerBundle {
+    pub(super) fn bundle(&self, url: &str) -> PeerBundle {
         self.id.public_bundle(url)
     }
 
-    fn trust(&self, peer: PeerBundle) {
+    pub(super) fn trust(&self, peer: PeerBundle) {
         trust_peer(self.dir(), peer).expect("trust_peer");
     }
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct ReadyReply {
-    pid: u32,
+pub(super) struct ReadyReply {
+    pub(super) pid: u32,
     client_url: String,
-    leaf_addr: String,
+    pub(super) leaf_addr: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -79,15 +79,15 @@ struct ErrorReply {
     error: String,
 }
 
-struct RunningBusd {
+pub(super) struct RunningBusd {
     child: Child,
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
-    ready: ReadyReply,
+    pub(super) ready: ReadyReply,
 }
 
 impl RunningBusd {
-    fn start(args: &[&str]) -> Self {
+    pub(super) fn start(args: &[&str]) -> Self {
         let mut child = Command::new(BIN)
             .args(args)
             .stdin(Stdio::piped())
@@ -118,6 +118,10 @@ impl RunningBusd {
             stdout: reader,
             ready,
         }
+    }
+
+    pub(super) fn is_running(&mut self) -> bool {
+        self.child.try_wait().expect("try_wait").is_none()
     }
 
     fn query_links(&mut self) -> usize {
@@ -181,7 +185,7 @@ impl Drop for RunningBusd {
     }
 }
 
-fn read_links_file(dir: &Path) -> Option<usize> {
+pub(super) fn read_links_file(dir: &Path) -> Option<usize> {
     let bytes = std::fs::read(dir.join(BUSD_LINKS_FILE)).ok()?;
     serde_json::from_slice::<LinksReply>(&bytes)
         .ok()
@@ -677,7 +681,7 @@ fn busd_two_hubs_on_port_zero_get_distinct_listening_ports() {
 /// Waits event-driven (inotify on Linux, kqueue EVFILT_VNODE on macOS; zero
 /// sleeps) until `busd.links` in `dir` parses as `want`.
 #[cfg(target_os = "linux")]
-fn wait_links_file(dir: &Path, want: usize, timeout: Duration) {
+pub(super) fn wait_links_file(dir: &Path, want: usize, timeout: Duration) {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;
@@ -735,7 +739,7 @@ fn wait_links_file(dir: &Path, want: usize, timeout: Duration) {
 }
 
 #[cfg(target_os = "macos")]
-fn wait_links_file(dir: &Path, want: usize, timeout: Duration) {
+pub(super) fn wait_links_file(dir: &Path, want: usize, timeout: Duration) {
     use std::ffi::CString;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::ffi::OsStrExt;

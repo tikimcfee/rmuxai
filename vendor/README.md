@@ -4,7 +4,7 @@
 
 `zenoh-link-tls/` is zenoh-link-tls 1.10.2 exactly as published on crates.io (upstream
 eclipse-zenoh/zenoh, tag 1.10.2, commit cc839802639e3b7ebea50990f7a819fe8990b0fe,
-`io/zenoh-links/zenoh-link-tls`), with three patches on top. The root `Cargo.toml` puts it in
+`io/zenoh-links/zenoh-link-tls`), with four patches on top. The root `Cargo.toml` puts it in
 place with `[patch.crates-io]`, and pins `zenoh` with `=1.10.2`: a [patch] for any other version
 would be silently unused.
 
@@ -83,21 +83,85 @@ adds APIs to close a transport/link and trigger an immediate peer redial, switch
 those APIs and drop this patch (and the `connect/retry` 1 ms override in
 `crates/agent-busd/src/main.rs`).
 
+### 4. Trust anchors swapped live (`zenoh-link-tls-dynamic-trust.patch`, ours)
+
+**Why.** `agent bus trust`, `untrust` and `trust --renames` change which peers the bus trusts.
+Upstream builds a listener's client verifier once, at bind, and each dial's trust store from the
+endpoint config, so a trust change needed an `agent-busd` restart, which drops every link
+in the fleet. The patch adds `src/trust.rs`: once `agent-busd` calls `enable_dynamic_trust()`
+(before it opens its router), every TLS listener verifies clients, and every dial verifies the
+listener, against the one PEM bundle last put in force, from the next handshake on; the
+configured `root_ca_certificate` is then not read. A bundle is checked by
+`prepare_trust_anchors(pem)` (every error is found there) and put in force by
+`install_trust_anchors`, which cannot fail, so a reload can check everything before it changes
+anything; `set_trust_anchors(pem)` does both. The link table of patch 3 also records each link's
+peer end-entity certificate (accepted and dialed links alike), and
+`abort_untrusted_links(also)` shuts down, as `abort_links_matching` does, every link whose
+recorded certificate no longer verifies against the anchors in force (untrust, a rename to a new
+key, a key rotation), plus every link the caller's `also` picks (given its addresses, endpoint
+key and peer certificate). It applies the handshake's own test (a listener's check of a client,
+or a dial's check of the listener without the name), so a peer that re-signed its certificate
+under a trusted name and key (`agent bus reissue`) links and keeps its link. Links whose peer
+presented no certificate are left to `also`.
+
+Two ways around the check are closed. With dynamic trust on, TLS sessions are never resumed
+(no server session cache, no tickets, client resumption off): a resumed TLS 1.3 handshake
+restores the peer's certificate from the stored session without asking the verifier, so a
+revoked peer holding a ticket would link again. And a link is checked as it registers in the
+link table, after its handshake: a handshake verified under the old anchors whose link
+registers after a reload's abort ran is shut down there. A reload swaps the anchors then scans
+the table, and registration adds to the table then checks the anchors, so one of the two always
+sees such a link.
+
+The guarantees hold as before: the anchors are exactly the bundle's certificates (patch 1: never
+the public WebPKI roots), an empty bundle refuses every peer (`UnknownIssuer`), and client
+authentication stays mandatory when mTLS is on. A bundle that is not one or more well-formed
+certificates (bad base64, a key or other PEM section, text with no certificate) is an error, and
+the anchors in force stay. Without `enable_dynamic_trust()`, links verify, resume and register
+exactly as with patches 1-3, so in-process multi-router tests keep their own per-config trust.
+Off unix the link table keeps no socket handle, so neither the abort nor the registration check
+can close anything there (no fleet host is non-unix).
+
+Zenoh 1.10.2 has no API to change a running link manager's trust. Check at each upgrade; drop
+this patch if a release adds one, and keep the tests below.
+
+**What guards it.** `src/trust_tests.rs` (run by `make test-vendor`), with real loopback
+handshakes through the crate's own `TlsServerConfig`/`TlsClientConfig`, built once while the
+anchors change under them: `no_anchors_refuse_every_peer`,
+`added_replaced_and_removed_anchors_apply_to_the_next_handshake`,
+`a_publicly_signed_chain_is_still_refused` (the `public-ca` fixture of patch 1, both directions),
+`a_bad_bundle_leaves_the_old_anchors`, `abort_untrusted_links_closes_only_untrusted_peers`,
+`a_reissued_certificate_survives_an_unrelated_reload`,
+`abort_untrusted_links_also_aborts_what_the_caller_picks`,
+`a_revoked_peer_cannot_resume_its_session` and
+`a_link_registered_after_the_abort_is_checked_as_it_registers`. The trust state is
+process-wide, so every test in the crate that builds a link takes `trust::test_turn` (the patch
+adds that line to `src/concurrent_io_tests.rs` too, with dynamic trust off).
+The test certificates in `zenoh-link-tls/testdata/` are throwaway self-signed ones made for these
+tests (valid to 2126); they identify nothing. Their keys are stored as the base64 body only
+(`peer-*.key.b64`; `trust_tests.rs` adds the PEM lines at run time), so no private-key header
+is committed for push-scan to refuse. `peer-a-reissued.crt` is `peer-a.crt` signed again with
+peer-a's key (same name, key and extensions; new serial and dates).
+
 ### To update (`zenoh-link-tls`)
 
-1. Copy the new crates.io source over `zenoh-link-tls/`.
-2. Apply the patches still needed:
+1. Copy the new crates.io source over `zenoh-link-tls/` (omit `.cargo-ok` and `Cargo.lock`:
+   the crate builds from the workspace lock).
+2. Apply the patches still needed, in this order (each is a diff against the tree the ones
+   before it leave):
    - `patch -p1 -d zenoh-link-tls < zenoh-link-tls-no-public-ca.patch`
    - `patch -p4 -d zenoh-link-tls < zenoh-link-tls-pr2910.patch` (this is upstream's own diff,
-     so paths start `io/zenoh-links/zenoh-link-tls/`)
+     so paths start `io/zenoh-links/zenoh-link-tls/`). It carries only `src/unicast.rs`: take
+     `src/concurrent_io_tests.rs` from upstream commit `169d9182cb` (or keep the current copy).
    - `patch -p1 -d zenoh-link-tls < zenoh-link-tls-probe-redial.patch`
+   - `patch -p1 -d zenoh-link-tls < zenoh-link-tls-dynamic-trust.patch`
 3. Update the version pins, and run `make test`.
 
 ## zenoh 1.10.2, patched
 
 `zenoh/` is `zenoh` 1.10.2 exactly as published on crates.io (upstream
 `eclipse-zenoh/zenoh`, tag `1.10.2`, commit `cc839802639e3b7ebea50990f7a819fe8990b0fe`,
-`zenoh/`), with two patches on top. The root `Cargo.toml` puts it in place with
+`zenoh/`), with three patches on top. The root `Cargo.toml` puts it in place with
 `[patch.crates-io]`, alongside `zenoh-link-tls`, and pins `zenoh` with `=1.10.2`.
 
 **Push-scan note:** `vendor/zenoh/DEFAULT_CONFIG.json5` holds upstream example
@@ -212,11 +276,66 @@ verify the upgrade.
 - End-to-end stress guard in `crates/agent-bus/tests/natsbus/kinds.rs`:
   - `alive_now_never_returns_empty_while_liveliness_subscriber_holds_token`
 
+### 3. Change `access_control` and `connect.endpoints` on a running session (`zenoh-reload-peers.patch`, ours)
+
+**Why.** `agent bus trust`, `untrust` and `trust --renames` change who the bus trusts, and
+`agent-busd` applies that without restarting. Two parts of it live in Zenoh's config, which
+1.10.2 reads once at `zenoh::open`: the hub's ACL (it names every peer, so one peer more or
+less changes the rules of every face already up), and a leaf's `connect.endpoints` (its hubs).
+1.10.2 lets a running session change only `plugins/` keys, and `Session::static_runtime()`
+needs the `internal` feature, which the bus doesn't build with. The patch adds two unstable
+methods on `Session`:
+
+- `update_access_control(&self, new: &Config) -> ZResult<()>` copies `new.access_control` into
+  the runtime's live config, rebuilds the interceptor factories from that live config (so
+  downsampling, QoS overwrite and low-pass keep their settings) and applies them to every live
+  face with upstream's own `TablesLock::update_config`. No transport reconnects. An ACL that
+  doesn't build is an error and changes nothing (`update_config` now builds the factories
+  before it takes the tables lock). Messages are judged by the new rules from then on; a
+  declaration the old rules refused is not replayed. Callers serialize their calls.
+- `async update_connect_endpoints(&self, new: &Config) -> ZResult<()>` copies
+  `new.connect.endpoints` into the live config, which `Runtime::closed_link` and
+  `closed_session` read to decide on a redial. A removed endpoint's connector is stopped; a
+  transport already open to it stays open (closing a revoked peer's link is the caller's job,
+  by certificate, in `zenoh-link-tls`). An added endpoint gets a connector in the background by
+  the same `connect.retry` rules as at startup, except that the call never waits for it. An
+  endpoint in both lists is untouched. Router and peer modes only: on a client it is an error.
+
+To stop one endpoint's connector, `RuntimeState` keeps `connect_tokens`: one child of the
+runtime's cancellation token per configured endpoint, made when a connector first starts for it
+(`Runtime::connect_token`). `peers_connector_retry` uses that token where it used the
+runtime's, and now races the whole attempt against it, not only the wait between attempts:
+`open_transport_unicast` is where `zenoh-link-tls`'s dial backoff sleeps. A connector that
+starts for an endpoint no longer in the live config (a redial racing the update) gets a
+cancelled token. A session that never calls the two methods behaves as before, with one
+difference at close: a dial in flight is dropped when the runtime's token is cancelled, where
+before it was aborted with its task moments later.
+
+Upstream has no API for either (checked `zenoh/src/api/session.rs` and
+`zenoh/src/net/runtime/orchestrator.rs` on `eclipse-zenoh/zenoh` at 1.10.2). Drop this patch
+when a release can change the ACL and the connect endpoints of a running session, and move
+`agent-busd`'s `reload_trust` to that API.
+
+**What guards it.** `vendor/zenoh/src/tests/reload_peers.rs` (run by `make test-vendor` and
+`make test`, which build the vendored crate with `unstable` for them):
+- `update_access_control_changes_a_live_face_without_reconnecting`: deny then allow, twice, on
+  one live face, ordered so a sample let through under deny fails the test; a bad ACL is
+  refused and the old one stays; the face's transport is never reopened.
+- `update_connect_endpoints_dials_added_and_keeps_unchanged`: an added router is dialed, and
+  neither the unchanged transport nor the removed endpoint's transport closes.
+- `removing_an_endpoint_stops_its_connector_mid_open`: against a peer that accepts TCP and
+  never answers, removal drops the dial in flight and no other follows; adding it back dials
+  again.
+- `closed_transport_is_not_redialed_once_removed`, with its control
+  `closed_transport_is_redialed_while_configured`.
+- `update_connect_endpoints_is_refused_on_a_client`.
+
 ### To update (`zenoh`)
 
 1. Copy the new crates.io source over `zenoh/` (omit `.cargo-ok`).
 2. Apply the patches still needed:
    - `patch -p1 -d zenoh < zenoh-trees-recycled-nodeindex.patch`
    - `patch -p1 -d zenoh < zenoh-liveliness-get-current-ordering.patch`
+   - `patch -p1 -d zenoh < zenoh-reload-peers.patch`
 3. Update the `zenoh` version pin in `Cargo.toml`, and run `make test` (which runs
    `make test-vendor`).

@@ -16,8 +16,8 @@ use zenoh::query::ConsolidationMode;
 use zenoh::sample::{Sample, SampleKind};
 
 use crate::contract::{
-    ErrNoBus, LOCAL_PROBE, ProbeRequest, ProbeResponse, SUBJECT_ROOT, subject_local,
-    subject_rpc_from, validate_host,
+    ErrNoBus, LOCAL_PROBE, LOCAL_RELOAD_TRUST, ProbeRequest, ProbeResponse, ReloadTrustResponse,
+    SUBJECT_ROOT, subject_local, subject_rpc_from, validate_host,
 };
 use crate::daemon::BUS_URL_FILE;
 use crate::runtime::{Context, ContextError, block_on};
@@ -41,6 +41,37 @@ const GET_TIMEOUT_MARGIN: Duration = Duration::from_secs(1);
 /// How `bus.url` starts when it names this host's bus: the local socket's
 /// locator ([`zconfig::local_locator`]). Anything else is no bus.
 const LOCAL_LOCATOR_PREFIX: &str = "unixsock-stream/";
+
+/// Why [`Conn::reload_trust`] failed, so a caller can say what to do next.
+#[derive(Debug)]
+pub enum ReloadTrustError {
+    /// Nothing answers `reload_trust`: this host's `agent-busd` predates it,
+    /// and only a restart applies a trust change.
+    Unanswered,
+    /// No reply in time. `agent-busd` may still have applied the change.
+    Timeout,
+    /// `agent-busd` refused the reload and changed nothing (its error reply).
+    Refused(String),
+    /// The request or its reply failed on the way.
+    Failed(anyhow::Error),
+}
+
+impl std::fmt::Display for ReloadTrustError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unanswered => {
+                f.write_str("this host's agent-busd doesn't answer reload_trust (older build)")
+            }
+            Self::Timeout => f.write_str(
+                "bus: reload_trust timed out (agent-busd may still have applied it: agent bus status shows the trusted peers)",
+            ),
+            Self::Refused(msg) => write!(f, "bus: reload_trust: {msg}"),
+            Self::Failed(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+impl std::error::Error for ReloadTrustError {}
 
 /// Why a get ended without an answer.
 pub(super) enum GetError {
@@ -667,6 +698,25 @@ impl Conn {
             Err(GetError::Context(cerr)) => Err(cerr.into()),
             Err(GetError::ErrorReply(msg)) => anyhow::bail!("bus: probe: {}", clean(&msg)),
             Err(GetError::Bus(e)) => Err(e.context("bus: probe")),
+        }
+    }
+
+    /// Asks this host's `agent-busd` (`subject_local(host, LOCAL_RELOAD_TRUST)`)
+    /// to reload peer trust from `<bus_dir>/peers/*.json` live without restarting.
+    pub fn reload_trust(&self, timeout: Duration) -> Result<ReloadTrustResponse, ReloadTrustError> {
+        let key = subject_local(&self.host, LOCAL_RELOAD_TRUST);
+        match self.get(&Context::background(), &key, Vec::new(), timeout) {
+            Ok(msg) => serde_json::from_slice(&msg.data).map_err(|e| {
+                ReloadTrustError::Failed(anyhow::anyhow!(
+                    "decoding reload_trust reply: {}",
+                    clean(&e.to_string())
+                ))
+            }),
+            Err(GetError::Unanswered) => Err(ReloadTrustError::Unanswered),
+            Err(GetError::Timeout) => Err(ReloadTrustError::Timeout),
+            Err(GetError::Context(cerr)) => Err(ReloadTrustError::Failed(cerr.into())),
+            Err(GetError::ErrorReply(msg)) => Err(ReloadTrustError::Refused(clean(&msg))),
+            Err(GetError::Bus(e)) => Err(ReloadTrustError::Failed(e.context("bus: reload_trust"))),
         }
     }
 

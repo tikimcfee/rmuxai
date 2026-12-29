@@ -88,7 +88,7 @@ impl Drop for LinkUnicastTls {
 }
 
 impl LinkUnicastTls {
-    fn new(
+    pub(crate) fn new(
         socket: TlsStream<TcpStream>,
         src_addr: SocketAddr,
         dst_addr: SocketAddr,
@@ -106,7 +106,7 @@ impl LinkUnicastTls {
         )
     }
 
-    fn new_with_endpoint(
+    pub(crate) fn new_with_endpoint(
         socket: TlsStream<TcpStream>,
         src_addr: SocketAddr,
         dst_addr: SocketAddr,
@@ -116,7 +116,13 @@ impl LinkUnicastTls {
         dial_gen: Option<u64>,
     ) -> LinkUnicastTls {
         let is_outbound = matches!(socket, TlsStream::Client(_));
-        let (tcp_stream, _) = socket.get_ref();
+        let (tcp_stream, tls_conn) = socket.get_ref();
+        // rmuxai patch: the peer's end-entity certificate, so a trust change can abort exactly
+        // the links it no longer trusts (`probe::abort_untrusted_links`).
+        let peer_cert = tls_conn
+            .peer_certificates()
+            .and_then(|chain| chain.first())
+            .map(|der| Arc::<[u8]>::from(der.as_ref()));
         #[cfg(unix)]
         let raw_fd = std::os::fd::AsRawFd::as_raw_fd(tcp_stream);
         // Set the TLS nodelay option
@@ -175,6 +181,7 @@ impl LinkUnicastTls {
             raw_fd,
             endpoint_key,
             dial_gen,
+            peer_cert,
         ));
 
         // Split before any task can read and write. TCP options above must be

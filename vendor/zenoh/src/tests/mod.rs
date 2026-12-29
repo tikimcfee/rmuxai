@@ -16,4 +16,6 @@ mod interceptor_cache;
 mod link_weights;
 
 mod query_reply;
+#[cfg(feature = "unstable")]
+mod reload_peers;
 mod session;

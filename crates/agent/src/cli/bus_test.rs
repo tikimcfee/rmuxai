@@ -381,6 +381,78 @@ fn bus_run_serves_until_stopped() {
 }
 
 #[test]
+fn bus_status_trusted_reflects_live_peer_changes_without_restart() {
+    let Some(busd) = busd_binary() else {
+        eprintln!(
+            "skipping: no agent-busd binary (run `cargo build -p agent-busd` or `make test`)"
+        );
+        return;
+    };
+    let env = TestEnv::new();
+    env.ctx.set_termd(Arc::new(NoTerm));
+    env.ctx.set_caller_chain(|| Ok(Vec::new()));
+    let cfg = env.ctx.cfg().clone();
+    agent_bus::init_identity(cfg.bus_dir(), "local").unwrap();
+
+    let peer_dir = tempfile::tempdir().unwrap();
+    let peer_id = agent_bus::init_identity(peer_dir.path(), "laptop").unwrap();
+
+    let args = BusRunArgs {
+        listen: String::new(),
+        remote_ops: vec!["fleet".into(), "status".into()],
+        task_store: String::new(),
+        non_agent_namespaces: String::new(),
+        saved: false,
+        args: Vec::new(),
+        ..Default::default()
+    };
+    let stop = BusStop::new().unwrap();
+    std::thread::scope(|s| {
+        let ctx = &env.ctx;
+        let run = s.spawn(|| serve_bus(ctx, &args, Some(busd), &stop));
+        let _stop_on_panic = StopOnDrop(&stop);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let initial = loop {
+            match query_bus(ctx, Duration::from_secs(1)) {
+                Ok(info) => break info,
+                Err(e) if Instant::now() > deadline => panic!("the bus never answered: {e:#}"),
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+        assert!(initial.trusted.is_empty(), "expected no initial peers");
+
+        // Trust a new peer while serve_bus is running (no restart).
+        agent_bus::trust_peer(cfg.bus_dir(), peer_id.public_bundle("")).unwrap();
+
+        let after_trust = query_bus(ctx, Duration::from_secs(2)).unwrap();
+        assert_eq!(after_trust.trusted, vec!["laptop"]);
+
+        let _ = env.take_out();
+        bus_status(ctx, false).unwrap();
+        let text = env.take_out();
+        assert!(
+            text.contains("trusted: laptop"),
+            "status text should show newly trusted peer live:\n{text}"
+        );
+        bus_status(ctx, true).unwrap();
+        let json_out: serde_json::Value = serde_json::from_str(&env.take_out()).unwrap();
+        assert_eq!(json_out["trusted"], serde_json::json!(["laptop"]));
+
+        // Untrusting updates `trusted` live as well.
+        agent_bus::untrust_peer(cfg.bus_dir(), "laptop").unwrap();
+        let after_untrust = query_bus(ctx, Duration::from_secs(2)).unwrap();
+        assert!(
+            after_untrust.trusted.is_empty(),
+            "expected empty trusted after untrust: {:?}",
+            after_untrust.trusted
+        );
+
+        stop.stop();
+        run.join().unwrap().expect("bus run");
+    });
+}
+
+#[test]
 fn bus_run_command_line() {
     let env = TestEnv::new();
     let mut cfg = env.ctx.cfg().clone();

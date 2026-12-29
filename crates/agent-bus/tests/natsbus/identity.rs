@@ -119,6 +119,35 @@ fn test_untrust_peer() {
     );
 }
 
+// A bundle's certificate is one PEM CERTIFICATE section and nothing else: a
+// second certificate would reach the TLS trust anchors unpinned. `trust`
+// refuses it up front, and a hand-written peer file holding one is refused on
+// load, so neither a restart nor a live reload takes it in.
+#[test]
+fn test_trust_refuses_a_cert_with_extra_pem_sections() {
+    let h = BusHost::new("box");
+    let peer = BusHost::new("peer");
+    let rogue = BusHost::new("rogue");
+    let mut b = peer.id.public_bundle("");
+    b.cert.push_str(&rogue.id.public_bundle("").cert);
+
+    let err = trust_peer(h.dir(), b.clone()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("exactly one PEM CERTIFICATE"),
+        "{err:#}"
+    );
+    assert!(load_peers(h.dir()).unwrap().is_empty());
+
+    let peers_dir = h.dir().join("peers");
+    std::fs::create_dir_all(&peers_dir).unwrap();
+    std::fs::write(peers_dir.join("peer.json"), serde_json::to_vec(&b).unwrap()).unwrap();
+    let err = load_peers(h.dir()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("exactly one PEM CERTIFICATE"),
+        "{err:#}"
+    );
+}
+
 // No peer may bear this host's name or one it had, in any case, by trust or
 // by a rename: its calls would name this host as their caller, and the
 // router would refuse to start.

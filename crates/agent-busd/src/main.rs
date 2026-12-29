@@ -13,6 +13,8 @@
 //! On stdin/stdout (unless `--no-stdio`) it serves `links\n` -> `{"linked": N}\n`,
 //! keeps `busd.links` current on Zenoh transport events, answers local round-trip queries on
 //! `agent_bus::subject_local(host, "flush")` and `agent_bus::subject_local(host, "probe")`,
+//! reloads its trusted peers live on `agent_bus::subject_local(host, "reload_trust")`
+//! (`reload.rs`),
 //! listens for OS wake and network-change events to probe/redial peer TLS links
 //! immediately, and runs until SIGINT, SIGTERM, stdin EOF, or parent exit, removing
 //! `bus.url`, `busd.ready`, `busd.links` and `bus.sock` on exit while they are still
@@ -34,6 +36,7 @@ mod os_events;
 mod os_events;
 mod parent;
 mod probe;
+mod reload;
 
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Write};
@@ -51,8 +54,8 @@ use agent_bus::dp::{
 use agent_bus::zconfig::{self, RouterSpec};
 use agent_bus::{
     BUS_LOG_FILE, BUS_URL_FILE, BUSD_ERR_FILE, BUSD_LINKS_FILE, BUSD_READY_FILE, DISCLAIMED_ENV,
-    Identity, LOCAL_PROBE, PeerBundle, RuntimeOwner, SingleWriteAppendFile, load_identity,
-    load_peers, remove_owned_runtime_files, subject_local, validate_host,
+    Identity, LOCAL_PROBE, LOCAL_RELOAD_TRUST, PeerBundle, RuntimeOwner, SingleWriteAppendFile,
+    load_identity, load_peers, remove_owned_runtime_files, subject_local, validate_host,
 };
 use serde::Serialize;
 use tokio::signal::unix::{SignalKind, signal};
@@ -316,13 +319,24 @@ fn run_checked(cli: &CliArgs, parent_pid: i32) -> anyhow::Result<()> {
     let listen = parse_listen(&cli.listen)?;
     let listen_addr = listen.as_ref().map(ListenSpec::addr);
 
-    let mut zcfg = zconfig::router_config(&RouterSpec {
+    let plan = zconfig::router_plan(&RouterSpec {
         dir: &cli.dir,
         id: &id,
         peers: &peers,
         listen: listen_addr.as_deref(),
         remote_ops: cli.remote_ops.as_deref(),
     })?;
+    // The TLS links verify peers against swappable trust anchors, so `reload_trust`
+    // can add, rename and revoke peers without restarting the router. Both MUST
+    // happen before `zenoh::open` binds the listener or dials the hub.
+    zenoh_link_tls::enable_dynamic_trust();
+    zenoh_link_tls::set_trust_anchors(&plan.trust_pem)
+        .map_err(|e| anyhow::anyhow!("loading TLS trust anchors: {e}"))?;
+    let applied = reload::Applied {
+        linked: plan.linked,
+        connect: plan.connect,
+    };
+    let mut zcfg = plan.config;
     // Move the 250..=2000 ms connect-retry backoff into `zenoh-link-tls` so wake
     // and network-change probes can wake it at once without vendoring `zenoh`.
     // `zenoh_link_tls::enable_wakeable_dial*` MUST be called before `zenoh::open`
@@ -357,7 +371,6 @@ fn run_checked(cli: &CliArgs, parent_pid: i32) -> anyhow::Result<()> {
         .build()
         .map_err(|e| anyhow::anyhow!("starting async runtime: {e}"))?;
 
-    let peer_names: Vec<&str> = peers.iter().map(|p| p.host.as_str()).collect();
     let res = rt.block_on(serve_router(
         cli,
         parent_pid,
@@ -365,7 +378,7 @@ fn run_checked(cli: &CliArgs, parent_pid: i32) -> anyhow::Result<()> {
         &id,
         &peers,
         listen.as_ref(),
-        &peer_names,
+        applied,
     ));
     // Bound Tokio blocking-pool teardown so a stalled OS/IO blocking task
     // cannot hang `agent-busd` exit after the router has closed and removed
@@ -381,7 +394,7 @@ async fn serve_router(
     id: &Identity,
     peers: &[PeerBundle],
     listen: Option<&ListenSpec>,
-    peer_names: &[&str],
+    applied: reload::Applied,
 ) -> anyhow::Result<()> {
     let mut sigint =
         signal(SignalKind::interrupt()).map_err(|e| anyhow::anyhow!("signal SIGINT: {e}"))?;
@@ -524,7 +537,7 @@ async fn serve_router(
                 id,
                 peers,
                 &leaf_addr,
-                peer_names,
+                applied,
                 peer_rx,
                 &mut sigint,
                 &mut sigterm,
@@ -654,7 +667,7 @@ async fn serve_open_session(
     id: &Identity,
     peers: &[PeerBundle],
     leaf_addr: &str,
-    peer_names: &[&str],
+    applied: reload::Applied,
     mut peer_rx: mpsc::UnboundedReceiver<PeerEvent>,
     sigint: &mut tokio::signal::unix::Signal,
     sigterm: &mut tokio::signal::unix::Signal,
@@ -728,10 +741,20 @@ async fn serve_open_session(
         dp_listen = %dp_addr,
         dp_enabled = dp_runtime.is_some(),
         dp_error = %dp_error,
-        peers = %peer_names.join(","),
+        peers = %peers.iter().map(|p| p.host.as_str()).collect::<Vec<_>>().join(","),
         parent_watch = parent_watch_mode,
         "agent-busd started"
     );
+
+    let reload_task = spawn_reload_trust(
+        cli,
+        session,
+        id,
+        leaf_addr,
+        applied,
+        dp_runtime.as_ref().map(|rt| rt.endpoint.clone()),
+    )
+    .await?;
 
     let client_url = zconfig::local_locator(&cli.dir);
     write_atomic_file(&cli.dir, BUS_URL_FILE, client_url.as_bytes())
@@ -767,6 +790,7 @@ async fn serve_open_session(
                 pw.stop().await;
             }
             flush_task.abort();
+            reload_task.abort();
             return Err(anyhow::anyhow!("writing ready line: {e}"));
         }
         Some(spawn_stdin_reader())
@@ -934,7 +958,54 @@ async fn serve_open_session(
         .await;
     }
     flush_task.abort();
+    reload_task.abort();
     Ok(())
+}
+
+/// Declares `rmux/<host>/local/reload_trust` (see `reload.rs`) and answers it on
+/// its own task, one reload at a time.
+async fn spawn_reload_trust(
+    cli: &CliArgs,
+    session: &zenoh::Session,
+    id: &Identity,
+    leaf_addr: &str,
+    applied: reload::Applied,
+    dp: Option<DpEndpoint>,
+) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    let key = subject_local(&cli.host, LOCAL_RELOAD_TRUST);
+    let queryable = session
+        .declare_queryable(&key)
+        .await
+        .map_err(|e| anyhow::anyhow!("declaring reload_trust queryable on {key}: {e}"))?;
+    let reloader = reload::TrustReloader {
+        dir: cli.dir.clone(),
+        id: id.clone(),
+        listen: (!leaf_addr.is_empty()).then(|| leaf_addr.to_string()),
+        remote_ops: cli.remote_ops.clone(),
+        session: session.clone(),
+        dp,
+        dp_default_port: cli.dp_port,
+        applied: tokio::sync::Mutex::new(applied),
+    };
+    Ok(tokio::spawn(async move {
+        while let Ok(query) = queryable.recv_async().await {
+            let key = query.key_expr().clone();
+            match reloader.reload().await {
+                Ok(reply) => match serde_json::to_vec(&reply) {
+                    Ok(bytes) => {
+                        let _ = query.reply(key, bytes).await;
+                    }
+                    Err(e) => {
+                        let _ = query.reply_err(format!("encoding reply: {e}")).await;
+                    }
+                },
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "trust reload refused");
+                    let _ = query.reply_err(format!("{e:#}")).await;
+                }
+            }
+        }
+    }))
 }
 
 struct DpRuntime {

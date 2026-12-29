@@ -22,8 +22,10 @@ use std::{
 };
 
 use rustls::{
+    client::{danger::ServerCertVerifier, Resumption, WebPkiServerVerifier},
+    crypto::CryptoProvider,
     pki_types::{CertificateDer, PrivateKeyDer, TrustAnchor},
-    server::WebPkiClientVerifier,
+    server::{danger::ClientCertVerifier, NoServerSessionStorage, WebPkiClientVerifier},
     version::TLS13,
     ClientConfig, RootCertStore, ServerConfig,
 };
@@ -235,12 +237,19 @@ impl<'a> TlsServerConfig<'a> {
             // when there are multiple quic links, and all but the first execution will fail.
             .ok();
 
-        let sc = if tls_server_client_auth {
-            let root_cert_store = load_trust_anchors(config)?.map_or_else(
-                || Err(zerror!("Missing root certificates while mTLS is enabled.")),
-                Ok,
-            )?;
-            let client_auth = WebPkiClientVerifier::builder(root_cert_store.into()).build()?;
+        let mut sc = if tls_server_client_auth {
+            // rmuxai patch: with dynamic trust on, clients are verified against the process-wide
+            // anchors in force at each handshake (src/trust.rs), not the configured roots.
+            let client_auth: Arc<dyn ClientCertVerifier> = if crate::trust::dynamic_trust_enabled()
+            {
+                crate::trust::client_verifier()
+            } else {
+                let root_cert_store = load_trust_anchors(config)?.map_or_else(
+                    || Err(zerror!("Missing root certificates while mTLS is enabled.")),
+                    Ok,
+                )?;
+                WebPkiClientVerifier::builder(root_cert_store.into()).build()?
+            };
             ServerConfig::builder_with_protocol_versions(&[&TLS13])
                 .with_client_cert_verifier(client_auth)
                 .with_single_cert(certs, keys.remove(0))
@@ -251,6 +260,14 @@ impl<'a> TlsServerConfig<'a> {
                 .with_single_cert(certs, keys.remove(0))
                 .map_err(|e| zerror!(e))?
         };
+        // rmuxai patch: with dynamic trust on, no session is resumed. A resumed TLS 1.3
+        // handshake restores the client's certificate from the stored session and never asks
+        // the verifier, so a peer whose anchor was removed could link again on a ticket from
+        // before; the listener's config now lives as long as the router does.
+        if crate::trust::dynamic_trust_enabled() {
+            sc.session_storage = Arc::new(NoServerSessionStorage {});
+            sc.send_tls13_tickets = 0;
+        }
 
         let tls_handshake_timeout = Duration::from_millis(
             config
@@ -349,7 +366,13 @@ impl<'a> TlsClientConfig<'a> {
         // rmuxai patch: the dialing side trusts only the configured root_ca_certificate, never
         // the public WebPKI roots. Upstream starts from webpki_roots::TLS_SERVER_ROOTS and adds
         // the configured roots to them (zenoh issues #2711, #2764; PR #2766 makes it optional).
-        let root_cert_store = client_root_store(load_trust_anchors(config)?)?;
+        // With dynamic trust on, the process-wide anchors replace the configured roots
+        // (src/trust.rs), and they too are only the certificates we bless.
+        let root_cert_store = if crate::trust::dynamic_trust_enabled() {
+            None
+        } else {
+            Some(client_root_store(load_trust_anchors(config)?)?)
+        };
 
         // Install ring based rustls CryptoProvider.
         rustls::crypto::ring::default_provider()
@@ -361,7 +384,7 @@ impl<'a> TlsClientConfig<'a> {
             // when there are multiple quic links, and all but the first execution will fail.
             .ok();
 
-        let cc = if tls_client_server_auth {
+        let mut cc = if tls_client_server_auth {
             tracing::debug!("Loading client authentication key and certificate...");
             let tls_client_private_key = TlsClientConfig::load_tls_private_key(config).await?;
             let tls_client_certificate = TlsClientConfig::load_tls_certificate(config).await?;
@@ -397,35 +420,33 @@ impl<'a> TlsClientConfig<'a> {
             }
 
             let builder = ClientConfig::builder_with_protocol_versions(&[&TLS13]);
-
-            if tls_server_name_verification {
-                builder
-                    .with_root_certificates(root_cert_store)
-                    .with_client_auth_cert(certs, keys.remove(0))
-            } else {
-                builder
-                    .dangerous()
-                    .with_custom_certificate_verifier(Arc::new(WebPkiVerifierAnyServerName::new(
-                        root_cert_store,
-                    )))
-                    .with_client_auth_cert(certs, keys.remove(0))
-            }
-            .map_err(|e| zerror!("Bad certificate/key: {}", e))?
+            let verifier = dial_verifier(
+                root_cert_store,
+                tls_server_name_verification,
+                builder.crypto_provider(),
+            )?;
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_client_auth_cert(certs, keys.remove(0))
+                .map_err(|e| zerror!("Bad certificate/key: {}", e))?
         } else {
             let builder = ClientConfig::builder();
-            if tls_server_name_verification {
-                builder
-                    .with_root_certificates(root_cert_store)
-                    .with_no_client_auth()
-            } else {
-                builder
-                    .dangerous()
-                    .with_custom_certificate_verifier(Arc::new(WebPkiVerifierAnyServerName::new(
-                        root_cert_store,
-                    )))
-                    .with_no_client_auth()
-            }
+            let verifier = dial_verifier(
+                root_cert_store,
+                tls_server_name_verification,
+                builder.crypto_provider(),
+            )?;
+            builder
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_no_client_auth()
         };
+        // rmuxai patch: no resumption with dynamic trust on (see `TlsServerConfig::new`): a
+        // resumed handshake would skip the listener's certificate check here too.
+        if crate::trust::dynamic_trust_enabled() {
+            cc.resumption = Resumption::disabled();
+        }
 
         let mut tcp_rx_buffer_size = None;
         if let Some(size) = config.get(TCP_SO_RCV_BUF) {
@@ -478,6 +499,25 @@ impl<'a> TlsClientConfig<'a> {
         )
         .await
     }
+}
+
+/// rmuxai patch: the verifier a dial checks the listener's certificate with. `roots` is `None`
+/// when dynamic trust is on (src/trust.rs); otherwise it is the configured roots, verified as
+/// upstream's `with_root_certificates` (name checks on) or `WebPkiVerifierAnyServerName` (off).
+fn dial_verifier(
+    roots: Option<RootCertStore>,
+    verify_name: bool,
+    provider: &Arc<CryptoProvider>,
+) -> ZResult<Arc<dyn ServerCertVerifier>> {
+    Ok(match roots {
+        None => crate::trust::server_verifier(verify_name),
+        Some(roots) if verify_name => {
+            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(provider))
+                .build()
+                .map_err(|e| zerror!("Bad root certificates: {}", e))?
+        }
+        Some(roots) => Arc::new(WebPkiVerifierAnyServerName::new(roots)),
+    })
 }
 
 fn process_pem(pem: &mut dyn io::BufRead) -> ZResult<Vec<TrustAnchor<'static>>> {

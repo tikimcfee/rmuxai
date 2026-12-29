@@ -17,10 +17,11 @@ use crate::cli::ssh::ssh_dest_for;
 use crate::cli::testenv::{NoTerm, TestBus, TestEnv, temp_dir};
 
 /// The CLI on host "local" with a bus identity, no bus running, and
-/// restarts recorded instead of run (Go: setupBusIdentity).
+/// restarts / trust reloads recorded instead of run (Go: setupBusIdentity).
 struct BusEnv {
     env: TestEnv,
     restarts: Rc<RefCell<Vec<BusSettings>>>,
+    reloads: Rc<RefCell<usize>>,
     /// The test buses running_bus answers from.
     buses: Vec<(TestBus, agent_bus::CallbackSubscription)>,
 }
@@ -40,9 +41,27 @@ impl BusEnv {
             got.borrow_mut().push(s.clone());
             Ok(())
         })));
+        let reloads: Rc<RefCell<usize>> = Rc::default();
+        let reload_count = Rc::clone(&reloads);
+        let bus_dir = cfg.bus_dir();
+        set_test_reload_trust(Some(Box::new(move || {
+            *reload_count.borrow_mut() += 1;
+            let trusted = agent_bus::load_peers(&bus_dir)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| p.host)
+                .collect();
+            Ok(agent_bus::ReloadTrustResponse {
+                trusted,
+                tls_closed: 0,
+                dp_closed: 0,
+                connect: Vec::new(),
+            })
+        })));
         BusEnv {
             env,
             restarts,
+            reloads,
             buses: Vec::new(),
         }
     }
@@ -57,6 +76,10 @@ impl BusEnv {
 
     fn restarts(&self) -> Vec<BusSettings> {
         self.restarts.borrow().clone()
+    }
+
+    fn reloads(&self) -> usize {
+        *self.reloads.borrow()
     }
 
     /// Answers bus status queries as a bus running with info would (Go:
@@ -86,6 +109,7 @@ impl BusEnv {
 impl Drop for BusEnv {
     fn drop(&mut self) {
         set_test_restart_bus(None);
+        set_test_reload_trust(None);
     }
 }
 
@@ -109,17 +133,17 @@ fn err_text<T>(r: anyhow::Result<T>) -> String {
     }
 }
 
-fn trust_args(file: &str, renames: &str, no_restart: bool) -> BusTrustArgs {
+fn trust_args(file: &str, renames: &str, no_reload: bool) -> BusTrustArgs {
     BusTrustArgs {
-        no_restart,
+        no_reload,
         renames: renames.into(),
         args: vec![file.into()],
     }
 }
 
-fn untrust_args(host: &str, no_restart: bool) -> BusUntrustArgs {
+fn untrust_args(host: &str, no_reload: bool) -> BusUntrustArgs {
     BusUntrustArgs {
-        no_restart,
+        no_reload,
         args: vec![host.into()],
     }
 }
@@ -337,26 +361,144 @@ fn bus_trust_renames() {
         r#"Trusted "new-mac" as old-mac renamed"#,
         "the spawned_by of 1 agent",
         "its ssh destination (me@mac.lan)",
-        "Restarted the bus (--listen 0.0.0.0:7422 --remote-ops fleet,status)",
+        "Reloaded bus trust live (trusted: new-mac; 0 links closed).",
     ] {
         assert!(out.contains(want), "output lacks {want:?}:\n{out}");
     }
-    let restarts = b.restarts();
     assert!(
-        restarts.len() == 1 && restarts[0].listen == "0.0.0.0:7422",
-        "restarts = {restarts:?}"
+        b.restarts().is_empty(),
+        "trust --renames must reload live, not restart: {:?}",
+        b.restarts()
     );
+    assert_eq!(b.reloads(), 1, "trust --renames should reload once");
     let a = b.env.store().get_agent("helper").unwrap().unwrap();
     assert_eq!(a.spawned_by, "lead@new-mac");
     assert_eq!(ssh_dest_for(b.ctx(), "new-mac"), "me@mac.lan");
     assert_eq!(canonical_host(b.ctx(), "OLD-MAC"), "new-mac");
 
-    // --no-restart leaves it to agent bus restart; it only goes with --renames.
-    let e = err_text(run_bus_trust(b.ctx(), &trust_args(&file, "", true)));
+    // --no-reload works on plain trust too (re-trusting the same host).
+    run_bus_trust(b.ctx(), &trust_args(&file, "", true)).unwrap();
+    let out = b.out();
     assert!(
-        e.contains("goes with --renames"),
-        "--no-restart without --renames: {e}"
+        out.contains("Skipped reload (--no-reload); agent bus restart applies the change."),
+        "plain trust --no-reload output:\n{out}"
     );
+    assert_eq!(b.reloads(), 1, "--no-reload must not reload");
+    assert!(b.restarts().is_empty(), "--no-reload must not restart");
+}
+
+#[test]
+fn bus_trust_live_reload_stopped_and_error_paths() {
+    let mut b = BusEnv::new(TestEnv::new());
+    let dir = b.ctx().cfg().bus_dir();
+    let (hub_dir, hub) = peer_identity("hub");
+    let hub_file = write_bundle_file(&hub_dir, &hub.public_bundle("tls://hub.lan:7422"));
+
+    // 1. Bus not running => clean stopped-bus message, no reload or restart.
+    run_bus_trust(b.ctx(), &trust_args(&hub_file, "", false)).unwrap();
+    let out = b.out();
+    for want in [
+        r#"Trusted "hub""#,
+        "This host will link to it at tls://hub.lan:7422",
+        "The bus isn't running; agent bus start applies the change.",
+    ] {
+        assert!(
+            out.contains(want),
+            "stopped-bus output lacks {want:?}:\n{out}"
+        );
+    }
+    assert_eq!(b.reloads(), 0);
+    assert!(b.restarts().is_empty());
+
+    // 2. Bus running => plain trust reloads live (no restart) and summarizes
+    //    trusted peers, closed links, and connect endpoints.
+    let Some(()) = b.running_bus(BusInfo {
+        host: "local".into(),
+        client_url: "unixsock-stream/bus.sock".into(),
+        remote_ops: vec!["fleet".into()],
+        ..Default::default()
+    }) else {
+        return;
+    };
+    let (peer_dir, peer) = peer_identity("laptop");
+    let peer_file = write_bundle_file(&peer_dir, &peer.public_bundle(""));
+    let called = Rc::new(RefCell::new(0usize));
+    let c = Rc::clone(&called);
+    set_test_reload_trust(Some(Box::new(move || {
+        *c.borrow_mut() += 1;
+        Ok(agent_bus::ReloadTrustResponse {
+            trusted: vec!["hub".into(), "laptop".into()],
+            tls_closed: 1,
+            dp_closed: 2,
+            connect: vec!["tls/hub.lan:7422".into()],
+        })
+    })));
+    run_bus_trust(b.ctx(), &trust_args(&peer_file, "", false)).unwrap();
+    let out = b.out();
+    assert!(
+        out.contains(
+            "Reloaded bus trust live (trusted: hub, laptop; 1 TLS link and 2 DP links closed; connect: tls/hub.lan:7422)."
+        ),
+        "live reload summary:\n{out}"
+    );
+    assert_eq!(*called.borrow(), 1);
+    assert!(
+        b.restarts().is_empty(),
+        "plain trust must not restart the bus"
+    );
+
+    // 3. A refused reload names the saved change and the refusal, and doesn't
+    //    suggest `agent bus restart` (a start would refuse the same peers), with
+    //    no silent restart fallback.
+    let (peer2_dir, peer2) = peer_identity("phone");
+    let peer2_file = write_bundle_file(&peer2_dir, &peer2.public_bundle(""));
+    set_test_reload_trust(Some(Box::new(|| {
+        Err(agent_bus::ReloadTrustError::Refused(
+            "duplicate peer CN".into(),
+        ))
+    })));
+    let err = err_text(run_bus_trust(b.ctx(), &trust_args(&peer2_file, "", false)));
+    assert_eq!(
+        err,
+        "the change is saved, but the running bus refused to reload it: bus: reload_trust: duplicate peer CN",
+    );
+    assert!(
+        b.restarts().is_empty(),
+        "reload failure must not silently fall back to restarting the bus"
+    );
+    assert!(
+        agent_bus::load_peers(&dir)
+            .unwrap()
+            .iter()
+            .any(|p| p.host == "phone"),
+        "saved peer bundle should remain on disk when reload fails"
+    );
+
+    // 4. A timed-out reload may have been applied: say so, point at
+    //    `agent bus status`, and don't suggest a restart.
+    set_test_reload_trust(Some(Box::new(|| Err(agent_bus::ReloadTrustError::Timeout))));
+    let err = err_text(run_bus_untrust(b.ctx(), &untrust_args("phone", false)));
+    assert_eq!(
+        err,
+        "the change is saved: bus: reload_trust timed out (agent-busd may still have applied it: agent bus status shows the trusted peers)",
+    );
+    assert!(b.restarts().is_empty());
+
+    // 5. Only an older agent-busd (`Unanswered`) gets the `agent bus restart`
+    //    hint, once.
+    let (peer3_dir, peer3) = peer_identity("tablet");
+    let peer3_file = write_bundle_file(&peer3_dir, &peer3.public_bundle(""));
+    set_test_reload_trust(Some(Box::new(|| {
+        Err(agent_bus::ReloadTrustError::Unanswered)
+    })));
+    let err = err_text(run_bus_trust(b.ctx(), &trust_args(&peer3_file, "", false)));
+    assert!(
+        err.contains("the change is saved")
+            && err.contains("older build")
+            && err.matches("agent bus restart").count() == 1,
+        "older-build error: {err}"
+    );
+    assert!(b.restarts().is_empty());
 }
 
 #[test]
@@ -376,7 +518,7 @@ fn bus_untrust() {
         "untrusting a host that isn't trusted: {e}"
     );
 
-    // With the bus running as a leaf: restarted, unless --no-restart.
+    // With the bus running as a leaf: reloaded live, unless --no-reload.
     let Some(()) = b.running_bus(BusInfo {
         host: "local".into(),
         client_url: "unixsock-stream/bus.sock".into(),
@@ -391,12 +533,13 @@ fn bus_untrust() {
         r#"Untrusted "hub""#,
         "Removed its ssh destination (me@hub.lan)",
         "hub was the hub this host links to",
-        "Restart the bus to apply: agent bus restart",
+        "Skipped reload (--no-reload); agent bus restart applies the change.",
         "on hub, agent bus untrust local",
     ] {
         assert!(out.contains(want), "output lacks {want:?}:\n{out}");
     }
-    assert!(b.restarts().is_empty(), "--no-restart restarted");
+    assert_eq!(b.reloads(), 0, "--no-reload reloaded");
+    assert!(b.restarts().is_empty(), "--no-reload restarted");
     assert!(
         agent_bus::load_peers(&dir).unwrap().is_empty(),
         "peers left"
@@ -409,10 +552,16 @@ fn bus_untrust() {
     let (_leaf_dir, leaf) = peer_identity("leaf");
     agent_bus::trust_peer(&dir, leaf.public_bundle("")).unwrap();
     run_bus_untrust(b.ctx(), &untrust_args("leaf", false)).unwrap();
-    let restarts = b.restarts();
+    let out = b.out();
     assert!(
-        restarts.len() == 1 && restarts[0].remote_ops == ["fleet"],
-        "restarts = {restarts:?}"
+        out.contains("Reloaded bus trust live (trusted: none; 0 links closed)."),
+        "untrust live reload output:\n{out}"
+    );
+    assert_eq!(b.reloads(), 1, "untrust should reload once");
+    assert!(
+        b.restarts().is_empty(),
+        "untrust must reload live, not restart: {:?}",
+        b.restarts()
     );
 }
 
@@ -1568,11 +1717,11 @@ fn invalid_ops_name_source_and_cleaned_fix_and_config_check_catches_them() {
         reissue_err.contains("the running bus serves unknown op(s)"),
         "bus_reissue must validate ops before stopping bus: {reissue_err}"
     );
-    let trust_apply_err = err_text(apply_trust_change(b.ctx(), false));
-    assert!(
-        trust_apply_err.contains("the running bus serves unknown op(s)"),
-        "apply_trust_change must validate ops before stopping bus: {trust_apply_err}"
-    );
+    // Live peer-trust reload never restarts the bus, so it succeeds without
+    // touching remote_ops.
+    apply_trust_change(b.ctx(), false).expect("live trust reload should not depend on remote_ops");
+    assert_eq!(b.reloads(), 1);
+    assert!(b.restarts().is_empty());
 
     // 4. left_out_ops filters unknown ops out and recommends rolling `--remote-ops default`.
     let msg = left_out_ops(&["list".into(), "status".into(), "template".into()])

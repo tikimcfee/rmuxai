@@ -13,6 +13,11 @@
 //! - Bounded connect timeout with per-peer `udp_failed` cache + `DpStats`,
 //!   cleared strictly by `on_probe_event()` / `on_peer_link_up(host)` (never a timer).
 //! - Leaf-only `rebind_on_network_change()` (`M7`: strict no-op when `is_hub = true`).
+//! - Live peer-trust reload ([`DpEndpoint::reload_peers`]): swaps the trust
+//!   table in place and closes every connection whose peer is no longer
+//!   trusted under the name it was admitted as. Admission re-verifies against
+//!   the live table inside `peers.lock()`, so a handshake that raced a reload
+//!   is refused rather than installed.
 
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
@@ -21,7 +26,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use quinn::VarInt;
@@ -43,7 +48,7 @@ use crate::dp::close::{
     BridgeExitReason, BridgeOutcome, BridgeRole, ERR_BRIDGE_ERROR, ERR_CLIENT_CLOSED,
     ERR_CONN_IDLE, ERR_PREAMBLE_REJECTED, ERR_SHUTDOWN, bridge_stream,
 };
-use crate::dp::config::{DpConfig, priority_for_capability, priority_for_service};
+use crate::dp::config::{DpConfig, peer_dp_addr, priority_for_capability, priority_for_service};
 use crate::dp::ipc::{hand_over_split_pair, send_with_fds_async};
 use crate::dp::preamble::{
     DataChannelMode, DpChannelOpenReply, DpChannelOpenReq, DpInboundOpenReq, MAX_PREAMBLE_LINE,
@@ -52,7 +57,7 @@ use crate::dp::preamble::{
     write_open_req,
 };
 use crate::dp::tls::{PeerTrustTable, sni_for_host, verified_peer_host};
-use crate::identity::Identity;
+use crate::identity::{Identity, PeerBundle};
 use crate::stream::{StreamDialError, StreamErrorCode};
 
 /// Observed kernel `(SO_RCVBUF, SO_SNDBUF)` byte sizes on a bound UDP socket.
@@ -194,6 +199,19 @@ pub enum DpOpenError {
     BadRequest(String),
 }
 
+/// What [`DpEndpoint::reload_peers`] applied.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DpReload {
+    /// Canonical host names trusted after the reload (sorted).
+    pub trusted: Vec<String>,
+    /// Live connections force-closed because their peer is no longer trusted
+    /// under the name it was admitted as.
+    pub closed: usize,
+}
+
+/// Close reason sent to a peer whose trust was revoked or renamed.
+const TRUST_REVOKED: &[u8] = b"trust_revoked";
+
 struct PeerConnCounters {
     pending_opens: usize,
     active_streams: usize,
@@ -238,10 +256,17 @@ impl PeerConn {
             awaiting_first_notify: Notify::new(),
             endpoint,
         });
+        peer.endpoint.register_conn(&peer);
         if awaiting_first_stream {
             spawn_awaiting_first_stream_watchdog(Arc::clone(&peer), initial_gen);
         }
         peer
+    }
+
+    /// Reports whether this connection's peer certificate still maps to the
+    /// exact host it was admitted as in the endpoint's live trust table.
+    fn still_trusted(&self) -> bool {
+        verified_peer_host(&self.conn, &self.endpoint.trust).as_deref() == Some(self.host.as_str())
     }
 
     fn try_begin_open(self: &Arc<Self>) -> Option<PendingOpenGuard> {
@@ -547,7 +572,11 @@ impl OutboundDialGuard {
         }
     }
 
-    fn finish_ok(mut self, peer: Arc<PeerConn>) {
+    /// Installs a freshly dialed `peer`, re-verifying it against the live trust
+    /// table inside `peers.lock()` so a reload that revoked or renamed the host
+    /// while the handshake was in flight refuses it instead (the reload either
+    /// saw it installed and closed it, or this check sees the new table).
+    fn finish_ok(mut self, peer: Arc<PeerConn>) -> Result<(), String> {
         let new_id = peer.conn.stable_id();
         let old = {
             let mut peers = self.inner.peers.lock().unwrap_or_else(|e| e.into_inner());
@@ -558,6 +587,19 @@ impl OutboundDialGuard {
                 .unwrap_or_else(|e| e.into_inner());
             if dials.get(&self.host_key).is_some_and(|e| e.id == self.id) {
                 dials.remove(&self.host_key);
+            }
+            if !peer.still_trusted() {
+                drop(dials);
+                drop(peers);
+                peer.force_close(ERR_SHUTDOWN, TRUST_REVOKED);
+                let msg = format!(
+                    "data plane peer {} is no longer trusted (trust reloaded during the dial)",
+                    peer.host
+                );
+                if let Some(tx) = self.tx.take() {
+                    let _ = tx.send(Some(Err(msg.clone())));
+                }
+                return Err(msg);
             }
             peers.insert(peer.host_key.clone(), Arc::clone(&peer))
         };
@@ -571,6 +613,7 @@ impl OutboundDialGuard {
         if let Some(tx) = self.tx.take() {
             let _ = tx.send(Some(Ok(peer)));
         }
+        Ok(())
     }
 }
 
@@ -598,6 +641,10 @@ struct DpEndpointInner {
     listen_addr: Option<SocketAddr>,
     udp_socket_buffers: Mutex<UdpSocketBuffers>,
     peers: Mutex<HashMap<String, Arc<PeerConn>>>,
+    /// Every `PeerConn` ever built and still alive, including superseded ones
+    /// no longer in `peers` that may still carry streams, so a trust reload
+    /// can close them all. Lock order: `peers -> conns`.
+    conns: Mutex<Vec<Weak<PeerConn>>>,
     outbound_dials: Mutex<HashMap<String, OutboundDialEntry>>,
     next_dial_id: AtomicU64,
     peer_addrs: RwLock<HashMap<String, String>>,
@@ -781,6 +828,12 @@ impl DpEndpointInner {
         })
     }
 
+    fn register_conn(&self, peer: &Arc<PeerConn>) {
+        let mut conns = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+        conns.retain(|w| w.strong_count() > 0);
+        conns.push(Arc::downgrade(peer));
+    }
+
     fn evict_peer_conn(&self, host_key: &str, stable_id: usize) {
         let mut peers = self.peers.lock().unwrap_or_else(|e| e.into_inner());
         if peers
@@ -873,6 +926,7 @@ impl DpEndpoint {
             listen_addr: listening.then_some(bound_addr),
             udp_socket_buffers: Mutex::new(udp_bufs),
             peers: Mutex::new(HashMap::new()),
+            conns: Mutex::new(Vec::new()),
             outbound_dials: Mutex::new(HashMap::new()),
             next_dial_id: AtomicU64::new(1),
             peer_addrs: RwLock::new(HashMap::new()),
@@ -915,6 +969,153 @@ impl DpEndpoint {
     /// Returns this endpoint's configuration.
     pub fn config(&self) -> &DpConfig {
         &self.inner.config
+    }
+
+    /// Reports whether this endpoint runs as the fleet hub (trusts every peer
+    /// bundle) rather than a leaf (trusts only bundles carrying a `url`).
+    pub fn is_hub(&self) -> bool {
+        self.inner.config.is_hub
+    }
+
+    /// The bundles this endpoint trusts out of `peers`: a hub trusts every
+    /// bundle, a leaf only its hub bundle(s) carrying a `url` (matching
+    /// `zconfig` and `agent-busd`'s startup).
+    fn trusted_bundles(&self, peers: &[PeerBundle]) -> Vec<PeerBundle> {
+        peers
+            .iter()
+            .filter(|p| self.is_hub() || !p.url.is_empty())
+            .cloned()
+            .collect()
+    }
+
+    /// Validates `peers` exactly as [`Self::reload_peers`] would, without
+    /// changing anything, so a caller can check every subsystem before
+    /// applying any.
+    pub fn check_peers(&self, peers: &[PeerBundle]) -> anyhow::Result<()> {
+        PeerTrustTable::from_peers(&self.trusted_bundles(peers)).map(|_| ())
+    }
+
+    /// Applies a new trusted peer set live, without rebinding the endpoint.
+    ///
+    /// Validates first ([`Self::check_peers`]; on error nothing changes), then
+    /// swaps the trust table in place (the mTLS verifiers share it), rebuilds
+    /// the dial addresses from bundle URLs on `default_port`, force-closes
+    /// (`ERR_SHUTDOWN`, `trust_revoked`) every live connection whose peer
+    /// certificate no longer maps to the exact host it was admitted as
+    /// (untrusted, renamed even with the same key, or re-keyed), including
+    /// superseded ones still carrying streams, drops inbound waiters for hosts
+    /// no longer trusted, and drops UDP-failed marks for hosts no longer
+    /// trusted or whose pin or dial address changed.
+    ///
+    /// Callers serialize calls: the trust swap and the dial-address swap are
+    /// two steps, and two reloads interleaving them could leave one's table
+    /// with the other's addresses (`agent-busd` runs one reload at a time).
+    pub fn reload_peers(
+        &self,
+        peers: &[PeerBundle],
+        default_port: u16,
+    ) -> anyhow::Result<DpReload> {
+        self.check_peers(peers)?;
+        let trusted = self.trusted_bundles(peers);
+        let addrs: HashMap<String, String> = peers
+            .iter()
+            .filter(|p| !p.url.is_empty())
+            .filter_map(|p| {
+                let addr = peer_dp_addr(&p.url, default_port).ok()?;
+                Some((p.host.to_ascii_lowercase(), addr))
+            })
+            .collect();
+
+        let inner = &self.inner;
+        // Each host's pin and dial address before the swap: a UDP-failed mark
+        // is kept only for a host trusted under the same pin at the same
+        // address, since a mark made against a stale key or url says nothing
+        // about the fixed one.
+        let before: HashMap<String, (Option<String>, Option<String>)> = {
+            let old_addrs = inner.peer_addrs.read().unwrap_or_else(|e| e.into_inner());
+            inner
+                .trust
+                .hosts()
+                .into_iter()
+                .map(|h| {
+                    let key = h.to_ascii_lowercase();
+                    let pin = inner.trust.spki_for_host(&key);
+                    let addr = old_addrs.get(&key).cloned();
+                    (key, (pin, addr))
+                })
+                .collect()
+        };
+        inner.trust.replace_peers(&trusted)?;
+        *inner.peer_addrs.write().unwrap_or_else(|e| e.into_inner()) = addrs;
+
+        // Scan under `peers.lock()` AFTER the swap: any admission that checked
+        // the old table finished inside this lock earlier, so it is in `peers`
+        // and `conns` here; any later one re-verifies against the new table.
+        // `live` holds a strong ref to every conn (each one in `peers` is also
+        // registered in `conns`), so none is dropped while a lock is held.
+        let live: Vec<Arc<PeerConn>> = {
+            let mut map = inner.peers.lock().unwrap_or_else(|e| e.into_inner());
+            let live: Vec<Arc<PeerConn>> = inner
+                .conns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .filter_map(Weak::upgrade)
+                .collect();
+            map.retain(|_, p| p.still_trusted());
+            inner
+                .inbound_waiters
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|host_key, _| inner.trust.contains_host(host_key));
+            live
+        };
+        let revoked: Vec<Arc<PeerConn>> = live
+            .into_iter()
+            .filter(|p| p.conn.close_reason().is_none() && !p.still_trusted())
+            .collect();
+        {
+            let addrs = inner.peer_addrs.read().unwrap_or_else(|e| e.into_inner());
+            inner
+                .udp_failed
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain(|host_key, _| {
+                    let now = (
+                        inner.trust.spki_for_host(host_key),
+                        addrs.get(host_key).cloned(),
+                    );
+                    now.0.is_some() && before.get(host_key) == Some(&now)
+                });
+        }
+
+        for peer in &revoked {
+            tracing::info!(
+                peer = %peer.host,
+                "closing data plane connection: peer trust revoked or renamed"
+            );
+            peer.force_close(ERR_SHUTDOWN, TRUST_REVOKED);
+        }
+        inner.conn_change_notify.notify_waiters();
+        Ok(DpReload {
+            trusted: inner.trust.hosts(),
+            closed: revoked.len(),
+        })
+    }
+
+    /// Runs the open path's connection acquisition for `host` (already resolved
+    /// to its canonical name) and drops what it got, so a test can drive the
+    /// step after the caller's trust check on its own.
+    #[cfg(test)]
+    pub(crate) async fn acquire_for_test(
+        &self,
+        canon_host: &str,
+        peer_addr: Option<&str>,
+    ) -> Result<(), String> {
+        let host_key = canon_host.to_ascii_lowercase();
+        self.acquire_or_connect(canon_host, &host_key, peer_addr)
+            .await
+            .map(|_| ())
     }
 
     /// Returns the `(SO_RCVBUF, SO_SNDBUF)` sizes read back from this endpoint's
@@ -1209,8 +1410,9 @@ impl DpEndpoint {
                             self.inner.clear_udp_failure(&canon);
                             let peer =
                                 PeerConn::new(canon, conn, false, 0, true, Arc::clone(&self.inner));
-                            dial_guard.finish_ok(peer);
-                            return Ok(());
+                            return dial_guard
+                                .finish_ok(peer)
+                                .map_err(|msg| anyhow::anyhow!(msg));
                         }
                         Err(e) => {
                             let msg = e.to_string();
@@ -1796,7 +1998,7 @@ impl DpEndpoint {
                                     peer: Arc::clone(&peer),
                                     active: true,
                                 };
-                                dial_guard.finish_ok(Arc::clone(&peer));
+                                dial_guard.finish_ok(Arc::clone(&peer))?;
                                 return Ok((peer, guard));
                             }
                             Err(e) => {
@@ -1828,6 +2030,10 @@ impl DpEndpoint {
         // `spawn_accept_loop`'s exact `peers -> inbound_waiters` lock order) so
         // an inbound accept can NEVER slip between the `peers` check and waiter
         // registration (zero lost-wakeup race!).
+        // Re-check trust under the same lock: `reload_peers` drains the waiters of
+        // revoked hosts under `peers.lock()` after swapping the table, so a host
+        // revoked since the caller's `canonical_host` check is refused here
+        // instead of parking a waiter (and nudging) nobody will release.
         let (tx, rx) = oneshot::channel();
         {
             let peers = self.inner.peers.lock().unwrap_or_else(|e| e.into_inner());
@@ -1835,6 +2041,11 @@ impl DpEndpoint {
                 && let Some(guard) = existing.try_begin_open()
             {
                 return Ok((existing, guard));
+            }
+            if !self.inner.trust.contains_host(host_key) {
+                return Err(format!(
+                    "{canon_host} is no longer a trusted data plane peer"
+                ));
             }
             let mut waiters = self
                 .inner
@@ -2204,8 +2415,23 @@ fn spawn_accept_loop(inner: Arc<DpEndpointInner>, mut shutdown_rx: watch::Receiv
                 // Install `peer` into `peers` AND drain `inbound_waiters` under the
                 // exact same `peers -> inbound_waiters` lock order as `acquire_or_connect`
                 // so no waiter can ever register between drain and install (`I6`).
+                // Re-verify against the live trust table under the same lock a
+                // trust reload scans `peers` under: a reload that revoked or
+                // renamed this host after the handshake either finds the conn
+                // installed and closes it, or this check sees the new table.
                 let (old_peer, peer, live_waiters) = {
                     let mut peers = inner_conn.peers.lock().unwrap_or_else(|e| e.into_inner());
+                    if verified_peer_host(&conn, &inner_conn.trust).as_deref()
+                        != Some(verified_host.as_str())
+                    {
+                        drop(peers);
+                        tracing::info!(
+                            peer = %verified_host,
+                            "closing inbound DP connection: trust reloaded during the handshake"
+                        );
+                        conn.close(VarInt::from_u32(ERR_SHUTDOWN), TRUST_REVOKED);
+                        return;
+                    }
                     let waiters: Vec<InboundWaiter> = {
                         let mut map = inner_conn
                             .inbound_waiters

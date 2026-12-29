@@ -80,9 +80,9 @@ pub use data_frame::{
 };
 pub use data_sock::{DATA_SOCKET_FILE, DataSockServer, data_socket_path};
 pub use endpoint::{
-    ActiveStreamGuard, DpDialOutcome, DpDialParams, DpEndpoint, DpOpenError, DpStats, NudgeSender,
-    OpenedDpBiStream, ResolvedTarget, TargetCloseHook, TargetResolver, nudge_sender_fn,
-    target_resolver_fn,
+    ActiveStreamGuard, DpDialOutcome, DpDialParams, DpEndpoint, DpOpenError, DpReload, DpStats,
+    NudgeSender, OpenedDpBiStream, ResolvedTarget, TargetCloseHook, TargetResolver,
+    nudge_sender_fn, target_resolver_fn,
 };
 pub use ipc::{
     DP_SOCKET_FILE, DpAuditHandlerFn, DpIpcAuditEvent, DpIpcClient, DpIpcNudgeReq, DpIpcNudgeResp,

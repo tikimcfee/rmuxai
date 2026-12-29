@@ -405,8 +405,8 @@ fn der_tlv(tag: u8, payload: &[u8]) -> Vec<u8> {
 }
 
 /// Builds a `rustls::ClientConfig` for `rmux-dp/1` using an explicit `ring`
-/// provider (never the process-global default), TLS 1.3 only, 0-RTT disabled,
-/// mutual TLS client auth, and strict per-host SPKI verification.
+/// provider (never the process-global default), TLS 1.3 only, 0-RTT and session
+/// resumption disabled, mutual TLS client auth, and strict per-host SPKI verification.
 pub fn build_client_tls_config(
     id: &Identity,
     trust: PeerTrustTable,
@@ -425,12 +425,15 @@ pub fn build_client_tls_config(
 
     cfg.alpn_protocols = vec![DP_ALPN.to_vec()];
     cfg.enable_early_data = false;
+    // A resumed handshake skips the server-certificate check, so a hub whose
+    // key was revoked could get back in on a cached ticket: always verify.
+    cfg.resumption = rustls::client::Resumption::disabled();
     Ok(cfg)
 }
 
 /// Builds a `rustls::ServerConfig` for `rmux-dp/1` using an explicit `ring`
 /// provider (never the process-global default), TLS 1.3 only, `max_early_data_size = 0`,
-/// and mandatory SPKI-pinned client auth.
+/// no session cache or tickets, and mandatory SPKI-pinned client auth.
 pub fn build_server_tls_config(
     id: &Identity,
     trust: PeerTrustTable,
@@ -448,6 +451,11 @@ pub fn build_server_tls_config(
 
     cfg.alpn_protocols = vec![DP_ALPN.to_vec()];
     cfg.max_early_data_size = 0;
+    // No session resumption: a resumed handshake restores the client's
+    // certificate from the session and never calls the verifier, so a peer
+    // revoked by a live trust reload could reconnect on its ticket.
+    cfg.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    cfg.send_tls13_tickets = 0;
     Ok(cfg)
 }
 

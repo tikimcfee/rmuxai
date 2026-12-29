@@ -2273,17 +2273,39 @@ which rustls doesn't support. Under traffic both ways the link broke and reopene
 was in flight. `zpolicy.rs`'s `test_events_cross_a_busy_link_without_loss` fails without the
 fix.
 
-**Trust changes** (`crates/agent/src/cli/bus_identity.rs`). The router reads trust at start,
-so a trust change applies on a restart.
+**Trust changes** (`crates/agent/src/cli/bus_identity.rs`). `agent-busd` reloads peer
+trust live over `rmux/<host>/local/reload_trust` (`LOCAL_RELOAD_TRUST`), updating TLS
+trust anchors, Zenoh access-control rules, leaf connect endpoints, and Data Plane peer
+trust from `<bus_dir>/peers/*.json` without restarting the router or dropping unaffected
+links (`zconfig::router_plan` drives both startup and reload so they cannot diverge).
+`agent bus serve` also reads `BusInfo.trusted` live from `load_peers`.
+- `agent-busd` (`crates/agent-busd/src/reload.rs`) runs one reload at a time and checks
+  everything that can fail (the peers, the router plan, the prepared TLS trust anchors, the
+  Data Plane's trust) before changing anything. It then applies, in order: access control
+  (before the anchors, because Zenoh judges a declaration once on arrival, so a newly trusted
+  peer must never link under the old rules), TLS trust anchors
+  (`zenoh_link_tls::install_trust_anchors`, vendor/README.md patch 4: no session resumption,
+  and every link is checked against the anchors in force as it registers), a leaf's hub
+  endpoint (`Session::update_connect_endpoints`), aborting every TLS link whose peer
+  certificate no longer verifies, whose key was trusted under another name (a rename, so it
+  relinks under the new name's rules), or that was dialed to a removed hub endpoint, and
+  `DpEndpoint::reload_peers`. A refused reload replies with the error and leaves everything
+  as it was.
+- `trust`, `untrust`, and `trust --renames` save the peer change and call
+  `Conn::reload_trust` on a running bus (`--no-reload` skips it). If the bus is stopped,
+  they print that `agent bus start` will apply it. Otherwise `Conn::reload_trust`'s typed
+  `ReloadTrustError` decides the message, and the bus is never silently restarted: busd
+  refused (nothing changed), timed out (it may still have applied it: `agent bus status`
+  shows the trusted peers), failed on the way, or an older `agent-busd` that doesn't answer
+  `reload_trust`, the one case where `agent bus restart` applies the change.
 - `agent bus restart` stops the bus and starts it with the settings it reports on its status
-  key (`listen`, `remote_ops`, `task_store`, `non_agent_namespaces`). Any flag given replaces
-  that setting.
+  key (`listen`, `remote_ops`, `task_store`, `non_agent_namespaces`), still used for
+  own-host `rename`/`reissue`, `--remote-ops`/`--listen` changes, and binary upgrades. Any
+  flag given replaces that setting.
 - `start` and `restart` save what they ran with in `bus/settings.json` (`BusSettings`).
   `start` uses the saved settings for any flag it isn't given, or the defaults if nothing was
   saved.
 - Both check the op names first, so a typo can't stop a bus that then fails to start.
-- `untrust` and `trust --renames` restart a running bus themselves (`--no-restart` leaves
-  it). A plain `trust` says to restart.
 
 The trust commands:
 - **`untrust <host>`** (`untrust_peer`) removes the peer's bundle and its `ssh.json` entry.

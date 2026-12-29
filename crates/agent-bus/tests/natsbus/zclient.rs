@@ -401,3 +401,81 @@ fn test_rpc_across_a_link_and_a_refused_op_is_unanswered_at_once() {
         "the refused op ran"
     );
 }
+
+#[test]
+fn test_reload_trust_unanswered_error_and_ok_replies() {
+    let bus = LocalBus::start("hub");
+    let client = bus.connect();
+
+    // 1. Unanswered => the older-build error (the CLI adds `agent bus restart`).
+    let err = client.reload_trust(Duration::from_secs(2)).unwrap_err();
+    assert!(
+        matches!(err, agent_bus::ReloadTrustError::Unanswered),
+        "{err:?}"
+    );
+    assert_eq!(
+        err.to_string(),
+        "this host's agent-busd doesn't answer reload_trust (older build)"
+    );
+
+    // 1b. No reply in time => a timeout that says busd may still have applied it.
+    let held = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hold = std::sync::Arc::clone(&held);
+    let slow_q = bus
+        ._router
+        .declare_queryable(subject_local("hub", agent_bus::LOCAL_RELOAD_TRUST))
+        .callback(move |q| hold.lock().unwrap().push(q))
+        .wait()
+        .unwrap();
+    client.flush().unwrap();
+    let err = client.reload_trust(Duration::from_millis(300)).unwrap_err();
+    assert!(
+        matches!(err, agent_bus::ReloadTrustError::Timeout),
+        "{err:?}"
+    );
+    assert_eq!(
+        err.to_string(),
+        "bus: reload_trust timed out (agent-busd may still have applied it: agent bus status shows the trusted peers)"
+    );
+    drop(slow_q);
+    held.lock().unwrap().clear();
+
+    // 2. Error reply => `bus: reload_trust: <msg>`.
+    let err_q = bus
+        ._router
+        .declare_queryable(subject_local("hub", agent_bus::LOCAL_RELOAD_TRUST))
+        .callback(|q| {
+            let _ = q.reply_err("invalid peer bundle").wait();
+        })
+        .wait()
+        .unwrap();
+    client.flush().unwrap();
+    let err = client.reload_trust(Duration::from_secs(2)).unwrap_err();
+    assert!(
+        matches!(err, agent_bus::ReloadTrustError::Refused(_)),
+        "{err:?}"
+    );
+    assert_eq!(err.to_string(), "bus: reload_trust: invalid peer bundle");
+    drop(err_q);
+
+    // 3. Valid JSON reply => decoded ReloadTrustResponse.
+    let want = agent_bus::ReloadTrustResponse {
+        trusted: vec!["laptop".into(), "phone".into()],
+        tls_closed: 1,
+        dp_closed: 2,
+        connect: vec!["tls/hub.lan:7422".into()],
+    };
+    let payload = serde_json::to_vec(&want).unwrap();
+    let _ok_q = bus
+        ._router
+        .declare_queryable(subject_local("hub", agent_bus::LOCAL_RELOAD_TRUST))
+        .callback(move |q| {
+            let _ = q.reply(q.key_expr().clone(), payload.clone()).wait();
+        })
+        .wait()
+        .unwrap();
+    client.flush().unwrap();
+    let got = client.reload_trust(Duration::from_secs(2)).unwrap();
+    assert_eq!(got, want);
+    client.close();
+}

@@ -423,7 +423,7 @@ fn test_audited_write_paths_bump_host_ver_and_invalidate_manage_cache() {
             &bundle_str,
             "--renames",
             "peer-old",
-            "--no-restart",
+            "--no-reload",
         ],
     );
     flush_and_expect_ver(

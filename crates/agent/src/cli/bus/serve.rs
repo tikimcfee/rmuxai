@@ -547,8 +547,8 @@ pub fn serve_bus_with_log(
         start_config_watcher(ctx, &scfg, &nc, &invalidate_manage)?;
     let info_builder = BusInfoBuilder {
         d: Arc::clone(&d),
+        bus_dir: scfg.bus_dir.clone(),
         host: host.clone(),
-        trusted: trusted.clone(),
         remote_ops: resolved_remote_ops,
         remote_ops_mode,
         listen: args.listen.clone(),

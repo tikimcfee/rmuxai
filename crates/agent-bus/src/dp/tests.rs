@@ -33,8 +33,8 @@ use crate::dp::data_frame::{
     DataFrame, DataFrameOutbox, ResetDirection, read_data_frame, write_data_frame,
 };
 use crate::dp::endpoint::{
-    DpDialOutcome, DpDialParams, DpEndpoint, DpOpenError, ResolvedTarget, nudge_sender_fn,
-    target_resolver_fn,
+    DpDialOutcome, DpDialParams, DpEndpoint, DpOpenError, DpReload, ResolvedTarget,
+    nudge_sender_fn, target_resolver_fn,
 };
 use crate::dp::ipc::{
     DpIpcClient, DpIpcResp, DpIpcServer, DpIpcTargetReq, DpIpcTargetResp, dp_socket_path,
@@ -5058,4 +5058,563 @@ async fn p2_1_quic_loopback_rt_channel_preserves_32_datagrams_emits_zero_telemet
     drop(scene_std);
     cli_ep.close(quinn::VarInt::from_u32(0), b"done");
     srv_ep.close(quinn::VarInt::from_u32(0), b"done");
+}
+
+// ---------------------------------------------------------------------------
+// Live peer-trust reload (`DpEndpoint::reload_peers`)
+// ---------------------------------------------------------------------------
+
+/// Hub-side target that first writes the verified caller's name as one line,
+/// then echoes every byte back until EOF.
+fn caller_echo_resolver() -> Arc<dyn crate::dp::endpoint::TargetResolver> {
+    target_resolver_fn(|caller, _svc| async move {
+        use tokio::io::AsyncWriteExt;
+        let (a, b) = UnixStream::pair().unwrap();
+        tokio::spawn(async move {
+            let (mut r, mut w) = b.into_split();
+            if w.write_all(format!("{caller}\n").as_bytes()).await.is_ok() {
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            }
+        });
+        Ok(ResolvedTarget {
+            stream: a,
+            on_close: None,
+        })
+    })
+}
+
+fn bind_echo_hub(hub_id: &Identity, trusted: &[&Identity]) -> DpEndpoint {
+    let hub_ep = DpEndpoint::bind(
+        hub_id,
+        trust_of(trusted),
+        DpConfig::hub("127.0.0.1:0".parse().unwrap()),
+    )
+    .expect("bind hub");
+    hub_ep.set_resolver(Some(caller_echo_resolver()));
+    hub_ep
+}
+
+/// Opens a leaf -> hub echo stream and returns the viewer end plus the caller
+/// name the hub verified for it.
+async fn open_echo(leaf: &DpEndpoint, hub_addr: &str) -> (UnixStream, String) {
+    let (viewer, sock) = UnixStream::pair().unwrap();
+    let outcome = tokio::time::timeout(
+        TEST_TIMEOUT,
+        leaf.dial_and_bridge(
+            DpDialParams::new("hub", "termd/echo")
+                .with_peer_addr(hub_addr)
+                .with_write_ok_reply(false),
+            sock,
+        ),
+    )
+    .await
+    .expect("leaf->hub dial timeout");
+    assert_eq!(outcome, DpDialOutcome::Connected);
+    let caller = tokio::time::timeout(TEST_TIMEOUT, read_line_tokio_unix(&viewer))
+        .await
+        .expect("caller line timeout");
+    (viewer, caller)
+}
+
+async fn assert_echo(viewer: &UnixStream, msg: &str) {
+    write_all_tokio_unix(viewer, format!("{msg}\n").as_bytes()).await;
+    let got = tokio::time::timeout(TEST_TIMEOUT, read_line_tokio_unix(viewer))
+        .await
+        .expect("echo timeout");
+    assert_eq!(got, msg);
+}
+
+/// Asserts a leaf -> hub open is refused at the QUIC layer (the hub no longer
+/// trusts the leaf's certificate). The leaf's UDP-failed mark is cleared first,
+/// as the Zenoh link-up does in production, so the dial is really attempted.
+async fn assert_dial_refused(leaf: &DpEndpoint, hub_addr: &str) {
+    leaf.on_peer_link_up("hub");
+    let (_viewer, sock) = UnixStream::pair().unwrap();
+    let outcome = tokio::time::timeout(
+        TEST_TIMEOUT,
+        leaf.dial_and_bridge(
+            DpDialParams::new("hub", "termd/echo")
+                .with_peer_addr(hub_addr)
+                .with_write_ok_reply(false),
+            sock,
+        ),
+    )
+    .await
+    .expect("refused dial timeout");
+    assert!(
+        matches!(outcome, DpDialOutcome::FallbackZenoh { .. }),
+        "an untrusted leaf must not get a data plane stream, got {outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn reload_peers_live_add_trusts_new_peer_without_rebinding() {
+    let (_dh, hub_id) = make_identity("hub");
+    let (_da, a_id) = make_identity("ws-a");
+    let (_db, b_id) = make_identity("ws-b");
+
+    let hub_ep = bind_echo_hub(&hub_id, &[&a_id]);
+    let hub_sock = hub_ep.local_addr().unwrap();
+
+    // A leaf learns its hub live: it trusts only bundles with a url, and its
+    // dial address comes from the bundle url on the data plane port.
+    let leaf_b =
+        DpEndpoint::bind(&b_id, PeerTrustTable::new(), DpConfig::leaf()).expect("bind leaf b");
+    assert!(leaf_b.peer_addr_for("hub").is_none());
+    let hub_bundle = hub_id.public_bundle("tls://127.0.0.1:7422");
+    let r = leaf_b
+        .reload_peers(&[hub_bundle, a_id.public_bundle("")], hub_sock.port())
+        .expect("leaf reload");
+    assert_eq!(
+        r,
+        DpReload {
+            trusted: vec!["hub".to_string()],
+            closed: 0
+        }
+    );
+    let hub_addr = leaf_b.peer_addr_for("hub").expect("hub dial addr");
+    assert_eq!(hub_addr, format!("127.0.0.1:{}", hub_sock.port()));
+
+    // The hub doesn't trust ws-b yet.
+    assert_dial_refused(&leaf_b, &hub_addr).await;
+
+    // Live add on the hub: the same endpoint (same socket) admits ws-b.
+    let r = hub_ep
+        .reload_peers(
+            &[a_id.public_bundle(""), b_id.public_bundle("")],
+            DEFAULT_DP_PORT,
+        )
+        .expect("hub reload");
+    assert_eq!(r.trusted, vec!["ws-a".to_string(), "ws-b".to_string()]);
+    assert_eq!(r.closed, 0);
+    assert_eq!(hub_ep.local_addr().unwrap(), hub_sock);
+
+    leaf_b.on_peer_link_up("hub");
+    let (viewer, caller) = open_echo(&leaf_b, &hub_addr).await;
+    assert_eq!(caller, "ws-b");
+    assert_echo(&viewer, "hello after live add").await;
+
+    drop(viewer);
+    leaf_b.shutdown().await;
+    hub_ep.shutdown().await;
+}
+
+#[tokio::test]
+async fn reload_peers_untrust_aborts_stream_refuses_reconnect_and_spares_others() {
+    let (_dh, hub_id) = make_identity("hub");
+    let (_da, a_id) = make_identity("ws-a");
+    let (_dc, c_id) = make_identity("ws-c");
+
+    let hub_ep = bind_echo_hub(&hub_id, &[&a_id, &c_id]);
+    let hub_addr = hub_ep.local_addr().unwrap().to_string();
+    let leaf_a = DpEndpoint::bind(&a_id, trust_of(&[&hub_id]), DpConfig::leaf()).unwrap();
+    let leaf_c = DpEndpoint::bind(&c_id, trust_of(&[&hub_id]), DpConfig::leaf()).unwrap();
+
+    let (viewer_a, caller_a) = open_echo(&leaf_a, &hub_addr).await;
+    let (viewer_c, caller_c) = open_echo(&leaf_c, &hub_addr).await;
+    assert_eq!((caller_a.as_str(), caller_c.as_str()), ("ws-a", "ws-c"));
+    assert_echo(&viewer_a, "a-before").await;
+    assert_echo(&viewer_c, "c-before").await;
+    assert_eq!(hub_ep.stats().active_connections, 2);
+
+    // A bad bundle set is refused whole: nothing changes, nothing closes.
+    let mut bad = c_id.public_bundle("");
+    bad.cert_sha = "not-hex".to_string();
+    assert!(
+        hub_ep
+            .reload_peers(&[a_id.public_bundle(""), bad.clone()], DEFAULT_DP_PORT)
+            .is_err()
+    );
+    assert!(hub_ep.check_peers(&[bad]).is_err());
+    let mut dup = c_id.public_bundle("");
+    dup.cert_sha = a_id.cert_sha.clone();
+    assert!(
+        hub_ep.check_peers(&[a_id.public_bundle(""), dup]).is_err(),
+        "two hosts sharing one key must be refused"
+    );
+    assert_eq!(hub_ep.trust_table().hosts(), vec!["ws-a", "ws-c"]);
+    assert_echo(&viewer_a, "a-after-bad-reload").await;
+
+    // Untrust ws-a live.
+    let opened_before = hub_ep.stats().streams_opened_total;
+    let r = hub_ep
+        .reload_peers(&[c_id.public_bundle("")], DEFAULT_DP_PORT)
+        .expect("hub reload");
+    assert_eq!(
+        r,
+        DpReload {
+            trusted: vec!["ws-c".to_string()],
+            closed: 1
+        }
+    );
+
+    // ws-a's in-flight stream is aborted...
+    tokio::time::timeout(TEST_TIMEOUT, read_to_eof_tokio_unix(&viewer_a))
+        .await
+        .expect("revoked peer's stream must end");
+    // ...ws-c's connection and stream carry on untouched.
+    assert_echo(&viewer_c, "c-after-untrust").await;
+    assert_eq!(hub_ep.stats().active_connections, 1);
+    assert_eq!(hub_ep.stats().streams_opened_total, opened_before);
+
+    // And ws-a can't come back.
+    assert_dial_refused(&leaf_a, &hub_addr).await;
+    assert_echo(&viewer_c, "c-after-refused-reconnect").await;
+
+    drop(viewer_a);
+    drop(viewer_c);
+    leaf_a.shutdown().await;
+    leaf_c.shutdown().await;
+    hub_ep.shutdown().await;
+}
+
+/// A revoked client must not get back in by resuming a TLS session: the
+/// server keeps no session cache and issues no tickets, so a reconnect after
+/// the trust change runs a full handshake, whose client-certificate check
+/// refuses it. The QUIC handshake itself must fail, not only the admission
+/// close that follows a completed one.
+#[tokio::test]
+async fn revoked_client_cannot_resume_a_tls_session() {
+    let (_dh, hub_id) = make_identity("hub");
+    let (_da, a_id) = make_identity("ws-a");
+
+    let srv_trust = trust_of(&[&a_id]);
+    let srv_cfg = DpConfig::hub("127.0.0.1:0".parse().unwrap())
+        .build_server_config(&hub_id, srv_trust.clone())
+        .expect("server config");
+    let srv_ep = quinn::Endpoint::server(srv_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let srv_addr = srv_ep.local_addr().unwrap();
+    // One client endpoint, one client config: whatever tickets the first
+    // connection delivered are in its resumption store for the second. The
+    // attacker brings its own client, one that keeps and offers tickets (the
+    // crate's own has resumption off, which would hide a server that still
+    // issues them).
+    let mut cli_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+    let mut keeps_tickets =
+        crate::dp::tls::build_client_tls_config(&a_id, trust_of(&[&hub_id])).unwrap();
+    keeps_tickets.resumption = rustls::client::Resumption::in_memory_sessions(256);
+    cli_ep.set_default_client_config(quinn::ClientConfig::new(Arc::new(
+        quinn::crypto::rustls::QuicClientConfig::try_from(keeps_tickets).unwrap(),
+    )));
+
+    // A real exchange, so post-handshake records (session tickets, if any
+    // were sent) have reached the client before it reconnects.
+    let srv_side = async {
+        let conn = srv_ep
+            .accept()
+            .await
+            .unwrap()
+            .await
+            .expect("server handshake");
+        let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+        let got = recv.read_to_end(64).await.unwrap();
+        send.write_all(&got).await.unwrap();
+        send.finish().unwrap();
+        conn
+    };
+    let cli_side = async {
+        let conn = cli_ep
+            .connect(srv_addr, &sni_for_host(&hub_id.host))
+            .unwrap()
+            .await
+            .expect("client handshake");
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+        send.write_all(b"ping").await.unwrap();
+        send.finish().unwrap();
+        assert_eq!(recv.read_to_end(64).await.unwrap(), b"ping");
+        conn
+    };
+    let (srv_conn, cli_conn) =
+        tokio::time::timeout(TEST_TIMEOUT, async { tokio::join!(srv_side, cli_side) })
+            .await
+            .expect("first exchange timeout");
+    cli_conn.close(0u32.into(), b"done");
+    srv_conn.close(0u32.into(), b"done");
+
+    // Revoke ws-a on the server, then reconnect from the same client endpoint.
+    srv_trust.replace_peers(&[]).unwrap();
+    let srv_again = async {
+        match srv_ep.accept().await {
+            Some(incoming) => incoming.await.map(|_| ()),
+            None => panic!("server endpoint closed"),
+        }
+    };
+    // In TLS 1.3 the client's side of the handshake is done once it sends
+    // its certificate, before the server checks it, so the client may see
+    // the connection come up and then be closed with the server's TLS alert.
+    // What it must never see is an established session that ends any other
+    // way (a resumed session would end with the server's application close).
+    let cli_again = async {
+        let err = match cli_ep
+            .connect(srv_addr, &sni_for_host(&hub_id.host))
+            .unwrap()
+            .await
+        {
+            Err(e) => e,
+            Ok(conn) => conn.closed().await,
+        };
+        match &err {
+            quinn::ConnectionError::ConnectionClosed(c) => {
+                let code = u64::from(c.error_code);
+                (0x100..=0x1ff).contains(&code)
+            }
+            _ => false,
+        }
+        .then_some(())
+        .ok_or(err)
+    };
+    let (srv_res, cli_res) =
+        tokio::time::timeout(TEST_TIMEOUT, async { tokio::join!(srv_again, cli_again) })
+            .await
+            .expect("reconnect timeout");
+    assert!(
+        srv_res.is_err(),
+        "the server must refuse the revoked client's handshake (resumed session?)"
+    );
+    if let Err(e) = cli_res {
+        panic!("the revoked client's handshake must end in a TLS alert, got {e:?}");
+    }
+
+    cli_ep.close(0u32.into(), b"");
+    srv_ep.close(0u32.into(), b"");
+}
+
+#[tokio::test]
+async fn reload_peers_untrust_releases_pending_hub_to_leaf_waiter() {
+    let (_dh, hub_id) = make_identity("hub");
+    let (_da, a_id) = make_identity("ws-a");
+
+    // A connect timeout far past TEST_TIMEOUT: the open below can only return
+    // in time because the reload dropped its inbound waiter.
+    let mut cfg = DpConfig::hub("127.0.0.1:0".parse().unwrap());
+    cfg.connect_timeout = Duration::from_secs(600);
+    let hub_ep = DpEndpoint::bind(&hub_id, trust_of(&[&a_id]), cfg).unwrap();
+
+    // The nudge reaches nobody: the leaf never dials back.
+    let (nudged_tx, mut nudged_rx) = mpsc::unbounded_channel::<String>();
+    hub_ep.set_nudge_sender(Some(nudge_sender_fn(move |leaf| {
+        let tx = nudged_tx.clone();
+        async move {
+            tx.send(leaf).map_err(|e| anyhow::anyhow!("{e}"))?;
+            Ok(())
+        }
+    })));
+
+    let hub_for_open = hub_ep.clone();
+    let open = tokio::spawn(async move {
+        let (_viewer, sock) = UnixStream::pair().unwrap();
+        hub_for_open
+            .dial_and_bridge(
+                DpDialParams::new("ws-a", "termd/leaf-ns").with_write_ok_reply(false),
+                sock,
+            )
+            .await
+    });
+    // The waiter is registered before the nudge goes out.
+    let nudged = tokio::time::timeout(TEST_TIMEOUT, nudged_rx.recv())
+        .await
+        .expect("nudge timeout");
+    assert_eq!(nudged.as_deref(), Some("ws-a"));
+
+    let r = hub_ep.reload_peers(&[], DEFAULT_DP_PORT).expect("reload");
+    assert_eq!(r, DpReload::default());
+
+    let outcome = tokio::time::timeout(TEST_TIMEOUT, open)
+        .await
+        .expect("reload must release the pending waiter")
+        .unwrap();
+    match outcome {
+        DpDialOutcome::FallbackZenoh { reason } => {
+            assert!(reason.contains("cancelled"), "reason: {reason}");
+        }
+        other => panic!("expected a fallback, got {other:?}"),
+    }
+    hub_ep.shutdown().await;
+}
+
+/// A UDP-failed mark made against a peer's old key or address says nothing
+/// about the fixed one: a reload that changes either drops the mark, and one
+/// that changes neither keeps it.
+#[tokio::test]
+async fn reload_peers_drops_udp_failed_marks_of_changed_peers_only() {
+    let (_dh, hub_id) = make_identity("hub");
+    let (_dh2, hub_rekeyed) = make_identity("hub");
+    let (_dr, relay_id) = make_identity("relay");
+    let (_dl, leaf_id) = make_identity("ws");
+
+    // Nothing answers here, so every dial fails and marks its host.
+    let blackhole = UdpSocket::bind("127.0.0.1:0").expect("bind blackhole udp");
+    let port = blackhole.local_addr().unwrap().port();
+    let mut cfg = DpConfig::leaf();
+    cfg.connect_timeout = Duration::from_millis(120);
+    let leaf = DpEndpoint::bind(&leaf_id, PeerTrustTable::new(), cfg).unwrap();
+
+    let mark = |host: &'static str| {
+        let leaf = leaf.clone();
+        async move {
+            let addr = leaf.peer_addr_for(host).expect("dial addr");
+            let (_viewer, sock) = UnixStream::pair().unwrap();
+            let outcome = leaf
+                .dial_and_bridge(
+                    DpDialParams::new(host, "termd/agents").with_peer_addr(&addr),
+                    sock,
+                )
+                .await;
+            assert!(matches!(outcome, DpDialOutcome::FallbackZenoh { .. }));
+            assert!(leaf.is_udp_failed(host).is_some(), "{host} must be marked");
+        }
+    };
+    let marked = |host: &str| leaf.is_udp_failed(host).is_some();
+
+    let relay = relay_id.public_bundle("tls://127.0.0.2:7422");
+    let hub = hub_id.public_bundle("tls://127.0.0.1:7422");
+    leaf.reload_peers(&[hub.clone(), relay.clone()], port)
+        .unwrap();
+    mark("hub").await;
+    mark("relay").await;
+
+    // Same set again: both marks stay.
+    leaf.reload_peers(&[hub, relay.clone()], port).unwrap();
+    assert!(marked("hub") && marked("relay"));
+
+    // The hub's url changes: its mark goes, the relay's stays.
+    let hub_moved = hub_id.public_bundle("tls://127.0.0.3:7422");
+    leaf.reload_peers(&[hub_moved, relay.clone()], port)
+        .unwrap();
+    assert!(!marked("hub"), "a moved hub's stale mark must be dropped");
+    assert!(marked("relay"));
+
+    // The hub is re-keyed at the same url: its fresh mark goes too.
+    mark("hub").await;
+    let hub_new_key = hub_rekeyed.public_bundle("tls://127.0.0.3:7422");
+    leaf.reload_peers(&[hub_new_key, relay], port).unwrap();
+    assert!(
+        !marked("hub"),
+        "a re-keyed hub's stale mark must be dropped"
+    );
+    assert!(marked("relay"));
+
+    drop(blackhole);
+    leaf.shutdown().await;
+}
+
+/// An open that resolved its host before a revocation reaches the waiter step
+/// after it: it must be refused there, not park a waiter or nudge the revoked
+/// leaf. (The revocation here bypasses `reload_peers`, so no drain can rescue
+/// a waiter; with a 600 s connect timeout only the in-lock check returns in
+/// time.)
+#[tokio::test]
+async fn hub_to_leaf_open_refuses_host_revoked_after_resolution() {
+    let (_dh, hub_id) = make_identity("hub");
+    let (_da, a_id) = make_identity("ws-a");
+
+    let mut cfg = DpConfig::hub("127.0.0.1:0".parse().unwrap());
+    cfg.connect_timeout = Duration::from_secs(600);
+    let hub_ep = DpEndpoint::bind(&hub_id, trust_of(&[&a_id]), cfg).unwrap();
+    let (nudged_tx, mut nudged_rx) = mpsc::unbounded_channel::<String>();
+    hub_ep.set_nudge_sender(Some(nudge_sender_fn(move |leaf| {
+        let tx = nudged_tx.clone();
+        async move {
+            tx.send(leaf).map_err(|e| anyhow::anyhow!("{e}"))?;
+            Ok(())
+        }
+    })));
+
+    // The caller resolved "ws-a" while it was trusted; then it was revoked.
+    assert_eq!(
+        hub_ep.trust_table().canonical_host("ws-a").as_deref(),
+        Some("ws-a")
+    );
+    assert!(hub_ep.trust_table().remove_peer("ws-a").is_some());
+
+    let err = tokio::time::timeout(TEST_TIMEOUT, hub_ep.acquire_for_test("ws-a", None))
+        .await
+        .expect("an open for a revoked host must fail at once, not wait for a dial-back")
+        .unwrap_err();
+    assert!(err.contains("no longer a trusted"), "err: {err}");
+    assert!(
+        nudged_rx.try_recv().is_err(),
+        "a revoked leaf must not be nudged"
+    );
+    hub_ep.shutdown().await;
+}
+
+#[tokio::test]
+async fn reload_peers_rename_with_same_key_closes_stale_host_conn() {
+    let (_dh, hub_id) = make_identity("hub");
+    let (_da, a_id) = make_identity("ws");
+
+    let hub_ep = bind_echo_hub(&hub_id, &[&a_id]);
+    let hub_addr = hub_ep.local_addr().unwrap().to_string();
+    let leaf = DpEndpoint::bind(&a_id, trust_of(&[&hub_id]), DpConfig::leaf()).unwrap();
+
+    let (viewer, caller) = open_echo(&leaf, &hub_addr).await;
+    assert_eq!(caller, "ws");
+    assert_echo(&viewer, "as-ws").await;
+
+    // `agent bus trust --renames`: same key, new name.
+    let mut renamed = a_id.public_bundle("");
+    renamed.host = "ws-renamed".to_string();
+    let r = hub_ep
+        .reload_peers(&[renamed], DEFAULT_DP_PORT)
+        .expect("hub reload");
+    assert_eq!(
+        r,
+        DpReload {
+            trusted: vec!["ws-renamed".to_string()],
+            closed: 1
+        }
+    );
+
+    // The connection admitted as "ws" is closed even though the key is still trusted...
+    tokio::time::timeout(TEST_TIMEOUT, read_to_eof_tokio_unix(&viewer))
+        .await
+        .expect("stale host's stream must end");
+    // ...and the same key now reaches the hub under its new name.
+    leaf.on_peer_link_up("hub");
+    let (viewer2, caller2) = open_echo(&leaf, &hub_addr).await;
+    assert_eq!(caller2, "ws-renamed");
+    assert_echo(&viewer2, "as-ws-renamed").await;
+
+    drop(viewer);
+    drop(viewer2);
+    leaf.shutdown().await;
+    hub_ep.shutdown().await;
+}
+
+#[tokio::test]
+async fn reload_peers_untrust_closes_superseded_conn_still_carrying_a_stream() {
+    let (_dh, hub_id) = make_identity("hub");
+    let (_da, a_id) = make_identity("ws-a");
+
+    let hub_ep = bind_echo_hub(&hub_id, &[&a_id]);
+    let hub_addr = hub_ep.local_addr().unwrap().to_string();
+    let leaf = DpEndpoint::bind(&a_id, trust_of(&[&hub_id]), DpConfig::leaf()).unwrap();
+
+    // Stream 1 rides conn 1.
+    let (viewer1, _) = open_echo(&leaf, &hub_addr).await;
+    // A fresh dial (as on a hub nudge) supersedes conn 1 on both ends; conn 1
+    // stays open while it carries stream 1.
+    tokio::time::timeout(TEST_TIMEOUT, leaf.dial_peer("hub", &hub_addr))
+        .await
+        .expect("fresh dial timeout")
+        .expect("fresh dial");
+    // Stream 2 rides conn 2: once it echoes, the hub has installed conn 2.
+    let (viewer2, _) = open_echo(&leaf, &hub_addr).await;
+    assert_echo(&viewer2, "on-conn-2").await;
+    assert_echo(&viewer1, "still-on-conn-1").await;
+    assert_eq!(hub_ep.stats().active_connections, 1);
+
+    let r = hub_ep.reload_peers(&[], DEFAULT_DP_PORT).expect("reload");
+    assert_eq!(r.closed, 2, "the superseded conn must be revoked too");
+    for viewer in [&viewer1, &viewer2] {
+        tokio::time::timeout(TEST_TIMEOUT, read_to_eof_tokio_unix(viewer))
+            .await
+            .expect("revoked peer's streams must end");
+    }
+
+    drop(viewer1);
+    drop(viewer2);
+    leaf.shutdown().await;
+    hub_ep.shutdown().await;
 }

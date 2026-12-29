@@ -1226,6 +1226,26 @@ pub struct RestartResponse {
     pub error: String,
 }
 
+/// Local queryable name on `rmux/<host>/local/reload_trust`, answered by `agent-busd`.
+pub const LOCAL_RELOAD_TRUST: &str = "reload_trust";
+
+/// Reply from `agent-busd`'s local `reload_trust` queryable.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReloadTrustResponse {
+    /// Currently trusted peer host names after reloading `peers/*.json`.
+    #[serde(default, deserialize_with = "null_default")]
+    pub trusted: Vec<String>,
+    /// Live peer TLS links closed because their peer certificate is no longer allowed.
+    #[serde(default)]
+    pub tls_closed: usize,
+    /// Live Data Plane QUIC connections closed because their peer is no longer trusted or renamed.
+    #[serde(default)]
+    pub dp_closed: usize,
+    /// Connect endpoints configured on this router after reloading (hub endpoints on a leaf).
+    #[serde(default, deserialize_with = "null_default")]
+    pub connect: Vec<String>,
+}
+
 /// Local queryable name on `rmux/<host>/local/probe`, answered by `agent-busd`.
 pub const LOCAL_PROBE: &str = "probe";
 
@@ -1791,5 +1811,26 @@ mod task_contract_tests {
         assert!(remote_ops_allows(&subset, OP_DOCTOR));
         assert!(!remote_ops_allows(&subset, OP_TASKS));
         assert!(!remote_ops_allows(&empty, OP_STATUS));
+    }
+
+    #[test]
+    fn reload_trust_response_json_round_trip_and_defaults() {
+        assert_eq!(LOCAL_RELOAD_TRUST, "reload_trust");
+        let resp = ReloadTrustResponse {
+            trusted: vec!["laptop".into(), "phone".into()],
+            tls_closed: 1,
+            dp_closed: 2,
+            connect: vec!["tls/hub.lan:7422".into()],
+        };
+        let json = serde_json::to_string(&resp).unwrap();
+        let back: ReloadTrustResponse = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, resp);
+
+        let empty: ReloadTrustResponse = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, ReloadTrustResponse::default());
+
+        let nulls: ReloadTrustResponse =
+            serde_json::from_str(r#"{"trusted":null,"connect":null}"#).unwrap();
+        assert_eq!(nulls, ReloadTrustResponse::default());
     }
 }

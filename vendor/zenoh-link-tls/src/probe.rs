@@ -39,7 +39,7 @@ pub struct ActiveTlsLink {
     pub is_outbound: bool,
 }
 
-/// Summary of links aborted by [`abort_links_matching`].
+/// Summary of links aborted by [`abort_links_matching`] or [`abort_untrusted_links`].
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct AbortResult {
     pub closed: usize,
@@ -53,6 +53,9 @@ struct LinkEntry {
     #[cfg(unix)]
     fd: Arc<Mutex<Option<RawFd>>>,
     endpoint_key: Option<String>,
+    /// The peer's end-entity certificate (DER) as presented in the TLS handshake, on both
+    /// accepted and dialed links; `None` when the peer presented none.
+    peer_cert: Option<Arc<[u8]>>,
     /// Set strictly on Zenoh's transport link-added event (`LinkEvent::Put`),
     /// never on wall-clock age.
     established: bool,
@@ -81,6 +84,7 @@ impl LinkGuard {
         #[cfg(unix)] raw_fd: RawFd,
         endpoint_key: Option<String>,
         dial_gen: Option<u64>,
+        peer_cert: Option<Arc<[u8]>>,
     ) -> Self {
         let id = NEXT_LINK_ID.fetch_add(1, Ordering::Relaxed);
         #[cfg(unix)]
@@ -91,9 +95,27 @@ impl LinkGuard {
             #[cfg(unix)]
             fd: Arc::clone(&fd),
             endpoint_key: endpoint_key.clone(),
+            peer_cert: peer_cert.clone(),
             established: false,
         };
         links_table().lock().unwrap().push(entry);
+        // rmuxai patch #4: the certificate was verified during the handshake, possibly under
+        // anchors a reload has since replaced, and that reload's scan may have run before the
+        // push above. A reload swaps the anchors then scans the table; registration pushes then
+        // checks the anchors; so one of the two always sees a link the new anchors refuse.
+        if crate::trust::dynamic_trust_enabled() {
+            if let Some(der) = peer_cert.as_deref() {
+                if !crate::trust::peer_cert_trusted(der, info.is_outbound) {
+                    tracing::warn!(
+                        "TLS link {} => {}: the peer's certificate is no longer trusted; closing it",
+                        info.src_addr,
+                        info.dst_addr
+                    );
+                    #[cfg(unix)]
+                    shutdown_fd(&fd);
+                }
+            }
+        }
         Self {
             id,
             #[cfg(unix)]
@@ -189,27 +211,83 @@ pub fn mark_link_established(src_addr: SocketAddr, dst_addr: SocketAddr) -> bool
 ///
 /// Snapshots the link table before calling `pred` so syscalls inside `pred`
 /// (such as kernel route lookups) never run while holding the global mutex.
-#[cfg(unix)]
 pub fn abort_links_matching(mut pred: impl FnMut(ActiveTlsLink) -> bool) -> AbortResult {
-    let snapshot: Vec<(ActiveTlsLink, Arc<Mutex<Option<RawFd>>>, Option<String>)> = {
+    abort_where(|view| pred(view.link))
+}
+
+/// One live link, as [`abort_untrusted_links`] shows it to its `also` predicate.
+#[derive(Debug, Clone, Copy)]
+pub struct LinkView<'a> {
+    pub link: ActiveTlsLink,
+    /// The configured endpoint a dialed link was opened for (`None` on accepted links).
+    pub endpoint_key: Option<&'a str>,
+    /// The peer's end-entity certificate (DER) from the handshake; `None` if it presented none.
+    pub peer_cert: Option<&'a [u8]>,
+}
+
+/// Aborts (as [`abort_links_matching`] does) every live TLS link whose recorded peer
+/// certificate no longer verifies against the anchors in force (only with dynamic trust on,
+/// and checked as the handshake checked it: see `trust::peer_cert_trusted`), plus every link
+/// `also` picks. After an untrust, a rename to a new key, or a key rotation, links whose peer
+/// is no longer trusted go down at once instead of living on until they next drop; a peer that
+/// re-signed its certificate under a trusted name and key keeps its link. Links whose peer
+/// presented no certificate are left to `also`.
+pub fn abort_untrusted_links(also: impl FnMut(&LinkView<'_>) -> bool) -> AbortResult {
+    abort_untrusted_links_where(|_| true, also)
+}
+
+/// [`abort_untrusted_links`], limited to links `scope` accepts (tests use it to stay off links
+/// other tests in the same process own).
+pub(crate) fn abort_untrusted_links_where(
+    mut scope: impl FnMut(&LinkView<'_>) -> bool,
+    mut also: impl FnMut(&LinkView<'_>) -> bool,
+) -> AbortResult {
+    let dynamic = crate::trust::dynamic_trust_enabled();
+    abort_where(|view| {
+        scope(view)
+            && ((dynamic
+                && view.peer_cert.is_some_and(|der| {
+                    !crate::trust::peer_cert_trusted(der, view.link.is_outbound)
+                }))
+                || also(view))
+    })
+}
+
+/// Snapshots the link table, then shuts down every link `pred` picks (given its metadata,
+/// endpoint key and peer certificate), never running `pred` under the table lock.
+#[cfg(unix)]
+fn abort_where(mut pred: impl FnMut(&LinkView<'_>) -> bool) -> AbortResult {
+    type Snapshot = (
+        ActiveTlsLink,
+        Arc<Mutex<Option<RawFd>>>,
+        Option<String>,
+        Option<Arc<[u8]>>,
+    );
+    let snapshot: Vec<Snapshot> = {
         let table = links_table().lock().unwrap();
         table
             .iter()
-            .map(|e| (e.info, Arc::clone(&e.fd), e.endpoint_key.clone()))
+            .map(|e| {
+                (
+                    e.info,
+                    Arc::clone(&e.fd),
+                    e.endpoint_key.clone(),
+                    e.peer_cert.clone(),
+                )
+            })
             .collect()
     };
     let mut result = AbortResult::default();
-    for (info, fd_lock, endpoint_key) in snapshot {
-        if !pred(info) {
+    for (info, fd_lock, endpoint_key, peer_cert) in snapshot {
+        let view = LinkView {
+            link: info,
+            endpoint_key: endpoint_key.as_deref(),
+            peer_cert: peer_cert.as_deref(),
+        };
+        if !pred(&view) {
             continue;
         }
-        let guard = fd_lock.lock().unwrap();
-        if let Some(raw_fd) = *guard {
-            // SAFETY: `LinkUnicastTls`'s `Drop` acquires this same mutex and sets
-            // `None` before closing the `TcpStream`, so `raw_fd` is guaranteed to
-            // stay open and belong to this link for the duration of the lock.
-            let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(raw_fd) };
-            let _ = socket2::SockRef::from(&borrowed).shutdown(std::net::Shutdown::Both);
+        if shutdown_fd(&fd_lock) {
             result.closed += 1;
             if let Some(ep) = endpoint_key {
                 if !result.closed_endpoints.contains(&ep) {
@@ -221,8 +299,27 @@ pub fn abort_links_matching(mut pred: impl FnMut(ActiveTlsLink) -> bool) -> Abor
     result
 }
 
+/// Shuts down the link's socket if it is still open; returns whether it was.
+#[cfg(unix)]
+fn shutdown_fd(fd_lock: &Mutex<Option<RawFd>>) -> bool {
+    let guard = fd_lock.lock().unwrap();
+    let Some(raw_fd) = *guard else {
+        return false;
+    };
+    // SAFETY: `LinkUnicastTls`'s `Drop` acquires this same mutex and sets
+    // `None` before closing the `TcpStream`, so `raw_fd` is guaranteed to
+    // stay open and belong to this link for the duration of the lock.
+    let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(raw_fd) };
+    let _ = socket2::SockRef::from(&borrowed).shutdown(std::net::Shutdown::Both);
+    true
+}
+
+/// A deliberate no-op off unix: the link table keeps no socket handle there (`LinkGuard`
+/// records a raw fd only on unix), so nothing can be shut down and nothing is reported closed.
+/// Every host the fleet runs on is unix; a non-unix port would need a handle kept here first.
+/// The registration re-check (`LinkGuard::register`) is likewise unix-only.
 #[cfg(not(unix))]
-pub fn abort_links_matching(_pred: impl FnMut(ActiveTlsLink) -> bool) -> AbortResult {
+fn abort_where(_pred: impl FnMut(&LinkView<'_>) -> bool) -> AbortResult {
     AbortResult::default()
 }
 

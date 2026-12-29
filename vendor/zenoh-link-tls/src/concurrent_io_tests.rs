@@ -229,6 +229,8 @@ async fn one_pair(payload: Arc<[u8]>, rounds: usize) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn tls_full_duplex_does_not_race() {
+    // rmuxai patch #4: these links carry a certificate no trust test anchors.
+    let _turn = crate::trust::test_turn(false).await;
     let pairs = env_usize("TLS_RACE_PAIRS", 8);
     let rounds = env_usize("TLS_RACE_ROUNDS", 40);
     let bytes = env_usize("TLS_RACE_BYTES", 8 * 1024);

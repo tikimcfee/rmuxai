@@ -1,10 +1,11 @@
 //! `agent bus untrust`, `agent bus rename`, `agent bus restart`, and `agent bus
 //! trust`'s run (Go: internal/cli/bus_identity.go).
 //!
-//! Changing trust, and renaming this host. agent-busd builds its router's
-//! TLS trust, the hub it dials and its access control from the trusted peers
-//! when it starts, so a trust change applies when the bus restarts: untrust
-//! and trust --renames restart it themselves.
+//! Changing trust, and renaming this host. agent-busd reloads peer trust
+//! (TLS anchors, access control, leaf connect endpoints, and Data Plane peers)
+//! live over `rmux/<host>/local/reload_trust`, so `trust`, `untrust`, and
+//! `trust --renames` apply without restarting the bus. Own-host `rename`,
+//! `reissue`, and `--remote-ops` changes still restart the bus.
 
 use std::cell::RefCell;
 use std::fmt;
@@ -33,15 +34,16 @@ pub const BUS_UNTRUST: Doc = Doc {
     use_line: "untrust <host>",
     short: "Stop trusting a peer host",
     long: r#"Untrust removes a peer's bundle (bus/peers/<host>.json) and its ssh
-destination (agent bus ssh), then restarts the bus so the peer is dropped
-at once (--no-restart leaves that to agent bus restart). Friction links
-and agents' spawned_by that name it stay, as history.
+destination (agent bus ssh), then reloads the running bus live so the
+peer is dropped at once without restarting (--no-reload leaves that to
+agent bus restart). Friction links and agents' spawned_by that name it
+stay, as history.
 
 Untrusting on one side is enough to cut the link: the hub refuses a peer
 it doesn't pin, and a leaf no longer dials a hub it doesn't trust. The
 other side keeps listing this host until it untrusts it too."#,
     example: r#"  agent bus untrust old-laptop
-  agent bus untrust hub --no-restart"#,
+  agent bus untrust hub --no-reload"#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
 };
@@ -50,10 +52,10 @@ other side keeps listing this host until it untrusts it too."#,
 #[derive(clap::Args, Debug, Clone)]
 pub struct BusUntrustArgs {
     #[arg(
-        long = "no-restart",
-        help = "Don't restart the bus; agent bus restart applies the change"
+        long = "no-reload",
+        help = "Don't reload the running bus; agent bus restart applies the change"
     )]
-    pub no_restart: bool,
+    pub no_reload: bool,
     /// The positional arguments, checked against BUS_UNTRUST.args.
     #[arg(hide = true)]
     pub args: Vec<String>,
@@ -155,8 +157,8 @@ pub const BUS_RESTART: Doc = Doc {
     short: "Restart the background bus with the settings it runs with",
     long: r#"Restart stops the bus in session rmux-bus and starts it
 again with the --listen, --remote-ops, --task-store and
---non-agent-namespaces it was running with: what agent bus trust needs
-to apply.
+--non-agent-namespaces it was running with (peer trust changes reload
+live without restarting).
 
 Give any of those flags to change just that setting, e.g. --remote-ops
 with `default` (or `all`) to serve every op and automatically inherit new
@@ -722,12 +724,75 @@ pub fn set_test_restart_bus(f: Option<RestartFn>) {
     TEST_RESTART_BUS.with(|r| *r.borrow_mut() = f);
 }
 
-/// Restarts the bus for a trust change (Go: restartBusFn).
+/// Restarts the bus for `agent bus restart` (Go: restartBusFn).
 fn restart_bus_fn(ctx: &Ctx, s: &BusSettings) -> anyhow::Result<()> {
     let faked = TEST_RESTART_BUS.with(|r| r.borrow().as_ref().map(|f| f(s)));
     match faked {
         Some(res) => res,
         None => restart_bus(ctx, s),
+    }
+}
+
+/// Timeout for a local `reload_trust` request to `agent-busd`.
+const RELOAD_TRUST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A test's stand-in for [`agent_bus::Conn::reload_trust`].
+type ReloadTrustFn =
+    Box<dyn Fn() -> Result<agent_bus::ReloadTrustResponse, agent_bus::ReloadTrustError>>;
+
+thread_local! {
+    static TEST_RELOAD_TRUST: RefCell<Option<ReloadTrustFn>> = const { RefCell::new(None) };
+}
+
+/// Makes this test thread's peer trust changes call `f` instead of sending
+/// `reload_trust` to `agent-busd`.
+#[cfg(test)]
+pub fn set_test_reload_trust(f: Option<ReloadTrustFn>) {
+    TEST_RELOAD_TRUST.with(|r| *r.borrow_mut() = f);
+}
+
+/// Asks the running bus on this host to reload peer trust live. Returns
+/// `Ok(None)` when no bus is running (`ErrNoBus`).
+fn reload_trust_fn(
+    ctx: &Ctx,
+) -> Result<Option<agent_bus::ReloadTrustResponse>, agent_bus::ReloadTrustError> {
+    let nc = match ctx.bus_connect() {
+        Ok(nc) => nc,
+        Err(e) if agent_bus::is_no_bus(&e) => return Ok(None),
+        Err(e) => return Err(agent_bus::ReloadTrustError::Failed(e)),
+    };
+    let faked = TEST_RELOAD_TRUST.with(|r| r.borrow().as_ref().map(|f| f()));
+    let res = match faked {
+        Some(res) => res,
+        None => nc.reload_trust(RELOAD_TRUST_TIMEOUT),
+    };
+    nc.close();
+    res.map(Some)
+}
+
+fn format_reload_summary(resp: &agent_bus::ReloadTrustResponse) -> String {
+    let trusted = if resp.trusted.is_empty() {
+        "none".to_string()
+    } else {
+        resp.trusted.join(", ")
+    };
+    let closed = match (resp.tls_closed, resp.dp_closed) {
+        (0, 0) => "0 links closed".to_string(),
+        (tls, 0) => format!("{} closed", plural(tls, "TLS link")),
+        (0, dp) => format!("{} closed", plural(dp, "DP link")),
+        (tls, dp) => format!(
+            "{} and {} closed",
+            plural(tls, "TLS link"),
+            plural(dp, "DP link")
+        ),
+    };
+    if resp.connect.is_empty() {
+        format!("Reloaded bus trust live (trusted: {trusted}; {closed}).\n")
+    } else {
+        format!(
+            "Reloaded bus trust live (trusted: {trusted}; {closed}; connect: {}).\n",
+            resp.connect.join(", ")
+        )
     }
 }
 
@@ -808,35 +873,42 @@ pub fn bus_restart(
     bus_status(ctx, false)
 }
 
-/// Restarts a running bus so a trust change takes effect, unless --no-restart,
-/// and says what happened.
-fn apply_trust_change(ctx: &Ctx, no_restart: bool) -> anyhow::Result<()> {
-    if no_restart {
-        return match query_bus(ctx, Duration::from_secs(2)) {
+/// Reloads peer trust on a running bus live, unless `--no-reload`, and says
+/// what happened. Never silently falls back to restarting the bus.
+fn apply_trust_change(ctx: &Ctx, no_reload: bool) -> anyhow::Result<()> {
+    if no_reload {
+        return match ctx.bus_connect() {
             Err(e) if agent_bus::is_no_bus(&e) => {
                 ctx.write_out("The bus isn't running; agent bus start applies the change.\n")
             }
             Err(e) => ctx.write_out(&format!(
-                "Couldn't ask the bus how it runs ({e:#}): agent bus restart applies the change.\n"
+                "The change is saved, but checking the bus failed ({e:#}): agent bus restart applies the change.\n"
             )),
-            Ok(_) => ctx.write_out("Restart the bus to apply: agent bus restart\n"),
+            Ok(nc) => {
+                nc.close();
+                ctx.write_out(
+                    "Skipped reload (--no-reload); agent bus restart applies the change.\n",
+                )
+            }
         };
     }
-    match running_bus_settings(ctx) {
-        Err(e) => ctx.write_out(&format!(
-            "Couldn't ask the bus how it runs ({e:#}): agent bus restart applies the change.\n"
-        )),
+    match reload_trust_fn(ctx) {
         Ok(None) => ctx.write_out("The bus isn't running; agent bus start applies the change.\n"),
-        Ok(Some(s)) => {
-            if let Err(e) = check_bus_settings_from(&s, BusOpsSource::RunningBus) {
-                return Err(e.context("the change is saved, but restarting the bus failed"));
-            }
-            if let Err(e) = restart_bus_fn(ctx, &s) {
-                return Err(e.context("the change is saved, but restarting the bus failed"));
-            }
-            ctx.write_out(&format!(
-                "Restarted the bus ({s}), so the change applies now.\n"
-            ))
+        Ok(Some(resp)) => ctx.write_out(&format_reload_summary(&resp)),
+        Err(e) => {
+            use agent_bus::ReloadTrustError as R;
+            // Only an older agent-busd, which can't reload live, is fixed by a
+            // restart; a refused reload would be refused again at start, and a
+            // timed-out one may have been applied.
+            let what = match &e {
+                R::Unanswered => {
+                    "the change is saved, but the running bus can't reload it live (agent bus restart applies the change)"
+                }
+                R::Timeout => "the change is saved",
+                R::Refused(_) => "the change is saved, but the running bus refused to reload it",
+                R::Failed(_) => "the change is saved, but reloading the running bus failed",
+            };
+            Err(anyhow::Error::new(e).context(what))
         }
     }
 }
@@ -860,12 +932,7 @@ pub fn run_bus_trust(ctx: &Ctx, args: &BusTrustArgs) -> anyhow::Result<()> {
     }
     b.aka = Vec::new(); // only --renames gives a peer another name
     if !args.renames.is_empty() {
-        return trust_renamed(ctx, &args.renames, args.no_restart, b);
-    }
-    if args.no_restart {
-        anyhow::bail!(
-            "--no-restart goes with --renames: a plain trust doesn't restart the bus (agent bus restart does)"
-        );
+        return trust_renamed(ctx, &args.renames, args.no_reload, b);
     }
 
     if let Err(e) = agent_bus::trust_peer(cfg.bus_dir(), b.clone()) {
@@ -885,13 +952,13 @@ pub fn run_bus_trust(ctx: &Ctx, args: &BusTrustArgs) -> anyhow::Result<()> {
             b.url
         );
     }
-    out += "Restart the bus to apply: agent bus restart\n";
-    ctx.write_out(&out)
+    ctx.write_out(&out)?;
+    apply_trust_change(ctx, args.no_reload)
 }
 
 /// trust --renames: b is a trusted peer's bundle under the name it was
 /// renamed to.
-fn trust_renamed(ctx: &Ctx, renames: &str, no_restart: bool, b: PeerBundle) -> anyhow::Result<()> {
+fn trust_renamed(ctx: &Ctx, renames: &str, no_reload: bool, b: PeerBundle) -> anyhow::Result<()> {
     agent_bus::validate_host(renames)?;
     let (installed, replaced) = agent_bus::rename_peer(ctx.cfg().bus_dir(), renames, b.clone())?;
     let old = replaced.host;
@@ -944,7 +1011,7 @@ fn trust_renamed(ctx: &Ctx, renames: &str, no_restart: bool, b: PeerBundle) -> a
         );
     }
     ctx.write_out(&out)?;
-    apply_trust_change(ctx, no_restart)
+    apply_trust_change(ctx, no_reload)
 }
 
 /// Moves old's ssh destination to new, unless new has its own, returning the
@@ -1007,7 +1074,7 @@ pub fn run_bus_untrust(ctx: &Ctx, args: &BusUntrustArgs) -> anyhow::Result<()> {
             ))?;
         }
     }
-    apply_trust_change(ctx, args.no_restart)?;
+    apply_trust_change(ctx, args.no_reload)?;
     ctx.write_out(&format!(
         "{} still trusts this host until it untrusts it too: on {}, agent bus untrust {}\n",
         b.host, b.host, cfg.host

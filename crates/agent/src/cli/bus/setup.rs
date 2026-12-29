@@ -156,15 +156,15 @@ pub const BUS_TRUST: Doc = Doc {
     long: r#"Trust installs a peer's public bundle (from its "agent bus init",
 "agent bus export" or "agent bus rename"). Check the certificate pin it
 prints against the peer's own output before relying on the link.
-Re-trusting a host replaces its bundle. Restart the bus to apply: agent
-bus restart.
+Re-trusting a host replaces its bundle. If the bus is running, trust
+reloads peer trust live without restarting (--no-reload skips that).
 
 A peer renamed with "agent bus rename" keeps its key: trust its new
 bundle with --renames <old name>. That checks the bundle has the old
 name's certificate pin, replaces the old bundle, rewrites this
 host's references to the old name (its agents' spawned_by, friction
-links, its ssh destination), keeps the old name as an alias, and restarts
-the bus (--no-restart skips that)."#,
+links, its ssh destination), keeps the old name as an alias, and reloads
+the running bus live (--no-reload skips that)."#,
     example: r#"  agent bus trust hub.pub.json
   agent bus trust - < hub.pub.json
   agent bus trust new-name.pub.json --renames old-name"#,
@@ -175,8 +175,11 @@ the bus (--no-restart skips that)."#,
 /// The flags and arguments of `agent bus trust`.
 #[derive(clap::Args, Debug, Clone)]
 pub struct BusTrustArgs {
-    #[arg(long = "no-restart", help = "With --renames: don't restart the bus")]
-    pub no_restart: bool,
+    #[arg(
+        long = "no-reload",
+        help = "Don't reload the running bus; agent bus restart applies the change"
+    )]
+    pub no_reload: bool,
     #[arg(
         long = "renames",
         value_name = "string",

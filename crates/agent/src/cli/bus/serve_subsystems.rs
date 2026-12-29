@@ -473,8 +473,8 @@ pub(super) fn start_config_watcher(
 /// to assemble live [`BusInfo`] replies on demand.
 pub(super) struct BusInfoBuilder<F, S, C> {
     pub(super) d: Arc<agent_bus::Daemon>,
+    pub(super) bus_dir: PathBuf,
     pub(super) host: String,
-    pub(super) trusted: Vec<String>,
     pub(super) remote_ops: Vec<String>,
     pub(super) remote_ops_mode: String,
     pub(super) listen: String,
@@ -542,6 +542,11 @@ where
         } else {
             BusDataPlaneStatus::default()
         };
+        let trusted: Vec<String> = agent_bus::load_peers(&self.bus_dir)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p.host)
+            .collect();
         BusInfo {
             host: self.host.clone(),
             bus_instance,
@@ -549,7 +554,7 @@ where
             client_url: self.d.client_url().to_string(),
             leaf_addr: self.d.leaf_addr().to_string(),
             linked_peers: self.d.linked_peers() as i64,
-            trusted: self.trusted.clone(),
+            trusted,
             remote_ops: self.remote_ops.clone(),
             remote_ops_mode: self.remote_ops_mode.clone(),
             listen: self.listen.clone(),

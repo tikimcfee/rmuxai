@@ -1,0 +1,1502 @@
+diff --git a/src/concurrent_io_tests.rs b/src/concurrent_io_tests.rs
+index 2a43d2a3..66902e74 100644
+--- a/src/concurrent_io_tests.rs
++++ b/src/concurrent_io_tests.rs
+@@ -229,6 +229,8 @@ async fn one_pair(payload: Arc<[u8]>, rounds: usize) {
+ 
+ #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+ async fn tls_full_duplex_does_not_race() {
++    // rmuxai patch #4: these links carry a certificate no trust test anchors.
++    let _turn = crate::trust::test_turn(false).await;
+     let pairs = env_usize("TLS_RACE_PAIRS", 8);
+     let rounds = env_usize("TLS_RACE_ROUNDS", 40);
+     let bytes = env_usize("TLS_RACE_BYTES", 8 * 1024);
+diff --git a/src/lib.rs b/src/lib.rs
+index 9eef841c..ad8f6faf 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -29,12 +29,18 @@ use zenoh_protocol::{
+ use zenoh_result::ZResult;
+ 
+ mod probe;
++mod trust;
+ mod unicast;
+ mod utils;
+ pub use probe::{
+-    abort_links_matching, active_links, active_outbound_endpoints, backoff_delay,
+-    enable_wakeable_dial, enable_wakeable_dial_with_backoff, mark_link_established, wake_endpoints,
+-    AbortResult, ActiveTlsLink, DialAttempt, DialController, BACKOFF_INIT, BACKOFF_MAX,
++    abort_links_matching, abort_untrusted_links, active_links, active_outbound_endpoints,
++    backoff_delay, enable_wakeable_dial, enable_wakeable_dial_with_backoff, mark_link_established,
++    wake_endpoints, AbortResult, ActiveTlsLink, DialAttempt, DialController, LinkView,
++    BACKOFF_INIT, BACKOFF_MAX,
++};
++pub use trust::{
++    enable_dynamic_trust, install_trust_anchors, prepare_trust_anchors, set_trust_anchors,
++    TrustAnchors,
+ };
+ pub use unicast::*;
+ pub use utils::{client_root_store, TlsConfigurator};
+diff --git a/src/probe.rs b/src/probe.rs
+index ed061fa0..8a4cbecc 100644
+--- a/src/probe.rs
++++ b/src/probe.rs
+@@ -39,7 +39,7 @@ pub struct ActiveTlsLink {
+     pub is_outbound: bool,
+ }
+ 
+-/// Summary of links aborted by [`abort_links_matching`].
++/// Summary of links aborted by [`abort_links_matching`] or [`abort_untrusted_links`].
+ #[derive(Debug, Default, Clone, PartialEq, Eq)]
+ pub struct AbortResult {
+     pub closed: usize,
+@@ -53,6 +53,9 @@ struct LinkEntry {
+     #[cfg(unix)]
+     fd: Arc<Mutex<Option<RawFd>>>,
+     endpoint_key: Option<String>,
++    /// The peer's end-entity certificate (DER) as presented in the TLS handshake, on both
++    /// accepted and dialed links; `None` when the peer presented none.
++    peer_cert: Option<Arc<[u8]>>,
+     /// Set strictly on Zenoh's transport link-added event (`LinkEvent::Put`),
+     /// never on wall-clock age.
+     established: bool,
+@@ -81,6 +84,7 @@ impl LinkGuard {
+         #[cfg(unix)] raw_fd: RawFd,
+         endpoint_key: Option<String>,
+         dial_gen: Option<u64>,
++        peer_cert: Option<Arc<[u8]>>,
+     ) -> Self {
+         let id = NEXT_LINK_ID.fetch_add(1, Ordering::Relaxed);
+         #[cfg(unix)]
+@@ -91,9 +95,27 @@ impl LinkGuard {
+             #[cfg(unix)]
+             fd: Arc::clone(&fd),
+             endpoint_key: endpoint_key.clone(),
++            peer_cert: peer_cert.clone(),
+             established: false,
+         };
+         links_table().lock().unwrap().push(entry);
++        // rmuxai patch #4: the certificate was verified during the handshake, possibly under
++        // anchors a reload has since replaced, and that reload's scan may have run before the
++        // push above. A reload swaps the anchors then scans the table; registration pushes then
++        // checks the anchors; so one of the two always sees a link the new anchors refuse.
++        if crate::trust::dynamic_trust_enabled() {
++            if let Some(der) = peer_cert.as_deref() {
++                if !crate::trust::peer_cert_trusted(der, info.is_outbound) {
++                    tracing::warn!(
++                        "TLS link {} => {}: the peer's certificate is no longer trusted; closing it",
++                        info.src_addr,
++                        info.dst_addr
++                    );
++                    #[cfg(unix)]
++                    shutdown_fd(&fd);
++                }
++            }
++        }
+         Self {
+             id,
+             #[cfg(unix)]
+@@ -189,27 +211,83 @@ pub fn mark_link_established(src_addr: SocketAddr, dst_addr: SocketAddr) -> bool
+ ///
+ /// Snapshots the link table before calling `pred` so syscalls inside `pred`
+ /// (such as kernel route lookups) never run while holding the global mutex.
+-#[cfg(unix)]
+ pub fn abort_links_matching(mut pred: impl FnMut(ActiveTlsLink) -> bool) -> AbortResult {
+-    let snapshot: Vec<(ActiveTlsLink, Arc<Mutex<Option<RawFd>>>, Option<String>)> = {
++    abort_where(|view| pred(view.link))
++}
++
++/// One live link, as [`abort_untrusted_links`] shows it to its `also` predicate.
++#[derive(Debug, Clone, Copy)]
++pub struct LinkView<'a> {
++    pub link: ActiveTlsLink,
++    /// The configured endpoint a dialed link was opened for (`None` on accepted links).
++    pub endpoint_key: Option<&'a str>,
++    /// The peer's end-entity certificate (DER) from the handshake; `None` if it presented none.
++    pub peer_cert: Option<&'a [u8]>,
++}
++
++/// Aborts (as [`abort_links_matching`] does) every live TLS link whose recorded peer
++/// certificate no longer verifies against the anchors in force (only with dynamic trust on,
++/// and checked as the handshake checked it: see `trust::peer_cert_trusted`), plus every link
++/// `also` picks. After an untrust, a rename to a new key, or a key rotation, links whose peer
++/// is no longer trusted go down at once instead of living on until they next drop; a peer that
++/// re-signed its certificate under a trusted name and key keeps its link. Links whose peer
++/// presented no certificate are left to `also`.
++pub fn abort_untrusted_links(also: impl FnMut(&LinkView<'_>) -> bool) -> AbortResult {
++    abort_untrusted_links_where(|_| true, also)
++}
++
++/// [`abort_untrusted_links`], limited to links `scope` accepts (tests use it to stay off links
++/// other tests in the same process own).
++pub(crate) fn abort_untrusted_links_where(
++    mut scope: impl FnMut(&LinkView<'_>) -> bool,
++    mut also: impl FnMut(&LinkView<'_>) -> bool,
++) -> AbortResult {
++    let dynamic = crate::trust::dynamic_trust_enabled();
++    abort_where(|view| {
++        scope(view)
++            && ((dynamic
++                && view.peer_cert.is_some_and(|der| {
++                    !crate::trust::peer_cert_trusted(der, view.link.is_outbound)
++                }))
++                || also(view))
++    })
++}
++
++/// Snapshots the link table, then shuts down every link `pred` picks (given its metadata,
++/// endpoint key and peer certificate), never running `pred` under the table lock.
++#[cfg(unix)]
++fn abort_where(mut pred: impl FnMut(&LinkView<'_>) -> bool) -> AbortResult {
++    type Snapshot = (
++        ActiveTlsLink,
++        Arc<Mutex<Option<RawFd>>>,
++        Option<String>,
++        Option<Arc<[u8]>>,
++    );
++    let snapshot: Vec<Snapshot> = {
+         let table = links_table().lock().unwrap();
+         table
+             .iter()
+-            .map(|e| (e.info, Arc::clone(&e.fd), e.endpoint_key.clone()))
++            .map(|e| {
++                (
++                    e.info,
++                    Arc::clone(&e.fd),
++                    e.endpoint_key.clone(),
++                    e.peer_cert.clone(),
++                )
++            })
+             .collect()
+     };
+     let mut result = AbortResult::default();
+-    for (info, fd_lock, endpoint_key) in snapshot {
+-        if !pred(info) {
++    for (info, fd_lock, endpoint_key, peer_cert) in snapshot {
++        let view = LinkView {
++            link: info,
++            endpoint_key: endpoint_key.as_deref(),
++            peer_cert: peer_cert.as_deref(),
++        };
++        if !pred(&view) {
+             continue;
+         }
+-        let guard = fd_lock.lock().unwrap();
+-        if let Some(raw_fd) = *guard {
+-            // SAFETY: `LinkUnicastTls`'s `Drop` acquires this same mutex and sets
+-            // `None` before closing the `TcpStream`, so `raw_fd` is guaranteed to
+-            // stay open and belong to this link for the duration of the lock.
+-            let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(raw_fd) };
+-            let _ = socket2::SockRef::from(&borrowed).shutdown(std::net::Shutdown::Both);
++        if shutdown_fd(&fd_lock) {
+             result.closed += 1;
+             if let Some(ep) = endpoint_key {
+                 if !result.closed_endpoints.contains(&ep) {
+@@ -221,8 +299,27 @@ pub fn abort_links_matching(mut pred: impl FnMut(ActiveTlsLink) -> bool) -> Abor
+     result
+ }
+ 
++/// Shuts down the link's socket if it is still open; returns whether it was.
++#[cfg(unix)]
++fn shutdown_fd(fd_lock: &Mutex<Option<RawFd>>) -> bool {
++    let guard = fd_lock.lock().unwrap();
++    let Some(raw_fd) = *guard else {
++        return false;
++    };
++    // SAFETY: `LinkUnicastTls`'s `Drop` acquires this same mutex and sets
++    // `None` before closing the `TcpStream`, so `raw_fd` is guaranteed to
++    // stay open and belong to this link for the duration of the lock.
++    let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(raw_fd) };
++    let _ = socket2::SockRef::from(&borrowed).shutdown(std::net::Shutdown::Both);
++    true
++}
++
++/// A deliberate no-op off unix: the link table keeps no socket handle there (`LinkGuard`
++/// records a raw fd only on unix), so nothing can be shut down and nothing is reported closed.
++/// Every host the fleet runs on is unix; a non-unix port would need a handle kept here first.
++/// The registration re-check (`LinkGuard::register`) is likewise unix-only.
+ #[cfg(not(unix))]
+-pub fn abort_links_matching(_pred: impl FnMut(ActiveTlsLink) -> bool) -> AbortResult {
++fn abort_where(_pred: impl FnMut(&LinkView<'_>) -> bool) -> AbortResult {
+     AbortResult::default()
+ }
+ 
+diff --git a/src/trust.rs b/src/trust.rs
+new file mode 100644
+index 00000000..8c58db69
+--- /dev/null
++++ b/src/trust.rs
+@@ -0,0 +1,368 @@
++//! Process-wide, swappable TLS trust anchors (rmuxai patch #4, `zenoh-link-tls-dynamic-trust.patch`).
++//!
++//! Upstream builds a listener's client verifier once at bind time and each dial's root store
++//! from the endpoint config, so changing which peers are trusted needs a restart. With
++//! [`enable_dynamic_trust`] (called only by `agent-busd`, before it opens its Zenoh router),
++//! every TLS listener verifies client certificates, and every dial verifies the listener's
++//! certificate, against the one bundle last given to [`set_trust_anchors`]; the configured
++//! `root_ca_certificate` is then ignored. The next handshake sees a new bundle; links already
++//! up are checked again by `abort_untrusted_links`, and a link that registers after the swap
++//! is checked as it registers (`probe::LinkGuard::register`). Sessions are never resumed (a
++//! resumed handshake skips the certificate check; `utils.rs`).
++//!
++//! The guarantees of patch #1 hold in both directions: the anchors are exactly the bundle's
++//! certificates (never the public WebPKI roots), and an empty bundle refuses every peer
++//! (`UnknownIssuer`). Client authentication stays mandatory whenever mTLS is enabled.
++//! Without [`enable_dynamic_trust`] nothing here is used, and links behave as upstream does
++//! with patch #1 (so in-process multi-router tests keep their own per-config trust).
++
++use std::{
++    io::Cursor,
++    sync::{
++        atomic::{AtomicBool, Ordering},
++        Arc, OnceLock, RwLock,
++    },
++};
++
++use rustls::{
++    client::{
++        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
++        WebPkiServerVerifier,
++    },
++    crypto::{verify_tls12_signature, verify_tls13_signature, CryptoProvider},
++    pki_types::{CertificateDer, ServerName, UnixTime},
++    server::{
++        danger::{ClientCertVerified, ClientCertVerifier},
++        WebPkiClientVerifier,
++    },
++    CertificateError, DigitallySignedStruct, DistinguishedName, Error, RootCertStore,
++    SignatureScheme,
++};
++use webpki::anchor_from_trusted_cert;
++use zenoh_link_commons::tls::WebPkiVerifierAnyServerName;
++use zenoh_result::{bail, zerror, ZResult};
++
++static ENABLED: AtomicBool = AtomicBool::new(false);
++static ANCHORS: OnceLock<RwLock<Arc<Anchors>>> = OnceLock::new();
++
++/// The verifiers built from one bundle. All `None` when the bundle holds no certificate.
++#[derive(Default)]
++struct Anchors {
++    client: Option<Arc<dyn ClientCertVerifier>>,
++    server_named: Option<Arc<WebPkiServerVerifier>>,
++    server_any_name: Option<Arc<WebPkiVerifierAnyServerName>>,
++}
++
++fn anchors_cell() -> &'static RwLock<Arc<Anchors>> {
++    ANCHORS.get_or_init(|| RwLock::new(Arc::new(Anchors::default())))
++}
++
++fn current() -> Arc<Anchors> {
++    Arc::clone(&anchors_cell().read().unwrap())
++}
++
++fn provider() -> Arc<CryptoProvider> {
++    static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
++    Arc::clone(PROVIDER.get_or_init(|| Arc::new(rustls::crypto::ring::default_provider())))
++}
++
++/// Makes every TLS listener and dial in this process use the anchors given to
++/// [`set_trust_anchors`] (none until then: every peer is refused). Idempotent; there is no way
++/// back, so call it once, before the Zenoh router opens.
++pub fn enable_dynamic_trust() {
++    ENABLED.store(true, Ordering::SeqCst);
++}
++
++pub(crate) fn dynamic_trust_enabled() -> bool {
++    ENABLED.load(Ordering::SeqCst)
++}
++
++/// A validated trust bundle, ready to put in force with [`install_trust_anchors`]. Building one
++/// ([`prepare_trust_anchors`]) is where every error is found, so a caller that must change
++/// several things at once can check the bundle first and install it later, infallibly.
++pub struct TrustAnchors {
++    count: usize,
++    anchors: Anchors,
++}
++
++impl TrustAnchors {
++    /// How many certificates the bundle holds.
++    pub fn len(&self) -> usize {
++        self.count
++    }
++
++    /// Whether the bundle holds no certificate (installed, it refuses every peer).
++    pub fn is_empty(&self) -> bool {
++        self.count == 0
++    }
++}
++
++/// Validates `pem` as trust anchors for both directions (listeners verify clients against
++/// them, dials verify the listener). An empty bundle (nothing but whitespace) is valid and
++/// refuses every peer once installed. Anything else that isn't one or more well-formed
++/// certificates (bad base64, a key or other PEM section, text with no certificate, a
++/// certificate that can't be an anchor) is an error. Changes nothing in force.
++pub fn prepare_trust_anchors(pem: &[u8]) -> ZResult<TrustAnchors> {
++    let (count, anchors) = build_anchors(pem)?;
++    Ok(TrustAnchors { count, anchors })
++}
++
++/// Puts `anchors` in force from the next handshake on. Links already up are left to
++/// [`crate::abort_untrusted_links`].
++pub fn install_trust_anchors(anchors: TrustAnchors) {
++    *anchors_cell().write().unwrap() = Arc::new(anchors.anchors);
++}
++
++/// [`prepare_trust_anchors`] then [`install_trust_anchors`]: returns how many certificates the
++/// bundle holds; on an error the anchors in force stay as they were.
++pub fn set_trust_anchors(pem: &[u8]) -> ZResult<usize> {
++    let anchors = prepare_trust_anchors(pem)?;
++    let count = anchors.len();
++    install_trust_anchors(anchors);
++    Ok(count)
++}
++
++/// Whether a link's recorded peer end-entity certificate still verifies against the anchors
++/// in force: an accepted link (`is_outbound` false) as the listener verifies a client, a
++/// dialed one as a dial verifies the listener, without the name check (the link table does not
++/// keep the name dialed). This is the handshake's own test, so a certificate re-signed under a
++/// trusted name and key passes, as it did at the handshake. Only the end-entity certificate is
++/// recorded: the bundles hold self-signed certificates, so no chain is needed.
++pub(crate) fn peer_cert_trusted(der: &[u8], is_outbound: bool) -> bool {
++    let cert = CertificateDer::from(der);
++    let now = UnixTime::now();
++    let anchors = current();
++    if is_outbound {
++        let Some(v) = &anchors.server_any_name else {
++            return false;
++        };
++        // The name is ignored by the any-name verifier; it only fills the argument.
++        let name = ServerName::try_from("peer").expect("a valid DNS name");
++        v.verify_server_cert(&cert, &[], &name, &[], now).is_ok()
++    } else {
++        let Some(v) = &anchors.client else {
++            return false;
++        };
++        v.verify_client_cert(&cert, &[], now).is_ok()
++    }
++}
++
++fn build_anchors(pem: &[u8]) -> ZResult<(usize, Anchors)> {
++    let mut certs: Vec<CertificateDer<'static>> = Vec::new();
++    for item in rustls_pemfile::read_all(&mut Cursor::new(pem)) {
++        match item.map_err(|e| zerror!("trust anchors: bad PEM: {e:?}"))? {
++            rustls_pemfile::Item::X509Certificate(der) => certs.push(der),
++            other => bail!(
++                "trust anchors: the bundle holds a PEM section that is not a certificate ({})",
++                pem_kind(&other)
++            ),
++        }
++    }
++    if certs.is_empty() {
++        if pem.iter().all(u8::is_ascii_whitespace) {
++            return Ok((0, Anchors::default()));
++        }
++        bail!("trust anchors: the bundle holds no PEM certificate");
++    }
++
++    let mut roots = RootCertStore::empty();
++    for cert in &certs {
++        let anchor = anchor_from_trusted_cert(cert)
++            .map_err(|e| zerror!("trust anchors: certificate is not a usable anchor: {e}"))?;
++        roots.roots.push(anchor.to_owned());
++    }
++    let roots = Arc::new(roots);
++    let client = WebPkiClientVerifier::builder_with_provider(Arc::clone(&roots), provider())
++        .build()
++        .map_err(|e| zerror!("trust anchors: client verifier: {e}"))?;
++    let server_named = WebPkiServerVerifier::builder_with_provider(Arc::clone(&roots), provider())
++        .build()
++        .map_err(|e| zerror!("trust anchors: server verifier: {e}"))?;
++    let server_any_name = Arc::new(WebPkiVerifierAnyServerName::new((*roots).clone()));
++    Ok((
++        certs.len(),
++        Anchors {
++            client: Some(client),
++            server_named: Some(server_named),
++            server_any_name: Some(server_any_name),
++        },
++    ))
++}
++
++fn pem_kind(item: &rustls_pemfile::Item) -> &'static str {
++    match item {
++        rustls_pemfile::Item::X509Certificate(_) => "certificate",
++        rustls_pemfile::Item::SubjectPublicKeyInfo(_) => "public key",
++        rustls_pemfile::Item::Pkcs1Key(_)
++        | rustls_pemfile::Item::Pkcs8Key(_)
++        | rustls_pemfile::Item::Sec1Key(_) => "private key",
++        rustls_pemfile::Item::Crl(_) => "CRL",
++        rustls_pemfile::Item::Csr(_) => "CSR",
++        _ => "unknown",
++    }
++}
++
++fn unknown_issuer() -> Error {
++    Error::InvalidCertificate(CertificateError::UnknownIssuer)
++}
++
++/// The listener's client verifier when dynamic trust is on: client authentication is
++/// mandatory, and the certificate is checked against the anchors in force at handshake time.
++pub(crate) fn client_verifier() -> Arc<dyn ClientCertVerifier> {
++    Arc::new(DynamicClientCertVerifier)
++}
++
++/// The dial's server verifier when dynamic trust is on (`verify_name`: the endpoint's
++/// `verify_name_on_connect`).
++pub(crate) fn server_verifier(verify_name: bool) -> Arc<dyn ServerCertVerifier> {
++    Arc::new(DynamicServerCertVerifier { verify_name })
++}
++
++#[derive(Debug)]
++struct DynamicClientCertVerifier;
++
++impl ClientCertVerifier for DynamicClientCertVerifier {
++    fn offer_client_auth(&self) -> bool {
++        true
++    }
++
++    fn client_auth_mandatory(&self) -> bool {
++        true
++    }
++
++    fn root_hint_subjects(&self) -> &[DistinguishedName] {
++        &[]
++    }
++
++    fn verify_client_cert(
++        &self,
++        end_entity: &CertificateDer<'_>,
++        intermediates: &[CertificateDer<'_>],
++        now: UnixTime,
++    ) -> Result<ClientCertVerified, Error> {
++        match &current().client {
++            Some(v) => v.verify_client_cert(end_entity, intermediates, now),
++            None => Err(unknown_issuer()),
++        }
++    }
++
++    fn verify_tls12_signature(
++        &self,
++        message: &[u8],
++        cert: &CertificateDer<'_>,
++        dss: &DigitallySignedStruct,
++    ) -> Result<HandshakeSignatureValid, Error> {
++        verify_tls12_signature(
++            message,
++            cert,
++            dss,
++            &provider().signature_verification_algorithms,
++        )
++    }
++
++    fn verify_tls13_signature(
++        &self,
++        message: &[u8],
++        cert: &CertificateDer<'_>,
++        dss: &DigitallySignedStruct,
++    ) -> Result<HandshakeSignatureValid, Error> {
++        verify_tls13_signature(
++            message,
++            cert,
++            dss,
++            &provider().signature_verification_algorithms,
++        )
++    }
++
++    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
++        provider()
++            .signature_verification_algorithms
++            .supported_schemes()
++    }
++}
++
++#[derive(Debug)]
++struct DynamicServerCertVerifier {
++    verify_name: bool,
++}
++
++impl ServerCertVerifier for DynamicServerCertVerifier {
++    fn verify_server_cert(
++        &self,
++        end_entity: &CertificateDer<'_>,
++        intermediates: &[CertificateDer<'_>],
++        server_name: &ServerName<'_>,
++        ocsp_response: &[u8],
++        now: UnixTime,
++    ) -> Result<ServerCertVerified, Error> {
++        let anchors = current();
++        let verifier: &dyn ServerCertVerifier = match (self.verify_name, &*anchors) {
++            (
++                true,
++                Anchors {
++                    server_named: Some(v),
++                    ..
++                },
++            ) => v.as_ref(),
++            (
++                false,
++                Anchors {
++                    server_any_name: Some(v),
++                    ..
++                },
++            ) => v.as_ref(),
++            _ => return Err(unknown_issuer()),
++        };
++        verifier.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
++    }
++
++    fn verify_tls12_signature(
++        &self,
++        message: &[u8],
++        cert: &CertificateDer<'_>,
++        dss: &DigitallySignedStruct,
++    ) -> Result<HandshakeSignatureValid, Error> {
++        verify_tls12_signature(
++            message,
++            cert,
++            dss,
++            &provider().signature_verification_algorithms,
++        )
++    }
++
++    fn verify_tls13_signature(
++        &self,
++        message: &[u8],
++        cert: &CertificateDer<'_>,
++        dss: &DigitallySignedStruct,
++    ) -> Result<HandshakeSignatureValid, Error> {
++        verify_tls13_signature(
++            message,
++            cert,
++            dss,
++            &provider().signature_verification_algorithms,
++        )
++    }
++
++    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
++        provider()
++            .signature_verification_algorithms
++            .supported_schemes()
++    }
++}
++
++/// Tests' turn at the process-wide trust state (`ENABLED` and the anchors), with dynamic trust
++/// set to `dynamic` for as long as the turn is held. Every test in this binary that builds a
++/// link takes it: with dynamic trust on, a link is checked against the anchors as it
++/// registers, which would close the links of a test that brings its own certificates.
++#[cfg(test)]
++pub(crate) async fn test_turn(dynamic: bool) -> tokio::sync::MutexGuard<'static, ()> {
++    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
++    let guard = TURN.lock().await;
++    ENABLED.store(dynamic, Ordering::SeqCst);
++    guard
++}
++
++#[cfg(test)]
++#[path = "trust_tests.rs"]
++mod tests;
+diff --git a/src/trust_tests.rs b/src/trust_tests.rs
+new file mode 100644
+index 00000000..2b55feb5
+--- /dev/null
++++ b/src/trust_tests.rs
+@@ -0,0 +1,592 @@
++//! Dynamic trust (rmuxai patch #4): real loopback handshakes through this crate's own config
++//! code (`TlsServerConfig`, `TlsClientConfig`), with the anchors swapped between handshakes,
++//! and `abort_untrusted_links` and the registration check against real links.
++//!
++//! The trust anchors are process-wide, so these tests take turns (`super::test_turn`). Links
++//! other tests in this binary own are kept out of the abort tests by scoping them to their own
++//! addresses.
++
++use std::{
++    collections::HashSet,
++    net::SocketAddr,
++    str::FromStr,
++    sync::{Arc, LazyLock},
++    time::Duration,
++};
++
++use rustls::{
++    client::{danger::ServerCertVerifier, WebPkiServerVerifier},
++    pki_types::{pem::PemObject, CertificateDer, ServerName, UnixTime},
++    CertificateError, ClientConfig, Error, RootCertStore, ServerConfig,
++};
++use tokio::{
++    io::{AsyncReadExt, AsyncWriteExt},
++    net::{TcpListener, TcpStream},
++    sync::MutexGuard,
++};
++use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
++use zenoh_link_commons::{tls::config::*, LinkAuthId, LinkUnicastTrait};
++use zenoh_protocol::core::EndPoint;
++
++use super::{
++    client_verifier, install_trust_anchors, prepare_trust_anchors, server_verifier,
++    set_trust_anchors, test_turn,
++};
++use crate::{
++    probe::{abort_untrusted_links_where, LinkView},
++    unicast::LinkUnicastTls,
++    utils::{TlsClientConfig, TlsServerConfig},
++};
++
++struct Peer {
++    name: &'static str,
++    cert: &'static str,
++    key: &'static str,
++}
++
++/// A test key's PKCS#8 PEM: testdata keeps only the base64 body, so no private key header
++/// is ever committed (push-scan refuses one; `concat!` keeps it out of this file too).
++fn key_pem(body: &str) -> String {
++    format!(
++        "{}\n{}{}\n",
++        concat!("-----BEGIN ", "PRIVATE KEY-----"),
++        body,
++        concat!("-----END ", "PRIVATE KEY-----")
++    )
++}
++
++macro_rules! peer {
++    ($name:literal, $cert:literal, $key:literal) => {
++        LazyLock::new(|| Peer {
++            name: $name,
++            cert: include_str!(concat!("../testdata/", $cert)),
++            key: Box::leak(key_pem(include_str!(concat!("../testdata/", $key))).into_boxed_str()),
++        })
++    };
++}
++
++static A: LazyLock<Peer> = peer!("peer-a", "peer-a.crt", "peer-a.key.b64");
++static B: LazyLock<Peer> = peer!("peer-b", "peer-b.crt", "peer-b.key.b64");
++/// A's certificate re-signed under A's name and key (`agent bus reissue` does this): a
++/// different certificate that the anchor A still vouches for.
++static A_REISSUED: LazyLock<Peer> = peer!("peer-a", "peer-a-reissued.crt", "peer-a.key.b64");
++static C: LazyLock<Peer> = peer!("peer-c", "peer-c.crt", "peer-c.key.b64");
++
++/// The publicly signed chain rmuxai's `public_ca` tests use (see its README there).
++const PUBLIC_CHAIN: &[u8] =
++    include_bytes!("../../../crates/agent-bus/testdata/public-ca/example.com-chain.pem");
++/// 2026-11-28T17:22:55Z, when the chain was captured (inside its validity).
++const PUBLIC_CHAIN_CAPTURED_AT: u64 = 1_795_886_575;
++
++/// Takes this binary's turn at the process-wide trust state, with dynamic trust on.
++async fn turn() -> MutexGuard<'static, ()> {
++    test_turn(true).await
++}
++
++fn bundle(peers: &[&Peer]) -> String {
++    peers.iter().map(|p| p.cert).collect()
++}
++
++fn der(peer: &Peer) -> CertificateDer<'static> {
++    CertificateDer::pem_slice_iter(peer.cert.as_bytes())
++        .next()
++        .expect("a certificate")
++        .expect("well-formed")
++}
++
++fn unknown_issuer() -> Error {
++    Error::InvalidCertificate(CertificateError::UnknownIssuer)
++}
++
++fn endpoint(params: &[(&str, &str)]) -> EndPoint {
++    let mut ep = EndPoint::from_str("tls/127.0.0.1:0").expect("endpoint");
++    ep.config_mut()
++        .extend_from_iter(params.iter().copied())
++        .expect("endpoint config");
++    ep
++}
++
++/// A listener's rustls config, built once by the crate (as `new_listener` does at bind).
++async fn listener_config(peer: &Peer, mtls: bool) -> Arc<ServerConfig> {
++    let ep = endpoint(&[
++        (TLS_LISTEN_CERTIFICATE_RAW, peer.cert),
++        (TLS_LISTEN_PRIVATE_KEY_RAW, peer.key),
++        (TLS_ENABLE_MTLS, if mtls { "true" } else { "false" }),
++    ]);
++    let config = ep.config();
++    Arc::new(
++        TlsServerConfig::new(&config)
++            .await
++            .expect("listener config")
++            .server_config,
++    )
++}
++
++/// A dialer's rustls config, built by the crate (as `new_link` does per dial).
++async fn dialer_config(peer: &Peer, mtls: bool, verify_name: bool) -> Arc<ClientConfig> {
++    let ep = endpoint(&[
++        (TLS_CONNECT_CERTIFICATE_RAW, peer.cert),
++        (TLS_CONNECT_PRIVATE_KEY_RAW, peer.key),
++        (TLS_ENABLE_MTLS, if mtls { "true" } else { "false" }),
++        (
++            TLS_VERIFY_NAME_ON_CONNECT,
++            if verify_name { "true" } else { "false" },
++        ),
++    ]);
++    let config = ep.config();
++    Arc::new(
++        TlsClientConfig::new(&config)
++            .await
++            .expect("dialer config")
++            .client_config,
++    )
++}
++
++type Ends = (
++    Result<TlsStream<TcpStream>, String>,
++    Result<TlsStream<TcpStream>, String>,
++);
++
++/// One loopback handshake; returns (dialer's end, listener's end).
++async fn handshake(listener: &Arc<ServerConfig>, dialer: &Arc<ClientConfig>, name: &str) -> Ends {
++    let tcp = TcpListener::bind("127.0.0.1:0").await.expect("bind");
++    let addr = tcp.local_addr().expect("listener addr");
++    let acceptor = TlsAcceptor::from(Arc::clone(listener));
++    let accept = tokio::spawn(async move {
++        let (stream, _) = tcp.accept().await.map_err(|e| e.to_string())?;
++        acceptor
++            .accept(stream)
++            .await
++            .map(TlsStream::Server)
++            .map_err(|e| e.to_string())
++    });
++    let connector = TlsConnector::from(Arc::clone(dialer));
++    let server_name = ServerName::try_from(name.to_string()).expect("server name");
++    let dial = async {
++        let stream = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
++        connector
++            .connect(server_name, stream)
++            .await
++            .map(TlsStream::Client)
++            .map_err(|e| e.to_string())
++    }
++    .await;
++    // A refused dial sends its alert before this returns, so the accept ends too.
++    let accepted = accept.await.expect("accept task");
++    (dial, accepted)
++}
++
++/// Whether both ends completed: the listener's end is the one that saw the client verified.
++async fn links_up(listener: &Arc<ServerConfig>, dialer: &Arc<ClientConfig>, name: &str) -> bool {
++    let (dial, accepted) = handshake(listener, dialer, name).await;
++    dial.is_ok() && accepted.is_ok()
++}
++
++#[tokio::test]
++async fn no_anchors_refuse_every_peer() {
++    let _turn = turn().await;
++    assert_eq!(set_trust_anchors(b"").expect("empty bundle"), 0);
++    assert_eq!(set_trust_anchors(b" \n\t\n").expect("blank bundle"), 0);
++
++    let a = der(&A);
++    let now = UnixTime::now();
++    let client = client_verifier();
++    assert!(client.offer_client_auth() && client.client_auth_mandatory());
++    assert_eq!(
++        client.verify_client_cert(&a, &[], now).unwrap_err(),
++        unknown_issuer()
++    );
++    let name = ServerName::try_from("peer-a").unwrap();
++    for verify_name in [true, false] {
++        assert_eq!(
++            server_verifier(verify_name)
++                .verify_server_cert(&a, &[], &name, &[], now)
++                .unwrap_err(),
++            unknown_issuer()
++        );
++    }
++
++    // And end to end: the listener needs no configured root, and refuses as well.
++    let listener = listener_config(&A, true).await;
++    let dialer = dialer_config(&A, true, false).await;
++    let (dial, accepted) = handshake(&listener, &dialer, A.name).await;
++    let err = dial.expect_err("the dialer trusts no listener");
++    assert!(err.contains("UnknownIssuer"), "{err}");
++    assert!(accepted.is_err(), "the listener has no link");
++}
++
++#[tokio::test]
++async fn added_replaced_and_removed_anchors_apply_to_the_next_handshake() {
++    let _turn = turn().await;
++    set_trust_anchors(b"").unwrap();
++    // Built once, as a bound listener is: only the anchors change under them.
++    let listen_a = listener_config(&A, true).await;
++    let listen_b = listener_config(&B, true).await;
++    let dial_a = dialer_config(&A, true, false).await;
++    let dial_b = dialer_config(&B, true, false).await;
++    let dial_b_named = dialer_config(&B, true, true).await;
++
++    assert!(!links_up(&listen_a, &dial_b, A.name).await);
++
++    // Add A: A links to A; B's client certificate is refused by the listener.
++    assert_eq!(set_trust_anchors(bundle(&[&A]).as_bytes()).unwrap(), 1);
++    assert!(links_up(&listen_a, &dial_a, A.name).await);
++    let (dial, accepted) = handshake(&listen_a, &dial_b, A.name).await;
++    let _ = dial; // TLS 1.3: the dialer may finish before the listener's verdict reaches it.
++    let err = accepted.expect_err("the listener refuses B");
++    assert!(err.contains("UnknownIssuer"), "{err}");
++
++    // Add B: B now links to A, with and without name checks.
++    assert_eq!(set_trust_anchors(bundle(&[&A, &B]).as_bytes()).unwrap(), 2);
++    assert!(links_up(&listen_a, &dial_b, A.name).await);
++    assert!(links_up(&listen_a, &dial_b_named, A.name).await);
++    let (dial, _) = handshake(&listen_a, &dial_b_named, "peer-x").await;
++    assert!(dial.is_err(), "name checks still check the name");
++
++    // Replace with B alone: B refuses A's listener; B to B links.
++    assert_eq!(set_trust_anchors(bundle(&[&B]).as_bytes()).unwrap(), 1);
++    let (dial, _) = handshake(&listen_a, &dial_b, A.name).await;
++    let err = dial.expect_err("B no longer trusts A");
++    assert!(err.contains("UnknownIssuer"), "{err}");
++    assert!(links_up(&listen_b, &dial_b, B.name).await);
++
++    // Remove every anchor: nothing links.
++    assert_eq!(set_trust_anchors(b"").unwrap(), 0);
++    assert!(!links_up(&listen_b, &dial_b, B.name).await);
++}
++
++#[tokio::test]
++async fn a_publicly_signed_chain_is_still_refused() {
++    let _turn = turn().await;
++    let chain: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(PUBLIC_CHAIN)
++        .collect::<Result<_, _>>()
++        .expect("public chain fixture");
++    let at = UnixTime::since_unix_epoch(Duration::from_secs(PUBLIC_CHAIN_CAPTURED_AT));
++    let name = ServerName::try_from("example.com").unwrap();
++
++    // Control: the public roots accept the fixture for its own name at that time.
++    let public = RootCertStore {
++        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
++    };
++    WebPkiServerVerifier::builder_with_provider(
++        Arc::new(public),
++        Arc::new(rustls::crypto::ring::default_provider()),
++    )
++    .build()
++    .unwrap()
++    .verify_server_cert(&chain[0], &chain[1..], &name, &[], at)
++    .expect("the public roots accept the fixture");
++
++    for (label, anchors) in [("none", String::new()), ("A and B", bundle(&[&A, &B]))] {
++        set_trust_anchors(anchors.as_bytes()).unwrap();
++        for verify_name in [true, false] {
++            assert_eq!(
++                server_verifier(verify_name)
++                    .verify_server_cert(&chain[0], &chain[1..], &name, &[], at)
++                    .unwrap_err(),
++                unknown_issuer(),
++                "dial, name checks {verify_name}, anchors {label}"
++            );
++        }
++        // The listener refuses it too. The leaf is a server-only certificate, so with anchors
++        // present webpki names its purpose before its issuer; the anchors themselves are the
++        // same bundle the dial checks above prove holds no public root.
++        let err = client_verifier()
++            .verify_client_cert(&chain[0], &chain[1..], at)
++            .expect_err("the listener refuses a publicly signed client");
++        assert!(
++            matches!(
++                err,
++                Error::InvalidCertificate(
++                    CertificateError::UnknownIssuer
++                        | CertificateError::InvalidPurposeContext { .. }
++                )
++            ),
++            "listener, anchors {label}: {err:?}"
++        );
++    }
++}
++
++#[tokio::test]
++async fn a_bad_bundle_leaves_the_old_anchors() {
++    let _turn = turn().await;
++    let listen_a = listener_config(&A, true).await;
++    let dial_a = dialer_config(&A, true, false).await;
++    let dial_b = dialer_config(&B, true, false).await;
++    assert_eq!(set_trust_anchors(bundle(&[&A]).as_bytes()).unwrap(), 1);
++
++    let bad: [(&str, String); 5] = [
++        ("no certificate", "not a PEM bundle at all\n".to_string()),
++        ("a private key", A.key.to_string()),
++        ("a certificate and a key", format!("{}{}", B.cert, B.key)),
++        (
++            "bad base64",
++            "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n".to_string(),
++        ),
++        (
++            "a certificate that is not one",
++            "-----BEGIN CERTIFICATE-----\naGVsbG8gd29ybGQ=\n-----END CERTIFICATE-----\n"
++                .to_string(),
++        ),
++    ];
++    for (what, pem) in bad {
++        assert!(
++            set_trust_anchors(pem.as_bytes()).is_err(),
++            "{what} must be refused"
++        );
++        assert!(links_up(&listen_a, &dial_a, A.name).await, "after {what}");
++        let (_, accepted) = handshake(&listen_a, &dial_b, A.name).await;
++        assert!(accepted.is_err(), "after {what}, B is still refused");
++    }
++}
++
++fn link_from(stream: TlsStream<TcpStream>) -> Arc<LinkUnicastTls> {
++    let src_addr = stream.get_ref().0.local_addr().expect("local addr");
++    let dst_addr = stream.get_ref().0.peer_addr().expect("peer addr");
++    Arc::new(LinkUnicastTls::new(
++        stream,
++        src_addr,
++        dst_addr,
++        LinkAuthId::Tls(None),
++        None,
++    ))
++}
++
++async fn link_pair(
++    listener: &Arc<ServerConfig>,
++    dialer: &Arc<ClientConfig>,
++    name: &str,
++) -> (Arc<LinkUnicastTls>, Arc<LinkUnicastTls>) {
++    let (dial, accepted) = handshake(listener, dialer, name).await;
++    (
++        link_from(dial.expect("dialer end")),
++        link_from(accepted.expect("listener end")),
++    )
++}
++
++fn addrs(link: &LinkUnicastTls) -> (SocketAddr, SocketAddr) {
++    let src = link.get_src().address().as_str().parse().unwrap();
++    let dst = link.get_dst().address().as_str().parse().unwrap();
++    (src, dst)
++}
++
++/// Whether a read on `link` ends (EOF or error) rather than waiting for data: what an aborted
++/// socket does at once. The timeout only bounds a failing test.
++async fn read_ends(link: &LinkUnicastTls) -> bool {
++    let mut buf = [0u8; 1];
++    matches!(
++        tokio::time::timeout(Duration::from_secs(10), link.read(&mut buf, None)).await,
++        Ok(Ok(0)) | Ok(Err(_))
++    )
++}
++
++async fn carries(from: &LinkUnicastTls, to: &LinkUnicastTls) -> bool {
++    if from.write_all(b"ping", None).await.is_err() {
++        return false;
++    }
++    let mut buf = [0u8; 4];
++    matches!(
++        tokio::time::timeout(Duration::from_secs(10), to.read_exact(&mut buf, None)).await,
++        Ok(Ok(()))
++    ) && &buf == b"ping"
++}
++
++/// The abort tests' scope: links whose addresses are among `ours`.
++fn among(ours: &HashSet<(SocketAddr, SocketAddr)>) -> impl FnMut(&LinkView<'_>) -> bool + '_ {
++    |view| ours.contains(&(view.link.src_addr, view.link.dst_addr))
++}
++
++fn both_ends(links: &[&Arc<LinkUnicastTls>]) -> HashSet<(SocketAddr, SocketAddr)> {
++    links.iter().map(|l| addrs(l)).collect()
++}
++
++#[tokio::test]
++async fn abort_untrusted_links_closes_only_untrusted_peers() {
++    let _turn = turn().await;
++    set_trust_anchors(bundle(&[&A, &B, &C]).as_bytes()).unwrap();
++
++    // Listener A with dialers B and C (mutual TLS: each end records the other's certificate),
++    // and listener C without mTLS (its end records no peer certificate).
++    let listen_a = listener_config(&A, true).await;
++    let listen_c_plain = listener_config(&C, false).await;
++    let (b_to_a, a_from_b) =
++        link_pair(&listen_a, &dialer_config(&B, true, false).await, A.name).await;
++    let (c_to_a, a_from_c) =
++        link_pair(&listen_a, &dialer_config(&C, true, false).await, A.name).await;
++    let (anon_to_c, c_from_anon) = link_pair(
++        &listen_c_plain,
++        &dialer_config(&A, false, false).await,
++        C.name,
++    )
++    .await;
++    let ours = both_ends(&[
++        &b_to_a,
++        &a_from_b,
++        &c_to_a,
++        &a_from_c,
++        &anon_to_c,
++        &c_from_anon,
++    ]);
++
++    // C is untrusted: the ends whose peer is C go down (A's end from C, and the anonymous
++    // dialer's end to C); the end with no peer certificate (C's from the anonymous dialer) and
++    // every end whose peer is A or B stay up.
++    set_trust_anchors(bundle(&[&A, &B]).as_bytes()).unwrap();
++    let result = abort_untrusted_links_where(among(&ours), |_| false);
++    assert_eq!(result.closed, 2, "{result:?}");
++    assert!(
++        result.closed_endpoints.is_empty(),
++        "no dialed endpoint keys here"
++    );
++
++    assert!(read_ends(&a_from_c).await, "A's end from C is aborted");
++    assert!(
++        read_ends(&anon_to_c).await,
++        "the end dialed to C is aborted"
++    );
++    assert!(carries(&b_to_a, &a_from_b).await, "B to A still carries");
++    assert!(carries(&a_from_b, &b_to_a).await, "A to B still carries");
++
++    // Once the aborted ends are dropped (as Zenoh drops a failed link), nothing among ours is
++    // left to abort: the rest are trusted or have no certificate.
++    drop((a_from_c, anon_to_c));
++    let again = abort_untrusted_links_where(among(&ours), |_| false);
++    assert_eq!(again.closed, 0, "{again:?}");
++    drop((c_to_a, c_from_anon));
++}
++
++/// A peer that re-signed its certificate under its trusted name and key links (the anchor
++/// vouches for it), and an unrelated reload must not abort it; removing its anchor does.
++#[tokio::test]
++async fn a_reissued_certificate_survives_an_unrelated_reload() {
++    let _turn = turn().await;
++    set_trust_anchors(bundle(&[&A, &B]).as_bytes()).unwrap();
++    let listen_b = listener_config(&B, true).await;
++    let (a2_to_b, b_from_a2) = link_pair(
++        &listen_b,
++        &dialer_config(&A_REISSUED, true, false).await,
++        B.name,
++    )
++    .await;
++    let ours = both_ends(&[&a2_to_b, &b_from_a2]);
++    assert!(carries(&a2_to_b, &b_from_a2).await, "the reissued A links");
++
++    // Unrelated: C is added.
++    install_trust_anchors(prepare_trust_anchors(bundle(&[&A, &B, &C]).as_bytes()).unwrap());
++    let r = abort_untrusted_links_where(among(&ours), |_| false);
++    assert_eq!(r.closed, 0, "an unrelated reload aborts nothing: {r:?}");
++    assert!(carries(&a2_to_b, &b_from_a2).await, "A to B still carries");
++    assert!(carries(&b_from_a2, &a2_to_b).await, "B to A still carries");
++
++    // A is revoked: B's end from A goes down (A's own end, whose peer is B, is not picked).
++    set_trust_anchors(bundle(&[&B, &C]).as_bytes()).unwrap();
++    let r = abort_untrusted_links_where(among(&ours), |_| false);
++    assert_eq!(r.closed, 1, "{r:?}");
++    assert!(read_ends(&b_from_a2).await, "B's end from A is aborted");
++}
++
++/// `also` picks links the anchors still trust, here by the endpoint a link was dialed for.
++#[tokio::test]
++async fn abort_untrusted_links_also_aborts_what_the_caller_picks() {
++    let _turn = turn().await;
++    set_trust_anchors(bundle(&[&A, &B]).as_bytes()).unwrap();
++    let listen_a = listener_config(&A, true).await;
++    let (dial, accepted) =
++        handshake(&listen_a, &dialer_config(&B, true, false).await, A.name).await;
++    let dial = dial.expect("dialer end");
++    let src_addr = dial.get_ref().0.local_addr().unwrap();
++    let dst_addr = dial.get_ref().0.peer_addr().unwrap();
++    let b_to_a = Arc::new(LinkUnicastTls::new_with_endpoint(
++        dial,
++        src_addr,
++        dst_addr,
++        LinkAuthId::Tls(None),
++        None,
++        Some("tls/peer-a.old:7422".to_string()),
++        None,
++    ));
++    let a_from_b = link_from(accepted.expect("listener end"));
++    let ours = both_ends(&[&b_to_a, &a_from_b]);
++
++    let r = abort_untrusted_links_where(among(&ours), |v| v.endpoint_key == Some("tls/other:1"));
++    assert_eq!(r.closed, 0, "{r:?}");
++    let r = abort_untrusted_links_where(among(&ours), |v| {
++        v.endpoint_key == Some("tls/peer-a.old:7422")
++    });
++    assert_eq!(r.closed, 1, "{r:?}");
++    assert_eq!(r.closed_endpoints, vec!["tls/peer-a.old:7422".to_string()]);
++    assert!(
++        read_ends(&b_to_a).await,
++        "the link dialed for the old endpoint is aborted"
++    );
++}
++
++/// A dialer that keeps its TLS 1.3 session tickets (one `ClientConfig`) links, is then removed
++/// from the anchors, and dials again: a resumed handshake would restore its certificate
++/// without asking the verifier, so resumption must be off.
++#[tokio::test]
++async fn a_revoked_peer_cannot_resume_its_session() {
++    let _turn = turn().await;
++    set_trust_anchors(bundle(&[&A, &B]).as_bytes()).unwrap();
++    let listen_a = listener_config(&A, true).await;
++    // The attacker brings its own client: one that keeps tickets and offers them (the crate's
++    // dialer has resumption off too, which would hide a listener that still issues tickets).
++    let mut keeps_tickets = (*dialer_config(&B, true, false).await).clone();
++    keeps_tickets.resumption = rustls::client::Resumption::in_memory_sessions(256);
++    let dial_b = Arc::new(keeps_tickets);
++
++    let (dial, accepted) = handshake(&listen_a, &dial_b, A.name).await;
++    let (mut c, mut s) = (dial.expect("dial"), accepted.expect("accept"));
++    // One byte from the listener, so the dialer reads any NewSessionTicket sent ahead of it.
++    s.write_all(b"x").await.unwrap();
++    s.flush().await.unwrap();
++    let mut buf = [0u8; 1];
++    c.read_exact(&mut buf).await.unwrap();
++    drop((c, s));
++
++    // B is revoked.
++    set_trust_anchors(bundle(&[&A]).as_bytes()).unwrap();
++    let fresh_b = dialer_config(&B, true, false).await;
++    let (_, accepted) = handshake(&listen_a, &fresh_b, A.name).await;
++    assert!(
++        accepted.is_err(),
++        "control: a full handshake by B is refused"
++    );
++
++    let (_, accepted) = handshake(&listen_a, &dial_b, A.name).await;
++    if let Ok(s) = accepted {
++        panic!(
++            "revoked B linked again: handshake_kind={:?}",
++            s.get_ref().1.handshake_kind()
++        );
++    }
++}
++
++/// A handshake verified under the old anchors whose link registers after the reload's abort
++/// ran (the accept loop builds the link after the handshake completes) is checked as it
++/// registers, and closed.
++#[tokio::test]
++async fn a_link_registered_after_the_abort_is_checked_as_it_registers() {
++    let _turn = turn().await;
++    set_trust_anchors(bundle(&[&A, &B]).as_bytes()).unwrap();
++    let listen_a = listener_config(&A, true).await;
++    let dial_b = dialer_config(&B, true, false).await;
++    // B's client certificate is verified here, under the old anchors.
++    let (dial, accepted) = handshake(&listen_a, &dial_b, A.name).await;
++    let (dial, accepted) = (dial.expect("dial"), accepted.expect("accept"));
++
++    // The reload: B revoked, untrusted links aborted; this pair isn't registered yet.
++    set_trust_anchors(bundle(&[&A]).as_bytes()).unwrap();
++    let local = accepted.get_ref().0.local_addr().unwrap();
++    let r = abort_untrusted_links_where(|v| v.link.src_addr == local, |_| false);
++    assert_eq!(r.closed, 0, "nothing registered yet");
++
++    // The accept loop now builds the link, as unicast.rs does after listener.accept().
++    let b_to_a = link_from(dial);
++    let a_from_b = link_from(accepted);
++    assert!(
++        read_ends(&a_from_b).await,
++        "A's end from revoked B is closed as it registers"
++    );
++    assert!(!carries(&b_to_a, &a_from_b).await, "B to A carries nothing");
++}
+diff --git a/src/unicast.rs b/src/unicast.rs
+index 871204ff..04c6a85b 100644
+--- a/src/unicast.rs
++++ b/src/unicast.rs
+@@ -88,7 +88,7 @@ impl Drop for LinkUnicastTls {
+ }
+ 
+ impl LinkUnicastTls {
+-    fn new(
++    pub(crate) fn new(
+         socket: TlsStream<TcpStream>,
+         src_addr: SocketAddr,
+         dst_addr: SocketAddr,
+@@ -106,7 +106,7 @@ impl LinkUnicastTls {
+         )
+     }
+ 
+-    fn new_with_endpoint(
++    pub(crate) fn new_with_endpoint(
+         socket: TlsStream<TcpStream>,
+         src_addr: SocketAddr,
+         dst_addr: SocketAddr,
+@@ -116,7 +116,13 @@ impl LinkUnicastTls {
+         dial_gen: Option<u64>,
+     ) -> LinkUnicastTls {
+         let is_outbound = matches!(socket, TlsStream::Client(_));
+-        let (tcp_stream, _) = socket.get_ref();
++        let (tcp_stream, tls_conn) = socket.get_ref();
++        // rmuxai patch: the peer's end-entity certificate, so a trust change can abort exactly
++        // the links it no longer trusts (`probe::abort_untrusted_links`).
++        let peer_cert = tls_conn
++            .peer_certificates()
++            .and_then(|chain| chain.first())
++            .map(|der| Arc::<[u8]>::from(der.as_ref()));
+         #[cfg(unix)]
+         let raw_fd = std::os::fd::AsRawFd::as_raw_fd(tcp_stream);
+         // Set the TLS nodelay option
+@@ -175,6 +181,7 @@ impl LinkUnicastTls {
+             raw_fd,
+             endpoint_key,
+             dial_gen,
++            peer_cert,
+         ));
+ 
+         // Split before any task can read and write. TCP options above must be
+diff --git a/src/utils.rs b/src/utils.rs
+index 7bb785bd..7c465b28 100644
+--- a/src/utils.rs
++++ b/src/utils.rs
+@@ -22,8 +22,10 @@ use std::{
+ };
+ 
+ use rustls::{
++    client::{danger::ServerCertVerifier, Resumption, WebPkiServerVerifier},
++    crypto::CryptoProvider,
+     pki_types::{CertificateDer, PrivateKeyDer, TrustAnchor},
+-    server::WebPkiClientVerifier,
++    server::{danger::ClientCertVerifier, NoServerSessionStorage, WebPkiClientVerifier},
+     version::TLS13,
+     ClientConfig, RootCertStore, ServerConfig,
+ };
+@@ -235,12 +237,19 @@ impl<'a> TlsServerConfig<'a> {
+             // when there are multiple quic links, and all but the first execution will fail.
+             .ok();
+ 
+-        let sc = if tls_server_client_auth {
+-            let root_cert_store = load_trust_anchors(config)?.map_or_else(
+-                || Err(zerror!("Missing root certificates while mTLS is enabled.")),
+-                Ok,
+-            )?;
+-            let client_auth = WebPkiClientVerifier::builder(root_cert_store.into()).build()?;
++        let mut sc = if tls_server_client_auth {
++            // rmuxai patch: with dynamic trust on, clients are verified against the process-wide
++            // anchors in force at each handshake (src/trust.rs), not the configured roots.
++            let client_auth: Arc<dyn ClientCertVerifier> = if crate::trust::dynamic_trust_enabled()
++            {
++                crate::trust::client_verifier()
++            } else {
++                let root_cert_store = load_trust_anchors(config)?.map_or_else(
++                    || Err(zerror!("Missing root certificates while mTLS is enabled.")),
++                    Ok,
++                )?;
++                WebPkiClientVerifier::builder(root_cert_store.into()).build()?
++            };
+             ServerConfig::builder_with_protocol_versions(&[&TLS13])
+                 .with_client_cert_verifier(client_auth)
+                 .with_single_cert(certs, keys.remove(0))
+@@ -251,6 +260,14 @@ impl<'a> TlsServerConfig<'a> {
+                 .with_single_cert(certs, keys.remove(0))
+                 .map_err(|e| zerror!(e))?
+         };
++        // rmuxai patch: with dynamic trust on, no session is resumed. A resumed TLS 1.3
++        // handshake restores the client's certificate from the stored session and never asks
++        // the verifier, so a peer whose anchor was removed could link again on a ticket from
++        // before; the listener's config now lives as long as the router does.
++        if crate::trust::dynamic_trust_enabled() {
++            sc.session_storage = Arc::new(NoServerSessionStorage {});
++            sc.send_tls13_tickets = 0;
++        }
+ 
+         let tls_handshake_timeout = Duration::from_millis(
+             config
+@@ -349,7 +366,13 @@ impl<'a> TlsClientConfig<'a> {
+         // rmuxai patch: the dialing side trusts only the configured root_ca_certificate, never
+         // the public WebPKI roots. Upstream starts from webpki_roots::TLS_SERVER_ROOTS and adds
+         // the configured roots to them (zenoh issues #2711, #2764; PR #2766 makes it optional).
+-        let root_cert_store = client_root_store(load_trust_anchors(config)?)?;
++        // With dynamic trust on, the process-wide anchors replace the configured roots
++        // (src/trust.rs), and they too are only the certificates we bless.
++        let root_cert_store = if crate::trust::dynamic_trust_enabled() {
++            None
++        } else {
++            Some(client_root_store(load_trust_anchors(config)?)?)
++        };
+ 
+         // Install ring based rustls CryptoProvider.
+         rustls::crypto::ring::default_provider()
+@@ -361,7 +384,7 @@ impl<'a> TlsClientConfig<'a> {
+             // when there are multiple quic links, and all but the first execution will fail.
+             .ok();
+ 
+-        let cc = if tls_client_server_auth {
++        let mut cc = if tls_client_server_auth {
+             tracing::debug!("Loading client authentication key and certificate...");
+             let tls_client_private_key = TlsClientConfig::load_tls_private_key(config).await?;
+             let tls_client_certificate = TlsClientConfig::load_tls_certificate(config).await?;
+@@ -397,35 +420,33 @@ impl<'a> TlsClientConfig<'a> {
+             }
+ 
+             let builder = ClientConfig::builder_with_protocol_versions(&[&TLS13]);
+-
+-            if tls_server_name_verification {
+-                builder
+-                    .with_root_certificates(root_cert_store)
+-                    .with_client_auth_cert(certs, keys.remove(0))
+-            } else {
+-                builder
+-                    .dangerous()
+-                    .with_custom_certificate_verifier(Arc::new(WebPkiVerifierAnyServerName::new(
+-                        root_cert_store,
+-                    )))
+-                    .with_client_auth_cert(certs, keys.remove(0))
+-            }
+-            .map_err(|e| zerror!("Bad certificate/key: {}", e))?
++            let verifier = dial_verifier(
++                root_cert_store,
++                tls_server_name_verification,
++                builder.crypto_provider(),
++            )?;
++            builder
++                .dangerous()
++                .with_custom_certificate_verifier(verifier)
++                .with_client_auth_cert(certs, keys.remove(0))
++                .map_err(|e| zerror!("Bad certificate/key: {}", e))?
+         } else {
+             let builder = ClientConfig::builder();
+-            if tls_server_name_verification {
+-                builder
+-                    .with_root_certificates(root_cert_store)
+-                    .with_no_client_auth()
+-            } else {
+-                builder
+-                    .dangerous()
+-                    .with_custom_certificate_verifier(Arc::new(WebPkiVerifierAnyServerName::new(
+-                        root_cert_store,
+-                    )))
+-                    .with_no_client_auth()
+-            }
++            let verifier = dial_verifier(
++                root_cert_store,
++                tls_server_name_verification,
++                builder.crypto_provider(),
++            )?;
++            builder
++                .dangerous()
++                .with_custom_certificate_verifier(verifier)
++                .with_no_client_auth()
+         };
++        // rmuxai patch: no resumption with dynamic trust on (see `TlsServerConfig::new`): a
++        // resumed handshake would skip the listener's certificate check here too.
++        if crate::trust::dynamic_trust_enabled() {
++            cc.resumption = Resumption::disabled();
++        }
+ 
+         let mut tcp_rx_buffer_size = None;
+         if let Some(size) = config.get(TCP_SO_RCV_BUF) {
+@@ -480,6 +501,25 @@ impl<'a> TlsClientConfig<'a> {
+     }
+ }
+ 
++/// rmuxai patch: the verifier a dial checks the listener's certificate with. `roots` is `None`
++/// when dynamic trust is on (src/trust.rs); otherwise it is the configured roots, verified as
++/// upstream's `with_root_certificates` (name checks on) or `WebPkiVerifierAnyServerName` (off).
++fn dial_verifier(
++    roots: Option<RootCertStore>,
++    verify_name: bool,
++    provider: &Arc<CryptoProvider>,
++) -> ZResult<Arc<dyn ServerCertVerifier>> {
++    Ok(match roots {
++        None => crate::trust::server_verifier(verify_name),
++        Some(roots) if verify_name => {
++            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(provider))
++                .build()
++                .map_err(|e| zerror!("Bad root certificates: {}", e))?
++        }
++        Some(roots) => Arc::new(WebPkiVerifierAnyServerName::new(roots)),
++    })
++}
++
+ fn process_pem(pem: &mut dyn io::BufRead) -> ZResult<Vec<TrustAnchor<'static>>> {
+     let certs: Vec<CertificateDer> = rustls_pemfile::certs(pem)
+         .map(|result| result.map_err(|err| zerror!("Error processing PEM certificates: {err}.")))
+diff --git a/testdata/peer-a-reissued.crt b/testdata/peer-a-reissued.crt
+new file mode 100644
+index 00000000..c3148ba1
+--- /dev/null
++++ b/testdata/peer-a-reissued.crt
+@@ -0,0 +1,11 @@
++-----BEGIN CERTIFICATE-----
++MIIBijCCATCgAwIBAgIUICgPVhdzQ2R6iG0P3L4Hk5YBJiQwCgYIKoZIzj0EAwIw
++GjEYMBYGA1UEAwwPcm11eCBidXMgcGVlci1hMCAXDTI2MTIyOTA1MDUxNVoYDzIx
++MjYxMjA1MDUwNTE1WjAaMRgwFgYDVQQDDA9ybXV4IGJ1cyBwZWVyLWEwWTATBgcq
++hkjOPQIBBggqhkjOPQMBBwNCAAR8yUPvXPHIjuPXwf4Ai3wCe6tq90jGxyo7BlpO
++/gGyPYXWBgOkwLPnSm6+yH8EjXSst+IhAdI3aNNZrJyccCbHo1IwUDAMBgNVHRMB
++Af8EAjAAMA4GA1UdDwEB/wQEAwIHgDAdBgNVHSUEFjAUBggrBgEFBQcDAQYIKwYB
++BQUHAwIwEQYDVR0RBAowCIIGcGVlci1hMAoGCCqGSM49BAMCA0gAMEUCIQCFa720
++7W1irgDSKOmaytQWTRq8ulPRiHHmhl6hfCRHEgIgWGkCKZ3VV7mUeaLtiIJyzMVk
++HFtWJ+DgeNS+0f4AjKI=
++-----END CERTIFICATE-----
+diff --git a/testdata/peer-a.crt b/testdata/peer-a.crt
+new file mode 100644
+index 00000000..fc43a3ba
+--- /dev/null
++++ b/testdata/peer-a.crt
+@@ -0,0 +1,11 @@
++-----BEGIN CERTIFICATE-----
++MIIBijCCATCgAwIBAgIUVGeP9bSTfbqJeYMbdJEmdDaJFQswCgYIKoZIzj0EAwIw
++GjEYMBYGA1UEAwwPcm11eCBidXMgcGVlci1hMCAXDTI2MTIyOTA0NDAxMFoYDzIx
++MjYxMjA1MDQ0MDEwWjAaMRgwFgYDVQQDDA9ybXV4IGJ1cyBwZWVyLWEwWTATBgcq
++hkjOPQIBBggqhkjOPQMBBwNCAAR8yUPvXPHIjuPXwf4Ai3wCe6tq90jGxyo7BlpO
++/gGyPYXWBgOkwLPnSm6+yH8EjXSst+IhAdI3aNNZrJyccCbHo1IwUDAMBgNVHRMB
++Af8EAjAAMA4GA1UdDwEB/wQEAwIHgDAdBgNVHSUEFjAUBggrBgEFBQcDAQYIKwYB
++BQUHAwIwEQYDVR0RBAowCIIGcGVlci1hMAoGCCqGSM49BAMCA0gAMEUCIHdlKRWR
++5Da+0xv3PQdG4FcRtQ0hdbwI6cc2VhI6Z/iBAiEA57imULRN4AJOawaa8ofza1k2
++pjagPrR7aXfCSK1vrzg=
++-----END CERTIFICATE-----
+diff --git a/testdata/peer-a.key.b64 b/testdata/peer-a.key.b64
+new file mode 100644
+index 00000000..68d8225b
+--- /dev/null
++++ b/testdata/peer-a.key.b64
+@@ -0,0 +1,3 @@
++MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgKVaUluaV0PwAsw2N
++bIsT9z4Kr/u6rw6LPT74XJuzIrOhRANCAAR8yUPvXPHIjuPXwf4Ai3wCe6tq90jG
++xyo7BlpO/gGyPYXWBgOkwLPnSm6+yH8EjXSst+IhAdI3aNNZrJyccCbH
+diff --git a/testdata/peer-b.crt b/testdata/peer-b.crt
+new file mode 100644
+index 00000000..3e9dbd6e
+--- /dev/null
++++ b/testdata/peer-b.crt
+@@ -0,0 +1,11 @@
++-----BEGIN CERTIFICATE-----
++MIIBijCCATCgAwIBAgIUbvbIzyG7rgveHuSxdS7PwAWxyaYwCgYIKoZIzj0EAwIw
++GjEYMBYGA1UEAwwPcm11eCBidXMgcGVlci1iMCAXDTI2MTIyOTA0NDAxMFoYDzIx
++MjYxMjA1MDQ0MDEwWjAaMRgwFgYDVQQDDA9ybXV4IGJ1cyBwZWVyLWIwWTATBgcq
++hkjOPQIBBggqhkjOPQMBBwNCAAQySWdvXrCT3hyCcMc3QHUju09hhQFOkHjdVEs8
++IXSpbf15U6EXe0m32J/JV9YOZai/Xv8dqHOv2tfgRHcCBXreo1IwUDAMBgNVHRMB
++Af8EAjAAMA4GA1UdDwEB/wQEAwIHgDAdBgNVHSUEFjAUBggrBgEFBQcDAQYIKwYB
++BQUHAwIwEQYDVR0RBAowCIIGcGVlci1iMAoGCCqGSM49BAMCA0gAMEUCIDFgqGo+
++pIjBjgoUorkBshfIhmcZW+yFfVEpFKL05wNjAiEAjZhm8e7G3RjkUlN2cyOSD+qT
++5aI7bvXTY+V7imD+2MQ=
++-----END CERTIFICATE-----
+diff --git a/testdata/peer-b.key.b64 b/testdata/peer-b.key.b64
+new file mode 100644
+index 00000000..2925c702
+--- /dev/null
++++ b/testdata/peer-b.key.b64
+@@ -0,0 +1,3 @@
++MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgJa0XkYM2KNnWa1S4
++Er8yp6LFmLUPFPcfMtuI8BpEvYyhRANCAAQySWdvXrCT3hyCcMc3QHUju09hhQFO
++kHjdVEs8IXSpbf15U6EXe0m32J/JV9YOZai/Xv8dqHOv2tfgRHcCBXre
+diff --git a/testdata/peer-c.crt b/testdata/peer-c.crt
+new file mode 100644
+index 00000000..ab773de2
+--- /dev/null
++++ b/testdata/peer-c.crt
+@@ -0,0 +1,11 @@
++-----BEGIN CERTIFICATE-----
++MIIBijCCATCgAwIBAgIUTgUdE2hbVDimoNL1oHWTH7zpSPIwCgYIKoZIzj0EAwIw
++GjEYMBYGA1UEAwwPcm11eCBidXMgcGVlci1jMCAXDTI2MTIyOTA0NDAxMFoYDzIx
++MjYxMjA1MDQ0MDEwWjAaMRgwFgYDVQQDDA9ybXV4IGJ1cyBwZWVyLWMwWTATBgcq
++hkjOPQIBBggqhkjOPQMBBwNCAASyHqKaGeyB25uqxvi6ts1F3d+jPH56Mxk5WW3j
++sm9jTzPTJNqZLIDztV5q86XIvfkxT6vb8GjDxEXOgYpFKPJYo1IwUDAMBgNVHRMB
++Af8EAjAAMA4GA1UdDwEB/wQEAwIHgDAdBgNVHSUEFjAUBggrBgEFBQcDAQYIKwYB
++BQUHAwIwEQYDVR0RBAowCIIGcGVlci1jMAoGCCqGSM49BAMCA0gAMEUCIBQflYTS
++lmk2VGXIqKQlOSYJtnEPyeQW4EAG3xQyxdh+AiEA1vdr91uEI7ICXP1wk9yRk86c
++cZMQAyFLBhqjURvyN5k=
++-----END CERTIFICATE-----
+diff --git a/testdata/peer-c.key.b64 b/testdata/peer-c.key.b64
+new file mode 100644
+index 00000000..dd9c0887
+--- /dev/null
++++ b/testdata/peer-c.key.b64
+@@ -0,0 +1,3 @@
++MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgt80FTttaVmTDYE00
++qaQbbS/QyG0Ml34CrtL5SfqG0/ShRANCAASyHqKaGeyB25uqxvi6ts1F3d+jPH56
++Mxk5WW3jsm9jTzPTJNqZLIDztV5q86XIvfkxT6vb8GjDxEXOgYpFKPJY

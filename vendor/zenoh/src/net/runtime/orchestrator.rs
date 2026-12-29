@@ -902,10 +902,10 @@ impl Runtime {
             period: ConnectionRetryPeriod,
             wait_time: Duration,
             cancellation_token: CancellationToken,
-        ) -> Option<(EndPoint, ConnectionRetryPeriod)> {
+        ) -> Option<(EndPoint, ConnectionRetryPeriod, CancellationToken)> {
             tokio::select! {
                 _ = tokio::time::sleep(wait_time) => {
-                    Some((peer, period))
+                    Some((peer, period, cancellation_token))
                 }
                 _ = cancellation_token.cancelled() => {
                     None
@@ -916,31 +916,40 @@ impl Runtime {
         let mut connected_peers = Vec::new();
 
         let mut tasks = FuturesUnordered::new();
-        let cancellation_token = self.get_cancellation_token();
 
         for peer in peers {
             let retry_config = self.get_connect_retry_config(&peer);
             let period = retry_config.period();
+            // The endpoint's own token (a child of the runtime's): cancelled when the runtime
+            // closes, or when `update_connect_endpoints` removes the endpoint.
+            let cancellation_token = self.connect_token(&peer);
             tasks.push(wait_next_peer_retry(
                 peer,
                 period,
                 Duration::ZERO,
-                cancellation_token.clone(),
+                cancellation_token,
             ));
         }
 
         while let Some(task) = tasks.next().await {
-            if let Some((peer, mut period)) = task {
+            if let Some((peer, mut period, cancellation_token)) = task {
                 tracing::debug!(
                     "Try to connect: {:?}: global timeout: {:?}, retry: {:?}",
                     peer,
                     self.get_global_connect_timeout(),
                     self.get_connect_retry_config(&peer)
                 );
-                let result = self
-                    .manager()
-                    .open_transport_unicast(peer.clone())
-                    .await
+                // The whole attempt races the token, not only the wait between attempts: a link
+                // may sleep inside the open (zenoh-link-tls's dial backoff does).
+                let opened = tokio::select! {
+                    biased;
+                    _ = cancellation_token.cancelled() => {
+                        tracing::debug!("Connector for configured peer {} stopped", peer);
+                        continue;
+                    }
+                    opened = self.manager().open_transport_unicast(peer.clone()) => opened,
+                };
+                let result = opened
                     .and_then(|transport| -> ZResult<_> {
                         let zid = transport.get_zid()?;
                         let cb = transport
@@ -974,7 +983,7 @@ impl Runtime {
                             peer,
                             period,
                             wait_time,
-                            cancellation_token.clone(),
+                            cancellation_token,
                         ));
                     }
                 }
@@ -1446,6 +1455,118 @@ impl Runtime {
                 let _ = runtime.peer_connector_retry(endpoint).await;
             });
         }
+    }
+
+    /// The flattened `connect.endpoints` of the live config, for this runtime's mode.
+    fn configured_connect_endpoints(&self) -> Vec<EndPoint> {
+        Self::connect_endpoints_of(&self.state.config.lock(), self.state.whatami)
+    }
+
+    fn connect_endpoints_of(config: &zenoh_config::Config, whatami: WhatAmI) -> Vec<EndPoint> {
+        let mut peers: Vec<EndPoint> = vec![];
+        for group in config.connect().endpoints().get(whatami).unwrap_or(&vec![]) {
+            for peer in group.as_vec() {
+                if !peers.contains(&peer) {
+                    peers.push(peer);
+                }
+            }
+        }
+        peers
+    }
+
+    /// The token that stops `peer`'s connector: a child of the runtime's token, kept for as
+    /// long as `peer` is in `connect.endpoints`. A connector that starts for an endpoint no
+    /// longer configured (a redial racing `update_connect_endpoints`) gets a cancelled token.
+    fn connect_token(&self, peer: &EndPoint) -> CancellationToken {
+        // Lock order: connect_tokens, then the config.
+        let mut tokens = zlock!(self.state.connect_tokens);
+        if let Some(token) = tokens.get(peer) {
+            return token.clone();
+        }
+        let token = self.get_cancellation_token().child_token();
+        if self.configured_connect_endpoints().contains(peer) {
+            tokens.insert(peer.clone(), token.clone());
+        } else {
+            token.cancel();
+        }
+        token
+    }
+
+    /// Replaces the live `connect.endpoints` with `new`'s, without restarting the runtime.
+    ///
+    /// The live config is written, because `closed_link` and `closed_session` read it to decide
+    /// on a redial. An endpoint that is no longer listed has its connector stopped, an open in
+    /// flight included; its live transport, if any, is left alone. An endpoint that is new gets
+    /// a connector in the background, by the same rules as at startup (`connect.retry`), except
+    /// that this never waits for it. Router and peer modes only: a client's single link is
+    /// chosen at startup.
+    #[cfg(feature = "unstable")]
+    pub(crate) async fn update_connect_endpoints(&self, new: &zenoh_config::Config) -> ZResult<()> {
+        if self.whatami() == WhatAmI::Client {
+            bail!("connect.endpoints can't be updated on a running client")
+        }
+        if self.is_closed() {
+            bail!("connect.endpoints can't be updated: the runtime is closed")
+        }
+        // Everything that can fail comes before the first change.
+        let new_peers = Self::connect_endpoints_of(new, self.state.whatami);
+        let inspector = LocatorInspector::default();
+        for peer in &new_peers {
+            if inspector.is_multicast(&peer.to_locator()).await? {
+                bail!("Forbidden multicast endpoint in connect list!")
+            }
+        }
+
+        let added: Vec<EndPoint> = {
+            let mut tokens = zlock!(self.state.connect_tokens);
+            let old_peers = {
+                let mut config = self.state.config.lock();
+                let old_peers = Self::connect_endpoints_of(&config, self.state.whatami);
+                config.connect.endpoints = new.connect.endpoints.clone();
+                old_peers
+            };
+            for peer in old_peers.iter().filter(|p| !new_peers.contains(p)) {
+                tracing::debug!("Configured peer {} removed", peer);
+                if let Some(token) = tokens.remove(peer) {
+                    token.cancel();
+                }
+            }
+            new_peers
+                .into_iter()
+                .filter(|p| !old_peers.contains(p))
+                .collect()
+        };
+
+        for peer in added {
+            tracing::debug!("Configured peer {} added", peer);
+            let retry_config = self.get_connect_retry_config(&peer);
+            if retry_config.timeout().is_zero() || self.get_global_connect_timeout().is_zero() {
+                // One attempt, no retry.
+                let this = self.clone();
+                self.spawn(async move {
+                    let _ = this.peer_connector(peer).await;
+                });
+            } else {
+                self.spawn_peer_connector(peer).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Replaces the live `access_control` with `new`'s and applies it to every live face,
+    /// without reconnecting anything.
+    ///
+    /// The interceptor factories are rebuilt from the live config with only `access_control`
+    /// replaced, so the other interceptors keep their settings. An ACL that doesn't build is
+    /// an error and changes nothing. Callers serialize their calls.
+    #[cfg(feature = "unstable")]
+    pub(crate) fn update_access_control(&self, new: &zenoh_config::Config) -> ZResult<()> {
+        // The config lock is not held across the routing tables' lock.
+        let mut candidate = self.state.config.lock().clone();
+        candidate.access_control = new.access_control.clone();
+        self.router().tables.update_config(&candidate)?;
+        self.state.config.lock().access_control = candidate.access_control.clone();
+        Ok(())
     }
 
     #[allow(dead_code)]

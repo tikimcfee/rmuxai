@@ -524,6 +524,8 @@ impl Debug for Tables {
 impl TablesLock {
     #[allow(dead_code)]
     pub(crate) fn update_config(&self, config: &Config) -> ZResult<()> {
+        // Built before anything changes: a config that doesn't build leaves the tables as-is.
+        let interceptors = interceptor_factories(config)?;
         let mut tables = zwrite!(self.tables);
         #[cfg(feature = "stats")]
         {
@@ -533,7 +535,7 @@ impl TablesLock {
                 config.stats.filters().iter().map(|k| &*k.key),
             );
         }
-        tables.data.interceptors = interceptor_factories(config)?;
+        tables.data.interceptors = interceptors;
         drop(tables);
         let tables = zread!(self.tables);
         let version = tables

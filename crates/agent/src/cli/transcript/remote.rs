@@ -180,7 +180,7 @@ fn format_transcript_dial_error(
             let msg = sanitize_one_line(&e.message);
             match e.code {
                 StreamErrorCode::NoHost => anyhow::anyhow!(
-                    "{host} is not linked on the bus; link it with agent bus trust <{host}.pub.json> and agent bus restart"
+                    "{host} is not linked on the bus; link it with agent bus trust <{host}.pub.json>"
                 ),
                 StreamErrorCode::HostOffline => anyhow::anyhow!(
                     "{host} is not linked on the bus (offline); check agent bus status or run agent bus start on {host}"

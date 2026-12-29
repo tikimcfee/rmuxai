@@ -2642,6 +2642,38 @@ impl Session {
         self.0.runtime.static_runtime()
     }
 
+    #[cfg(feature = "unstable")]
+    fn reloadable_runtime(&self) -> ZResult<&crate::net::runtime::Runtime> {
+        match self.0.runtime.static_runtime() {
+            Some(runtime) => Ok(runtime),
+            None => bail!("this session doesn't own its runtime"),
+        }
+    }
+
+    /// Replaces the running session's `access_control` with `new`'s.
+    ///
+    /// Nothing reconnects: the access control of every face that is already up is rebuilt.
+    /// Only `access_control` is read from `new`. An ACL that doesn't build is an error and
+    /// changes nothing. Messages are judged by the new rules from then on; a declaration the
+    /// old rules refused is not replayed. Callers serialize their calls.
+    #[zenoh_macros::unstable]
+    pub fn update_access_control(&self, new: &crate::api::config::Config) -> ZResult<()> {
+        self.reloadable_runtime()?.update_access_control(&new.0)
+    }
+
+    /// Replaces the running session's `connect.endpoints` with `new`'s, without restarting.
+    ///
+    /// Only `connect.endpoints` is read from `new`. An endpoint that is no longer listed is
+    /// not dialed again, and a dial in flight is dropped; a transport already open to it stays
+    /// open. An endpoint that is new is dialed in the background, by the same `connect.retry`
+    /// rules as at startup. Endpoints in both lists are untouched. Router and peer modes only.
+    #[zenoh_macros::unstable]
+    pub async fn update_connect_endpoints(&self, new: &crate::api::config::Config) -> ZResult<()> {
+        self.reloadable_runtime()?
+            .update_connect_endpoints(&new.0)
+            .await
+    }
+
     // Important: this function should be called while state lock is being held, to ensure that
     // on_cancel callback will not be fired until query is registered.
     #[cfg(not(feature = "unstable"))]

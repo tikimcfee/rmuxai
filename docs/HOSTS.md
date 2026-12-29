@@ -148,10 +148,11 @@ agent bus status                                # running? which peers are linke
 agent bus ops --json                            # ops compiled into this build and default remote ops
 ```
 
-The bus runs in `g3d-termd` session `rmux-bus`. `agent bus restart` restarts it
-with the settings it runs with (`--listen`, `--remote-ops`); run it after
-`trust`. The bus reads trust when it starts, so every trust change applies on
-a restart. Give restart one of those flags
+The bus runs in `g3d-termd` session `rmux-bus`. Peer trust changes (`agent
+bus trust`, `untrust`, and `trust --renames`) reload a running bus live over
+its local `reload_trust` queryable without restarting (`--no-reload` skips
+the live reload). `agent bus restart` restarts it with the settings it runs
+with (`--listen`, `--remote-ops`). Give restart one of those flags
 to change just that setting (`--remote-ops` takes `default`, `all`, or an
 explicit comma list). `start` and `restart` save the settings
 (`bus/settings.json`), and a later `agent bus start` without flags uses them,
@@ -199,8 +200,8 @@ to overwrite a live ad-hoc daemon or boot out an active LaunchAgent without
 Dropping a peer, or renaming a host:
 
 ```bash
-agent bus untrust old-laptop      # removes its bundle and ssh destination, restarts the bus
-                                  # (--no-restart: later, with agent bus restart)
+agent bus untrust old-laptop      # removes its bundle and ssh destination, reloads the bus live
+                                  # (--no-reload: later, with agent bus restart)
 agent bus rename studio           # this host is now "studio": same keys, the certificate
                                   # signed again under the new name, bus restarted as studio
 # copy the printed studio.pub.json to each peer, then on each:
@@ -212,7 +213,7 @@ runs to drop it too); untrusting the hub leaves this host reaching no
 other host. A rename keeps the keys, so `trust --renames` checks the new
 bundle has the old name's key and pin before replacing it, rewrites that
 host's references to the old name (its agents' `spawned_by`, friction
-links, the `bus ssh` destination), and restarts the bus. A plain `trust`
+links, the `bus ssh` destination), and reloads the running bus live. A plain `trust`
 of a bundle with a trusted peer's keys is refused and points at
 `--renames`. Until the hub has re-trusted a renamed leaf, the leaf links
 but requests to `name@<new>` don't reach it. Former names stay aliases on

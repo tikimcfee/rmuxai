@@ -51,9 +51,12 @@ test:
 	fi
 	$(MAKE) --no-print-directory test-vendor
 
-# Deterministic unit tests inside excluded vendored crates (own Cargo.lock and target dir).
+# Deterministic unit tests inside excluded vendored crates: vendor/zenoh has its own Cargo.lock
+# and target dir; vendor/zenoh-link-tls builds from the workspace lock (it is a [patch]).
+# unstable: the reload-peers tests call the unstable Session methods agent-busd uses.
 test-vendor:
-	CARGO_TARGET_DIR=$(VENDOR_TARGET_DIR) $(CARGO) test --manifest-path vendor/zenoh/Cargo.toml --locked --features test --lib -- network::tests net::tests::regions::interest api::session::tests
+	CARGO_TARGET_DIR=$(VENDOR_TARGET_DIR) $(CARGO) test --manifest-path vendor/zenoh/Cargo.toml --locked --features test,unstable --lib -- network::tests net::tests::regions::interest api::session::tests tests::reload_peers
+	$(CARGO) test -p zenoh-link-tls --locked --lib
 
 # Formatting first: it takes a second and needs no build (make fmt fixes it).
 lint:

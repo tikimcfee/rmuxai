@@ -105,15 +105,52 @@ pub struct LinkPeer {
     pub cert_pem: String,
 }
 
+/// Complete router plan derived from a [`RouterSpec`]: the parsed Zenoh config
+/// alongside the exact TLS trust-anchor PEM bundle, allowed peer certificate
+/// DERs (matching `linked` in order), connect endpoints, and linked peers.
+/// Both startup and live peer-trust reload build from this so they cannot diverge.
+pub struct RouterPlan {
+    pub config: zenoh::Config,
+    pub trust_pem: Vec<u8>,
+    pub allowed_cert_ders: Vec<Vec<u8>>,
+    pub connect: Vec<String>,
+    pub linked: Vec<LinkPeer>,
+}
+
+struct BuiltRouterPlan {
+    json: Value,
+    trust_pem: Vec<u8>,
+    allowed_cert_ders: Vec<Vec<u8>>,
+    connect: Vec<String>,
+    linked: Vec<LinkPeer>,
+}
+
+/// Builds the full router plan for this host (see the module docs).
+pub fn router_plan(spec: &RouterSpec<'_>) -> anyhow::Result<RouterPlan> {
+    check_bus_socket_path_len(spec.dir)?;
+    let built = build_router_plan(spec)?;
+    let config = zenoh::Config::from_json5(&built.json.to_string())
+        .map_err(|e| anyhow::anyhow!("bus router config: {e}"))?;
+    Ok(RouterPlan {
+        config,
+        trust_pem: built.trust_pem,
+        allowed_cert_ders: built.allowed_cert_ders,
+        connect: built.connect,
+        linked: built.linked,
+    })
+}
+
 /// The router configuration for this host (see the module docs).
 pub fn router_config(spec: &RouterSpec<'_>) -> anyhow::Result<zenoh::Config> {
-    check_bus_socket_path_len(spec.dir)?;
-    zenoh::Config::from_json5(&router_json(spec)?.to_string())
-        .map_err(|e| anyhow::anyhow!("bus router config: {e}"))
+    Ok(router_plan(spec)?.config)
 }
 
 /// The router configuration as JSON (what [`router_config`] parses; tests read it).
 pub fn router_json(spec: &RouterSpec<'_>) -> anyhow::Result<Value> {
+    Ok(build_router_plan(spec)?.json)
+}
+
+fn build_router_plan(spec: &RouterSpec<'_>) -> anyhow::Result<BuiltRouterPlan> {
     let self_host = spec.id.host.as_str();
     let remote_ops: Vec<String> = match spec.remote_ops {
         Some(ops) => match validate_remote_ops_tokens(ops) {
@@ -134,17 +171,19 @@ pub fn router_json(spec: &RouterSpec<'_>) -> anyhow::Result<Value> {
 
     let mut listen = vec![json!(local_locator(spec.dir))];
     let mut connect = Vec::new();
-    let (linked, acl) = match spec.listen {
+    let (linked, allowed_cert_ders, acl) = match spec.listen {
         Some(addr) => {
             listen.push(json!(format!("tls/{addr}")));
-            let linked = spec
-                .peers
-                .iter()
-                .map(link_peer)
-                .collect::<anyhow::Result<Vec<_>>>()?;
+            let mut linked = Vec::with_capacity(spec.peers.len());
+            let mut allowed_cert_ders = Vec::with_capacity(spec.peers.len());
+            for p in spec.peers {
+                let (lp, der) = link_peer_with_der(p)?;
+                linked.push(lp);
+                allowed_cert_ders.push(der);
+            }
             check_names(&own_names, &self_cn, &linked)?;
             let acl = hub_acl(self_host, &linked, &remote_ops);
-            (linked, acl)
+            (linked, allowed_cert_ders, acl)
         }
         None => {
             let hubs: Vec<&PeerBundle> = spec.peers.iter().filter(|p| !p.url.is_empty()).collect();
@@ -157,13 +196,13 @@ pub fn router_json(spec: &RouterSpec<'_>) -> anyhow::Result<Value> {
             }
             match hubs.first() {
                 Some(hub) => {
-                    let peer = link_peer(hub)?;
+                    let (peer, der) = link_peer_with_der(hub)?;
                     check_names(&own_names, &self_cn, std::slice::from_ref(&peer))?;
-                    connect.push(json!(hub_endpoint(&hub.url)?));
+                    connect.push(hub_endpoint(&hub.url)?);
                     let acl = leaf_acl(self_host, &peer, &remote_ops);
-                    (vec![peer], acl)
+                    (vec![peer], vec![der], acl)
                 }
-                None => (Vec::new(), leaf_acl_alone(self_host)),
+                None => (Vec::new(), Vec::new(), leaf_acl_alone(self_host)),
             }
         }
     };
@@ -181,17 +220,22 @@ pub fn router_json(spec: &RouterSpec<'_>) -> anyhow::Result<Value> {
         "verify_name_on_connect": false,
         "close_link_on_expiration": false,
     });
-    if !linked.is_empty() {
+    let trust_pem = if !linked.is_empty() {
         let bundle: String = linked.iter().map(|p| p.cert_pem.as_str()).collect();
-        tls["root_ca_certificate_base64"] = json!(b64(bundle.as_bytes()));
+        bundle.into_bytes()
     } else if spec.listen.is_some() {
         // A hub that trusts no peer yet still listens (as the NATS hub did with an empty pin
         // set), and mutual TLS needs a root to start. Its own certificate is one no peer can
         // present without this host's key, so every peer is still refused.
-        tls["root_ca_certificate_base64"] = json!(b64(&spec.id.cert_pem));
+        spec.id.cert_pem.clone()
+    } else {
+        Vec::new()
+    };
+    if !trust_pem.is_empty() {
+        tls["root_ca_certificate_base64"] = json!(b64(&trust_pem));
     }
 
-    Ok(json!({
+    let json = json!({
         "mode": "router",
         "metadata": { "name": format!("agent-busd {self_host}") },
         "listen": { "endpoints": listen, "exit_on_failure": true },
@@ -212,7 +256,15 @@ pub fn router_json(spec: &RouterSpec<'_>) -> anyhow::Result<Value> {
             },
         },
         "access_control": acl,
-    }))
+    });
+
+    Ok(BuiltRouterPlan {
+        json,
+        trust_pem,
+        allowed_cert_ders,
+        connect,
+        linked,
+    })
 }
 
 /// A local client's session: a client of this host's router, over its unix socket.
@@ -242,6 +294,10 @@ pub fn hub_endpoint(url: &str) -> anyhow::Result<String> {
 
 /// A trusted peer's certificate, checked against its pin, and its common name.
 pub fn link_peer(p: &PeerBundle) -> anyhow::Result<LinkPeer> {
+    Ok(link_peer_with_der(p)?.0)
+}
+
+fn link_peer_with_der(p: &PeerBundle) -> anyhow::Result<(LinkPeer, Vec<u8>)> {
     if p.cert.is_empty() {
         anyhow::bail!(
             "trusted peer {} has no certificate in its bundle: on {}, run `agent bus export`, then `agent bus trust` the new bundle here",
@@ -260,13 +316,17 @@ pub fn link_peer(p: &PeerBundle) -> anyhow::Result<LinkPeer> {
         );
     }
     let cn = cert_common_name(&der).map_err(|e| anyhow::anyhow!("trusted peer {}: {e}", p.host))?;
-    let mut cert_pem = p.cert.trim_end().to_string();
-    cert_pem.push('\n');
-    Ok(LinkPeer {
-        host: p.host.clone(),
-        cn,
-        cert_pem,
-    })
+    // The trust anchors are built from this text, so it is re-encoded from the one
+    // certificate checked above: nothing else in the bundle's text can reach them.
+    let cert_pem = cert_der_pem(&der);
+    Ok((
+        LinkPeer {
+            host: p.host.clone(),
+            cn,
+            cert_pem,
+        },
+        der,
+    ))
 }
 
 /// The access-control list knows a linked host by its certificate's common name, so no two
@@ -801,12 +861,51 @@ fn b64(data: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(data)
 }
 
-/// The DER of the first certificate in a PEM text.
+const PEM_CERT_BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+const PEM_CERT_END: &str = "-----END CERTIFICATE-----";
+
+/// The DER of the certificate in a PEM text that holds exactly one `CERTIFICATE`
+/// section and nothing else but surrounding whitespace. A peer's bundle pins one
+/// certificate; a second section (another certificate, a key, any other label) or
+/// stray text would ride along into the trust anchors unpinned, so it is refused.
 pub fn pem_cert_der(pem: &[u8]) -> anyhow::Result<Vec<u8>> {
     use rustls_pki_types::CertificateDer;
     use rustls_pki_types::pem::PemObject;
-    let der = CertificateDer::from_pem_slice(pem).map_err(|e| anyhow::anyhow!("{e}"))?;
+    const ONE: &str = "must hold exactly one PEM CERTIFICATE section and nothing else";
+    let text = std::str::from_utf8(pem)
+        .map_err(|_| anyhow::anyhow!("{ONE}: the text is not UTF-8"))?
+        .trim();
+    if !text.starts_with(PEM_CERT_BEGIN) || !text.ends_with(PEM_CERT_END) {
+        anyhow::bail!("{ONE}: it must start with {PEM_CERT_BEGIN} and end with {PEM_CERT_END}");
+    }
+    if text.matches("-----BEGIN ").count() != 1 || text.matches("-----END ").count() != 1 {
+        anyhow::bail!("{ONE}: it holds more than one PEM section");
+    }
+    let der =
+        CertificateDer::from_pem_slice(text.as_bytes()).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let (rest, _) = X509Certificate::from_der(der.as_ref())
+        .map_err(|e| anyhow::anyhow!("parsing certificate: {e}"))?;
+    if !rest.is_empty() {
+        anyhow::bail!("{ONE}: {} bytes follow the certificate", rest.len());
+    }
     Ok(der.to_vec())
+}
+
+/// A certificate's DER as canonical PEM: one `CERTIFICATE` section, base64 in
+/// 64-column lines, `\n` line ends, ending with a newline.
+pub fn cert_der_pem(der: &[u8]) -> String {
+    let body = b64(der);
+    let mut out = String::with_capacity(body.len() + body.len() / 64 + 64);
+    out.push_str(PEM_CERT_BEGIN);
+    out.push('\n');
+    for line in body.as_bytes().chunks(64) {
+        // base64 output is ASCII, so any chunk is valid UTF-8.
+        out.push_str(std::str::from_utf8(line).expect("base64 is ASCII"));
+        out.push('\n');
+    }
+    out.push_str(PEM_CERT_END);
+    out.push('\n');
+    out
 }
 
 /// A certificate's subject common name: what Zenoh's access-control list matches a TLS link
@@ -960,5 +1059,197 @@ mod tests {
             !leaf_acl_no_nudge.contains("dp_nudge"),
             "{leaf_acl_no_nudge}"
         );
+    }
+
+    #[test]
+    fn router_plan_matches_router_json_across_topologies() {
+        let root = tempfile::tempdir().unwrap();
+        let hub_dir = root.path().join("hub");
+        let leaf_dir = root.path().join("leaf");
+        let peer_a_dir = root.path().join("peer-a");
+        let peer_b_dir = root.path().join("peer-b");
+        for d in [&hub_dir, &leaf_dir, &peer_a_dir, &peer_b_dir] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let hub_id = crate::identity::init_identity(&hub_dir, "hub").unwrap();
+        let leaf_id = crate::identity::init_identity(&leaf_dir, "leaf").unwrap();
+        let peer_a_id = crate::identity::init_identity(&peer_a_dir, "peer-a").unwrap();
+        let peer_b_id = crate::identity::init_identity(&peer_b_dir, "peer-b").unwrap();
+
+        let hub_bundle = hub_id.public_bundle("tls://hub.lan:7422");
+        let peer_a_bundle = peer_a_id.public_bundle("");
+        let peer_b_bundle = peer_b_id.public_bundle("");
+
+        let assert_matches = |label: &str, spec: &RouterSpec<'_>| -> RouterPlan {
+            let plan = router_plan(spec).unwrap_or_else(|e| panic!("{label}: router_plan: {e:#}"));
+            let json = router_json(spec).unwrap_or_else(|e| panic!("{label}: router_json: {e:#}"));
+            let json_connect: Vec<String> = json["connect"]["endpoints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap().to_string())
+                .collect();
+            assert_eq!(plan.connect, json_connect, "{label}: connect mismatch");
+
+            let json_root_ca = json["transport"]["link"]["tls"]
+                .get("root_ca_certificate_base64")
+                .and_then(|v| v.as_str());
+            if plan.trust_pem.is_empty() {
+                assert!(
+                    json_root_ca.is_none(),
+                    "{label}: empty trust_pem but router_json set root_ca_certificate_base64"
+                );
+            } else {
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(json_root_ca.expect("root_ca_certificate_base64 missing"))
+                    .unwrap();
+                assert_eq!(plan.trust_pem, decoded, "{label}: trust_pem mismatch");
+            }
+
+            let expected_ders: Vec<Vec<u8>> = plan
+                .linked
+                .iter()
+                .map(|lp| pem_cert_der(lp.cert_pem.as_bytes()).unwrap())
+                .collect();
+            assert_eq!(
+                plan.allowed_cert_ders, expected_ders,
+                "{label}: allowed_cert_ders must match linked in order"
+            );
+            plan
+        };
+
+        // 1. Hub with peers.
+        let hub_peers = [peer_a_bundle.clone(), peer_b_bundle.clone()];
+        let p = assert_matches(
+            "hub-with-peers",
+            &RouterSpec {
+                dir: &hub_dir,
+                id: &hub_id,
+                peers: &hub_peers,
+                listen: Some("0.0.0.0:7422"),
+                remote_ops: None,
+            },
+        );
+        assert!(p.connect.is_empty());
+        assert_eq!(
+            p.linked.iter().map(|l| l.host.as_str()).collect::<Vec<_>>(),
+            vec!["peer-a", "peer-b"]
+        );
+        assert_eq!(
+            p.allowed_cert_ders,
+            vec![peer_a_id.cert_der.clone(), peer_b_id.cert_der.clone()]
+        );
+
+        // 2. Hub with no peers: trust_pem is own cert, allowed_cert_ders is empty.
+        let p = assert_matches(
+            "hub-with-none",
+            &RouterSpec {
+                dir: &hub_dir,
+                id: &hub_id,
+                peers: &[],
+                listen: Some("0.0.0.0:7422"),
+                remote_ops: None,
+            },
+        );
+        assert!(p.connect.is_empty());
+        assert!(p.linked.is_empty());
+        assert!(p.allowed_cert_ders.is_empty());
+        assert_eq!(p.trust_pem, hub_id.cert_pem);
+
+        // 3. Leaf with hub (plus a non-hub peer that must not be linked directly).
+        let leaf_peers = [peer_a_bundle.clone(), hub_bundle.clone()];
+        let p = assert_matches(
+            "leaf-with-hub",
+            &RouterSpec {
+                dir: &leaf_dir,
+                id: &leaf_id,
+                peers: &leaf_peers,
+                listen: None,
+                remote_ops: None,
+            },
+        );
+        assert_eq!(p.connect, vec!["tls/hub.lan:7422"]);
+        assert_eq!(
+            p.linked.iter().map(|l| l.host.as_str()).collect::<Vec<_>>(),
+            vec!["hub"]
+        );
+        assert_eq!(p.allowed_cert_ders, vec![hub_id.cert_der.clone()]);
+
+        // 4. Leaf alone (no hub): trust_pem, allowed_cert_ders, connect, linked all empty.
+        let p = assert_matches(
+            "leaf-alone",
+            &RouterSpec {
+                dir: &leaf_dir,
+                id: &leaf_id,
+                peers: std::slice::from_ref(&peer_a_bundle),
+                listen: None,
+                remote_ops: None,
+            },
+        );
+        assert!(p.trust_pem.is_empty());
+        assert!(p.allowed_cert_ders.is_empty());
+        assert!(p.connect.is_empty());
+        assert!(p.linked.is_empty());
+    }
+
+    /// A peer bundle's certificate text must be one PEM CERTIFICATE section and nothing
+    /// else: anything more would reach the TLS trust anchors without being pinned.
+    #[test]
+    fn peer_cert_must_be_exactly_one_certificate() {
+        let root = tempfile::tempdir().unwrap();
+        let ids: Vec<Identity> = ["hub", "peer-a", "rogue"]
+            .iter()
+            .map(|h| {
+                let d = root.path().join(h);
+                std::fs::create_dir_all(&d).unwrap();
+                crate::identity::init_identity(&d, h).unwrap()
+            })
+            .collect();
+        let (hub_id, peer_id, rogue_id) = (&ids[0], &ids[1], &ids[2]);
+        let cert = String::from_utf8(peer_id.cert_pem.clone()).unwrap();
+        let rogue = String::from_utf8(rogue_id.cert_pem.clone()).unwrap();
+
+        let key = "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE\n-----END PUBLIC KEY-----\n";
+        let bad = [
+            ("a second certificate", format!("{cert}{rogue}")),
+            ("a public key section", format!("{cert}{key}")),
+            ("a leading key section", format!("{key}{cert}")),
+            ("trailing text", format!("{cert}junk\n")),
+            ("leading text", format!("hello\n{cert}")),
+            ("an empty text", "   \n".to_string()),
+        ];
+        for (what, text) in &bad {
+            let err = pem_cert_der(text.as_bytes()).unwrap_err().to_string();
+            assert!(err.contains("exactly one PEM CERTIFICATE"), "{what}: {err}");
+            let mut b = peer_id.public_bundle("");
+            b.cert = text.clone();
+            assert!(link_peer(&b).is_err(), "{what}: link_peer must refuse it");
+            assert!(b.validate().is_err(), "{what}: validate must refuse it");
+            let Err(err) = router_plan(&RouterSpec {
+                dir: root.path(),
+                id: hub_id,
+                peers: std::slice::from_ref(&b),
+                listen: Some("0.0.0.0:7422"),
+                remote_ops: None,
+            }) else {
+                panic!("{what}: router_plan must refuse it");
+            };
+            assert!(err.to_string().contains("peer-a"), "{what}: {err}");
+        }
+
+        // Surrounding whitespace and CRLF line ends are fine; the stored PEM is
+        // re-encoded from the DER, so it comes out canonical.
+        assert_eq!(pem_cert_der(cert.as_bytes()).unwrap(), peer_id.cert_der);
+        assert_eq!(cert_der_pem(&peer_id.cert_der), cert);
+        let mut b = peer_id.public_bundle("");
+        b.cert = format!("\n  {}  \n\n", cert.replace('\n', "\r\n"));
+        let lp = link_peer(&b).expect("whitespace and CRLF are fine");
+        assert_eq!(lp.cert_pem, cert);
+
+        // Trailing DER bytes inside the one section are refused too.
+        let mut der = peer_id.cert_der.clone();
+        der.extend_from_slice(&[0x05, 0x00]);
+        let err = pem_cert_der(cert_der_pem(&der).as_bytes()).unwrap_err();
+        assert!(err.to_string().contains("follow the certificate"), "{err}");
     }
 }

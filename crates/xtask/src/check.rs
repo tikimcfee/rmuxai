@@ -280,7 +280,9 @@ where
         run_cargo("4/5 cargo-test", cfg.target_dir, &["test", "--workspace"])?;
     }
 
-    // 5. vendored Zenoh deterministic unit tests
+    // 5. vendored Zenoh deterministic unit tests (the same set as `make test-vendor`):
+    //    vendor/zenoh has its own lock and target dir; vendor/zenoh-link-tls is a [patch]
+    //    outside the workspace members, so nextest never runs its tests.
     if !cfg.skip_vendor {
         run_cargo(
             "5/5 test-vendor",
@@ -291,13 +293,19 @@ where
                 "vendor/zenoh/Cargo.toml",
                 "--locked",
                 "--features",
-                "test",
+                "test,unstable",
                 "--lib",
                 "--",
                 "network::tests",
                 "net::tests::regions::interest",
                 "api::session::tests",
+                "tests::reload_peers",
             ],
+        )?;
+        run_cargo(
+            "5/5 test-vendor-tls",
+            cfg.target_dir,
+            &["test", "-p", "zenoh-link-tls", "--locked", "--lib"],
         )?;
     }
 
@@ -466,6 +474,7 @@ mod tests {
                 "4/5 nextest@/t/main",
                 "4/5 doctest@/t/main",
                 "5/5 test-vendor@/t/main-vendor",
+                "5/5 test-vendor-tls@/t/main",
                 "post-sweep",
             ]
         );

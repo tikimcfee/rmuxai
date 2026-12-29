@@ -31,9 +31,9 @@ pub use client::{
     AliveTimeoutError, AliveToken, AliveWatch, CallbackSubscription, Conn, DEFAULT_RESTART_TIMEOUT,
     DEFAULT_RPC_TIMEOUT, DELIVER_TIMEOUT, FLEET_TIMEOUT, LOCAL_CONNECT_TIMEOUT, LocalConnector,
     Msg, NoRespondersError, QueryableMatchWatch, RESTART_EXIT_WAIT_TIMEOUT,
-    RESTART_PID_REAP_TIMEOUT, RPCClient, RemoteError, RpcClient, SPAWN_TIMEOUT, STAGE_TIMEOUT,
-    SubscribeKey, Subscription, TimeoutError, clean_transcript_stream_frame, connect_local,
-    connect_local_timeout, is_no_responders, is_refused, is_timeout, is_unanswered,
+    RESTART_PID_REAP_TIMEOUT, RPCClient, ReloadTrustError, RemoteError, RpcClient, SPAWN_TIMEOUT,
+    STAGE_TIMEOUT, SubscribeKey, Subscription, TimeoutError, clean_transcript_stream_frame,
+    connect_local, connect_local_timeout, is_no_responders, is_refused, is_timeout, is_unanswered,
     restart_rpc_timeout,
 };
 pub use client_focus::{

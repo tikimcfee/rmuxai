@@ -30,7 +30,7 @@ use std::sync::OnceLock;
 use std::sync::{Mutex, MutexGuard};
 use std::{
     any::Any,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt,
     ops::Deref,
     sync::{
@@ -188,6 +188,10 @@ pub(crate) struct RuntimeState {
     plugins_manager: Mutex<PluginsManager>,
     start_conditions: Arc<StartConditions>,
     pending_connections: tokio::sync::Mutex<HashSet<ZenohIdProto>>,
+    // One token per configured connect endpoint that has (or had) a connector, each a child of
+    // the runtime's own token. `Runtime::update_connect_endpoints` cancels and drops the token
+    // of an endpoint it removes, which stops that endpoint's connector.
+    connect_tokens: std::sync::Mutex<HashMap<EndPoint, CancellationToken>>,
     namespace: Option<OwnedNonWildKeyExpr>,
     #[cfg(feature = "stats")]
     stats: zenoh_stats::StatsRegistry,
@@ -833,6 +837,7 @@ impl RuntimeBuilder {
                 plugins_manager: Mutex::new(plugins_manager),
                 start_conditions: Arc::new(StartConditions::default()),
                 pending_connections: tokio::sync::Mutex::new(HashSet::new()),
+                connect_tokens: std::sync::Mutex::new(HashMap::new()),
                 namespace,
                 #[cfg(feature = "stats")]
                 stats,

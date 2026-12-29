@@ -1,7 +1,7 @@
 Restart stops the bus in session rmux-bus and starts it
 again with the --listen, --remote-ops, --task-store and
---non-agent-namespaces it was running with: what agent bus trust needs
-to apply.
+--non-agent-namespaces it was running with (peer trust changes reload
+live without restarting).
 
 Give any of those flags to change just that setting, e.g. --remote-ops
 with `default` (or `all`) to serve every op and automatically inherit new
