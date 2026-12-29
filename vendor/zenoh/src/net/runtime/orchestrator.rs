@@ -867,6 +867,15 @@ impl Runtime {
     }
 
     async fn spawn_peer_connector(&self, peer: EndPoint) -> ZResult<()> {
+        let token = self.connect_token(&peer);
+        self.spawn_peer_connector_with_token(peer, token).await
+    }
+
+    async fn spawn_peer_connector_with_token(
+        &self,
+        peer: EndPoint,
+        token: CancellationToken,
+    ) -> ZResult<()> {
         if !LocatorInspector::default()
             .is_multicast(&peer.to_locator())
             .await?
@@ -879,8 +888,13 @@ impl Runtime {
             let wait_declares = unwrap_or_default!(config.open().return_conditions().declares());
             drop(config_guard);
             self.spawn(async move {
-                if let Ok(zid) = this.peer_connector_retry(peer).await {
-                    this.state.start_conditions.set_peer_connector_zid(idx, zid);
+                if let Ok(zids) = this
+                    .peers_connector_retry_with_tokens(vec![(peer, token)], true)
+                    .await
+                {
+                    this.state
+                        .start_conditions
+                        .set_peer_connector_zid(idx, zids[0]);
                 }
                 if !gossip && (!wait_declares || this.whatami() != WhatAmI::Peer) {
                     this.state.start_conditions.terminate_peer_connector(idx);
@@ -895,6 +909,24 @@ impl Runtime {
     async fn peers_connector_retry(
         &self,
         peers: Vec<EndPoint>,
+        stop_after_first_connection: bool,
+    ) -> ZResult<Vec<ZenohIdProto>> {
+        let peers_with_tokens = peers
+            .into_iter()
+            .map(|peer| {
+                // The endpoint's own token (a child of the runtime's): cancelled when the
+                // runtime closes, or when `update_connect_endpoints` removes the endpoint.
+                let token = self.connect_token(&peer);
+                (peer, token)
+            })
+            .collect();
+        self.peers_connector_retry_with_tokens(peers_with_tokens, stop_after_first_connection)
+            .await
+    }
+
+    async fn peers_connector_retry_with_tokens(
+        &self,
+        peers: Vec<(EndPoint, CancellationToken)>,
         stop_after_first_connection: bool,
     ) -> ZResult<Vec<ZenohIdProto>> {
         async fn wait_next_peer_retry(
@@ -917,12 +949,9 @@ impl Runtime {
 
         let mut tasks = FuturesUnordered::new();
 
-        for peer in peers {
+        for (peer, cancellation_token) in peers {
             let retry_config = self.get_connect_retry_config(&peer);
             let period = retry_config.period();
-            // The endpoint's own token (a child of the runtime's): cancelled when the runtime
-            // closes, or when `update_connect_endpoints` removes the endpoint.
-            let cancellation_token = self.connect_token(&peer);
             tasks.push(wait_next_peer_retry(
                 peer,
                 period,
@@ -1395,32 +1424,22 @@ impl Runtime {
         if zread!(session.endpoints).is_empty() {
             return;
         }
-        let endpoints = session
-            .runtime
-            .state
-            .config
-            .lock()
-            .connect()
-            .endpoints()
-            .get(session.runtime.state.whatami)
-            .unwrap_or(&vec![])
-            .clone();
-        let mut peers = vec![];
-        for peer in endpoints {
-            peers.extend(peer.flatten());
-        }
-
-        if session.runtime.whatami() != WhatAmI::Client {
-            let endpoints = std::mem::take(zwrite!(session.endpoints).deref_mut());
-            peers.retain(|p| endpoints.contains(p));
-        }
+        let closed = if session.runtime.whatami() != WhatAmI::Client {
+            Some(std::mem::take(zwrite!(session.endpoints).deref_mut()))
+        } else {
+            None
+        };
+        // Capture each endpoint's current generation token synchronously before spawning so a
+        // later remove + re-add cannot hand this stale reconnect task the newer generation's
+        // live token.
+        let peers = session.runtime.capture_connect_tokens(closed.as_ref());
 
         if !peers.is_empty() {
             let runtime = session.runtime.clone();
             session.runtime.spawn(async move {
-                runtime
-                    .peers_connector_retry(peers, runtime.whatami() == WhatAmI::Client)
-                    .await
+                let _ = runtime
+                    .peers_connector_retry_with_tokens(peers, runtime.whatami() == WhatAmI::Client)
+                    .await;
             });
         }
     }
@@ -1434,25 +1453,17 @@ impl Runtime {
         if session.runtime.is_closed() {
             return;
         }
-        let endpoints = session
-            .runtime
-            .state
-            .config
-            .lock()
-            .connect()
-            .endpoints()
-            .get(session.runtime.state.whatami)
-            .unwrap_or(&vec![])
-            .clone();
-        let mut peers = vec![];
-        for peer in endpoints {
-            peers.extend(peer.flatten());
-        }
+        // Capture the endpoint's current generation token synchronously before spawning.
+        let Some(token) = session.runtime.capture_connect_token(&endpoint) else {
+            return;
+        };
 
-        if peers.contains(&endpoint) && zwrite!(session.endpoints).remove(&endpoint) {
+        if zwrite!(session.endpoints).remove(&endpoint) {
             let runtime = session.runtime.clone();
             session.runtime.spawn(async move {
-                let _ = runtime.peer_connector_retry(endpoint).await;
+                let _ = runtime
+                    .peers_connector_retry_with_tokens(vec![(endpoint, token)], true)
+                    .await;
             });
         }
     }
@@ -1472,6 +1483,44 @@ impl Runtime {
             }
         }
         peers
+    }
+
+    /// Captures the live `(peer, token)` pairs for configured endpoints (optionally restricted
+    /// to `only`) under the `connect_tokens -> config` lock order.
+    fn capture_connect_tokens(
+        &self,
+        only: Option<&std::collections::HashSet<EndPoint>>,
+    ) -> Vec<(EndPoint, CancellationToken)> {
+        let mut tokens = zlock!(self.state.connect_tokens);
+        let configured = Self::connect_endpoints_of(&self.state.config.lock(), self.state.whatami);
+        let mut out = Vec::new();
+        for peer in configured {
+            if only.is_some_and(|set| !set.contains(&peer)) {
+                continue;
+            }
+            let token = tokens
+                .entry(peer.clone())
+                .or_insert_with(|| self.get_cancellation_token().child_token())
+                .clone();
+            out.push((peer, token));
+        }
+        out
+    }
+
+    /// Captures the live token for `peer` iff it is currently configured, under the
+    /// `connect_tokens -> config` lock order.
+    fn capture_connect_token(&self, peer: &EndPoint) -> Option<CancellationToken> {
+        let mut tokens = zlock!(self.state.connect_tokens);
+        let configured = Self::connect_endpoints_of(&self.state.config.lock(), self.state.whatami);
+        if !configured.contains(peer) {
+            return None;
+        }
+        Some(
+            tokens
+                .entry(peer.clone())
+                .or_insert_with(|| self.get_cancellation_token().child_token())
+                .clone(),
+        )
     }
 
     /// The token that stops `peer`'s connector: a child of the runtime's token, kept for as
@@ -1517,7 +1566,7 @@ impl Runtime {
             }
         }
 
-        let added: Vec<EndPoint> = {
+        let added: Vec<(EndPoint, CancellationToken)> = {
             let mut tokens = zlock!(self.state.connect_tokens);
             let old_peers = {
                 let mut config = self.state.config.lock();
@@ -1534,10 +1583,15 @@ impl Runtime {
             new_peers
                 .into_iter()
                 .filter(|p| !old_peers.contains(p))
+                .map(|peer| {
+                    let token = self.get_cancellation_token().child_token();
+                    tokens.insert(peer.clone(), token.clone());
+                    (peer, token)
+                })
                 .collect()
         };
 
-        for peer in added {
+        for (peer, token) in added {
             tracing::debug!("Configured peer {} added", peer);
             let retry_config = self.get_connect_retry_config(&peer);
             if retry_config.timeout().is_zero() || self.get_global_connect_timeout().is_zero() {
@@ -1547,7 +1601,7 @@ impl Runtime {
                     let _ = this.peer_connector(peer).await;
                 });
             } else {
-                self.spawn_peer_connector(peer).await?;
+                self.spawn_peer_connector_with_token(peer, token).await?;
             }
         }
         Ok(())

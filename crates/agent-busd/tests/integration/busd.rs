@@ -67,6 +67,8 @@ pub(super) struct ReadyReply {
     pub(super) pid: u32,
     client_url: String,
     pub(super) leaf_addr: String,
+    #[serde(default)]
+    pub(super) dp_addr: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -28,7 +28,7 @@ use agent_base::gostd::time::format_duration;
 
 use crate::contract::RestartRequest;
 
-pub use conn::{Conn, ReloadTrustError, connect_local, connect_local_timeout};
+pub use conn::{Conn, ReloadTrustError, TrustedPeersError, connect_local, connect_local_timeout};
 pub use rpc::{RPCClient, RpcClient};
 pub(crate) use sanitize::clean_json;
 pub use sanitize::clean_transcript_stream_frame;

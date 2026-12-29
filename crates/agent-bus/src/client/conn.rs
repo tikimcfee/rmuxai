@@ -16,8 +16,9 @@ use zenoh::query::ConsolidationMode;
 use zenoh::sample::{Sample, SampleKind};
 
 use crate::contract::{
-    ErrNoBus, LOCAL_PROBE, LOCAL_RELOAD_TRUST, ProbeRequest, ProbeResponse, ReloadTrustResponse,
-    SUBJECT_ROOT, subject_local, subject_rpc_from, validate_host,
+    ErrNoBus, LOCAL_PROBE, LOCAL_RELOAD_TRUST, LOCAL_TRUSTED, ProbeRequest, ProbeResponse,
+    ReloadTrustResponse, SUBJECT_ROOT, TrustedPeersResponse, subject_local, subject_rpc_from,
+    validate_host,
 };
 use crate::daemon::BUS_URL_FILE;
 use crate::runtime::{Context, ContextError, block_on};
@@ -72,6 +73,31 @@ impl std::fmt::Display for ReloadTrustError {
 }
 
 impl std::error::Error for ReloadTrustError {}
+
+/// Why [`Conn::trusted_peers`] failed.
+#[derive(Debug)]
+pub enum TrustedPeersError {
+    /// Nothing answers `local/trusted`: this host's `agent-busd` predates it.
+    Unanswered,
+    /// No reply in time.
+    Timeout,
+    /// The request or its reply failed.
+    Failed(anyhow::Error),
+}
+
+impl std::fmt::Display for TrustedPeersError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unanswered => {
+                f.write_str("this host's agent-busd doesn't answer trusted (older build)")
+            }
+            Self::Timeout => f.write_str("bus: trusted peers query timed out"),
+            Self::Failed(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+impl std::error::Error for TrustedPeersError {}
 
 /// Why a get ended without an answer.
 pub(super) enum GetError {
@@ -717,6 +743,30 @@ impl Conn {
             Err(GetError::Context(cerr)) => Err(ReloadTrustError::Failed(cerr.into())),
             Err(GetError::ErrorReply(msg)) => Err(ReloadTrustError::Refused(clean(&msg))),
             Err(GetError::Bus(e)) => Err(ReloadTrustError::Failed(e.context("bus: reload_trust"))),
+        }
+    }
+
+    /// Queries this host's `agent-busd` (`subject_local(host, LOCAL_TRUSTED)`)
+    /// for the peer host names currently applied in the live router and data plane.
+    pub fn trusted_peers(&self, timeout: Duration) -> Result<Vec<String>, TrustedPeersError> {
+        let key = subject_local(&self.host, LOCAL_TRUSTED);
+        match self.get(&Context::background(), &key, Vec::new(), timeout) {
+            Ok(msg) => serde_json::from_slice::<TrustedPeersResponse>(&msg.data)
+                .map(|r| r.trusted)
+                .map_err(|e| {
+                    TrustedPeersError::Failed(anyhow::anyhow!(
+                        "decoding trusted reply: {}",
+                        clean(&e.to_string())
+                    ))
+                }),
+            Err(GetError::Unanswered) => Err(TrustedPeersError::Unanswered),
+            Err(GetError::Timeout) => Err(TrustedPeersError::Timeout),
+            Err(GetError::Context(cerr)) => Err(TrustedPeersError::Failed(cerr.into())),
+            Err(GetError::ErrorReply(msg)) => Err(TrustedPeersError::Failed(anyhow::anyhow!(
+                "{}",
+                clean(&msg)
+            ))),
+            Err(GetError::Bus(e)) => Err(TrustedPeersError::Failed(e.context("bus: trusted"))),
         }
     }
 

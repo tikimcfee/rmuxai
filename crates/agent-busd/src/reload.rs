@@ -31,6 +31,9 @@ use tokio::sync::Mutex;
 
 /// What the router runs with now: as the last plan (startup's or a reload's) named it.
 pub(crate) struct Applied {
+    /// All trusted peer host names currently applied by this router (matching
+    /// `ReloadTrustResponse::trusted` and `rmux/<host>/local/trusted`).
+    pub(crate) trusted: Vec<String>,
     pub(crate) linked: Vec<LinkPeer>,
     /// A leaf's connect endpoints (`tls/host:port`); empty on a hub.
     pub(crate) connect: Vec<String>,
@@ -52,6 +55,12 @@ pub(crate) struct TrustReloader {
 }
 
 impl TrustReloader {
+    /// Returns the peer host names currently applied by this router (serialized
+    /// with any in-flight reload so callers never observe a partial state).
+    pub(crate) async fn trusted(&self) -> Vec<String> {
+        self.applied.lock().await.trusted.clone()
+    }
+
     /// Reads the trusted peers again and applies them to every subsystem.
     pub(crate) async fn reload(&self) -> anyhow::Result<ReloadTrustResponse> {
         let mut applied = self.applied.lock().await;
@@ -76,7 +85,6 @@ impl TrustReloader {
         }
         let renamed = renamed_keys(&applied.linked, &plan.linked)?;
         let removed = removed_endpoints(&applied.connect, &plan.connect);
-        let added = removed_endpoints(&plan.connect, &applied.connect);
 
         // Apply (see the module docs for the order).
         self.session
@@ -95,18 +103,19 @@ impl TrustReloader {
                     .peer_cert
                     .is_some_and(|der| spki_sha256(der).is_ok_and(|k| renamed.contains(&k)))
         });
-        // Redial at once: endpoints whose link was aborted and stays configured, and new
-        // ones (a first dial to a moved hub can race the old link's close, and would
-        // otherwise wait out a backoff step).
-        let redial: Vec<String> = aborted
+        // On a leaf, wake any endpoint parked in backoff (such as a hub re-keyed at
+        // the same URL or a newly added hub whose first dial already backed off) and
+        // reset only still-configured endpoints whose link was just aborted, without
+        // passing newly added endpoints as closed (which would abort a healthy
+        // in-flight `Dialing` handshake).
+        let still_configured_aborted: Vec<String> = aborted
             .closed_endpoints
             .iter()
             .filter(|ep| !removed.contains(ep.as_str()))
             .cloned()
-            .chain(added)
             .collect();
-        if !redial.is_empty() {
-            zenoh_link_tls::wake_endpoints(&redial);
+        if self.listen.is_none() {
+            zenoh_link_tls::wake_endpoints(&still_configured_aborted);
         }
         let dp_closed = match &self.dp {
             Some(dp) => {
@@ -117,11 +126,12 @@ impl TrustReloader {
             None => 0,
         };
 
+        let trusted: Vec<String> = peers.iter().map(|p| p.host.clone()).collect();
         *applied = Applied {
+            trusted: trusted.clone(),
             linked: plan.linked,
             connect: plan.connect.clone(),
         };
-        let trusted: Vec<String> = peers.iter().map(|p| p.host.clone()).collect();
         tracing::info!(
             trusted = %trusted.join(","),
             connect = %plan.connect.join(","),

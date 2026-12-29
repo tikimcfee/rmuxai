@@ -2,12 +2,16 @@
 //! revoked on a running hub and leaf without restarting `agent-busd`, and a peer the
 //! change doesn't touch keeps its link throughout.
 
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use agent_bus::dp::{DpDialParams, DpIpcClient, DpIpcResp, dp_socket_path};
 use agent_bus::zconfig;
 use agent_bus::{
-    BUS_LOG_FILE, LOCAL_RELOAD_TRUST, ReloadTrustResponse, rename_peer, subject_local, untrust_peer,
+    BUS_LOG_FILE, LOCAL_RELOAD_TRUST, LOCAL_TRUSTED, ReloadTrustResponse, TrustedPeersResponse,
+    rename_identity, rename_peer, subject_local, untrust_peer,
 };
 use zenoh::Wait;
 
@@ -149,7 +153,7 @@ fn hub_adds_renames_and_revokes_peers_live_without_dropping_others() {
     let a_downs = link_downs(a.dir());
 
     // B dials a hub that doesn't trust it yet, then is enrolled live.
-    let _b_proc = start_leaf(&b, "laptopb");
+    let mut b_proc = start_leaf(&b, "laptopb");
     hub.trust(b.bundle(""));
     let r = reload(hub.dir(), "hub").expect("reload adding laptopb");
     assert_eq!(r.tls_closed, 0, "adding a peer closes no link");
@@ -174,6 +178,20 @@ fn hub_adds_renames_and_revokes_peers_live_without_dropping_others() {
     wait_log_count(b.dir(), LINK_UP, b_ups + 1);
     wait_links_file(hub.dir(), 2, TIMEOUT);
 
+    // Rename B's own identity (same key, new cert CN = laptopb2), update the hub's bundle,
+    // and restart B (not hub) to verify live hub ACL routes traffic under the new name both ways.
+    drop(b_proc);
+    wait_links_file(hub.dir(), 1, TIMEOUT);
+    let b2_id = rename_identity(b.dir(), "laptopb", "laptopb2").expect("rename_identity laptopb2");
+    hub.trust(b2_id.public_bundle(""));
+    let r = reload(hub.dir(), "hub").expect("reload with laptopb2 cert");
+    assert!(r.trusted.contains(&"laptopb2".to_string()), "{r:?}");
+    b_proc = start_leaf(&b, "laptopb2");
+    wait_links_file(hub.dir(), 2, TIMEOUT);
+    wait_links_file(b.dir(), 1, TIMEOUT);
+    wait_event_crosses(b.dir(), "laptopb2", a.dir());
+    wait_event_crosses(a.dir(), "laptopa", b.dir());
+
     // Revoke B: its link closes at once and it can't come back.
     let b_ups = log_count(b.dir(), LINK_UP);
     let refused = log_count(hub.dir(), REFUSED);
@@ -191,6 +209,7 @@ fn hub_adds_renames_and_revokes_peers_live_without_dropping_others() {
         "revoked laptopb linked again"
     );
     assert_eq!(read_links_file(hub.dir()), Some(1));
+    drop(b_proc);
 
     // A was never dropped, and the hub never restarted.
     assert_eq!(link_downs(a.dir()), a_downs, "laptopa's link dropped");
@@ -332,4 +351,133 @@ fn a_peer_that_reissued_its_certificate_keeps_its_link_on_unrelated_reloads() {
     assert_eq!(r.tls_closed, 0, "an unrelated reload closes no link: {r:?}");
     assert_eq!(link_downs(a.dir()), downs);
     assert_eq!(read_links_file(hub.dir()), Some(1));
+}
+
+#[test]
+fn hub_reload_trust_closes_live_dp_connection_and_reports_dp_closed() {
+    let hub = HostDir::new("hub");
+    let leaf = HostDir::new("laptop");
+    hub.trust(leaf.bundle(""));
+
+    let hub_proc = RunningBusd::start(&[
+        "--dir",
+        hub.dir().to_str().unwrap(),
+        "--host",
+        "hub",
+        "--listen",
+        "127.0.0.1:0",
+        "--dp-listen",
+        "127.0.0.1:0",
+    ]);
+    assert!(
+        !hub_proc.ready.dp_addr.is_empty(),
+        "hub must report dp_addr: {:?}",
+        hub_proc.ready
+    );
+    let dp_port = hub_proc
+        .ready
+        .dp_addr
+        .parse::<std::net::SocketAddr>()
+        .expect("parse hub dp_addr")
+        .port();
+    let dp_port_str = dp_port.to_string();
+
+    leaf.trust(hub.bundle(&format!("tls://{}", hub_proc.ready.leaf_addr)));
+    let _leaf_proc = RunningBusd::start(&[
+        "--dir",
+        leaf.dir().to_str().unwrap(),
+        "--host",
+        "laptop",
+        "--dp-port",
+        &dp_port_str,
+        "--backoff-max-ms",
+        "100",
+    ]);
+
+    wait_links_file(hub.dir(), 1, TIMEOUT);
+    wait_links_file(leaf.dir(), 1, TIMEOUT);
+
+    let hub_dp_sock = dp_socket_path(hub.dir());
+    let leaf_dp_sock = dp_socket_path(leaf.dir());
+
+    // Open a real QUIC Data Plane connection from leaf -> hub through agent-busd's dp.sock.
+    DpIpcClient::dial_peer(&leaf_dp_sock, "hub", &hub_proc.ready.dp_addr)
+        .expect("leaf DP dial_peer to hub");
+    let deadline = Instant::now() + TIMEOUT;
+    while DpIpcClient::status(&hub_dp_sock)
+        .expect("hub dp status")
+        .active_connections
+        < 1
+    {
+        assert!(Instant::now() < deadline, "hub never saw active DP conn");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Verify local/trusted reports the live applied peer before revocation.
+    let query_trusted = |dir: &Path, host: &str| -> Vec<String> {
+        let client = local_client(dir);
+        let replies = client
+            .get(subject_local(host, LOCAL_TRUSTED))
+            .timeout(Duration::from_secs(5))
+            .wait()
+            .expect("querying trusted");
+        let reply = replies.recv().expect("one trusted reply");
+        let sample = reply.result().expect("trusted ok");
+        let resp: TrustedPeersResponse =
+            serde_json::from_slice(&sample.payload().to_bytes()).expect("decode trusted");
+        client.close().wait().unwrap();
+        resp.trusted
+    };
+    assert_eq!(query_trusted(hub.dir(), "hub"), vec!["laptop".to_string()]);
+
+    // Revoke leaf live: both TLS link and live DP QUIC connection must close.
+    untrust_peer(hub.dir(), "laptop").expect("untrust_peer");
+    let r = reload(hub.dir(), "hub").expect("reload revoking laptop with live DP");
+    assert_eq!(r.tls_closed, 1, "TLS link must close: {r:?}");
+    assert_eq!(r.dp_closed, 1, "live DP connection must close: {r:?}");
+    assert!(r.trusted.is_empty(), "{r:?}");
+    assert!(query_trusted(hub.dir(), "hub").is_empty());
+
+    let deadline = Instant::now() + TIMEOUT;
+    while DpIpcClient::status(&hub_dp_sock)
+        .expect("hub dp status")
+        .active_connections
+        > 0
+    {
+        assert!(
+            Instant::now() < deadline,
+            "hub DP active_connections never dropped to 0"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Subsequent DP stream open from revoked leaf must be rejected by the hub's
+    // mTLS client-cert verifier (leaving hub active_connections == 0).
+    let (_viewer, sock) = UnixStream::pair().expect("UnixStream::pair");
+    let dial_resp = DpIpcClient::dial(
+        &leaf_dp_sock,
+        &DpDialParams::new("hub", "termd/agents")
+            .with_peer_addr(&hub_proc.ready.dp_addr)
+            .with_write_ok_reply(false),
+        sock.as_raw_fd(),
+    )
+    .expect("leaf dp.sock dial IPC");
+    assert!(
+        matches!(
+            dial_resp,
+            DpIpcResp::Dial {
+                ok: false,
+                fallback_zenoh: true,
+                ..
+            }
+        ),
+        "revoked leaf DP dial must not succeed: {dial_resp:?}"
+    );
+    assert_eq!(
+        DpIpcClient::status(&hub_dp_sock)
+            .expect("hub dp status")
+            .active_connections,
+        0,
+        "revoked leaf must not re-establish DP connection on hub"
+    );
 }

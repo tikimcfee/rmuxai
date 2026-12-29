@@ -421,8 +421,20 @@ fn bus_status_trusted_reflects_live_peer_changes_without_restart() {
         };
         assert!(initial.trusted.is_empty(), "expected no initial peers");
 
-        // Trust a new peer while serve_bus is running (no restart).
+        // Writing peers/*.json without reloading (`--no-reload`) must NOT change
+        // the live applied trusted list reported by `agent bus status`.
         agent_bus::trust_peer(cfg.bus_dir(), peer_id.public_bundle("")).unwrap();
+        let before_reload = query_bus(ctx, Duration::from_secs(2)).unwrap();
+        assert!(
+            before_reload.trusted.is_empty(),
+            "unapplied on-disk peer must not appear before reload_trust: {:?}",
+            before_reload.trusted
+        );
+
+        // Reloading live updates `agent-busd`'s applied trust and `agent bus status`.
+        let nc = agent_bus::connect_local(cfg.bus_dir(), "local").unwrap();
+        let resp = nc.reload_trust(Duration::from_secs(5)).unwrap();
+        assert_eq!(resp.trusted, vec!["laptop"]);
 
         let after_trust = query_bus(ctx, Duration::from_secs(2)).unwrap();
         assert_eq!(after_trust.trusted, vec!["laptop"]);
@@ -438,14 +450,37 @@ fn bus_status_trusted_reflects_live_peer_changes_without_restart() {
         let json_out: serde_json::Value = serde_json::from_str(&env.take_out()).unwrap();
         assert_eq!(json_out["trusted"], serde_json::json!(["laptop"]));
 
-        // Untrusting updates `trusted` live as well.
+        // A corrupt peer file on disk causes reload_trust to refuse while
+        // `agent bus status` keeps reporting the unchanged live applied set
+        // (never swallowing errors into `[]`).
+        let broken_path = std::path::Path::new(&cfg.bus_dir())
+            .join("peers")
+            .join("broken.json");
+        std::fs::write(&broken_path, b"{not valid json").unwrap();
+        let err = nc.reload_trust(Duration::from_secs(5)).unwrap_err();
+        assert!(
+            matches!(err, agent_bus::ReloadTrustError::Refused(_)),
+            "corrupt peer bundle must be refused: {err:?}"
+        );
+        let after_refused = query_bus(ctx, Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            after_refused.trusted,
+            vec!["laptop"],
+            "refused reload must leave live applied trusted unchanged"
+        );
+        std::fs::remove_file(&broken_path).unwrap();
+
+        // Untrusting + reloading live clears `trusted` as well.
         agent_bus::untrust_peer(cfg.bus_dir(), "laptop").unwrap();
+        let resp = nc.reload_trust(Duration::from_secs(5)).unwrap();
+        assert!(resp.trusted.is_empty(), "{resp:?}");
         let after_untrust = query_bus(ctx, Duration::from_secs(2)).unwrap();
         assert!(
             after_untrust.trusted.is_empty(),
-            "expected empty trusted after untrust: {:?}",
+            "expected empty trusted after untrust reload: {:?}",
             after_untrust.trusted
         );
+        nc.close();
 
         stop.stop();
         run.join().unwrap().expect("bus run");

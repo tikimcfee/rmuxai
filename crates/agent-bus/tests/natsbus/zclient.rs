@@ -477,5 +477,49 @@ fn test_reload_trust_unanswered_error_and_ok_replies() {
     client.flush().unwrap();
     let got = client.reload_trust(Duration::from_secs(2)).unwrap();
     assert_eq!(got, want);
+
+    // 4. Read-only `local/trusted` queryable: Unanswered, Timeout, and valid JSON reply.
+    let err = client.trusted_peers(Duration::from_secs(2)).unwrap_err();
+    assert!(
+        matches!(err, agent_bus::TrustedPeersError::Unanswered),
+        "{err:?}"
+    );
+
+    let held_t = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let hold_t = std::sync::Arc::clone(&held_t);
+    let slow_t = bus
+        ._router
+        .declare_queryable(subject_local("hub", agent_bus::LOCAL_TRUSTED))
+        .callback(move |q| hold_t.lock().unwrap().push(q))
+        .wait()
+        .unwrap();
+    client.flush().unwrap();
+    let err = client
+        .trusted_peers(Duration::from_millis(300))
+        .unwrap_err();
+    assert!(
+        matches!(err, agent_bus::TrustedPeersError::Timeout),
+        "{err:?}"
+    );
+    drop(slow_t);
+    held_t.lock().unwrap().clear();
+
+    let t_payload = serde_json::to_vec(&agent_bus::TrustedPeersResponse {
+        trusted: vec!["laptop".into(), "phone".into()],
+    })
+    .unwrap();
+    let _ok_t = bus
+        ._router
+        .declare_queryable(subject_local("hub", agent_bus::LOCAL_TRUSTED))
+        .callback(move |q| {
+            let _ = q.reply(q.key_expr().clone(), t_payload.clone()).wait();
+        })
+        .wait()
+        .unwrap();
+    client.flush().unwrap();
+    assert_eq!(
+        client.trusted_peers(Duration::from_secs(2)).unwrap(),
+        vec!["laptop".to_string(), "phone".to_string()]
+    );
     client.close();
 }

@@ -1229,6 +1229,18 @@ pub struct RestartResponse {
 /// Local queryable name on `rmux/<host>/local/reload_trust`, answered by `agent-busd`.
 pub const LOCAL_RELOAD_TRUST: &str = "reload_trust";
 
+/// Local read-only queryable name on `rmux/<host>/local/trusted`, answered by `agent-busd`
+/// with the peer host names currently applied in the live router and data plane.
+pub const LOCAL_TRUSTED: &str = "trusted";
+
+/// Reply from `agent-busd`'s local `trusted` queryable.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustedPeersResponse {
+    /// Peer host names currently applied in the running `agent-busd`.
+    #[serde(default, deserialize_with = "null_default")]
+    pub trusted: Vec<String>,
+}
+
 /// Reply from `agent-busd`'s local `reload_trust` queryable.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReloadTrustResponse {
@@ -1816,6 +1828,19 @@ mod task_contract_tests {
     #[test]
     fn reload_trust_response_json_round_trip_and_defaults() {
         assert_eq!(LOCAL_RELOAD_TRUST, "reload_trust");
+        assert_eq!(LOCAL_TRUSTED, "trusted");
+        let trusted_resp = TrustedPeersResponse {
+            trusted: vec!["laptop".into()],
+        };
+        let trusted_json = serde_json::to_string(&trusted_resp).unwrap();
+        assert_eq!(
+            serde_json::from_str::<TrustedPeersResponse>(&trusted_json).unwrap(),
+            trusted_resp
+        );
+        assert_eq!(
+            serde_json::from_str::<TrustedPeersResponse>(r#"{"trusted":null}"#).unwrap(),
+            TrustedPeersResponse::default()
+        );
         let resp = ReloadTrustResponse {
             trusted: vec!["laptop".into(), "phone".into()],
             tls_closed: 1,

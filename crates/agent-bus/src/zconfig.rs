@@ -106,13 +106,12 @@ pub struct LinkPeer {
 }
 
 /// Complete router plan derived from a [`RouterSpec`]: the parsed Zenoh config
-/// alongside the exact TLS trust-anchor PEM bundle, allowed peer certificate
-/// DERs (matching `linked` in order), connect endpoints, and linked peers.
-/// Both startup and live peer-trust reload build from this so they cannot diverge.
+/// alongside the exact TLS trust-anchor PEM bundle, connect endpoints, and
+/// linked peers. Both startup and live peer-trust reload build from this so
+/// they cannot diverge.
 pub struct RouterPlan {
     pub config: zenoh::Config,
     pub trust_pem: Vec<u8>,
-    pub allowed_cert_ders: Vec<Vec<u8>>,
     pub connect: Vec<String>,
     pub linked: Vec<LinkPeer>,
 }
@@ -120,7 +119,6 @@ pub struct RouterPlan {
 struct BuiltRouterPlan {
     json: Value,
     trust_pem: Vec<u8>,
-    allowed_cert_ders: Vec<Vec<u8>>,
     connect: Vec<String>,
     linked: Vec<LinkPeer>,
 }
@@ -134,7 +132,6 @@ pub fn router_plan(spec: &RouterSpec<'_>) -> anyhow::Result<RouterPlan> {
     Ok(RouterPlan {
         config,
         trust_pem: built.trust_pem,
-        allowed_cert_ders: built.allowed_cert_ders,
         connect: built.connect,
         linked: built.linked,
     })
@@ -171,19 +168,16 @@ fn build_router_plan(spec: &RouterSpec<'_>) -> anyhow::Result<BuiltRouterPlan> {
 
     let mut listen = vec![json!(local_locator(spec.dir))];
     let mut connect = Vec::new();
-    let (linked, allowed_cert_ders, acl) = match spec.listen {
+    let (linked, acl) = match spec.listen {
         Some(addr) => {
             listen.push(json!(format!("tls/{addr}")));
             let mut linked = Vec::with_capacity(spec.peers.len());
-            let mut allowed_cert_ders = Vec::with_capacity(spec.peers.len());
             for p in spec.peers {
-                let (lp, der) = link_peer_with_der(p)?;
-                linked.push(lp);
-                allowed_cert_ders.push(der);
+                linked.push(link_peer(p)?);
             }
             check_names(&own_names, &self_cn, &linked)?;
             let acl = hub_acl(self_host, &linked, &remote_ops);
-            (linked, allowed_cert_ders, acl)
+            (linked, acl)
         }
         None => {
             let hubs: Vec<&PeerBundle> = spec.peers.iter().filter(|p| !p.url.is_empty()).collect();
@@ -196,13 +190,13 @@ fn build_router_plan(spec: &RouterSpec<'_>) -> anyhow::Result<BuiltRouterPlan> {
             }
             match hubs.first() {
                 Some(hub) => {
-                    let (peer, der) = link_peer_with_der(hub)?;
+                    let peer = link_peer(hub)?;
                     check_names(&own_names, &self_cn, std::slice::from_ref(&peer))?;
                     connect.push(hub_endpoint(&hub.url)?);
                     let acl = leaf_acl(self_host, &peer, &remote_ops);
-                    (vec![peer], vec![der], acl)
+                    (vec![peer], acl)
                 }
-                None => (Vec::new(), Vec::new(), leaf_acl_alone(self_host)),
+                None => (Vec::new(), leaf_acl_alone(self_host)),
             }
         }
     };
@@ -261,7 +255,6 @@ fn build_router_plan(spec: &RouterSpec<'_>) -> anyhow::Result<BuiltRouterPlan> {
     Ok(BuiltRouterPlan {
         json,
         trust_pem,
-        allowed_cert_ders,
         connect,
         linked,
     })
@@ -294,10 +287,6 @@ pub fn hub_endpoint(url: &str) -> anyhow::Result<String> {
 
 /// A trusted peer's certificate, checked against its pin, and its common name.
 pub fn link_peer(p: &PeerBundle) -> anyhow::Result<LinkPeer> {
-    Ok(link_peer_with_der(p)?.0)
-}
-
-fn link_peer_with_der(p: &PeerBundle) -> anyhow::Result<(LinkPeer, Vec<u8>)> {
     if p.cert.is_empty() {
         anyhow::bail!(
             "trusted peer {} has no certificate in its bundle: on {}, run `agent bus export`, then `agent bus trust` the new bundle here",
@@ -319,14 +308,11 @@ fn link_peer_with_der(p: &PeerBundle) -> anyhow::Result<(LinkPeer, Vec<u8>)> {
     // The trust anchors are built from this text, so it is re-encoded from the one
     // certificate checked above: nothing else in the bundle's text can reach them.
     let cert_pem = cert_der_pem(&der);
-    Ok((
-        LinkPeer {
-            host: p.host.clone(),
-            cn,
-            cert_pem,
-        },
-        der,
-    ))
+    Ok(LinkPeer {
+        host: p.host.clone(),
+        cn,
+        cert_pem,
+    })
 }
 
 /// The access-control list knows a linked host by its certificate's common name, so no two
@@ -1105,16 +1091,6 @@ mod tests {
                     .unwrap();
                 assert_eq!(plan.trust_pem, decoded, "{label}: trust_pem mismatch");
             }
-
-            let expected_ders: Vec<Vec<u8>> = plan
-                .linked
-                .iter()
-                .map(|lp| pem_cert_der(lp.cert_pem.as_bytes()).unwrap())
-                .collect();
-            assert_eq!(
-                plan.allowed_cert_ders, expected_ders,
-                "{label}: allowed_cert_ders must match linked in order"
-            );
             plan
         };
 
@@ -1135,12 +1111,8 @@ mod tests {
             p.linked.iter().map(|l| l.host.as_str()).collect::<Vec<_>>(),
             vec!["peer-a", "peer-b"]
         );
-        assert_eq!(
-            p.allowed_cert_ders,
-            vec![peer_a_id.cert_der.clone(), peer_b_id.cert_der.clone()]
-        );
 
-        // 2. Hub with no peers: trust_pem is own cert, allowed_cert_ders is empty.
+        // 2. Hub with no peers: trust_pem is own cert, linked is empty.
         let p = assert_matches(
             "hub-with-none",
             &RouterSpec {
@@ -1153,7 +1125,6 @@ mod tests {
         );
         assert!(p.connect.is_empty());
         assert!(p.linked.is_empty());
-        assert!(p.allowed_cert_ders.is_empty());
         assert_eq!(p.trust_pem, hub_id.cert_pem);
 
         // 3. Leaf with hub (plus a non-hub peer that must not be linked directly).
@@ -1173,9 +1144,8 @@ mod tests {
             p.linked.iter().map(|l| l.host.as_str()).collect::<Vec<_>>(),
             vec!["hub"]
         );
-        assert_eq!(p.allowed_cert_ders, vec![hub_id.cert_der.clone()]);
 
-        // 4. Leaf alone (no hub): trust_pem, allowed_cert_ders, connect, linked all empty.
+        // 4. Leaf alone (no hub): trust_pem, connect, linked all empty.
         let p = assert_matches(
             "leaf-alone",
             &RouterSpec {
@@ -1187,7 +1157,6 @@ mod tests {
             },
         );
         assert!(p.trust_pem.is_empty());
-        assert!(p.allowed_cert_ders.is_empty());
         assert!(p.connect.is_empty());
         assert!(p.linked.is_empty());
     }

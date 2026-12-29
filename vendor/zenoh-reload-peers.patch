@@ -96,10 +96,66 @@ index 3df5a293..7f792699 100644
                  #[cfg(feature = "stats")]
                  stats,
 diff --git a/src/net/runtime/orchestrator.rs b/src/net/runtime/orchestrator.rs
-index 109ecdca..b8f55181 100644
+index 109ecdca..18414e7b 100644
 --- a/src/net/runtime/orchestrator.rs
 +++ b/src/net/runtime/orchestrator.rs
-@@ -902,10 +902,10 @@ impl Runtime {
+@@ -867,6 +867,15 @@ impl Runtime {
+     }
+ 
+     async fn spawn_peer_connector(&self, peer: EndPoint) -> ZResult<()> {
++        let token = self.connect_token(&peer);
++        self.spawn_peer_connector_with_token(peer, token).await
++    }
++
++    async fn spawn_peer_connector_with_token(
++        &self,
++        peer: EndPoint,
++        token: CancellationToken,
++    ) -> ZResult<()> {
+         if !LocatorInspector::default()
+             .is_multicast(&peer.to_locator())
+             .await?
+@@ -879,8 +888,13 @@ impl Runtime {
+             let wait_declares = unwrap_or_default!(config.open().return_conditions().declares());
+             drop(config_guard);
+             self.spawn(async move {
+-                if let Ok(zid) = this.peer_connector_retry(peer).await {
+-                    this.state.start_conditions.set_peer_connector_zid(idx, zid);
++                if let Ok(zids) = this
++                    .peers_connector_retry_with_tokens(vec![(peer, token)], true)
++                    .await
++                {
++                    this.state
++                        .start_conditions
++                        .set_peer_connector_zid(idx, zids[0]);
+                 }
+                 if !gossip && (!wait_declares || this.whatami() != WhatAmI::Peer) {
+                     this.state.start_conditions.terminate_peer_connector(idx);
+@@ -896,16 +910,34 @@ impl Runtime {
+         &self,
+         peers: Vec<EndPoint>,
+         stop_after_first_connection: bool,
++    ) -> ZResult<Vec<ZenohIdProto>> {
++        let peers_with_tokens = peers
++            .into_iter()
++            .map(|peer| {
++                // The endpoint's own token (a child of the runtime's): cancelled when the
++                // runtime closes, or when `update_connect_endpoints` removes the endpoint.
++                let token = self.connect_token(&peer);
++                (peer, token)
++            })
++            .collect();
++        self.peers_connector_retry_with_tokens(peers_with_tokens, stop_after_first_connection)
++            .await
++    }
++
++    async fn peers_connector_retry_with_tokens(
++        &self,
++        peers: Vec<(EndPoint, CancellationToken)>,
++        stop_after_first_connection: bool,
+     ) -> ZResult<Vec<ZenohIdProto>> {
+         async fn wait_next_peer_retry(
+             peer: EndPoint,
              period: ConnectionRetryPeriod,
              wait_time: Duration,
              cancellation_token: CancellationToken,
@@ -112,18 +168,16 @@ index 109ecdca..b8f55181 100644
                  }
                  _ = cancellation_token.cancelled() => {
                      None
-@@ -916,31 +916,40 @@ impl Runtime {
+@@ -916,31 +948,37 @@ impl Runtime {
          let mut connected_peers = Vec::new();
  
          let mut tasks = FuturesUnordered::new();
 -        let cancellation_token = self.get_cancellation_token();
  
-         for peer in peers {
+-        for peer in peers {
++        for (peer, cancellation_token) in peers {
              let retry_config = self.get_connect_retry_config(&peer);
              let period = retry_config.period();
-+            // The endpoint's own token (a child of the runtime's): cancelled when the runtime
-+            // closes, or when `update_connect_endpoints` removes the endpoint.
-+            let cancellation_token = self.connect_token(&peer);
              tasks.push(wait_next_peer_retry(
                  peer,
                  period,
@@ -160,7 +214,7 @@ index 109ecdca..b8f55181 100644
                      .and_then(|transport| -> ZResult<_> {
                          let zid = transport.get_zid()?;
                          let cb = transport
-@@ -974,7 +983,7 @@ impl Runtime {
+@@ -974,7 +1012,7 @@ impl Runtime {
                              peer,
                              period,
                              wait_time,
@@ -169,7 +223,83 @@ index 109ecdca..b8f55181 100644
                          ));
                      }
                  }
-@@ -1448,6 +1457,118 @@ impl Runtime {
+@@ -1386,32 +1424,22 @@ impl Runtime {
+         if zread!(session.endpoints).is_empty() {
+             return;
+         }
+-        let endpoints = session
+-            .runtime
+-            .state
+-            .config
+-            .lock()
+-            .connect()
+-            .endpoints()
+-            .get(session.runtime.state.whatami)
+-            .unwrap_or(&vec![])
+-            .clone();
+-        let mut peers = vec![];
+-        for peer in endpoints {
+-            peers.extend(peer.flatten());
+-        }
+-
+-        if session.runtime.whatami() != WhatAmI::Client {
+-            let endpoints = std::mem::take(zwrite!(session.endpoints).deref_mut());
+-            peers.retain(|p| endpoints.contains(p));
+-        }
++        let closed = if session.runtime.whatami() != WhatAmI::Client {
++            Some(std::mem::take(zwrite!(session.endpoints).deref_mut()))
++        } else {
++            None
++        };
++        // Capture each endpoint's current generation token synchronously before spawning so a
++        // later remove + re-add cannot hand this stale reconnect task the newer generation's
++        // live token.
++        let peers = session.runtime.capture_connect_tokens(closed.as_ref());
+ 
+         if !peers.is_empty() {
+             let runtime = session.runtime.clone();
+             session.runtime.spawn(async move {
+-                runtime
+-                    .peers_connector_retry(peers, runtime.whatami() == WhatAmI::Client)
+-                    .await
++                let _ = runtime
++                    .peers_connector_retry_with_tokens(peers, runtime.whatami() == WhatAmI::Client)
++                    .await;
+             });
+         }
+     }
+@@ -1425,29 +1453,176 @@ impl Runtime {
+         if session.runtime.is_closed() {
+             return;
+         }
+-        let endpoints = session
+-            .runtime
+-            .state
+-            .config
+-            .lock()
+-            .connect()
+-            .endpoints()
+-            .get(session.runtime.state.whatami)
+-            .unwrap_or(&vec![])
+-            .clone();
+-        let mut peers = vec![];
+-        for peer in endpoints {
+-            peers.extend(peer.flatten());
+-        }
++        // Capture the endpoint's current generation token synchronously before spawning.
++        let Some(token) = session.runtime.capture_connect_token(&endpoint) else {
++            return;
++        };
+ 
+-        if peers.contains(&endpoint) && zwrite!(session.endpoints).remove(&endpoint) {
++        if zwrite!(session.endpoints).remove(&endpoint) {
+             let runtime = session.runtime.clone();
+             session.runtime.spawn(async move {
+-                let _ = runtime.peer_connector_retry(endpoint).await;
++                let _ = runtime
++                    .peers_connector_retry_with_tokens(vec![(endpoint, token)], true)
++                    .await;
+             });
          }
      }
  
@@ -188,6 +318,44 @@ index 109ecdca..b8f55181 100644
 +            }
 +        }
 +        peers
++    }
++
++    /// Captures the live `(peer, token)` pairs for configured endpoints (optionally restricted
++    /// to `only`) under the `connect_tokens -> config` lock order.
++    fn capture_connect_tokens(
++        &self,
++        only: Option<&std::collections::HashSet<EndPoint>>,
++    ) -> Vec<(EndPoint, CancellationToken)> {
++        let mut tokens = zlock!(self.state.connect_tokens);
++        let configured = Self::connect_endpoints_of(&self.state.config.lock(), self.state.whatami);
++        let mut out = Vec::new();
++        for peer in configured {
++            if only.is_some_and(|set| !set.contains(&peer)) {
++                continue;
++            }
++            let token = tokens
++                .entry(peer.clone())
++                .or_insert_with(|| self.get_cancellation_token().child_token())
++                .clone();
++            out.push((peer, token));
++        }
++        out
++    }
++
++    /// Captures the live token for `peer` iff it is currently configured, under the
++    /// `connect_tokens -> config` lock order.
++    fn capture_connect_token(&self, peer: &EndPoint) -> Option<CancellationToken> {
++        let mut tokens = zlock!(self.state.connect_tokens);
++        let configured = Self::connect_endpoints_of(&self.state.config.lock(), self.state.whatami);
++        if !configured.contains(peer) {
++            return None;
++        }
++        Some(
++            tokens
++                .entry(peer.clone())
++                .or_insert_with(|| self.get_cancellation_token().child_token())
++                .clone(),
++        )
 +    }
 +
 +    /// The token that stops `peer`'s connector: a child of the runtime's token, kept for as
@@ -233,7 +401,7 @@ index 109ecdca..b8f55181 100644
 +            }
 +        }
 +
-+        let added: Vec<EndPoint> = {
++        let added: Vec<(EndPoint, CancellationToken)> = {
 +            let mut tokens = zlock!(self.state.connect_tokens);
 +            let old_peers = {
 +                let mut config = self.state.config.lock();
@@ -250,10 +418,15 @@ index 109ecdca..b8f55181 100644
 +            new_peers
 +                .into_iter()
 +                .filter(|p| !old_peers.contains(p))
++                .map(|peer| {
++                    let token = self.get_cancellation_token().child_token();
++                    tokens.insert(peer.clone(), token.clone());
++                    (peer, token)
++                })
 +                .collect()
 +        };
 +
-+        for peer in added {
++        for (peer, token) in added {
 +            tracing::debug!("Configured peer {} added", peer);
 +            let retry_config = self.get_connect_retry_config(&peer);
 +            if retry_config.timeout().is_zero() || self.get_global_connect_timeout().is_zero() {
@@ -263,7 +436,7 @@ index 109ecdca..b8f55181 100644
 +                    let _ = this.peer_connector(peer).await;
 +                });
 +            } else {
-+                self.spawn_peer_connector(peer).await?;
++                self.spawn_peer_connector_with_token(peer, token).await?;
 +            }
 +        }
 +        Ok(())
@@ -301,10 +474,10 @@ index 2e4a0bf6..af038103 100644
  mod session;
 diff --git a/src/tests/reload_peers.rs b/src/tests/reload_peers.rs
 new file mode 100644
-index 00000000..bed773db
+index 00000000..4e4abd2f
 --- /dev/null
 +++ b/src/tests/reload_peers.rs
-@@ -0,0 +1,345 @@
+@@ -0,0 +1,443 @@
 +//
 +// Tests of the reload-peers patch (vendor/zenoh-reload-peers.patch):
 +// `Session::update_access_control` and `Session::update_connect_endpoints`.
@@ -441,11 +614,14 @@ index 00000000..bed773db
 +    let leaf = open(with_connect(&[locator])).await.unwrap();
 +    expect_event(&router_events, SampleKind::Put, leaf.zid()).await;
 +    let sub = leaf.declare_subscriber(KEY).await.unwrap();
++    // Use a declared publisher so Zenoh maps KEY to a resource and populates the face's
++    // InterceptorCache (`has_suffix() == false`), proving version-based cache invalidation.
++    let publisher = router.declare_publisher(KEY).await.unwrap();
 +
 +    // Allowed: put until the subscription has crossed and a sample arrives.
 +    let mut synced = false;
 +    for _ in 0..2000 {
-+        router.put(KEY, "sync").await.unwrap();
++        publisher.put("sync").await.unwrap();
 +        if timeout(Duration::from_millis(10), sub.recv_async())
 +            .await
 +            .is_ok()
@@ -460,9 +636,9 @@ index 00000000..bed773db
 +    // being "allowed-1" shows "denied-1" was dropped. Then the same again.
 +    for round in 1..=2 {
 +        router.update_access_control(&acl(false)).unwrap();
-+        router.put(KEY, format!("denied-{round}")).await.unwrap();
++        publisher.put(format!("denied-{round}")).await.unwrap();
 +        router.update_access_control(&acl(true)).unwrap();
-+        router.put(KEY, format!("allowed-{round}")).await.unwrap();
++        publisher.put(format!("allowed-{round}")).await.unwrap();
 +        loop {
 +            let sample = timeout(DEADLINE, sub.recv_async()).await.unwrap().unwrap();
 +            let payload = sample.payload().try_to_string().unwrap().into_owned();
@@ -482,11 +658,106 @@ index 00000000..bed773db
 +    )
 +    .unwrap();
 +    assert!(router.update_access_control(&bad).is_err());
-+    router.put(KEY, "after-bad").await.unwrap();
++    publisher.put("after-bad").await.unwrap();
 +    let sample = timeout(DEADLINE, sub.recv_async()).await.unwrap().unwrap();
 +    assert_eq!(sample.payload().try_to_string().unwrap(), "after-bad");
 +
 +    // The leaf's transport is the one it opened at the start: no other event came.
++    assert!(router_events.try_recv().unwrap().is_none());
++}
++
++fn ingress_acl(put_allowed: bool) -> Config {
++    let mut config = Config::default();
++    let rules = if put_allowed {
++        r#"["sub_egress", "put_ingress"]"#
++    } else {
++        r#"["sub_egress"]"#
++    };
++    config
++        .insert_json5(
++            "access_control",
++            &format!(
++                r#"{{
++                    "enabled": true,
++                    "default_permission": "deny",
++                    "rules": [
++                        {{ "id": "sub_egress", "permission": "allow", "flows": ["egress"],
++                           "messages": ["declare_subscriber"], "key_exprs": ["test/reload/**"] }},
++                        {{ "id": "put_ingress", "permission": "allow", "flows": ["ingress"],
++                           "messages": ["put"], "key_exprs": ["test/reload/**"] }},
++                    ],
++                    "subjects": [{{ "id": "all" }}],
++                    "policies": [{{ "rules": {rules}, "subjects": ["all"] }}],
++                }}"#
++            ),
++        )
++        .unwrap();
++    config
++}
++
++/// Ingress ACL reload invalidates cached `InterceptorCache` entries for a leaf's declared
++/// publisher on a live face without reconnecting.
++#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
++async fn update_access_control_changes_ingress_on_live_declared_publisher() {
++    let mut config = router_config(&["tcp/127.0.0.1:0"], &[]);
++    config.0.access_control = ingress_acl(true).0.access_control.clone();
++    let router = open(config).await.unwrap();
++    let locator = router.info().locators().await.remove(0).to_string();
++    let router_events = transport_events(&router).await;
++
++    let sub = router.declare_subscriber(KEY).await.unwrap();
++    let leaf = open(with_connect(&[locator])).await.unwrap();
++    expect_event(&router_events, SampleKind::Put, leaf.zid()).await;
++    let publisher = leaf.declare_publisher(KEY).await.unwrap();
++
++    // Populate the leaf->router ingress InterceptorCache with an allowed sample.
++    let mut synced = false;
++    for _ in 0..2000 {
++        publisher.put("sync").await.unwrap();
++        if timeout(Duration::from_millis(10), sub.recv_async())
++            .await
++            .is_ok()
++        {
++            synced = true;
++            break;
++        }
++    }
++    assert!(synced, "no ingress sample crossed while the ACL allowed it");
++
++    for round in 1..=2 {
++        router.update_access_control(&ingress_acl(false)).unwrap();
++        publisher.put(format!("denied-{round}")).await.unwrap();
++        // Wait briefly so the denied frame is actually processed by the router's ingress path
++        // before re-enabling the rule (TCP orders leaf->router writes, but update_access_control
++        // runs locally on the router ahead of unread socket bytes unless we give the frame a beat).
++        assert!(
++            timeout(QUIET, async {
++                loop {
++                    let s = sub.recv_async().await.unwrap();
++                    let p = s.payload().try_to_string().unwrap().into_owned();
++                    if p != "sync" {
++                        return p;
++                    }
++                }
++            })
++            .await
++            .is_err(),
++            "denied ingress sample crossed while ACL denied put"
++        );
++
++        router.update_access_control(&ingress_acl(true)).unwrap();
++        publisher.put(format!("allowed-{round}")).await.unwrap();
++        loop {
++            let sample = timeout(DEADLINE, sub.recv_async()).await.unwrap().unwrap();
++            let payload = sample.payload().try_to_string().unwrap().into_owned();
++            if payload == "sync" {
++                continue;
++            }
++            assert_eq!(payload, format!("allowed-{round}"));
++            break;
++        }
++    }
++
 +    assert!(router_events.try_recv().unwrap().is_none());
 +}
 +

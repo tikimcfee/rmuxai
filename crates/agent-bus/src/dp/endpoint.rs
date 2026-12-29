@@ -223,6 +223,7 @@ struct PeerConnCounters {
 struct PeerConn {
     host: String,
     host_key: String,
+    is_server_side: bool,
     conn: quinn::Connection,
     channels: Arc<ChannelMux>,
     counters: Mutex<PeerConnCounters>,
@@ -244,6 +245,7 @@ impl PeerConn {
         let peer = Arc::new(Self {
             host,
             host_key,
+            is_server_side,
             conn,
             channels: ChannelMux::new(is_server_side),
             counters: Mutex::new(PeerConnCounters {
@@ -845,10 +847,12 @@ impl DpEndpointInner {
     }
 
     fn record_udp_failure(&self, host: &str, reason: &str) {
-        let canon = self
-            .trust
-            .canonical_host(host)
-            .unwrap_or_else(|| host.to_string());
+        // Never pin an untrusted/revoked host into `udp_failed`: revocation
+        // mid-open is not a UDP transport outage and must not poison a later
+        // re-enrollment.
+        let Some(canon) = self.trust.canonical_host(host) else {
+            return;
+        };
         let key = canon.to_ascii_lowercase();
         let mut failed = self.udp_failed.write().unwrap_or_else(|e| e.into_inner());
         failed.insert(key, reason.to_string());
@@ -1048,6 +1052,21 @@ impl DpEndpoint {
         inner.trust.replace_peers(&trusted)?;
         *inner.peer_addrs.write().unwrap_or_else(|e| e.into_inner()) = addrs;
 
+        // Hosts whose configured dial address changed (same host/key, new hub URL):
+        // existing outbound connections target the old address and must close so
+        // the next open dials the new address.
+        let addr_changed: std::collections::HashSet<String> = {
+            let new_addrs = inner.peer_addrs.read().unwrap_or_else(|e| e.into_inner());
+            before
+                .iter()
+                .filter(|(host_key, (_, old_addr))| old_addr.as_ref() != new_addrs.get(*host_key))
+                .map(|(host_key, _)| host_key.clone())
+                .collect()
+        };
+        let keep_conn = |p: &PeerConn| {
+            p.still_trusted() && (p.is_server_side || !addr_changed.contains(&p.host_key))
+        };
+
         // Scan under `peers.lock()` AFTER the swap: any admission that checked
         // the old table finished inside this lock earlier, so it is in `peers`
         // and `conns` here; any later one re-verifies against the new table.
@@ -1062,7 +1081,7 @@ impl DpEndpoint {
                 .iter()
                 .filter_map(Weak::upgrade)
                 .collect();
-            map.retain(|_, p| p.still_trusted());
+            map.retain(|_, p| keep_conn(p));
             inner
                 .inbound_waiters
                 .lock()
@@ -1072,7 +1091,7 @@ impl DpEndpoint {
         };
         let revoked: Vec<Arc<PeerConn>> = live
             .into_iter()
-            .filter(|p| p.conn.close_reason().is_none() && !p.still_trusted())
+            .filter(|p| p.conn.close_reason().is_none() && !keep_conn(p))
             .collect();
         {
             let addrs = inner.peer_addrs.read().unwrap_or_else(|e| e.into_inner());
@@ -1092,7 +1111,7 @@ impl DpEndpoint {
         for peer in &revoked {
             tracing::info!(
                 peer = %peer.host,
-                "closing data plane connection: peer trust revoked or renamed"
+                "closing data plane connection: peer trust revoked, renamed, or address changed"
             );
             peer.force_close(ERR_SHUTDOWN, TRUST_REVOKED);
         }
@@ -1343,6 +1362,9 @@ impl DpEndpoint {
             }
             let action = {
                 let mut peers = self.inner.peers.lock().unwrap_or_else(|e| e.into_inner());
+                if !self.inner.trust.contains_host(&host_key) {
+                    anyhow::bail!("{canon} is no longer a trusted data plane peer");
+                }
                 if !force_fresh
                     && let Some(existing) = peers.get(&host_key).cloned()
                     && existing.mark_awaiting_inbound()
@@ -1465,6 +1487,12 @@ impl DpEndpoint {
                 match self.acquire_or_connect(&canon, &host_key, peer_addr).await {
                     Ok(pair) => pair,
                     Err(reason) => {
+                        if !self.inner.trust.contains_host(&host_key) {
+                            return Err(DpOpenError::RemoteRejected(StreamOpenReply::err(
+                                crate::contract::STREAM_ERR_NO_HOST,
+                                format!("unknown or untrusted peer {host}"),
+                            )));
+                        }
                         self.inner.record_udp_failure(&canon, &reason);
                         return Err(DpOpenError::FallbackZenoh { reason });
                     }
@@ -1473,15 +1501,27 @@ impl DpEndpoint {
             match open_stream_on_peer(&peer, pending_guard, service, prio).await {
                 Ok(opened) => return Ok(opened),
                 Err(OpenOnPeerErr::ConnectionLost(msg)) if attempt == 0 => {
+                    self.inner.evict_peer_conn(&host_key, peer.conn.stable_id());
+                    if !self.inner.trust.contains_host(&host_key) {
+                        return Err(DpOpenError::RemoteRejected(StreamOpenReply::err(
+                            crate::contract::STREAM_ERR_NO_HOST,
+                            format!("unknown or untrusted peer {host}"),
+                        )));
+                    }
                     tracing::debug!(
                         peer = %canon,
                         error = %msg,
                         "data plane stream open hit ConnectionLost; retrying once"
                     );
-                    self.inner.evict_peer_conn(&host_key, peer.conn.stable_id());
                     continue;
                 }
                 Err(OpenOnPeerErr::ConnectionLost(msg)) => {
+                    if !self.inner.trust.contains_host(&host_key) {
+                        return Err(DpOpenError::RemoteRejected(StreamOpenReply::err(
+                            crate::contract::STREAM_ERR_NO_HOST,
+                            format!("unknown or untrusted peer {host}"),
+                        )));
+                    }
                     self.inner.record_udp_failure(&canon, &msg);
                     return Err(DpOpenError::FallbackZenoh { reason: msg });
                 }
@@ -1627,6 +1667,13 @@ impl DpEndpoint {
             {
                 Ok(pair) => pair,
                 Err(reason) => {
+                    if !self.inner.trust.contains_host(&host_key) {
+                        return Err((
+                            STREAM_ERR_NO_HOST.to_string(),
+                            format!("unknown or untrusted peer {host}"),
+                            Some(caller_sock),
+                        ));
+                    }
                     let code = if reason.contains("timed out") {
                         STREAM_ERR_TIMEOUT
                     } else {
@@ -1654,11 +1701,25 @@ impl DpEndpoint {
                 Err(OpenChannelOnPeerErr::ConnectionLost(msg)) if attempt == 0 => {
                     drop(pending_ch);
                     self.inner.evict_peer_conn(&host_key, peer.conn.stable_id());
+                    if !self.inner.trust.contains_host(&host_key) {
+                        return Err((
+                            STREAM_ERR_NO_HOST.to_string(),
+                            format!("unknown or untrusted peer {host}"),
+                            Some(caller_sock),
+                        ));
+                    }
                     last_err = Some((STREAM_ERR_HOST_OFFLINE.to_string(), msg));
                     continue;
                 }
                 Err(OpenChannelOnPeerErr::ConnectionLost(msg)) => {
                     drop(pending_ch);
+                    if !self.inner.trust.contains_host(&host_key) {
+                        return Err((
+                            STREAM_ERR_NO_HOST.to_string(),
+                            format!("unknown or untrusted peer {host}"),
+                            Some(caller_sock),
+                        ));
+                    }
                     last_err = Some((STREAM_ERR_HOST_OFFLINE.to_string(), msg));
                     break;
                 }
@@ -1940,6 +2001,11 @@ impl DpEndpoint {
                 }
                 let action = {
                     let peers = self.inner.peers.lock().unwrap_or_else(|e| e.into_inner());
+                    if !self.inner.trust.contains_host(host_key) {
+                        return Err(format!(
+                            "{canon_host} is no longer a trusted data plane peer"
+                        ));
+                    }
                     if let Some(existing) = peers.get(host_key).cloned()
                         && let Some(guard) = existing.try_begin_open()
                     {

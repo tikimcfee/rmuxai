@@ -5424,11 +5424,24 @@ async fn reload_peers_untrust_releases_pending_hub_to_leaf_waiter() {
         .expect("reload must release the pending waiter")
         .unwrap();
     match outcome {
-        DpDialOutcome::FallbackZenoh { reason } => {
-            assert!(reason.contains("cancelled"), "reason: {reason}");
+        DpDialOutcome::RemoteRejected(reply) => {
+            assert_eq!(
+                reply.code,
+                crate::contract::STREAM_ERR_NO_HOST,
+                "reply: {reply:?}"
+            );
         }
-        other => panic!("expected a fallback, got {other:?}"),
+        other => panic!("expected RemoteRejected(no_host) on untrust, got {other:?}"),
     }
+    let st = hub_ep.stats();
+    assert!(
+        st.udp_failed_peers.is_empty(),
+        "revoked peer must not pollute udp_failed_peers: {st:?}"
+    );
+    assert_eq!(
+        st.fallback_zenoh_total, 0,
+        "revoked peer must not trigger Zenoh fallback: {st:?}"
+    );
     hub_ep.shutdown().await;
 }
 
@@ -5615,6 +5628,144 @@ async fn reload_peers_untrust_closes_superseded_conn_still_carrying_a_stream() {
 
     drop(viewer1);
     drop(viewer2);
+    leaf.shutdown().await;
+    hub_ep.shutdown().await;
+}
+
+#[tokio::test]
+async fn reload_peers_closes_live_outbound_conn_when_hub_url_changes() {
+    let (_dh, hub_id) = make_identity("hub");
+    let (_dl, leaf_id) = make_identity("ws");
+
+    // Two hubs sharing the same identity (key + host) at two distinct addresses.
+    let hub1 = bind_echo_hub(&hub_id, &[&leaf_id]);
+    let hub2 = bind_echo_hub(&hub_id, &[&leaf_id]);
+    let addr1 = hub1.local_addr().unwrap();
+    let addr2 = hub2.local_addr().unwrap();
+
+    let leaf = DpEndpoint::bind(&leaf_id, PeerTrustTable::new(), DpConfig::leaf()).unwrap();
+    let b1 = hub_id.public_bundle(&format!("tls://127.0.0.1:{}", addr1.port()));
+    let b2 = hub_id.public_bundle(&format!("tls://127.0.0.1:{}", addr2.port()));
+
+    leaf.reload_peers(&[b1], addr1.port()).expect("load hub1");
+    let (viewer1, caller1) = open_echo(&leaf, &leaf.peer_addr_for("hub").unwrap()).await;
+    assert_eq!(caller1, "ws");
+    assert_echo(&viewer1, "on-hub-1").await;
+    assert_eq!(hub1.stats().active_connections, 1);
+    assert_eq!(hub2.stats().active_connections, 0);
+
+    // Move "hub" to addr2 (same key, same host, new dial address): live outbound
+    // connection to hub1 must be evicted and closed so the next open hits hub2.
+    let r = leaf.reload_peers(&[b2], addr2.port()).expect("move hub2");
+    assert_eq!(
+        r.closed, 1,
+        "live outbound conn to old address must close: {r:?}"
+    );
+    tokio::time::timeout(TEST_TIMEOUT, read_to_eof_tokio_unix(&viewer1))
+        .await
+        .expect("stream on old hub1 conn must close");
+
+    let (viewer2, caller2) = open_echo(&leaf, &leaf.peer_addr_for("hub").unwrap()).await;
+    assert_eq!(caller2, "ws");
+    assert_echo(&viewer2, "on-hub-2").await;
+    assert_eq!(hub2.stats().active_connections, 1);
+
+    drop(viewer1);
+    drop(viewer2);
+    leaf.shutdown().await;
+    hub1.shutdown().await;
+    hub2.shutdown().await;
+}
+
+#[tokio::test]
+async fn reload_peers_outbound_revocation_mid_open_rejects_without_udp_failed() {
+    let (_dh, hub_id) = make_identity("hub");
+    let (_dl, leaf_id) = make_identity("ws");
+
+    // Hub accepts QUIC, then stalls the target resolver so the leaf's stream open
+    // is mid-flight when the leaf revokes "hub".
+    let (entered_tx, mut entered_rx) = mpsc::unbounded_channel::<()>();
+    let release = Arc::new(tokio::sync::Notify::new());
+    let release_bg = Arc::clone(&release);
+
+    let hub_ep = DpEndpoint::bind(
+        &hub_id,
+        trust_of(&[&leaf_id]),
+        DpConfig::hub("127.0.0.1:0".parse().unwrap()),
+    )
+    .unwrap();
+    hub_ep.set_resolver(Some(target_resolver_fn(move |_caller, _svc| {
+        let entered_tx = entered_tx.clone();
+        let release_bg = Arc::clone(&release_bg);
+        async move {
+            let _ = entered_tx.send(());
+            release_bg.notified().await;
+            Err(crate::stream::StreamDialError::new(
+                crate::stream::StreamErrorCode::NotReady,
+                "released",
+            ))
+        }
+    })));
+    let hub_addr = hub_ep.local_addr().unwrap();
+
+    let leaf = DpEndpoint::bind(&leaf_id, PeerTrustTable::new(), DpConfig::leaf()).unwrap();
+    let hub_bundle = hub_id.public_bundle(&format!("tls://127.0.0.1:{}", hub_addr.port()));
+    leaf.reload_peers(&[hub_bundle], hub_addr.port()).unwrap();
+
+    // Establish the live outbound connection first so open_bi_stream enters
+    // open_stream_on_peer directly and gets ConnectionLost when reload_peers
+    // revokes "hub".
+    let addr = leaf.peer_addr_for("hub").unwrap();
+    leaf.dial_peer("hub", &addr).await.unwrap();
+
+    let leaf_open = leaf.clone();
+    let addr_open = addr.clone();
+    let open = tokio::spawn(async move {
+        let (_viewer, sock) = UnixStream::pair().unwrap();
+        leaf_open
+            .dial_and_bridge(
+                DpDialParams::new("hub", "termd/agents")
+                    .with_peer_addr(&addr_open)
+                    .with_write_ok_reply(false),
+                sock,
+            )
+            .await
+    });
+    tokio::time::timeout(TEST_TIMEOUT, entered_rx.recv())
+        .await
+        .expect("resolver entered timeout")
+        .expect("resolver channel");
+
+    // Revoke "hub" on the leaf while the open is in flight on attempt 0.
+    let r = leaf.reload_peers(&[], hub_addr.port()).unwrap();
+    assert_eq!(r.closed, 1);
+
+    let outcome = tokio::time::timeout(TEST_TIMEOUT, open)
+        .await
+        .expect("mid-open revocation must fail fast without retrying")
+        .unwrap();
+    match outcome {
+        DpDialOutcome::RemoteRejected(reply) => {
+            assert_eq!(
+                reply.code,
+                crate::contract::STREAM_ERR_NO_HOST,
+                "reply: {reply:?}"
+            );
+        }
+        other => panic!("expected RemoteRejected(no_host), got {other:?}"),
+    }
+    let st = leaf.stats();
+    assert!(
+        st.udp_failed_peers.is_empty(),
+        "mid-open revocation must not pollute udp_failed_peers: {st:?}"
+    );
+    assert_eq!(st.fallback_zenoh_total, 0);
+
+    // Outbound acquire_or_connect directly after revocation also refuses immediately.
+    let err = leaf.acquire_for_test("hub", Some(&addr)).await.unwrap_err();
+    assert!(err.contains("no longer a trusted"), "{err}");
+
+    release.notify_waiters();
     leaf.shutdown().await;
     hub_ep.shutdown().await;
 }

@@ -473,7 +473,8 @@ pub(super) fn start_config_watcher(
 /// to assemble live [`BusInfo`] replies on demand.
 pub(super) struct BusInfoBuilder<F, S, C> {
     pub(super) d: Arc<agent_bus::Daemon>,
-    pub(super) bus_dir: PathBuf,
+    pub(super) conn: agent_bus::Conn,
+    pub(super) last_trusted: std::sync::Mutex<Vec<String>>,
     pub(super) host: String,
     pub(super) remote_ops: Vec<String>,
     pub(super) remote_ops_mode: String,
@@ -542,11 +543,29 @@ where
         } else {
             BusDataPlaneStatus::default()
         };
-        let trusted: Vec<String> = agent_bus::load_peers(&self.bus_dir)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|p| p.host)
-            .collect();
+        let trusted = match self.conn.trusted_peers(std::time::Duration::from_secs(2)) {
+            Ok(live) => {
+                *self.last_trusted.lock().unwrap_or_else(|e| e.into_inner()) = live.clone();
+                live
+            }
+            Err(agent_bus::TrustedPeersError::Unanswered) => {
+                // Older agent-busd predating live trust reload / local/trusted:
+                // its live applied peers remain the startup snapshot.
+                self.last_trusted
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            }
+            Err(err) => {
+                eprintln!(
+                    "agent bus: failed to query live trusted peers from agent-busd: {err:#}"
+                );
+                self.last_trusted
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            }
+        };
         BusInfo {
             host: self.host.clone(),
             bus_instance,

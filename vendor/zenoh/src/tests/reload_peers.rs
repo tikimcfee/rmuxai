@@ -134,11 +134,14 @@ async fn update_access_control_changes_a_live_face_without_reconnecting() {
     let leaf = open(with_connect(&[locator])).await.unwrap();
     expect_event(&router_events, SampleKind::Put, leaf.zid()).await;
     let sub = leaf.declare_subscriber(KEY).await.unwrap();
+    // Use a declared publisher so Zenoh maps KEY to a resource and populates the face's
+    // InterceptorCache (`has_suffix() == false`), proving version-based cache invalidation.
+    let publisher = router.declare_publisher(KEY).await.unwrap();
 
     // Allowed: put until the subscription has crossed and a sample arrives.
     let mut synced = false;
     for _ in 0..2000 {
-        router.put(KEY, "sync").await.unwrap();
+        publisher.put("sync").await.unwrap();
         if timeout(Duration::from_millis(10), sub.recv_async())
             .await
             .is_ok()
@@ -153,9 +156,9 @@ async fn update_access_control_changes_a_live_face_without_reconnecting() {
     // being "allowed-1" shows "denied-1" was dropped. Then the same again.
     for round in 1..=2 {
         router.update_access_control(&acl(false)).unwrap();
-        router.put(KEY, format!("denied-{round}")).await.unwrap();
+        publisher.put(format!("denied-{round}")).await.unwrap();
         router.update_access_control(&acl(true)).unwrap();
-        router.put(KEY, format!("allowed-{round}")).await.unwrap();
+        publisher.put(format!("allowed-{round}")).await.unwrap();
         loop {
             let sample = timeout(DEADLINE, sub.recv_async()).await.unwrap().unwrap();
             let payload = sample.payload().try_to_string().unwrap().into_owned();
@@ -175,11 +178,106 @@ async fn update_access_control_changes_a_live_face_without_reconnecting() {
     )
     .unwrap();
     assert!(router.update_access_control(&bad).is_err());
-    router.put(KEY, "after-bad").await.unwrap();
+    publisher.put("after-bad").await.unwrap();
     let sample = timeout(DEADLINE, sub.recv_async()).await.unwrap().unwrap();
     assert_eq!(sample.payload().try_to_string().unwrap(), "after-bad");
 
     // The leaf's transport is the one it opened at the start: no other event came.
+    assert!(router_events.try_recv().unwrap().is_none());
+}
+
+fn ingress_acl(put_allowed: bool) -> Config {
+    let mut config = Config::default();
+    let rules = if put_allowed {
+        r#"["sub_egress", "put_ingress"]"#
+    } else {
+        r#"["sub_egress"]"#
+    };
+    config
+        .insert_json5(
+            "access_control",
+            &format!(
+                r#"{{
+                    "enabled": true,
+                    "default_permission": "deny",
+                    "rules": [
+                        {{ "id": "sub_egress", "permission": "allow", "flows": ["egress"],
+                           "messages": ["declare_subscriber"], "key_exprs": ["test/reload/**"] }},
+                        {{ "id": "put_ingress", "permission": "allow", "flows": ["ingress"],
+                           "messages": ["put"], "key_exprs": ["test/reload/**"] }},
+                    ],
+                    "subjects": [{{ "id": "all" }}],
+                    "policies": [{{ "rules": {rules}, "subjects": ["all"] }}],
+                }}"#
+            ),
+        )
+        .unwrap();
+    config
+}
+
+/// Ingress ACL reload invalidates cached `InterceptorCache` entries for a leaf's declared
+/// publisher on a live face without reconnecting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn update_access_control_changes_ingress_on_live_declared_publisher() {
+    let mut config = router_config(&["tcp/127.0.0.1:0"], &[]);
+    config.0.access_control = ingress_acl(true).0.access_control.clone();
+    let router = open(config).await.unwrap();
+    let locator = router.info().locators().await.remove(0).to_string();
+    let router_events = transport_events(&router).await;
+
+    let sub = router.declare_subscriber(KEY).await.unwrap();
+    let leaf = open(with_connect(&[locator])).await.unwrap();
+    expect_event(&router_events, SampleKind::Put, leaf.zid()).await;
+    let publisher = leaf.declare_publisher(KEY).await.unwrap();
+
+    // Populate the leaf->router ingress InterceptorCache with an allowed sample.
+    let mut synced = false;
+    for _ in 0..2000 {
+        publisher.put("sync").await.unwrap();
+        if timeout(Duration::from_millis(10), sub.recv_async())
+            .await
+            .is_ok()
+        {
+            synced = true;
+            break;
+        }
+    }
+    assert!(synced, "no ingress sample crossed while the ACL allowed it");
+
+    for round in 1..=2 {
+        router.update_access_control(&ingress_acl(false)).unwrap();
+        publisher.put(format!("denied-{round}")).await.unwrap();
+        // Wait briefly so the denied frame is actually processed by the router's ingress path
+        // before re-enabling the rule (TCP orders leaf->router writes, but update_access_control
+        // runs locally on the router ahead of unread socket bytes unless we give the frame a beat).
+        assert!(
+            timeout(QUIET, async {
+                loop {
+                    let s = sub.recv_async().await.unwrap();
+                    let p = s.payload().try_to_string().unwrap().into_owned();
+                    if p != "sync" {
+                        return p;
+                    }
+                }
+            })
+            .await
+            .is_err(),
+            "denied ingress sample crossed while ACL denied put"
+        );
+
+        router.update_access_control(&ingress_acl(true)).unwrap();
+        publisher.put(format!("allowed-{round}")).await.unwrap();
+        loop {
+            let sample = timeout(DEADLINE, sub.recv_async()).await.unwrap().unwrap();
+            let payload = sample.payload().try_to_string().unwrap().into_owned();
+            if payload == "sync" {
+                continue;
+            }
+            assert_eq!(payload, format!("allowed-{round}"));
+            break;
+        }
+    }
+
     assert!(router_events.try_recv().unwrap().is_none());
 }
 

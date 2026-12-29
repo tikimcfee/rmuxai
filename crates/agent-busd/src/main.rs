@@ -54,8 +54,9 @@ use agent_bus::dp::{
 use agent_bus::zconfig::{self, RouterSpec};
 use agent_bus::{
     BUS_LOG_FILE, BUS_URL_FILE, BUSD_ERR_FILE, BUSD_LINKS_FILE, BUSD_READY_FILE, DISCLAIMED_ENV,
-    Identity, LOCAL_PROBE, LOCAL_RELOAD_TRUST, PeerBundle, RuntimeOwner, SingleWriteAppendFile,
-    load_identity, load_peers, remove_owned_runtime_files, subject_local, validate_host,
+    Identity, LOCAL_PROBE, LOCAL_RELOAD_TRUST, LOCAL_TRUSTED, PeerBundle, RuntimeOwner,
+    SingleWriteAppendFile, TrustedPeersResponse, load_identity, load_peers,
+    remove_owned_runtime_files, subject_local, validate_host,
 };
 use serde::Serialize;
 use tokio::signal::unix::{SignalKind, signal};
@@ -333,6 +334,7 @@ fn run_checked(cli: &CliArgs, parent_pid: i32) -> anyhow::Result<()> {
     zenoh_link_tls::set_trust_anchors(&plan.trust_pem)
         .map_err(|e| anyhow::anyhow!("loading TLS trust anchors: {e}"))?;
     let applied = reload::Applied {
+        trusted: peers.iter().map(|p| p.host.clone()).collect(),
         linked: plan.linked,
         connect: plan.connect,
     };
@@ -962,8 +964,8 @@ async fn serve_open_session(
     Ok(())
 }
 
-/// Declares `rmux/<host>/local/reload_trust` (see `reload.rs`) and answers it on
-/// its own task, one reload at a time.
+/// Declares `rmux/<host>/local/reload_trust` and `rmux/<host>/local/trusted`
+/// (see `reload.rs`) and answers them on one task, serialized with `applied`.
 async fn spawn_reload_trust(
     cli: &CliArgs,
     session: &zenoh::Session,
@@ -972,11 +974,16 @@ async fn spawn_reload_trust(
     applied: reload::Applied,
     dp: Option<DpEndpoint>,
 ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
-    let key = subject_local(&cli.host, LOCAL_RELOAD_TRUST);
-    let queryable = session
-        .declare_queryable(&key)
+    let reload_key = subject_local(&cli.host, LOCAL_RELOAD_TRUST);
+    let reload_queryable = session
+        .declare_queryable(&reload_key)
         .await
-        .map_err(|e| anyhow::anyhow!("declaring reload_trust queryable on {key}: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("declaring reload_trust queryable on {reload_key}: {e}"))?;
+    let trusted_key = subject_local(&cli.host, LOCAL_TRUSTED);
+    let trusted_queryable = session
+        .declare_queryable(&trusted_key)
+        .await
+        .map_err(|e| anyhow::anyhow!("declaring trusted queryable on {trusted_key}: {e}"))?;
     let reloader = reload::TrustReloader {
         dir: cli.dir.clone(),
         id: id.clone(),
@@ -988,20 +995,40 @@ async fn spawn_reload_trust(
         applied: tokio::sync::Mutex::new(applied),
     };
     Ok(tokio::spawn(async move {
-        while let Ok(query) = queryable.recv_async().await {
-            let key = query.key_expr().clone();
-            match reloader.reload().await {
-                Ok(reply) => match serde_json::to_vec(&reply) {
-                    Ok(bytes) => {
-                        let _ = query.reply(key, bytes).await;
+        loop {
+            tokio::select! {
+                res = reload_queryable.recv_async() => {
+                    let Ok(query) = res else { break };
+                    let key = query.key_expr().clone();
+                    match reloader.reload().await {
+                        Ok(reply) => match serde_json::to_vec(&reply) {
+                            Ok(bytes) => {
+                                let _ = query.reply(key, bytes).await;
+                            }
+                            Err(e) => {
+                                let _ = query.reply_err(format!("encoding reply: {e}")).await;
+                            }
+                        },
+                        Err(e) => {
+                            tracing::warn!(error = %format!("{e:#}"), "trust reload refused");
+                            let _ = query.reply_err(format!("{e:#}")).await;
+                        }
                     }
-                    Err(e) => {
-                        let _ = query.reply_err(format!("encoding reply: {e}")).await;
+                }
+                res = trusted_queryable.recv_async() => {
+                    let Ok(query) = res else { break };
+                    let key = query.key_expr().clone();
+                    let reply = TrustedPeersResponse {
+                        trusted: reloader.trusted().await,
+                    };
+                    match serde_json::to_vec(&reply) {
+                        Ok(bytes) => {
+                            let _ = query.reply(key, bytes).await;
+                        }
+                        Err(e) => {
+                            let _ = query.reply_err(format!("encoding reply: {e}")).await;
+                        }
                     }
-                },
-                Err(e) => {
-                    tracing::warn!(error = %format!("{e:#}"), "trust reload refused");
-                    let _ = query.reply_err(format!("{e:#}")).await;
                 }
             }
         }
