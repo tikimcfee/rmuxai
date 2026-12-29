@@ -54,7 +54,11 @@ impl TermdNsWatcher {
                     if stop_t.load(Ordering::SeqCst) {
                         return;
                     }
-                    watcher.refresh(&dir);
+                    for _ in 0..8 {
+                        if !watcher.refresh(&dir) {
+                            break;
+                        }
+                    }
                     let now = running();
                     if now != known {
                         on_change(&now);
@@ -120,6 +124,43 @@ mod tests {
         assert_eq!(rx.recv_timeout(wait).unwrap(), vec!["ns-a".to_string()]);
 
         srv.new_client("ns-a").unwrap().stop_daemon().unwrap();
+        assert_eq!(rx.recv_timeout(wait).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn reports_namespace_when_socket_dir_starts_missing() {
+        crate::require_termd!();
+        struct StopOnDrop(std::path::PathBuf);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                agent_termd::testing::stop_all(&self.0);
+            }
+        }
+
+        let mut srv = agent_termd::testing::setup();
+        let fresh_dir = srv.dir().join("missing-parent").join("g3d");
+        srv.env().set("G3D_TERMD_DIR", &fresh_dir);
+        srv.env().set(agent_termd::TEST_SERVER_ENV, &fresh_dir);
+        let _cleanup = StopOnDrop(fresh_dir.clone());
+        assert!(!fresh_dir.exists());
+
+        let (tx, rx) = mpsc::channel();
+        let _watch = TermdNsWatcher::start(move |set| {
+            let _ = tx.send(set.to_vec());
+        })
+        .unwrap();
+        let wait = Duration::from_secs(10);
+
+        // Auto-starting `default` creates the missing socket directory tree and
+        // binds `termd-default.sock`; the watcher must transition from its
+        // ancestor watch to the new directory and report `["default"]`.
+        let raw = agent_termd::dial_or_start_raw_socket("default", "").unwrap();
+        let mut client = g3d::Client::handshake(raw, "watch-missing-test").unwrap();
+        let _: serde_json::Value = client.request(g3d_wire::Op::Ping).unwrap();
+        drop(client);
+
+        assert_eq!(rx.recv_timeout(wait).unwrap(), vec!["default".to_string()]);
+        agent_termd::stop_socket(fresh_dir.join("termd-default.sock")).unwrap();
         assert_eq!(rx.recv_timeout(wait).unwrap(), Vec::<String>::new());
     }
 }

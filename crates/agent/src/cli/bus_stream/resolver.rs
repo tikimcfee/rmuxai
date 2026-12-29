@@ -22,9 +22,11 @@ use agent_store::{CommandRecord, Store, Time};
 /// - Static allowlist: only `termd/<ns>`, `transcript/<agent>`, and
 ///   `transcript-session/<id>` are served; any other service returns `not_found`.
 /// - `termd/<ns>`: `<ns>` must pass `validate_termd_name` (1..=64 bytes of
-///   `[A-Za-z0-9._-]`) and not be `.` or `..`; `--non-agent-namespaces` gates
-///   non-agent namespaces; delegates to [`agent_termd::dial_raw_socket`]
-///   (`O_NOFOLLOW`, `0700` dir, peer UID verification).
+///   `[A-Za-z0-9._-]`) and not be `.`, `..`, or start with `-`;
+///   `--non-agent-namespaces` gates non-agent namespaces; delegates to
+///   [`agent_termd::dial_or_start_raw_socket`] (`O_NOFOLLOW`, `0700` dir, peer
+///   UID verification, auto-starting `g3d-termd` on demand when the allowed
+///   namespace is not yet running).
 /// - `transcript/<agent>` and `transcript-session/<id>`: validate agent name or
 ///   exact indexed `session_id` (never raw paths or prefixes); open transcript
 ///   files with `O_NOFOLLOW | O_NONBLOCK` + `is_file()`; scrub and bound every
@@ -255,7 +257,7 @@ impl BusServiceResolver {
         service: &str,
         ns: &str,
     ) -> Result<ResolvedService, StreamDialError> {
-        if ns.is_empty() || ns == "." || ns == ".." {
+        if ns.is_empty() || ns == "." || ns == ".." || ns.starts_with('-') {
             return Err(StreamDialError::new(
                 StreamErrorCode::Refused,
                 format!("invalid termd namespace {ns:?}"),
@@ -277,13 +279,21 @@ impl BusServiceResolver {
             ));
         }
 
-        let sock_path = agent_termd::socket_path(ns);
-        let stream = match agent_termd::dial_raw_socket(&sock_path) {
+        let stream = match agent_termd::dial_or_start_raw_socket(
+            ns,
+            &self.svc.config().termd_binary,
+        ) {
             Ok(s) => s,
-            Err(err) if agent_termd::is_not_running(&err) => {
+            Err(err) if agent_termd::is_not_running(&err) || agent_termd::is_start_failed(&err) => {
+                eprintln!(
+                    "agent bus: failed to start termd namespace {ns:?} for {caller}: {err:#}"
+                );
                 return Err(StreamDialError::new(
                     StreamErrorCode::NotFound,
-                    format!("termd namespace {ns:?} is not running on {}", self.own_host),
+                    format!(
+                        "termd namespace {ns:?} is not running on {} (failed to start g3d-termd)",
+                        self.own_host
+                    ),
                 ));
             }
             Err(err) => {

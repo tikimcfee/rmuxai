@@ -142,6 +142,12 @@ pub struct UnsafeSocketError(pub String);
 #[error("termd is not running at {0}")]
 pub struct NotRunningError(pub String);
 
+/// Indicates that `g3d-termd` could not be located or did not come up for the
+/// requested namespace.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct StartFailedError(pub String);
+
 /// Go's `fmt.Errorf("<msg>: %w", source)`, as anyhow context: `{:#}` prints
 /// `"<msg>: <source>"` (the Go text) once, and `source` stays in the chain for
 /// [`is_unsafe_socket`], [`is_not_running`] and [`is_wire_code`].
@@ -291,6 +297,12 @@ pub fn is_unsafe_socket(err: &anyhow::Error) -> bool {
 pub fn is_not_running(err: &anyhow::Error) -> bool {
     err.chain()
         .any(|e| e.downcast_ref::<NotRunningError>().is_some())
+}
+
+/// Reports whether `err` wraps [`StartFailedError`].
+pub fn is_start_failed(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|e| e.downcast_ref::<StartFailedError>().is_some())
 }
 
 /// Reports whether `err` wraps a [`WireError`] with the given `code`.
@@ -630,6 +642,33 @@ pub(crate) fn with_read_conn_as<'a, T>(
     }
 }
 
+/// Connects to the `g3d-termd` Unix socket for namespace `ns` and returns the
+/// raw `UnixStream` without performing a `g3d` `HELLO`/`WELCOME` handshake,
+/// starting `g3d-termd --ns <ns> --daemon` on demand when nothing is listening.
+///
+/// Enforces strict namespace validation (`1..=64` bytes of `[A-Za-z0-9._-]`,
+/// never `.`, `..`, or leading `-`), test-binary isolation (`check_test_server`
+/// / `check_test_socket`), `O_NOFOLLOW` + `0700` owner-checked socket
+/// directory, and kernel peer UID verification. Security failures
+/// (`UnsafeSocketError`, invalid namespace, peer credential mismatch) return
+/// immediately without spawning a daemon. Binary-discovery and startup failures
+/// wrap [`StartFailedError`].
+pub fn dial_or_start_raw_socket(ns: &str, daemon_bin: &str) -> Result<UnixStream> {
+    check_test_server()?;
+    if ns.is_empty() || ns == "." || ns == ".." || ns.starts_with('-') {
+        bail!("invalid termd namespace {}", quote(ns));
+    }
+    agent_base::config::validate_termd_name("termd namespace", ns)?;
+    let sock = socket_path(ns);
+    match dial_raw_socket(&sock) {
+        Ok(s) => return Ok(s),
+        Err(err) if !is_not_running(&err) => return Err(err),
+        Err(_) => {}
+    }
+    let bin = daemon_binary(daemon_bin).map_err(|e| StartFailedError(format!("{e:#}")))?;
+    ensure_with_bin_timeout(ns, &bin, Duration::from_secs(3), dial_raw_socket)
+}
+
 #[allow(dead_code)]
 pub(crate) fn ensure_daemon(ns: &str, daemon_bin: &str) -> Result<g3d::Client> {
     ensure_daemon_as(ns, daemon_bin, false, ClientName::default_client())
@@ -718,17 +757,32 @@ fn ensure_daemon_with_bin_clean_timeout(
     hello: &str,
     wait_timeout: Duration,
 ) -> Result<g3d::Client> {
-    match dial_socket_clean(&socket_path(ns), hello) {
-        Ok(c) => return Ok(c),
+    ensure_with_bin_timeout(ns, bin, wait_timeout, |path| dial_socket_clean(path, hello))
+}
+
+fn ensure_with_bin_timeout<T>(
+    ns: &str,
+    bin: &Path,
+    wait_timeout: Duration,
+    mut dial: impl FnMut(&Path) -> Result<T>,
+) -> Result<T> {
+    let sock = socket_path(ns);
+    match dial(&sock) {
+        Ok(v) => return Ok(v),
         Err(err) if !is_not_running(&err) => return Err(err),
         Err(_) => {}
     }
     if bin.as_os_str().is_empty() || bin.to_string_lossy().trim().is_empty() {
-        bail!("termd: empty daemon binary path");
+        return Err(StartFailedError("termd: empty daemon binary path".to_owned()).into());
     }
 
-    let spawn_res = Command::new(bin)
-        .args(["--ns", ns, "--daemon"])
+    let mut cmd = Command::new(bin);
+    if ns.starts_with('-') {
+        cmd.arg(format!("--ns={ns}")).arg("--daemon");
+    } else {
+        cmd.args(["--ns", ns, "--daemon"]);
+    }
+    let spawn_res = cmd
         .args(test_daemon_args())
         .env_clear()
         .envs(daemon_env_os())
@@ -737,8 +791,8 @@ fn ensure_daemon_with_bin_clean_timeout(
     let deadline = Instant::now() + wait_timeout;
     let mut wait = Duration::from_millis(20);
     let last_err = loop {
-        match dial_socket_clean(&socket_path(ns), hello) {
-            Ok(c) => return Ok(c),
+        match dial(&sock) {
+            Ok(v) => return Ok(v),
             Err(err) if is_unsafe_socket(&err) => return Err(err),
             Err(err) if !is_not_running(&err) || Instant::now() > deadline => break err,
             Err(_) => {
@@ -781,12 +835,13 @@ fn ensure_daemon_with_bin_clean_timeout(
         ),
     };
 
-    Err(anyhow!(
+    Err(StartFailedError(format!(
         "termd did not come up for namespace {} ({last_err:#}); {} --ns {ns} --daemon: {start_err} {out}; log {}:\n{tail}",
         quote(ns),
         bin.display(),
         log.display()
     ))
+    .into())
 }
 
 /// What Go's `%v` prints for the error `cmd.Run` returns given `status`:

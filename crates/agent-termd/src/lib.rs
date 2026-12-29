@@ -48,7 +48,8 @@ pub use paths::{
 pub use stage::{TermdDaemonPids, running_termd_daemon_pids, running_termd_namespaces};
 pub use typing::{Refusal, for_namespace, type_into};
 pub use wire::{
-    MAX_CLIENT_BYTES, NotRunningError, UnsafeSocketError, WireError, check_socket_dir, daemon_env,
-    dial_raw_socket, is_not_running, is_unsafe_socket, is_wire_code, read_owned_regular_file,
-    sanitize_client, stop_socket, verify_peer_creds, verify_peer_creds_for_uid,
+    MAX_CLIENT_BYTES, NotRunningError, StartFailedError, UnsafeSocketError, WireError,
+    check_socket_dir, daemon_env, dial_or_start_raw_socket, dial_raw_socket, is_not_running,
+    is_start_failed, is_unsafe_socket, is_wire_code, read_owned_regular_file, sanitize_client,
+    stop_socket, verify_peer_creds, verify_peer_creds_for_uid,
 };

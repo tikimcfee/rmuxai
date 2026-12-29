@@ -314,6 +314,11 @@ and `"control"`. Remote `termd/<ns>` access
 requires `stream` in `--remote-ops` (without it, `HostView.termd_namespaces`
 is empty); non-agent namespaces (`rs-stage`, `default`, etc.) are served by default and can be toggled per host with `agent
 bus start|restart --non-agent-namespaces on|off` (`agents` is always served).
+When an allowed `termd/<ns>` is dialed and no daemon is listening yet on the
+target host (for example a freshly enrolled host where `g3d-termd` has not been
+started), the target bus starts `g3d-termd --ns <ns> --daemon` on demand while
+`HostView.termd_namespaces` continues to report only live running daemons
+(updating automatically once the daemon comes up).
 Each stream open and close is recorded in the target host's command log.
 
 ### Fleet Data Plane (`dp.sock`, `data.sock`, `--dp-*`)

@@ -8,10 +8,10 @@ use crate::paths::{
 };
 use crate::testing::{EnvGuard, create_socket_dir};
 use crate::wire::{
-    WireError, check_socket_dir, connect_unix, daemon_env, dial_namespace, ensure_daemon_with_bin,
-    ensure_daemon_with_bin_timeout, go_exit_text, is_not_running, is_unsafe_socket, is_wire_code,
-    read_owned_regular_file, request_raw, stop_socket, verify_peer_creds,
-    verify_peer_creds_for_uid,
+    WireError, check_socket_dir, connect_unix, daemon_env, dial_namespace,
+    dial_or_start_raw_socket, ensure_daemon_with_bin, ensure_daemon_with_bin_timeout, go_exit_text,
+    is_not_running, is_start_failed, is_unsafe_socket, is_wire_code, read_owned_regular_file,
+    request_raw, stop_socket, verify_peer_creds, verify_peer_creds_for_uid,
 };
 use g3d_wire::frame::{self, FrameDecoder, ty};
 use serde_json::{Value, json};
@@ -2881,5 +2881,75 @@ fn test_attach_command_against_mock_1_8_and_1_9_daemons() {
                 note: None,
             }
         );
+    }
+}
+
+#[test]
+fn dial_or_start_raw_socket_validation_security_and_autostart() {
+    struct StopOnDrop(PathBuf);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            crate::testing::stop_all(&self.0);
+        }
+    }
+
+    let mut env = EnvGuard::lock();
+    let base = ShortDir::new("gmxt-rawstart-");
+    let sock_dir = base.path().join("sock");
+    std::fs::create_dir_all(&sock_dir).unwrap();
+    std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    env.set("G3D_TERMD_DIR", &sock_dir);
+    env.set(TEST_SERVER_ENV, &sock_dir);
+    env.remove("G3D_TERMD_SOCKET");
+
+    let marker = base.path().join("spawned");
+    let fake_bin = base.path().join("fake-termd");
+    agent_base::util::write_exec_script(
+        &fake_bin,
+        &format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        0o700,
+    )
+    .unwrap();
+    let fake_str = fake_bin.to_string_lossy().into_owned();
+
+    // 1. Invalid namespaces (including leading `-`) fail immediately without spawning.
+    for bad in ["", ".", "..", "-dash", "--daemon", "a/b", "bad ns"] {
+        let err = dial_or_start_raw_socket(bad, &fake_str).unwrap_err();
+        assert!(!is_start_failed(&err), "bad={bad:?}: {err:#}");
+    }
+    assert!(!marker.exists(), "invalid namespace must not spawn binary");
+
+    // 2. Unsafe socket directory (0755) fails with UnsafeSocketError without spawning.
+    std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let err = dial_or_start_raw_socket("default", &fake_str).unwrap_err();
+    std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(is_unsafe_socket(&err), "0755 dir must be unsafe: {err:#}");
+    assert!(!is_start_failed(&err));
+    assert!(!marker.exists(), "unsafe dir must not spawn binary");
+
+    // 3. Missing/non-executable explicit binary returns StartFailedError fast.
+    let missing_bin = base.path().join("no-such-termd");
+    let err = dial_or_start_raw_socket("default", &missing_bin.to_string_lossy()).unwrap_err();
+    assert!(
+        is_start_failed(&err) && !is_unsafe_socket(&err),
+        "missing binary must report StartFailedError: {err:#}"
+    );
+
+    // 4. Real g3d-termd on a fresh nonexistent socket dir auto-starts `default`
+    //    and yields a raw socket ready for a caller-owned HELLO/WELCOME handshake.
+    if crate::testing::available() {
+        let fresh_dir = base.path().join("fresh");
+        let _cleanup = StopOnDrop(fresh_dir.clone());
+        env.set("G3D_TERMD_DIR", &fresh_dir);
+        env.set(TEST_SERVER_ENV, &fresh_dir);
+        assert!(!fresh_dir.exists());
+
+        let raw = dial_or_start_raw_socket("default", "").unwrap();
+        assert!(fresh_dir.is_dir());
+        let mode = std::fs::metadata(&fresh_dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "auto-created socket dir must be 0700");
+
+        let mut client = g3d::Client::handshake(raw, "raw-autostart-test").unwrap();
+        let _: g3d_wire::Empty = client.request(g3d_wire::Op::Ping).unwrap();
     }
 }

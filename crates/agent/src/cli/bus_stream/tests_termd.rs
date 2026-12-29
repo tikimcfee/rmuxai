@@ -24,8 +24,10 @@ use super::{
 fn termd_resolver_allowlist_namespaces_unsafe_dir_and_audit() {
     let guard = agent_termd::testing::setup();
     let db_dir = short_tempdir();
+    let missing_bin = db_dir.path().join("no-such-g3d-termd");
     let cfg = agent_base::config::Config {
         termd_namespace: "agents".into(),
+        termd_binary: missing_bin.to_string_lossy().into_owned(),
         database_path: db_dir
             .path()
             .join("rmuxai.db")
@@ -66,12 +68,14 @@ fn termd_resolver_allowlist_namespaces_unsafe_dir_and_audit() {
         );
     }
 
-    // Invalid namespace names (including `.`, `..`, `/`, spaces, >64 chars) return refused.
+    // Invalid namespace names (including `.`, `..`, leading `-`, `/`, spaces, >64 chars) return refused.
     let long_ns = format!("termd/{}", "a".repeat(65));
     for bad in [
         "termd/",
         "termd/.",
         "termd/..",
+        "termd/-dash",
+        "termd/--daemon",
         "termd/a/b",
         "termd/bad name",
         "termd/bad:ns",
@@ -94,7 +98,12 @@ fn termd_resolver_allowlist_namespaces_unsafe_dir_and_audit() {
     assert_eq!(
         err.code,
         StreamErrorCode::NotFound,
-        "unstarted agents namespace must return not_found, got {err}"
+        "unstarted agents namespace must return not_found when g3d-termd cannot start, got {err}"
+    );
+    let db_dir_str = db_dir.path().to_string_lossy();
+    assert!(
+        !err.message.contains(db_dir_str.as_ref()) && !err.message.contains("no-such-g3d-termd"),
+        "start-failure error must not leak local binary paths: {err}"
     );
 
     // A non-default validated namespace is allowed iff a stored agent lives
@@ -466,5 +475,300 @@ fn stream_sock_two_hop_real_g3d_termd_20_runs() {
     leaf_b_conn.close();
     leaf_a_d.shutdown();
     leaf_b_d.shutdown();
+    hub_d.shutdown();
+}
+
+#[test]
+fn termd_resolver_fresh_host_autostarts_default_and_respects_policy() {
+    crate::require_termd!();
+    struct StopOnDrop(std::path::PathBuf);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            agent_termd::testing::stop_all(&self.0);
+        }
+    }
+
+    let mut srv = agent_termd::testing::setup();
+    let fresh_dir = srv.dir().join("fresh");
+    srv.env().set("G3D_TERMD_DIR", &fresh_dir);
+    srv.env().set(agent_termd::TEST_SERVER_ENV, &fresh_dir);
+    let _cleanup = StopOnDrop(fresh_dir.clone());
+    assert!(!fresh_dir.exists());
+    assert!(
+        agent_termd::running_termd_namespaces().unwrap().is_empty(),
+        "fresh host must report no running termd namespaces before dial"
+    );
+
+    let db_dir = short_tempdir();
+    let cfg = agent_base::config::Config {
+        termd_namespace: "agents".into(),
+        database_path: db_dir
+            .path()
+            .join("rmuxai.db")
+            .to_string_lossy()
+            .into_owned(),
+        log_dir: db_dir.path().join("logs").to_string_lossy().into_owned(),
+        state_dir: db_dir.path().join("state").to_string_lossy().into_owned(),
+        session_prefix: "agent-".into(),
+        host: "fresh-host".into(),
+        ..Default::default()
+    };
+    cfg.ensure_dirs().unwrap();
+    let store = Arc::new(Store::open(&cfg.database_path).unwrap());
+    let termd = Arc::new(
+        agent_termd::Client::new(agent_termd::Options {
+            namespace: "agents".into(),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let svc = Arc::new(agent_service::AgentService::new(
+        cfg,
+        Arc::clone(&store),
+        termd,
+        Arc::new(agent_backend::new_registry()),
+        "test-build",
+    ));
+    let resolver_off = BusServiceResolver::new("fresh-host".into(), false, Arc::clone(&svc));
+    let resolver_on = BusServiceResolver::new("fresh-host".into(), true, Arc::clone(&svc));
+
+    // `--non-agent-namespaces off` must refuse `termd/default` BEFORE spawning g3d-termd.
+    let err = resolver_off
+        .connect("stage-client", "termd/default")
+        .err()
+        .unwrap();
+    assert_eq!(err.code, StreamErrorCode::Refused, "{err}");
+    assert!(
+        !fresh_dir.exists(),
+        "disallowed namespace must not create socket dir or spawn g3d-termd"
+    );
+
+    // `--non-agent-namespaces on` auto-starts `g3d-termd --ns=default --daemon` on demand.
+    let resolved = resolver_on
+        .connect("stage-client", "termd/default")
+        .expect("fresh-host dial of termd/default must auto-start g3d-termd");
+    assert!(fresh_dir.is_dir());
+    let mut client = g3d::Client::handshake(resolved.stream, "fresh-host-resolver").unwrap();
+    let list: g3d_wire::ListReply = client.request(g3d_wire::Op::List).unwrap();
+    assert!(list.terminals.is_empty());
+    drop(client);
+
+    // Live discovery now sees the auto-started `default` namespace.
+    assert_eq!(
+        agent_termd::running_termd_namespaces().unwrap(),
+        vec!["default".to_string()]
+    );
+
+    // A second dial reuses the running daemon seamlessly.
+    let resolved2 = resolver_on
+        .connect("stage-client", "termd/default")
+        .expect("second dial must reuse running default daemon");
+    let mut client2 = g3d::Client::handshake(resolved2.stream, "fresh-host-resolver-2").unwrap();
+    let _: serde_json::Value = client2.request(g3d_wire::Op::Ping).unwrap();
+}
+
+#[test]
+fn stream_sock_e2e_fresh_host_autostarts_default_termd() {
+    crate::require_termd!();
+    let Some(busd) = installed_busd() else {
+        return;
+    };
+    struct StopOnDrop(std::path::PathBuf);
+    impl Drop for StopOnDrop {
+        fn drop(&mut self) {
+            agent_termd::testing::stop_all(&self.0);
+        }
+    }
+
+    let mut srv = agent_termd::testing::setup();
+    let fresh_dir = srv.dir().join("fresh-e2e");
+    srv.env().set("G3D_TERMD_DIR", &fresh_dir);
+    srv.env().set(agent_termd::TEST_SERVER_ENV, &fresh_dir);
+    let _cleanup = StopOnDrop(fresh_dir.clone());
+    assert!(!fresh_dir.exists());
+
+    let (ns_tx, ns_rx) = std::sync::mpsc::channel();
+    let _ns_watch = crate::cli::bus_termd_ns::TermdNsWatcher::start(move |set| {
+        let _ = ns_tx.send(set.to_vec());
+    })
+    .unwrap();
+
+    let db_dir = short_tempdir();
+    let cfg = agent_base::config::Config {
+        termd_namespace: "agents".into(),
+        database_path: db_dir
+            .path()
+            .join("rmuxai.db")
+            .to_string_lossy()
+            .into_owned(),
+        log_dir: db_dir.path().join("logs").to_string_lossy().into_owned(),
+        state_dir: db_dir.path().join("state").to_string_lossy().into_owned(),
+        session_prefix: "agent-".into(),
+        host: "fresh-hub".into(),
+        ..Default::default()
+    };
+    cfg.ensure_dirs().unwrap();
+    let store = Arc::new(Store::open(&cfg.database_path).unwrap());
+    let termd = Arc::new(
+        agent_termd::Client::new(agent_termd::Options {
+            namespace: "agents".into(),
+            ..Default::default()
+        })
+        .unwrap(),
+    );
+    let svc = Arc::new(agent_service::AgentService::new(
+        cfg,
+        Arc::clone(&store),
+        termd,
+        Arc::new(agent_backend::new_registry()),
+        "test-build",
+    ));
+
+    let hub_dir = short_tempdir();
+    let leaf_dir = short_tempdir();
+    let hub_id = init_identity(hub_dir.path(), "fresh-hub").unwrap();
+    let leaf_id = init_identity(leaf_dir.path(), "stage-leaf").unwrap();
+    trust_peer(hub_dir.path(), leaf_id.public_bundle("")).unwrap();
+    let hub_d = start_daemon(DaemonConfig {
+        dir: hub_dir.path().to_path_buf(),
+        host: "fresh-hub".into(),
+        leaf_listen: "127.0.0.1:0".into(),
+        remote_ops: None,
+        busd_path: Some(busd.clone()),
+    })
+    .unwrap();
+    trust_peer(
+        leaf_dir.path(),
+        hub_id.public_bundle(&format!("tls://{}", hub_d.leaf_addr())),
+    )
+    .unwrap();
+    let leaf_d = start_daemon(DaemonConfig {
+        dir: leaf_dir.path().to_path_buf(),
+        host: "stage-leaf".into(),
+        leaf_listen: String::new(),
+        remote_ops: None,
+        busd_path: Some(busd),
+    })
+    .unwrap();
+
+    let resolver: Arc<dyn ServiceResolver> = Arc::new(
+        BusServiceResolver::new("fresh-hub".into(), true, Arc::clone(&svc))
+            .with_build_id("test-build".into()),
+    );
+    let hub_sock = stream_socket_path(hub_dir.path());
+    let leaf_sock = stream_socket_path(leaf_dir.path());
+    let mut hub_srv = StreamServer::start_with_lock(
+        &hub_sock,
+        None,
+        StreamServerConfig {
+            own_host: "fresh-hub".into(),
+            bus_dir: hub_dir.path().to_path_buf(),
+            connect: make_connector(hub_dir.path().to_path_buf(), "fresh-hub".into()),
+            serve_target: true,
+            resolver: Some(resolver),
+            open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
+        },
+    )
+    .unwrap();
+    let hub_conn = connect_local(hub_dir.path(), "fresh-hub").unwrap();
+    let _hub_alive = hub_conn.declare_alive(&subject_alive("fresh-hub")).unwrap();
+    hub_conn.flush().unwrap();
+
+    let mut leaf_srv = StreamServer::start_with_lock(
+        &leaf_sock,
+        None,
+        StreamServerConfig {
+            own_host: "stage-leaf".into(),
+            bus_dir: leaf_dir.path().to_path_buf(),
+            connect: make_connector(leaf_dir.path().to_path_buf(), "stage-leaf".into()),
+            serve_target: false,
+            resolver: None,
+            open_timeout: DEFAULT_STREAM_OPEN_TIMEOUT,
+        },
+    )
+    .unwrap();
+
+    let mut watch_sock = UnixStream::connect(&leaf_sock).unwrap();
+    watch_sock.write_all(b"{\"op\":\"watch_links\"}\n").unwrap();
+    let mut watch_r = BufReader::new(watch_sock);
+    wait_watch_event(
+        &mut watch_r,
+        |v| v["ev"] == "link" && v["host"] == "fresh-hub" && v["up"] == true,
+        "fresh-hub link up",
+    );
+
+    // Dial `termd/default` on `fresh-hub` before any g3d-termd has ever been started.
+    let stream_sock = dial_stream_sock(&leaf_sock, "fresh-hub", "termd/default");
+    let mut client = g3d::Client::handshake(stream_sock, "stage-fresh-e2e")
+        .expect("g3d handshake over auto-started default daemon");
+
+    let session = "fresh-shell";
+    let _: serde_json::Value = client
+        .request(g3d_wire::Op::Create(g3d_wire::Create {
+            id: session.into(),
+            cols: 80,
+            rows: 24,
+            ..Default::default()
+        }))
+        .expect("Op::Create on auto-started default daemon");
+
+    let sub: g3d_wire::SubscribeReply = client
+        .request(g3d_wire::Op::Subscribe(g3d_wire::Subscribe {
+            id: session.into(),
+            mode: g3d_wire::Mode::Raw,
+            role: g3d_wire::Role::Attach,
+            cols: None,
+            rows: None,
+            if_vacant: None,
+            transient: None,
+            lease: None,
+            flow: Some(g3d_wire::Flow::Lossy),
+            history_rows: Some(100),
+            viewport: None,
+            state_events: None,
+            suspended: None,
+            last_created_at: None,
+            pace_hz: None,
+        }))
+        .expect("Op::Subscribe on fresh shell");
+
+    let marker = "FRESH_HOST_AUTOSTART_OK_722";
+    client
+        .input(sub.handle, format!("echo {marker}\n").as_bytes())
+        .expect("g3d input");
+
+    let deadline = std::time::Instant::now() + TEST_TIMEOUT;
+    let mut seen = Vec::new();
+    loop {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for PTY output {marker}; got: {:?}",
+            String::from_utf8_lossy(&seen)
+        );
+        let f = client.read_frame().expect("reading g3d frame");
+        if matches!(
+            f.ty,
+            g3d_wire::frame::ty::OUTPUT | g3d_wire::frame::ty::REPAINT
+        ) && f.stream == sub.handle
+        {
+            seen.extend_from_slice(&f.payload);
+            if seen.windows(marker.len()).any(|w| w == marker.as_bytes()) {
+                break;
+            }
+        }
+    }
+
+    // TermdNsWatcher must have observed `default` come up from the missing dir.
+    assert_eq!(
+        ns_rx.recv_timeout(TEST_TIMEOUT).unwrap(),
+        vec!["default".to_string()]
+    );
+
+    drop(client);
+    drop(watch_r);
+    leaf_srv.stop();
+    hub_srv.stop();
+    hub_conn.close();
+    leaf_d.shutdown();
     hub_d.shutdown();
 }

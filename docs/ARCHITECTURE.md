@@ -2883,9 +2883,10 @@ over the dialed Unix socket.
     (`stream open|close <service> --from <caller>`) to `command_log` without logging stream payload
     bytes:
     - **`termd/<ns>`:** validates `<ns>` with `validate_termd_name` plus explicit rejection of
-      `.` and `..`, enforces `--non-agent-namespaces on|off` (`agents` always allowed), and dials
-      the local socket via `agent_termd::dial_raw_socket` (`0700` owner-checked directory +
-      `O_NOFOLLOW` + kernel peer UID check, never performing a `g3d` handshake).
+      `.`, `..`, and leading `-`, enforces `--non-agent-namespaces on|off` (`agents` always allowed), and dials
+      the local socket via `agent_termd::dial_or_start_raw_socket` (`0700` owner-checked directory +
+      `O_NOFOLLOW` + kernel peer UID check, starting `g3d-termd --ns <ns> --daemon` on demand when
+      not yet running, and never performing a `g3d` handshake).
     - **`transcript/<agent>` and `transcript-session/<id>`:** `transcript/<agent>` validates
       `<agent>` via `validate_agent_name`, normalizes it to its stored case before bus subjects and
       state lookups, and resolves through `AgentService` (`svc.transcripts` / `svc.agent`, with
