@@ -20,7 +20,10 @@ Default <base>: current branch upstream (@{upstream}), else origin/main.
 Default <head>: HEAD.
 Private patterns: --patterns, else $PUSH_SCAN_PATTERNS, else ~/.config/push-scan/patterns.txt
 (one regex per line, '#' comments; matched case-insensitively).
-Exit 0 if clean (or skipped), 1 on any hit, 2 on usage/setup/git/regex error.";
+Allowlist: optional repo-root .push-scan-allow pins exact blob SHA-256 digests
+for email-only false positives ('<64-hex-sha256> email <repo-relative-path>');
+never suppresses home paths, private keys, or private patterns.
+Exit 0 if clean (or skipped), 1 on any hit, 2 on usage/setup/git/regex/allowlist error.";
 
 enum Parsed {
     Help,

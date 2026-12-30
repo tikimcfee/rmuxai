@@ -4,7 +4,18 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
 
 fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_push-scan"))
@@ -523,5 +534,477 @@ fn tracked_mode_excludes_skips_binary_and_bad_regex_never_leaks_pattern() {
             !lout.contains("neutral_link"),
             "symlink must not follow outside file body: {lout}"
         );
+    }
+}
+
+#[test]
+fn binary_consecutive_dot_gibberish_passes_while_real_binary_leaks_fail() {
+    let fixture = setup_fixture();
+    let patterns_path = fixture.patterns.to_str().unwrap();
+    let fake_email = concat!("alice", "@example.com");
+    let fake_home = concat!("/home/", "secretuser");
+    let fake_key = concat!("-----BEGIN ", "OPENSSH PRIVATE KEY-----");
+    let private_host = concat!("secret", "host99");
+
+    // Binary containing consecutive-dot font-table gibberish (`P@pV0.SqDDrS..Sr`) exits 0.
+    git(
+        &fixture.repo,
+        &["checkout", "-q", "-b", "binary-gibberish", "origin/main"],
+    );
+    let mut benign_binary = b"\x00\x01\x02c\x86P@pV0.SqDDrS..Sr\x00\xff\n".to_vec();
+    benign_binary.extend_from_slice(b"22@pV0.SqDDrS..Sr\x00\x04\n");
+    fs::write(fixture.repo.join("font.ttf"), &benign_binary).unwrap();
+    git(&fixture.repo, &["add", "font.ttf"]);
+    git(
+        &fixture.repo,
+        &["commit", "-q", "-m", "add benign font binary"],
+    );
+
+    let clean = run_scan_cmd(
+        &fixture.repo,
+        &[],
+        &[("PUSH_SCAN_PATTERNS", Some(patterns_path))],
+    );
+    assert_eq!(
+        clean.status.code(),
+        Some(0),
+        "consecutive-dot binary gibberish must pass: stdout={} stderr={}",
+        String::from_utf8_lossy(&clean.stdout),
+        String::from_utf8_lossy(&clean.stderr)
+    );
+
+    // Binary containing a real email, non-generic home path, private key, or private pattern
+    // still exits 1 (binaries are NEVER skipped in Range mode).
+    for (branch_name, payload, expected_substring) in [
+        ("bin-email", fake_email, fake_email),
+        ("bin-home", fake_home, fake_home),
+        ("bin-key", fake_key, fake_key),
+        ("bin-private", private_host, private_host),
+    ] {
+        git(
+            &fixture.repo,
+            &["checkout", "-q", "-b", branch_name, "origin/main"],
+        );
+        let mut leaking_binary = b"\x00\x01\x02".to_vec();
+        leaking_binary.extend_from_slice(payload.as_bytes());
+        leaking_binary.extend_from_slice(b"\x00\xff\n");
+        fs::write(fixture.repo.join("payload.bin"), &leaking_binary).unwrap();
+        git(&fixture.repo, &["add", "payload.bin"]);
+        git(&fixture.repo, &["commit", "-q", "-m", "add leaking binary"]);
+
+        let result = run_scan_cmd(
+            &fixture.repo,
+            &[],
+            &[("PUSH_SCAN_PATTERNS", Some(patterns_path))],
+        );
+        assert_eq!(
+            result.status.code(),
+            Some(1),
+            "binary with {branch_name} must exit 1"
+        );
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            stdout.contains(expected_substring),
+            "expected {expected_substring} in stdout for {branch_name}: {stdout}"
+        );
+    }
+}
+
+#[test]
+fn allowlist_pins_exact_blob_sha256_for_email_only_and_fails_closed() {
+    let fixture = setup_fixture();
+    let patterns_path = fixture.patterns.to_str().unwrap();
+    let accidental_email = concat!("foo", "@bar.io");
+    let fake_home = concat!("/home/", "secretuser");
+    let fake_key = concat!("-----BEGIN ", "OPENSSH PRIVATE KEY-----");
+    let private_host = concat!("secret", "host99");
+
+    let mut email_binary = b"\x00\x01binary-header\x00".to_vec();
+    email_binary.extend_from_slice(accidental_email.as_bytes());
+    email_binary.extend_from_slice(b"\x00tail\n");
+    let email_binary_sha256 = sha256_hex(&email_binary);
+
+    // 1. Without `.push-scan-allow`, an accidental email token in a binary exits 1.
+    git(
+        &fixture.repo,
+        &["checkout", "-q", "-b", "allowlist-pin", "origin/main"],
+    );
+    fs::create_dir_all(fixture.repo.join("assets")).unwrap();
+    fs::write(fixture.repo.join("assets/font.bin"), &email_binary).unwrap();
+    git(&fixture.repo, &["add", "assets/font.bin"]);
+    git(
+        &fixture.repo,
+        &["commit", "-q", "-m", "add binary with email"],
+    );
+
+    let unpinned = run_scan_cmd(
+        &fixture.repo,
+        &[],
+        &[("PUSH_SCAN_PATTERNS", Some(patterns_path))],
+    );
+    assert_eq!(unpinned.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&unpinned.stdout).contains(accidental_email));
+
+    // 2. Pinning exact `<sha256> email assets/font.bin` in `.push-scan-allow` exits 0.
+    fs::write(
+        fixture.repo.join(".push-scan-allow"),
+        format!("# Pinned binary asset\n{email_binary_sha256} email assets/font.bin\n"),
+    )
+    .unwrap();
+    git(&fixture.repo, &["add", ".push-scan-allow"]);
+    git(
+        &fixture.repo,
+        &["commit", "-q", "-m", "pin font binary digest"],
+    );
+
+    let pinned = run_scan_cmd(
+        &fixture.repo,
+        &[],
+        &[("PUSH_SCAN_PATTERNS", Some(patterns_path))],
+    );
+    assert_eq!(
+        pinned.status.code(),
+        Some(0),
+        "exact SHA-256 allowlist pin must pass: stdout={} stderr={}",
+        String::from_utf8_lossy(&pinned.stdout),
+        String::from_utf8_lossy(&pinned.stderr)
+    );
+
+    // 2b. Space-containing paths (where `git log -p` appends trailing `\t` to `+++ b/...`) and
+    //     subdirectory `Range` invocations resolve repo-root `.push-scan-allow` and blobs cleanly.
+    let spaced_directory = fixture.repo.join("assets/with spaces");
+    fs::create_dir_all(&spaced_directory).unwrap();
+    fs::write(spaced_directory.join("font file.bin"), &email_binary).unwrap();
+    fs::write(
+        fixture.repo.join(".push-scan-allow"),
+        format!(
+            "# Pinned binary assets\n{email_binary_sha256} email assets/font.bin\n{email_binary_sha256} email assets/with spaces/font file.bin\n"
+        ),
+    )
+    .unwrap();
+    let nested_subdir = fixture.repo.join("nested/sub");
+    fs::create_dir_all(&nested_subdir).unwrap();
+    fs::write(nested_subdir.join("readme.txt"), "clean subdir\n").unwrap();
+    git(
+        &fixture.repo,
+        &[
+            "add",
+            "assets/with spaces/font file.bin",
+            ".push-scan-allow",
+            "nested/sub/readme.txt",
+        ],
+    );
+    git(
+        &fixture.repo,
+        &["commit", "-q", "-m", "pin spaced path and add subdir"],
+    );
+
+    let spaced_root_scan = run_scan_cmd(
+        &fixture.repo,
+        &[],
+        &[("PUSH_SCAN_PATTERNS", Some(patterns_path))],
+    );
+    assert_eq!(
+        spaced_root_scan.status.code(),
+        Some(0),
+        "space-containing allowlist path must pass in range mode: stdout={} stderr={}",
+        String::from_utf8_lossy(&spaced_root_scan.stdout),
+        String::from_utf8_lossy(&spaced_root_scan.stderr)
+    );
+
+    let subdir_scan = run_scan_cmd(
+        &nested_subdir,
+        &[],
+        &[("PUSH_SCAN_PATTERNS", Some(patterns_path))],
+    );
+    assert_eq!(
+        subdir_scan.status.code(),
+        Some(0),
+        "range scan from nested subdirectory must resolve repo-root allowlist and blobs: stdout={} stderr={}",
+        String::from_utf8_lossy(&subdir_scan.stdout),
+        String::from_utf8_lossy(&subdir_scan.stderr)
+    );
+
+    // Subdirectory invocation still catches unpinned blobs in the same range.
+    let mut unpinned_subdir_blob = email_binary.clone();
+    unpinned_subdir_blob[0] ^= 0x02;
+    fs::write(
+        spaced_directory.join("unpinned file.bin"),
+        &unpinned_subdir_blob,
+    )
+    .unwrap();
+    git(
+        &fixture.repo,
+        &["add", "assets/with spaces/unpinned file.bin"],
+    );
+    git(
+        &fixture.repo,
+        &["commit", "-q", "-m", "add unpinned spaced binary"],
+    );
+    let subdir_unpinned = run_scan_cmd(
+        &nested_subdir,
+        &[],
+        &[("PUSH_SCAN_PATTERNS", Some(patterns_path))],
+    );
+    assert_eq!(subdir_unpinned.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&subdir_unpinned.stdout).contains(accidental_email));
+
+    // 3. Changing 1 byte invalidates the pin and exits 1.
+    git(
+        &fixture.repo,
+        &["checkout", "-q", "-b", "allowlist-tampered", "origin/main"],
+    );
+    let mut tampered_binary = email_binary.clone();
+    tampered_binary[0] ^= 0x01;
+    fs::create_dir_all(fixture.repo.join("assets")).unwrap();
+    fs::write(fixture.repo.join("assets/font.bin"), &tampered_binary).unwrap();
+    fs::write(
+        fixture.repo.join(".push-scan-allow"),
+        format!("{email_binary_sha256} email assets/font.bin\n"),
+    )
+    .unwrap();
+    git(
+        &fixture.repo,
+        &["add", "assets/font.bin", ".push-scan-allow"],
+    );
+    git(
+        &fixture.repo,
+        &["commit", "-q", "-m", "1-byte altered binary"],
+    );
+
+    let tampered = run_scan_cmd(
+        &fixture.repo,
+        &[],
+        &[("PUSH_SCAN_PATTERNS", Some(patterns_path))],
+    );
+    assert_eq!(tampered.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&tampered.stdout).contains(accidental_email));
+
+    // 4. Even when a binary's exact SHA-256 IS pinned in `.push-scan-allow`, private keys,
+    //    non-generic home paths, and private patterns MUST STILL fire (exit 1).
+    for (branch_name, extra_secret) in [
+        ("pinned-plus-key", fake_key),
+        ("pinned-plus-home", fake_home),
+        ("pinned-plus-private", private_host),
+    ] {
+        git(
+            &fixture.repo,
+            &["checkout", "-q", "-b", branch_name, "origin/main"],
+        );
+        let mut mixed_binary = email_binary.clone();
+        mixed_binary.extend_from_slice(extra_secret.as_bytes());
+        mixed_binary.push(b'\n');
+        let mixed_sha256 = sha256_hex(&mixed_binary);
+        fs::create_dir_all(fixture.repo.join("assets")).unwrap();
+        fs::write(fixture.repo.join("assets/font.bin"), &mixed_binary).unwrap();
+        fs::write(
+            fixture.repo.join(".push-scan-allow"),
+            format!("{mixed_sha256} email assets/font.bin\n"),
+        )
+        .unwrap();
+        git(
+            &fixture.repo,
+            &["add", "assets/font.bin", ".push-scan-allow"],
+        );
+        git(
+            &fixture.repo,
+            &["commit", "-q", "-m", "pinned binary with non-email secret"],
+        );
+
+        let mixed_result = run_scan_cmd(
+            &fixture.repo,
+            &[],
+            &[("PUSH_SCAN_PATTERNS", Some(patterns_path))],
+        );
+        assert_eq!(
+            mixed_result.status.code(),
+            Some(1),
+            "pinned binary containing {branch_name} must still exit 1"
+        );
+        let stdout = String::from_utf8_lossy(&mixed_result.stdout);
+        assert!(
+            stdout.contains(extra_secret),
+            "expected {extra_secret} in stdout: {stdout}"
+        );
+        assert!(
+            !stdout.contains(accidental_email),
+            "pinned email itself should be suppressed while secret still fires: {stdout}"
+        );
+    }
+
+    // 5. Multi-commit range: commit 1 leaks unpinned email blob; commit 2 replaces it with a
+    //    different blob pinned in `.push-scan-allow` -> STILL exits 1 on commit 1!
+    git(
+        &fixture.repo,
+        &["checkout", "-q", "-b", "multi-commit-leak", "origin/main"],
+    );
+    fs::create_dir_all(fixture.repo.join("assets")).unwrap();
+    let mut leaked_blob = b"\x00commit1\x00".to_vec();
+    leaked_blob.extend_from_slice(accidental_email.as_bytes());
+    leaked_blob.push(b'\n');
+    fs::write(fixture.repo.join("assets/font.bin"), &leaked_blob).unwrap();
+    git(&fixture.repo, &["add", "assets/font.bin"]);
+    git(
+        &fixture.repo,
+        &["commit", "-q", "-m", "commit 1 unpinned leak"],
+    );
+
+    fs::write(fixture.repo.join("assets/font.bin"), &email_binary).unwrap();
+    fs::write(
+        fixture.repo.join(".push-scan-allow"),
+        format!("{email_binary_sha256} email assets/font.bin\n"),
+    )
+    .unwrap();
+    git(
+        &fixture.repo,
+        &["add", "assets/font.bin", ".push-scan-allow"],
+    );
+    git(
+        &fixture.repo,
+        &["commit", "-q", "-m", "commit 2 replace with pinned blob"],
+    );
+
+    let multi = run_scan_cmd(
+        &fixture.repo,
+        &[],
+        &[("PUSH_SCAN_PATTERNS", Some(patterns_path))],
+    );
+    assert_eq!(
+        multi.status.code(),
+        Some(1),
+        "unpinned blob in earlier commit must still be caught"
+    );
+    assert!(String::from_utf8_lossy(&multi.stdout).contains(accidental_email));
+
+    // 6. Tracked mode `.push-scan-allow`: pins exact text file SHA-256, fails on 1-byte tamper,
+    //    and still catches private keys on the pinned file.
+    git(
+        &fixture.repo,
+        &["checkout", "-q", "-b", "tracked-allowlist", "origin/main"],
+    );
+    let tracked_text = format!("accidental token {accidental_email}\n");
+    let tracked_sha256 = sha256_hex(tracked_text.as_bytes());
+    fs::write(fixture.repo.join("fixture.txt"), &tracked_text).unwrap();
+    fs::write(
+        fixture.repo.join(".push-scan-allow"),
+        format!("{tracked_sha256} email fixture.txt\n"),
+    )
+    .unwrap();
+    git(&fixture.repo, &["add", "fixture.txt", ".push-scan-allow"]);
+    git(
+        &fixture.repo,
+        &["commit", "-q", "-m", "tracked allowlist test"],
+    );
+
+    let tracked_ok = run_scan_cmd(
+        &fixture.repo,
+        &["--tracked", "--patterns", patterns_path],
+        &[],
+    );
+    assert_eq!(tracked_ok.status.code(), Some(0));
+
+    fs::write(fixture.repo.join("fixture.txt"), format!("{tracked_text}x")).unwrap();
+    let tracked_tampered = run_scan_cmd(
+        &fixture.repo,
+        &["--tracked", "--patterns", patterns_path],
+        &[],
+    );
+    assert_eq!(tracked_tampered.status.code(), Some(1));
+
+    // Pinned tracked file containing a private key still exits 1.
+    let tracked_with_key = format!("accidental token {accidental_email}\n{fake_key}\n");
+    let tracked_with_key_sha256 = sha256_hex(tracked_with_key.as_bytes());
+    fs::write(fixture.repo.join("fixture.txt"), &tracked_with_key).unwrap();
+    fs::write(
+        fixture.repo.join(".push-scan-allow"),
+        format!("{tracked_with_key_sha256} email fixture.txt\n"),
+    )
+    .unwrap();
+    let tracked_key_hit = run_scan_cmd(
+        &fixture.repo,
+        &["--tracked", "--patterns", patterns_path],
+        &[],
+    );
+    assert_eq!(tracked_key_hit.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&tracked_key_hit.stdout).contains(fake_key));
+    git(
+        &fixture.repo,
+        &["checkout", "-q", "--", "fixture.txt", ".push-scan-allow"],
+    );
+
+    // 7. Malformed `.push-scan-allow` entries fail closed with exit 2 in Range and Tracked modes.
+    let valid_sha = "0123456789abcdef".repeat(4);
+    for (index, bad_allowlist) in [
+        "not-a-sha256 email assets/font.bin\n".to_string(),
+        format!("{valid_sha} private_key assets/font.bin\n"),
+        format!("{valid_sha} private_pattern assets/font.bin\n"),
+        format!("{valid_sha} home_path assets/font.bin\n"),
+        format!("{valid_sha} email ../outside.bin\n"),
+        format!("{valid_sha} email /absolute/path.bin\n"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let branch = format!("bad-allowlist-{index}");
+        git(
+            &fixture.repo,
+            &["checkout", "-q", "-b", &branch, "origin/main"],
+        );
+        fs::write(fixture.repo.join(".push-scan-allow"), &bad_allowlist).unwrap();
+        git(&fixture.repo, &["add", ".push-scan-allow"]);
+        git(
+            &fixture.repo,
+            &["commit", "-q", "-m", "add malformed allowlist"],
+        );
+
+        let range_err = run_scan_cmd(
+            &fixture.repo,
+            &[],
+            &[("PUSH_SCAN_PATTERNS", Some(patterns_path))],
+        );
+        assert_eq!(
+            range_err.status.code(),
+            Some(2),
+            "malformed allowlist must exit 2 in range mode: {bad_allowlist:?}"
+        );
+        let tracked_err = run_scan_cmd(
+            &fixture.repo,
+            &["--tracked", "--patterns", patterns_path],
+            &[],
+        );
+        assert_eq!(
+            tracked_err.status.code(),
+            Some(2),
+            "malformed allowlist must exit 2 in tracked mode: {bad_allowlist:?}"
+        );
+    }
+
+    // 8. Symlink `.push-scan-allow` fails closed with exit 2 in both Range and Tracked modes.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        git(
+            &fixture.repo,
+            &["checkout", "-q", "-b", "symlink-allowlist", "origin/main"],
+        );
+        symlink("base.txt", fixture.repo.join(".push-scan-allow")).unwrap();
+        git(&fixture.repo, &["add", ".push-scan-allow"]);
+        git(
+            &fixture.repo,
+            &["commit", "-q", "-m", "add symlink allowlist"],
+        );
+
+        let range_err = run_scan_cmd(
+            &fixture.repo,
+            &[],
+            &[("PUSH_SCAN_PATTERNS", Some(patterns_path))],
+        );
+        assert_eq!(range_err.status.code(), Some(2));
+        let tracked_err = run_scan_cmd(
+            &fixture.repo,
+            &["--tracked", "--patterns", patterns_path],
+            &[],
+        );
+        assert_eq!(tracked_err.status.code(), Some(2));
     }
 }

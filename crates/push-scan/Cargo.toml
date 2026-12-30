@@ -9,6 +9,7 @@ description = "Standalone zero-DB streaming git push and tracked-tree hygiene sc
 
 [dependencies]
 regex.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
