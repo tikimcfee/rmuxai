@@ -1,11 +1,232 @@
-//! Wire types for `Slice::Roster` (`HostView.roster`) and the `control.sock`
-//! `OP_SPAWN` op (`SpawnRequest` / `SpawnResponse`).
+//! Wire types for `Slice::Roster` (`HostView.roster`), `OP_ROSTER`
+//! (`RosterRequest` / `HostRoster`), and the `control.sock` `OP_SPAWN` op
+//! (`SpawnRequest` / `SpawnResponse`).
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::Time;
 use crate::serde_helpers::{is_false, null_default};
+
+/// From this share of a window, an entry reads "near limit" and pick ranks
+/// it down.
+pub const NEAR_LIMIT_PCT: i64 = 90;
+
+/// At this share, an entry is off until its window resets.
+pub const AT_LIMIT_PCT: i64 = 100;
+
+/// RosterEntry is one harness and model (at an effort, if set) this host can
+/// run, with what a person or agent said about it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RosterEntry {
+    pub harness: String,
+    /// What spawn --model takes; "" for the harness's default.
+    #[serde(default)]
+    pub model: String,
+    /// low ... max, for harnesses that take one; "" for none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub effort: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub good_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub avoid: String,
+    /// The task kinds it suits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tasks: Vec<String>,
+    /// fast, medium or slow; "" if unsaid.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub speed: String,
+    /// low, medium or high; "" if unsaid.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cost: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub limits: String,
+    pub enabled: bool,
+    /// The agent or person that last set it ("user" for a person).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub set_by: String,
+    pub updated_at: Time,
+}
+
+/// LimitView is the fullest window of an entry's plan, as the snapshot had
+/// it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitView {
+    /// Which window: "session", "week", "week fable", or agy's bar label.
+    pub window: String,
+    /// The share of it used, in percent.
+    pub pct: i64,
+    /// When it resets (RFC 3339); "" when the provider didn't say.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reset_at: String,
+    /// When llm-exp captured the snapshot.
+    pub captured_at: String,
+}
+
+impl LimitView {
+    pub fn near(&self) -> bool {
+        self.pct >= NEAR_LIMIT_PCT && !self.at()
+    }
+
+    pub fn at(&self) -> bool {
+        self.pct >= AT_LIMIT_PCT
+    }
+
+    /// In words, for an entry: "week 22%, resets Fri 04:00", "near limit:
+    /// week 93%, resets Fri 04:00", "at limit until Fri 04:00".
+    #[cfg(feature = "clock")]
+    pub fn describe(&self, now: jiff::Timestamp) -> String {
+        let when = when(&self.reset_at, now);
+        if self.at() {
+            return format!("at limit until {when}");
+        }
+        let used = format!("{} {}%, resets {when}", self.window, self.pct);
+        if self.near() {
+            format!("near limit: {used}")
+        } else {
+            used
+        }
+    }
+}
+
+/// when says a reset time for a person: "Fri 04:00" within a week, else
+/// its date; "an unknown time" when there is none.
+#[cfg(feature = "clock")]
+pub fn when(reset_at: &str, now: jiff::Timestamp) -> String {
+    let Ok(t) = reset_at.parse::<jiff::Timestamp>() else {
+        return "an unknown time".to_string();
+    };
+    let local = t.to_zoned_datetime(jiff::tz::TimeZone::system());
+    if t > now && t.duration_since(now) < jiff::SignedDuration::from_hours(6 * 24) {
+        local.strftime("%a %H:%M").to_string()
+    } else {
+        local.strftime("%Y-%m-%d %H:%M").to_string()
+    }
+}
+
+/// Tally counts notes of one verdict, and the distinct sessions they cite,
+/// so a reader sees whether a claim rests on one run or on five.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tally {
+    pub notes: i64,
+    pub sessions: i64,
+}
+
+/// NoteCounts counts an entry's notes by verdict, leaving out superseded
+/// ones.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteCounts {
+    pub good: Tally,
+    pub mixed: Tally,
+    pub bad: Tally,
+    /// The distinct sessions all of them cite.
+    #[serde(default)]
+    pub sessions: i64,
+}
+
+impl NoteCounts {
+    pub fn total(&self) -> i64 {
+        self.good.notes + self.mixed.notes + self.bad.notes
+    }
+
+    /// describe says the counts in words: "2 good, 1 bad from 3 sessions",
+    /// "1 mixed from 1 session", or "no notes".
+    pub fn describe(&self) -> String {
+        let parts: Vec<String> = [
+            ("good", &self.good),
+            ("mixed", &self.mixed),
+            ("bad", &self.bad),
+        ]
+        .iter()
+        .filter(|(_, t)| t.notes > 0)
+        .map(|(name, t)| format!("{} {name}", t.notes))
+        .collect();
+        if parts.is_empty() {
+            return "no notes".into();
+        }
+        let s = if self.sessions == 1 {
+            "session"
+        } else {
+            "sessions"
+        };
+        format!("{} from {} {s}", parts.join(", "), self.sessions)
+    }
+}
+
+/// EntryView is an entry as read now: whether it is available, and its
+/// notes counted, in all and by task kind.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EntryView {
+    /// HARNESS/MODEL[@EFFORT].
+    pub key: String,
+    #[serde(flatten)]
+    pub entry: RosterEntry,
+    pub available: bool,
+    /// Why it isn't available ("disabled", "agy not on PATH"); "" when it is.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub unavailable: String,
+    pub notes: NoteCounts,
+    /// The notes counted by the task kind they were about.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_task: BTreeMap<String, NoteCounts>,
+    /// The fullest window of its plan, when its host's usage snapshot is
+    /// fresh and covers its harness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<LimitView>,
+    /// Whether it is near its plan's limit (pick ranks it down).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub near_limit: bool,
+    /// Its limits in words: "week 22%, resets Fri 04:00", "near limit:
+    /// ...", "at limit until ...", or "limits not known".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub limits: String,
+}
+
+/// HostRoster is one host's roster: its entries, and its notes on
+/// harnesses and models it has no entry for. It is what a host's bus
+/// answers the roster op with.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HostRoster {
+    pub host: String,
+    pub entries: Vec<EntryView>,
+    /// HARNESS/MODEL[@EFFORT] of each set of notes with no entry, with their
+    /// counts.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unlisted: BTreeMap<String, NoteCounts>,
+    /// Why this host's roster couldn't be read (set by the asking side);
+    /// "" when it was.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub error: String,
+    /// What to run, and where, so it can be read next time.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub fix: String,
+    /// When the usage snapshot its limits come from was captured; "" when
+    /// there was none fresh enough to use.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub limits_as_of: String,
+}
+
+impl HostRoster {
+    /// unread is a host whose roster couldn't be read, with why and the fix.
+    pub fn unread(host: &str, error: impl Into<String>, fix: impl Into<String>) -> HostRoster {
+        HostRoster {
+            host: host.to_string(),
+            error: error.into(),
+            fix: fix.into(),
+            ..Default::default()
+        }
+    }
+
+    /// read says whether the roster was read.
+    pub fn read(&self) -> bool {
+        self.error.is_empty()
+    }
+}
+
+/// RosterRequest is what the roster op asks: nothing yet (the whole roster).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RosterRequest {}
 
 /// Op name for spawning an agent (over `control.sock` as a person-only op, and
 /// over the peer-to-peer Zenoh bus RPC).
@@ -279,5 +500,77 @@ mod tests {
         let raw = serde_json::to_string(&rv).unwrap();
         let back: RosterView = serde_json::from_str(&raw).unwrap();
         assert_eq!(back, rv);
+    }
+
+    #[test]
+    fn host_roster_wire_round_trips() {
+        let req = RosterRequest::default();
+        assert_eq!(serde_json::to_string(&req).unwrap(), "{}");
+        assert_eq!(serde_json::from_str::<RosterRequest>("{}").unwrap(), req);
+
+        let hr = HostRoster {
+            host: "hub".into(),
+            entries: vec![EntryView {
+                key: "claude/opus@high".into(),
+                entry: RosterEntry {
+                    harness: "claude".into(),
+                    model: "opus".into(),
+                    effort: "high".into(),
+                    tasks: vec!["edit".into()],
+                    enabled: true,
+                    updated_at: Time::date_utc(2026, 12, 8, 12, 0, 0, 0),
+                    ..Default::default()
+                },
+                available: true,
+                unavailable: String::new(),
+                notes: NoteCounts {
+                    good: Tally {
+                        notes: 2,
+                        sessions: 2,
+                    },
+                    mixed: Tally::default(),
+                    bad: Tally {
+                        notes: 1,
+                        sessions: 1,
+                    },
+                    sessions: 3,
+                },
+                by_task: BTreeMap::from([(
+                    "edit".into(),
+                    NoteCounts {
+                        good: Tally {
+                            notes: 2,
+                            sessions: 2,
+                        },
+                        sessions: 2,
+                        ..Default::default()
+                    },
+                )]),
+                limit: Some(LimitView {
+                    window: "week".into(),
+                    pct: 22,
+                    reset_at: "2026-12-12T04:00:00Z".into(),
+                    captured_at: "2026-12-08T12:00:00Z".into(),
+                }),
+                near_limit: false,
+                limits: "week 22%, resets Sat 04:00".into(),
+            }],
+            unlisted: BTreeMap::new(),
+            error: String::new(),
+            fix: String::new(),
+            limits_as_of: "2026-12-08T12:00:00Z".into(),
+        };
+        assert!(hr.read());
+        assert_eq!(hr.entries[0].notes.total(), 3);
+        assert_eq!(
+            hr.entries[0].notes.describe(),
+            "2 good, 1 bad from 3 sessions"
+        );
+        let raw = serde_json::to_string(&hr).unwrap();
+        assert!(!raw.contains("near_limit"), "{raw}");
+        assert!(!raw.contains("unavailable"), "{raw}");
+        assert!(!raw.contains("unlisted"), "{raw}");
+        let back: HostRoster = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back, hr);
     }
 }

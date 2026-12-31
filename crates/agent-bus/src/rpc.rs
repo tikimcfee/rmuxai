@@ -167,8 +167,8 @@ pub trait Handler: Send + Sync + 'static {
     fn roster(
         &self,
         _ctx: &Context,
-        _req: agent_roster::RosterRequest,
-    ) -> anyhow::Result<agent_roster::HostRoster> {
+        _req: agent_wire::RosterRequest,
+    ) -> anyhow::Result<agent_wire::HostRoster> {
         anyhow::bail!("this host's bus doesn't serve {OP_ROSTER}")
     }
     fn stage(&self, _ctx: &Context, _req: StageRequest) -> anyhow::Result<StageResponse> {
@@ -773,7 +773,7 @@ fn run_roster(
     h: &dyn Handler,
     data: &[u8],
 ) -> anyhow::Result<Option<Box<RawValue>>> {
-    let req: agent_roster::RosterRequest = decode(OP_ROSTER, data)?;
+    let req: agent_wire::RosterRequest = decode(OP_ROSTER, data)?;
     encode_opt(OP_ROSTER, h.roster(ctx, req)?)
 }
 

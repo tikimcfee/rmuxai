@@ -14,150 +14,29 @@ use jiff::Timestamp;
 use crate::key::Key;
 use crate::limits::{LimitView, entry_limit, fresh};
 
-/// Tally counts notes of one verdict, and the distinct sessions they cite,
-/// so a reader sees whether a claim rests on one run or on five.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Tally {
-    pub notes: i64,
-    pub sessions: i64,
-}
+pub use agent_wire::{EntryView, HostRoster, NoteCounts, RosterRequest, Tally};
 
-/// NoteCounts counts an entry's notes by verdict, leaving out superseded
-/// ones.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NoteCounts {
-    pub good: Tally,
-    pub mixed: Tally,
-    pub bad: Tally,
-    /// The distinct sessions all of them cite.
-    #[serde(default)]
-    pub sessions: i64,
-}
-
-impl NoteCounts {
-    pub fn total(&self) -> i64 {
-        self.good.notes + self.mixed.notes + self.bad.notes
-    }
-
-    /// describe says the counts in words: "2 good, 1 bad from 3 sessions",
-    /// "1 mixed from 1 session", or "no notes".
-    pub fn describe(&self) -> String {
-        let parts: Vec<String> = [
-            ("good", &self.good),
-            ("mixed", &self.mixed),
-            ("bad", &self.bad),
-        ]
-        .iter()
-        .filter(|(_, t)| t.notes > 0)
-        .map(|(name, t)| format!("{} {name}", t.notes))
-        .collect();
-        if parts.is_empty() {
-            return "no notes".into();
-        }
-        let s = if self.sessions == 1 {
-            "session"
-        } else {
-            "sessions"
+/// count_notes adds up notes, which are all of one entry and none superseded.
+fn count_notes<'a>(notes: impl IntoIterator<Item = &'a RosterNote>) -> NoteCounts {
+    let mut sessions: [BTreeSet<&str>; 3] = Default::default();
+    let mut c = NoteCounts::default();
+    for n in notes {
+        let (t, s) = match n.verdict.as_str() {
+            "good" => (&mut c.good, &mut sessions[0]),
+            "mixed" => (&mut c.mixed, &mut sessions[1]),
+            "bad" => (&mut c.bad, &mut sessions[2]),
+            _ => continue,
         };
-        format!("{} from {} {s}", parts.join(", "), self.sessions)
+        t.notes += 1;
+        s.insert(n.source.as_str());
     }
-
-    /// count adds up notes, which are all of one entry and none superseded.
-    fn count<'a>(notes: impl IntoIterator<Item = &'a RosterNote>) -> NoteCounts {
-        let mut sessions: [BTreeSet<&str>; 3] = Default::default();
-        let mut c = NoteCounts::default();
-        for n in notes {
-            let (t, s) = match n.verdict.as_str() {
-                "good" => (&mut c.good, &mut sessions[0]),
-                "mixed" => (&mut c.mixed, &mut sessions[1]),
-                "bad" => (&mut c.bad, &mut sessions[2]),
-                _ => continue,
-            };
-            t.notes += 1;
-            s.insert(n.source.as_str());
-        }
-        c.good.sessions = sessions[0].len() as i64;
-        c.mixed.sessions = sessions[1].len() as i64;
-        c.bad.sessions = sessions[2].len() as i64;
-        let all: BTreeSet<&str> = sessions.iter().flatten().copied().collect();
-        c.sessions = all.len() as i64;
-        c
-    }
+    c.good.sessions = sessions[0].len() as i64;
+    c.mixed.sessions = sessions[1].len() as i64;
+    c.bad.sessions = sessions[2].len() as i64;
+    let all: BTreeSet<&str> = sessions.iter().flatten().copied().collect();
+    c.sessions = all.len() as i64;
+    c
 }
-
-/// EntryView is an entry as read now: whether it is available, and its
-/// notes counted, in all and by task kind.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct EntryView {
-    /// HARNESS/MODEL[@EFFORT].
-    pub key: String,
-    #[serde(flatten)]
-    pub entry: RosterEntry,
-    pub available: bool,
-    /// Why it isn't available ("disabled", "agy not on PATH"); "" when it is.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub unavailable: String,
-    pub notes: NoteCounts,
-    /// The notes counted by the task kind they were about.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub by_task: BTreeMap<String, NoteCounts>,
-    /// The fullest window of its plan, when its host's usage snapshot is
-    /// fresh and covers its harness.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limit: Option<LimitView>,
-    /// Whether it is near its plan's limit (pick ranks it down).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub near_limit: bool,
-    /// Its limits in words: "week 22%, resets Fri 04:00", "near limit:
-    /// ...", "at limit until ...", or "limits not known".
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub limits: String,
-}
-
-/// HostRoster is one host's roster: its entries, and its notes on
-/// harnesses and models it has no entry for. It is what a host's bus
-/// answers the roster op with.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct HostRoster {
-    pub host: String,
-    pub entries: Vec<EntryView>,
-    /// HARNESS/MODEL[@EFFORT] of each set of notes with no entry, with their
-    /// counts.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub unlisted: BTreeMap<String, NoteCounts>,
-    /// Why this host's roster couldn't be read (set by the asking side);
-    /// "" when it was.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub error: String,
-    /// What to run, and where, so it can be read next time.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub fix: String,
-    /// When the usage snapshot its limits come from was captured; "" when
-    /// there was none fresh enough to use.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub limits_as_of: String,
-}
-
-impl HostRoster {
-    /// unread is a host whose roster couldn't be read, with why and the fix.
-    pub fn unread(host: &str, error: impl Into<String>, fix: impl Into<String>) -> HostRoster {
-        HostRoster {
-            host: host.to_string(),
-            error: error.into(),
-            fix: fix.into(),
-            ..Default::default()
-        }
-    }
-
-    /// read says whether the roster was read.
-    pub fn read(&self) -> bool {
-        self.error.is_empty()
-    }
-}
-
-/// RosterRequest is what the roster op asks: nothing yet (the whole roster).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RosterRequest {}
 
 /// NoteView is a note as show lists it: with the note that superseded it,
 /// if any.
@@ -289,10 +168,10 @@ fn entry_view(e: RosterEntry, notes: &[&RosterNote], c: &Checks) -> EntryView {
         entry: e,
         available,
         unavailable,
-        notes: NoteCounts::count(notes.iter().copied()),
+        notes: count_notes(notes.iter().copied()),
         by_task: by_task
             .into_iter()
-            .map(|(t, ns)| (t, NoteCounts::count(ns)))
+            .map(|(t, ns)| (t, count_notes(ns)))
             .collect(),
         limit,
         near_limit,
@@ -330,7 +209,7 @@ pub fn host_view_with(store: &Store, host: &str, c: &Checks) -> anyhow::Result<H
         entries: views,
         unlisted: by_key
             .into_iter()
-            .map(|(k, ns)| (k.to_string(), NoteCounts::count(ns)))
+            .map(|(k, ns)| (k.to_string(), count_notes(ns)))
             .collect(),
         limits_as_of: fresh(c.usage, c.now)
             .map(|u| u.captured_at.clone())

@@ -10,7 +10,7 @@ publish.workspace = true
 agent-base.workspace = true
 agent-discovery.workspace = true
 agent-store.workspace = true
-agent-wire.workspace = true
+agent-wire = { workspace = true, features = ["clock"] }
 anyhow.workspace = true
 jiff.workspace = true
 serde.workspace = true

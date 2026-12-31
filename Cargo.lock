@@ -110,7 +110,6 @@ dependencies = [
  "agent-base",
  "agent-bus",
  "agent-dp-wire",
- "agent-roster",
  "agent-wire",
  "anyhow",
  "base64 0.23.1",

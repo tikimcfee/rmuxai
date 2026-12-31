@@ -486,16 +486,12 @@ impl RpcClient {
     /// with every string in the answer sanitized. When `host` doesn't allow
     /// `roster` (an older `agent`, or its `--remote-ops`), fails with
     /// [`super::NoRespondersError`] or [`super::TimeoutError`] (see [`super::is_unanswered`]).
-    pub fn roster(&self, ctx: &Context, host: &str) -> anyhow::Result<agent_roster::HostRoster> {
+    pub fn roster(&self, ctx: &Context, host: &str) -> anyhow::Result<agent_wire::HostRoster> {
         let client = self.with_fleet_timeout();
-        let mut raw: serde_json::Value = client.call(
-            ctx,
-            host,
-            OP_ROSTER,
-            &agent_roster::RosterRequest::default(),
-        )?;
+        let mut raw: serde_json::Value =
+            client.call(ctx, host, OP_ROSTER, &agent_wire::RosterRequest::default())?;
         clean_json(&mut raw);
-        let mut view: agent_roster::HostRoster = serde_json::from_value(raw)?;
+        let mut view: agent_wire::HostRoster = serde_json::from_value(raw)?;
         // The host is the one asked, whatever it calls itself, and its
         // answer is read.
         view.host = host.to_string();

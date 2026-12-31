@@ -51,38 +51,7 @@ pub(crate) const ROSTER_SCHEMA: &str = r#"
 		ON roster_notes(harness, model, effort);
 "#;
 
-/// RosterEntry is one harness and model (at an effort, if set) this host can
-/// run, with what a person or agent said about it.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct RosterEntry {
-    pub harness: String,
-    /// What spawn --model takes; "" for the harness's default.
-    #[serde(default)]
-    pub model: String,
-    /// low ... max, for harnesses that take one; "" for none.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub effort: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub good_at: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub avoid: String,
-    /// The task kinds it suits.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tasks: Vec<String>,
-    /// fast, medium or slow; "" if unsaid.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub speed: String,
-    /// low, medium or high; "" if unsaid.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub cost: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub limits: String,
-    pub enabled: bool,
-    /// The agent or person that last set it ("user" for a person).
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub set_by: String,
-    pub updated_at: Time,
-}
+pub use agent_wire::RosterEntry;
 
 /// RosterNote is one run's evaluation of an entry. Notes are never edited; a
 /// later note can supersede one.

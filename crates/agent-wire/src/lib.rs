@@ -69,8 +69,9 @@ pub use local_ops::{
     OP_MANAGE_BACKUP, OP_MANAGE_PRUNE, OP_MANAGE_TRACK, OP_MANAGE_UNTRACK, OP_OUTBOX_APPENDED,
 };
 pub use roster_view::{
-    OP_SPAWN, RosterPickDefault, RosterView, RosterViewEntry, SpawnDefault, SpawnRequest,
-    SpawnResponse, validate_spawn,
+    AT_LIMIT_PCT, EntryView, HostRoster, LimitView, NEAR_LIMIT_PCT, NoteCounts, OP_SPAWN,
+    RosterEntry, RosterPickDefault, RosterRequest, RosterView, RosterViewEntry, SpawnDefault,
+    SpawnRequest, SpawnResponse, Tally, validate_spawn,
 };
 pub use rpc::RPCResponse;
 pub use tasks::{

@@ -4,76 +4,14 @@
 //! in. The snapshot is per plan window, not per model, except Claude's one
 //! named model.
 use agent_wire::LlmUsage;
-use jiff::tz::TimeZone;
+pub use agent_wire::roster_view::{AT_LIMIT_PCT, LimitView, NEAR_LIMIT_PCT, when};
 use jiff::{SignedDuration, Timestamp};
-use serde::{Deserialize, Serialize};
-
-/// From this share of a window, an entry reads "near limit" and pick ranks
-/// it down.
-pub const NEAR_LIMIT_PCT: i64 = 90;
-
-/// At this share, an entry is off until its window resets.
-pub const AT_LIMIT_PCT: i64 = 100;
 
 /// A snapshot older than this says nothing: the limits aren't known.
 pub const STALE_AFTER: SignedDuration = SignedDuration::from_mins(10);
 
 /// How much pick takes away from an entry near its limit.
 pub const NEAR_LIMIT_PENALTY: i64 = 2;
-
-/// LimitView is the fullest window of an entry's plan, as the snapshot had
-/// it.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LimitView {
-    /// Which window: "session", "week", "week fable", or agy's bar label.
-    pub window: String,
-    /// The share of it used, in percent.
-    pub pct: i64,
-    /// When it resets (RFC 3339); "" when the provider didn't say.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub reset_at: String,
-    /// When llm-exp captured the snapshot.
-    pub captured_at: String,
-}
-
-impl LimitView {
-    pub fn near(&self) -> bool {
-        self.pct >= NEAR_LIMIT_PCT && !self.at()
-    }
-
-    pub fn at(&self) -> bool {
-        self.pct >= AT_LIMIT_PCT
-    }
-
-    /// In words, for an entry: "week 22%, resets Fri 04:00", "near limit:
-    /// week 93%, resets Fri 04:00", "at limit until Fri 04:00".
-    pub fn describe(&self, now: Timestamp) -> String {
-        let when = when(&self.reset_at, now);
-        if self.at() {
-            return format!("at limit until {when}");
-        }
-        let used = format!("{} {}%, resets {when}", self.window, self.pct);
-        if self.near() {
-            format!("near limit: {used}")
-        } else {
-            used
-        }
-    }
-}
-
-/// when says a reset time for a person: "Fri 04:00" within a week, else
-/// its date; "an unknown time" when there is none.
-pub fn when(reset_at: &str, now: Timestamp) -> String {
-    let Ok(t) = reset_at.parse::<Timestamp>() else {
-        return "an unknown time".to_string();
-    };
-    let local = t.to_zoned_datetime(TimeZone::system());
-    if t > now && t.duration_since(now) < SignedDuration::from_hours(6 * 24) {
-        local.strftime("%a %H:%M").to_string()
-    } else {
-        local.strftime("%Y-%m-%d %H:%M").to_string()
-    }
-}
 
 /// fresh returns the snapshot if it can be trusted at now: read without
 /// error, and captured within STALE_AFTER.
