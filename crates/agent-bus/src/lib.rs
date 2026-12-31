@@ -8,6 +8,8 @@
 //! the RPC client and server, status and focus events, `wait`, and the
 //! `agent-busd` child's lifecycle.
 
+#![recursion_limit = "256"]
+
 pub mod client;
 pub mod client_focus;
 pub mod contract;

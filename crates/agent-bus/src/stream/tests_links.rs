@@ -746,7 +746,7 @@ fn dial_gate_and_open_case_fold_live_hosts_without_peer_file() {
     // barrier so B2 step 1 proceeds to step 2 with zero external busd.
     let _flush_qbl = conn
         .session()
-        .declare_queryable(&crate::contract::subject_local("tablet", "flush"))
+        .declare_queryable(crate::contract::subject_local("tablet", "flush"))
         .callback(|query| {
             let _ = query
                 .reply(query.key_expr().clone(), Vec::<u8>::new())

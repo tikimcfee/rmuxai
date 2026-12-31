@@ -175,12 +175,20 @@ impl<'a> SyncListenerCtx<'a> {
     }
 
     fn spawn_ingest_worker(&self, caller: String, mut ch_fd: UnixStream) {
-        let acquired = self
-            .active_ingest
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| {
-                (c < MAX_CONCURRENT_INGEST).then_some(c + 1)
-            });
-        if acquired.is_err() {
+        let acquired = loop {
+            let c = self.active_ingest.load(Ordering::Acquire);
+            if c >= MAX_CONCURRENT_INGEST {
+                break false;
+            }
+            if self
+                .active_ingest
+                .compare_exchange_weak(c, c + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break true;
+            }
+        };
+        if !acquired {
             let _ = ch_fd.set_write_timeout(Some(Duration::from_secs(2)));
             let _ = agent_index::sync_wire::write_msg(
                 &mut ch_fd,

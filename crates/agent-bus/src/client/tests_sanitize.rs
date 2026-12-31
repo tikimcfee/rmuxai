@@ -462,9 +462,9 @@ fn clean_host_view_and_fleet_host_match_dom_on_hostile_payloads() {
         typed_hv.agents[1].tool_input,
         "{\"command\":\"echo hi[31m… [truncated]"
     );
-    for idx in 2..6 {
+    for (idx, agent) in typed_hv.agents.iter().enumerate().take(6).skip(2) {
         assert_eq!(
-            typed_hv.agents[idx].tool_input, "",
+            agent.tool_input, "",
             "H1 attack #{idx} must fail closed in HostView"
         );
     }

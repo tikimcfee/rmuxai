@@ -340,7 +340,8 @@ fn published_line_fallback_and_index_dream_helpers_work() {
     assert!(
         git.tracked_paths()
             .unwrap()
-            .contains(&"feature.txt".to_string())
+            .iter()
+            .any(|p| p == "feature.txt")
     );
     run_git(&work, &["checkout", "-q", "--detach"]);
     assert_eq!(git.current_line().unwrap(), None);
@@ -489,7 +490,7 @@ fn readonly_commands_neutralise_gpg_program_diff_external_textconv_and_pager() {
         .unwrap();
     let _ = git.list_stashes("%gd%x09%ct%x09%s").unwrap();
     let changed = git.changed_vs_head().unwrap();
-    assert!(changed.contains(&"README.md".to_string()));
+    assert!(changed.iter().any(|p| p == "README.md"));
     let _ = git.worktree_renames().unwrap();
     let _ = git.renames_between(&parent, &signed_sha).unwrap();
     let _ = git.grep_revision(&["hello", &signed_sha]).unwrap();
@@ -1563,7 +1564,7 @@ fn partial_clone_reads_never_fetch() {
     assert!(
         touched
             .iter()
-            .any(|c| c.contains(&"f2.txt".to_string()) && c.contains(&"g2.txt".to_string())),
+            .any(|c| c.iter().any(|p| p == "f2.txt") && c.iter().any(|p| p == "g2.txt")),
         "{touched:?}"
     );
     assert!(

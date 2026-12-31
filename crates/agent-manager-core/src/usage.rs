@@ -562,7 +562,7 @@ mod tests {
         let cst = TimeZone::fixed(Offset::from_hours(-6).unwrap());
         let t = texts(&lines(&v, now, &cst, &BTreeSet::new()));
         assert!(
-            t.contains(&"session | 37% | 8:13am | in 2h 13m".to_string()),
+            t.iter().any(|s| s == "session | 37% | 8:13am | in 2h 13m"),
             "{t:#?}"
         );
     }

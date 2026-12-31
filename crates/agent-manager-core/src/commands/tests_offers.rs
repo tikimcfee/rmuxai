@@ -116,7 +116,7 @@ fn untrack_says_running_and_leaves_other_hosts_out() {
     let c = untrack_confirm(&v, &nr, "x").unwrap();
     assert!(!c.body.contains("RUNNING"));
     assert!(c.body.contains("on other hosts are left out"));
-    assert!(!c.command.args.contains(&"--force".to_string()));
+    assert!(!c.command.args.iter().any(|a| a == "--force"));
     assert_eq!(
         c.command.args.len() - 2,
         nr.iter().filter(|l| l.host == 0).count()

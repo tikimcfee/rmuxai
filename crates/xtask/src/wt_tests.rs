@@ -56,11 +56,16 @@ impl Lab {
         }
     }
 
-    /// A seed target and its vendored crates' one, each holding a file.
+    /// A seed target and its vendored crates' one, each holding a file and a stale incremental dir.
     fn seed(&self) -> PathBuf {
         let seed = self.root.join("seed");
         for (dir, text) in [("seed/debug", "warm"), ("seed-vendor/debug", "warm vendor")] {
-            fs::create_dir_all(self.root.join(dir)).unwrap();
+            fs::create_dir_all(self.root.join(dir).join("incremental/old-session")).unwrap();
+            fs::write(
+                self.root.join(dir).join("incremental/old-session/blob"),
+                "stale",
+            )
+            .unwrap();
             fs::write(self.root.join(dir).join("marker"), text).unwrap();
         }
         seed
@@ -125,6 +130,11 @@ fn a_seeded_worktree_with_unmerged_work_keeps_its_branch() {
     let marker = |dir: &Path| fs::read_to_string(dir.join("debug/marker")).unwrap();
     assert_eq!(marker(&wt.target), "warm");
     assert_eq!(marker(&wt.vendor_target), "warm vendor");
+    assert!(
+        !wt.target.join("debug/incremental").exists()
+            && !wt.vendor_target.join("debug/incremental").exists(),
+        "stale incremental dirs must be stripped from cloned seed targets"
+    );
 
     commit(&wt.dir, "feat.txt", "feature\n");
     fs::write(wt.dir.join("dirty.txt"), "dirty\n").unwrap();

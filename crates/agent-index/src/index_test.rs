@@ -251,7 +251,7 @@ fn label_variants() {
         "WordWall",
         "word_wall",
     ] {
-        assert!(v.contains(&want.to_string()), "{want} missing from {v:?}");
+        assert!(v.iter().any(|s| s == want), "{want} missing from {v:?}");
     }
     assert_eq!(names::variants("alpha"), vec!["alpha"]);
     assert_eq!(names::norm("WordWall"), "word wall");
@@ -535,10 +535,7 @@ fn crawl_makes_entities_keys_and_skips_secrets() {
         .map(Result::unwrap)
         .collect();
     for want in ["word wall", "wordwall", "WordWall", "The word wall"] {
-        assert!(
-            labels.contains(&want.to_string()),
-            "{want} not in {labels:?}"
-        );
+        assert!(labels.iter().any(|s| s == want), "{want} not in {labels:?}");
     }
     let has_pkg: i64 = c
         .query_row("SELECT count(*) FROM labels WHERE entity = 'alpha:crates/core' AND label = 'alpha-core'", [], |r| r.get(0))

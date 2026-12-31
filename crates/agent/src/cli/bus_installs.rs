@@ -987,7 +987,7 @@ pub(crate) fn run_install_check_once(
     let canon_filter = host_filter
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(&canon);
+        .map(canon);
 
     let tasks: Vec<TaskDetail> = match item_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(id) => {

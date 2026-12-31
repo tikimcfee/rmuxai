@@ -116,9 +116,9 @@ fn hosts_filter_follows_tasks_host_for_fleet_slices_and_restarts_on_change() {
 #[test]
 fn set_hosts_prunes_view_drops_in_flight_reads_and_restarts_follow() {
     let mut m = following();
-    assert!(m.host_names().contains(&"hub".to_string()));
-    assert!(m.host_names().contains(&"laptop".to_string()));
-    assert!(m.host_names().contains(&"phone".to_string()));
+    assert!(m.host_names().iter().any(|h| h == "hub"));
+    assert!(m.host_names().iter().any(|h| h == "laptop"));
+    assert!(m.host_names().iter().any(|h| h == "phone"));
 
     // Select an agent on phone and start an in-flight per-host read for phone.
     let phone_line = m

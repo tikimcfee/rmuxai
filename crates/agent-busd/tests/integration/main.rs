@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 mod busd;
 mod probe;
 mod reconnect_liveliness;

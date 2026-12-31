@@ -29,7 +29,6 @@ agent-bus = { path = "crates/agent-bus" }
 agent-service = { path = "crates/agent-service" }
 agent-fleet = { path = "crates/agent-fleet" }
 agent-manage = { path = "crates/agent-manage" }
-agent-manager-core = { path = "crates/agent-manager-core" }
 agent-dream = { path = "crates/agent-dream" }
 agent-roster = { path = "crates/agent-roster" }
 agent-index = { path = "crates/agent-index" }
@@ -83,7 +82,6 @@ webpki-roots = "1"
 rustls-pki-types = "1"
 rcgen = "0.14"
 x509-parser = "0.18"
-unicode-width = "0.2"
 tempfile = "3"
 postgres = { version = "0.19", features = ["with-serde_json-1"] }
 toml = "1"
@@ -96,11 +94,23 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = 0
+opt-level = 2
 
+# Fast incremental release profile for local `--release` builds and optimized test runs.
+# Shipped/installed binaries (`xtask release`, `make build`, `make macos`, `make arm64`)
+# use `[profile.dist]` below for thin-LTO + stripped output.
 [profile.release]
 opt-level = 2
-strip = true
+incremental = true
+lto = "off"
+debug = "line-tables-only"
+
+[profile.dist]
+inherits = "release"
+incremental = false
 lto = "thin"
+debug = false
+strip = true
 
 # Vendored Zenoh patches (vendor/README.md has why, upstream links, and how to update):
 # - zenoh-link-tls: pinned trust roots (no public WebPKI), PR #2910 split TLS I/O, wakeable redial,

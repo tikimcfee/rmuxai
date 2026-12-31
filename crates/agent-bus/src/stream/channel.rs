@@ -94,12 +94,22 @@ impl RxState {
             Ok(StreamFrame::Win { acked_total }) => {
                 #[cfg(test)]
                 {
-                    let prev =
-                        self.drop_next_wins
-                            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                                if v > 0 { Some(v - 1) } else { None }
-                            });
-                    if prev.is_ok() {
+                    let mut dropped = false;
+                    loop {
+                        let v = self.drop_next_wins.load(Ordering::SeqCst);
+                        if v == 0 {
+                            break;
+                        }
+                        if self
+                            .drop_next_wins
+                            .compare_exchange_weak(v, v - 1, Ordering::SeqCst, Ordering::SeqCst)
+                            .is_ok()
+                        {
+                            dropped = true;
+                            break;
+                        }
+                    }
+                    if dropped {
                         return;
                     }
                 }

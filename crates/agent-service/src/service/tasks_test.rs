@@ -375,8 +375,8 @@ fn export_import_jsonl_round_trip_and_hyphenated_host_via_service() {
         panic!()
     };
     assert_eq!(info.store_host, "hub-two");
-    assert!(info.prefixes.contains(&"hub-two".to_string()));
-    assert!(info.prefixes.contains(&"Mac-Studio".to_string()));
+    assert!(info.prefixes.iter().any(|p| p == "hub-two"));
+    assert!(info.prefixes.iter().any(|p| p == "Mac-Studio"));
 
     // Imported IDs intact, new items allocate hub-two-t1.
     let TaskReply::Where(w_imp) = dst

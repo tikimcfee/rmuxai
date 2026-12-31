@@ -463,8 +463,8 @@ fn export_import_round_trip_keeps_ids_and_adds_prefix() {
 
     let dst_meta = dst.task_meta("hub-two").unwrap();
     assert_eq!(dst_meta.store_host, "hub-two");
-    assert!(dst_meta.prefixes.contains(&"hub-two".to_string()));
-    assert!(dst_meta.prefixes.contains(&"hub-one".to_string()));
+    assert!(dst_meta.prefixes.iter().any(|p| p == "hub-two"));
+    assert!(dst_meta.prefixes.iter().any(|p| p == "hub-one"));
 
     // Original IDs preserved.
     assert!(dst.get_task_item("hub-one-t1").unwrap().is_some());

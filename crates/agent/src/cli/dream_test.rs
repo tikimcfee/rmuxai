@@ -863,8 +863,8 @@ fn a_run_picks_the_project_whose_last_dream_is_oldest() {
     assert_eq!(v["project"], alpha.as_str());
     let keys: Vec<String> = items_of(&v).iter().map(|i| i.key.clone()).collect();
     assert!(
-        keys.contains(&"claude:alpha-1".to_string())
-            && !keys.contains(&"claude:beta-1".to_string()),
+        keys.iter().any(|k| k == "claude:alpha-1")
+            && !keys.iter().any(|k| k == "claude:beta-1"),
         "{keys:?}"
     );
     commit(&mut env, &alpha, &items_of(&v));
@@ -892,7 +892,7 @@ fn a_run_picks_the_project_whose_last_dream_is_oldest() {
     assert_eq!(v["project"], beta.as_str());
     let keys: Vec<String> = items_of(&v).iter().map(|i| i.key.clone()).collect();
     assert!(
-        keys.contains(&"claude:beta-2".to_string())
+        keys.iter().any(|k| k == "claude:beta-2")
             && !keys.iter().any(|k| k.starts_with("claude:alpha")),
         "{keys:?}"
     );
@@ -1332,7 +1332,8 @@ fn a_skip_proposal_waits_for_a_person() {
     assert!(
         agent_dream::skip::read(Some(&file))
             .unwrap()
-            .contains(&"zz-gen".to_string())
+            .iter()
+            .any(|s| s == "zz-gen")
     );
     let err = run_err(&mut env, &["dream", "proposals", "reject", "2"]);
     assert!(err.contains("--note"), "{err}");
@@ -1350,7 +1351,8 @@ fn a_skip_proposal_waits_for_a_person() {
     assert!(
         agent_dream::skip::read(Some(&file))
             .unwrap()
-            .contains(&"dist".to_string()),
+            .iter()
+            .any(|s| s == "dist"),
         "a reject changes nothing"
     );
     let out = run(&mut env, &["dream", "proposals", "list"]);

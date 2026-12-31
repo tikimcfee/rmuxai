@@ -11,6 +11,8 @@
 //   ZettaScale Zenoh Team, <zenoh@zettascale.tech>
 //
 fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+
     // Add rustc version to zenohd
     let version_meta = rustc_version::version_meta().unwrap();
     println!(

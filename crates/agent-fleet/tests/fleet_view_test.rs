@@ -11,6 +11,8 @@
 //! - Cross-host tests run throwaway `agent-busd` processes on unique ephemeral
 //!   `127.0.0.1` ports, and every test runs under a hard 20s watchdog deadline.
 
+#![recursion_limit = "256"]
+
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::net::TcpListener;
@@ -718,8 +720,8 @@ fn flags_at_every_threshold_and_session_name_todo() {
             assert_eq!(fa.held, 3);
             assert!(fa.session_name.is_empty());
             assert!(
-                fa.flags.contains(&"stuck: waiting 15m".to_string())
-                    && fa.flags.contains(&"stuck: 3 held, oldest 12m".to_string()),
+                fa.flags.iter().any(|f| f == "stuck: waiting 15m")
+                    && fa.flags.iter().any(|f| f == "stuck: 3 held, oldest 12m"),
                 "got flags: {:?}",
                 fa.flags
             );
@@ -745,7 +747,8 @@ fn flags_at_every_threshold_and_session_name_todo() {
             assert!(
                 snap_mismatch.agents[0]
                     .flags
-                    .contains(&r#"name mismatch: session is "renamed-in-cli""#.to_string())
+                    .iter()
+                    .any(|f| f == r#"name mismatch: session is "renamed-in-cli""#)
             );
         },
     );
@@ -1639,7 +1642,8 @@ fn rpc_handler_populates_cli_session_name_and_flags_mismatch() {
             assert!(
                 fh.agents[0]
                     .flags
-                    .contains(&r#"name mismatch: session is "wrong-cli-title""#.to_string()),
+                    .iter()
+                    .any(|f| f == r#"name mismatch: session is "wrong-cli-title""#),
                 "got flags: {:?}",
                 fh.agents[0].flags
             );

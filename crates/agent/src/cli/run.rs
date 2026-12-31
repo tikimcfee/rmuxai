@@ -740,11 +740,11 @@ fn run_job(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
             })
         };
         let finished = job::start_with_source_sampler(ctx.store()?, &opts, Some(&sampler))
-            .map_err(&annotate_limit_err)?;
+            .map_err(annotate_limit_err)?;
         report_task_check(ctx, task_id, &args.store, &finished.job);
         finished
     } else {
-        job::start(ctx.store()?, &opts).map_err(&annotate_limit_err)?
+        job::start(ctx.store()?, &opts).map_err(annotate_limit_err)?
     };
     let j = &finished.job;
     let why = if j.not_run {

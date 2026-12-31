@@ -178,7 +178,13 @@ impl Machine {
             .env_remove("RUSTFLAGS")
             .env_remove("CARGO_ENCODED_RUSTFLAGS")
             .env("CARGO_TARGET_DIR", &self.target)
-            .args([subcommand, "--release", "--config", &self.remap_config()]);
+            .args([
+                subcommand,
+                "--profile",
+                "dist",
+                "--config",
+                &self.remap_config(),
+            ]);
         cmd
     }
 }
@@ -233,7 +239,7 @@ fn macos_rustc_command(machine: &Machine, bin: &str, features: &str, plist: &Pat
 /// Builds `args.what`, reads the binaries back, and only then copies them out.
 pub fn build(args: &BuildArgs) -> Result<(), String> {
     let machine = Machine::discover()?;
-    let mut from = machine.target.join("release");
+    let mut from = machine.target.join("dist");
     let bins: &[&str] = match args.what {
         What::Tools => &TOOL_BINS,
         _ => &AGENT_BINS,
@@ -264,7 +270,7 @@ pub fn build(args: &BuildArgs) -> Result<(), String> {
                 cargo.envs(uv_zig(&machine.home).map(|zig| ("CARGO_ZIGBUILD_ZIG_PATH", zig)));
             }
             run(cargo.args(packages).args(["--target", ARM64_TARGET]))?;
-            from = machine.target.join(ARM64_TARGET).join("release");
+            from = machine.target.join(ARM64_TARGET).join("dist");
         }
     }
 

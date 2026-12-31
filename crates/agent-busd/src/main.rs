@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! `agent-busd`: the embedded Zenoh router for one host's agent bus.
 //!
 //!   agent-busd --dir <bus dir> --host <name> [--listen addr:port]

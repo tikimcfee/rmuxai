@@ -107,6 +107,37 @@ fn clone_tree(src: &Path, dst: &Path) -> Result<(), String> {
     })
 }
 
+/// Removes `incremental/` directories inside a freshly cloned target dir (at depth 1
+/// `<target>/<profile>/incremental` and depth 2 `<target>/<triple>/<profile>/incremental`)
+/// so a worktree does not inherit multi-GB stale incremental sessions from the seed.
+fn strip_incremental_dirs(target: &Path) -> Result<(), String> {
+    let Ok(entries) = fs::read_dir(target) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let direct = path.join("incremental");
+        if direct.is_dir() && !direct.is_symlink() {
+            remove_tree(&direct)?;
+        }
+        if let Ok(sub_entries) = fs::read_dir(&path) {
+            for sub in sub_entries.flatten() {
+                if !sub.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                let nested = sub.path().join("incremental");
+                if nested.is_dir() && !nested.is_symlink() {
+                    remove_tree(&nested)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn remove_tree(dir: &Path) -> Result<bool, String> {
     match fs::remove_dir_all(dir) {
         Ok(()) => Ok(true),
@@ -239,7 +270,10 @@ impl Repo {
         let made = pairs
             .iter()
             .filter(|(from, _)| from.is_dir())
-            .try_for_each(|(from, to)| clone_tree(from, to))
+            .try_for_each(|(from, to)| {
+                clone_tree(from, to)?;
+                strip_incremental_dirs(to)
+            })
             .and_then(|()| {
                 run_program(
                     self.git(&["worktree", "add", "-b", name, "--"])

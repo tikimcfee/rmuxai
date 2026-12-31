@@ -220,12 +220,14 @@ mod tests {
     fn deny_rules_cover_the_stores_and_the_transcripts() {
         let rules = deny_rules("/home/user", "/home/user/.claude/projects");
         assert!(
-            rules.contains(&"Read(//home/user/.ssh/**)".to_string()),
+            rules.iter().any(|r| r == "Read(//home/user/.ssh/**)"),
             "{rules:?}"
         );
-        assert!(rules.contains(&"Read(//**/.env)".to_string()), "{rules:?}");
+        assert!(rules.iter().any(|r| r == "Read(//**/.env)"), "{rules:?}");
         assert!(
-            rules.contains(&"Read(//home/user/.claude/projects/**/*.jsonl)".to_string()),
+            rules
+                .iter()
+                .any(|r| r == "Read(//home/user/.claude/projects/**/*.jsonl)"),
             "{rules:?}"
         );
     }

@@ -1587,12 +1587,12 @@ mod tests {
             .edges
             .insert("touched".into(), vec![edge("session:c:s#pasted")]);
         let out: BTreeSet<String> = ["session:c:s#pasted".to_string()].into();
-        assert!(view_ids(&a).contains(&"session:c:s#pasted".to_string()));
+        assert!(view_ids(&a).iter().any(|id| id == "session:c:s#pasted"));
         assert_eq!(strip_view(&mut a, &out), 2);
         let s = a.show.as_ref().unwrap();
         assert_eq!((s.children.len(), s.children_total), (3, 3));
         assert!(!s.edges.contains_key("touched"), "{:?}", s.edges.keys());
-        assert!(!view_ids(&a).contains(&"session:c:s#pasted".to_string()));
+        assert!(!view_ids(&a).iter().any(|id| id == "session:c:s#pasted"));
 
         let mut r = ViewAnswer {
             ask: ASK_RELATED.into(),

@@ -320,10 +320,7 @@ fn secretish(v: &str, next: Option<char>) -> bool {
         let letters = w.trim_end_matches(|c: char| c.is_ascii_digit());
         letters.len() >= 2 && letters.chars().all(|c| c.is_ascii_lowercase())
     };
-    if v.contains('-') && v.split('-').all(wordlike) {
-        return false;
-    }
-    true
+    !(v.contains('-') && v.split('-').all(wordlike))
 }
 
 /// Like `Regex::replace_all`, but allocates an output `String` only when at

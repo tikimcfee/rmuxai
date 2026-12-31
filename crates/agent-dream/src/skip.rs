@@ -230,7 +230,7 @@ mod tests {
         assert_eq!(add(&path, "out").unwrap(), Change::Added);
         assert_eq!(add(&path, "out").unwrap(), Change::Unchanged);
         let list = read(Some(&path)).unwrap();
-        assert!(list.contains(&"out".to_string()) && list.contains(&"target".to_string()));
+        assert!(list.iter().any(|s| s == "out") && list.iter().any(|s| s == "target"));
         assert_eq!(remove(&path, "dist").unwrap(), Change::Removed);
         assert_eq!(remove(&path, "dist").unwrap(), Change::Unchanged);
         let text = std::fs::read_to_string(&path).unwrap();
@@ -238,7 +238,7 @@ mod tests {
             text.starts_with("# Directory names"),
             "the comment stays:\n{text}"
         );
-        assert!(!parse(&text).contains(&"dist".to_string()));
+        assert!(!parse(&text).iter().any(|s| s == "dist"));
         assert!(add(&path, "a/b").is_err() && add(&path, "").is_err() && add(&path, "..").is_err());
         assert_eq!(parse("x # a comment\n\n  y\n# z\n"), ["x", "y"]);
     }

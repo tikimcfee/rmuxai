@@ -791,10 +791,7 @@ fn report_matches_by(created_by: &str, want: &str) -> bool {
         return true;
     }
     let actor = created_by.split_once('@').map_or(created_by, |(a, _)| a);
-    if actor.eq_ignore_ascii_case(want) {
-        return true;
-    }
-    false
+    actor.eq_ignore_ascii_case(want)
 }
 
 fn query_reports(ctx: &Ctx, filter: &ReportFilter) -> anyhow::Result<Vec<TaskItem>> {

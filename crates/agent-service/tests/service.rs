@@ -1,5 +1,7 @@
 //! Go `tests/service`: one test binary, a module per Go file.
 
+#![recursion_limit = "256"]
+
 #[path = "service/common.rs"]
 mod common;
 

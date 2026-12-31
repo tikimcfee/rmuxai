@@ -174,7 +174,7 @@ fn hub_adds_renames_and_revokes_peers_live_without_dropping_others() {
     .expect("rename_peer");
     let r = reload(hub.dir(), "hub").expect("reload renaming laptopb");
     assert_eq!(r.tls_closed, 1, "the renamed peer's link closes: {r:?}");
-    assert!(r.trusted.contains(&"laptopb2".to_string()), "{r:?}");
+    assert!(r.trusted.iter().any(|h| h == "laptopb2"), "{r:?}");
     wait_log_count(b.dir(), LINK_UP, b_ups + 1);
     wait_links_file(hub.dir(), 2, TIMEOUT);
 
@@ -185,7 +185,7 @@ fn hub_adds_renames_and_revokes_peers_live_without_dropping_others() {
     let b2_id = rename_identity(b.dir(), "laptopb", "laptopb2").expect("rename_identity laptopb2");
     hub.trust(b2_id.public_bundle(""));
     let r = reload(hub.dir(), "hub").expect("reload with laptopb2 cert");
-    assert!(r.trusted.contains(&"laptopb2".to_string()), "{r:?}");
+    assert!(r.trusted.iter().any(|h| h == "laptopb2"), "{r:?}");
     b_proc = start_leaf(&b, "laptopb2");
     wait_links_file(hub.dir(), 2, TIMEOUT);
     wait_links_file(b.dir(), 1, TIMEOUT);

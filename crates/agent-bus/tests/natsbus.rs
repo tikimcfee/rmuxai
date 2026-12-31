@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 #[path = "natsbus/common.rs"]
 mod common;
 #[path = "natsbus/contract.rs"]
