@@ -68,6 +68,7 @@ fn opts(resume_one: ResumeOne<'_>, parallel: usize) -> ResumeAllOpts<'_> {
         parallel,
         spacing: Duration::ZERO,
         resume_one,
+        no_ready_check: false,
     }
 }
 
@@ -343,6 +344,10 @@ fn test_resume_args() {
             "--attach opens one agent's session, and --all resumes several",
         ),
         (vec!["--dry-run", "lead"], "--dry-run goes with --all"),
+        (
+            vec!["--no-ready-check", "lead"],
+            "--no-ready-check goes with --all",
+        ),
         (vec![], "accepts 1 arg"),
     ] {
         let mut env = TestEnv::new();
@@ -355,9 +360,13 @@ fn test_resume_args() {
             "{words:?}: {err:#}, want {want:?}"
         );
     }
-    // The two good shapes pass the argument check (they fail later, here,
+    // The good shapes pass the argument check (they fail later, here,
     // for want of a termd or an agent).
-    for words in [vec!["--all", "--dry-run"], vec!["lead"]] {
+    for words in [
+        vec!["--all", "--dry-run"],
+        vec!["--all", "--no-ready-check"],
+        vec!["lead"],
+    ] {
         let mut env = TestEnv::new();
         let mut line = vec!["resume"];
         line.extend(words.iter().copied());
@@ -425,4 +434,352 @@ fn test_resume_session_agy_without_workspace() {
         format!("{err:#}").contains("recorded no working directory"),
         "with no cwd anywhere: {err:#}"
     );
+}
+
+#[cfg(unix)]
+fn write_exec_script(dir: &std::path::Path, name: &str, body: &str) -> String {
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = dir.join(name);
+    std::fs::write(&path, body).unwrap();
+    let mut perms = std::fs::metadata(&path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&path, perms).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+/// Minimal `Ops` stand-in with no live sessions (so recorded agents look
+/// `ended (gone)`, as after a reboot), optionally counting `ensure_daemon`.
+struct GoneTerm {
+    ensured: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    started_resumes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ensured_before_resume: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl GoneTerm {
+    fn new() -> Self {
+        Self {
+            ensured: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            started_resumes: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            ensured_before_resume: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl agent_termd::Ops for GoneTerm {
+    fn create_session(
+        &self,
+        _: &str,
+        _: &std::collections::HashMap<String, String>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn create_session_in(
+        &self,
+        _: &str,
+        _: &str,
+        _: &std::collections::HashMap<String, String>,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn kill_session(&self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn respawn_pane(&self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn session_exists(&self, _: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+    fn list_sessions(&self) -> anyhow::Result<Vec<agent_termd::Session>> {
+        Ok(Vec::new())
+    }
+    fn send_keys(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn paste_text(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn send_special_key(&self, _: &str, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn capture(&self, _: &str, _: i32) -> anyhow::Result<String> {
+        Ok(String::new())
+    }
+    fn capture_styled(&self, _: &str, _: i32) -> anyhow::Result<String> {
+        Ok(String::new())
+    }
+    fn pane_pids(&self) -> anyhow::Result<std::collections::HashMap<i32, String>> {
+        Ok(std::collections::HashMap::new())
+    }
+    fn ensure_daemon(&self) -> anyhow::Result<()> {
+        use std::sync::atomic::Ordering;
+        self.ensured.fetch_add(1, Ordering::SeqCst);
+        if self.started_resumes.load(Ordering::SeqCst) == 0 {
+            self.ensured_before_resume.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_resume_all_ready_command_protocol_dry_run_and_short_circuit() {
+    let mut env = TestEnv::new();
+    env.ctx.set_termd(std::sync::Arc::new(GoneTerm::new()));
+    env.store()
+        .create_agent(&Agent {
+            name: "a1".into(),
+            session_name: "rpc-cli-a1".into(),
+            backend: "agy".into(),
+            cwd: "/work/demo".into(),
+            namespace: env.cfg.termd_namespace.clone(),
+            created_at: Time::now(),
+            ..Default::default()
+        })
+        .unwrap();
+    env.service()
+        .report(
+            "a1",
+            StatusReport {
+                status: AGENT_STATUS_IDLE,
+                session_id: "sess-a1".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let tmp = super::testenv::temp_dir("resume-ready-proto-");
+    let req_out = tmp.path().join("req.json");
+    let marker = tmp.path().join("ran");
+    let script = write_exec_script(
+        tmp.path(),
+        "ready.sh",
+        &format!(
+            "#!/bin/sh\n\
+             touch '{}'\n\
+             cat > '{}'\n\
+             printf '{{\"ready\":false,\"detail\":\"waiting for host\"}}\\n'\n\
+             printf '{{\"ready\":true,\"detail\":\"host ready\"}}\\n'\n",
+            marker.display(),
+            req_out.display()
+        ),
+    );
+
+    let mut cfg = env.ctx.cfg().clone();
+    cfg.host = "testhost".into();
+    cfg.resume.ready_command = vec![script.clone(), "--mode".into(), "boot".into()];
+    cfg.resume.ready_timeout = Duration::from_secs(60);
+    env.ctx.replace_cfg(cfg);
+
+    let resumed_count = std::sync::atomic::AtomicUsize::new(0);
+    let one =
+        |_: &Ctx, _: &Context, name: &str, _: bool, _: bool| -> anyhow::Result<ResumeResponse> {
+            resumed_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ResumeResponse {
+                name: name.into(),
+                backend: "agy".into(),
+                session_id: format!("sess-{name}"),
+                cwd: "/work/demo".into(),
+                status: "idle".into(),
+                ..Default::default()
+            })
+        };
+
+    let bg = Context::background();
+    // 1) --dry-run reports what it would run without executing the script.
+    run_resume_all_with(&env.ctx, &bg, true, "", false, false, &opts(&one, 2)).unwrap();
+    let dry_out = env.take_out();
+    assert!(
+        dry_out.starts_with(&format!(
+            "ready check: would run {script} --mode boot (timeout 1m0s)\n"
+        )),
+        "unexpected dry-run stdout:\n{dry_out}"
+    );
+    assert!(!marker.exists(), "--dry-run must not execute ready_command");
+    assert_eq!(resumed_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 2) Live run passes structured JSON request, streams progress to stderr, then resumes.
+    run_resume_all_with(&env.ctx, &bg, false, "", false, false, &opts(&one, 2)).unwrap();
+    assert!(marker.exists(), "ready_command should have run");
+    let req_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&req_out).unwrap()).unwrap();
+    assert_eq!(req_json["version"], 1);
+    assert_eq!(req_json["host"], "testhost");
+    assert_eq!(req_json["timeout_ms"], 60_000);
+    let agents = req_json["agents"].as_array().unwrap();
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0]["name"], "a1");
+    assert_eq!(agents[0]["backend"], "agy");
+    assert_eq!(agents[0]["cwd"], "/work/demo");
+    assert_eq!(agents[0]["namespace"], env.cfg.termd_namespace);
+
+    let err_out = env.take_err();
+    assert!(
+        err_out.contains("resume ready: waiting for host")
+            && err_out.contains("resume ready: host ready"),
+        "expected progress lines on stderr, got:\n{err_out}"
+    );
+    assert_eq!(resumed_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // 3) Zero agents picked (caller skips itself) must not invoke ready_command.
+    std::fs::remove_file(&marker).unwrap();
+    run_resume_all_with(&env.ctx, &bg, false, "a1", false, false, &opts(&one, 2)).unwrap();
+    assert!(
+        !marker.exists(),
+        "ready_command must not run when zero agents are picked"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_resume_all_ready_command_refusal_failure_timeout_and_bypass() {
+    let mut env = TestEnv::new();
+    env.ctx.set_termd(std::sync::Arc::new(GoneTerm::new()));
+    gone_agent(
+        &env,
+        "a1",
+        "",
+        "agy",
+        "",
+        "sess-a1",
+        StatusReport::default(),
+    );
+
+    let tmp = super::testenv::temp_dir("resume-ready-fail-");
+    let refuse_script = write_exec_script(
+        tmp.path(),
+        "refuse.sh",
+        "#!/bin/sh\nprintf '{\"ready\":false,\"detail\":\"keyring locked\"}\\n'\nexit 0\n",
+    );
+    let fail_script = write_exec_script(
+        tmp.path(),
+        "fail.sh",
+        "#!/bin/sh\necho 'network unreachable' >&2\nexit 7\n",
+    );
+    let hang_script = write_exec_script(
+        tmp.path(),
+        "hang.sh",
+        "#!/bin/sh\nprintf '{\"ready\":false,\"detail\":\"still waiting\"}\\n'\nsleep 30 &\nwait\n",
+    );
+
+    let resumed_count = std::sync::atomic::AtomicUsize::new(0);
+    let one =
+        |_: &Ctx, _: &Context, name: &str, _: bool, _: bool| -> anyhow::Result<ResumeResponse> {
+            resumed_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(ResumeResponse {
+                name: name.into(),
+                backend: "agy".into(),
+                session_id: format!("sess-{name}"),
+                cwd: "/w".into(),
+                status: "idle".into(),
+                ..Default::default()
+            })
+        };
+    let bg = Context::background();
+
+    // Exit 0 with ready:false must fail and launch 0 agents.
+    let mut cfg = env.ctx.cfg().clone();
+    cfg.resume.ready_command = vec![refuse_script];
+    cfg.resume.ready_timeout = Duration::from_secs(5);
+    env.ctx.replace_cfg(cfg.clone());
+    let err = format!(
+        "{:#}",
+        run_resume_all_with(&env.ctx, &bg, false, "", false, false, &opts(&one, 2)).unwrap_err()
+    );
+    assert!(
+        err.contains("refused")
+            && err.contains("keyring locked")
+            && err.contains("--no-ready-check"),
+        "unexpected refusal error: {err}"
+    );
+    assert_eq!(resumed_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Non-zero exit must fail with stderr detail and launch 0 agents.
+    cfg.resume.ready_command = vec![fail_script];
+    env.ctx.replace_cfg(cfg.clone());
+    let err = format!(
+        "{:#}",
+        run_resume_all_with(&env.ctx, &bg, false, "", false, false, &opts(&one, 2)).unwrap_err()
+    );
+    assert!(
+        err.contains("exit status 7")
+            && err.contains("network unreachable")
+            && err.contains("--no-ready-check"),
+        "unexpected failure error: {err}"
+    );
+    assert_eq!(resumed_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Timeout kills process group and launches 0 agents.
+    cfg.resume.ready_command = vec![hang_script];
+    cfg.resume.ready_timeout = Duration::from_millis(150);
+    env.ctx.replace_cfg(cfg.clone());
+    let err = format!(
+        "{:#}",
+        run_resume_all_with(&env.ctx, &bg, false, "", false, false, &opts(&one, 2)).unwrap_err()
+    );
+    assert!(
+        err.contains("timed out")
+            && err.contains("still waiting")
+            && err.contains("--no-ready-check"),
+        "unexpected timeout error: {err}"
+    );
+    assert_eq!(resumed_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // --no-ready-check bypasses the hanging/failing command and resumes cleanly.
+    let mut bypass = opts(&one, 2);
+    bypass.no_ready_check = true;
+    run_resume_all_with(&env.ctx, &bg, false, "", false, false, &bypass).unwrap();
+    assert_eq!(resumed_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn test_resume_all_prewarms_termd_daemon_once_before_parallel_wave() {
+    use std::sync::Arc;
+    use std::sync::atomic::Ordering;
+
+    let env = TestEnv::new();
+    let term = GoneTerm::new();
+    let ensured = Arc::clone(&term.ensured);
+    let started_resumes = Arc::clone(&term.started_resumes);
+    let ensured_before_resume = Arc::clone(&term.ensured_before_resume);
+    env.ctx.set_termd(Arc::new(term));
+
+    for name in ["a1", "a2", "a3"] {
+        gone_agent(
+            &env,
+            name,
+            "",
+            "claude",
+            "",
+            &format!("sess-{name}"),
+            StatusReport::default(),
+        );
+    }
+
+    let one =
+        |_: &Ctx, _: &Context, name: &str, _: bool, _: bool| -> anyhow::Result<ResumeResponse> {
+            started_resumes.fetch_add(1, Ordering::SeqCst);
+            Ok(ResumeResponse {
+                name: name.into(),
+                backend: "claude".into(),
+                session_id: format!("sess-{name}"),
+                cwd: "/w".into(),
+                status: "idle".into(),
+                ..Default::default()
+            })
+        };
+    let bg = Context::background();
+    run_resume_all_with(&env.ctx, &bg, false, "", false, false, &opts(&one, 4)).unwrap();
+
+    assert_eq!(
+        ensured.load(Ordering::SeqCst),
+        1,
+        "ensure_daemon must run once per unique namespace"
+    );
+    assert_eq!(
+        ensured_before_resume.load(Ordering::SeqCst),
+        1,
+        "ensure_daemon must complete before any parallel resume starts"
+    );
+    assert_eq!(started_resumes.load(Ordering::SeqCst), 3);
 }

@@ -28,6 +28,14 @@ apply to every agent it resumes; --attach, which opens one session, is
 refused. --all is this host's: run agent resume --all on another host to
 resume its agents.
 
+If <data dir>/config.json sets resume.ready_command (an argv array; optional
+resume.ready_timeout, default 2m, 0 for no timeout), --all runs that external
+command before starting any resumed agents (passing JSON on stdin describing
+the host and agents to resume, reading optional JSON-lines {"ready":bool,
+"detail":"..."} or plain status lines on stdout, and proceeding on exit 0
+unless the final structured report has "ready":false). Pass --no-ready-check
+to bypass it for one run.
+
 To continue a session that no agent owns (one you ran in a terminal, or a
 cleaned-up agent's), use agent spawn <name> --resume <session>.
 
@@ -48,12 +56,13 @@ and then attaches to its session over the bus byte stream (stream.sock) with
 g3d --fd in durable --take mode (see agent help attach).
 
 Usage:
-  agent resume <name> | --all [--dry-run] [flags]
+  agent resume <name> | --all [--dry-run] [--no-ready-check] [flags]
 
 Examples:
   agent resume lead
   agent resume --all --dry-run   # after a reboot: what --all would resume and skip
   agent resume --all
+  agent resume --all --no-ready-check
   agent resume lead --attach
   agent resume lead@hub
   agent resume lead@hub --attach
@@ -63,6 +72,7 @@ Flags:
       --attach             Open the agent's session in this terminal once it starts (durable size ownership)
       --dry-run            With --all: list what it would resume and skip, and why, changing nothing
   -h, --help               help for resume
+      --no-ready-check     With --all: skip any configured resume.ready_command readiness check
       --skip-permissions   Pass --dangerously-skip-permissions to Claude or Agy (use with caution)
       --trust-workspace    Confirm the CLI's workspace trust prompt on launch (use with caution)
 

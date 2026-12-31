@@ -18,7 +18,7 @@ use super::transcript::resolve_transcript;
 // `agent resume`
 
 pub const DOC: Doc = Doc {
-    use_line: "resume <name> | --all [--dry-run]",
+    use_line: "resume <name> | --all [--dry-run] [--no-ready-check]",
     short: "Start an ended agent again, continuing its last session; --all: every one a reboot ended",
     long: r#"Resume starts an agent whose session has ended again, on that same
 session: after a reboot, a stopped g3d-termd daemon, or a CLI that quit. It keeps
@@ -50,6 +50,14 @@ apply to every agent it resumes; --attach, which opens one session, is
 refused. --all is this host's: run agent resume --all on another host to
 resume its agents.
 
+If <data dir>/config.json sets resume.ready_command (an argv array; optional
+resume.ready_timeout, default 2m, 0 for no timeout), --all runs that external
+command before starting any resumed agents (passing JSON on stdin describing
+the host and agents to resume, reading optional JSON-lines {"ready":bool,
+"detail":"..."} or plain status lines on stdout, and proceeding on exit 0
+unless the final structured report has "ready":false). Pass --no-ready-check
+to bypass it for one run.
+
 To continue a session that no agent owns (one you ran in a terminal, or a
 cleaned-up agent's), use agent spawn <name> --resume <session>.
 
@@ -71,6 +79,7 @@ g3d --fd in durable --take mode (see agent help attach)."#,
     example: r#"  agent resume lead
   agent resume --all --dry-run   # after a reboot: what --all would resume and skip
   agent resume --all
+  agent resume --all --no-ready-check
   agent resume lead --attach
   agent resume lead@hub
   agent resume lead@hub --attach"#,
@@ -97,6 +106,11 @@ pub struct Args {
     )]
     pub dry_run: bool,
     #[arg(
+        long = "no-ready-check",
+        help = "With --all: skip any configured resume.ready_command readiness check",
+    )]
+    pub no_ready_check: bool,
+    #[arg(
         long = "skip-permissions",
         help = "Pass --dangerously-skip-permissions to Claude or Agy (use with caution)",
     )]
@@ -118,6 +132,11 @@ fn resume_args(_cmd: &Cmd, m: &ArgMatches, args: &[String]) -> anyhow::Result<()
     if !flags.all {
         if flags.dry_run {
             anyhow::bail!("--dry-run goes with --all: agent resume --all --dry-run");
+        }
+        if flags.no_ready_check {
+            anyhow::bail!(
+                "--no-ready-check goes with --all: agent resume --all --no-ready-check"
+            );
         }
         if args.len() != 1 {
             anyhow::bail!("accepts 1 arg(s), received {}", args.len());
@@ -155,6 +174,7 @@ pub fn run(ctx: &Ctx, args: &Args) -> anyhow::Result<()> {
             &ctx.caller_agent(),
             args.skip_permissions,
             args.trust_workspace,
+            args.no_ready_check,
         );
     }
     let (r, remote) = parse_target(ctx, &args.args[0])?;

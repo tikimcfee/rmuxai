@@ -99,6 +99,7 @@ mod index_probe;
 pub mod manage;
 mod orient;
 mod resume_all;
+mod resume_ready;
 pub mod revive;
 mod signals;
 mod spawn_pick;

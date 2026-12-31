@@ -1121,6 +1121,19 @@ impl Client {
         Ok(())
     }
 
+    /// Ensures the `g3d-termd` daemon for this namespace is running without
+    /// creating a terminal.
+    pub fn ensure_daemon(&self) -> Result<()> {
+        if self.input_only {
+            bail!(
+                "termd: input-only client cannot start daemon for namespace {}",
+                quote(&self.ns)
+            );
+        }
+        let _ = ensure_daemon_as(&self.ns, &self.daemon_bin, false, &self.client)?;
+        Ok(())
+    }
+
     /// Terminates a terminal and its entire process tree.
     pub fn kill_session(&self, name: &str) -> Result<()> {
         let mut c = match dial_namespace_as(&self.ns, false, &self.client) {
@@ -1801,6 +1814,10 @@ impl Ops for Client {
 
     fn env_dir_without_daemon(&self) -> Option<String> {
         Client::env_dir_without_daemon(self)
+    }
+
+    fn ensure_daemon(&self) -> Result<()> {
+        Client::ensure_daemon(self)
     }
 
     fn with_client(&self, client: &str) -> Option<std::sync::Arc<dyn Ops>> {

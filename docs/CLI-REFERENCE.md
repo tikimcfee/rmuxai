@@ -474,6 +474,38 @@ every gone agent here but the caller. `--skip-permissions` and `--trust-workspac
 apply to each; `--attach` is refused, and so is a name: `--all` is this
 host's, so run it on the other host for that host's agents.
 
+#### External pre-resume readiness gate (`resume.ready_command`)
+
+A host can plug in its own boot/environment readiness check outside `rmuxai`
+(for example, waiting for network/DNS, a desktop keyring unlock, a VPN, or a
+secrets daemon) by configuring `resume` in `<data dir>/config.json`:
+
+```json
+{
+  "resume": {
+    "ready_command": ["/path/to/ready-tool", "--flag"],
+    "ready_timeout": "2m"
+  }
+}
+```
+
+When `resume.ready_command` is non-empty and `agent resume --all` has at least
+one agent to resume (and `--no-ready-check` is not passed), `rmuxai` executes
+the argv directly (no shell) before pre-warming `g3d-termd` or launching any
+agent:
+
+- **Request (stdin, then EOF):** JSON object
+  `{"version":1,"host":"<host>","timeout_ms":<u64|null>,"agents":[{"name","backend","cwd","namespace"}]}`
+  (`BrokenPipe` is ignored, so simple tools that ignore stdin work as-is).
+- **Progress & report (stdout, line-delimited):** optional JSON objects with
+  boolean `"ready"` and optional string `"detail"` (or plain status lines),
+  forwarded to stderr unless `-q`.
+- **Outcome:** exit `0` proceeds unless the final structured JSON line
+  explicitly reported `"ready": false`. Non-zero exit or timeout terminates
+  the command's process group and fails `agent resume --all` before any agent
+  starts; `--no-ready-check` bypasses the gate for a single run, and
+  `--dry-run` prints the command it would run without executing it.
+
 ### Turn-boundary restart and compact
 
 ```bash

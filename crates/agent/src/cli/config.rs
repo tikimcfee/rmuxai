@@ -25,7 +25,7 @@ config.json for one run: boolean flags negate with --flag=false (e.g.
 (e.g. --effort "", --model "", --for-bot "", --usage-budget "", --memory-max "").
 
 When agent bus run is running, edits to <data dir>/config.json apply live to
-the bus (spawn.*, manage.*, run.*, focus.*, quiet, default_scrollback,
+the bus (spawn.*, manage.*, run.*, focus.*, resume.*, quiet, default_scrollback,
 startup_delay, submit_wait, and transcript dirs);
 startup-fixed keys (host, database_path, log_dir, state_dir, termd_namespace,
 termd_binary, g3d_binary, agent_binary, backend, session_prefix, and tasks.*)
@@ -290,6 +290,20 @@ fn build_report(ctx: &Ctx) -> ConfigReport {
         false,
     );
 
+    // resume.*
+    push(
+        "resume.ready_command",
+        json!(cfg.resume.ready_command),
+        json!(defaults.resume.ready_command),
+        false,
+    );
+    push(
+        "resume.ready_timeout",
+        json!(format_duration(cfg.resume.ready_timeout)),
+        json!(format_duration(defaults.resume.ready_timeout)),
+        false,
+    );
+
     // tasks.*
     let default_budget_str = config::format_duration_short(config::DEFAULT_TASK_BUDGET.as_secs());
     let eff_default_budget = if cfg.tasks.default_budget.is_empty() {
@@ -348,6 +362,16 @@ fn format_display_value(key: &str, v: &serde_json::Value) -> String {
         serde_json::Value::String(s) => s.clone(),
         serde_json::Value::Bool(b) => b.to_string(),
         serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::Array(arr) if key == "resume.ready_command" && arr.is_empty() => {
+            "(unset)".to_string()
+        }
+        serde_json::Value::Array(arr) if key == "resume.ready_command" => {
+            let argv: Vec<String> = arr
+                .iter()
+                .map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string()))
+                .collect();
+            super::resume_ready::format_ready_command(&argv)
+        }
         serde_json::Value::Array(arr) if arr.is_empty() => "(all)".to_string(),
         serde_json::Value::Array(arr) => arr
             .iter()

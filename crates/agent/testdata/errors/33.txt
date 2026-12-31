@@ -2,5 +2,5 @@
 --- stdout
 --- stderr
 Error: --all picks the agents itself: name one agent, or pass --all, not both
-Usage: agent resume <name> | --all [--dry-run] [flags]
+Usage: agent resume <name> | --all [--dry-run] [--no-ready-check] [flags]
 Example: agent resume lead

@@ -81,6 +81,9 @@ pub struct Config {
     /// `agent focus` defaults (`"focus": { "for_bot": ... }`).
     pub focus: FocusConfig,
 
+    /// `agent resume --all` defaults (`"resume": { "ready_command": [...], "ready_timeout": ... }`).
+    pub resume: ResumeConfig,
+
     /// Global `-q` / `--quiet` default: suppress stderr hints and notices.
     pub quiet: bool,
 }
@@ -191,6 +194,47 @@ impl FocusConfig {
     /// Validates `focus.for_bot`.
     pub fn validate(&self) -> anyhow::Result<()> {
         validate_config_bot(&self.for_bot)
+    }
+}
+
+/// Default maximum wait time for `resume.ready_command`.
+pub const DEFAULT_RESUME_READY_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// `agent resume --all` defaults (`Config.resume`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeConfig {
+    /// Optional external readiness command (`argv`, executed directly without a
+    /// shell) run before `agent resume --all` launches any resumed agents.
+    /// Empty (the default) disables the readiness gate.
+    pub ready_command: Vec<String>,
+    /// Maximum time to wait for `ready_command` to finish.
+    /// Default: `120s` (`2m`). `Duration::ZERO` waits without a timeout.
+    pub ready_timeout: Duration,
+}
+
+impl Default for ResumeConfig {
+    fn default() -> Self {
+        Self {
+            ready_command: Vec::new(),
+            ready_timeout: DEFAULT_RESUME_READY_TIMEOUT,
+        }
+    }
+}
+
+impl ResumeConfig {
+    /// Validates `resume.ready_command` and `resume.ready_timeout`.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if let Some(prog) = self.ready_command.first() {
+            if prog.trim().is_empty() {
+                anyhow::bail!("resume.ready_command[0]: program path must not be empty");
+            }
+            for (i, arg) in self.ready_command.iter().enumerate() {
+                if arg.contains('\0') {
+                    anyhow::bail!("resume.ready_command[{i}]: must not contain NUL bytes");
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -941,6 +985,7 @@ const FIELDS: &[&str] = &[
     "run",
     "spawn",
     "focus",
+    "resume",
     "quiet",
 ];
 
@@ -1088,6 +1133,7 @@ impl Config {
             "run" => self.set_run_field(value, meta),
             "spawn" => self.set_spawn_field(value, meta),
             "focus" => self.set_focus_field(value, meta),
+            "resume" => self.set_resume_field(value, meta),
             _ => Ok(()),
         }
     }
@@ -1412,6 +1458,99 @@ impl Config {
             }
         }
         self.focus.validate()?;
+        Ok(())
+    }
+
+    fn set_resume_field(
+        &mut self,
+        value: &Value,
+        mut meta: Option<&mut ConfigMeta>,
+    ) -> anyhow::Result<()> {
+        let obj = match value {
+            Value::Null => return Ok(()),
+            Value::Object(o) => o,
+            _ => anyhow::bail!("resume: expected object (got {})", json_kind(value)),
+        };
+        for (k, v) in obj {
+            if equal_fold(k, "ready_command") {
+                match v {
+                    Value::Null => {
+                        self.resume.ready_command.clear();
+                    }
+                    Value::Array(arr) => {
+                        let mut argv = Vec::with_capacity(arr.len());
+                        for (i, item) in arr.iter().enumerate() {
+                            let Value::String(s) = item else {
+                                anyhow::bail!(
+                                    "resume.ready_command[{i}]: expected string (got {})",
+                                    json_kind(item)
+                                );
+                            };
+                            argv.push(s.clone());
+                        }
+                        self.resume.ready_command = argv;
+                        if let Some(m) = meta.as_deref_mut() {
+                            m.set_keys.insert("resume.ready_command".to_string());
+                        }
+                    }
+                    _ => anyhow::bail!(
+                        "resume.ready_command: expected array of strings (got {})",
+                        json_kind(v)
+                    ),
+                }
+            } else if equal_fold(k, "ready_timeout") {
+                match v {
+                    Value::Null => {
+                        self.resume.ready_timeout = DEFAULT_RESUME_READY_TIMEOUT;
+                    }
+                    Value::String(s) => {
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            self.resume.ready_timeout = DEFAULT_RESUME_READY_TIMEOUT;
+                        } else {
+                            let ns = crate::gostd::time::parse_duration_nanos(trimmed)
+                                .with_context(|| {
+                                    format!(
+                                        "resume.ready_timeout: invalid duration {}",
+                                        crate::gostd::strconv::quote(trimmed)
+                                    )
+                                })?;
+                            if ns < 0 {
+                                anyhow::bail!(
+                                    "resume.ready_timeout: must not be negative (got {})",
+                                    crate::gostd::strconv::quote(trimmed)
+                                );
+                            }
+                            self.resume.ready_timeout = Duration::from_nanos(ns as u64);
+                            if let Some(m) = meta.as_deref_mut() {
+                                m.set_keys.insert("resume.ready_timeout".to_string());
+                            }
+                        }
+                    }
+                    Value::Number(n) => {
+                        let ns = n.as_i64().ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "resume.ready_timeout: expected duration string or integer nanoseconds"
+                            )
+                        })?;
+                        if ns < 0 {
+                            anyhow::bail!("resume.ready_timeout: must not be negative (got {ns})");
+                        }
+                        self.resume.ready_timeout = Duration::from_nanos(ns as u64);
+                        if let Some(m) = meta.as_deref_mut() {
+                            m.set_keys.insert("resume.ready_timeout".to_string());
+                        }
+                    }
+                    _ => anyhow::bail!(
+                        "resume.ready_timeout: expected duration string or integer nanoseconds (got {})",
+                        json_kind(v)
+                    ),
+                }
+            } else if let Some(m) = meta.as_deref_mut() {
+                m.unknown_keys.push(format!("resume.{k}"));
+            }
+        }
+        self.resume.validate()?;
         Ok(())
     }
 
@@ -1906,6 +2045,8 @@ mod stage_text_tests {
             super::TaskCheckConfig::by_name("rmuxai-check"),
         );
         next.spawn.effort = "xhigh".into();
+        next.resume.ready_command = vec!["/usr/local/bin/ready".into()];
+        next.resume.ready_timeout = std::time::Duration::from_secs(300);
         let (merged, restart_req) = startup.merge_live_reload(next.clone());
         assert_eq!(merged.host, "hub-start");
         assert_eq!(merged.termd_namespace, "agents");
@@ -1913,6 +2054,11 @@ mod stage_text_tests {
         assert_eq!(merged.session_prefix, "agent-");
         assert!(merged.tasks.checks.is_empty());
         assert_eq!(merged.spawn.effort, "xhigh");
+        assert_eq!(merged.resume.ready_command, vec!["/usr/local/bin/ready"]);
+        assert_eq!(
+            merged.resume.ready_timeout,
+            std::time::Duration::from_secs(300)
+        );
         for key in [
             "host",
             "termd_namespace",

@@ -481,3 +481,91 @@ fn config_check_verifies_presence_and_zero_warnings() {
     assert_eq!(v["exists"], true);
     assert_eq!(v["warnings"].as_array().unwrap().len(), 1);
 }
+
+#[test]
+fn config_resume_ready_settings_and_validation() {
+    let mut env = TestEnv::new();
+
+    // Defaults: empty array rendered as `(unset)`, timeout `2m0s`.
+    let (out, res) = env.run(&["config", "--json"]);
+    res.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let settings = v["settings"].as_array().unwrap();
+    let find = |k: &str| settings.iter().find(|s| s["key"] == k).unwrap();
+    assert_eq!(find("resume.ready_command")["value"], serde_json::json!([]));
+    assert_eq!(find("resume.ready_command")["source"], "default");
+    assert_eq!(find("resume.ready_timeout")["value"], "2m0s");
+    assert_eq!(find("resume.ready_timeout")["source"], "default");
+
+    let (human, res) = env.run(&["config"]);
+    res.unwrap();
+    let cmd_line = human
+        .lines()
+        .find(|l| l.starts_with("resume.ready_command"))
+        .unwrap();
+    assert!(
+        cmd_line.contains("(unset)") && !cmd_line.contains("(all)"),
+        "empty ready_command must display (unset), got: {cmd_line}"
+    );
+
+    // Configured values + unknown nested key warning.
+    write_config(
+        &env,
+        r#"{"resume":{"ready_command":["/usr/local/bin/ready","--arg","two words"],"ready_timeout":"5m","bogus_resume":1}}"#,
+    );
+    let (out, res) = env.run(&["config", "--json"]);
+    res.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let settings = v["settings"].as_array().unwrap();
+    let find = |k: &str| settings.iter().find(|s| s["key"] == k).unwrap();
+    assert_eq!(
+        find("resume.ready_command")["value"],
+        serde_json::json!(["/usr/local/bin/ready", "--arg", "two words"])
+    );
+    assert_eq!(find("resume.ready_command")["source"], "config");
+    assert_eq!(find("resume.ready_timeout")["value"], "5m0s");
+    assert_eq!(find("resume.ready_timeout")["source"], "config");
+    assert!(
+        v["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("resume.bogus_resume")),
+        "expected unknown nested resume key warning: {v}"
+    );
+
+    let (human, res) = env.run(&["config"]);
+    res.unwrap();
+    assert!(
+        human.contains(r#"/usr/local/bin/ready --arg "two words""#),
+        "expected formatted argv in human table:\n{human}"
+    );
+
+    // Validation failures: empty program, negative duration, non-string argv item.
+    for (bad_json, want) in [
+        (
+            r#"{"resume":{"ready_command":[""]}}"#,
+            "resume.ready_command[0]",
+        ),
+        (
+            r#"{"resume":{"ready_command":[42]}}"#,
+            "resume.ready_command[0]",
+        ),
+        (
+            r#"{"resume":{"ready_timeout":"-5s"}}"#,
+            "resume.ready_timeout",
+        ),
+        (
+            r#"{"resume":{"ready_timeout":"bogus"}}"#,
+            "resume.ready_timeout",
+        ),
+    ] {
+        write_config(&env, bad_json);
+        let (_out, res) = env.run(&["config"]);
+        let err = format!("{:#}", res.expect_err("invalid resume config must fail"));
+        assert!(
+            err.contains(want),
+            "bad json {bad_json}: expected {want:?}, got: {err}"
+        );
+    }
+}

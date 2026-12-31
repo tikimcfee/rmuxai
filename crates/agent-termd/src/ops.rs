@@ -278,6 +278,12 @@ pub trait Ops: Send + Sync {
     fn with_client(&self, _client: &str) -> Option<Arc<dyn Ops>> {
         None
     }
+
+    /// Ensures the `g3d-termd` daemon for this namespace is running before
+    /// parallel session creation (no-op for fakes/mocks).
+    fn ensure_daemon(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Returns `ops` tagged with `HELLO.client = client` when supported, else a
@@ -426,6 +432,10 @@ impl<T: Ops + ?Sized> Ops for &T {
     fn with_client(&self, client: &str) -> Option<Arc<dyn Ops>> {
         (**self).with_client(client)
     }
+
+    fn ensure_daemon(&self) -> Result<()> {
+        (**self).ensure_daemon()
+    }
 }
 
 impl<T: Ops + ?Sized> Ops for Box<T> {
@@ -568,6 +578,10 @@ impl<T: Ops + ?Sized> Ops for Box<T> {
     fn with_client(&self, client: &str) -> Option<Arc<dyn Ops>> {
         (**self).with_client(client)
     }
+
+    fn ensure_daemon(&self) -> Result<()> {
+        (**self).ensure_daemon()
+    }
 }
 
 impl<T: Ops + ?Sized> Ops for Arc<T> {
@@ -709,5 +723,9 @@ impl<T: Ops + ?Sized> Ops for Arc<T> {
 
     fn with_client(&self, client: &str) -> Option<Arc<dyn Ops>> {
         (**self).with_client(client)
+    }
+
+    fn ensure_daemon(&self) -> Result<()> {
+        (**self).ensure_daemon()
     }
 }

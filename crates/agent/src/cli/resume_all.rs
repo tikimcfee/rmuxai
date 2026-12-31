@@ -10,6 +10,9 @@ use agent_service::AGENT_STATUS_ENDED;
 use super::cleanup::Teams;
 use super::output::plural;
 use super::resume::{resume_agent, resume_session};
+use super::resume_ready::{
+    READY_PROTOCOL_VERSION, ReadyAgent, ReadyRequest, dry_run_ready_line, run_ready_command,
+};
 use super::root::Ctx;
 use super::status::status_words;
 
@@ -33,11 +36,15 @@ pub struct ResumeAllOpts<'a> {
     pub parallel: usize,
     pub spacing: Duration,
     pub resume_one: ResumeOne<'a>,
+    pub no_ready_check: bool,
 }
 
 /// One ended agent resume --all looked at (Go: resumeEntry).
 struct ResumeEntry {
     name: String,
+    backend: String,
+    cwd: String,
+    namespace: String,
     depth: usize,
     /// Why it is left as it is; "" to resume it.
     skip: String,
@@ -54,6 +61,7 @@ pub fn run_resume_all(
     caller: &str,
     skip_permissions: bool,
     trust_workspace: bool,
+    no_ready_check: bool,
 ) -> anyhow::Result<()> {
     run_resume_all_with(
         ctx,
@@ -66,6 +74,7 @@ pub fn run_resume_all(
             parallel: RESUME_ALL_PARALLEL,
             spacing: RESUME_ALL_SPACING,
             resume_one: &resume_agent,
+            no_ready_check,
         },
     )
 }
@@ -113,6 +122,9 @@ pub fn run_resume_all_with(
         }
         let mut e = ResumeEntry {
             name: a.name.clone(),
+            backend: a.backend.clone(),
+            cwd: a.cwd.clone(),
+            namespace: svc.agent_namespace_for(a).to_string(),
             depth: t.depth(&a.name),
             skip: String::new(),
         };
@@ -162,6 +174,47 @@ pub fn run_resume_all_with(
         picked.push((e, tx));
     }
     let n_picked = picked.len();
+
+    if n_picked > 0 {
+        let ready_cmd = &ctx.cfg().resume.ready_command;
+        let ready_timeout = ctx.cfg().resume.ready_timeout;
+        if !opts.no_ready_check && !ready_cmd.is_empty() {
+            if dry_run {
+                ctx.write_out(&format!(
+                    "{}\n",
+                    dry_run_ready_line(ready_cmd, ready_timeout)
+                ))?;
+            } else {
+                let req = ReadyRequest {
+                    version: READY_PROTOCOL_VERSION,
+                    host: ctx.cfg().host.clone(),
+                    timeout_ms: (!ready_timeout.is_zero())
+                        .then_some(ready_timeout.as_millis().min(u64::MAX as u128) as u64),
+                    agents: picked
+                        .iter()
+                        .map(|(e, _)| ReadyAgent {
+                            name: e.name.clone(),
+                            backend: e.backend.clone(),
+                            cwd: e.cwd.clone(),
+                            namespace: e.namespace.clone(),
+                        })
+                        .collect(),
+                };
+                run_ready_command(ctx, ready_cmd, ready_timeout, &req)?;
+            }
+        }
+        if !dry_run {
+            // Pre-warm each unique g3d-termd namespace once sequentially before
+            // the parallel resume waves fan out, avoiding concurrent daemon
+            // auto-start collisions on a cold boot.
+            let mut warmed = std::collections::HashSet::new();
+            for (e, _) in &picked {
+                if warmed.insert(e.namespace.as_str()) {
+                    svc.ops_for_ns(&e.namespace)?.ensure_daemon()?;
+                }
+            }
+        }
+    }
 
     let mut failed = 0;
     std::thread::scope(|scope| -> anyhow::Result<()> {
