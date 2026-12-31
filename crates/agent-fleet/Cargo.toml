@@ -7,7 +7,6 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-agent-backend.workspace = true
 agent-base.workspace = true
 agent-bus.workspace = true
 agent-discovery.workspace = true
@@ -30,4 +29,5 @@ sha2.workspace = true
 toml.workspace = true
 
 [dev-dependencies]
+agent-backend.workspace = true
 tempfile.workspace = true
