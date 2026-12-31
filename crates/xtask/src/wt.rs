@@ -93,7 +93,7 @@ fn quoted(path: &Path) -> String {
 }
 
 /// Copies a directory tree with its times, sharing blocks where the filesystem can.
-fn clone_tree(src: &Path, dst: &Path) -> Result<(), String> {
+pub(crate) fn clone_tree(src: &Path, dst: &Path) -> Result<(), String> {
     let src = fs::canonicalize(src).map_err(|e| format!("{}: {e}", src.display()))?;
     let cp =
         |flags: &[&str]| run_program(Command::new("cp").args(flags).arg("--").args([&src, dst]));
@@ -110,7 +110,7 @@ fn clone_tree(src: &Path, dst: &Path) -> Result<(), String> {
 /// Removes `incremental/` directories inside a freshly cloned target dir (at depth 1
 /// `<target>/<profile>/incremental` and depth 2 `<target>/<triple>/<profile>/incremental`)
 /// so a worktree does not inherit multi-GB stale incremental sessions from the seed.
-fn strip_incremental_dirs(target: &Path) -> Result<(), String> {
+pub(crate) fn strip_incremental_dirs(target: &Path) -> Result<(), String> {
     let Ok(entries) = fs::read_dir(target) else {
         return Ok(());
     };

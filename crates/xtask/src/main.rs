@@ -4,6 +4,7 @@
 //! tested: release builds that name no machine path ([`release`]), the install ([`install`]),
 //! macOS signing ([`signing`]) and seeded worktrees ([`wt`]).
 
+mod bench_rebuild;
 mod check;
 mod install;
 mod release;
@@ -48,6 +49,8 @@ enum Cmd {
     SweepTestSchemas(sweep_schemas::SweepSchemasArgs),
     /// Run the full repo check suite (fmt, clippy, build agent-busd, nextest + doctests, vendor tests).
     Check(check::CheckArgs),
+    /// Run isolated rebuild cache-contract and regression benchmarks (`cold`, `noop`, `wt_cow`, edits/reverts).
+    BenchRebuild(bench_rebuild::BenchRebuildArgs),
 }
 
 fn main() -> ExitCode {
@@ -61,6 +64,7 @@ fn main() -> ExitCode {
         Cmd::Wt(cmd) => wt::run(cmd),
         Cmd::SweepTestSchemas(args) => sweep_schemas::run(&args),
         Cmd::Check(args) => check::run(&args),
+        Cmd::BenchRebuild(args) => bench_rebuild::run(&args),
     };
     match done {
         Ok(()) => ExitCode::SUCCESS,
