@@ -638,12 +638,36 @@ fn pid_alive(pid: i32) -> bool {
     if pid <= 0 {
         return false;
     }
+    // Treat already-exited zombies awaiting asynchronous init reaping as dead
+    // (on Linux `/proc/<pid>/stat` has state `'Z'` right after the closing `)`).
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        && let Some(after_comm) = stat.rsplit_once(')').map(|(_, rest)| rest.trim_start())
+        && after_comm.starts_with('Z')
+    {
+        return false;
+    }
     // SAFETY: signal 0 only checks whether `pid` exists.
     let rc = unsafe { libc::kill(pid, 0) };
     if rc == 0 {
         return true;
     }
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Waits up to `bound` for a SIGKILLed child PID to be reaped by init/subreaper
+/// so the assertion is race-free under load while still catching a surviving
+/// `sleep 30` child immediately.
+#[cfg(unix)]
+fn assert_pid_dead(pid: i32, bound: Duration, label: &str) {
+    let deadline = std::time::Instant::now() + bound;
+    while pid_alive(pid) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{label} pid {pid} still alive after {bound:?}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[cfg(unix)]
@@ -814,7 +838,7 @@ fn test_resume_all_ready_command_refusal_failure_timeout_and_bypass() {
     if let Ok(text) = std::fs::read_to_string(&hang_pid_file)
         && let Ok(pid) = text.trim().parse::<i32>()
     {
-        assert!(!pid_alive(pid), "timeout left child pid {pid} alive");
+        assert_pid_dead(pid, Duration::from_secs(2), "timeout child");
     }
     assert_eq!(resumed_count.load(std::sync::atomic::Ordering::SeqCst), 0);
 
@@ -836,10 +860,7 @@ fn test_resume_all_ready_command_refusal_failure_timeout_and_bypass() {
     if let Ok(text) = std::fs::read_to_string(&trap_pid_file)
         && let Ok(pid) = text.trim().parse::<i32>()
     {
-        assert!(
-            !pid_alive(pid),
-            "TERM-trapping group member pid {pid} survived SIGKILL"
-        );
+        assert_pid_dead(pid, Duration::from_secs(2), "TERM-trapping group member");
     }
     assert_eq!(resumed_count.load(std::sync::atomic::Ordering::SeqCst), 0);
 
@@ -999,10 +1020,7 @@ fn test_resume_all_ready_command_interrupt_kills_group_and_ignores_large_stdin()
         elapsed < Duration::from_secs(3),
         "interrupt took too long: {elapsed:?}"
     );
-    assert!(
-        !pid_alive(child_pid),
-        "interrupt left child pid {child_pid} orphaned"
-    );
+    assert_pid_dead(child_pid, Duration::from_secs(2), "interrupted child");
     assert_eq!(resumed.load(Ordering::SeqCst), 0);
 }
 

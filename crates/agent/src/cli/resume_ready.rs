@@ -208,6 +208,11 @@ pub fn run_ready_command(
         cmd.process_group(0);
     }
 
+    // Allocate event pipes BEFORE spawning the child so FD exhaustion cannot
+    // leak a started child process.
+    let (exit_rd, exit_wr) = signals::nonblocking_pipe()?;
+    let (progress_rd, progress_wr) = signals::nonblocking_pipe()?;
+
     // Install Ctrl-C / SIGTERM / SIGHUP handlers before spawning so an
     // interrupt tears down the isolated child process group instead of
     // orphaning it.
@@ -256,6 +261,7 @@ pub fn run_ready_command(
         let _ = std::thread::Builder::new()
             .name("resume-ready-stdout".into())
             .spawn(move || {
+                use std::os::fd::AsRawFd as _;
                 let mut reader = BufReader::new(out);
                 let mut buf = Vec::new();
                 loop {
@@ -279,6 +285,15 @@ pub fn run_ready_command(
                                             None => "resume ready: ready\n".to_owned(),
                                         };
                                         let _ = ptx.send(msg);
+                                        let byte: u8 = 1;
+                                        // SAFETY: waking owned non-blocking progress pipe.
+                                        let _ = unsafe {
+                                            libc::write(
+                                                progress_wr.as_raw_fd(),
+                                                (&byte as *const u8).cast(),
+                                                1,
+                                            )
+                                        };
                                     }
                                     if let Ok(mut st) = state.lock() {
                                         st.last_structured = Some((ready, detail));
@@ -287,6 +302,15 @@ pub fn run_ready_command(
                                 ReadyLine::Plain(text) => {
                                     if !quiet {
                                         let _ = ptx.send(format!("resume ready: {text}\n"));
+                                        let byte: u8 = 1;
+                                        // SAFETY: waking owned non-blocking progress pipe.
+                                        let _ = unsafe {
+                                            libc::write(
+                                                progress_wr.as_raw_fd(),
+                                                (&byte as *const u8).cast(),
+                                                1,
+                                            )
+                                        };
                                     }
                                     if let Ok(mut st) = state.lock() {
                                         st.last_plain = Some(text);
@@ -297,9 +321,11 @@ pub fn run_ready_command(
                         Err(_) => break,
                     }
                 }
+                drop(progress_wr);
                 let _ = stdout_eof_tx.send(());
             });
     } else {
+        drop(progress_wr);
         drop(progress_tx);
         let _ = stdout_eof_tx.send(());
     }
@@ -333,9 +359,9 @@ pub fn run_ready_command(
         let _ = stderr_eof_tx.send(());
     }
 
-    // Event-driven exit pipe so `poll(2)` can simultaneously watch leader exit,
-    // `Interrupts` self-pipe, and the exact deadline without any polling loop.
-    let (exit_rd, exit_wr) = signals::nonblocking_pipe()?;
+    // Event-driven exit pipe so `poll(2)` simultaneously watches leader exit,
+    // streamed progress wakeups, `Interrupts` self-pipe, and the exact deadline
+    // with zero polling tick.
     let (exit_tx, exit_rx) = mpsc::sync_channel::<std::io::Result<ExitStatus>>(1);
     let waiter_handle = std::thread::Builder::new()
         .name("resume-ready-wait".into())
@@ -347,7 +373,16 @@ pub fn run_ready_command(
             // SAFETY: writing one byte to the owned non-blocking pipe write end.
             let _ = unsafe { libc::write(exit_wr.as_raw_fd(), (&byte as *const u8).cast(), 1) };
             drop(exit_wr);
-        })?;
+        });
+    let waiter_handle = match waiter_handle {
+        Ok(h) => h,
+        Err(e) => {
+            terminate_process_group(pid, true);
+            return Err(anyhow::anyhow!(
+                "spawning waiter thread for resume ready command {prog}: {e}"
+            ));
+        }
+    };
 
     let flush_progress = |rx: &mpsc::Receiver<String>| {
         while let Ok(msg) = rx.try_recv() {
@@ -357,6 +392,7 @@ pub fn run_ready_command(
 
     let outcome = wait_for_leader_or_signal(
         &exit_rd,
+        &progress_rd,
         interrupts.as_ref(),
         timeout,
         &progress_rx,
@@ -445,6 +481,7 @@ pub fn run_ready_command(
 #[cfg(unix)]
 fn wait_for_leader_or_signal(
     exit_rd: &std::os::fd::OwnedFd,
+    progress_rd: &std::os::fd::OwnedFd,
     interrupts: Option<&signals::Interrupts>,
     timeout: Duration,
     progress_rx: &mpsc::Receiver<String>,
@@ -454,6 +491,7 @@ fn wait_for_leader_or_signal(
 
     let deadline = (!timeout.is_zero()).then(|| Instant::now() + timeout);
     let wake_fd = interrupts.and_then(signals::Interrupts::wake_fd);
+    let mut progress_open = true;
 
     loop {
         flush_progress(progress_rx);
@@ -466,13 +504,9 @@ fn wait_for_leader_or_signal(
                 if rem.is_zero() {
                     return WaitOutcome::TimedOut;
                 }
-                // Cap single poll slice to 50ms only to flush streamed progress
-                // lines promptly to stderr while keeping deadline exact.
-                rem.min(Duration::from_millis(50))
-                    .as_millis()
-                    .clamp(1, i32::MAX as u128) as libc::c_int
+                rem.as_millis().clamp(1, i32::MAX as u128) as libc::c_int
             }
-            None => 50,
+            None => -1,
         };
 
         let mut fds = [
@@ -482,14 +516,22 @@ fn wait_for_leader_or_signal(
                 revents: 0,
             },
             libc::pollfd {
+                fd: if progress_open {
+                    progress_rd.as_raw_fd()
+                } else {
+                    -1
+                },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
                 fd: wake_fd.unwrap_or(-1),
                 events: libc::POLLIN,
                 revents: 0,
             },
         ];
-        let nfds = if wake_fd.is_some() { 2 } else { 1 };
-        // SAFETY: `fds` points to `nfds` valid `pollfd` entries.
-        let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, poll_ms) };
+        // SAFETY: `fds` points to 3 valid `pollfd` entries (`fd == -1` is ignored by poll(2)).
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), 3, poll_ms) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
@@ -498,14 +540,26 @@ fn wait_for_leader_or_signal(
                 }
                 continue;
             }
-            // Unexpected poll error: fall through and re-check deadline/exit.
             continue;
         }
         if fds[0].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
             return WaitOutcome::Exited;
         }
-        if nfds == 2
-            && (fds[1].revents & libc::POLLIN != 0)
+        if fds[1].revents & libc::POLLIN != 0 {
+            let mut drain = [0u8; 64];
+            // SAFETY: draining owned non-blocking progress pipe read end.
+            let _ = unsafe {
+                libc::read(
+                    progress_rd.as_raw_fd(),
+                    drain.as_mut_ptr().cast(),
+                    drain.len(),
+                )
+            };
+        }
+        if fds[1].revents & libc::POLLHUP != 0 {
+            progress_open = false;
+        }
+        if (fds[2].revents & libc::POLLIN != 0)
             && interrupts.is_some_and(signals::Interrupts::fired)
         {
             return WaitOutcome::Interrupted;
