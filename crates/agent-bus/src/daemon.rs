@@ -446,16 +446,30 @@ pub fn installed_busd() -> Option<PathBuf> {
         .clone()
 }
 
+fn cargo_profile_dir(exe: &Path) -> Option<&Path> {
+    let parent = exe.parent()?;
+    if parent.file_name() == Some(OsStr::new("deps")) {
+        return parent.parent();
+    }
+    // Cargo 1.100+ build-dir layout v2: <profile>/build/<pkg>/<hash>/out/<test-exe>
+    if parent.file_name() == Some(OsStr::new("out")) {
+        let unit_hash = parent.parent()?;
+        let pkg = unit_hash.parent()?;
+        let build = pkg.parent()?;
+        if build.file_name() == Some(OsStr::new("build")) {
+            return build.parent();
+        }
+    }
+    None
+}
+
 fn workspace_busd(exe: Option<&Path>) -> Option<PathBuf> {
     let exe = exe?;
     for path in [Some(exe.to_path_buf()), std::fs::canonicalize(exe).ok()]
         .into_iter()
         .flatten()
     {
-        if let Some(deps) = path.parent()
-            && deps.file_name() == Some(OsStr::new("deps"))
-            && let Some(profile_dir) = deps.parent()
-        {
+        if let Some(profile_dir) = cargo_profile_dir(&path) {
             let candidate = profile_dir.join(BUSD_BINARY_NAME);
             if is_executable(&candidate) {
                 return Some(candidate);

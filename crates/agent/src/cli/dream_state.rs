@@ -776,10 +776,7 @@ fn default_installed_paths(ctx: &Ctx, notes: &mut Vec<String>) -> Vec<(PathBuf, 
 }
 
 fn is_cargo_test_exe(p: &Path) -> bool {
-    p.parent()
-        .and_then(|d| d.file_name())
-        .and_then(|n| n.to_str())
-        == Some("deps")
+    agent_termd::is_cargo_test_exe(p)
 }
 
 fn survey_installed(

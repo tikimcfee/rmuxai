@@ -59,9 +59,20 @@ pub fn is_test_binary() -> bool {
         || *IS_TEST.get_or_init(|| std::env::current_exe().is_ok_and(|exe| is_cargo_test_exe(&exe)))
 }
 
+fn is_hex16(s: &str) -> bool {
+    s.len() == 16
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// Reports whether `exe` is laid out as a cargo test executable:
-/// `<profile dir>/deps/<name>-<16 lowercase hex>` with `<profile
-/// dir>/.fingerprint` beside `deps`. See [`is_test_binary`].
+/// - Build-dir layout v1: `<profile dir>/deps/<name>-<16 lowercase hex>` with
+///   `<profile dir>/.fingerprint` beside `deps`.
+/// - Build-dir layout v2 (Cargo 1.100+):
+///   `<profile dir>/build/<pkg>/<16 lowercase hex>/out/<name>-<16 lowercase hex>`
+///   with `fingerprint` beside `out`.
+///
+/// See [`is_test_binary`].
 pub fn is_cargo_test_exe(exe: &Path) -> bool {
     let Some(name) = exe.file_name().and_then(OsStr::to_str) else {
         return false;
@@ -72,22 +83,31 @@ pub fn is_cargo_test_exe(exe: &Path) -> bool {
     let Some((stem, hash)) = name.rsplit_once('-') else {
         return false;
     };
-    if stem.is_empty()
-        || hash.len() != 16
-        || !hash
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if stem.is_empty() || !is_hex16(hash) {
         return false;
     }
-    let Some(deps) = exe.parent() else {
+    let Some(parent) = exe.parent() else {
         return false;
     };
-    if deps.file_name() != Some(OsStr::new("deps")) {
-        return false;
+    if parent.file_name() == Some(OsStr::new("deps")) {
+        return parent
+            .parent()
+            .is_some_and(|profile| profile.join(".fingerprint").is_dir());
     }
-    deps.parent()
-        .is_some_and(|profile| profile.join(".fingerprint").is_dir())
+    if parent.file_name() == Some(OsStr::new("out"))
+        && let Some(unit_hash_dir) = parent.parent()
+        && unit_hash_dir
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(is_hex16)
+        && unit_hash_dir.join("fingerprint").is_dir()
+        && let Some(pkg_dir) = unit_hash_dir.parent()
+        && let Some(build_dir) = pkg_dir.parent()
+        && build_dir.file_name() == Some(OsStr::new("build"))
+    {
+        return true;
+    }
+    false
 }
 
 /// Refuses to touch the user's real termd sockets from a test binary unless

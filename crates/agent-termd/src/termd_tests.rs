@@ -1491,6 +1491,28 @@ fn test_is_cargo_test_exe() {
             "{test_exe}"
         );
     }
+    // Cargo 1.100+ build-dir layout v2: <profile>/build/<pkg>/<16hex>/out/<name>-<16hex>
+    let v2_unit = profile
+        .join("build")
+        .join("agent-termd")
+        .join("0123456789abcdef");
+    std::fs::create_dir_all(v2_unit.join("fingerprint")).unwrap();
+    std::fs::create_dir_all(v2_unit.join("out")).unwrap();
+    for test_exe in [
+        "agent_termd-0123456789abcdef",
+        "integration-fedcba9876543210 (deleted)",
+    ] {
+        assert!(
+            is_cargo_test_exe(&v2_unit.join("out").join(test_exe)),
+            "v2 {test_exe}"
+        );
+    }
+    let v2_no_fp = profile
+        .join("build")
+        .join("agent-termd")
+        .join("abcdef0123456789")
+        .join("out");
+    std::fs::create_dir_all(&v2_no_fp).unwrap();
     let vendor_deps = base.path().join("vendor").join("deps");
     std::fs::create_dir_all(&vendor_deps).unwrap();
     for real in [
@@ -1498,6 +1520,8 @@ fn test_is_cargo_test_exe() {
         profile.join("deps").join("agent"),
         profile.join("deps").join("agent-0123456789ABCDEF"),
         profile.join("deps").join("agent-0123abcd"),
+        v2_unit.join("out").join("agent"),
+        v2_no_fp.join("agent_termd-abcdef0123456789"),
         vendor_deps.join("tool-0123456789abcdef"),
         base.path()
             .join("home")
