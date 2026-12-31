@@ -21,9 +21,8 @@ tokio.workspace = true
 tokio-util = "0.7"
 tracing.workspace = true
 tracing-subscriber.workspace = true
-# "unstable" is needed for SessionInfo::locators() (reading the bound port on
-# --listen host:0); zenoh is exact-pinned at =1.10.2 in workspace Cargo.toml.
-zenoh = { workspace = true, features = ["unstable"] }
+# "unstable" (for SessionInfo::locators() on --listen host:0) is unified in workspace Cargo.toml.
+zenoh.workspace = true
 zenoh-link-tls.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

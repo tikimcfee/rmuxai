@@ -37,13 +37,14 @@ read-back:
 check:
 	$(CARGO) run --quiet --locked -p xtask -- check
 
-# Build agent-busd first so the tests that need a real bus (`agent_bus::installed_busd()`)
-# find the workspace build in `$(CARGO_TARGET_DIR)/debug/agent-busd` (`AGENT_BUSD` overrides).
+# Build agent-busd (with workspace test feature unification) so tests that need a real bus
+# (`agent_bus::installed_busd()`) find `$(CARGO_TARGET_DIR)/debug/agent-busd` (`AGENT_BUSD`
+# overrides) without triggering a feature-flip rebuild before `cargo nextest run --workspace`.
 # Uses cargo-nextest (honoring `.config/nextest.toml`'s slow-timeout) plus doctests when
 # installed, falling back to plain `cargo test --workspace` otherwise, then runs the
 # deterministic unit tests inside excluded vendored crates (`test-vendor`).
 test:
-	$(CARGO) build -p agent-busd
+	$(CARGO) build --workspace --bin agent-busd --tests
 	@if command -v cargo-nextest >/dev/null 2>&1; then \
 	  $(CARGO) nextest run --workspace && $(CARGO) test --workspace --doc; \
 	else \

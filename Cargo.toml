@@ -57,7 +57,7 @@ flate2 = "1.1"
 lz4_flex = "0.10"
 base64 = "0.23"
 data-encoding = "2"
-uuid = { version = "1", features = ["v4"] }
+uuid = { version = "1", features = ["v4", "serde"] }
 libc = "0.2"
 rustix = { version = "1", features = ["fs", "process", "net", "termios", "stdio"] }
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros", "signal"] }
@@ -67,7 +67,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # this version, and a [patch] for any other version would be silently unused. Only the links we
 # use: TLS between hosts, a unix socket for local clients. Not QUIC: it carries the same
 # public-CA trust that vendor/README.md patches out of TLS.
-zenoh = { version = "=1.10.2", default-features = false, features = ["transport_tls", "transport_unixsock-stream"] }
+# "unstable" is enabled workspace-wide (already required by agent-busd and agent-bus
+# tests for SessionInfo::locators()) so -p agent and -p agent-busd share one zenoh build.
+zenoh = { version = "=1.10.2", default-features = false, features = ["transport_tls", "transport_unixsock-stream", "unstable"] }
 zenoh-link-tls = "=1.10.2"
 # Fleet Data Plane (crates/agent-bus::dp, agent-busd): raw QUIC over pinned fleet mTLS.
 # `default-features = false` omits `platform-verifier` (zero OS/public CAs at compile time)

@@ -8,7 +8,7 @@
 //!    are swept even on early failure)
 //! 3. `cargo fmt --all --check`
 //! 4. `cargo clippy --workspace --all-targets -- -D warnings`
-//! 5. `cargo build -p agent-busd`
+//! 5. `cargo build --workspace --bin agent-busd --tests`
 //! 6. `cargo nextest run --workspace --no-fail-fast` + `cargo test --workspace --doc`
 //!    (loudly warning when falling back to `cargo test --workspace` if `cargo-nextest`
 //!    is absent)
@@ -254,11 +254,12 @@ where
         ],
     )?;
 
-    // 3. build agent-busd so integration tests find the workspace daemon binary
+    // 3. build agent-busd with workspace test feature unification so integration tests
+    //    find the workspace daemon binary without rebuilding agent-bus/tokio before nextest
     run_cargo(
         "3/5 build-busd",
         cfg.target_dir,
-        &["build", "-p", "agent-busd"],
+        &["build", "--workspace", "--bin", "agent-busd", "--tests"],
     )?;
 
     // 4. workspace tests (nextest + doctests when installed, else loud fallback to cargo test)
