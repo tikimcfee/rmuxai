@@ -508,3 +508,5 @@ impl From<&BusEvent> for KindedEvent {
         ev.clone().into()
     }
 }
+
+crate::serde_helpers::impl_json_codec!(KindedEvent);

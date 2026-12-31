@@ -338,7 +338,7 @@ pub(super) fn encode_response_line(resp: &ControlResponse) -> Vec<u8> {
 }
 
 pub(super) fn encode_event_line(ev: &ControlEvent) -> Option<Vec<u8>> {
-    let mut v = serde_json::to_vec(ev).ok()?;
+    let mut v = ev.to_json_vec().ok()?;
     v.push(b'\n');
     Some(v)
 }

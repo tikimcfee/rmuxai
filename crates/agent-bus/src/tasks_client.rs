@@ -80,11 +80,14 @@ impl RpcClient {
     /// preserves [`crate::NoRespondersError`] and names `bus/settings.json` and
     /// `agent bus restart --remote-ops ...`.
     pub fn tasks(&self, ctx: &Context, host: &str, req: &TaskRequest) -> anyhow::Result<TaskReply> {
+        let payload = req
+            .to_json_vec()
+            .map_err(|e| anyhow::anyhow!("encoding {OP_TASKS} request: {e}"))?;
         let mut raw: serde_json::Value = self
-            .call(ctx, host, OP_TASKS, req)
+            .call_bytes_allow_null(ctx, host, OP_TASKS, payload)
             .map_err(|e| wrap_tasks_no_responders(e, host))?;
         clean_json(&mut raw);
-        serde_json::from_value(raw).map_err(|e| {
+        TaskReply::from_json_value(raw).map_err(|e| {
             anyhow::anyhow!("malformed {OP_TASKS} reply from host {}: {e}", quote(host))
         })
     }

@@ -39,31 +39,20 @@ impl Ctx {
     /// Prints v as indented JSON on stdout, for --json. &, < and > print as
     /// themselves, so commands read as typed.
     pub fn print_json<T: Serialize + ?Sized>(&self, v: &T) -> anyhow::Result<()> {
-        let mut buf = Vec::new();
-        let mut ser = serde_json::Serializer::with_formatter(&mut buf, GoJson::new());
-        v.serialize(&mut ser)?;
+        let compact = serde_json::to_string(v)?;
+        self.print_json_raw(&compact)
+    }
+
+    /// Prints an already-serialized JSON document with Go-style 2-space
+    /// indentation, unescaped `&`/`<`/`>`, and escaped U+2028/U+2029.
+    /// Non-generic so formatting, escaping, and I/O compile once instead of
+    /// monomorphizing across every `--json` call site.
+    pub fn print_json_raw(&self, compact: &str) -> anyhow::Result<()> {
+        let mut buf = Vec::with_capacity(compact.len() + compact.len() / 4 + 1);
+        write_indented_raw(&mut buf, compact, 0)?;
         buf.push(b'\n');
         self.out().write_all(&buf)?;
         Ok(())
-    }
-}
-
-/// encoding/json's Encoder with SetIndent("", "  ") and SetEscapeHTML(false):
-/// serde_json's pretty printer, but escaping U+2028 and U+2029 as Go always does,
-/// and indenting a raw value (Go: json.RawMessage) as Go's encoder does, at the
-/// depth it sits at, where serde_json writes it as it came.
-struct GoJson<'a> {
-    pretty: serde_json::ser::PrettyFormatter<'a>,
-    /// How many arrays and objects are open where the next value goes.
-    depth: usize,
-}
-
-impl GoJson<'_> {
-    fn new() -> Self {
-        GoJson {
-            pretty: serde_json::ser::PrettyFormatter::new(),
-            depth: 0,
-        }
     }
 }
 
@@ -71,34 +60,30 @@ impl GoJson<'_> {
 const JSON_INDENT: &[u8] = b"  ";
 
 /// Writes s, escaping U+2028 and U+2029 as Go's encoder always does.
-fn write_go_escaped<W: ?Sized + Write>(w: &mut W, s: &str) -> std::io::Result<()> {
+fn write_go_escaped(w: &mut Vec<u8>, s: &str) -> std::io::Result<()> {
     let mut rest = s;
     while let Some(i) = rest.find(['\u{2028}', '\u{2029}']) {
-        w.write_all(&rest.as_bytes()[..i])?;
+        w.extend_from_slice(&rest.as_bytes()[..i]);
         let c = rest[i..].chars().next().unwrap_or('\u{2028}');
         write!(w, "\\u{:04x}", c as u32)?;
         rest = &rest[i + c.len_utf8()..];
     }
-    w.write_all(rest.as_bytes())
+    w.extend_from_slice(rest.as_bytes());
+    Ok(())
 }
 
 /// Writes raw, a valid JSON value, as Go's encoder with SetIndent("", "  ")
-/// writes a json.RawMessage `depth` levels deep: the whitespace between its
-/// tokens dropped, each member and element on a line of its own, an empty
-/// object or array as `{}` or `[]`, and the text of its strings and numbers as
-/// it came (escapes and all), but for U+2028 and U+2029, which are escaped.
-fn write_indented_raw<W: ?Sized + Write>(
-    w: &mut W,
-    raw: &str,
-    depth: usize,
-) -> std::io::Result<()> {
+/// and SetEscapeHTML(false) writes it at `depth` levels deep: whitespace
+/// between tokens normalized, each member and element on a line of its own,
+/// empty objects/arrays as `{}` or `[]`, and strings/numbers preserved verbatim
+/// except for U+2028 and U+2029, which are escaped.
+fn write_indented_raw(w: &mut Vec<u8>, raw: &str, depth: usize) -> std::io::Result<()> {
     let b = raw.as_bytes();
-    let newline = |w: &mut W, depth: usize| -> std::io::Result<()> {
-        w.write_all(b"\n")?;
+    let newline = |w: &mut Vec<u8>, depth: usize| {
+        w.push(b'\n');
         for _ in 0..depth {
-            w.write_all(JSON_INDENT)?;
+            w.extend_from_slice(JSON_INDENT);
         }
-        Ok(())
     };
     let mut depth = depth;
     // An opening bracket's line break waits for what follows it: none if it
@@ -112,12 +97,12 @@ fn write_indented_raw<W: ?Sized + Write>(
             continue;
         }
         if opened && c != b'}' && c != b']' {
-            newline(w, depth)?;
+            newline(w, depth);
         }
         let was_open = std::mem::replace(&mut opened, false);
         match c {
             b'{' | b'[' => {
-                w.write_all(&[c])?;
+                w.push(c);
                 depth += 1;
                 opened = true;
                 i += 1;
@@ -125,18 +110,18 @@ fn write_indented_raw<W: ?Sized + Write>(
             b'}' | b']' => {
                 depth = depth.saturating_sub(1);
                 if !was_open {
-                    newline(w, depth)?;
+                    newline(w, depth);
                 }
-                w.write_all(&[c])?;
+                w.push(c);
                 i += 1;
             }
             b',' => {
-                w.write_all(b",")?;
-                newline(w, depth)?;
+                w.push(b',');
+                newline(w, depth);
                 i += 1;
             }
             b':' => {
-                w.write_all(b": ")?;
+                w.extend_from_slice(b": ");
                 i += 1;
             }
             b'"' => {
@@ -160,68 +145,12 @@ fn write_indented_raw<W: ?Sized + Write>(
                 {
                     j += 1;
                 }
-                w.write_all(&b[i..j])?;
+                w.extend_from_slice(&b[i..j]);
                 i = j;
             }
         }
     }
     Ok(())
-}
-
-impl serde_json::ser::Formatter for GoJson<'_> {
-    fn write_string_fragment<W: ?Sized + Write>(
-        &mut self,
-        w: &mut W,
-        fragment: &str,
-    ) -> std::io::Result<()> {
-        write_go_escaped(w, fragment)
-    }
-    fn write_raw_fragment<W: ?Sized + Write>(
-        &mut self,
-        w: &mut W,
-        fragment: &str,
-    ) -> std::io::Result<()> {
-        write_indented_raw(w, fragment, self.depth)
-    }
-    fn begin_array<W: ?Sized + Write>(&mut self, w: &mut W) -> std::io::Result<()> {
-        self.depth += 1;
-        self.pretty.begin_array(w)
-    }
-    fn end_array<W: ?Sized + Write>(&mut self, w: &mut W) -> std::io::Result<()> {
-        self.depth = self.depth.saturating_sub(1);
-        self.pretty.end_array(w)
-    }
-    fn begin_array_value<W: ?Sized + Write>(
-        &mut self,
-        w: &mut W,
-        first: bool,
-    ) -> std::io::Result<()> {
-        self.pretty.begin_array_value(w, first)
-    }
-    fn end_array_value<W: ?Sized + Write>(&mut self, w: &mut W) -> std::io::Result<()> {
-        self.pretty.end_array_value(w)
-    }
-    fn begin_object<W: ?Sized + Write>(&mut self, w: &mut W) -> std::io::Result<()> {
-        self.depth += 1;
-        self.pretty.begin_object(w)
-    }
-    fn end_object<W: ?Sized + Write>(&mut self, w: &mut W) -> std::io::Result<()> {
-        self.depth = self.depth.saturating_sub(1);
-        self.pretty.end_object(w)
-    }
-    fn begin_object_key<W: ?Sized + Write>(
-        &mut self,
-        w: &mut W,
-        first: bool,
-    ) -> std::io::Result<()> {
-        self.pretty.begin_object_key(w, first)
-    }
-    fn begin_object_value<W: ?Sized + Write>(&mut self, w: &mut W) -> std::io::Result<()> {
-        self.pretty.begin_object_value(w)
-    }
-    fn end_object_value<W: ?Sized + Write>(&mut self, w: &mut W) -> std::io::Result<()> {
-        self.pretty.end_object_value(w)
-    }
 }
 
 // Writes to a closed pipe, as Go's runtime takes them.
@@ -572,6 +501,24 @@ mod tests {
             out.contents(),
             "{\n  \"cmd\": \"a && b < c\",\n  \"n\": [\n    1,\n    2\n  ],\n  \"e\": {},\n  \"x\": \"\\u2028\"\n}\n"
         );
+
+        // Edge cases: scalars, empty collections, escaped quotes/backslashes, colons/commas
+        // inside keys/values, and U+2028/U+2029 in keys and values.
+        for (val, want) in [
+            (serde_json::json!(null), "null\n"),
+            (serde_json::json!(true), "true\n"),
+            (serde_json::json!([]), "[]\n"),
+            (serde_json::json!({}), "{}\n"),
+            (serde_json::json!([[]]), "[\n  []\n]\n"),
+            (
+                serde_json::json!({"a:b,\u{2029}c": "q\"\\z\u{2028}"}),
+                "{\n  \"a:b,\\u2029c\": \"q\\\"\\\\z\\u2028\"\n}\n",
+            ),
+        ] {
+            let (ctx, out, _) = Ctx::for_test();
+            ctx.print_json(&val).unwrap();
+            assert_eq!(out.contents(), want, "val = {val}");
+        }
     }
 
     // A json.RawMessage is indented where it sits, its text otherwise as it

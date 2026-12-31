@@ -118,12 +118,23 @@ debug = "line-tables-only"
 [profile.release.package.libsqlite3-sys]
 debug = 0
 
+# `crates/agent` is mostly cold CLI flag parsing & output formatting (4M+ IR lines);
+# `opt-level = 1` trims local `--release` build time while keeping all library crates
+# (`agent-index`, `agent-bus`, `agent-store`, `agent-transcript`) at `opt-level = 2`.
+[profile.release.package.agent]
+opt-level = 1
+
 [profile.dist]
 inherits = "release"
 incremental = false
 lto = "thin"
 debug = false
 strip = true
+
+# Restore full opt-level = 2 for shipped/installed `dist` binaries (since `dist`
+# inherits `[profile.release.package.*]` overrides).
+[profile.dist.package.agent]
+opt-level = 2
 
 # Vendored Zenoh patches (vendor/README.md has why, upstream links, and how to update):
 # - zenoh-link-tls: pinned trust roots (no public WebPKI), PR #2910 split TLS I/O, wakeable redial,

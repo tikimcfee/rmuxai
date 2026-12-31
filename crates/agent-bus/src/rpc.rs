@@ -765,7 +765,11 @@ fn run_manage(
     data: &[u8],
 ) -> anyhow::Result<Option<Box<RawValue>>> {
     let req: agent_wire::ManageRequest = decode(OP_MANAGE, data)?;
-    encode_opt(OP_MANAGE, h.manage(ctx, req)?)
+    let raw = h
+        .manage(ctx, req)?
+        .to_raw_json_value()
+        .map_err(|e| anyhow::anyhow!("encoding {OP_MANAGE} reply: {e}"))?;
+    Ok(Some(raw))
 }
 
 fn run_roster(
@@ -798,10 +802,14 @@ fn run_index(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Opti
 }
 
 fn run_tasks(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Option<Box<RawValue>>> {
-    let mut req: TaskRequest = serde_json::from_slice(data)
+    let mut req = TaskRequest::from_json_slice(data)
         .map_err(|e| anyhow::anyhow!("malformed {OP_TASKS} request: {e}"))?;
     req.from = vouch(ctx, OP_TASKS, "from", &req.from)?;
-    encode_opt(OP_TASKS, h.tasks(ctx, req)?)
+    let raw = h
+        .tasks(ctx, req)?
+        .to_raw_json_value()
+        .map_err(|e| anyhow::anyhow!("encoding {OP_TASKS} reply: {e}"))?;
+    Ok(Some(raw))
 }
 
 fn run_practice(

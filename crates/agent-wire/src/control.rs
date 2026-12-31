@@ -212,6 +212,8 @@ pub struct ControlEvent {
     pub event: KindedEvent,
 }
 
+crate::serde_helpers::impl_json_codec!(ControlEvent);
+
 /// Terminal event frame pushed over `control.sock` immediately before the
 /// server closes a connection (for example when a slow subscriber overflows
 /// its bounded outbound queue). Distinct from `{"id": ...}` [`ControlResponse`]

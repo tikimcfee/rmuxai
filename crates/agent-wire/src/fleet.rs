@@ -2162,3 +2162,5 @@ impl From<crate::tasks::TaskDetail> for TaskDetail {
         }
     }
 }
+
+crate::serde_helpers::impl_json_codec!(HostView, TaskDetail);

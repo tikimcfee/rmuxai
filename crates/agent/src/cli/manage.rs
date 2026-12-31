@@ -448,7 +448,7 @@ fn fetch_local_host(
             .dispatch_local_with_slot(slot, lb.bus_ctx, OP_MANAGE, &payload)
             .map_err(|e| anyhow::anyhow!("{e}"))?
             .ok_or_else(|| anyhow::anyhow!("local {OP_MANAGE} returned empty payload"))?;
-        let hv: HostView = serde_json::from_str(raw.get())
+        let hv = HostView::from_json_str(raw.get())
             .with_context(|| format!("decoding local {OP_MANAGE} reply"))?;
         return Ok(hv);
     }

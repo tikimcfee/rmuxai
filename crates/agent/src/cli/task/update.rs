@@ -564,7 +564,7 @@ pub fn run_update(ctx: &Ctx, args: &UpdateArgs) -> anyhow::Result<()> {
         anyhow::bail!("unexpected task update reply: {reply:?}");
     };
     if args.json {
-        return ctx.print_json(&item);
+        return ctx.print_json_raw(&item.to_json_string()?);
     }
     let ref_note = match &source_ref {
         Some(r) => format!(

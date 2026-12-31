@@ -461,7 +461,13 @@ impl RpcClient {
         host: &str,
         req: &agent_wire::ManageRequest,
     ) -> anyhow::Result<agent_wire::HostView> {
-        let mut view: agent_wire::HostView = self.call_strict(ctx, host, OP_MANAGE, req)?;
+        let mut view = self.call_strict_with(
+            ctx,
+            host,
+            OP_MANAGE,
+            req,
+            agent_wire::HostView::from_json_str,
+        )?;
         clean_host_view(&mut view);
         // The host is the one asked, whatever it calls itself.
         view.host = host.to_string();
@@ -600,15 +606,27 @@ impl RpcClient {
         RpcReplyDecoder::new(host, op).decode_data_allow_null(resp.data.as_deref())
     }
 
-    fn call_strict<Req: Serialize, Out: DeserializeOwned>(
+    pub(crate) fn call_bytes_allow_null<Out: Default + DeserializeOwned>(
+        &self,
+        ctx: &Context,
+        host: &str,
+        op: &str,
+        data: Vec<u8>,
+    ) -> anyhow::Result<Out> {
+        let resp = self.send_rpc_bytes(ctx, host, op, data)?;
+        RpcReplyDecoder::new(host, op).decode_data_allow_null(resp.data.as_deref())
+    }
+
+    fn call_strict_with<Req: Serialize, Out>(
         &self,
         ctx: &Context,
         host: &str,
         op: &str,
         req: &Req,
+        parse: fn(&str) -> serde_json::Result<Out>,
     ) -> anyhow::Result<Out> {
         let resp = self.send_rpc(ctx, host, op, req)?;
-        RpcReplyDecoder::new(host, op).decode_data_strict(resp.data.as_deref())
+        RpcReplyDecoder::new(host, op).decode_data_strict_with(resp.data.as_deref(), parse)
     }
 
     fn call_unit<Req: Serialize>(
@@ -773,9 +791,10 @@ impl<'a> RpcReplyDecoder<'a> {
         self.decode_json(s)
     }
 
-    pub(super) fn decode_data_strict<Out: DeserializeOwned>(
+    pub(super) fn decode_data_strict_with<Out>(
         &self,
         raw: Option<&serde_json::value::RawValue>,
+        parse: fn(&str) -> serde_json::Result<Out>,
     ) -> anyhow::Result<Out> {
         let Some(raw) = raw else {
             anyhow::bail!("empty {} reply from host {}", self.op, quote(self.host));
@@ -784,7 +803,22 @@ impl<'a> RpcReplyDecoder<'a> {
         if s.is_empty() {
             anyhow::bail!("empty {} reply from host {}", self.op, quote(self.host));
         }
-        self.decode_json(s)
+        parse(s).map_err(|e| {
+            anyhow::anyhow!(
+                "malformed {} reply from host {}: {}",
+                self.op,
+                quote(self.host),
+                clean(&e.to_string())
+            )
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn decode_data_strict<Out: DeserializeOwned>(
+        &self,
+        raw: Option<&serde_json::value::RawValue>,
+    ) -> anyhow::Result<Out> {
+        self.decode_data_strict_with(raw, |s| serde_json::from_str(s))
     }
 
     pub(super) fn decode_envelope(&self, data: &[u8]) -> anyhow::Result<RPCResponse> {

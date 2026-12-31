@@ -317,9 +317,9 @@ pub struct Pass<'a> {
 /// up to date for the pass's corpora: the cards whose text changed, and
 /// (with chunks) every chunk's windows whose text changed, the lines of
 /// those whose text didn't but moved; rows of what is gone removed.
-pub fn drain_model<E: Encode + ?Sized>(
+pub fn drain_model(
     pg: &Pg,
-    emb: &E,
+    emb: &dyn Encode,
     m: &super::vecs::Model,
     p: &Pass,
     progress: &mut dyn FnMut(&str),

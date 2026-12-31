@@ -691,8 +691,9 @@ impl ControlClient {
         deadline: Option<Instant>,
         interrupts: &Interrupts,
     ) -> anyhow::Result<TaskReply> {
-        let payload =
-            serde_json::to_value(TaskRequest::new(action)).context("encoding tasks RPC payload")?;
+        let payload = TaskRequest::new(action)
+            .to_json_value()
+            .context("encoding tasks RPC payload")?;
         let resp = self.send_op(
             ControlOp::Rpc {
                 target: target.to_string(),
@@ -708,7 +709,7 @@ impl ControlClient {
         let Some(raw) = resp.data else {
             anyhow::bail!("empty reply from control.sock tasks RPC");
         };
-        serde_json::from_str::<TaskReply>(raw.get()).context("decoding tasks RPC reply")
+        TaskReply::from_json_str(raw.get()).context("decoding tasks RPC reply")
     }
 
     fn next_event(

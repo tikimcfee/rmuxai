@@ -2049,3 +2049,5 @@ pub enum TaskReply {
     /// One result per [`OutboxEntry`], in request order (schema v3).
     OutboxApplied(Vec<OutboxEntryResult>),
 }
+
+crate::serde_helpers::impl_json_codec!(TaskItem, TaskAction, TaskRequest, TaskDetail, TaskReply);

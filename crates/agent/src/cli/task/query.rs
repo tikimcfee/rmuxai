@@ -354,7 +354,7 @@ pub fn run_show(ctx: &Ctx, args: &ShowArgs) -> anyhow::Result<()> {
         anyhow::bail!("unexpected task show reply: {reply:?}");
     };
     if args.json {
-        return ctx.print_json(&detail);
+        return ctx.print_json_raw(&detail.to_json_string()?);
     }
     ctx.write_out(&format_task_detail(&detail))
 }

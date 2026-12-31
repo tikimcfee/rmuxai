@@ -156,7 +156,7 @@ pub fn run_create(ctx: &Ctx, args: &CreateArgs) -> anyhow::Result<()> {
         anyhow::bail!("unexpected task create reply: {reply:?}");
     };
     if args.json {
-        return ctx.print_json(&item);
+        return ctx.print_json_raw(&item.to_json_string()?);
     }
     let owner = if item.owner.is_empty() {
         String::new()
@@ -247,7 +247,7 @@ pub fn run_claim(ctx: &Ctx, args: &ClaimArgs) -> anyhow::Result<()> {
         anyhow::bail!("unexpected task claim reply: {reply:?}");
     };
     if args.json {
-        return ctx.print_json(&item);
+        return ctx.print_json_raw(&item.to_json_string()?);
     }
     ctx.write_out(&format!(
         "Claimed task {} as {} ({}, v{}).\n",
@@ -409,7 +409,7 @@ pub fn run_done(ctx: &Ctx, args: &DoneArgs) -> anyhow::Result<()> {
         anyhow::bail!("unexpected task done reply: {reply:?}");
     };
     if args.json {
-        return ctx.print_json(&item);
+        return ctx.print_json_raw(&item.to_json_string()?);
     }
     let outcome = item
         .outcome
@@ -479,7 +479,7 @@ pub fn run_note(ctx: &Ctx, args: &NoteArgs) -> anyhow::Result<()> {
         anyhow::bail!("unexpected task update reply: {reply:?}");
     };
     if args.json {
-        return ctx.print_json(&item);
+        return ctx.print_json_raw(&item.to_json_string()?);
     }
     ctx.write_out(&format!(
         "Noted on task {} (v{}).\n",
@@ -568,7 +568,7 @@ pub fn run_review(ctx: &Ctx, args: &ReviewArgs) -> anyhow::Result<()> {
         anyhow::bail!("unexpected task review reply: {reply:?}");
     };
     if args.json {
-        return ctx.print_json(&item);
+        return ctx.print_json_raw(&item.to_json_string()?);
     }
     let verb = if awaiting {
         "Marked task awaiting review"

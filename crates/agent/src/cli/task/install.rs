@@ -716,7 +716,7 @@ pub fn run_record_install(ctx: &Ctx, args: &RecordInstallArgs) -> anyhow::Result
             }
             let _ = writeln!(ctx.err(), "record-install: {note}");
         }
-        return ctx.print_json(&item);
+        return ctx.print_json_raw(&item.to_json_string()?);
     }
     let mut out = format!(
         "Recorded install of {} on {} for task {} ({}, v{}).\n",
