@@ -10,7 +10,7 @@ mod roots;
 mod search;
 mod side_work;
 mod summarize;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod sync_listener;
 mod views;
 mod watch;

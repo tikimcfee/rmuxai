@@ -1,20 +1,22 @@
 //! `agent index watch` (docs/INDEX-V2.md, "Freshness"): keeps the pg store
 //! current as files change, with no one running a crawl.
 //!
-//! inotify watches every indexed directory of the full-depth projects (the
-//! directories the crawl recorded, and new ones as they appear, never the
-//! build output the crawl skips: `target/`, `node_modules/`, `.git/`...), so
-//! a cargo or npm build makes no events at all. A changed project is
-//! flushed once its files have been quiet for `[watch].settle_ms`, or
-//! `max_wait_ms` after its first change however busy it stays, and held
-//! while git holds `.git/index.lock` (a checkout or rebase under way). A
-//! flush is the crawl of those projects (quick: no roots, no cross-project
-//! steps), a sync of their rows alone in one transaction, and the embed of
-//! the cards it queued; the [`Keeper`] does it. The tidy (a full crawl and
-//! sync: edges across projects, importance, word counts, new projects and
-//! the side corpora) runs once all has been quiet for `tidy_quiet_s`, at
-//! most every `tidy_every_s`, and once at start, which catches up on what
-//! changed while nothing watched.
+//! On Linux, `inotify` watches every indexed directory of the full-depth
+//! projects (the directories the crawl recorded, and new ones as they appear,
+//! never the build output the crawl skips: `target/`, `node_modules/`,
+//! `.git/`...), so a cargo or npm build makes no events at all. On macOS,
+//! CoreServices `FSEvents` (`watch_darwin`) watches project roots recursively
+//! in O(1) streams and filters skipped directories and secrets identically.
+//! A changed project is flushed once its files have been quiet for
+//! `[watch].settle_ms`, or `max_wait_ms` after its first change however busy
+//! it stays, and held while git holds `.git/index.lock` (a checkout or rebase
+//! under way). A flush is the crawl of those projects (quick: no roots, no
+//! cross-project steps), a sync of their rows alone in one transaction, and
+//! the embed of the cards it queued; the [`Keeper`] does it. The tidy (a full
+//! crawl and sync: edges across projects, importance, word counts, new
+//! projects and the side corpora) runs once all has been quiet for
+//! `tidy_quiet_s`, at most every `tidy_every_s`, and once at start, which
+//! catches up on what changed while nothing watched.
 //!
 //! A Unix socket takes the same queue's other feed: one JSON line naming
 //! changed paths (`agent index touch`, an edit hook, the search's stale
@@ -26,6 +28,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, BufReader, Write};
+#[cfg(target_os = "linux")]
 use std::mem::MaybeUninit;
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -36,6 +39,7 @@ use std::time::{Duration, Instant};
 
 use agent_source::GitSource;
 use anyhow::{Context, Result, bail};
+#[cfg(target_os = "linux")]
 use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 use serde::{Deserialize, Serialize};
 
@@ -209,6 +213,7 @@ fn git_ignored(dir: &Path, paths: &[PathBuf]) -> BTreeSet<PathBuf> {
 
 /// inotify over the projects' directories: watch descriptor to directory
 /// and project.
+#[cfg(target_os = "linux")]
 struct Watches {
     fd: std::os::fd::OwnedFd,
     by_wd: HashMap<i32, (PathBuf, String)>,
@@ -217,6 +222,7 @@ struct Watches {
     over_limit: usize,
 }
 
+#[cfg(target_os = "linux")]
 const MASK: WatchFlags = WatchFlags::CLOSE_WRITE
     .union(WatchFlags::MODIFY)
     .union(WatchFlags::CREATE)
@@ -227,6 +233,7 @@ const MASK: WatchFlags = WatchFlags::CLOSE_WRITE
     .union(WatchFlags::DONT_FOLLOW)
     .union(WatchFlags::EXCL_UNLINK);
 
+#[cfg(target_os = "linux")]
 impl Watches {
     fn new() -> Result<Watches> {
         let fd = inotify::init(CreateFlags::CLOEXEC).context("starting inotify")?;
@@ -346,6 +353,225 @@ impl Watches {
     }
 }
 
+/// Linux `inotify` platform watcher implementing the watcher seam for `run_with_feed`.
+#[cfg(target_os = "linux")]
+struct LinuxWatcher {
+    watches: Watches,
+    wake_wd: Option<i32>,
+    tx: Option<mpsc::Sender<Msg>>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxWatcher {
+    fn new(tx: mpsc::Sender<Msg>) -> Result<Self> {
+        Ok(Self {
+            watches: Watches::new()?,
+            wake_wd: None,
+            tx: Some(tx),
+        })
+    }
+
+    fn watch_wake_dir(&mut self, dir: &Path, log: &mut impl FnMut(&str)) {
+        self.wake_wd = match inotify::add_watch(
+            &self.watches.fd,
+            dir,
+            WatchFlags::CREATE | WatchFlags::MOVED_TO | WatchFlags::MASK_ADD,
+        ) {
+            Ok(wd) => Some(wd),
+            Err(e) => {
+                log(&format!(
+                    "not watching {} for the bus's sockets ({e}): an ended task feed waits for a tidy",
+                    dir.display()
+                ));
+                None
+            }
+        };
+    }
+
+    fn watch_initial(&mut self, projects: &[Project], log: &mut impl FnMut(&str)) {
+        for p in projects {
+            for d in &p.dirs {
+                self.watches.add(d, &p.name);
+            }
+        }
+        log(&format!(
+            "watching {} directories of {} projects{}",
+            self.watches.by_wd.len(),
+            projects.len(),
+            if self.watches.over_limit > 0 {
+                format!(
+                    "; {} more past the inotify watch limit (raise fs.inotify.max_user_watches)",
+                    self.watches.over_limit
+                )
+            } else {
+                String::new()
+            }
+        ));
+    }
+
+    fn start(&mut self) -> Result<()> {
+        let fd = self
+            .watches
+            .fd
+            .try_clone()
+            .context("sharing the inotify descriptor")?;
+        let tx = self.tx.take().context("inotify reader already started")?;
+        std::thread::spawn(move || {
+            let mut buf = vec![MaybeUninit::<u8>::uninit(); 256 * 1024];
+            let mut r = inotify::Reader::new(&fd, &mut buf);
+            loop {
+                let mut batch = Vec::new();
+                match r.next() {
+                    Ok(e) => batch.push((
+                        e.wd(),
+                        e.events(),
+                        e.file_name().map(|n| n.to_string_lossy().into_owned()),
+                    )),
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(_) => {
+                        let _ = tx.send(Msg::FsEnded);
+                        return;
+                    }
+                }
+                while !r.is_buffer_empty() {
+                    match r.next() {
+                        Ok(e) => batch.push((
+                            e.wd(),
+                            e.events(),
+                            e.file_name().map(|n| n.to_string_lossy().into_owned()),
+                        )),
+                        Err(_) => break,
+                    }
+                }
+                if tx.send(Msg::Fs(batch)).is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn reconcile(&mut self, projects: &[Project], log: &mut impl FnMut(&str)) {
+        let (added, dropped) = self.watches.reconcile(projects);
+        log(&format!(
+            "watching {} directories of {} projects ({added} added, {dropped} dropped)",
+            self.watches.by_wd.len(),
+            projects.len()
+        ));
+    }
+
+    fn sync_after_flush(&mut self, projects: &[Project], flushed_names: &[String]) {
+        for p in projects {
+            if flushed_names.contains(&p.name) {
+                for d in &p.dirs {
+                    if !self.watches.watches(d, &p.name) {
+                        self.watches.add(d, &p.name);
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_after_tidy(&mut self, projects: &[Project]) {
+        for p in projects {
+            for d in &p.dirs {
+                if !self.watches.watches(d, &p.name) {
+                    self.watches.add(d, &p.name);
+                }
+            }
+        }
+    }
+
+    fn watched_count(&self) -> usize {
+        self.watches.by_wd.len()
+    }
+
+    fn over_limit(&self) -> usize {
+        self.watches.over_limit
+    }
+
+    fn ended_message() -> &'static str {
+        "inotify's reader stopped"
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_batch(
+        &mut self,
+        batch: PlatformBatch,
+        projects: &[Project],
+        now: Instant,
+        feed: &mut Option<FeedRunner>,
+        status: &Arc<Mutex<Status>>,
+        q: &mut Debounce,
+        log: &mut impl FnMut(&str),
+    ) -> bool {
+        // The bus's directory: a socket appearing wakes the feed (and
+        // is no project's activity).
+        let (wakes, batch): (Vec<_>, Vec<_>) = batch
+            .into_iter()
+            .partition(|(wd, _, _)| self.wake_wd.is_some_and(|w| w == *wd));
+        if let Some(f) = feed.as_mut() {
+            for (_, _, name) in &wakes {
+                if let Some(name) = name {
+                    f.wake(name, status);
+                }
+            }
+        }
+        if batch.is_empty() {
+            return false;
+        }
+        let mut st = status.lock().unwrap();
+        st.events += batch.len();
+        drop(st);
+        for (wd, flags, name) in batch {
+            if flags.contains(ReadFlags::QUEUE_OVERFLOW) {
+                log("inotify's queue overflowed: flushing every project");
+                for p in projects {
+                    q.note(&p.name, None, now);
+                }
+                continue;
+            }
+            if flags.contains(ReadFlags::IGNORED) {
+                self.watches.forget(wd);
+                continue;
+            }
+            let Some((dir, project)) = self.watches.by_wd.get(&wd).cloned() else {
+                continue;
+            };
+            let Some(name) = name else {
+                // The directory itself went (DELETE_SELF).
+                q.note(&project, Some(dir), now);
+                continue;
+            };
+            if ignored_name(&name) || crate::files::is_secret(&name) {
+                continue;
+            }
+            let path = dir.join(&name);
+            if flags.contains(ReadFlags::ISDIR)
+                && (flags.contains(ReadFlags::CREATE) || flags.contains(ReadFlags::MOVED_TO))
+            {
+                let git_root = projects
+                    .iter()
+                    .find(|p| p.name == project && p.git)
+                    .map(|p| p.path.clone());
+                self.watches.add_tree(&path, &project, git_root.as_deref());
+            }
+            q.note(&project, Some(path), now);
+        }
+        true
+    }
+}
+
+#[cfg(target_os = "linux")]
+type PlatformBatch = Vec<(i32, ReadFlags, Option<String>)>;
+#[cfg(target_os = "linux")]
+type PlatformWatcher = LinuxWatcher;
+
+#[cfg(target_os = "macos")]
+type PlatformBatch = crate::watch_darwin::DarwinBatch;
+#[cfg(target_os = "macos")]
+type PlatformWatcher = crate::watch_darwin::DarwinWatcher;
+
 /// What the socket is asked: changed paths, or the status.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Request {
@@ -435,8 +661,8 @@ pub fn ask(socket: &Path, req: &Request, timeout: Duration) -> Result<Status> {
     serde_json::from_str(&buf).context("the index watcher's answer")
 }
 
-enum Msg {
-    Fs(Vec<(i32, ReadFlags, Option<String>)>),
+pub(crate) enum Msg {
+    Fs(PlatformBatch),
     Touch(Vec<PathBuf>),
     Reload,
     /// Work items that changed (`*`: every one).
@@ -445,7 +671,7 @@ enum Msg {
     EmbedCatchup,
     /// The task events' feed returned (why).
     FeedEnded(String),
-    /// inotify's reader stopped (its descriptor failed).
+    /// The OS filesystem watcher stopped unexpectedly.
     FsEnded,
 }
 
@@ -491,7 +717,7 @@ pub struct FeedSpec {
 
 /// The feed's thread while the watcher runs: started, ended, started again;
 /// dropped, it tells the feed to stop and joins it.
-struct FeedRunner {
+pub(crate) struct FeedRunner {
     spec: FeedSpec,
     tx: mpsc::Sender<Msg>,
     /// The feed's stop signal: dropping the writer makes the reader readable.
@@ -562,7 +788,7 @@ impl FeedRunner {
     }
 
     /// A file appeared in the wake directory.
-    fn wake(&mut self, name: &str, status: &Arc<Mutex<Status>>) {
+    pub(crate) fn wake(&mut self, name: &str, status: &Arc<Mutex<Status>>) {
         if !self.spec.wake_names.iter().any(|n| n == name) {
             return;
         }
@@ -687,25 +913,12 @@ pub fn run_with_feed(
         });
     }
 
-    let mut w = Watches::new()?;
+    let mut w = PlatformWatcher::new(tx.clone())?;
     // The bus's directory, for its sockets appearing (a bus that restarted,
     // or started after the watcher): what starts an ended feed again.
-    let wake_wd = feed.as_ref().and_then(|f| {
-        match inotify::add_watch(
-            &w.fd,
-            &f.wake_dir,
-            WatchFlags::CREATE | WatchFlags::MOVED_TO | WatchFlags::MASK_ADD,
-        ) {
-            Ok(wd) => Some(wd),
-            Err(e) => {
-                log(&format!(
-                    "not watching {} for the bus's sockets ({e}): an ended task feed waits for a tidy",
-                    f.wake_dir.display()
-                ));
-                None
-            }
-        }
-    });
+    if let Some(f) = feed.as_ref() {
+        w.watch_wake_dir(&f.wake_dir, &mut log);
+    }
     // The task events, subscribed before the catch-up reads the store, so
     // nothing that changes meanwhile is missed (it queues behind the tidy).
     // Dropped (the watcher returning, an error below), it stops the feed
@@ -744,68 +957,15 @@ pub fn run_with_feed(
     }
 
     let mut projects: Vec<Project> = keeper.projects()?;
-    for p in &projects {
-        for d in &p.dirs {
-            w.add(d, &p.name);
-        }
-    }
-    log(&format!(
-        "watching {} directories of {} projects{}",
-        w.by_wd.len(),
-        projects.len(),
-        if w.over_limit > 0 {
-            format!(
-                "; {} more past the inotify watch limit (raise fs.inotify.max_user_watches)",
-                w.over_limit
-            )
-        } else {
-            String::new()
-        }
-    ));
+    w.watch_initial(&projects, &mut log);
     {
         let mut st = status.lock().unwrap();
         st.projects = projects.len();
-        st.watched_dirs = w.by_wd.len();
-        st.over_limit = w.over_limit;
+        st.watched_dirs = w.watched_count();
+        st.over_limit = w.over_limit();
     }
 
-    // inotify's reader: whole reads as one message each.
-    {
-        let fd = w.fd.try_clone().context("sharing the inotify descriptor")?;
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            let mut buf = vec![MaybeUninit::<u8>::uninit(); 256 * 1024];
-            let mut r = inotify::Reader::new(&fd, &mut buf);
-            loop {
-                let mut batch = Vec::new();
-                match r.next() {
-                    Ok(e) => batch.push((
-                        e.wd(),
-                        e.events(),
-                        e.file_name().map(|n| n.to_string_lossy().into_owned()),
-                    )),
-                    Err(rustix::io::Errno::INTR) => continue,
-                    Err(_) => {
-                        let _ = tx.send(Msg::FsEnded);
-                        return;
-                    }
-                }
-                while !r.is_buffer_empty() {
-                    match r.next() {
-                        Ok(e) => batch.push((
-                            e.wd(),
-                            e.events(),
-                            e.file_name().map(|n| n.to_string_lossy().into_owned()),
-                        )),
-                        Err(_) => break,
-                    }
-                }
-                if tx.send(Msg::Fs(batch)).is_err() {
-                    return;
-                }
-            }
-        });
-    }
+    w.start()?;
     drop(tx);
 
     let mut q = Debounce::default();
@@ -848,62 +1008,10 @@ pub fn run_with_feed(
         match next {
             Ok(Msg::Fs(batch)) => {
                 let now = Instant::now();
-                // The bus's directory: a socket appearing wakes the feed (and
-                // is no project's activity).
-                let (wakes, batch): (Vec<_>, Vec<_>) = batch
-                    .into_iter()
-                    .partition(|(wd, _, _)| wake_wd.is_some_and(|w| w == *wd));
-                if let Some(f) = feed.as_mut() {
-                    for (_, _, name) in &wakes {
-                        if let Some(name) = name {
-                            f.wake(name, &status);
-                        }
-                    }
+                if w.handle_batch(batch, &projects, now, &mut feed, &status, &mut q, &mut log) {
+                    activity = true;
+                    last_activity = now;
                 }
-                if batch.is_empty() {
-                    continue;
-                }
-                let mut st = status.lock().unwrap();
-                st.events += batch.len();
-                drop(st);
-                for (wd, flags, name) in batch {
-                    if flags.contains(ReadFlags::QUEUE_OVERFLOW) {
-                        log("inotify's queue overflowed: flushing every project");
-                        for p in &projects {
-                            q.note(&p.name, None, now);
-                        }
-                        continue;
-                    }
-                    if flags.contains(ReadFlags::IGNORED) {
-                        w.forget(wd);
-                        continue;
-                    }
-                    let Some((dir, project)) = w.by_wd.get(&wd).cloned() else {
-                        continue;
-                    };
-                    let Some(name) = name else {
-                        // The directory itself went (DELETE_SELF).
-                        q.note(&project, Some(dir), now);
-                        continue;
-                    };
-                    if ignored_name(&name) || crate::files::is_secret(&name) {
-                        continue;
-                    }
-                    let path = dir.join(&name);
-                    if flags.contains(ReadFlags::ISDIR)
-                        && (flags.contains(ReadFlags::CREATE)
-                            || flags.contains(ReadFlags::MOVED_TO))
-                    {
-                        let git_root = projects
-                            .iter()
-                            .find(|p| p.name == project && p.git)
-                            .map(|p| p.path.clone());
-                        w.add_tree(&path, &project, git_root.as_deref());
-                    }
-                    q.note(&project, Some(path), now);
-                }
-                activity = true;
-                last_activity = now;
             }
             Ok(Msg::Touch(paths)) => {
                 let now = Instant::now();
@@ -953,12 +1061,7 @@ pub fn run_with_feed(
                 match keeper.projects() {
                     Ok(ps) => {
                         projects = ps;
-                        let (added, dropped) = w.reconcile(&projects);
-                        log(&format!(
-                            "watching {} directories of {} projects ({added} added, {dropped} dropped)",
-                            w.by_wd.len(),
-                            projects.len()
-                        ));
+                        w.reconcile(&projects, &mut log);
                     }
                     Err(e) => log(&format!("reloading: listing the projects failed: {e:#}")),
                 }
@@ -969,8 +1072,8 @@ pub fn run_with_feed(
                 st.tidies += 1;
                 st.last_tidy = st.last_reload.clone();
                 st.projects = projects.len();
-                st.watched_dirs = w.by_wd.len();
-                st.over_limit = w.over_limit;
+                st.watched_dirs = w.watched_count();
+                st.over_limit = w.over_limit();
                 st.texts_waiting = keeper.texts_waiting();
                 drop(st);
                 // The tidy caught up: a feed that ended (before it, or while
@@ -1052,7 +1155,7 @@ pub fn run_with_feed(
                     f.ended(&why, &status, &mut log);
                 }
             }
-            Ok(Msg::FsEnded) => bail!("inotify's reader stopped"),
+            Ok(Msg::FsEnded) => bail!("{}", PlatformWatcher::ended_message()),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => bail!("the watcher's readers stopped"),
         }
@@ -1112,19 +1215,11 @@ pub fn run_with_feed(
             // New directories the crawl now knows, and the projects' list.
             if let Ok(ps) = keeper.projects() {
                 projects = ps;
-                for p in &projects {
-                    if names.contains(&p.name) {
-                        for d in &p.dirs {
-                            if !w.watches(d, &p.name) {
-                                w.add(d, &p.name);
-                            }
-                        }
-                    }
-                }
+                w.sync_after_flush(&projects, &names);
                 let mut st = status.lock().unwrap();
                 st.projects = projects.len();
-                st.watched_dirs = w.by_wd.len();
-                st.over_limit = w.over_limit;
+                st.watched_dirs = w.watched_count();
+                st.over_limit = w.over_limit();
             }
         }
         st_pending(&status, q.len());
@@ -1154,14 +1249,12 @@ pub fn run_with_feed(
                 f.start(&status);
             }
             if let Ok(ps) = keeper.projects() {
-                for p in &ps {
-                    for d in &p.dirs {
-                        if !w.watches(d, &p.name) {
-                            w.add(d, &p.name);
-                        }
-                    }
-                }
+                w.sync_after_tidy(&ps);
                 projects = ps;
+                let mut st = status.lock().unwrap();
+                st.projects = projects.len();
+                st.watched_dirs = w.watched_count();
+                st.over_limit = w.over_limit();
             }
         }
     }
@@ -1311,7 +1404,8 @@ mod tests {
             flushes.lock().unwrap().len()
         };
         let t0 = Instant::now();
-        while ask_status().map(|s| s.watched_dirs).unwrap_or(0) < 2 {
+        let min_watched = if cfg!(target_os = "macos") { 1 } else { 2 };
+        while ask_status().map(|s| s.watched_dirs).unwrap_or(0) < min_watched {
             assert!(
                 t0.elapsed() < Duration::from_secs(5),
                 "the watcher didn't start"
@@ -1383,6 +1477,7 @@ mod tests {
 
     /// A project renamed in place (project add --name) keeps its watches,
     /// under the new name: an edit there flushes the new name, not the old.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_renamed_project_is_watched_under_its_new_name() {
         let t = tempfile::Builder::new().prefix("aiw-").tempdir().unwrap();
@@ -1476,12 +1571,17 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
         };
-        wait(&|st| st.watched_dirs == 2);
+        let initial_watched = if cfg!(target_os = "macos") { 1 } else { 2 };
+        wait(&|st| st.watched_dirs == initial_watched);
         // Root b added, a removed: one reload.
         *projects.lock().unwrap() = vec![b.clone()];
         req(true).unwrap();
         let st = wait(&|st| st.reloads == 1);
-        assert_eq!((st.projects, st.watched_dirs), (1, 2), "{st:?}");
+        assert_eq!(
+            (st.projects, st.watched_dirs),
+            (1, initial_watched),
+            "{st:?}"
+        );
         assert_eq!(*tidies.lock().unwrap(), 2, "the catch-up and the reload's");
         std::fs::write(b.path.join("src/x.rs"), "fn x() {}\n").unwrap();
         let t0 = Instant::now();
@@ -1501,7 +1601,8 @@ mod tests {
         }
         req(true).unwrap();
         let st = wait(&|st| st.reloads == 2 && !st.reloading);
-        assert_eq!(st.watched_dirs, 3, "{st:?}");
+        let after_new_dir = if cfg!(target_os = "macos") { 1 } else { 3 };
+        assert_eq!(st.watched_dirs, after_new_dir, "{st:?}");
         std::fs::write(b.path.join("src/new/n.rs"), "fn n() {}\n").unwrap();
         let t0 = Instant::now();
         while flushes.lock().unwrap().len() < 3 && t0.elapsed() < Duration::from_secs(5) {
@@ -1678,8 +1779,16 @@ mod tests {
                 wf.ids(vec!["hub-t5".into()]);
                 // Subscribed until the watcher stops: reads EOF then.
                 // SAFETY: the watcher keeps `stop` open while the feed runs.
-                let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(stop) };
-                let _ = rustix::io::read(fd, &mut [0u8; 1]);
+                let mut byte = [0u8; 1];
+                loop {
+                    let rc = unsafe { libc::read(stop, byte.as_mut_ptr().cast(), 1) };
+                    if rc < 0
+                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                    {
+                        continue;
+                    }
+                    break;
+                }
                 Ok(())
             })
         };

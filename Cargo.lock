@@ -272,6 +272,7 @@ dependencies = [
  "flate2",
  "half",
  "jiff 1.0.3",
+ "libc",
  "lz4_flex",
  "postgres",
  "regex",

@@ -37,8 +37,10 @@ pub mod summarize;
 pub mod sync_wire;
 pub mod view;
 pub mod walk;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod watch;
+#[cfg(target_os = "macos")]
+mod watch_darwin;
 
 #[cfg(test)]
 mod followup_test;

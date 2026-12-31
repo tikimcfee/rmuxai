@@ -1,4 +1,4 @@
-//! Watcher-owned `<bus_dir>/data.sock` listener for `index.sync/v1` (Linux only).
+//! Watcher-owned `<bus_dir>/data.sock` listener for `index.sync/v1` (Linux and macOS).
 
 use std::os::fd::AsRawFd as _;
 use std::os::unix::net::UnixStream;

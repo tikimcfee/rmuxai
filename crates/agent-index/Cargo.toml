@@ -39,9 +39,12 @@ candle-transformers = { version = "0.11", optional = true }
 half = { version = "2", optional = true }
 tokenizers = { version = "0.23", optional = true, default-features = false, features = ["fancy-regex"] }
 
-# The file watcher's inotify (agent index watch).
+# The file watcher's native OS backends (inotify on Linux, FSEvents on macOS).
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libc.workspace = true
 
 [features]
 embed = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:half", "dep:tokenizers"]

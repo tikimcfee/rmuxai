@@ -436,7 +436,7 @@ pub(crate) fn collect_leaf_work_notes(
 /// item gone, or out of the corpus, has its row removed by them) and every
 /// note's own (a short id, `t42`, or a legacy ref reads as the item's full
 /// id), each once; notes for one item (two ids naming it) once.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 pub(crate) fn work_upsert_ids(
     notes: Vec<agent_index::pg::sync::SideNote>,
     asked: &[String],

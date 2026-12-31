@@ -1,23 +1,23 @@
 //! `agent index watch`, `agent index touch`, and watcher-socket nudges/reloads.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::PathBuf;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use agent_index::{CrawlOptions, Index, pg::Pg};
 
 use crate::cli::command::{ArgRule, Def, Doc};
 use crate::cli::root::Ctx;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::cwd;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::load_config;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::pg_target;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::side_work::{sync_pg, work_notes, work_source, work_upsert_ids};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::sync_listener::start_index_sync_listener;
 
 // `agent index watch`
@@ -71,7 +71,7 @@ pub(super) fn watch_def() -> Def {
 }
 
 /// The watcher's side of the index: the ledger, the store and the embedder.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 struct Keep<'a> {
     ctx: &'a Ctx,
     ix: Index,
@@ -93,16 +93,16 @@ struct Keep<'a> {
 /// Gives freed heap back to the system: a tidy's full sync holds the whole
 /// ledger (gigabytes at a dev tree's size), a big checkout's flush
 /// thousands of rows, and the watcher should idle small between them.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn trim() {
-    #[cfg(target_env = "gnu")]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     // SAFETY: malloc_trim only releases free heap pages.
     unsafe {
         libc::malloc_trim(0);
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Keep<'_> {
     /// Embeds what the sync changed with every live model (a flush: the
     /// cards it queued and the chunks it cut again; the tidy: everything a
@@ -125,7 +125,7 @@ impl Keep<'_> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl agent_index::watch::Keeper for Keep<'_> {
     fn projects(&mut self) -> anyhow::Result<Vec<agent_index::watch::Project>> {
         let mut out = Vec::new();
@@ -290,7 +290,7 @@ impl agent_index::watch::Keeper for Keep<'_> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_watch_status(ctx: &Ctx, a: &WatchArgs, socket: &std::path::Path) -> anyhow::Result<()> {
     use agent_index::watch;
     // A watcher that just started may not have read its socket yet (or
@@ -386,7 +386,7 @@ fn run_watch_status(ctx: &Ctx, a: &WatchArgs, socket: &std::path::Path) -> anyho
     ))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_watch(ctx: &Ctx, a: &WatchArgs) -> anyhow::Result<()> {
     use agent_index::watch;
     let cfg = load_config(&a.config)?.config;
@@ -519,9 +519,9 @@ fn run_watch(ctx: &Ctx, a: &WatchArgs) -> anyhow::Result<()> {
     })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn run_watch(_: &Ctx, _: &WatchArgs) -> anyhow::Result<()> {
-    anyhow::bail!("agent index watch runs on Linux only (inotify)")
+    anyhow::bail!("agent index watch runs on Linux and macOS only")
 }
 
 // `agent index touch`
@@ -557,7 +557,7 @@ pub(super) fn touch_def() -> Def {
 }
 
 /// The paths, absolute (not resolved: a deleted file has none).
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn absolute(args: &[String]) -> anyhow::Result<Vec<String>> {
     let here = cwd()?;
     Ok(args
@@ -566,7 +566,7 @@ fn absolute(args: &[String]) -> anyhow::Result<Vec<String>> {
         .collect())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn run_touch(ctx: &Ctx, a: &TouchArgs) -> anyhow::Result<()> {
     let cfg = load_config(&a.config)?.config;
     let socket =
@@ -587,16 +587,16 @@ fn run_touch(ctx: &Ctx, a: &TouchArgs) -> anyhow::Result<()> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn run_touch(ctx: &Ctx, _: &TouchArgs) -> anyhow::Result<()> {
-    ctx.hint("the index watcher runs on Linux only");
+    ctx.hint("the index watcher runs on Linux and macOS only");
     Ok(())
 }
 
 /// Tells the watcher (if one runs) about files a search found changed;
 /// quietly, since the answer already said so.
 pub(crate) fn nudge_watcher(ctx: &Ctx, cfg: &agent_index::config::Config, paths: &[String]) {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if !paths.is_empty() {
         let socket =
             cfg.watch_socket(&cfg.ledger_path(agent_index::path_beside(&ctx.cfg().database_path)));
@@ -606,7 +606,7 @@ pub(crate) fn nudge_watcher(ctx: &Ctx, cfg: &agent_index::config::Config, paths:
         };
         let _ = agent_index::watch::ask(&socket, &req, std::time::Duration::from_millis(200));
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let _ = (ctx, cfg, paths);
 }
 
@@ -630,7 +630,7 @@ pub(super) fn tell_watcher(ctx: &Ctx) -> anyhow::Result<()> {
 /// Asks a running index watcher to reload, printing nothing; whether one
 /// answered.
 pub(super) fn reload_watcher(ctx: &Ctx) -> anyhow::Result<bool> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let cfg = load_config("")?.config;
         let socket =
@@ -641,7 +641,7 @@ pub(super) fn reload_watcher(ctx: &Ctx) -> anyhow::Result<bool> {
         };
         Ok(agent_index::watch::ask(&socket, &req, std::time::Duration::from_secs(2)).is_ok())
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = ctx;
         Ok(false)
