@@ -7,10 +7,17 @@ license.workspace = true
 publish.workspace = true
 description = "This repository's own build, install, signing and worktree commands (the Makefile's targets)"
 
+[features]
+default = []
+# Direct Postgres client support for `sweep-test-schemas` and in-process PG
+# pre/post sweeps in `xtask check`. Off by default so release builds of `xtask`
+# (`make build`, `make install`, `make wt-start`, etc.) skip 58 postgres/tokio crates.
+pg-sweep = ["dep:postgres"]
+
 [dependencies]
 clap.workspace = true
 memchr.workspace = true
-postgres.workspace = true
+postgres = { workspace = true, optional = true }
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true

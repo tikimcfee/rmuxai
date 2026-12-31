@@ -27,6 +27,7 @@ use std::process::{Command, Stdio};
 use clap::Args;
 use rustix::fs::Mode;
 
+#[cfg(feature = "pg-sweep")]
 use crate::sweep_schemas::{self, SweepSchemasArgs};
 
 /// Relative Postgres Unix socket directory under `$HOME`.
@@ -195,13 +196,52 @@ fn repo_root() -> Result<PathBuf, String> {
         .ok_or_else(|| format!("cannot derive repo root from {}", manifest_dir.display()))
 }
 
-fn run_sweep(pg: &PgEnv) -> Result<(), String> {
+#[cfg(feature = "pg-sweep")]
+fn run_sweep(_repo: &Path, _target_dir: &Path, pg: &PgEnv) -> Result<(), String> {
     let args = SweepSchemasArgs {
         socket_dir: pg.socket_dir.clone(),
         apply: true,
         json: false,
     };
     sweep_schemas::run(&args)
+}
+
+/// Fallback when `xtask check` is invoked without `--features pg-sweep` (for example,
+/// by an already-pinned `rmuxai-check` script): delegates the pre/post schema sweep to
+/// `cargo run --quiet -p xtask --features pg-sweep -- sweep-test-schemas --apply`.
+#[cfg(not(feature = "pg-sweep"))]
+fn run_sweep(repo: &Path, target_dir: &Path, pg: &PgEnv) -> Result<(), String> {
+    let mut cmd = Command::new("cargo");
+    cmd.args([
+        "run",
+        "--quiet",
+        "-p",
+        "xtask",
+        "--features",
+        "pg-sweep",
+        "--",
+        "sweep-test-schemas",
+        "--apply",
+    ])
+    .current_dir(repo)
+    .env("CARGO_TARGET_DIR", target_dir);
+    if let Some(dir) = &pg.socket_dir {
+        cmd.arg("--socket-dir").arg(dir);
+    } else {
+        cmd.env("AGENT_INDEX_PG", &pg.dsn);
+    }
+    let status = cmd.status().map_err(|e| {
+        format!("failed to invoke `xtask --features pg-sweep sweep-test-schemas`: {e}")
+    })?;
+    if !status.success() {
+        return Err(format!(
+            "`xtask sweep-test-schemas --apply` failed with status {}",
+            status
+                .code()
+                .map_or_else(|| "signal".to_string(), |c| c.to_string())
+        ));
+    }
+    Ok(())
 }
 
 struct PipelineCfg<'a> {
@@ -345,12 +385,14 @@ pub fn run(args: &CheckArgs) -> Result<(), String> {
         use_nextest: has_cargo_nextest(),
         skip_vendor: args.skip_vendor,
     };
+    let repo_post = repo.clone();
+    let target_post = target_dir.clone();
     run_pipeline(
         &pipeline_cfg,
         |label, td, cargo_args| run_step(label, &repo, td, pg_dsn, cargo_args),
-        run_sweep,
-        |pg_env| {
-            if let Err(e) = run_sweep(pg_env) {
+        |pg_env| run_sweep(&repo, &target_dir, pg_env),
+        move |pg_env| {
+            if let Err(e) = run_sweep(&repo_post, &target_post, pg_env) {
                 eprintln!("xtask check: warning: post-check sweep-test-schemas failed: {e}");
             }
         },

@@ -35,7 +35,7 @@ read-back:
 # Unified repo check gate: PG socket discovery + pre/post schema sweep, fmt, clippy,
 # build agent-busd, workspace tests + doctests, and vendored Zenoh unit tests.
 check:
-	$(CARGO) run --quiet --locked -p xtask -- check
+	$(CARGO) run --quiet --locked -p xtask --features pg-sweep -- check
 
 # Build agent-busd (with workspace test feature unification) so tests that need a real bus
 # (`agent_bus::installed_busd()`) find `$(CARGO_TARGET_DIR)/debug/agent-busd` (`AGENT_BUSD`

@@ -9,16 +9,19 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use clap::Args;
+#[cfg(feature = "pg-sweep")]
 use postgres::{Client, NoTls};
 use serde::{Deserialize, Serialize};
 
 /// Default Postgres database name for the local dev index cluster.
+#[cfg(feature = "pg-sweep")]
 const DEFAULT_DB_NAME: &str = "devindex";
 
 /// Default relative socket directory under `$HOME`.
 const DEFAULT_SOCKET_REL: &str = ".local/share/pg-index/socket";
 
 /// Prefix shared by all throwaway index test schemas.
+#[cfg(any(feature = "pg-sweep", test))]
 pub const TEST_SCHEMA_PREFIX: &str = "idx_test_";
 
 /// Command-line flags for `xtask sweep-test-schemas`.
@@ -37,6 +40,7 @@ pub struct SweepSchemasArgs {
 }
 
 /// Liveness state of a candidate owner PID on this host.
+#[cfg(any(feature = "pg-sweep", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PidState {
     Alive,
@@ -87,15 +91,18 @@ pub struct SweepSchemasReport {
 }
 
 /// Real I/O boundary for listing and dropping Postgres test schemas.
+#[cfg(any(feature = "pg-sweep", test))]
 pub trait SchemaStore {
     fn list_test_schemas(&mut self) -> Result<Vec<String>, String>;
     fn drop_schema(&mut self, schema: &str) -> Result<(), String>;
 }
 
+#[cfg(feature = "pg-sweep")]
 struct PgSchemaStore(Client);
 
 /// Validates `schema` as a strict `idx_test_*` identifier and builds the exact
 /// `DROP SCHEMA` SQL statement.
+#[cfg(any(feature = "pg-sweep", test))]
 pub fn build_drop_schema_sql(schema: &str) -> Result<String, String> {
     if !is_valid_test_schema_name(schema) {
         return Err(format!(
@@ -105,6 +112,7 @@ pub fn build_drop_schema_sql(schema: &str) -> Result<String, String> {
     Ok(format!("DROP SCHEMA IF EXISTS \"{schema}\" CASCADE"))
 }
 
+#[cfg(feature = "pg-sweep")]
 impl SchemaStore for PgSchemaStore {
     fn list_test_schemas(&mut self) -> Result<Vec<String>, String> {
         let rows = self
@@ -127,6 +135,7 @@ impl SchemaStore for PgSchemaStore {
 
 /// Returns true iff `name` is a strictly valid lowercase Postgres identifier starting
 /// with `idx_test_` (length <= 63, ASCII `[a-z0-9_]` only).
+#[cfg(any(feature = "pg-sweep", test))]
 pub fn is_valid_test_schema_name(name: &str) -> bool {
     name.starts_with(TEST_SCHEMA_PREFIX)
         && name.len() <= 63
@@ -135,10 +144,12 @@ pub fn is_valid_test_schema_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
+#[cfg(any(feature = "pg-sweep", test))]
 fn is_all_digits(seg: &str) -> bool {
     !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit())
 }
 
+#[cfg(any(feature = "pg-sweep", test))]
 fn parse_positive_pid(seg: &str) -> Option<u32> {
     if seg.is_empty() || seg.starts_with('0') || !seg.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -157,6 +168,7 @@ fn parse_positive_pid(seg: &str) -> Option<u32> {
 ///
 /// Returns `None` (fail-closed) when `name` is not a valid `idx_test_*` identifier
 /// or the candidate PID segment is invalid.
+#[cfg(any(feature = "pg-sweep", test))]
 pub fn extract_schema_pid(name: &str) -> Option<u32> {
     if !is_valid_test_schema_name(name) {
         return None;
@@ -182,6 +194,7 @@ pub fn extract_schema_pid(name: &str) -> Option<u32> {
 /// Local `kill(pid, 0)` liveness probes are only meaningful when Postgres runs on
 /// this host (Unix domain socket or loopback TCP). A remote cluster's live test
 /// schemas would appear orphaned locally and must never be dropped.
+#[cfg(feature = "pg-sweep")]
 pub fn check_local_pg_url(url: &str) -> Result<postgres::Config, String> {
     let cfg: postgres::Config = url
         .parse()
@@ -217,6 +230,7 @@ pub fn check_local_pg_url(url: &str) -> Result<postgres::Config, String> {
     Ok(cfg)
 }
 
+#[cfg(feature = "pg-sweep")]
 fn is_loopback_host(host: &str) -> bool {
     let h = host.trim();
     if h.is_empty() || h.eq_ignore_ascii_case("localhost") || h == "::1" || h == "[::1]" {
@@ -228,6 +242,7 @@ fn is_loopback_host(host: &str) -> bool {
 
 /// Classifies candidate schema names purely using the injected PID liveness probe.
 /// Fail-closed: invalid names, PID-less names, live PIDs, and unknown PID states are kept.
+#[cfg(any(feature = "pg-sweep", test))]
 pub fn classify_schemas<F>(schemas: &[String], apply: bool, is_alive: F) -> Vec<SchemaEntry>
 where
     F: Fn(u32) -> PidState,
@@ -285,6 +300,7 @@ where
 
 /// Maps the raw `kill(pid, 0)` errno outcome to [`PidState`].
 /// `EPERM` means the process exists under another UID, so it is strictly `Alive`.
+#[cfg(any(feature = "pg-sweep", test))]
 pub fn classify_kill_result(res: Result<(), rustix::io::Errno>) -> PidState {
     match res {
         Ok(()) => PidState::Alive,
@@ -295,6 +311,7 @@ pub fn classify_kill_result(res: Result<(), rustix::io::Errno>) -> PidState {
 }
 
 /// Safe `kill(pid, 0)` liveness probe via `rustix` (zero `unsafe`).
+#[cfg(any(feature = "pg-sweep", test))]
 pub fn probe_pid_state(pid: u32) -> PidState {
     let Ok(raw) = i32::try_from(pid) else {
         return PidState::Unknown;
@@ -306,6 +323,7 @@ pub fn probe_pid_state(pid: u32) -> PidState {
 }
 
 /// Executes a sweep against an arbitrary [`SchemaStore`] and PID probe.
+#[cfg(any(feature = "pg-sweep", test))]
 pub fn sweep_with_store<S, F>(
     store: &mut S,
     target: Option<String>,
@@ -390,15 +408,22 @@ pub fn format_report(r: &SweepSchemasReport) -> String {
 }
 
 enum PgTarget {
+    #[cfg(feature = "pg-sweep")]
     Url(String),
+    #[cfg(feature = "pg-sweep")]
     SocketDir(PathBuf),
+    #[cfg(not(feature = "pg-sweep"))]
+    Available,
     Unavailable(String),
 }
 
 fn resolve_pg_target(socket_dir: Option<&Path>) -> PgTarget {
     if let Some(dir) = socket_dir {
         if has_pg_socket(dir) {
+            #[cfg(feature = "pg-sweep")]
             return PgTarget::SocketDir(dir.to_path_buf());
+            #[cfg(not(feature = "pg-sweep"))]
+            return PgTarget::Available;
         }
         return PgTarget::Unavailable(format!("no Postgres socket found in {}", dir.display()));
     }
@@ -406,13 +431,22 @@ fn resolve_pg_target(socket_dir: Option<&Path>) -> PgTarget {
     if let Ok(url) = std::env::var("AGENT_INDEX_PG")
         && !url.trim().is_empty()
     {
+        #[cfg(feature = "pg-sweep")]
         return PgTarget::Url(url);
+        #[cfg(not(feature = "pg-sweep"))]
+        {
+            let _ = url;
+            return PgTarget::Available;
+        }
     }
 
     if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
         let dir = PathBuf::from(home).join(DEFAULT_SOCKET_REL);
         if has_pg_socket(&dir) {
+            #[cfg(feature = "pg-sweep")]
             return PgTarget::SocketDir(dir);
+            #[cfg(not(feature = "pg-sweep"))]
+            return PgTarget::Available;
         }
         return PgTarget::Unavailable(format!(
             "no Postgres socket at {} and AGENT_INDEX_PG is unset",
@@ -442,6 +476,7 @@ fn has_pg_socket(dir: &Path) -> bool {
 /// Redacts credentials from Postgres URIs (`scheme://user:pass@host`,
 /// `?password=...` / `&password=...`) and libpq key-value connection strings
 /// (`password=...` bare or single-quoted).
+#[cfg(any(feature = "pg-sweep", test))]
 pub fn redacted_url(url: &str) -> String {
     if let Some(scheme_pos) = url.find("://") {
         let after_scheme = scheme_pos + 3;
@@ -566,6 +601,7 @@ pub fn run(args: &SweepSchemasArgs) -> Result<(), String> {
             errors: 0,
             schemas: Vec::new(),
         },
+        #[cfg(feature = "pg-sweep")]
         PgTarget::Url(url) => {
             let cfg = check_local_pg_url(&url)?;
             let client = cfg
@@ -579,6 +615,7 @@ pub fn run(args: &SweepSchemasArgs) -> Result<(), String> {
                 probe_pid_state,
             )?
         }
+        #[cfg(feature = "pg-sweep")]
         PgTarget::SocketDir(dir) => {
             let mut cfg = postgres::Config::new();
             cfg.host_path(&dir).dbname(DEFAULT_DB_NAME);
@@ -592,6 +629,13 @@ pub fn run(args: &SweepSchemasArgs) -> Result<(), String> {
                 args.apply,
                 probe_pid_state,
             )?
+        }
+        #[cfg(not(feature = "pg-sweep"))]
+        PgTarget::Available => {
+            return Err(
+                "xtask was built without the `pg-sweep` feature; rerun with `cargo run -p xtask --features pg-sweep -- sweep-test-schemas ...`"
+                    .to_string(),
+            );
         }
     };
 
@@ -656,6 +700,7 @@ mod tests {
         assert!(!is_valid_test_schema_name("idx_test_UPPER_123"));
     }
 
+    #[cfg(feature = "pg-sweep")]
     #[test]
     fn check_local_pg_url_accepts_unix_and_loopback_and_refuses_remote_tcp_and_hostaddr() {
         assert!(check_local_pg_url("postgresql:///devindex?host=/run/pg").is_ok());
