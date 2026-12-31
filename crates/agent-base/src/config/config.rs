@@ -208,7 +208,7 @@ pub struct ResumeConfig {
     /// Empty (the default) disables the readiness gate.
     pub ready_command: Vec<String>,
     /// Maximum time to wait for `ready_command` to finish.
-    /// Default: `120s` (`2m`). `Duration::ZERO` waits without a timeout.
+    /// Default: `120s` (`2m`). Must be positive.
     pub ready_timeout: Duration,
 }
 
@@ -224,6 +224,9 @@ impl Default for ResumeConfig {
 impl ResumeConfig {
     /// Validates `resume.ready_command` and `resume.ready_timeout`.
     pub fn validate(&self) -> anyhow::Result<()> {
+        if self.ready_timeout.is_zero() {
+            anyhow::bail!("resume.ready_timeout: must be positive (e.g. \"2m\", \"5m\")");
+        }
         if let Some(prog) = self.ready_command.first() {
             if prog.trim().is_empty() {
                 anyhow::bail!("resume.ready_command[0]: program path must not be empty");
@@ -1515,9 +1518,9 @@ impl Config {
                                         crate::gostd::strconv::quote(trimmed)
                                     )
                                 })?;
-                            if ns < 0 {
+                            if ns <= 0 {
                                 anyhow::bail!(
-                                    "resume.ready_timeout: must not be negative (got {})",
+                                    "resume.ready_timeout: must be positive (got {})",
                                     crate::gostd::strconv::quote(trimmed)
                                 );
                             }
@@ -1533,8 +1536,8 @@ impl Config {
                                 "resume.ready_timeout: expected duration string or integer nanoseconds"
                             )
                         })?;
-                        if ns < 0 {
-                            anyhow::bail!("resume.ready_timeout: must not be negative (got {ns})");
+                        if ns <= 0 {
+                            anyhow::bail!("resume.ready_timeout: must be positive (got {ns})");
                         }
                         self.resume.ready_timeout = Duration::from_nanos(ns as u64);
                         if let Some(m) = meta.as_deref_mut() {

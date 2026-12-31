@@ -541,7 +541,7 @@ fn config_resume_ready_settings_and_validation() {
         "expected formatted argv in human table:\n{human}"
     );
 
-    // Validation failures: empty program, negative duration, non-string argv item.
+    // Validation failures: empty program, zero/negative duration, non-string argv item.
     for (bad_json, want) in [
         (
             r#"{"resume":{"ready_command":[""]}}"#,
@@ -551,6 +551,11 @@ fn config_resume_ready_settings_and_validation() {
             r#"{"resume":{"ready_command":[42]}}"#,
             "resume.ready_command[0]",
         ),
+        (
+            r#"{"resume":{"ready_timeout":"0s"}}"#,
+            "resume.ready_timeout",
+        ),
+        (r#"{"resume":{"ready_timeout":0}}"#, "resume.ready_timeout"),
         (
             r#"{"resume":{"ready_timeout":"-5s"}}"#,
             "resume.ready_timeout",

@@ -524,6 +524,9 @@ impl agent_termd::Ops for GoneTerm {
 #[cfg(unix)]
 #[test]
 fn test_resume_all_ready_command_protocol_dry_run_and_short_circuit() {
+    let _int_guard = super::signals::INTERRUPT_TESTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut env = TestEnv::new();
     env.ctx.set_termd(std::sync::Arc::new(GoneTerm::new()));
     env.store()
@@ -631,8 +634,43 @@ fn test_resume_all_ready_command_protocol_dry_run_and_short_circuit() {
 }
 
 #[cfg(unix)]
+fn pid_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 only checks whether `pid` exists.
+    let rc = unsafe { libc::kill(pid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(unix)]
+fn wait_for_pid_file(path: &std::path::Path) -> i32 {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(pid) = text.trim().parse::<i32>()
+            && pid > 0
+        {
+            return pid;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "pid file {} never populated",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn test_resume_all_ready_command_refusal_failure_timeout_and_bypass() {
+    let _int_guard = super::signals::INTERRUPT_TESTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut env = TestEnv::new();
     env.ctx.set_termd(std::sync::Arc::new(GoneTerm::new()));
     gone_agent(
@@ -656,10 +694,54 @@ fn test_resume_all_ready_command_refusal_failure_timeout_and_bypass() {
         "fail.sh",
         "#!/bin/sh\necho 'network unreachable' >&2\nexit 7\n",
     );
+    let hang_pid_file = tmp.path().join("hang.pid");
     let hang_script = write_exec_script(
         tmp.path(),
         "hang.sh",
-        "#!/bin/sh\nprintf '{\"ready\":false,\"detail\":\"still waiting\"}\\n'\nsleep 30 &\nwait\n",
+        &format!(
+            "#!/bin/sh\n\
+             printf '{{\"ready\":false,\"detail\":\"still waiting\"}}\\n'\n\
+             sleep 30 &\n\
+             echo $! > '{}'\n\
+             wait\n",
+            hang_pid_file.display()
+        ),
+    );
+    let trap_pid_file = tmp.path().join("trap.pid");
+    let trap_script = write_exec_script(
+        tmp.path(),
+        "trap.sh",
+        &format!(
+            "#!/bin/sh\n\
+             (trap '' TERM; sleep 30 & echo $! > '{}'; wait) &\n\
+             wait\n",
+            trap_pid_file.display()
+        ),
+    );
+    let setsid_pid_file = tmp.path().join("setsid.pid");
+    let setsid_script = write_exec_script(
+        tmp.path(),
+        "setsid.sh",
+        &format!(
+            "#!/bin/sh\n\
+             setsid sleep 30 </dev/null &\n\
+             echo $! > '{}'\n\
+             sleep 30\n",
+            setsid_pid_file.display()
+        ),
+    );
+    let bg_exit_pid_file = tmp.path().join("bg_exit.pid");
+    let bg_exit_script = write_exec_script(
+        tmp.path(),
+        "bg_exit.sh",
+        &format!(
+            "#!/bin/sh\n\
+             sleep 30 &\n\
+             echo $! > '{}'\n\
+             printf '{{\"ready\":true,\"detail\":\"daemon spawned\"}}\\n'\n\
+             exit 0\n",
+            bg_exit_pid_file.display()
+        ),
     );
 
     let resumed_count = std::sync::atomic::AtomicUsize::new(0);
@@ -677,7 +759,7 @@ fn test_resume_all_ready_command_refusal_failure_timeout_and_bypass() {
         };
     let bg = Context::background();
 
-    // Exit 0 with ready:false must fail and launch 0 agents.
+    // 1) Exit 0 with ready:false must fail and launch 0 agents.
     let mut cfg = env.ctx.cfg().clone();
     cfg.resume.ready_command = vec![refuse_script];
     cfg.resume.ready_timeout = Duration::from_secs(5);
@@ -694,7 +776,7 @@ fn test_resume_all_ready_command_refusal_failure_timeout_and_bypass() {
     );
     assert_eq!(resumed_count.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-    // Non-zero exit must fail with stderr detail and launch 0 agents.
+    // 2) Non-zero exit must fail with stderr detail and launch 0 agents.
     cfg.resume.ready_command = vec![fail_script];
     env.ctx.replace_cfg(cfg.clone());
     let err = format!(
@@ -709,27 +791,219 @@ fn test_resume_all_ready_command_refusal_failure_timeout_and_bypass() {
     );
     assert_eq!(resumed_count.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-    // Timeout kills process group and launches 0 agents.
+    // 3) Timeout kills process group promptly (proves kill happened, not sleep expiry).
     cfg.resume.ready_command = vec![hang_script];
-    cfg.resume.ready_timeout = Duration::from_millis(150);
+    cfg.resume.ready_timeout = Duration::from_millis(200);
     env.ctx.replace_cfg(cfg.clone());
+    let t0 = std::time::Instant::now();
     let err = format!(
         "{:#}",
         run_resume_all_with(&env.ctx, &bg, false, "", false, false, &opts(&one, 2)).unwrap_err()
     );
+    let elapsed = t0.elapsed();
     assert!(
         err.contains("timed out")
             && err.contains("still waiting")
             && err.contains("--no-ready-check"),
         "unexpected timeout error: {err}"
     );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "timeout did not kill child promptly: elapsed={elapsed:?}"
+    );
+    if let Ok(text) = std::fs::read_to_string(&hang_pid_file)
+        && let Ok(pid) = text.trim().parse::<i32>()
+    {
+        assert!(!pid_alive(pid), "timeout left child pid {pid} alive");
+    }
     assert_eq!(resumed_count.load(std::sync::atomic::Ordering::SeqCst), 0);
 
-    // --no-ready-check bypasses the hanging/failing command and resumes cleanly.
+    // 4) D2a: group member trapping SIGTERM is unconditionally SIGKILLed after leader teardown.
+    cfg.resume.ready_command = vec![trap_script];
+    cfg.resume.ready_timeout = Duration::from_millis(200);
+    env.ctx.replace_cfg(cfg.clone());
+    let t0 = std::time::Instant::now();
+    let err = format!(
+        "{:#}",
+        run_resume_all_with(&env.ctx, &bg, false, "", false, false, &opts(&one, 2)).unwrap_err()
+    );
+    let elapsed = t0.elapsed();
+    assert!(err.contains("timed out"), "expected timeout error: {err}");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "TERM-trapping member hung timeout teardown: elapsed={elapsed:?}"
+    );
+    if let Ok(text) = std::fs::read_to_string(&trap_pid_file)
+        && let Ok(pid) = text.trim().parse::<i32>()
+    {
+        assert!(
+            !pid_alive(pid),
+            "TERM-trapping group member pid {pid} survived SIGKILL"
+        );
+    }
+    assert_eq!(resumed_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 5) D2b: setsid descendant holding stdout open cannot hang timeout return.
+    cfg.resume.ready_command = vec![setsid_script];
+    cfg.resume.ready_timeout = Duration::from_millis(200);
+    env.ctx.replace_cfg(cfg.clone());
+    let t0 = std::time::Instant::now();
+    let err = format!(
+        "{:#}",
+        run_resume_all_with(&env.ctx, &bg, false, "", false, false, &opts(&one, 2)).unwrap_err()
+    );
+    let elapsed = t0.elapsed();
+    if let Ok(text) = std::fs::read_to_string(&setsid_pid_file)
+        && let Ok(pid) = text.trim().parse::<i32>()
+    {
+        // Clean up the test's own setsid sleep process immediately.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+    assert!(err.contains("timed out"), "expected timeout error: {err}");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "setsid descendant hung timeout return: elapsed={elapsed:?}"
+    );
+    assert_eq!(resumed_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 6) D1: exit 0 with a background child holding stdout open returns promptly (bounded EOF drain).
+    cfg.resume.ready_command = vec![bg_exit_script];
+    cfg.resume.ready_timeout = Duration::from_secs(5);
+    env.ctx.replace_cfg(cfg.clone());
+    let t0 = std::time::Instant::now();
+    run_resume_all_with(&env.ctx, &bg, false, "", false, false, &opts(&one, 2)).unwrap();
+    let elapsed = t0.elapsed();
+    if let Ok(text) = std::fs::read_to_string(&bg_exit_pid_file)
+        && let Ok(pid) = text.trim().parse::<i32>()
+    {
+        // Clean up the test's own backgrounded sleep process immediately.
+        unsafe {
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "exit 0 with surviving pipe holder hung: elapsed={elapsed:?}"
+    );
+    assert_eq!(resumed_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // 7) --no-ready-check bypasses a failing command and resumes cleanly.
+    cfg.resume.ready_command = vec![tmp.path().join("fail.sh").to_string_lossy().into_owned()];
+    env.ctx.replace_cfg(cfg);
     let mut bypass = opts(&one, 2);
     bypass.no_ready_check = true;
     run_resume_all_with(&env.ctx, &bg, false, "", false, false, &bypass).unwrap();
-    assert_eq!(resumed_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(resumed_count.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_resume_all_ready_command_interrupt_kills_group_and_ignores_large_stdin() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let _int_guard = super::signals::INTERRUPT_TESTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut env = TestEnv::new();
+    env.ctx.set_termd(Arc::new(GoneTerm::new()));
+
+    // Create 128 gone agents (~15+ KiB stdin payload) to also exercise
+    // large-payload stdin handling when a command exits immediately.
+    for i in 0..128 {
+        gone_agent(
+            &env,
+            &format!("ag-{i:03}"),
+            "",
+            "agy",
+            "",
+            &format!("sess-{i:03}"),
+            StatusReport::default(),
+        );
+    }
+
+    let tmp = super::testenv::temp_dir("resume-ready-int-");
+    let fast_exit = write_exec_script(tmp.path(), "fast.sh", "#!/bin/sh\nexit 0\n");
+    let int_pid_file = tmp.path().join("int.pid");
+    let int_script = write_exec_script(
+        tmp.path(),
+        "int.sh",
+        &format!(
+            "#!/bin/sh\n\
+             sleep 30 &\n\
+             echo $! > '{}'\n\
+             wait\n",
+            int_pid_file.display()
+        ),
+    );
+
+    let resumed = Arc::new(AtomicUsize::new(0));
+    let resumed_cb = Arc::clone(&resumed);
+    let one = move |_: &Ctx,
+                    _: &Context,
+                    name: &str,
+                    _: bool,
+                    _: bool|
+          -> anyhow::Result<ResumeResponse> {
+        resumed_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(ResumeResponse {
+            name: name.into(),
+            backend: "agy".into(),
+            session_id: format!("sess-{name}"),
+            cwd: "/w".into(),
+            status: "idle".into(),
+            ..Default::default()
+        })
+    };
+    let bg = Context::background();
+
+    // 1) Stdin-ignoring command with 128 agents succeeds cleanly without EPIPE error.
+    let mut cfg = env.ctx.cfg().clone();
+    cfg.resume.ready_command = vec![fast_exit];
+    cfg.resume.ready_timeout = Duration::from_secs(5);
+    env.ctx.replace_cfg(cfg.clone());
+    run_resume_all_with(&env.ctx, &bg, false, "", false, false, &opts(&one, 4)).unwrap();
+    assert_eq!(resumed.load(Ordering::SeqCst), 128);
+
+    // 2) D4: Ctrl-C / SIGINT terminates the isolated process group and leaves no orphan.
+    resumed.store(0, Ordering::SeqCst);
+    cfg.resume.ready_command = vec![int_script];
+    cfg.resume.ready_timeout = Duration::from_secs(30);
+    env.ctx.replace_cfg(cfg);
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done_bg = Arc::clone(&done);
+    let pid_file_bg = int_pid_file.clone();
+    let t0 = std::time::Instant::now();
+    let mut child_pid = 0;
+    let res = std::thread::scope(|scope| {
+        let killer = scope.spawn(move || {
+            let pid = wait_for_pid_file(&pid_file_bg);
+            super::signals::interrupt_until(|| done_bg.load(Ordering::SeqCst));
+            pid
+        });
+        let r = run_resume_all_with(&env.ctx, &bg, false, "", false, false, &opts(&one, 4));
+        done.store(true, Ordering::SeqCst);
+        child_pid = killer.join().unwrap();
+        r
+    });
+    let elapsed = t0.elapsed();
+    let err = format!("{:#}", res.expect_err("interrupt must fail ready check"));
+    assert!(
+        err.contains("interrupted"),
+        "expected interrupted error: {err}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "interrupt took too long: {elapsed:?}"
+    );
+    assert!(
+        !pid_alive(child_pid),
+        "interrupt left child pid {child_pid} orphaned"
+    );
+    assert_eq!(resumed.load(Ordering::SeqCst), 0);
 }
 
 #[test]

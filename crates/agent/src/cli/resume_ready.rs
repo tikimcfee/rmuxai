@@ -7,7 +7,7 @@
 //!
 //! Protocol:
 //! - Request (stdin, then EOF): JSON object
-//!   `{"version":1,"host":"<host>","timeout_ms":<u64|null>,"agents":[{"name",...}]}`.
+//!   `{"version":1,"host":"<host>","timeout_ms":<u64>,"agents":[{"name",...}]}`.
 //!   Simple tools may ignore stdin (`BrokenPipe` is ignored).
 //! - Progress & report (stdout, line-delimited):
 //!   - JSON objects with boolean `"ready"` (and optional string `"detail"`)
@@ -18,19 +18,26 @@
 //! - Outcome:
 //!   - Exit `0` is ready unless the last structured JSON report explicitly
 //!     returned `"ready": false`.
-//!   - Non-zero exit or timeout fails `agent resume --all` before any agent
-//!     starts, naming the last detail / stderr and `--no-ready-check`.
+//!   - Non-zero exit, timeout, or Ctrl-C/SIGTERM fails `agent resume --all`
+//!     before any agent starts, terminating the command's process group
+//!     (`SIGTERM` -> grace -> unconditional `SIGKILL`) and naming the last
+//!     detail / stderr and `--no-ready-check`.
+//!   - Pipe draining after the leader exits is strictly bounded so a
+//!     backgrounded helper or `setsid` descendant holding stdout/stderr open
+//!     cannot hang `agent resume --all`.
 
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use agent_base::gostd::strconv::quote;
 use agent_base::gostd::time::format_duration;
 use serde::Serialize;
 
 use super::root::Ctx;
+use super::signals;
 
 /// Protocol version sent in the stdin JSON request.
 pub const READY_PROTOCOL_VERSION: u32 = 1;
@@ -41,8 +48,13 @@ const MAX_LINE_BYTES: usize = 64 * 1024;
 /// Maximum bytes retained from stderr for error diagnostics.
 const MAX_STDERR_BYTES: usize = 8 * 1024;
 
-/// Grace period after `SIGTERM` before `SIGKILL` on timeout.
+/// Grace period after `SIGTERM` before unconditional `SIGKILL` on timeout/interrupt.
 const KILL_GRACE: Duration = Duration::from_millis(500);
+
+/// Maximum time to wait for stdout/stderr EOF after the leader process exits,
+/// so normal buffered final lines are never missed while surviving grandchildren
+/// holding pipe FDs open cannot block indefinitely.
+const EOF_DRAIN_GRACE: Duration = Duration::from_millis(200);
 
 /// One agent scheduled to be resumed by `agent resume --all`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -167,15 +179,21 @@ pub fn dry_run_ready_line(argv: &[String], timeout: Duration) -> String {
     }
 }
 
+enum WaitOutcome {
+    Exited,
+    TimedOut,
+    Interrupted,
+}
+
 /// Executes `argv` under the pre-resume readiness protocol.
 pub fn run_ready_command(
     ctx: &Ctx,
     argv: &[String],
     timeout: Duration,
     req: &ReadyRequest,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<()> {
     let Some(prog) = argv.first() else {
-        return Ok(None);
+        return Ok(());
     };
     let req_bytes = serde_json::to_vec(req)?;
 
@@ -190,6 +208,11 @@ pub fn run_ready_command(
         cmd.process_group(0);
     }
 
+    // Install Ctrl-C / SIGTERM / SIGHUP handlers before spawning so an
+    // interrupt tears down the isolated child process group instead of
+    // orphaning it.
+    let interrupts = signals::Interrupts::with_wake().ok();
+
     let mut child = cmd.spawn().map_err(|e| {
         anyhow::anyhow!(
             "starting resume ready command {}: {e} (pass --no-ready-check to skip)",
@@ -197,30 +220,42 @@ pub fn run_ready_command(
         )
     })?;
     let pid = child.id();
-    let mut stdin = child.stdin.take();
+    let stdin = child.stdin.take();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    let quiet = ctx.quiet();
-    let mut stdout_state = ReadyStdoutState::default();
-    let mut stderr_tail = String::new();
-    let mut timed_out = false;
-    let mut wait_res: Option<std::io::Result<ExitStatus>> = None;
-
-    std::thread::scope(|scope| {
-        // Write request JSON on a dedicated thread and close stdin immediately
-        // so large payloads can never deadlock against stdout/stderr.
-        let stdin_handle = scope.spawn(move || {
-            if let Some(mut s) = stdin.take() {
+    // Write request JSON on a detached thread and close stdin immediately so
+    // large payloads or a surviving pipe holder can never deadlock or block
+    // teardown.
+    if let Some(mut s) = stdin {
+        let _ = std::thread::Builder::new()
+            .name("resume-ready-stdin".into())
+            .spawn(move || {
                 let _ = s.write_all(&req_bytes);
                 let _ = s.write_all(b"\n");
                 let _ = s.flush();
-            }
-        });
+            });
+    }
 
-        let stdout_handle = scope.spawn(move || {
-            let mut state = ReadyStdoutState::default();
-            if let Some(out) = stdout {
+    let stdout_state = Arc::new(Mutex::new(ReadyStdoutState::default()));
+    let stderr_ring = Arc::new(Mutex::new(VecDeque::<u8>::new()));
+    let (stdout_eof_tx, stdout_eof_rx) = mpsc::sync_channel::<()>(1);
+    let (stderr_eof_tx, stderr_eof_rx) = mpsc::sync_channel::<()>(1);
+    let (progress_tx, progress_rx) = mpsc::channel::<String>();
+
+    let quiet = ctx.quiet();
+
+    // Detached stdout reader: pushes structured/plain updates into shared state
+    // and forwards progress messages via channel (so the main thread writes to
+    // `ctx` without needing `'static` borrows). If a background grandchild keeps
+    // stdout open after the leader exits, the main thread bounds its EOF wait
+    // rather than blocking forever on join.
+    if let Some(out) = stdout {
+        let state = Arc::clone(&stdout_state);
+        let ptx = progress_tx;
+        let _ = std::thread::Builder::new()
+            .name("resume-ready-stdout".into())
+            .spawn(move || {
                 let mut reader = BufReader::new(out);
                 let mut buf = Vec::new();
                 loop {
@@ -243,92 +278,159 @@ pub fn run_ready_command(
                                             }
                                             None => "resume ready: ready\n".to_owned(),
                                         };
-                                        ctx.write_err_best_effort(&msg);
+                                        let _ = ptx.send(msg);
                                     }
-                                    state.last_structured = Some((ready, detail));
+                                    if let Ok(mut st) = state.lock() {
+                                        st.last_structured = Some((ready, detail));
+                                    }
                                 }
                                 ReadyLine::Plain(text) => {
                                     if !quiet {
-                                        ctx.write_err_best_effort(&format!(
-                                            "resume ready: {text}\n"
-                                        ));
+                                        let _ = ptx.send(format!("resume ready: {text}\n"));
                                     }
-                                    state.last_plain = Some(text);
+                                    if let Ok(mut st) = state.lock() {
+                                        st.last_plain = Some(text);
+                                    }
                                 }
                             }
                         }
                         Err(_) => break,
                     }
                 }
-            }
-            state
-        });
+                let _ = stdout_eof_tx.send(());
+            });
+    } else {
+        drop(progress_tx);
+        let _ = stdout_eof_tx.send(());
+    }
 
-        let stderr_handle = scope.spawn(move || {
-            if let Some(err) = stderr {
-                read_tail_bounded(err, MAX_STDERR_BYTES)
-            } else {
-                String::new()
-            }
-        });
-
-        let (tx, rx) = mpsc::sync_channel(1);
-        let waiter_handle = scope.spawn(move || {
-            let status = child.wait();
-            let _ = tx.send(status);
-        });
-
-        if timeout.is_zero() {
-            wait_res = rx.recv().ok();
-        } else {
-            match rx.recv_timeout(timeout) {
-                Ok(res) => {
-                    wait_res = Some(res);
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    timed_out = true;
-                    terminate_process_group(pid, false);
-                    if let Ok(res) = rx.recv_timeout(KILL_GRACE) {
-                        wait_res = Some(res);
-                    } else {
-                        terminate_process_group(pid, true);
-                        wait_res = rx.recv().ok();
+    if let Some(err) = stderr {
+        let ring = Arc::clone(&stderr_ring);
+        let _ = std::thread::Builder::new()
+            .name("resume-ready-stderr".into())
+            .spawn(move || {
+                let mut r = err;
+                let mut buf = [0u8; 4096];
+                loop {
+                    match r.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            if let Ok(mut q) = ring.lock() {
+                                for &b in &buf[..n] {
+                                    if q.len() == MAX_STDERR_BYTES {
+                                        q.pop_front();
+                                    }
+                                    q.push_back(b);
+                                }
+                            }
+                        }
+                        Err(_) => break,
                     }
                 }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {}
+                let _ = stderr_eof_tx.send(());
+            });
+    } else {
+        let _ = stderr_eof_tx.send(());
+    }
+
+    // Event-driven exit pipe so `poll(2)` can simultaneously watch leader exit,
+    // `Interrupts` self-pipe, and the exact deadline without any polling loop.
+    let (exit_rd, exit_wr) = signals::nonblocking_pipe()?;
+    let (exit_tx, exit_rx) = mpsc::sync_channel::<std::io::Result<ExitStatus>>(1);
+    let waiter_handle = std::thread::Builder::new()
+        .name("resume-ready-wait".into())
+        .spawn(move || {
+            let status = child.wait();
+            let _ = exit_tx.send(status);
+            let byte: u8 = 1;
+            use std::os::fd::AsRawFd as _;
+            // SAFETY: writing one byte to the owned non-blocking pipe write end.
+            let _ = unsafe { libc::write(exit_wr.as_raw_fd(), (&byte as *const u8).cast(), 1) };
+            drop(exit_wr);
+        })?;
+
+    let flush_progress = |rx: &mpsc::Receiver<String>| {
+        while let Ok(msg) = rx.try_recv() {
+            ctx.write_err_best_effort(&msg);
+        }
+    };
+
+    let outcome = wait_for_leader_or_signal(
+        &exit_rd,
+        interrupts.as_ref(),
+        timeout,
+        &progress_rx,
+        &flush_progress,
+    );
+
+    let wait_res = match outcome {
+        WaitOutcome::Exited => exit_rx.recv().ok(),
+        WaitOutcome::TimedOut | WaitOutcome::Interrupted => {
+            // Escalate TERM -> grace -> UNCONDITIONAL KILL on the entire
+            // process group: even if the leader exits promptly on SIGTERM, a
+            // group member trapping SIGTERM must still be killed.
+            terminate_process_group(pid, false);
+            match exit_rx.recv_timeout(KILL_GRACE) {
+                Ok(res) => {
+                    terminate_process_group(pid, true);
+                    Some(res)
+                }
+                Err(_) => {
+                    terminate_process_group(pid, true);
+                    exit_rx.recv().ok()
+                }
             }
         }
+    };
+    let _ = waiter_handle.join();
 
-        let _ = waiter_handle.join();
-        let _ = stdin_handle.join();
-        if let Ok(st) = stdout_handle.join() {
-            stdout_state = st;
+    // Bounded EOF drain: normal processes close stdout/stderr on exit so this
+    // wakes in <1 ms with every final line captured; if a backgrounded child
+    // or `setsid` descendant holds pipe FDs open, return promptly at the cap.
+    let drain_deadline = Instant::now() + EOF_DRAIN_GRACE;
+    for eof_rx in [&stdout_eof_rx, &stderr_eof_rx] {
+        let rem = drain_deadline.saturating_duration_since(Instant::now());
+        if !rem.is_zero() {
+            let _ = eof_rx.recv_timeout(rem);
         }
-        if let Ok(tail) = stderr_handle.join() {
-            stderr_tail = tail;
-        }
-    });
+    }
+    flush_progress(&progress_rx);
 
-    if timed_out {
-        let structured_detail = stdout_state
-            .last_structured
-            .as_ref()
-            .and_then(|(_, d)| d.as_deref());
-        let detail = best_detail(
-            structured_detail,
-            stdout_state.last_plain.as_deref(),
-            &stderr_tail,
-        );
-        match detail {
-            Some(why) => anyhow::bail!(
-                "resume ready check timed out after {} ({prog}): {why} (pass --no-ready-check to skip)",
-                format_duration(timeout)
-            ),
-            None => anyhow::bail!(
-                "resume ready check timed out after {} ({prog}) (pass --no-ready-check to skip)",
-                format_duration(timeout)
-            ),
+    let final_stdout = stdout_state.lock().map(|s| s.clone()).unwrap_or_default();
+    let final_stderr = stderr_ring
+        .lock()
+        .map(|q| {
+            let bytes: Vec<u8> = q.iter().copied().collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        })
+        .unwrap_or_default();
+
+    match outcome {
+        WaitOutcome::TimedOut => {
+            let structured_detail = final_stdout
+                .last_structured
+                .as_ref()
+                .and_then(|(_, d)| d.as_deref());
+            let detail = best_detail(
+                structured_detail,
+                final_stdout.last_plain.as_deref(),
+                &final_stderr,
+            );
+            match detail {
+                Some(why) => anyhow::bail!(
+                    "resume ready check timed out after {} ({prog}): {why} (pass --no-ready-check to skip)",
+                    format_duration(timeout)
+                ),
+                None => anyhow::bail!(
+                    "resume ready check timed out after {} ({prog}) (pass --no-ready-check to skip)",
+                    format_duration(timeout)
+                ),
+            }
         }
+        WaitOutcome::Interrupted => {
+            anyhow::bail!("resume ready check interrupted ({prog})");
+        }
+        WaitOutcome::Exited => {}
     }
 
     let status = match wait_res {
@@ -336,7 +438,79 @@ pub fn run_ready_command(
         Some(Err(e)) => anyhow::bail!("waiting for resume ready command {prog}: {e}"),
         None => anyhow::bail!("waiting for resume ready command {prog}: waiter stopped"),
     };
-    evaluate_ready_exit(prog, status, &stdout_state, &stderr_tail)
+    evaluate_ready_exit(prog, status, &final_stdout, &final_stderr)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn wait_for_leader_or_signal(
+    exit_rd: &std::os::fd::OwnedFd,
+    interrupts: Option<&signals::Interrupts>,
+    timeout: Duration,
+    progress_rx: &mpsc::Receiver<String>,
+    flush_progress: &impl Fn(&mpsc::Receiver<String>),
+) -> WaitOutcome {
+    use std::os::fd::AsRawFd as _;
+
+    let deadline = (!timeout.is_zero()).then(|| Instant::now() + timeout);
+    let wake_fd = interrupts.and_then(signals::Interrupts::wake_fd);
+
+    loop {
+        flush_progress(progress_rx);
+        if interrupts.is_some_and(signals::Interrupts::fired) {
+            return WaitOutcome::Interrupted;
+        }
+        let poll_ms: libc::c_int = match deadline {
+            Some(dl) => {
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return WaitOutcome::TimedOut;
+                }
+                // Cap single poll slice to 50ms only to flush streamed progress
+                // lines promptly to stderr while keeping deadline exact.
+                rem.min(Duration::from_millis(50))
+                    .as_millis()
+                    .clamp(1, i32::MAX as u128) as libc::c_int
+            }
+            None => 50,
+        };
+
+        let mut fds = [
+            libc::pollfd {
+                fd: exit_rd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: wake_fd.unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds = if wake_fd.is_some() { 2 } else { 1 };
+        // SAFETY: `fds` points to `nfds` valid `pollfd` entries.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), nfds, poll_ms) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                if interrupts.is_some_and(signals::Interrupts::fired) {
+                    return WaitOutcome::Interrupted;
+                }
+                continue;
+            }
+            // Unexpected poll error: fall through and re-check deadline/exit.
+            continue;
+        }
+        if fds[0].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+            return WaitOutcome::Exited;
+        }
+        if nfds == 2
+            && (fds[1].revents & libc::POLLIN != 0)
+            && interrupts.is_some_and(signals::Interrupts::fired)
+        {
+            return WaitOutcome::Interrupted;
+        }
+    }
 }
 
 fn best_detail(structured: Option<&str>, plain: Option<&str>, stderr_tail: &str) -> Option<String> {
@@ -393,27 +567,6 @@ fn read_line_bounded<R: BufRead>(
         let consume = buf.len();
         reader.consume(consume);
     }
-}
-
-fn read_tail_bounded<R: Read>(mut reader: R, max_bytes: usize) -> String {
-    let mut ring = std::collections::VecDeque::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                for &b in &buf[..n] {
-                    if ring.len() == max_bytes {
-                        ring.pop_front();
-                    }
-                    ring.push_back(b);
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    let bytes: Vec<u8> = ring.into_iter().collect();
-    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 fn terminate_process_group(pid: u32, force: bool) {
@@ -483,10 +636,6 @@ mod tests {
         assert_eq!(
             dry_run_ready_line(&["/bin/true".into()], Duration::from_secs(120)),
             "ready check: would run /bin/true (timeout 2m0s)"
-        );
-        assert_eq!(
-            dry_run_ready_line(&["/bin/true".into()], Duration::ZERO),
-            "ready check: would run /bin/true (no timeout)"
         );
     }
 

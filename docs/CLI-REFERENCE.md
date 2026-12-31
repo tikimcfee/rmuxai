@@ -495,16 +495,18 @@ the argv directly (no shell) before pre-warming `g3d-termd` or launching any
 agent:
 
 - **Request (stdin, then EOF):** JSON object
-  `{"version":1,"host":"<host>","timeout_ms":<u64|null>,"agents":[{"name","backend","cwd","namespace"}]}`
+  `{"version":1,"host":"<host>","timeout_ms":<u64>,"agents":[{"name","backend","cwd","namespace"}]}`
   (`BrokenPipe` is ignored, so simple tools that ignore stdin work as-is).
 - **Progress & report (stdout, line-delimited):** optional JSON objects with
   boolean `"ready"` and optional string `"detail"` (or plain status lines),
   forwarded to stderr unless `-q`.
 - **Outcome:** exit `0` proceeds unless the final structured JSON line
-  explicitly reported `"ready": false`. Non-zero exit or timeout terminates
-  the command's process group and fails `agent resume --all` before any agent
-  starts; `--no-ready-check` bypasses the gate for a single run, and
-  `--dry-run` prints the command it would run without executing it.
+  explicitly reported `"ready": false`. Non-zero exit, timeout
+  (`resume.ready_timeout`, default `2m`, must be positive), or Ctrl-C
+  terminates the command's process group (`SIGTERM` then `SIGKILL`) and fails
+  `agent resume --all` before any agent starts; `--no-ready-check` bypasses
+  the gate for a single run, and `--dry-run` prints the command it would run
+  without executing it.
 
 ### Turn-boundary restart and compact
 
@@ -1076,6 +1078,8 @@ CLI flags always override `config.json` for a single run:
 | `spawn.effort` | string | `""` | `agent spawn --effort` (`low`, `medium`, `high`, `xhigh`, `max`) |
 | `spawn.models.<backend>` | string | `""` | `agent spawn --model` per backend (`claude`, `agy`, ...) |
 | `focus.for_bot` | string | `""` | `agent focus --client <c> <target> --for-bot` (target sets only) |
+| `resume.ready_command` | string[] | `[]` (`(unset)`) | external pre-resume readiness argv for `agent resume --all` (`--no-ready-check` bypasses) |
+| `resume.ready_timeout` | string / int (ns) | `"2m0s"` | positive timeout for `resume.ready_command` |
 | `tasks.checks.<source>` | string / object | none | `agent task config checks` (script name or `{ name, sha256 }`; restart-required) |
 
 **Job memory limits & flag-only options:** `--no-protect` and `--no-limit-ok` are strictly per-call CLI flags (not config keys), and `"infinity"` is accepted only via `--memory-*` flags, never `config.json`. Where systemd user scopes are unavailable (for example on macOS or containers without a systemd user manager), any configured `run.memory_*` limit fails the run naming the config key(s) unless overridden with `--memory-* ""` or `--no-limit-ok`.

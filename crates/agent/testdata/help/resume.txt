@@ -29,7 +29,7 @@ refused. --all is this host's: run agent resume --all on another host to
 resume its agents.
 
 If <data dir>/config.json sets resume.ready_command (an argv array; optional
-resume.ready_timeout, default 2m, 0 for no timeout), --all runs that external
+resume.ready_timeout, default 2m, must be positive), --all runs that external
 command before starting any resumed agents (passing JSON on stdin describing
 the host and agents to resume, reading optional JSON-lines {"ready":bool,
 "detail":"..."} or plain status lines on stdout, and proceeding on exit 0

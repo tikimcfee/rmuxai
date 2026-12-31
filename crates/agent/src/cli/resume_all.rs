@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use agent_base::types::END_GONE;
 use agent_bus::{Context, ResumeResponse};
 use agent_service::AGENT_STATUS_ENDED;
+use anyhow::Context as _;
 
 use super::cleanup::Teams;
 use super::output::plural;
@@ -210,7 +211,11 @@ pub fn run_resume_all_with(
             let mut warmed = std::collections::HashSet::new();
             for (e, _) in &picked {
                 if warmed.insert(e.namespace.as_str()) {
-                    svc.ops_for_ns(&e.namespace)?.ensure_daemon()?;
+                    svc.ops_for_ns(&e.namespace)?
+                        .ensure_daemon()
+                        .with_context(|| {
+                            format!("pre-warming g3d-termd for namespace {}", e.namespace)
+                        })?;
                 }
             }
         }
