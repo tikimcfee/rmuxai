@@ -461,6 +461,7 @@ fn test_reload_trust_unanswered_error_and_ok_replies() {
     // 3. Valid JSON reply => decoded ReloadTrustResponse.
     let want = agent_bus::ReloadTrustResponse {
         trusted: vec!["laptop".into(), "phone".into()],
+        one_way: vec!["phone".into()],
         tls_closed: 1,
         dp_closed: 2,
         connect: vec!["tls/hub.lan:7422".into()],
@@ -504,10 +505,11 @@ fn test_reload_trust_unanswered_error_and_ok_replies() {
     drop(slow_t);
     held_t.lock().unwrap().clear();
 
-    let t_payload = serde_json::to_vec(&agent_bus::TrustedPeersResponse {
+    let live = agent_bus::TrustedPeersResponse {
         trusted: vec!["laptop".into(), "phone".into()],
-    })
-    .unwrap();
+        one_way: vec!["phone".into()],
+    };
+    let t_payload = serde_json::to_vec(&live).unwrap();
     let _ok_t = bus
         ._router
         .declare_queryable(subject_local("hub", agent_bus::LOCAL_TRUSTED))
@@ -517,9 +519,6 @@ fn test_reload_trust_unanswered_error_and_ok_replies() {
         .wait()
         .unwrap();
     client.flush().unwrap();
-    assert_eq!(
-        client.trusted_peers(Duration::from_secs(2)).unwrap(),
-        vec!["laptop".to_string(), "phone".to_string()]
-    );
+    assert_eq!(client.trusted_peers(Duration::from_secs(2)).unwrap(), live);
     client.close();
 }

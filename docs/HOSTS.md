@@ -197,6 +197,23 @@ manages `com.rmuxai.termd-<ns>.plist` in `~/Library/LaunchAgents` (refusing
 to overwrite a live ad-hoc daemon or boot out an active LaunchAgent without
 `--force`).
 
+A host you run but wouldn't let into the others, such as a public server, is made one-way,
+on the hub:
+
+```bash
+agent bus trust web.pub.json --one-way   # when you add it (the hub's bus started once), or later:
+agent bus one-way web on                 # applied live; agent bus status lists it
+agent bus one-way web off
+```
+
+The other hosts still attach to it, spawn, send, read logs and see it in `agent fleet`. It
+can't call any host, open terminals or data channels on one, read their events, or offer
+itself as the fleet's task store, index or practice source. So an agent there can't message
+the fleet or file tasks, and the host's practice snapshot stops updating. The reconciler's
+alerts about it are shown, not sent. It does see which hosts are up. It stays one-way
+when you trust it again (a new key) or rename it; untrusting forgets it. Only the hub needs
+an `agent-busd` that knows about it.
+
 Dropping a peer, or renaming a host:
 
 ```bash

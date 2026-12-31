@@ -66,8 +66,8 @@ pub use gotime::{Time, now as time_now};
 pub use identity::{
     ErrNoIdentity, Identity, PeerBundle, SameKeysError, canonical_host, canonical_host_with_extra,
     check_rename, identity_host, init_identity, is_no_identity, load_identity, load_peers,
-    previous_hosts, reissue_identity, rename_identity, rename_peer, spki_sha256, trust_peer,
-    untrust_peer,
+    previous_hosts, reissue_identity, rename_identity, rename_peer, set_one_way, spki_sha256,
+    trust_peer, untrust_peer,
 };
 pub use practice_client::practice_store_hosts;
 pub use rpc::{

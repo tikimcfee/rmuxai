@@ -57,6 +57,7 @@ Available Commands:
   stop        Stop the background bus
   status      Show whether the bus is running and which peers are linked
   untrust     Stop trusting a peer host
+  one-way     Let the fleet reach a host that may not reach the fleet
   rename      Rename this host on the bus, keeping its key
   reissue     Sign this host a new certificate, keeping its name and key
   restart     Restart the background bus with the settings it runs with

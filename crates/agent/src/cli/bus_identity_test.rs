@@ -46,13 +46,11 @@ impl BusEnv {
         let bus_dir = cfg.bus_dir();
         set_test_reload_trust(Some(Box::new(move || {
             *reload_count.borrow_mut() += 1;
-            let trusted = agent_bus::load_peers(&bus_dir)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| p.host)
-                .collect();
+            let peers = agent_bus::load_peers(&bus_dir).unwrap_or_default();
+            let one_way = peers.iter().filter(|p| p.one_way);
             Ok(agent_bus::ReloadTrustResponse {
-                trusted,
+                one_way: one_way.map(|p| p.host.clone()).collect(),
+                trusted: peers.iter().map(|p| p.host.clone()).collect(),
                 tls_closed: 0,
                 dp_closed: 0,
                 connect: Vec::new(),
@@ -135,6 +133,7 @@ fn err_text<T>(r: anyhow::Result<T>) -> String {
 
 fn trust_args(file: &str, renames: &str, no_reload: bool) -> BusTrustArgs {
     BusTrustArgs {
+        one_way: false,
         no_reload,
         renames: renames.into(),
         args: vec![file.into()],
@@ -427,6 +426,7 @@ fn bus_trust_live_reload_stopped_and_error_paths() {
     set_test_reload_trust(Some(Box::new(move || {
         *c.borrow_mut() += 1;
         Ok(agent_bus::ReloadTrustResponse {
+            one_way: Vec::new(),
             trusted: vec!["hub".into(), "laptop".into()],
             tls_closed: 1,
             dp_closed: 2,
@@ -1858,4 +1858,132 @@ fn dp_settings_persist_across_start_run_restart_and_validate() {
     assert!(restarted[0].dp_disabled);
     let saved = load_bus_settings(b.ctx()).unwrap().unwrap();
     assert!(saved.dp_disabled);
+}
+
+fn one_way_args(host: &str, state: &str) -> BusOneWayArgs {
+    BusOneWayArgs {
+        no_reload: false,
+        args: vec![host.into(), state.into()],
+    }
+}
+
+fn is_one_way(b: &BusEnv, host: &str) -> bool {
+    agent_bus::load_peers(b.ctx().cfg().bus_dir())
+        .unwrap()
+        .iter()
+        .any(|p| p.host == host && p.one_way)
+}
+
+#[test]
+fn bus_one_way_is_the_hubs_to_set() {
+    let mut b = BusEnv::new(TestEnv::new());
+    let (dir, web) = peer_identity("web");
+    let file = write_bundle_file(&dir, &web.public_bundle(""));
+    let trust = |one_way: bool| BusTrustArgs {
+        one_way,
+        ..trust_args(&file, "", false)
+    };
+
+    // A leaf can't: its hub would go on serving web everything.
+    run_bus_trust(b.ctx(), &trust(false)).unwrap();
+    for e in [
+        err_text(run_bus_one_way(b.ctx(), &one_way_args("web", "on"))),
+        err_text(run_bus_trust(b.ctx(), &trust(true))),
+    ] {
+        assert!(e.contains("local isn't the hub"), "{e}");
+    }
+    assert!(!is_one_way(&b, "web"));
+
+    let Some(()) = b.running_bus(BusInfo {
+        host: "local".into(),
+        client_url: "unixsock-stream/bus.sock".into(),
+        listen: "0.0.0.0:7422".into(),
+        remote_ops: vec!["fleet".into()],
+        ..Default::default()
+    }) else {
+        return;
+    };
+    b.out();
+    run_bus_one_way(b.ctx(), &one_way_args("WEB", "on")).unwrap();
+    let out = b.out();
+    assert!(
+        out.contains("web is one-way: the other hosts reach it"),
+        "{out}"
+    );
+    assert!(is_one_way(&b, "web"));
+
+    // Trusted again, it stays one-way, whatever its bundle says of itself.
+    let mut claims = web.public_bundle("");
+    claims.one_way = false;
+    write_bundle_file(&dir, &claims);
+    run_bus_trust(b.ctx(), &trust(false)).unwrap();
+    assert!(b.out().contains("web is one-way"));
+    assert!(is_one_way(&b, "web"));
+
+    // Saved but not applied, it doesn't claim to be in force.
+    let later = BusOneWayArgs {
+        no_reload: true,
+        ..one_way_args("web", "on")
+    };
+    run_bus_one_way(b.ctx(), &later).unwrap();
+    let out = b.out();
+    assert!(
+        out.contains("A bus running now still gives it full access."),
+        "{out}"
+    );
+    assert!(!out.contains("web is one-way:"), "{out}");
+
+    run_bus_one_way(b.ctx(), &one_way_args("web", "off")).unwrap();
+    assert!(b.out().contains("web is an ordinary peer again"));
+    assert!(!is_one_way(&b, "web"));
+
+    // A bundle can't ask to be one-way either: that is this host's to say.
+    claims.one_way = true;
+    write_bundle_file(&dir, &claims);
+    run_bus_trust(b.ctx(), &trust(false)).unwrap();
+    assert!(!is_one_way(&b, "web"));
+
+    run_bus_trust(b.ctx(), &trust(true)).unwrap();
+    assert!(is_one_way(&b, "web"));
+    b.out();
+    run_bus_untrust(b.ctx(), &untrust_args("web", false)).unwrap();
+    let out = b.out();
+    assert!(
+        out.contains("Trusting it again gives it full access, unless you add --one-way."),
+        "{out}"
+    );
+
+    for (host, state, want) in [
+        ("nobody", "on", "no trusted peer"),
+        ("local", "on", "is this host"),
+        ("web", "maybe", "use \"on\" or \"off\""),
+    ] {
+        let e = err_text(run_bus_one_way(b.ctx(), &one_way_args(host, state)));
+        assert!(e.contains(want), "{host} {state}: {e}");
+    }
+}
+
+/// An agent-busd from before one-way links reloads without a word about it: web would keep
+/// full access while its owner believes otherwise.
+#[test]
+fn bus_one_way_fails_when_the_running_bus_does_not_hold_it() {
+    let mut b = BusEnv::new(TestEnv::new());
+    let (dir, web) = peer_identity("web");
+    let file = write_bundle_file(&dir, &web.public_bundle(""));
+    run_bus_trust(b.ctx(), &trust_args(&file, "", false)).unwrap();
+    let Some(()) = b.running_bus(BusInfo {
+        host: "local".into(),
+        listen: "0.0.0.0:7422".into(),
+        ..Default::default()
+    }) else {
+        return;
+    };
+    set_test_reload_trust(Some(Box::new(|| {
+        Ok(agent_bus::ReloadTrustResponse {
+            trusted: vec!["web".into()],
+            ..Default::default()
+        })
+    })));
+    let e = err_text(run_bus_one_way(b.ctx(), &one_way_args("web", "on")));
+    assert!(e.contains("web still has full access"), "{e}");
 }

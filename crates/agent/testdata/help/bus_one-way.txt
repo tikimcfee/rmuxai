@@ -1,0 +1,34 @@
+One-way holds a trusted peer to one direction. The other hosts still open
+terminals on it, send to and spawn agents there, read its logs and see it
+in agent fleet. It can't call any host (this one or, through it, another),
+open terminals or data channels on one, read their events, or offer itself
+as the fleet's task store, index or practice source. It is for a host you
+run but wouldn't let into the others, such as a public server.
+
+Run it on the hub, which enforces it: nothing on the other host has to
+cooperate. It is kept in this host's record of the peer
+(bus/peers/<host>.json) and applied live, dropping the peer's links so it
+comes back under the new rules (--no-reload skips that). Trusting the host
+again or renaming it keeps it one-way; untrusting it forgets it.
+
+An agent on a one-way host can't message the fleet, file tasks or search
+another host's index, and alerts about it are shown (agent fleet), not
+sent. What such a host sends back (terminal output, logs) is still text
+from a machine you trust less. It does see which hosts are up.
+
+Usage:
+  agent bus one-way <host> <on|off> [flags]
+
+Examples:
+  agent bus one-way web on
+  agent bus one-way web off
+
+Flags:
+  -h, --help        help for one-way
+      --no-reload   Don't reload the running bus; agent bus restart applies the change
+
+Global Flags:
+      --backend string          Backend for spawn: claude, agy, or shell (spawn requires it or --backend-config)
+      --backend-config string   JSON file defining a custom backend (or app settings); pass it again to status/wait for agents spawned with it
+  -q, --quiet                   Don't print hints (results and errors still print; config: quiet; --quiet=false overrides)
+      --termd-ns string         g3d-termd namespace (default: agents; never default)

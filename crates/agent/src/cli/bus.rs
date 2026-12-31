@@ -185,6 +185,7 @@ pub fn def() -> Def {
             bus_stop_def(),
             bus_status_def(),
             super::bus_identity::bus_untrust_def(),
+            super::bus_identity::bus_one_way_def(),
             super::bus_identity::bus_rename_def(),
             super::bus_identity::bus_reissue_def(),
             super::bus_identity::bus_restart_def(),

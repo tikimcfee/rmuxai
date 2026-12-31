@@ -548,7 +548,11 @@ pub fn serve_bus_with_log(
     let info_builder = BusInfoBuilder {
         d: Arc::clone(&d),
         conn: nc.clone(),
-        last_trusted: std::sync::Mutex::new(trusted.clone()),
+        // Until agent-busd says so itself, no peer counts as held to one way.
+        last_trusted: std::sync::Mutex::new(agent_bus::TrustedPeersResponse {
+            trusted: trusted.clone(),
+            one_way: Vec::new(),
+        }),
         host: host.clone(),
         remote_ops: resolved_remote_ops,
         remote_ops_mode,

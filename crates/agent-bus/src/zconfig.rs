@@ -8,10 +8,10 @@
 //!
 //! Trust. TLS 1.3 with mutual certificates, and the trust anchors are exactly the blessed
 //! certificates from the trusted-peers folder: the hub trusts each peer's own self-signed
-//! certificate, and a leaf trusts only the hub's. A self-signed certificate as the only anchor
-//! accepts that certificate's key and nothing else, so this pins the key just as the
-//! `cert_sha256` pin did. No public CA is ever trusted: vendor/zenoh-link-tls is patched so the
-//! dialing side never loads the WebPKI roots (vendor/README.md).
+//! certificate, and a leaf trusts only the hub's. A peer must present that very certificate, or
+//! it signed again under the same name and key: vendor/zenoh-link-tls is patched to refuse one
+//! that a trusted key merely signed, which webpki would accept, in any name. No public CA is
+//! ever trusted either: the dialing side never loads the WebPKI roots (vendor/README.md).
 //!
 //! Policy. The access-control list is the second layer. Default deny. Local clients may do
 //! anything but call ops or open streams as another host. Each linked host is known by its
@@ -26,6 +26,12 @@
 //! `rmux/<host>/stream/*`), serve and answer its own ops and streams,
 //! subscribe to every host's events and follow every host's token. `rmux/<host>/local/**`
 //! never crosses a link.
+//!
+//! One-way hosts. A peer the hub's record marks `one_way` (`agent bus one-way`: a public
+//! server, say) is driven and never drives. The others call it and open streams to it, and
+//! see its events, as before. It may call nothing, on the hub or beyond, gets no other
+//! host's events, and may claim to serve only streams, never the task store, the index or
+//! the practice. The hub alone enforces this, so it holds whatever that host runs.
 
 use std::path::{Path, PathBuf};
 
@@ -35,7 +41,7 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::contract::{
     DEFAULT_REMOTE_OPS, OP_STREAM, RemoteOpsError, STREAM_DIR_C2S, STREAM_DIR_S2C, SUBJECT_ROOT,
-    resolve_remote_ops, validate_remote_ops_tokens,
+    resolve_remote_ops, serves_dp_key, subject_serves, validate_remote_ops_tokens,
 };
 use crate::identity::{Identity, PeerBundle, spki_sha256};
 
@@ -103,6 +109,8 @@ pub struct LinkPeer {
     pub host: String,
     pub cn: String,
     pub cert_pem: String,
+    /// See [`PeerBundle::one_way`].
+    pub one_way: bool,
 }
 
 /// Complete router plan derived from a [`RouterSpec`]: the parsed Zenoh config
@@ -191,6 +199,13 @@ fn build_router_plan(spec: &RouterSpec<'_>) -> anyhow::Result<BuiltRouterPlan> {
             match hubs.first() {
                 Some(hub) => {
                     let peer = link_peer(hub)?;
+                    if peer.one_way {
+                        anyhow::bail!(
+                            "trusted peer {} is marked one-way, but this host links to it as its hub, and only a hub holds a peer to one way: agent bus one-way {} off",
+                            peer.host,
+                            peer.host
+                        );
+                    }
                     check_names(&own_names, &self_cn, std::slice::from_ref(&peer))?;
                     connect.push(hub_endpoint(&hub.url)?);
                     let acl = leaf_acl(self_host, &peer, &remote_ops);
@@ -312,6 +327,7 @@ pub fn link_peer(p: &PeerBundle) -> anyhow::Result<LinkPeer> {
         host: p.host.clone(),
         cn,
         cert_pem,
+        one_way: p.one_way,
     })
 }
 
@@ -331,6 +347,16 @@ fn check_names(own_names: &[String], self_cn: &str, peers: &[LinkPeer]) -> anyho
                 "trusted peer {}'s certificate has this host's common name {:?}",
                 p.host,
                 p.cn
+            );
+        }
+        if let Some(q) = peers[..i]
+            .iter()
+            .find(|q| q.host.eq_ignore_ascii_case(&p.host))
+        {
+            anyhow::bail!(
+                "two trusted peers are named {} and {}: hosts are told apart ignoring case, so untrust one",
+                q.host,
+                p.host
             );
         }
         if let Some(q) = peers[..i].iter().find(|q| q.cn == p.cn) {
@@ -456,6 +482,23 @@ fn alive_of(host: &str) -> Vec<String> {
     ]
 }
 
+/// The tokens a one-way host may hold: that it is up, and that its streams and its data
+/// plane can be reached. Not `serves/tasks`, `serves/index` or `serves/practice`: hosts turn
+/// to whoever holds those (and sync their practice from it unasked).
+fn alive_of_one_way(host: &str) -> Vec<String> {
+    vec![
+        key(&[host, "alive"]),
+        subject_serves(host, OP_STREAM),
+        serves_dp_key(host),
+    ]
+}
+
+/// The tokens a one-way host may see and follow: which hosts are up, and the streams opened
+/// to it, whose end it must notice.
+fn alive_for_one_way() -> Vec<String> {
+    vec![key(&["*", "alive"]), key(&["*", "stream", "*"])]
+}
+
 fn has_stream(ops: &[String]) -> bool {
     ops.iter().any(|op| op == OP_STREAM)
 }
@@ -501,55 +544,63 @@ pub fn hub_acl(self_host: &str, peers: &[LinkPeer], remote_ops: &[String]) -> Va
     let hub_serves_stream = has_stream(remote_ops);
     for (i, p) in peers.iter().enumerate() {
         let id = format!("peer{i}");
-        // Ops p may call, always as itself (its name as the call's last chunk): the hub's
-        // listed ones, and any op on the other linked hosts (each enforces its own list);
-        // stream open queries under the same rule; and any host's display-client focus records.
-        let mut callable = ops_of(self_host, remote_ops, &p.host);
-        if hub_serves_stream {
-            callable.push(key(&[self_host, "stream", "open", &p.host]));
-        }
-        callable.extend(peers.iter().filter(|q| q.host != p.host).flat_map(|q| {
-            [
-                key(&[&q.host, "rpc", "*", &p.host]),
-                key(&[&q.host, "stream", "open", &p.host]),
-            ]
-        }));
-        callable.push(key(&["*", "focus", "*"]));
+        // What p serves and answers, called by any host, and the streams opened to it: it puts
+        // on its s2c and reads its c2s. All a one-way host gets.
         let mut own_ops = served_of(&p.host);
         own_ops.push(stream_served_of(&p.host));
-        let mut served_by_others = served_of(self_host);
-        if hub_serves_stream {
-            served_by_others.push(stream_served_of(self_host));
-        }
-        served_by_others.extend(peers.iter().filter(|q| q.host != p.host).flat_map(|q| {
-            let mut ks = served_of(&q.host);
-            ks.push(stream_served_of(&q.host));
-            ks
-        }));
-        let mut reply_any = served_of("*");
-        reply_any.push(key(&["*", "stream", "open", &p.host]));
-
-        // Stream data keys: peer p may put only on its own outbound directions
-        // (target p's s2c, and caller p's c2s toward allowed targets) and subscribe
-        // only on its own inbound directions (target p's c2s, and caller p's s2c).
         let mut stream_in_put = vec![key(&[&p.host, "s", "*", "*", STREAM_DIR_S2C])];
         let mut stream_in_sub = vec![key(&[&p.host, "s", "*", "*", STREAM_DIR_C2S])];
-        if hub_serves_stream {
-            stream_in_put.push(key(&[self_host, "s", &p.host, "*", STREAM_DIR_C2S]));
-            stream_in_sub.push(key(&[self_host, "s", &p.host, "*", STREAM_DIR_S2C]));
+        let mut stream_out_put = vec![key(&[&p.host, "s", "*", "*", STREAM_DIR_C2S])];
+        let mut stream_out_sub = vec![key(&[&p.host, "s", "*", "*", STREAM_DIR_S2C])];
+
+        // What p may do as a caller, always as itself (its name as the call's last chunk).
+        // Empty for a one-way host, and a rule with no keys is left out: default deny.
+        let mut callable = Vec::new();
+        let mut served_by_others = Vec::new();
+        let mut reply_any = Vec::new();
+        if !p.one_way {
+            // The hub's listed ops, any op on the other linked hosts (each enforces its own
+            // list), stream opens under the same rule, and any host's display-client focus
+            // records.
+            callable = ops_of(self_host, remote_ops, &p.host);
+            served_by_others = served_of(self_host);
+            if hub_serves_stream {
+                callable.push(key(&[self_host, "stream", "open", &p.host]));
+                served_by_others.push(stream_served_of(self_host));
+                stream_in_put.push(key(&[self_host, "s", &p.host, "*", STREAM_DIR_C2S]));
+                stream_in_sub.push(key(&[self_host, "s", &p.host, "*", STREAM_DIR_S2C]));
+            }
+            for q in peers.iter().filter(|q| q.host != p.host) {
+                callable.push(key(&[&q.host, "rpc", "*", &p.host]));
+                callable.push(key(&[&q.host, "stream", "open", &p.host]));
+                served_by_others.extend(served_of(&q.host));
+                served_by_others.push(stream_served_of(&q.host));
+                stream_in_put.push(key(&[&q.host, "s", &p.host, "*", STREAM_DIR_C2S]));
+                stream_in_sub.push(key(&[&q.host, "s", &p.host, "*", STREAM_DIR_S2C]));
+            }
+            callable.push(key(&["*", "focus", "*"]));
+            reply_any = served_of("*");
+            reply_any.push(key(&["*", "stream", "open", &p.host]));
+            stream_out_put.push(key(&["*", "s", &p.host, "*", STREAM_DIR_S2C]));
+            stream_out_sub.push(key(&["*", "s", &p.host, "*", STREAM_DIR_C2S]));
         }
-        for q in peers.iter().filter(|q| q.host != p.host) {
-            stream_in_put.push(key(&[&q.host, "s", &p.host, "*", STREAM_DIR_C2S]));
-            stream_in_sub.push(key(&[&q.host, "s", &p.host, "*", STREAM_DIR_S2C]));
-        }
-        let stream_out_put = vec![
-            key(&[&p.host, "s", "*", "*", STREAM_DIR_C2S]),
-            key(&["*", "s", &p.host, "*", STREAM_DIR_S2C]),
-        ];
-        let stream_out_sub = vec![
-            key(&[&p.host, "s", "*", "*", STREAM_DIR_S2C]),
-            key(&["*", "s", &p.host, "*", STREAM_DIR_C2S]),
-        ];
+        // The hosts' events, and their tokens. Subscriptions to every host's still go out to a
+        // one-way host, or its events would never come in; one naming another host or its agent
+        // would only tell it who is there and who is waiting for whom.
+        let others = if p.one_way {
+            let others = peers.iter().filter(|q| q.host != p.host);
+            std::iter::once(self_host)
+                .chain(others.map(|q| q.host.as_str()))
+                .map(|host| key(&[host, "**"]))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let (events_for_p, tokens_of_p, tokens_for_p) = if p.one_way {
+            (Vec::new(), alive_of_one_way(&p.host), alive_for_one_way())
+        } else {
+            (events_all(), alive_of(&p.host), alive_of("*"))
+        };
         let candidate = [
             rule(&format!("{id}-in-query"), "ingress", &["query"], callable),
             rule(
@@ -568,7 +619,7 @@ pub fn hub_acl(self_host: &str, peers: &[LinkPeer], remote_ops: &[String]) -> Va
                 &format!("{id}-in-subscribe"),
                 "ingress",
                 &["declare_subscriber"],
-                events_all(),
+                events_for_p.clone(),
             ),
             rule(
                 &format!("{id}-in-stream-put"),
@@ -588,7 +639,13 @@ pub fn hub_acl(self_host: &str, peers: &[LinkPeer], remote_ops: &[String]) -> Va
             rule(
                 &format!("{id}-out-events"),
                 "egress",
-                &["put", "declare_subscriber"],
+                &["put"],
+                events_for_p,
+            ),
+            rule(
+                &format!("{id}-out-subscribe"),
+                "egress",
+                &["declare_subscriber"],
                 events_all(),
             ),
             // Who serves ops (the hub's, and the other linked hosts'), so p's router knows
@@ -614,25 +671,38 @@ pub fn hub_acl(self_host: &str, peers: &[LinkPeer], remote_ops: &[String]) -> Va
                 &["declare_subscriber"],
                 stream_out_sub,
             ),
-            // Liveliness: p holds its own host's token only, and may follow every host's;
-            // every token, and the follows, cross to it.
+            // Liveliness: p holds its own host's tokens only, and may follow every host's
+            // (a one-way host, those `alive_for_one_way` names); the tokens it may follow,
+            // and every follow, cross to it.
             rule(
                 &format!("{id}-in-alive"),
                 "ingress",
                 &["liveliness_token"],
-                alive_of(&p.host),
+                tokens_of_p,
             ),
             rule(
                 &format!("{id}-in-alive-follow"),
                 "ingress",
                 &ALIVE_FOLLOW,
-                alive_of("*"),
+                tokens_for_p.clone(),
             ),
             rule(
                 &format!("{id}-out-alive"),
                 "egress",
-                &["liveliness_token", ALIVE_FOLLOW[0], ALIVE_FOLLOW[1]],
+                &["liveliness_token"],
+                tokens_for_p,
+            ),
+            rule(
+                &format!("{id}-out-alive-follow"),
+                "egress",
+                &ALIVE_FOLLOW,
                 alive_of("*"),
+            ),
+            deny(
+                &format!("{id}-out-others-follow"),
+                "egress",
+                &["declare_subscriber", ALIVE_FOLLOW[0], ALIVE_FOLLOW[1]],
+                others,
             ),
             // Self-streams stay local to p and never traverse the hub link.
             deny(
@@ -1002,11 +1072,13 @@ mod tests {
             host: "laptop-2".into(),
             cn: "laptop-2".into(),
             cert_pem: String::new(),
+            one_way: false,
         }];
         let hub_peer = LinkPeer {
             host: "hub".into(),
             cn: "hub".into(),
             cert_pem: String::new(),
+            one_way: false,
         };
         let all_ops: Vec<String> = DEFAULT_REMOTE_OPS
             .iter()
@@ -1045,6 +1117,101 @@ mod tests {
             !leaf_acl_no_nudge.contains("dp_nudge"),
             "{leaf_acl_no_nudge}"
         );
+    }
+
+    /// Everything the hub lets a one-way host send in and be sent. A new rule, or a wider
+    /// key in one of these, has to be written here too.
+    #[test]
+    fn one_way_rules_are_exactly_these() {
+        let peer = |host: &str, one_way| LinkPeer {
+            host: host.into(),
+            cn: host.into(),
+            cert_pem: String::new(),
+            one_way,
+        };
+        let ops: Vec<String> = DEFAULT_REMOTE_OPS.iter().map(|s| s.to_string()).collect();
+        let acl = hub_acl("hub", &[peer("web", true), peer("phone", false)], &ops);
+        let ids = acl["policies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["subjects"] == json!(["peer0"]))
+            .map(|p| p["rules"].as_array().unwrap().clone())
+            .unwrap();
+        let got: Vec<String> = acl["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| ids.contains(&r["id"]))
+            .map(|r| {
+                let list = |k: &str| {
+                    let v = r[k].as_array().unwrap();
+                    let v: Vec<&str> = v.iter().map(|x| x.as_str().unwrap()).collect();
+                    v.join(" ")
+                };
+                format!(
+                    "{} {} [{}] {}",
+                    r["permission"].as_str().unwrap(),
+                    list("flows"),
+                    list("messages"),
+                    list("key_exprs")
+                )
+            })
+            .collect();
+        let own_events = "rmux/web/agent/*/status rmux/web/agent/*/lifecycle rmux/web/focus rmux/web/focus/* rmux/web/message rmux/web/session rmux/web/changed";
+        let all_events = own_events.replace("/web/", "/*/");
+        let follow = "liveliness_query declare_liveliness_subscriber";
+        let want = [
+            format!("allow ingress [put] {own_events}"),
+            "allow ingress [declare_queryable reply] rmux/web/rpc/*/* rmux/web/focus/* rmux/web/stream/open/*".into(),
+            "allow ingress [put] rmux/web/s/*/*/s2c".into(),
+            "allow ingress [declare_subscriber] rmux/web/s/*/*/c2s".into(),
+            "allow egress [query] rmux/web/rpc/*/* rmux/web/focus/* rmux/web/stream/open/*".into(),
+            format!("allow egress [declare_subscriber] {all_events}"),
+            "allow egress [put] rmux/web/s/*/*/c2s".into(),
+            "allow egress [declare_subscriber] rmux/web/s/*/*/s2c".into(),
+            "allow ingress [liveliness_token] rmux/web/alive rmux/web/serves/stream rmux/web/serves/dp".into(),
+            format!("allow ingress [{follow}] rmux/*/alive rmux/*/stream/*"),
+            "allow egress [liveliness_token] rmux/*/alive rmux/*/stream/*".into(),
+            format!("allow egress [{follow}] rmux/*/alive rmux/*/serves/* rmux/*/stream/*"),
+            format!("deny egress [declare_subscriber {follow}] rmux/hub/** rmux/phone/**"),
+            format!("deny ingress [{}] rmux/web/s/web/*/*", ALL_MESSAGES.join(" ")),
+        ];
+        assert_eq!(got, want);
+    }
+
+    /// Two records that differ only in case would be one host to the data plane and two to the
+    /// access list, each with its own `one_way`.
+    #[test]
+    fn two_peers_may_not_differ_only_in_case() {
+        let peer = |host: &str, cn: &str| LinkPeer {
+            host: host.into(),
+            cn: cn.into(),
+            cert_pem: String::new(),
+            one_way: false,
+        };
+        let err = check_names(&[], "hub", &[peer("web", "a"), peer("WEB", "b")]).unwrap_err();
+        assert!(err.to_string().contains("ignoring case"), "{err}");
+        check_names(&[], "hub", &[peer("web", "a"), peer("phone", "b")]).unwrap();
+    }
+
+    /// Being beside a one-way host changes nothing for the others.
+    #[test]
+    fn a_one_way_host_leaves_the_others_rules_alone() {
+        let rules_of = |one_way: bool| {
+            let peers = ["web", "phone"].map(|host| LinkPeer {
+                host: host.into(),
+                cn: host.into(),
+                cert_pem: String::new(),
+                one_way: one_way && host == "web",
+            });
+            let ops: Vec<String> = DEFAULT_REMOTE_OPS.iter().map(|s| s.to_string()).collect();
+            let acl = hub_acl("hub", &peers, &ops);
+            let mut rules = acl["rules"].as_array().unwrap().clone();
+            rules.retain(|r| !r["id"].as_str().unwrap().starts_with("peer0-"));
+            rules
+        };
+        assert_eq!(rules_of(true), rules_of(false));
     }
 
     #[test]

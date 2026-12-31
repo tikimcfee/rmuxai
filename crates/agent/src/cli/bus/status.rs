@@ -105,6 +105,13 @@ pub struct BusInfo {
     pub linked_peers: i64,
     #[serde(default, deserialize_with = "null_as_empty")]
     pub trusted: Vec<String>,
+    /// The trusted peers the running `agent-busd` holds to one way (agent bus one-way).
+    #[serde(
+        default,
+        deserialize_with = "null_as_empty",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub one_way: Vec<String>,
     #[serde(default, deserialize_with = "null_as_empty")]
     pub remote_ops: Vec<String>,
     /// Symbolic `--remote-ops` mode when configured symbolically (`"default"` or `"all"`),
@@ -194,6 +201,7 @@ impl Default for BusInfo {
             leaf_addr: String::new(),
             linked_peers: 0,
             trusted: Vec::new(),
+            one_way: Vec::new(),
             remote_ops: Vec::new(),
             remote_ops_mode: String::new(),
             listen: String::new(),
@@ -271,6 +279,12 @@ struct BusStatusOut {
     hub_addr: String,
     linked_peers: i64,
     trusted: Vec<String>,
+    /// The trusted peers the running bus holds to one way (agent bus one-way).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    one_way: Vec<String>,
+    /// Peers set one-way that the running bus doesn't hold to it: they have full access.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    one_way_not_applied: Vec<String>,
     remote_ops: Vec<String>,
     #[serde(skip_serializing_if = "String::is_empty")]
     remote_ops_mode: String,
@@ -333,6 +347,17 @@ struct BusStatusOut {
     /// PID of `agent-busd` when `busd_stale_binary` is true.
     #[serde(skip_serializing_if = "Option::is_none")]
     busd_stale_pid: Option<i32>,
+}
+
+/// The peers this host's records set one-way that the running bus doesn't hold to it: it is
+/// older than one-way links, or was never told (`--no-reload`).
+fn one_way_not_applied(ctx: &Ctx, held: &[String]) -> Vec<String> {
+    agent_bus::load_peers(ctx.cfg().bus_dir())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.one_way && !held.contains(&p.host))
+        .map(|p| p.host)
+        .collect()
 }
 
 /// Each trusted peer's ssh destination, for bus status.
@@ -470,7 +495,9 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         out.client_url = info.client_url;
         out.hub_addr = info.leaf_addr;
         out.linked_peers = info.linked_peers;
+        out.one_way_not_applied = one_way_not_applied(ctx, &info.one_way);
         out.trusted = info.trusted;
+        out.one_way = info.one_way;
         out.remote_ops = info.remote_ops;
         out.remote_ops_mode = info.remote_ops_mode;
         out.unit = bus_service::running_unit(ctx).unwrap_or_default();
@@ -525,6 +552,19 @@ pub fn bus_status(ctx: &Ctx, json: bool) -> anyhow::Result<()> {
         info.linked_peers,
         info.trusted.join(", ")
     );
+    if !info.one_way.is_empty() {
+        out += &format!(
+            "  one-way (the others reach it, it reaches none of them): {}\n",
+            info.one_way.join(", ")
+        );
+    }
+    let loose = one_way_not_applied(ctx, &info.one_way);
+    if !loose.is_empty() {
+        out += &format!(
+            "  WARNING: set one-way, but the running bus gives it full access: {} (agent bus restart, with a current agent-busd)\n",
+            loose.join(", ")
+        );
+    }
     if !info.remote_ops_mode.is_empty() {
         out += &format!(
             "  remote ops allowed: {} ({})\n",

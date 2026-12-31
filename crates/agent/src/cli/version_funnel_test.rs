@@ -388,6 +388,7 @@ fn test_audited_write_paths_bump_host_ver_and_invalidate_manage_cache() {
             cert_sha: peer_old_id.cert_sha.clone(),
             url: String::new(),
             aka: Vec::new(),
+            one_way: false,
         },
     )
     .unwrap();
@@ -399,6 +400,7 @@ fn test_audited_write_paths_bump_host_ver_and_invalidate_manage_cache() {
         cert_sha: renamed.cert_sha,
         url: String::new(),
         aka: vec!["peer-old".into()],
+        one_way: false,
     };
     std::fs::write(
         &renamed_bundle_path,

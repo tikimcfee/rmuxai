@@ -65,6 +65,51 @@ pub fn bus_untrust_def() -> Def {
     leaf!(BUS_UNTRUST, BusUntrustArgs, run_bus_untrust)
 }
 
+// `agent bus one-way`
+
+pub const BUS_ONE_WAY: Doc = Doc {
+    use_line: "one-way <host> <on|off>",
+    short: "Let the fleet reach a host that may not reach the fleet",
+    long: r#"One-way holds a trusted peer to one direction. The other hosts still open
+terminals on it, send to and spawn agents there, read its logs and see it
+in agent fleet. It can't call any host (this one or, through it, another),
+open terminals or data channels on one, read their events, or offer itself
+as the fleet's task store, index or practice source. It is for a host you
+run but wouldn't let into the others, such as a public server.
+
+Run it on the hub, which enforces it: nothing on the other host has to
+cooperate. It is kept in this host's record of the peer
+(bus/peers/<host>.json) and applied live, dropping the peer's links so it
+comes back under the new rules (--no-reload skips that). Trusting the host
+again or renaming it keeps it one-way; untrusting it forgets it.
+
+An agent on a one-way host can't message the fleet, file tasks or search
+another host's index, and alerts about it are shown (agent fleet), not
+sent. What such a host sends back (terminal output, logs) is still text
+from a machine you trust less. It does see which hosts are up."#,
+    example: r#"  agent bus one-way web on
+  agent bus one-way web off"#,
+    args: ArgRule::Exact(2),
+    ..Doc::DEFAULT
+};
+
+/// The flags and arguments of `agent bus one-way`.
+#[derive(clap::Args, Debug, Clone)]
+pub struct BusOneWayArgs {
+    #[arg(
+        long = "no-reload",
+        help = "Don't reload the running bus; agent bus restart applies the change"
+    )]
+    pub no_reload: bool,
+    /// The positional arguments, checked against BUS_ONE_WAY.args.
+    #[arg(hide = true)]
+    pub args: Vec<String>,
+}
+
+pub fn bus_one_way_def() -> Def {
+    leaf!(BUS_ONE_WAY, BusOneWayArgs, run_bus_one_way)
+}
+
 // `agent bus rename`
 
 pub const BUS_RENAME: Doc = Doc {
@@ -876,8 +921,17 @@ pub fn bus_restart(
 /// Reloads peer trust on a running bus live, unless `--no-reload`, and says
 /// what happened. Never silently falls back to restarting the bus.
 fn apply_trust_change(ctx: &Ctx, no_reload: bool) -> anyhow::Result<()> {
+    reload_after_change(ctx, no_reload).map(|_| ())
+}
+
+/// [`apply_trust_change`], returning what the running bus applied: `None` when it runs none
+/// or wasn't asked.
+fn reload_after_change(
+    ctx: &Ctx,
+    no_reload: bool,
+) -> anyhow::Result<Option<agent_bus::ReloadTrustResponse>> {
     if no_reload {
-        return match ctx.bus_connect() {
+        match ctx.bus_connect() {
             Err(e) if agent_bus::is_no_bus(&e) => {
                 ctx.write_out("The bus isn't running; agent bus start applies the change.\n")
             }
@@ -890,11 +944,18 @@ fn apply_trust_change(ctx: &Ctx, no_reload: bool) -> anyhow::Result<()> {
                     "Skipped reload (--no-reload); agent bus restart applies the change.\n",
                 )
             }
-        };
+        }?;
+        return Ok(None);
     }
     match reload_trust_fn(ctx) {
-        Ok(None) => ctx.write_out("The bus isn't running; agent bus start applies the change.\n"),
-        Ok(Some(resp)) => ctx.write_out(&format_reload_summary(&resp)),
+        Ok(None) => {
+            ctx.write_out("The bus isn't running; agent bus start applies the change.\n")?;
+            Ok(None)
+        }
+        Ok(Some(resp)) => {
+            ctx.write_out(&format_reload_summary(&resp))?;
+            Ok(Some(resp))
+        }
         Err(e) => {
             use agent_bus::ReloadTrustError as R;
             // Only an older agent-busd, which can't reload live, is fixed by a
@@ -931,6 +992,10 @@ pub fn run_bus_trust(ctx: &Ctx, args: &BusTrustArgs) -> anyhow::Result<()> {
         anyhow::bail!("bundle is for this host ({}), not a peer", quote(&b.host));
     }
     b.aka = Vec::new(); // only --renames gives a peer another name
+    b.one_way = args.one_way; // this host's to say, never the bundle's
+    if b.one_way {
+        require_hub(ctx, &b.host)?;
+    }
     if !args.renames.is_empty() {
         return trust_renamed(ctx, &args.renames, args.no_reload, b);
     }
@@ -953,7 +1018,68 @@ pub fn run_bus_trust(ctx: &Ctx, args: &BusTrustArgs) -> anyhow::Result<()> {
         );
     }
     ctx.write_out(&out)?;
-    apply_trust_change(ctx, args.no_reload)
+    apply_peer_change(ctx, args.no_reload, &b.host)
+}
+
+/// Refuses on a host that isn't the hub: only the router every peer links to can hold `host`
+/// to one way.
+fn require_hub(ctx: &Ctx, host: &str) -> anyhow::Result<()> {
+    let settings = match running_bus_settings(ctx)? {
+        Some(s) => Some(s),
+        None => load_bus_settings(ctx)?,
+    };
+    if settings.is_none_or(|s| s.listen.is_empty()) {
+        anyhow::bail!(
+            "{} isn't the hub (its bus doesn't run with --listen), and only the hub can hold {host} to one way: run this there",
+            ctx.cfg().host
+        );
+    }
+    Ok(())
+}
+
+/// [`apply_trust_change`] after a change to `host`'s record. If the record is one-way, says
+/// so, and fails when the running bus didn't take it: the host would have full access while
+/// its owner believes otherwise.
+fn apply_peer_change(ctx: &Ctx, no_reload: bool, host: &str) -> anyhow::Result<()> {
+    let one_way = agent_bus::load_peers(ctx.cfg().bus_dir())?
+        .iter()
+        .any(|p| p.host == host && p.one_way);
+    let applied = reload_after_change(ctx, no_reload)?;
+    if !one_way {
+        return Ok(());
+    }
+    match applied {
+        Some(r) if r.one_way.iter().any(|h| h == host) => ctx.write_out(&format!(
+            "{host} is one-way: the other hosts reach it, and it can't call, watch or stand in for any of them.\n"
+        )),
+        Some(_) => anyhow::bail!(
+            "the running agent-busd is older than one-way links, so {host} still has full access: install a current agent-busd, then agent bus restart"
+        ),
+        None => ctx.write_out(&format!(
+            "{host} is set one-way, from when a bus next starts here with it. A bus running now still gives it full access.\n"
+        )),
+    }
+}
+
+pub fn run_bus_one_way(ctx: &Ctx, args: &BusOneWayArgs) -> anyhow::Result<()> {
+    let on = parse_on_off_flag("one-way", &args.args[1])?;
+    agent_bus::validate_host(&args.args[0])?;
+    let cfg = ctx.cfg();
+    let host = canonical_host(ctx, &args.args[0]);
+    if host == cfg.host {
+        anyhow::bail!("{host} is this host, not a peer");
+    }
+    if on {
+        require_hub(ctx, &host)?;
+    }
+    let b = agent_bus::set_one_way(cfg.bus_dir(), &host, on)?;
+    if !on {
+        ctx.write_out(&format!(
+            "{} is an ordinary peer again: it may call what this host serves, and the other hosts through it.\n",
+            b.host
+        ))?;
+    }
+    apply_peer_change(ctx, args.no_reload, &b.host)
 }
 
 /// trust --renames: b is a trusted peer's bundle under the name it was
@@ -1011,7 +1137,7 @@ fn trust_renamed(ctx: &Ctx, renames: &str, no_reload: bool, b: PeerBundle) -> an
         );
     }
     ctx.write_out(&out)?;
-    apply_trust_change(ctx, no_reload)
+    apply_peer_change(ctx, no_reload, &installed.host)
 }
 
 /// Moves old's ssh destination to new, unless new has its own, returning the
@@ -1052,6 +1178,11 @@ pub fn run_bus_untrust(ctx: &Ctx, args: &BusUntrustArgs) -> anyhow::Result<()> {
         quote(&b.host),
         b.cert_sha
     ))?;
+    if b.one_way {
+        ctx.write_out(
+            "It was one-way. Trusting it again gives it full access, unless you add --one-way.\n",
+        )?;
+    }
 
     let mut dests = load_ssh_dests(ctx)?;
     let named: Vec<(String, String)> = dests

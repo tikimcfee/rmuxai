@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use agent_bus::{
     OP_STATUS, SameKeysError, canonical_host, load_identity, load_peers, previous_hosts,
-    reissue_identity, rename_identity, rename_peer, trust_peer, untrust_peer,
+    reissue_identity, rename_identity, rename_peer, set_one_way, trust_peer, untrust_peer,
 };
 use x509_parser::extensions::GeneralName;
 
@@ -435,4 +435,48 @@ fn test_bus_untrust_cuts_the_link() {
             assert_eq!(hub_d.linked_peers(), 0, "links after untrusting on leaf");
         }
     }
+}
+
+/// Nothing but `set_one_way(.., false)` and untrusting it makes a one-way host an ordinary
+/// peer: not a new key, not a new name.
+#[test]
+fn test_one_way_survives_a_new_key_and_a_new_name() {
+    let (hub, web, web2, renamed) = (
+        crate::common::test_tempdir(),
+        crate::common::test_tempdir(),
+        crate::common::test_tempdir(),
+        crate::common::test_tempdir(),
+    );
+    agent_bus::init_identity(hub.path(), "hub").unwrap();
+    let id = agent_bus::init_identity(web.path(), "web").unwrap();
+    let one_way = |host: &str| {
+        let peers = load_peers(hub.path()).unwrap();
+        peers.iter().find(|p| p.host == host).unwrap().one_way
+    };
+    trust_peer(hub.path(), id.public_bundle("")).unwrap();
+    assert!(!one_way("web"));
+    assert!(set_one_way(hub.path(), "WEB", true).unwrap().one_way);
+    assert!(one_way("web"));
+
+    // A new key under the same name (the machine was reinstalled).
+    let new_key = agent_bus::init_identity(web2.path(), "web").unwrap();
+    trust_peer(hub.path(), new_key.public_bundle("")).unwrap();
+    assert!(one_way("web"));
+
+    // The same key under a new name.
+    let mut bundle = new_key.public_bundle("");
+    bundle.host = "shop".into();
+    rename_peer(hub.path(), "web", bundle).unwrap();
+    assert!(one_way("shop"));
+
+    assert!(!set_one_way(hub.path(), "shop", false).unwrap().one_way);
+    assert!(!one_way("shop"));
+    assert!(set_one_way(hub.path(), "nobody", true).is_err());
+
+    // Untrusted, it is forgotten; the untrusted record still says what it was.
+    set_one_way(hub.path(), "shop", true).unwrap();
+    assert!(untrust_peer(hub.path(), "shop").unwrap().one_way);
+    let other = agent_bus::init_identity(renamed.path(), "shop").unwrap();
+    trust_peer(hub.path(), other.public_bundle("")).unwrap();
+    assert!(!one_way("shop"));
 }

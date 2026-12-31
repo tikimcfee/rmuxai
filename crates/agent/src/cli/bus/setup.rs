@@ -164,9 +164,14 @@ bundle with --renames <old name>. That checks the bundle has the old
 name's certificate pin, replaces the old bundle, rewrites this
 host's references to the old name (its agents' spawned_by, friction
 links, its ssh destination), keeps the old name as an alias, and reloads
-the running bus live (--no-reload skips that)."#,
+the running bus live (--no-reload skips that).
+
+On the hub, --one-way trusts a host you wouldn't let into the others, such
+as a public server: they reach it, it reaches none of them (agent bus
+one-way). A host that was one-way stays so when trusted again or renamed."#,
     example: r#"  agent bus trust hub.pub.json
   agent bus trust - < hub.pub.json
+  agent bus trust web.pub.json --one-way
   agent bus trust new-name.pub.json --renames old-name"#,
     args: ArgRule::Exact(1),
     ..Doc::DEFAULT
@@ -187,6 +192,11 @@ pub struct BusTrustArgs {
         help = "The peer's former name: its bundle has the same key under a new name (agent bus rename)"
     )]
     pub renames: String,
+    #[arg(
+        long = "one-way",
+        help = "On the hub: the other hosts may reach this one, and it may reach none of them (agent bus one-way)"
+    )]
+    pub one_way: bool,
     /// The positional arguments, checked against BUS_TRUST.args.
     #[arg(hide = true)]
     pub args: Vec<String>,

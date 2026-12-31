@@ -11,7 +11,7 @@ use agent_bus::dp::{DpDialParams, DpIpcClient, DpIpcResp, dp_socket_path};
 use agent_bus::zconfig;
 use agent_bus::{
     BUS_LOG_FILE, LOCAL_RELOAD_TRUST, LOCAL_TRUSTED, ReloadTrustResponse, TrustedPeersResponse,
-    rename_identity, rename_peer, subject_local, untrust_peer,
+    rename_identity, rename_peer, set_one_way, subject_local, untrust_peer,
 };
 use zenoh::Wait;
 
@@ -64,8 +64,14 @@ fn wait_event_crosses(from: &Path, from_host: &str, to: &Path) {
     let deadline = Instant::now() + TIMEOUT;
     loop {
         pub_session.put(&key, "ping").wait().expect("put");
-        if let Ok(Some(sample)) = sub.recv_timeout(Duration::from_millis(200)) {
-            assert_eq!(sample.key_expr().as_str(), key);
+        // Another host's event may still be on its way in: only this one's counts.
+        let mut got = sub.recv_timeout(Duration::from_millis(200));
+        while let Ok(Some(sample)) = &got
+            && sample.key_expr().as_str() != key
+        {
+            got = sub.recv_timeout(Duration::from_millis(200));
+        }
+        if matches!(got, Ok(Some(_))) {
             break;
         }
         assert!(
@@ -480,4 +486,157 @@ fn hub_reload_trust_closes_live_dp_connection_and_reports_dp_closed() {
         0,
         "revoked leaf must not re-establish DP connection on hub"
     );
+}
+
+/// Making a linked host one-way takes effect at once: what it already subscribed to stops,
+/// it comes back under the new rules, and the others still hear from it. Undoing it does too.
+#[test]
+fn a_host_made_one_way_live_stops_hearing_the_others() {
+    let hub = HostDir::new("hub");
+    let web = HostDir::new("web");
+    let phone = HostDir::new("phone");
+    hub.trust(web.bundle(""));
+    hub.trust(phone.bundle(""));
+    let hub_proc = start_hub(&hub);
+    let url = format!("tls://{}", hub_proc.ready.leaf_addr);
+    web.trust(hub.bundle(&url));
+    phone.trust(hub.bundle(&url));
+    let _web_proc = start_leaf(&web, "web");
+    let _phone_proc = start_leaf(&phone, "phone");
+    wait_links_file(hub.dir(), 2, TIMEOUT);
+    wait_event_crosses(phone.dir(), "phone", web.dir());
+    let phone_downs = link_downs(phone.dir());
+
+    // web listens to everyone, from before the change until the end.
+    let at_web = local_client(web.dir());
+    let heard = at_web.declare_subscriber("rmux/*/changed").wait().unwrap();
+    let from_phone = || {
+        let mut n = 0;
+        while let Ok(Some(s)) = heard.try_recv() {
+            n += usize::from(s.key_expr().as_str() == "rmux/phone/changed");
+        }
+        n
+    };
+    let at_phone = local_client(phone.dir());
+    let deadline = Instant::now() + TIMEOUT;
+    while from_phone() == 0 {
+        at_phone.put("rmux/phone/changed", "x").wait().unwrap();
+        assert!(Instant::now() < deadline, "web never heard phone");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // And holds itself out as where the others get their practice.
+    let _claim = at_web
+        .liveliness()
+        .declare_token("rmux/web/serves/practice")
+        .wait()
+        .unwrap();
+    wait_practice_sources(&at_phone, &["rmux/web/serves/practice"]);
+
+    set_one_way(hub.dir(), "web", true).unwrap();
+    let web_ups = log_count(web.dir(), LINK_UP);
+    let r = reload(hub.dir(), "hub").expect("reload making web one-way");
+    assert_eq!(r.one_way, ["web"], "{r:?}");
+    assert_eq!(r.tls_closed, 1, "web's link closes: {r:?}");
+    wait_log_count(web.dir(), LINK_UP, web_ups + 1);
+    wait_links_file(hub.dir(), 2, TIMEOUT);
+    from_phone();
+    for _ in 0..20 {
+        at_phone.put("rmux/phone/changed", "x").wait().unwrap();
+    }
+    // phone hears web, whose event crossed after phone's own went out.
+    wait_event_crosses(web.dir(), "web", phone.dir());
+    assert_eq!(from_phone(), 0, "a one-way host heard phone");
+    wait_practice_sources(&at_phone, &[]);
+
+    // A reload that changes nothing about it leaves its link alone.
+    let r = reload(hub.dir(), "hub").expect("reload again");
+    assert_eq!((r.tls_closed, r.one_way), (0, vec!["web".to_string()]));
+
+    set_one_way(hub.dir(), "web", false).unwrap();
+    let r = reload(hub.dir(), "hub").expect("reload making web ordinary");
+    assert!(r.one_way.is_empty(), "{r:?}");
+    assert_eq!(r.tls_closed, 1, "{r:?}");
+    wait_event_crosses(phone.dir(), "phone", web.dir());
+    assert_eq!(link_downs(phone.dir()), phone_downs, "phone's link dropped");
+}
+
+/// Waits until the hosts `at` sees holding `serves/practice` are `want`.
+fn wait_practice_sources(at: &zenoh::Session, want: &[&str]) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let replies = at
+            .liveliness()
+            .get("rmux/*/serves/practice")
+            .timeout(Duration::from_secs(2))
+            .wait()
+            .unwrap();
+        let got: Vec<String> = replies
+            .into_iter()
+            .filter_map(|r| r.result().ok().map(|s| s.key_expr().as_str().to_string()))
+            .collect();
+        if got == want {
+            return;
+        }
+        assert!(Instant::now() < deadline, "practice sources: {got:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// With the trust anchors `agent-busd` swaps live, as in `zpolicy.rs` with configured ones: a
+/// trusted host's key signs nobody in, whatever name it puts on the certificate.
+#[test]
+fn a_certificate_a_trusted_host_signed_is_refused() {
+    let hub = HostDir::new("hub");
+    let web = HostDir::new("web");
+    let phone = HostDir::new("phone");
+    hub.trust(web.bundle(""));
+    hub.trust(phone.bundle(""));
+    let hub_proc = start_hub(&hub);
+    web.trust(hub.bundle(&format!("tls://{}", hub_proc.ready.leaf_addr)));
+
+    let id = agent_bus::load_identity(web.dir(), "web").unwrap();
+    let webs = rcgen::KeyPair::from_pem(std::str::from_utf8(&id.key_pem).unwrap()).unwrap();
+    let named = |host: &str| {
+        let mut params = rcgen::CertificateParams::default();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        let cn = format!("rmux bus {host}");
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, cn);
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        params
+    };
+    let fresh = rcgen::KeyPair::generate().unwrap();
+    let issuer = rcgen::Issuer::new(named("web"), &webs);
+    let b64 = |s: &str| {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(s)
+    };
+    for name in ["phone", "web"] {
+        let cert = named(name).signed_by(&fresh, &issuer).unwrap().pem();
+        let mut cfg = zconfig::router_json(&zconfig::RouterSpec {
+            dir: web.dir(),
+            id: &id,
+            peers: &agent_bus::load_peers(web.dir()).unwrap(),
+            listen: None,
+            remote_ops: None,
+        })
+        .unwrap();
+        cfg["access_control"] = serde_json::json!({ "enabled": false });
+        let tls = &mut cfg["transport"]["link"]["tls"];
+        tls["connect_certificate_base64"] = b64(&cert).into();
+        tls["connect_private_key_base64"] = b64(&fresh.serialize_pem()).into();
+        let refused = log_count(hub.dir(), REFUSED);
+        let forged = zenoh::open(zenoh::Config::from_json5(&cfg.to_string()).unwrap())
+            .wait()
+            .unwrap();
+        wait_log_count(hub.dir(), REFUSED, refused + 2);
+        assert_eq!(read_links_file(hub.dir()).unwrap_or(0), 0, "in as {name}");
+        forged.close().wait().unwrap();
+    }
+
+    // The certificate the hub trusts does link.
+    let _web_proc = start_leaf(&web, "web");
+    wait_links_file(hub.dir(), 1, TIMEOUT);
 }

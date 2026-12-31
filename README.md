@@ -342,7 +342,9 @@ described in [`docs/HOSTS.md`](docs/HOSTS.md) and
 
 **Later changes.** `agent bus untrust <host>` drops a peer (its bundle and
 ssh destination) and reloads the running bus live without restarting; run it
-on both sides. `agent bus rename <new-name>` renames this host, keeping its
+on both sides. `agent bus one-way <host> on`, on the hub, lets the others
+reach a host that may reach none of them (a public server, say).
+`agent bus rename <new-name>` renames this host, keeping its
 keys, restarts its bus as the new name, and prints what each peer runs to
 follow it:
 

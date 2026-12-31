@@ -824,7 +824,10 @@ fn test_rpc_null_data_reply_decodes_as_default() {
     );
     assert_eq!(
         client.fleet(&ctx, &host, FleetRequest::default()).unwrap(),
-        FleetHost::default()
+        FleetHost {
+            host: host.clone(),
+            ..Default::default()
+        }
     );
 
     // Omitted `"data"` (`{}`) still fails with `"empty logs reply"`.
@@ -1066,4 +1069,20 @@ fn test_publisher_flush_names_focus_vs_status_events() {
         status_msg.contains("flushing status events:"),
         "expected 'flushing status events:', got: {status_msg}"
     );
+}
+
+/// A host's fleet view is filed under the name it was asked by, whatever it calls itself: a
+/// host can't put its agents in another's place.
+#[test]
+fn test_fleet_reply_cannot_name_another_host() {
+    let Some(pair) = linked_pair(None, None) else {
+        return;
+    };
+    let says_hub = FleetFakeHandler::new("hub");
+    let _srv = serve_rpc(&pair.leaf_conn, "leaf", says_hub, ALL_OPS).unwrap();
+    request(&pair.hub_conn, "leaf", OP_FLEET).unwrap();
+    let got = RpcClient::new(pair.hub_conn.clone(), Duration::ZERO)
+        .fleet(&Context::background(), "leaf", FleetRequest::default())
+        .unwrap();
+    assert_eq!(got.host, "leaf");
 }

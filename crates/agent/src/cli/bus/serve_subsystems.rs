@@ -474,7 +474,7 @@ pub(super) fn start_config_watcher(
 pub(super) struct BusInfoBuilder<F, S, C> {
     pub(super) d: Arc<agent_bus::Daemon>,
     pub(super) conn: agent_bus::Conn,
-    pub(super) last_trusted: std::sync::Mutex<Vec<String>>,
+    pub(super) last_trusted: std::sync::Mutex<agent_bus::TrustedPeersResponse>,
     pub(super) host: String,
     pub(super) remote_ops: Vec<String>,
     pub(super) remote_ops_mode: String,
@@ -543,7 +543,7 @@ where
         } else {
             BusDataPlaneStatus::default()
         };
-        let trusted = match self.conn.trusted_peers(std::time::Duration::from_secs(2)) {
+        let peers = match self.conn.trusted_peers(std::time::Duration::from_secs(2)) {
             Ok(live) => {
                 *self.last_trusted.lock().unwrap_or_else(|e| e.into_inner()) = live.clone();
                 live
@@ -573,7 +573,8 @@ where
             client_url: self.d.client_url().to_string(),
             leaf_addr: self.d.leaf_addr().to_string(),
             linked_peers: self.d.linked_peers() as i64,
-            trusted,
+            trusted: peers.trusted,
+            one_way: peers.one_way,
             remote_ops: self.remote_ops.clone(),
             remote_ops_mode: self.remote_ops_mode.clone(),
             listen: self.listen.clone(),

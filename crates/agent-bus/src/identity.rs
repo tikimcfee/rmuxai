@@ -77,6 +77,7 @@ impl Identity {
             url: url.to_string(),
             aka: Vec::new(),
             cert: String::from_utf8_lossy(&self.cert_pem).into_owned(),
+            one_way: false,
         }
     }
 }
@@ -110,6 +111,16 @@ pub struct PeerBundle {
         skip_serializing_if = "String::is_empty"
     )]
     pub cert: String,
+    /// The trusting hub's own setting, never the peer's to choose: the fleet may call this
+    /// host, and it may call, watch or stand in for nobody (`zconfig::hub_acl`). Whoever
+    /// reads a bundle from outside clears it; [`trust_peer`] and [`rename_peer`] keep the
+    /// one already on record.
+    #[serde(
+        default,
+        deserialize_with = "null_default",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub one_way: bool,
 }
 
 impl PeerBundle {
@@ -241,7 +252,8 @@ pub fn load_identity(dir: impl AsRef<Path>, host: &str) -> anyhow::Result<Identi
 }
 
 /// Installs a peer's public bundle. Re-trusting a host replaces its bundle while
-/// preserving its former names if `b.aka` is empty.
+/// preserving its former names if `b.aka` is empty, and keeps it one-way if it was: a new
+/// key must not widen what the host may do.
 pub fn trust_peer(dir: impl AsRef<Path>, mut b: PeerBundle) -> anyhow::Result<()> {
     let dir = dir.as_ref();
     b.validate()?;
@@ -261,12 +273,26 @@ pub fn trust_peer(dir: impl AsRef<Path>, mut b: PeerBundle) -> anyhow::Result<()
             .into());
         }
     }
-    if let Some(ref prev) = replaced
-        && b.aka.is_empty()
-    {
-        b.aka = prev.aka.clone();
+    if let Some(ref prev) = replaced {
+        if b.aka.is_empty() {
+            b.aka = prev.aka.clone();
+        }
+        b.one_way |= prev.one_way;
     }
     write_peer(dir, &b, replaced.as_ref())
+}
+
+/// Makes the trusted peer named `host` (ignoring case) one-way, or an ordinary peer again,
+/// and returns its record.
+pub fn set_one_way(dir: impl AsRef<Path>, host: &str, on: bool) -> anyhow::Result<PeerBundle> {
+    let dir = dir.as_ref();
+    let peers = load_peers(dir)?;
+    let Some(mut b) = peers.iter().find(|p| eq_fold(&p.host, host)).cloned() else {
+        anyhow::bail!("no trusted peer {} ({})", quote(host), trusted_list(&peers));
+    };
+    b.one_way = on;
+    write_peer(dir, &b, None)?;
+    Ok(b)
 }
 
 /// Replaces the trusted peer `old` with `b`, the same machine under a new name.
@@ -321,6 +347,7 @@ pub fn rename_peer(
         }
     }
     b.aka = aka;
+    b.one_way |= prev.one_way;
     write_peer(dir, &b, Some(&prev))?;
     Ok((b, prev))
 }

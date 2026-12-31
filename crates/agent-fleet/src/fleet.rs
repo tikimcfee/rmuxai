@@ -293,9 +293,6 @@ pub fn try_query_host(rpc: &RpcClient, host: &str, opts: &Options) -> Result<Fle
             report: opts.report,
         },
     )?;
-    if fh.host.is_empty() {
-        fh.host = host.to_string();
-    }
     fh.reachable = true;
     Ok(fh)
 }

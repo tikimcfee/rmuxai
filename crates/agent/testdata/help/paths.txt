@@ -60,6 +60,7 @@ bus start
 bus stop
 bus status
 bus untrust
+bus one-way
 bus rename
 bus reissue
 bus restart

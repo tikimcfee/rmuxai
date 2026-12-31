@@ -1006,7 +1006,8 @@ impl DpEndpoint {
     /// the dial addresses from bundle URLs on `default_port`, force-closes
     /// (`ERR_SHUTDOWN`, `trust_revoked`) every live connection whose peer
     /// certificate no longer maps to the exact host it was admitted as
-    /// (untrusted, renamed even with the same key, or re-keyed), including
+    /// (untrusted, renamed even with the same key, or re-keyed) or whose host
+    /// just became one-way (it may have streams open here), including
     /// superseded ones still carrying streams, drops inbound waiters for hosts
     /// no longer trusted, and drops UDP-failed marks for hosts no longer
     /// trusted or whose pin or dial address changed.
@@ -1049,6 +1050,11 @@ impl DpEndpoint {
                 })
                 .collect()
         };
+        let newly_one_way: std::collections::HashSet<String> = trusted
+            .iter()
+            .filter(|p| p.one_way && !inner.trust.is_one_way(&p.host))
+            .map(|p| p.host.to_ascii_lowercase())
+            .collect();
         inner.trust.replace_peers(&trusted)?;
         *inner.peer_addrs.write().unwrap_or_else(|e| e.into_inner()) = addrs;
 
@@ -1064,7 +1070,9 @@ impl DpEndpoint {
                 .collect()
         };
         let keep_conn = |p: &PeerConn| {
-            p.still_trusted() && (p.is_server_side || !addr_changed.contains(&p.host_key))
+            p.still_trusted()
+                && !newly_one_way.contains(&p.host_key)
+                && (p.is_server_side || !addr_changed.contains(&p.host_key))
         };
 
         // Scan under `peers.lock()` AFTER the swap: any admission that checked
@@ -1111,7 +1119,7 @@ impl DpEndpoint {
         for peer in &revoked {
             tracing::info!(
                 peer = %peer.host,
-                "closing data plane connection: peer trust revoked, renamed, or address changed"
+                "closing data plane connection: peer trust revoked, renamed, made one-way, or address changed"
             );
             peer.force_close(ERR_SHUTDOWN, TRUST_REVOKED);
         }
@@ -2664,6 +2672,26 @@ async fn handle_inbound_bi_stream(
             return;
         }
     };
+
+    // The link itself stands (this host opens its own streams over it), so a one-way host is
+    // refused here, where it asks for one.
+    if peer.endpoint.trust.is_one_way(&verified_caller) {
+        let msg = format!(
+            "{} holds {verified_caller} to a one-way link: it takes no streams or channels from it",
+            peer.endpoint.own_host
+        );
+        if matches!(inbound_req, DpInboundOpenReq::Channel(_)) {
+            reject_inbound_channel(&mut send, &mut recv, STREAM_ERR_REFUSED, &msg).await;
+        } else {
+            let reply = StreamOpenReply::err(STREAM_ERR_REFUSED, msg);
+            let _ = write_open_reply(&mut send, &reply).await;
+            let _ = send.finish();
+            let _ = send.stopped().await;
+            let _ = recv.stop(VarInt::from_u32(ERR_PREAMBLE_REJECTED));
+        }
+        drop(guard);
+        return;
+    }
 
     let req = match inbound_req {
         DpInboundOpenReq::Service(req) => req,

@@ -35,11 +35,57 @@ impl Net {
     }
 
     fn build(leaves: &[&str], compromised: Option<&str>, hub_acl: bool) -> Self {
+        Self::build_one_way(leaves, compromised, hub_acl, None, false)
+    }
+
+    /// `web` is a one-way host whose router has no list of its own (a public server someone
+    /// got into), beside `phone`. The hub serves every op, so what it refuses `web` is
+    /// refused for being one-way.
+    ///
+    /// `web`'s router is still an honest one: it asks only for what the hub told it of, and
+    /// the hub tells it nothing. With `knows_all` the hub tells it what it tells any host, as
+    /// if it had found out for itself, so only the hub's rules on what comes in stand.
+    fn one_way_web(knows_all: bool) -> Self {
+        Self::build_one_way(&["web", "phone"], Some("web"), true, Some("web"), knows_all)
+    }
+
+    fn build_one_way(
+        leaves: &[&str],
+        compromised: Option<&str>,
+        hub_acl: bool,
+        one_way: Option<&str>,
+        knows_all: bool,
+    ) -> Self {
         let hub = ZHost::new("hub");
         let leaves: Vec<ZHost> = leaves.iter().map(|n| ZHost::new(n)).collect();
-        let leaf_bundles: Vec<_> = leaves.iter().map(|l| l.bundle("")).collect();
-        let ops = narrowed_ops();
+        let leaf_bundles: Vec<_> = leaves
+            .iter()
+            .map(|l| {
+                let mut b = l.bundle("");
+                b.one_way = one_way == Some(l.name.as_str());
+                b
+            })
+            .collect();
+        let ops = if one_way.is_some() {
+            agent_bus::ALL_OPS.iter().map(|op| op.to_string()).collect()
+        } else {
+            narrowed_ops()
+        };
         let mut hub_cfg = hub.router_json(&leaf_bundles, Some("127.0.0.1:0"), Some(&ops));
+        if knows_all {
+            let mut ordinary = leaf_bundles.clone();
+            ordinary.iter_mut().for_each(|b| b.one_way = false);
+            let open = hub.router_json(&ordinary, Some("127.0.0.1:0"), Some(&ops));
+            for id in [
+                "out-events",
+                "out-serve",
+                "out-reply",
+                "out-stream-put",
+                "out-stream-sub",
+            ] {
+                take_rule(&mut hub_cfg, &open, &format!("peer0-{id}"));
+            }
+        }
         if !hub_acl {
             hub_cfg["access_control"] = json!({ "enabled": false });
         }
@@ -69,6 +115,25 @@ impl Net {
             leaves,
             routers,
         }
+    }
+}
+
+/// Gives the first leaf in `cfg` the rule `id` as `from` has it.
+fn take_rule(cfg: &mut serde_json::Value, from: &serde_json::Value, id: &str) {
+    let rules = from["access_control"]["rules"].as_array().unwrap();
+    let rule = rules.iter().find(|r| r["id"] == id).expect(id).clone();
+    let acl = &mut cfg["access_control"];
+    let rules = acl["rules"].as_array_mut().unwrap();
+    rules.retain(|r| r["id"] != id);
+    rules.push(rule);
+    let policies = acl["policies"].as_array_mut().unwrap();
+    let policy = policies
+        .iter_mut()
+        .find(|p| p["subjects"][0] == "peer0")
+        .unwrap();
+    let ids = policy["rules"].as_array_mut().unwrap();
+    if !ids.iter().any(|r| r == id) {
+        ids.push(json!(id));
     }
 }
 
@@ -1750,4 +1815,415 @@ fn test_stream_data_and_liveliness_acl_forgeries_denied() {
     own_tok.undeclare().wait().unwrap();
     wait_live(&hub_live, "rmux/laptop/stream/id1", SampleKind::Delete);
     wait_live(&phone_live, "rmux/laptop/stream/id1", SampleKind::Delete);
+}
+
+/// A one-way host stays reachable: the hub and the other hosts call it, stream to it both
+/// ways, and see its events and its tokens.
+#[test]
+fn test_one_way_host_is_reached_by_the_others() {
+    let net = Net::one_way_web(false);
+    let hub_c = net.hub.client();
+    let web = net.leaves[0].client();
+    let phone_c = net.leaves[1].client();
+    let _keys = serve(&web, "rmux/web/rpc/*/*", "web");
+    let _open = serve(&web, "rmux/web/stream/open/*", "opened");
+    for (caller, name) in [(&hub_c, "hub"), (&phone_c, "phone")] {
+        for op in [agent_bus::OP_KEYS, agent_bus::OP_SPAWN, agent_bus::OP_LOGS] {
+            let key = format!("rmux/web/rpc/{op}/{name}");
+            assert_eq!(call_until(caller, &key, "web", LINK), vec!["web"], "{key}");
+        }
+        let key = format!("rmux/web/stream/open/{name}");
+        assert_eq!(call_until(caller, &key, "opened", LINK), vec!["opened"]);
+
+        // The stream's data, both ways.
+        let c2s = format!("rmux/web/s/{name}/id1/c2s");
+        let s2c = format!("rmux/web/s/{name}/id1/s2c");
+        let at_web = web.declare_subscriber(c2s.clone()).wait().unwrap();
+        let at_caller = caller.declare_subscriber(s2c.clone()).wait().unwrap();
+        put_until_seen(caller, &c2s, &at_web);
+        put_until_seen(&web, &s2c, &at_caller);
+    }
+
+    for sub_at in [&hub_c, &phone_c] {
+        let status = sub_at
+            .declare_subscriber("rmux/*/agent/*/status")
+            .wait()
+            .unwrap();
+        put_until_seen(&web, "rmux/web/agent/a1/status", &status);
+    }
+
+    // Its caller's end is a token it must see to close a stream whose caller went away.
+    let _caller_stream = hub_c
+        .liveliness()
+        .declare_token("rmux/hub/stream/id1")
+        .wait()
+        .unwrap();
+    wait_token(&web, "rmux/*/stream/*", "rmux/hub/stream/id1");
+    let _up = web
+        .liveliness()
+        .declare_token("rmux/web/alive")
+        .wait()
+        .unwrap();
+    let _streams = web
+        .liveliness()
+        .declare_token("rmux/web/serves/stream")
+        .wait()
+        .unwrap();
+    wait_token(&phone_c, "rmux/*/alive", "rmux/web/alive");
+    wait_token(&phone_c, "rmux/*/serves/stream", "rmux/web/serves/stream");
+}
+
+/// A one-way host, taken over, gets nowhere: no call and no stream, to the hub or through it,
+/// no other host's events, and no claim to be the store the others turn to. Each refusal has
+/// an ordinary host (`phone`) doing the same thing beside it, so none passes on a dead link.
+#[test]
+fn test_one_way_host_reaches_nobody() {
+    assert_reaches_nobody(&Net::one_way_web(false));
+}
+
+/// The same, by a host that knows what every other one serves and asks for it anyway.
+#[test]
+fn test_one_way_host_that_knows_the_fleet_reaches_nobody() {
+    assert_reaches_nobody(&Net::one_way_web(true));
+}
+
+fn assert_reaches_nobody(net: &Net) {
+    let hub_c = net.hub.client();
+    let web = net.leaves[0].client();
+    let phone_c = net.leaves[1].client();
+    let (_h, hub_calls) = serve_counting(&hub_c, "rmux/hub/rpc/*/*", "hub");
+    let (_hs, hub_opens) = serve_counting(&hub_c, "rmux/hub/stream/open/*", "hub-open");
+    let (_hf, hub_focus) = serve_counting(&hub_c, "rmux/hub/focus/*", "hub-focus");
+    let (_p, phone_calls) = serve_counting(&phone_c, "rmux/phone/rpc/*/*", "phone");
+    let (_ps, phone_opens) = serve_counting(&phone_c, "rmux/phone/stream/open/*", "phone-open");
+
+    // The link is up and web answers; phone calls the hub, and the hub phone.
+    let _w = serve(&web, "rmux/web/rpc/*/*", "web");
+    assert_eq!(
+        call_until(&hub_c, "rmux/web/rpc/status/hub", "web", LINK),
+        vec!["web"]
+    );
+    for key in ["rmux/hub/rpc/keys/phone", "rmux/hub/stream/open/phone"] {
+        assert!(!call_until_any(&phone_c, key).is_empty(), "{key}");
+    }
+    for key in ["rmux/phone/rpc/keys/hub", "rmux/phone/stream/open/hub"] {
+        assert!(!call_until_any(&hub_c, key).is_empty(), "{key}");
+    }
+    let counters = [
+        &hub_calls,
+        &hub_opens,
+        &hub_focus,
+        &phone_calls,
+        &phone_opens,
+    ];
+    for n in counters {
+        n.store(0, Ordering::SeqCst);
+    }
+
+    // As itself, and as others.
+    for target in ["hub", "phone"] {
+        for caller in ["web", "phone", "hub"] {
+            for op in agent_bus::ALL_OPS {
+                assert_unanswered(&web, &format!("rmux/{target}/rpc/{op}/{caller}"));
+            }
+            assert_unanswered(&web, &format!("rmux/{target}/stream/open/{caller}"));
+        }
+        assert_unanswered(&web, &format!("rmux/{target}/focus/wall"));
+        assert_unanswered(&web, &format!("rmux/{target}/rpc/**"));
+    }
+    assert_unanswered(&web, "rmux/**");
+    for (n, what) in counters.iter().zip([
+        "hub rpc",
+        "hub open",
+        "hub focus",
+        "phone rpc",
+        "phone open",
+    ]) {
+        assert_eq!(n.load(Ordering::SeqCst), 0, "{what} got a call from web");
+    }
+
+    // Others' events, and data for a stream it says it opened.
+    let web_all = web.declare_subscriber("rmux/**").wait().unwrap();
+    let web_msgs = web.declare_subscriber("rmux/*/message").wait().unwrap();
+    let web_status = web
+        .declare_subscriber("rmux/hub/agent/*/status")
+        .wait()
+        .unwrap();
+    let web_s2c = web
+        .declare_subscriber("rmux/hub/s/web/id9/s2c")
+        .wait()
+        .unwrap();
+    // By its exact key, as a stream's target subscribes: the hub tells web of no wider one.
+    let hub_c2s = hub_c
+        .declare_subscriber("rmux/hub/s/web/id9/c2s")
+        .wait()
+        .unwrap();
+    let phone_all = phone_c.declare_subscriber("rmux/*/message").wait().unwrap();
+    let hub_sees_web = hub_c.declare_subscriber("rmux/web/changed").wait().unwrap();
+    put_until_seen(&hub_c, "rmux/hub/message", &phone_all);
+    for _ in 0..10 {
+        for key in [
+            "rmux/hub/message",
+            "rmux/hub/session",
+            "rmux/hub/changed",
+            "rmux/hub/focus",
+            "rmux/hub/agent/a1/status",
+            "rmux/hub/agent/a1/lifecycle",
+            "rmux/hub/s/web/id9/s2c",
+        ] {
+            hub_c.put(key, "secret").wait().unwrap();
+        }
+        phone_c.put("rmux/phone/message", "secret").wait().unwrap();
+        web.put("rmux/hub/s/web/id9/c2s", "typed").wait().unwrap();
+    }
+    // Everything above has crossed once the hub has seen web's own event after it, and phone
+    // the hub's.
+    put_until_seen(&web, "rmux/web/changed", &hub_sees_web);
+    drain_keys(&phone_all);
+    put_until_seen(&hub_c, "rmux/hub/message", &phone_all);
+    for (sub, what) in [
+        (&web_msgs, "messages"),
+        (&web_status, "status"),
+        (&web_s2c, "stream data"),
+    ] {
+        assert_eq!(
+            drain_keys(sub),
+            Vec::<String>::new(),
+            "web read others' {what}"
+        );
+    }
+    let foreign: Vec<String> = drain_keys(&web_all)
+        .into_iter()
+        .filter(|k| !k.starts_with("rmux/web/") && k != "rmux/hub/s/web/id9/c2s")
+        .collect();
+    assert_eq!(foreign, Vec::<String>::new(), "web read others' events");
+    assert_eq!(
+        drain_keys(&hub_c2s),
+        Vec::<String>::new(),
+        "web typed into a stream on the hub"
+    );
+
+    // It holds itself out as the store, the index and the practice: nobody hears of it.
+    let mut held = Vec::new();
+    for what in ["tasks", "index", "practice", "stream"] {
+        for host in ["web", "hub"] {
+            held.push(
+                web.liveliness()
+                    .declare_token(format!("rmux/{host}/serves/{what}"))
+                    .wait()
+                    .unwrap(),
+            );
+        }
+    }
+    let _phone_serves = phone_c
+        .liveliness()
+        .declare_token("rmux/phone/serves/index")
+        .wait()
+        .unwrap();
+    for at in [&hub_c, &phone_c] {
+        // Held last, so whatever was held before it has had its chance to arrive.
+        wait_token(at, "rmux/*/serves/stream", "rmux/web/serves/stream");
+        wait_token(at, "rmux/*/serves/index", "rmux/phone/serves/index");
+        let seen: Vec<String> = tokens(at, "rmux/*/serves/*")
+            .into_iter()
+            .filter(|k| k != "rmux/phone/serves/index")
+            .collect();
+        assert_eq!(seen, ["rmux/web/serves/stream"]);
+    }
+    // Nor does it learn who does serve them.
+    assert_eq!(
+        tokens(&web, "rmux/phone/serves/*"),
+        Vec::<String>::new(),
+        "web sees what others serve"
+    );
+}
+
+type Sub = zenoh::pubsub::Subscriber<zenoh::handlers::FifoChannelHandler<zenoh::sample::Sample>>;
+
+/// Puts on `key` until `sub` has seen it: both ends' declarations have to cross first.
+fn put_until_seen(from: &Session, key: &str, sub: &Sub) {
+    let deadline = std::time::Instant::now() + LINK;
+    loop {
+        from.put(key, "x").wait().unwrap();
+        while let Ok(Some(s)) = sub.recv_timeout(Duration::from_millis(100)) {
+            if s.key_expr().as_str() == key {
+                return;
+            }
+        }
+        assert!(std::time::Instant::now() < deadline, "{key} never arrived");
+    }
+}
+
+/// Calls `key` until somebody answers.
+fn call_until_any(s: &Session, key: &str) -> Vec<String> {
+    let deadline = std::time::Instant::now() + LINK;
+    loop {
+        let (got, _) = call(s, key, Duration::from_secs(2));
+        if !got.is_empty() || std::time::Instant::now() > deadline {
+            return got;
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// `web` calls `key`: nobody but itself may answer, and it learns that at once.
+fn assert_unanswered(web: &Session, key: &str) {
+    let (got, took) = call(web, key, Duration::from_secs(5));
+    assert!(
+        got.iter().all(|g| g == "web"),
+        "{key} answered web: {got:?}"
+    );
+    assert!(
+        took < Duration::from_secs(2),
+        "refusing {key} took {took:?}"
+    );
+}
+
+/// The tokens under `key` that `s` can see now.
+fn tokens(s: &Session, key: &str) -> Vec<String> {
+    let replies = s
+        .liveliness()
+        .get(key)
+        .timeout(Duration::from_secs(2))
+        .wait()
+        .unwrap();
+    let mut out: Vec<String> = replies
+        .into_iter()
+        .filter_map(|r| r.result().ok().map(|s| s.key_expr().as_str().to_string()))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn wait_token(s: &Session, key: &str, want: &str) {
+    let deadline = std::time::Instant::now() + LINK;
+    while !tokens(s, key).iter().any(|k| k == want) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{want} never seen under {key}"
+        );
+        std::thread::yield_now();
+    }
+}
+
+/// A certificate in `name`'s name with `key`, signed by `signer`'s key: what a trusted host can
+/// make for itself.
+fn signed_by(signer: &ZHost, name: &str, key: &rcgen::KeyPair) -> String {
+    let named = |host: &str| {
+        let mut params = rcgen::CertificateParams::default();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, format!("rmux bus {host}"));
+        params.extended_key_usages = vec![
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            rcgen::ExtendedKeyUsagePurpose::ServerAuth,
+        ];
+        params
+    };
+    let signer_key = own_key(signer);
+    let issuer = rcgen::Issuer::new(named(&signer.name), &signer_key);
+    named(name).signed_by(key, &issuer).unwrap().pem()
+}
+
+fn own_key(host: &ZHost) -> rcgen::KeyPair {
+    rcgen::KeyPair::from_pem(std::str::from_utf8(&host.id.key_pem).unwrap()).unwrap()
+}
+
+/// Each trusted host's certificate is a trust anchor, and to webpki that makes its key an
+/// authority. The access list goes by a certificate's name, so a host that could sign itself
+/// another's would be that host.
+#[test]
+fn test_a_trusted_host_cannot_sign_itself_another_name() {
+    let hub = ZHost::new("hub");
+    let web = ZHost::new("web");
+    let phone = ZHost::new("phone");
+    let hub_router = hub.router(&[web.bundle(""), phone.bundle("")], Some("127.0.0.1:0"));
+    let url = tls_url(&hub_router);
+    let fresh = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let webs = own_key(&web);
+    let as_web = |cert: &str, key: &rcgen::KeyPair| {
+        let mut cfg = web.router_json(&[hub.bundle(&url)], None, None);
+        cfg["access_control"] = json!({ "enabled": false });
+        let tls = &mut cfg["transport"]["link"]["tls"];
+        tls["connect_certificate_base64"] = json!(base64_of(cert.as_bytes()));
+        tls["connect_private_key_base64"] = json!(base64_of(key.serialize_pem().as_bytes()));
+        cfg
+    };
+    for (what, cert, key) in [
+        (
+            "phone's name, a new key",
+            signed_by(&web, "phone", &fresh),
+            &fresh,
+        ),
+        (
+            "phone's name, its own key",
+            signed_by(&web, "phone", &webs),
+            &webs,
+        ),
+        (
+            "its own name, a new key",
+            signed_by(&web, "web", &fresh),
+            &fresh,
+        ),
+    ] {
+        let since = watch_connect_refusals();
+        let forged = open_json(&as_web(&cert, key));
+        wait_connect_refused(&forged, &tls_addr(&hub_router), since, LINK, what);
+        assert_eq!(linked(&hub_router), 0, "{what}");
+        forged.close().wait().unwrap();
+    }
+
+    // The same certificate made for its own name and key is itself, reissued.
+    let own = open_json(&as_web(&signed_by(&web, "web", &webs), &webs));
+    assert!(wait_linked(&own, 1, LINK), "web can't link as itself");
+}
+
+/// A one-way host isn't told which agents the others ask about: that would say who runs where,
+/// and who is waiting for whom.
+#[test]
+fn test_one_way_host_is_not_told_whom_the_others_follow() {
+    let net = Net::one_way_web(false);
+    let hub_c = net.hub.client();
+    let web = net.leaves[0].client();
+    let phone_c = net.leaves[1].client();
+    let publisher = |key: &'static str| web.declare_publisher(key).wait().unwrap();
+    let told = |p: &zenoh::pubsub::Publisher<'_>| p.matching_status().wait().unwrap().matching();
+    let secrets = [
+        "rmux/phone/agent/secret/status",
+        "rmux/hub/agent/secret/status",
+        "rmux/hub/agent/secret/lifecycle",
+        "rmux/phone/focus/secret",
+    ]
+    .map(publisher);
+    // Its own agents, it is told of. Each side asks about one of those last, so once web knows
+    // of both it knows all it will be told.
+    let own = [
+        "rmux/web/agent/by-hub/status",
+        "rmux/web/agent/by-phone/status",
+    ]
+    .map(publisher);
+    let _subs: Vec<_> = [
+        (&hub_c, "rmux/phone/agent/secret/status"),
+        (&hub_c, "rmux/hub/agent/secret/status"),
+        (&hub_c, "rmux/web/agent/by-hub/status"),
+        (&phone_c, "rmux/hub/agent/secret/lifecycle"),
+        (&phone_c, "rmux/phone/focus/secret"),
+        (&phone_c, "rmux/web/agent/by-phone/status"),
+    ]
+    .into_iter()
+    .map(|(at, key)| at.declare_subscriber(key).wait().unwrap())
+    .collect();
+    let deadline = std::time::Instant::now() + LINK;
+    while !own.iter().all(told) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "web never heard who follows its own agents"
+        );
+        std::thread::yield_now();
+    }
+    for p in &secrets {
+        assert!(!told(p), "web was told of {}", p.key_expr());
+    }
 }

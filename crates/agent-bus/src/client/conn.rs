@@ -747,18 +747,20 @@ impl Conn {
     }
 
     /// Queries this host's `agent-busd` (`subject_local(host, LOCAL_TRUSTED)`)
-    /// for the peer host names currently applied in the live router and data plane.
-    pub fn trusted_peers(&self, timeout: Duration) -> Result<Vec<String>, TrustedPeersError> {
+    /// for the peer host names currently applied in the live router and data plane, and the
+    /// ones among them held to one way.
+    pub fn trusted_peers(
+        &self,
+        timeout: Duration,
+    ) -> Result<TrustedPeersResponse, TrustedPeersError> {
         let key = subject_local(&self.host, LOCAL_TRUSTED);
         match self.get(&Context::background(), &key, Vec::new(), timeout) {
-            Ok(msg) => serde_json::from_slice::<TrustedPeersResponse>(&msg.data)
-                .map(|r| r.trusted)
-                .map_err(|e| {
-                    TrustedPeersError::Failed(anyhow::anyhow!(
-                        "decoding trusted reply: {}",
-                        clean(&e.to_string())
-                    ))
-                }),
+            Ok(msg) => serde_json::from_slice::<TrustedPeersResponse>(&msg.data).map_err(|e| {
+                TrustedPeersError::Failed(anyhow::anyhow!(
+                    "decoding trusted reply: {}",
+                    clean(&e.to_string())
+                ))
+            }),
             Err(GetError::Unanswered) => Err(TrustedPeersError::Unanswered),
             Err(GetError::Timeout) => Err(TrustedPeersError::Timeout),
             Err(GetError::Context(cerr)) => Err(TrustedPeersError::Failed(cerr.into())),

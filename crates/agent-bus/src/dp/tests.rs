@@ -5769,3 +5769,88 @@ async fn reload_peers_outbound_revocation_mid_open_rejects_without_udp_failed() 
     leaf.shutdown().await;
     hub_ep.shutdown().await;
 }
+
+/// Making a host one-way closes what it has open here and refuses it anything more, while
+/// this host still opens streams to it, over the very connection it dialed.
+#[tokio::test]
+async fn one_way_host_is_reached_but_opens_nothing_here() {
+    let (_dh, hub_id) = make_identity("hub");
+    let (_dw, web_id) = make_identity("web");
+    let (_dp, phone_id) = make_identity("phone");
+    let hub_ep = bind_echo_hub(&hub_id, &[&web_id, &phone_id]);
+    let hub_addr = hub_ep.local_addr().unwrap().to_string();
+    let web = DpEndpoint::bind(&web_id, trust_of(&[&hub_id]), DpConfig::leaf()).unwrap();
+    let phone = DpEndpoint::bind(&phone_id, trust_of(&[&hub_id]), DpConfig::leaf()).unwrap();
+    web.set_resolver(Some(caller_echo_resolver()));
+    web.set_peer_addr("hub", &hub_addr);
+    // The hub never dials: it asks web to, as over `rmux/web/rpc/dp_nudge/hub`.
+    let (nudged, addr) = (web.clone(), hub_addr.clone());
+    hub_ep.set_nudge_sender(Some(nudge_sender_fn(move |leaf| {
+        let (nudged, addr) = (nudged.clone(), addr.clone());
+        async move {
+            assert_eq!(leaf, "web");
+            nudged.dial_peer("hub", &addr).await?;
+            Ok(())
+        }
+    })));
+
+    // An ordinary host so far, with a stream open here.
+    let (web_viewer, _) = open_echo(&web, &hub_addr).await;
+    let (phone_viewer, _) = open_echo(&phone, &hub_addr).await;
+    assert_echo(&web_viewer, "before").await;
+
+    let mut web_bundle = web_id.public_bundle("");
+    web_bundle.one_way = true;
+    let peers = [web_bundle, phone_id.public_bundle("")];
+    // As at startup too.
+    let from_disk = PeerTrustTable::from_peers(&peers).unwrap();
+    assert!(from_disk.is_one_way("WEB") && !from_disk.is_one_way("phone"));
+    let r = hub_ep.reload_peers(&peers, DEFAULT_DP_PORT).unwrap();
+    assert_eq!(r.closed, 1, "only web's connection closes: {r:?}");
+    let rest = tokio::time::timeout(TEST_TIMEOUT, read_to_eof_tokio_unix(&web_viewer));
+    assert_eq!(rest.await.expect("web's stream stayed open"), b"");
+    assert_echo(&phone_viewer, "phone is untouched").await;
+
+    // It may link again, and opens nothing: no stream, and no channel, even to a listener
+    // (there is none, which would be `not_found`).
+    web.on_peer_link_up("hub");
+    web.dial_peer("hub", &hub_addr).await.expect("web links");
+    let (_viewer, sock) = UnixStream::pair().unwrap();
+    let dial = DpDialParams::new("hub", "termd/echo")
+        .with_peer_addr(&hub_addr)
+        .with_write_ok_reply(false);
+    let outcome = tokio::time::timeout(TEST_TIMEOUT, web.dial_and_bridge(dial, sock)).await;
+    match outcome.expect("refused dial timeout") {
+        DpDialOutcome::RemoteRejected(r) => {
+            assert_eq!(r.code, STREAM_ERR_REFUSED);
+            assert!(r.message.contains("one-way"), "{r:?}");
+        }
+        other => panic!("a one-way host opened a stream: {other:?}"),
+    }
+    let req: crate::dp::DpChannelOpenReq = serde_json::from_value(serde_json::json!({
+        "capability": "adhoc/tester/any/v1", "mode": "reliable_stream",
+    }))
+    .unwrap();
+    let (_app, sock) = UnixStream::pair().unwrap();
+    let open = web.open_data_channel_and_bridge("hub", req, sock, Vec::new());
+    let (code, msg, _) = tokio::time::timeout(TEST_TIMEOUT, open)
+        .await
+        .expect("refused channel timeout")
+        .expect_err("a one-way host opened a channel");
+    assert_eq!(code, STREAM_ERR_REFUSED);
+    assert!(msg.contains("one-way"), "{msg}");
+
+    // The other way still works.
+    let (viewer, sock) = UnixStream::pair().unwrap();
+    let dial = DpDialParams::new("web", "termd/echo").with_write_ok_reply(false);
+    let outcome = tokio::time::timeout(TEST_TIMEOUT, hub_ep.dial_and_bridge(dial, sock)).await;
+    assert_eq!(outcome.expect("hub->web dial"), DpDialOutcome::Connected);
+    let caller = tokio::time::timeout(TEST_TIMEOUT, read_line_tokio_unix(&viewer)).await;
+    assert_eq!(caller.expect("caller line"), "hub");
+    assert_echo(&viewer, "from the hub").await;
+
+    drop((viewer, phone_viewer));
+    web.shutdown().await;
+    phone.shutdown().await;
+    hub_ep.shutdown().await;
+}

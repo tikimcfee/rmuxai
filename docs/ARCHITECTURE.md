@@ -2291,7 +2291,7 @@ links (`zconfig::router_plan` drives both startup and reload so they cannot dive
   relinks under the new name's rules), or that was dialed to a removed hub endpoint, and
   `DpEndpoint::reload_peers`. A refused reload replies with the error and leaves everything
   as it was.
-- `trust`, `untrust`, and `trust --renames` save the peer change and call
+- `trust`, `untrust`, `one-way`, and `trust --renames` save the peer change and call
   `Conn::reload_trust` on a running bus (`--no-reload` skips it). If the bus is stopped,
   they print that `agent bus start` will apply it. Otherwise `Conn::reload_trust`'s typed
   `ReloadTrustError` decides the message, and the bus is never silently restarted: busd
@@ -2363,7 +2363,8 @@ trust anchors. It denies by default:
 - Local clients (the `unixsock-stream` link) may do anything but call as another host: their
   calls must name this host as the caller (`rmux/*/rpc/*/<self>`);
   their other queries are `rmux/*/local/**` and `rmux/*/focus/**`.
-- Each linked host is known by its certificate's common name. A deny wins over any allow.
+- Each linked host is known by its certificate's common name, and must present the certificate
+  this host trusts (vendor/README.md, patch 5). A deny wins over any allow.
 
 On the hub, each peer gets:
 
@@ -2377,6 +2378,23 @@ On the hub, each peer gets:
 | out: put, declare subscriber | status and focus of any host |
 | out: declare queryable | the hub's and the other hosts' verified ops and client focus, as whole-host keys (`rmux/<host>/rpc/*/*`: every caller's queryable and a wildcard one must cross too; the in-query rules refuse ops off a list) |
 | out: reply | answers to its calls |
+
+A one-way host (`agent bus one-way <host> on`, `PeerBundle::one_way` in the hub's record of
+it) is for a machine you run but wouldn't let into the others, such as a public server. The
+others reach it as they reach any host. As a caller it gets nothing: no query in (the hub's
+ops, the other hosts', `stream/open`, client focus), no events of other hosts, and no stream
+data but that of streams opened to it. It may hold only the tokens `alive`, `serves/stream`
+and `serves/dp`, never `serves/tasks`, `serves/index` or `serves/practice`, since hosts turn
+to whoever holds those, and it isn't shown who does. The data plane takes the same setting
+from its trust table and refuses its streams and channels (`handle_inbound_bi_stream`); the
+connection stands, for the ones opened to it. Only the hub enforces this, so it holds
+whatever runs there. `one_way_rules_are_exactly_these` in `zconfig.rs` lists the rules.
+
+What it says of itself still reaches the others, as text from a machine trusted less. So a
+fleet view is filed under the host that was asked, and the hub's reconciler shows its findings
+about a one-way host and never sends them (`ReconcileConfig::unsent_hosts`): their recipient
+and their words would be that host's. It does learn which hosts are up and when streams between
+hosts open and close (`rmux/*/alive`, `rmux/*/stream/*`), which the target of a stream needs.
 
 Each leaf trusts the hub as the router, and still:
 - refuses calls for its own ops not in its `--remote-ops` (reads of its client focus are
@@ -3230,7 +3248,11 @@ treated like SSH:
   and `respond` (which also types an agent's held messages, `agent deliver
   name@host`) a peer can spawn a Claude agent and approve its Bash prompts, or
   spawn a shell agent and send it commands. A host that shouldn't allow that narrows
-  its `--remote-ops`. Peers can't publish events (status, lifecycle,
+  its `--remote-ops`, for every peer alike. A peer that isn't trusted like the others is
+  made one-way on the hub (`agent bus one-way`): they reach it, it reaches none of them.
+  What it sends back (terminal output, logs, its own events) is still text from a machine
+  trusted less. An `agent-busd` from before one-way links ignores the setting; `agent bus
+  status` and the commands that set it say so. Peers can't publish events (status, lifecycle,
   focus, messages, sessions, store changes) as another host, hold another host's liveliness
   tokens, serve or catch another host's calls, answer in its place, or call as another
   host: a reply travels back on its query's own path, and every call names its caller's

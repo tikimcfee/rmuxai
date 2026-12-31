@@ -395,6 +395,7 @@ fn control_sock_view_leaf_merges_remote_task_stores_and_preserves_live_conn() {
 fn control_sock_view_is_strictly_local_not_in_all_ops_acls_or_remote_rpc() {
     // Zenoh hub & leaf ACLs never allow any local-only op.
     let peer = agent_bus::zconfig::LinkPeer {
+        one_way: false,
         host: "laptop-2".into(),
         cn: "laptop-2".into(),
         cert_pem: String::new(),

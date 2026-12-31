@@ -1239,6 +1239,10 @@ pub struct TrustedPeersResponse {
     /// Peer host names currently applied in the running `agent-busd`.
     #[serde(default, deserialize_with = "null_default")]
     pub trusted: Vec<String>,
+    /// The ones among them it holds to one way. An `agent-busd` from before one-way links
+    /// never says any.
+    #[serde(default, deserialize_with = "null_default")]
+    pub one_way: Vec<String>,
 }
 
 /// Reply from `agent-busd`'s local `reload_trust` queryable.
@@ -1247,6 +1251,9 @@ pub struct ReloadTrustResponse {
     /// Currently trusted peer host names after reloading `peers/*.json`.
     #[serde(default, deserialize_with = "null_default")]
     pub trusted: Vec<String>,
+    /// The ones among them this router now holds to one way (as in [`TrustedPeersResponse`]).
+    #[serde(default, deserialize_with = "null_default")]
+    pub one_way: Vec<String>,
     /// Live peer TLS links closed because their peer certificate is no longer allowed.
     #[serde(default)]
     pub tls_closed: usize,
@@ -1831,6 +1838,7 @@ mod task_contract_tests {
         assert_eq!(LOCAL_TRUSTED, "trusted");
         let trusted_resp = TrustedPeersResponse {
             trusted: vec!["laptop".into()],
+            one_way: vec!["laptop".into()],
         };
         let trusted_json = serde_json::to_string(&trusted_resp).unwrap();
         assert_eq!(
@@ -1843,6 +1851,7 @@ mod task_contract_tests {
         );
         let resp = ReloadTrustResponse {
             trusted: vec!["laptop".into(), "phone".into()],
+            one_way: vec!["laptop".into()],
             tls_closed: 1,
             dp_closed: 2,
             connect: vec!["tls/hub.lan:7422".into()],

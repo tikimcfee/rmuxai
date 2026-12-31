@@ -205,6 +205,7 @@ pub const WRITES: &[&str] = &[
     "bus start",
     "bus stop",
     "bus untrust",
+    "bus one-way",
     "bus rename",
     "bus reissue",
     "bus restart",

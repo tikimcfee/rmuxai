@@ -145,6 +145,7 @@ version = "0.2.0"
 dependencies = [
  "agent-bus",
  "anyhow",
+ "base64 0.23.1",
  "block2",
  "futures-util",
  "libc",

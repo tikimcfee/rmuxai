@@ -429,7 +429,8 @@ impl Model {
                 if !id.is_empty() && !is_valid_item_id(ItemKind::Task, id.trim()) {
                     return Effect::None;
                 }
-                let tasks_eff = if !self.wanted_slices.contains(&Slice::Tasks) {
+                let of_store = self.is_tasks_host(host) || self.view.tasks_host.is_empty();
+                let tasks_eff = if !of_store || !self.wanted_slices.contains(&Slice::Tasks) {
                     Effect::None
                 } else if id.is_empty() {
                     self.refresh_fleet_slices_versioned(

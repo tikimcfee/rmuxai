@@ -529,6 +529,7 @@ impl RpcClient {
         let client = self.with_fleet_timeout();
         let mut resp: FleetHost = client.call(ctx, host, OP_FLEET, &req)?;
         clean_fleet_host(&mut resp);
+        resp.host = host.to_string(); // whoever it says it is
         Ok(resp)
     }
 

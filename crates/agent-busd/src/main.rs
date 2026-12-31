@@ -56,8 +56,8 @@ use agent_bus::zconfig::{self, RouterSpec};
 use agent_bus::{
     BUS_LOG_FILE, BUS_URL_FILE, BUSD_ERR_FILE, BUSD_LINKS_FILE, BUSD_READY_FILE, DISCLAIMED_ENV,
     Identity, LOCAL_PROBE, LOCAL_RELOAD_TRUST, LOCAL_TRUSTED, PeerBundle, RuntimeOwner,
-    SingleWriteAppendFile, TrustedPeersResponse, load_identity, load_peers,
-    remove_owned_runtime_files, subject_local, validate_host,
+    SingleWriteAppendFile, load_identity, load_peers, remove_owned_runtime_files, subject_local,
+    validate_host,
 };
 use serde::Serialize;
 use tokio::signal::unix::{SignalKind, signal};
@@ -1019,9 +1019,7 @@ async fn spawn_reload_trust(
                 res = trusted_queryable.recv_async() => {
                     let Ok(query) = res else { break };
                     let key = query.key_expr().clone();
-                    let reply = TrustedPeersResponse {
-                        trusted: reloader.trusted().await,
-                    };
+                    let reply = reloader.trusted().await;
                     match serde_json::to_vec(&reply) {
                         Ok(bytes) => {
                             let _ = query.reply(key, bytes).await;

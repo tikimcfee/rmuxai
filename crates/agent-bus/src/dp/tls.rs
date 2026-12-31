@@ -11,7 +11,7 @@
 //!   fleet host in [`PeerTrustTable`] and derive the verified caller identity
 //!   exclusively from that mapping.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use data_encoding::HEXLOWER;
@@ -48,6 +48,8 @@ struct PeerTrustInner {
     host_to_spki: HashMap<String, (String, String)>,
     /// Lowercased 64-hex SPKI SHA-256 -> `canonical_host`.
     spki_to_host: HashMap<String, String>,
+    /// Lowercased hosts held to one way ([`PeerBundle::one_way`]).
+    one_way: HashSet<String>,
 }
 
 /// Thread-safe bidirectional mapping between fleet host names and their pinned
@@ -75,6 +77,9 @@ impl PeerTrustTable {
         let mut next = PeerTrustInner::default();
         for p in peers {
             insert_peer_inner(&mut next, &p.host, &p.cert_sha)?;
+            if p.one_way {
+                next.one_way.insert(p.host.to_ascii_lowercase());
+            }
         }
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         *guard = next;
@@ -95,7 +100,18 @@ impl PeerTrustTable {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let (_, spki) = guard.host_to_spki.remove(&key)?;
         guard.spki_to_host.remove(&spki);
+        guard.one_way.remove(&key);
         Some(spki)
+    }
+
+    /// Reports whether `host` is held to one way: this host may open streams and channels to
+    /// it, and it may open none here.
+    pub fn is_one_way(&self, host: &str) -> bool {
+        self.inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .one_way
+            .contains(&host.to_ascii_lowercase())
     }
 
     /// Returns the pinned lowercase hex SPKI SHA-256 for `host` (case-insensitive).

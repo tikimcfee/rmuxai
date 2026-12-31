@@ -43,6 +43,10 @@ pub struct ReconcileConfig {
     pub stale_handoff_after: Duration,
     /// Age threshold for landed+uncleaned task artifacts (default 24h).
     pub uncleaned_artifact_after: Duration,
+    /// Hosts (lowercase) whose findings are shown and never sent: the one-way ones. An alert's
+    /// text and recipient come from what the host reports, and it may message nobody, so
+    /// neither may it through this host's voice.
+    pub unsent_hosts: BTreeSet<String>,
 }
 
 impl Default for ReconcileConfig {
@@ -53,6 +57,7 @@ impl Default for ReconcileConfig {
             waiting_after: DEFAULT_WAITING_DIALOG_AFTER,
             stale_handoff_after: DEFAULT_STALE_HANDOFF_AFTER,
             uncleaned_artifact_after: DEFAULT_UNCLEANED_ARTIFACT_AFTER,
+            unsent_hosts: BTreeSet::new(),
         }
     }
 }
@@ -123,6 +128,18 @@ pub struct ReconcileFinding {
     pub host: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+}
+
+/// The longest summary: other hosts' text goes into it.
+const MAX_SUMMARY_CHARS: usize = 500;
+
+/// `s` on one line, and not a long one: it is typed into an agent's terminal, where a newline
+/// from another host would end the line and start the next.
+fn one_line(s: &str) -> String {
+    s.chars()
+        .take(MAX_SUMMARY_CHARS)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 /// Output of one pure [`reconcile_plan`] pass.
@@ -778,6 +795,14 @@ pub fn reconcile_plan_with_artifacts(
         &mut findings,
     );
 
+    for f in &mut findings {
+        f.summary = one_line(&f.summary);
+        let host = f.host.as_deref().unwrap_or_default().to_ascii_lowercase();
+        if cfg.unsent_hosts.contains(&host) {
+            f.recipient = None;
+        }
+    }
+
     let mut active_keys = BTreeSet::new();
     let mut new_alerts = Vec::new();
     for f in &findings {
@@ -1053,6 +1078,51 @@ mod tests {
             .find(|f| f.kind == ReconcileKind::WaitingDialog)
             .unwrap();
         assert_eq!(waiting_f.recipient.as_deref(), Some("lead@hub"));
+    }
+
+    /// A one-way host may message nobody. What it reports is still shown, but it can't pick who
+    /// this host writes to, nor what it writes.
+    #[test]
+    fn a_one_way_hosts_reports_reach_no_agent() {
+        let now = t(30_000);
+        let mut waiting = live_agent("helper", "waiting");
+        waiting.since = t(30_000 - 600);
+        waiting.spawned_by = "lead@hub".to_string();
+        waiting.detail = "prompt\nrm -rf build".to_string();
+        let mut wedged = live_agent("other", "idle");
+        wedged.held = 1;
+        wedged.oldest_held = t(30_000 - 600);
+        wedged.oldest_held_from = "worker@phone".to_string();
+        let hosts = vec![
+            host("hub", true, vec![live_agent("lead", "idle")]),
+            host("phone", true, vec![live_agent("worker", "idle")]),
+            host("Web", true, vec![waiting, wedged]),
+        ];
+        let plan = |unsent: &[&str]| {
+            let cfg = ReconcileConfig {
+                unsent_hosts: unsent.iter().map(|h| h.to_string()).collect(),
+                ..Default::default()
+            };
+            reconcile_plan(&[], &hosts, &BTreeSet::new(), now, &cfg)
+        };
+        let recipients = |p: &ReconcilePlan| -> Vec<Option<String>> {
+            p.new_alerts.iter().map(|f| f.recipient.clone()).collect()
+        };
+        let ordinary = plan(&[]);
+        assert_eq!(
+            recipients(&ordinary),
+            [
+                Some("lead@hub".to_string()),
+                Some("worker@phone".to_string())
+            ]
+        );
+        // Whoever it comes from, it is one line.
+        for f in &ordinary.findings {
+            assert!(!f.summary.contains('\n'), "{:?}", f.summary);
+        }
+        let one_way = plan(&["web"]);
+        assert_eq!(recipients(&one_way), [None, None]);
+        assert_eq!(one_way.findings.len(), 2, "still shown");
     }
 
     #[test]

@@ -256,6 +256,11 @@ pub fn run_reconcile_pass(
     let alerted: BTreeSet<String> = svc.list_reconcile_alerts()?.into_keys().collect();
     let rec_cfg = ReconcileConfig {
         tasks: live_cfg.tasks.clone(),
+        unsent_hosts: agent_bus::load_peers(live_cfg.bus_dir())?
+            .into_iter()
+            .filter(|p| p.one_way)
+            .map(|p| p.host.to_ascii_lowercase())
+            .collect(),
         ..Default::default()
     };
     let plan = reconcile_plan_with_artifacts(

@@ -16,8 +16,9 @@
 //!    sees them, and a link registered from then on is checked against them);
 //! 3. a leaf's hub endpoint (`Session::update_connect_endpoints`);
 //! 4. the live TLS links: every link whose peer certificate no longer verifies against
-//!    the anchors, every link of a renamed peer (same key, new name: it relinks under the
-//!    new name's rules) and every link dialed to a hub endpoint that was removed (so the
+//!    the anchors, every link of a peer whose rules changed (same key under a new name, or
+//!    made one-way or ordinary again: it relinks under the new rules, and what it declared
+//!    under the old ones goes) and every link dialed to a hub endpoint that was removed (so the
 //!    new endpoint's connector takes over) is aborted;
 //! 5. the data plane's trust and connections (`DpEndpoint::reload_peers`).
 
@@ -26,7 +27,7 @@ use std::path::PathBuf;
 
 use agent_bus::dp::DpEndpoint;
 use agent_bus::zconfig::{self, LinkPeer, RouterSpec};
-use agent_bus::{Identity, ReloadTrustResponse, load_peers, spki_sha256};
+use agent_bus::{Identity, ReloadTrustResponse, TrustedPeersResponse, load_peers, spki_sha256};
 use tokio::sync::Mutex;
 
 /// What the router runs with now: as the last plan (startup's or a reload's) named it.
@@ -55,10 +56,15 @@ pub(crate) struct TrustReloader {
 }
 
 impl TrustReloader {
-    /// Returns the peer host names currently applied by this router (serialized
-    /// with any in-flight reload so callers never observe a partial state).
-    pub(crate) async fn trusted(&self) -> Vec<String> {
-        self.applied.lock().await.trusted.clone()
+    /// Returns the peer host names currently applied by this router, and which it holds to
+    /// one way (serialized with any in-flight reload so callers never observe a partial
+    /// state).
+    pub(crate) async fn trusted(&self) -> TrustedPeersResponse {
+        let applied = self.applied.lock().await;
+        TrustedPeersResponse {
+            trusted: applied.trusted.clone(),
+            one_way: one_way_hosts(&applied.linked),
+        }
     }
 
     /// Reads the trusted peers again and applies them to every subsystem.
@@ -83,7 +89,7 @@ impl TrustReloader {
             dp.check_peers(&peers)
                 .map_err(|e| e.context("data plane trust"))?;
         }
-        let renamed = renamed_keys(&applied.linked, &plan.linked)?;
+        let relink = relink_keys(&applied.linked, &plan.linked)?;
         let removed = removed_endpoints(&applied.connect, &plan.connect);
 
         // Apply (see the module docs for the order).
@@ -101,7 +107,7 @@ impl TrustReloader {
             link.endpoint_key.is_some_and(|ep| removed.contains(ep))
                 || link
                     .peer_cert
-                    .is_some_and(|der| spki_sha256(der).is_ok_and(|k| renamed.contains(&k)))
+                    .is_some_and(|der| spki_sha256(der).is_ok_and(|k| relink.contains(&k)))
         });
         // On a leaf, wake any endpoint parked in backoff (such as a hub re-keyed at
         // the same URL or a newly added hub whose first dial already backed off) and
@@ -127,6 +133,7 @@ impl TrustReloader {
         };
 
         let trusted: Vec<String> = peers.iter().map(|p| p.host.clone()).collect();
+        let one_way = one_way_hosts(&plan.linked);
         *applied = Applied {
             trusted: trusted.clone(),
             linked: plan.linked,
@@ -134,6 +141,7 @@ impl TrustReloader {
         };
         tracing::info!(
             trusted = %trusted.join(","),
+            one_way = %one_way.join(","),
             connect = %plan.connect.join(","),
             tls_closed = aborted.closed,
             dp_closed,
@@ -141,6 +149,7 @@ impl TrustReloader {
         );
         Ok(ReloadTrustResponse {
             trusted,
+            one_way,
             tls_closed: aborted.closed,
             dp_closed,
             connect: plan.connect,
@@ -148,29 +157,39 @@ impl TrustReloader {
     }
 }
 
-/// The keys (SPKI SHA-256, as bundles pin them) of peers trusted before under another
-/// name. Their links close so they come back under the new name's access rules, and the
-/// declarations the old rules refused are sent again. Compared by key, not certificate
-/// bytes: a peer that re-signed its certificate under the same key (`agent bus reissue`)
-/// still links under its bundle, and must not count as renamed. Names compare exactly, as
-/// the access rules (and the data plane) spell them: a change of case is a rename too.
-fn renamed_keys(old: &[LinkPeer], new: &[LinkPeer]) -> anyhow::Result<HashSet<String>> {
+fn one_way_hosts(linked: &[LinkPeer]) -> Vec<String> {
+    linked
+        .iter()
+        .filter(|p| p.one_way)
+        .map(|p| p.host.clone())
+        .collect()
+}
+
+/// The keys (SPKI SHA-256, as bundles pin them) of peers trusted before whose access rules
+/// now differ: another name, or one-way or not. Their links close so they come back under
+/// the new rules. Zenoh judges a declaration once, on arrival: what the old rules refused is
+/// sent again, and what they allowed (a one-way host's subscriptions) is judged again.
+/// Compared by key, not certificate bytes: a peer that re-signed its certificate under the
+/// same key (`agent bus reissue`) still links under its bundle, and must not count. Names
+/// compare exactly, as the access rules (and the data plane) spell them: a change of case is
+/// a rename too.
+fn relink_keys(old: &[LinkPeer], new: &[LinkPeer]) -> anyhow::Result<HashSet<String>> {
     let key = |p: &LinkPeer| spki_sha256(&zconfig::pem_cert_der(p.cert_pem.as_bytes())?);
     let mut old_keys = Vec::with_capacity(old.len());
     for o in old {
-        old_keys.push((key(o)?, o.host.as_str()));
+        old_keys.push((key(o)?, o));
     }
-    let mut renamed = HashSet::new();
+    let mut relink = HashSet::new();
     for p in new {
         let k = key(p)?;
         if old_keys
             .iter()
-            .any(|(ok, host)| *ok == k && *host != p.host)
+            .any(|(ok, o)| *ok == k && (o.host != p.host || o.one_way != p.one_way))
         {
-            renamed.insert(k);
+            relink.insert(k);
         }
     }
-    Ok(renamed)
+    Ok(relink)
 }
 
 /// The link-table endpoint keys (`host:port`) of the connect endpoints (`tls/host:port`) in
@@ -191,6 +210,7 @@ mod tests {
             host: host.into(),
             cn: host.into(),
             cert_pem: cert.into(),
+            one_way: false,
         }
     }
 
@@ -203,8 +223,8 @@ mod tests {
         let (a, b) = (test_cert("a"), test_cert("b"));
         let old = [peer("a", &a), peer("b", &b)];
         let new = [peer("a", &a), peer("b2", &b)];
-        let renamed = renamed_keys(&old, &new).unwrap();
-        assert_eq!(renamed, HashSet::from([key_of(&b)]));
+        let relink = relink_keys(&old, &new).unwrap();
+        assert_eq!(relink, HashSet::from([key_of(&b)]));
     }
 
     #[test]
@@ -212,12 +232,25 @@ mod tests {
         let (a, b, c) = (test_cert("a"), test_cert("b"), test_cert("c"));
         let old = [peer("a", &a), peer("b", &b)];
         let new = [peer("a", &a), peer("c", &c)];
-        assert!(renamed_keys(&old, &new).unwrap().is_empty());
+        assert!(relink_keys(&old, &new).unwrap().is_empty());
         let new = [peer("A", &a), peer("b", &b)];
         assert_eq!(
-            renamed_keys(&old, &new).unwrap(),
+            relink_keys(&old, &new).unwrap(),
             HashSet::from([key_of(&a)])
         );
+    }
+
+    #[test]
+    fn a_peer_made_one_way_or_ordinary_again_relinks() {
+        let (a, b) = (test_cert("a"), test_cert("b"));
+        let two_way = [peer("a", &a), peer("b", &b)];
+        let mut one_way = two_way.clone();
+        one_way[1].one_way = true;
+        let b_only = HashSet::from([key_of(&b)]);
+        assert_eq!(relink_keys(&two_way, &one_way).unwrap(), b_only);
+        assert_eq!(relink_keys(&one_way, &two_way).unwrap(), b_only);
+        assert!(relink_keys(&one_way, &one_way).unwrap().is_empty());
+        assert_eq!(one_way_hosts(&one_way), ["b"]);
     }
 
     #[test]
