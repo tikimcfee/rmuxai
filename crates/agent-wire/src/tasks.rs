@@ -2050,4 +2050,9 @@ pub enum TaskReply {
     OutboxApplied(Vec<OutboxEntryResult>),
 }
 
-crate::serde_helpers::impl_json_codec!(TaskItem, TaskAction, TaskRequest, TaskDetail, TaskReply);
+crate::serde_helpers::impl_json_codec!(
+    TaskItem => [to_json_string];
+    TaskRequest => [from_json_slice, to_json_vec, to_json_value];
+    TaskDetail => [to_json_string];
+    TaskReply => [from_json_str, from_json_value, to_raw_json_value];
+);

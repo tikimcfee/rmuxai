@@ -180,8 +180,9 @@ fn rpc_decode_errors_sanitize_terminal_escapes_and_manage_rejects_null() {
         ("HostView slices OSC 52", hostile_slices),
         ("HostView session state CSI/C1", hostile_state),
     ] {
+        let raw = serde_json::value::RawValue::from_string(payload.to_string()).unwrap();
         let err_hv = manage_dec
-            .decode_json::<agent_wire::HostView>(payload)
+            .decode_data_strict_with(Some(&raw), agent_wire::HostView::from_json_str)
             .unwrap_err();
         let msg_hv = format!("{err_hv:#}");
         assert!(
@@ -216,12 +217,13 @@ fn rpc_decode_errors_sanitize_terminal_escapes_and_manage_rejects_null() {
         "envelope decode error leaked terminal control bytes: {msg_env:?}"
     );
 
-    // L3: `manage()` (`decode_data_strict`) rejects literal JSON `null`,
-    // matching pre-Batch-B `from_value::<HostView>(Value::Null)` semantics,
-    // while `fleet()` (`decode_data_allow_null`) returns `FleetHost::default()`.
+    // L3: `manage()` (`decode_data_strict_with` + `HostView::from_json_str`)
+    // rejects literal JSON `null`, matching pre-Batch-B
+    // `from_value::<HostView>(Value::Null)` semantics, while `fleet()`
+    // (`decode_data_allow_null`) returns `FleetHost::default()`.
     let null_raw = serde_json::value::RawValue::from_string("null".to_string()).unwrap();
     let manage_err = manage_dec
-        .decode_data_strict::<agent_wire::HostView>(Some(&null_raw))
+        .decode_data_strict_with(Some(&null_raw), agent_wire::HostView::from_json_str)
         .unwrap_err();
     assert!(
         manage_err.to_string().contains("malformed manage reply"),

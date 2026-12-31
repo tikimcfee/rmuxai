@@ -813,14 +813,6 @@ impl<'a> RpcReplyDecoder<'a> {
         })
     }
 
-    #[cfg(test)]
-    pub(super) fn decode_data_strict<Out: DeserializeOwned>(
-        &self,
-        raw: Option<&serde_json::value::RawValue>,
-    ) -> anyhow::Result<Out> {
-        self.decode_data_strict_with(raw, |s| serde_json::from_str(s))
-    }
-
     pub(super) fn decode_envelope(&self, data: &[u8]) -> anyhow::Result<RPCResponse> {
         serde_json::from_slice(data).map_err(|e| {
             anyhow::anyhow!(

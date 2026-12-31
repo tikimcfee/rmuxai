@@ -7,11 +7,12 @@
 //!    `sweep-test-schemas --apply` via an RAII `Drop` guard (so orphaned schemas
 //!    are swept even on early failure)
 //! 3. `cargo fmt --all --check`
-//! 4. `cargo clippy --workspace --all-targets -- -D warnings`
+//! 4. `cargo clippy --workspace --all-targets -- -D warnings` +
+//!    `cargo clippy --locked -p xtask --features pg-sweep --all-targets -- -D warnings`
 //! 5. `cargo build --workspace --bin agent-busd --tests`
 //! 6. `cargo nextest run --workspace --no-fail-fast` + `cargo test --workspace --doc`
 //!    (loudly warning when falling back to `cargo test --workspace` if `cargo-nextest`
-//!    is absent)
+//!    is absent) + `cargo test --locked -p xtask --features pg-sweep`
 //! 7. Vendored Zenoh deterministic unit tests (`vendor/zenoh/Cargo.toml`)
 //! 8. Optional `--clean` post-check (`git status --porcelain` empty)
 //!
@@ -208,13 +209,14 @@ fn run_sweep(_repo: &Path, _target_dir: &Path, pg: &PgEnv) -> Result<(), String>
 
 /// Fallback when `xtask check` is invoked without `--features pg-sweep` (for example,
 /// by an already-pinned `rmuxai-check` script): delegates the pre/post schema sweep to
-/// `cargo run --quiet -p xtask --features pg-sweep -- sweep-test-schemas --apply`.
+/// `cargo run --quiet --locked -p xtask --features pg-sweep -- sweep-test-schemas --apply`.
 #[cfg(not(feature = "pg-sweep"))]
 fn run_sweep(repo: &Path, target_dir: &Path, pg: &PgEnv) -> Result<(), String> {
     let mut cmd = Command::new("cargo");
     cmd.args([
         "run",
         "--quiet",
+        "--locked",
         "-p",
         "xtask",
         "--features",
@@ -280,13 +282,29 @@ where
     // 1. fmt
     run_cargo("1/5 fmt", cfg.target_dir, &["fmt", "--all", "--check"])?;
 
-    // 2. clippy
+    // 2. clippy (workspace + default-off `xtask --features pg-sweep`)
     run_cargo(
         "2/5 clippy",
         cfg.target_dir,
         &[
             "clippy",
             "--workspace",
+            "--all-targets",
+            "--",
+            "-D",
+            "warnings",
+        ],
+    )?;
+    run_cargo(
+        "2/5 clippy-pg-sweep",
+        cfg.target_dir,
+        &[
+            "clippy",
+            "--locked",
+            "-p",
+            "xtask",
+            "--features",
+            "pg-sweep",
             "--all-targets",
             "--",
             "-D",
@@ -303,6 +321,7 @@ where
     )?;
 
     // 4. workspace tests (nextest + doctests when installed, else loud fallback to cargo test)
+    //    plus `xtask --features pg-sweep` so `check_local_pg_url_*` and PgSchemaStore are always tested
     if cfg.use_nextest {
         run_cargo(
             "4/5 nextest",
@@ -320,6 +339,11 @@ where
         );
         run_cargo("4/5 cargo-test", cfg.target_dir, &["test", "--workspace"])?;
     }
+    run_cargo(
+        "4/5 test-pg-sweep",
+        cfg.target_dir,
+        &["test", "--locked", "-p", "xtask", "--features", "pg-sweep"],
+    )?;
 
     // 5. vendored Zenoh deterministic unit tests (the same set as `make test-vendor`):
     //    vendor/zenoh has its own lock and target dir; vendor/zenoh-link-tls is a [patch]
@@ -481,8 +505,9 @@ mod tests {
             socket_dir: None,
         };
 
-        // 1. Full run: pre-sweep -> fmt -> clippy -> build-busd -> nextest -> doctest -> vendor -> post-sweep.
+        // 1. Full run: pre-sweep -> fmt -> clippy (+ pg-sweep) -> build-busd -> nextest -> doctest -> test-pg-sweep -> vendor -> post-sweep.
         let events = RefCell::new(Vec::<String>::new());
+        let seen_args = RefCell::new(Vec::<(String, Vec<String>)>::new());
         let full_cfg = PipelineCfg {
             target_dir: target,
             vendor_target_dir: vendor,
@@ -492,10 +517,14 @@ mod tests {
         };
         run_pipeline(
             &full_cfg,
-            |label, td, _args| {
+            |label, td, args| {
                 events
                     .borrow_mut()
                     .push(format!("{label}@{}", td.display()));
+                seen_args.borrow_mut().push((
+                    label.to_string(),
+                    args.iter().map(|s| (*s).to_string()).collect(),
+                ));
                 Ok(())
             },
             |_| {
@@ -513,14 +542,35 @@ mod tests {
                 "pre-sweep",
                 "1/5 fmt@/t/main",
                 "2/5 clippy@/t/main",
+                "2/5 clippy-pg-sweep@/t/main",
                 "3/5 build-busd@/t/main",
                 "4/5 nextest@/t/main",
                 "4/5 doctest@/t/main",
+                "4/5 test-pg-sweep@/t/main",
                 "5/5 test-vendor@/t/main-vendor",
                 "5/5 test-vendor-tls@/t/main",
                 "post-sweep",
             ]
         );
+        assert!(seen_args.borrow().iter().any(|(l, a)| {
+            l == "2/5 clippy-pg-sweep"
+                && a == &[
+                    "clippy",
+                    "--locked",
+                    "-p",
+                    "xtask",
+                    "--features",
+                    "pg-sweep",
+                    "--all-targets",
+                    "--",
+                    "-D",
+                    "warnings",
+                ]
+        }));
+        assert!(seen_args.borrow().iter().any(|(l, a)| {
+            l == "4/5 test-pg-sweep"
+                && a == &["test", "--locked", "-p", "xtask", "--features", "pg-sweep"]
+        }));
 
         // 2. Pre-sweep error fails loud BEFORE any cargo step and does not run post-sweep.
         let pre_events = RefCell::new(Vec::<String>::new());
@@ -583,7 +633,14 @@ mod tests {
         .unwrap();
         assert_eq!(
             *skip_events.borrow(),
-            vec!["1/5 fmt", "2/5 clippy", "3/5 build-busd", "4/5 cargo-test"]
+            vec![
+                "1/5 fmt",
+                "2/5 clippy",
+                "2/5 clippy-pg-sweep",
+                "3/5 build-busd",
+                "4/5 cargo-test",
+                "4/5 test-pg-sweep",
+            ]
         );
     }
 

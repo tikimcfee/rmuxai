@@ -41,9 +41,11 @@ Tests that need a real bus locate `agent-busd` via
 `agent_bus::installed_busd()`: the file `AGENT_BUSD` names, else the workspace
 build in the same target profile directory as the test executable
 (`target/<profile>/agent-busd`), else `PATH`, else `~/.local/bin/agent-busd`
-(skipping if none is found). `make test` builds `agent-busd` first; when
-running single-crate bus tests directly, build `cargo build -p agent-busd`
-before `cargo test -p <crate>`.
+(skipping if none is found). `make test` and `make check` build `agent-busd`
+with workspace test feature unification
+(`cargo build --workspace --bin agent-busd --tests`) before running workspace
+tests; when running single-crate bus tests directly, build
+`cargo build -p agent-busd` before `cargo test -p <crate>`.
 
 When working on a single crate:
 
@@ -217,14 +219,15 @@ cargo test -p <crate>
 
   ```bash
   agent run rmuxai-check
-  make check                            # runs `cargo run -q --locked -p xtask -- check`
+  make check                            # runs `cargo run --quiet --locked -p xtask --features pg-sweep -- check`
   ```
 
   Do not write throwaway wrapper scripts around `cargo test` or `cargo nextest`;
   `make check` / `xtask check` (and `rmuxai-check`) pick
   `/var/tmp/<worktree-folder>-target` automatically, sweep orphaned Postgres test
-  schemas pre/post, and run `fmt`, `clippy`, `agent-busd`, `nextest` + doctests,
-  and vendored Zenoh unit tests. To update and pin a check on the store host and
+  schemas pre/post, and run `fmt`, `clippy` (workspace + `xtask --features pg-sweep`),
+  `build-busd` (`cargo build --workspace --bin agent-busd --tests`), `nextest` +
+  doctests + `xtask --features pg-sweep` tests, and vendored Zenoh unit tests. To update and pin a check on the store host and
   sync it to other hosts:
 
   ```bash

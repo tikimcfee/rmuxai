@@ -120,4 +120,5 @@ disk-sweep:
 
 # The tests of this repository's own tools.
 test-scripts:
-	$(CARGO) test -p xtask -p push-scan -p disk-sweep -p fleet-deploy
+	$(CARGO) test -p xtask --features pg-sweep
+	$(CARGO) test -p push-scan -p disk-sweep -p fleet-deploy

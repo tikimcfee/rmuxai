@@ -768,7 +768,7 @@ fn run_manage(
     let raw = h
         .manage(ctx, req)?
         .to_raw_json_value()
-        .map_err(|e| anyhow::anyhow!("encoding {OP_MANAGE} reply: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("encoding {OP_MANAGE} response: {e}"))?;
     Ok(Some(raw))
 }
 
@@ -808,7 +808,7 @@ fn run_tasks(ctx: &Context, h: &dyn Handler, data: &[u8]) -> anyhow::Result<Opti
     let raw = h
         .tasks(ctx, req)?
         .to_raw_json_value()
-        .map_err(|e| anyhow::anyhow!("encoding {OP_TASKS} reply: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("encoding {OP_TASKS} response: {e}"))?;
     Ok(Some(raw))
 }
 
