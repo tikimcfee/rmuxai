@@ -12,11 +12,12 @@
 //! `Drop` stops/invalidates/releases every stream, stops the runloop, and
 //! joins the thread cleanly with zero leaked threads or descriptors.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, VecDeque};
 use std::ffi::{CStr, CString, OsStr, OsString, c_char, c_void};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Instant;
@@ -110,9 +111,12 @@ mod ffi {
         0x0000_0400;
     pub const K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_RENAMED: FSEventStreamEventFlags = 0x0000_0800;
     pub const K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_MODIFIED: FSEventStreamEventFlags = 0x0000_1000;
+    #[cfg(test)]
     pub const K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_FINDER_INFO_MOD: FSEventStreamEventFlags =
         0x0000_2000;
+    #[cfg(test)]
     pub const K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_CHANGE_OWNER: FSEventStreamEventFlags = 0x0000_4000;
+    #[cfg(test)]
     pub const K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_XATTR_MOD: FSEventStreamEventFlags = 0x0000_8000;
     pub const K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_CLONED: FSEventStreamEventFlags = 0x0040_0000;
 
@@ -139,6 +143,7 @@ mod ffi {
         pub fn FSEventStreamStop(stream_ref: FSEventStreamRef);
         pub fn FSEventStreamInvalidate(stream_ref: FSEventStreamRef);
         pub fn FSEventStreamRelease(stream_ref: FSEventStreamRef);
+        pub fn FSEventsGetCurrentEventId() -> FSEventStreamEventId;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
@@ -201,14 +206,15 @@ const STREAM_CREATE_FLAGS: ffi::FSEventStreamCreateFlags =
 const STREAM_LATENCY_SECS: ffi::CFTimeInterval = 0.01;
 
 /// Flags indicating a file or directory mutation we should flush for.
+///
+/// Mirrors Linux's inotify mask (no `IN_ATTRIB`): omits metadata-only flags
+/// (`InodeMetaMod`, `FinderInfoMod`, `ChangeOwner`, `XattrMod`) so Finder
+/// opens, quarantine attributes, or `com.apple.lastuseddate#PS` writes never
+/// trigger spurious flushes.
 const ITEM_CHANGE_MASK: u32 = ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_CREATED
     | ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_REMOVED
-    | ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_INODE_META_MOD
     | ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_RENAMED
     | ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_MODIFIED
-    | ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_FINDER_INFO_MOD
-    | ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_CHANGE_OWNER
-    | ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_XATTR_MOD
     | ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_CLONED;
 
 /// Flags indicating dropped/coalesced events requiring a subtree rescan.
@@ -294,10 +300,17 @@ struct SendPtr(*mut c_void);
 // the runloop thread has joined.
 unsafe impl Send for SendPtr {}
 
+struct StreamUpdateError {
+    err: anyhow::Error,
+    /// Whether the previous `FSEventStream` is still alive and watching its
+    /// prior root set after the failed replacement attempt.
+    old_stream_alive: bool,
+}
+
 enum Command {
     SetProjects {
         paths: Vec<PathBuf>,
-        ack: mpsc::SyncSender<Result<()>>,
+        ack: mpsc::SyncSender<std::result::Result<(), StreamUpdateError>>,
     },
     SetWakeDir {
         path: Option<PathBuf>,
@@ -306,27 +319,79 @@ enum Command {
     Shutdown,
 }
 
+struct CommandQueue {
+    closed: bool,
+    pending: VecDeque<Command>,
+}
+
+impl CommandQueue {
+    fn new() -> Self {
+        Self {
+            closed: false,
+            pending: VecDeque::new(),
+        }
+    }
+
+    fn close_and_drain(&mut self) {
+        self.closed = true;
+        self.pending.clear();
+    }
+}
+
+/// Ensures pending commands (and their `ack` senders) are drained and the
+/// queue is closed on every exit path of the `CFRunLoop` thread, so
+/// `set_projects`/`set_wake_dir` can never block forever.
+struct QueueCloseGuard(Arc<Mutex<CommandQueue>>);
+
+impl Drop for QueueCloseGuard {
+    fn drop(&mut self) {
+        if let Ok(mut q) = self.0.lock() {
+            q.close_and_drain();
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CallbackRoot {
+    path: PathBuf,
+    /// Minimum event ID (exclusive) to forward for this root: `0` for roots
+    /// already watched before a swap, or the swap-time `FSEventsGetCurrentEventId()`
+    /// for newly added roots so replaying from `last_event_id` does not flood
+    /// newly added roots with pre-swap history.
+    min_event_id: ffi::FSEventStreamEventId,
+}
+
 struct StreamCallbackCtx {
     kind: StreamKind,
     tx: mpsc::Sender<Msg>,
-    /// Set to `true` only during the initial `FSEventStreamFlushSync` right
-    /// after `FSEventStreamStart`, draining any pre-watermark events cleanly
-    /// without delivering stale pre-start noise.
-    suppress_flush: Cell<bool>,
+    /// Active canonical roots for callback-level filtering (`Projects` stream
+    /// only). Only accessed on the single `CFRunLoop` thread, never held
+    /// across FFI calls that may re-enter `fsevents_callback`.
+    roots: RefCell<Vec<CallbackRoot>>,
+    /// Highest `FSEventStreamEventId` observed on `Projects` (anchored to
+    /// `FSEventsGetCurrentEventId()` on initial stream start, then updated on
+    /// every callback). Passed as `since_when` on stream swaps so events still
+    /// in `fseventsd`'s buffer or unread on the old stream's Mach port are
+    /// replayed by the replacement stream with zero gap.
+    last_event_id: Cell<ffi::FSEventStreamEventId>,
 }
 
 struct ThreadState {
     runloop: ffi::CFRunLoopRef,
-    cmds: Arc<Mutex<VecDeque<Command>>>,
+    cmds: Arc<Mutex<CommandQueue>>,
     shutting_down: Arc<AtomicBool>,
     tx: mpsc::Sender<Msg>,
     projects_stream: Option<ffi::FSEventStreamRef>,
     wake_stream: Option<ffi::FSEventStreamRef>,
-    /// Pinned contexts passed as `FSEventStreamContext.info`. Both live inside
-    /// `ThreadState` and are dropped strictly AFTER `stop_and_release_stream`
-    /// runs on the same `CFRunLoop` thread, so callbacks never see dangling state.
-    projects_cb_ctx: Box<StreamCallbackCtx>,
-    wake_cb_ctx: Box<StreamCallbackCtx>,
+    /// Shared single-thread contexts whose raw pointers are passed as
+    /// `FSEventStreamContext.info`. Stored behind `Rc` (not `Box`) so
+    /// `&mut ThreadState` in `on_command_source` never retags a live callback
+    /// pointer during `FSEventStreamFlushSync`, and dropped strictly AFTER all
+    /// streams are stopped on this thread.
+    projects_cb_ctx: Rc<StreamCallbackCtx>,
+    wake_cb_ctx: Rc<StreamCallbackCtx>,
+    #[cfg(test)]
+    fail_next_create: Arc<AtomicBool>,
 }
 
 /// Drops a boolean flag when the `CFRunLoop` thread exits (used by tests to
@@ -342,7 +407,7 @@ impl Drop for ExitFlagGuard {
 }
 
 /// Stops, invalidates (which unschedules from the runloop), and releases an
-/// `FSEventStreamRef` on the owning `CFRunLoop` thread.
+/// `FSEventStreamRef` on the owning `CFRunLoop` thread (used on shutdown).
 unsafe fn stop_and_release_stream(stream: &mut Option<ffi::FSEventStreamRef>) {
     if let Some(s) = stream.take() {
         // SAFETY: `s` was created, scheduled, and started on this runloop.
@@ -355,15 +420,40 @@ unsafe fn stop_and_release_stream(stream: &mut Option<ffi::FSEventStreamRef>) {
     }
 }
 
+/// Synchronously flushes any buffered events from an active stream, then
+/// stops, invalidates, and releases it on the owning `CFRunLoop` thread (used
+/// during live stream swaps so events held in `fseventsd`'s buffer are never
+/// lost).
+unsafe fn flush_stop_and_release_stream(stream: &mut Option<ffi::FSEventStreamRef>) {
+    if let Some(s) = stream.take() {
+        // SAFETY: `s` is started and scheduled on this thread's runloop.
+        // Flushing before Stop drains events held in fseventsd's 10 ms buffer.
+        unsafe {
+            ffi::FSEventStreamFlushSync(s);
+            ffi::FSEventStreamStop(s);
+            ffi::FSEventStreamInvalidate(s);
+            ffi::FSEventStreamRelease(s);
+        }
+    }
+}
+
 /// Creates, schedules, starts, and synchronously watermarks one `FSEventStream`
-/// covering `paths` on `runloop`. Returns `Ok(None)` when `paths` is empty.
+/// covering `paths` from `since_when` on `runloop`. Returns `Ok(None)` when
+/// `paths` is empty.
 unsafe fn create_and_start_stream(
     paths: &[PathBuf],
-    cb_ctx: &StreamCallbackCtx,
+    since_when: ffi::FSEventStreamEventId,
+    cb_ctx: &Rc<StreamCallbackCtx>,
     runloop: ffi::CFRunLoopRef,
+    #[cfg(test)] fail_next_create: &AtomicBool,
 ) -> Result<Option<ffi::FSEventStreamRef>> {
     if paths.is_empty() {
         return Ok(None);
+    }
+
+    #[cfg(test)]
+    if fail_next_create.swap(false, Ordering::AcqRel) {
+        return Err(anyhow!("injected FSEventStream create failure"));
     }
 
     let mut cf_strings: Vec<ffi::CFStringRef> = Vec::with_capacity(paths.len());
@@ -413,9 +503,7 @@ unsafe fn create_and_start_stream(
 
     let mut ctx = ffi::FSEventStreamContext {
         version: 0,
-        info: (cb_ctx as *const StreamCallbackCtx)
-            .cast::<c_void>()
-            .cast_mut(),
+        info: Rc::as_ptr(cb_ctx).cast::<c_void>().cast_mut(),
         retain: None,
         release: None,
         copy_description: None,
@@ -430,7 +518,7 @@ unsafe fn create_and_start_stream(
             fsevents_callback,
             &mut ctx,
             cf_array,
-            ffi::K_FS_EVENT_STREAM_EVENT_ID_SINCE_NOW,
+            since_when,
             STREAM_LATENCY_SECS,
             STREAM_CREATE_FLAGS,
         )
@@ -459,25 +547,84 @@ unsafe fn create_and_start_stream(
         return Err(anyhow!("FSEventStreamStart returned false"));
     }
 
-    // Establish the fseventsd startup watermark synchronously before returning,
-    // suppressing any pre-start boundary events during this flush.
-    cb_ctx.suppress_flush.set(true);
+    // Establish the fseventsd startup/reload barrier synchronously before
+    // returning so subsequent edits are guaranteed visible to this stream.
+    // Events delivered during this flush are forwarded (never suppressed).
     // SAFETY: `stream` is started and scheduled on this thread's runloop.
     unsafe { ffi::FSEventStreamFlushSync(stream) };
-    cb_ctx.suppress_flush.set(false);
 
     Ok(Some(stream))
 }
 
+/// Callback-level pre-filter for `StreamKind::Projects`: drops `HistoryDone`,
+/// skipped directories (`target/`, `node_modules/`, `.git/`, ...), swap/secret
+/// files, metadata-only flags, and pre-swap history on newly added roots before
+/// allocating a `PathBuf` or queuing a message onto the watcher channel.
+fn should_forward_project_event(
+    roots: &[CallbackRoot],
+    path: &Path,
+    flags: u32,
+    event_id: ffi::FSEventStreamEventId,
+) -> bool {
+    if (flags & ffi::K_FS_EVENT_STREAM_EVENT_FLAG_HISTORY_DONE) != 0 {
+        return false;
+    }
+    if (flags & ffi::K_FS_EVENT_STREAM_EVENT_FLAG_EVENT_IDS_WRAPPED) != 0 {
+        return true;
+    }
+    let deepest = roots
+        .iter()
+        .filter_map(|r| {
+            path.strip_prefix(&r.path)
+                .ok()
+                .map(|rel| (r.path.as_os_str().len(), r, rel))
+        })
+        .max_by_key(|(len, _, _)| *len);
+
+    if let Some((_, root, _)) = deepest
+        && root.min_event_id > 0
+        && event_id != 0
+        && event_id != ffi::K_FS_EVENT_STREAM_EVENT_ID_SINCE_NOW
+        && event_id <= root.min_event_id
+    {
+        return false;
+    }
+
+    if (flags & ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ROOT_CHANGED) != 0 {
+        return true;
+    }
+
+    if (flags & RESCAN_FLAGS_MASK) != 0 {
+        return match deepest {
+            Some((_, _, rel)) => rel.as_os_str().is_empty() || !is_ignored_rel(rel),
+            None => roots.iter().any(|r| r.path.starts_with(path)),
+        };
+    }
+
+    let Some((_, _, rel)) = deepest else {
+        return false;
+    };
+    if rel.as_os_str().is_empty() {
+        return (flags
+            & (ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_REMOVED
+                | ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_RENAMED))
+            != 0;
+    }
+    if is_ignored_rel(rel) {
+        return false;
+    }
+    flags == 0 || (flags & ITEM_CHANGE_MASK) != 0
+}
+
 /// CoreServices `FSEventStreamCallback`: runs synchronously on the dedicated
-/// `CFRunLoop` thread and forwards raw `(path, flags)` batches into `watch.rs`.
+/// `CFRunLoop` thread and forwards filtered `(path, flags)` batches into `watch.rs`.
 extern "C" fn fsevents_callback(
     _stream_ref: ffi::ConstFSEventStreamRef,
     client_callback_info: *mut c_void,
     num_events: usize,
     event_paths: *mut c_void,
     event_flags: *const ffi::FSEventStreamEventFlags,
-    _event_ids: *const ffi::FSEventStreamEventId,
+    event_ids: *const ffi::FSEventStreamEventId,
 ) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if client_callback_info.is_null()
@@ -490,17 +637,33 @@ extern "C" fn fsevents_callback(
         // SAFETY: `client_callback_info` points to `ThreadState::{projects,wake}_cb_ctx`,
         // which outlives every stream scheduled on this `CFRunLoop` thread.
         let ctx = unsafe { &*(client_callback_info as *const StreamCallbackCtx) };
-        if ctx.suppress_flush.get() {
-            return;
-        }
+        let roots = (ctx.kind == StreamKind::Projects).then(|| ctx.roots.borrow());
 
         let paths_ptr = event_paths as *const *const c_char;
-        let mut events = Vec::with_capacity(num_events);
+        let mut events = Vec::new();
         for i in 0..num_events {
-            // SAFETY: CoreServices guarantees `event_paths` and `event_flags`
-            // each contain `num_events` valid elements for the callback duration.
+            // SAFETY: CoreServices guarantees `event_paths`, `event_flags`, and
+            // `event_ids` each contain `num_events` valid elements for the
+            // callback duration.
             let c_path = unsafe { *paths_ptr.add(i) };
             let flags = unsafe { *event_flags.add(i) };
+            let eid = if event_ids.is_null() {
+                0
+            } else {
+                unsafe { *event_ids.add(i) }
+            };
+
+            if ctx.kind == StreamKind::Projects {
+                if (flags & ffi::K_FS_EVENT_STREAM_EVENT_FLAG_EVENT_IDS_WRAPPED) != 0 {
+                    ctx.last_event_id.set(0);
+                } else if eid != 0
+                    && eid != ffi::K_FS_EVENT_STREAM_EVENT_ID_SINCE_NOW
+                    && eid > ctx.last_event_id.get()
+                {
+                    ctx.last_event_id.set(eid);
+                }
+            }
+
             if c_path.is_null() {
                 continue;
             }
@@ -510,8 +673,23 @@ extern "C" fn fsevents_callback(
             if bytes.is_empty() {
                 continue;
             }
-            let path = PathBuf::from(OsStr::from_bytes(bytes));
-            events.push(DarwinEvent { path, flags });
+            let path = Path::new(OsStr::from_bytes(bytes));
+            match &roots {
+                Some(active_roots) => {
+                    if !should_forward_project_event(active_roots, path, flags, eid) {
+                        continue;
+                    }
+                }
+                None => {
+                    if (flags & ffi::K_FS_EVENT_STREAM_EVENT_FLAG_HISTORY_DONE) != 0 {
+                        continue;
+                    }
+                }
+            }
+            events.push(DarwinEvent {
+                path: path.to_path_buf(),
+                flags,
+            });
         }
 
         if !events.is_empty() {
@@ -539,40 +717,126 @@ extern "C" fn on_command_source(info: *mut c_void) {
                 let Ok(mut q) = state.cmds.lock() else {
                     break;
                 };
-                q.pop_front()
+                q.pending.pop_front()
             };
             let Some(cmd) = cmd else {
                 break;
             };
             match cmd {
                 Command::SetProjects { paths, ack } => {
-                    // SAFETY: running on the owning `CFRunLoop` thread.
-                    unsafe { stop_and_release_stream(&mut state.projects_stream) };
+                    let had_old_stream = state.projects_stream.is_some();
+                    // Capture the current system event ID before creating the
+                    // replacement stream:
+                    // - On initial stream creation, anchors `last_event_id` so
+                    //   even an immediate subsequent swap has a concrete resume
+                    //   cursor before the first callback fires.
+                    // - On stream swap, newly added roots use this as their
+                    //   `min_event_id` so replaying from `last_event_id` does
+                    //   not flood newly added roots with pre-swap history.
+                    // SAFETY: `FSEventsGetCurrentEventId` is thread-safe.
+                    let cur_event_id = unsafe { ffi::FSEventsGetCurrentEventId() };
+                    let prev_last_id = state.projects_cb_ctx.last_event_id.get();
+                    let since_when = if had_old_stream
+                        && prev_last_id != 0
+                        && prev_last_id != ffi::K_FS_EVENT_STREAM_EVENT_ID_SINCE_NOW
+                    {
+                        prev_last_id
+                    } else {
+                        ffi::K_FS_EVENT_STREAM_EVENT_ID_SINCE_NOW
+                    };
+
+                    let old_roots = state.projects_cb_ctx.roots.borrow().clone();
+                    let next_roots: Vec<CallbackRoot> = paths
+                        .iter()
+                        .map(|p| {
+                            let min_event_id =
+                                if let Some(existing) = old_roots.iter().find(|r| r.path == *p) {
+                                    existing.min_event_id
+                                } else if !had_old_stream {
+                                    0
+                                } else {
+                                    cur_event_id
+                                };
+                            CallbackRoot {
+                                path: p.clone(),
+                                min_event_id,
+                            }
+                        })
+                        .collect();
+
+                    // Expand callback filter roots to `old ∪ new` before creating
+                    // the replacement stream and flushing the old one so neither
+                    // stream drops valid events during the overlapping swap.
+                    {
+                        let mut filter_roots = state.projects_cb_ctx.roots.borrow_mut();
+                        for nr in &next_roots {
+                            if !filter_roots.iter().any(|r| r.path == nr.path) {
+                                filter_roots.push(nr.clone());
+                            }
+                        }
+                    }
+
+                    // Create and start the replacement stream BEFORE stopping the
+                    // old stream so a failed create preserves the old stream and
+                    // a successful swap has zero gap between streams.
                     // SAFETY: `projects_cb_ctx` outlives the created stream.
                     let res = unsafe {
-                        create_and_start_stream(&paths, &state.projects_cb_ctx, state.runloop)
+                        create_and_start_stream(
+                            &paths,
+                            since_when,
+                            &state.projects_cb_ctx,
+                            state.runloop,
+                            #[cfg(test)]
+                            &state.fail_next_create,
+                        )
                     };
                     match res {
-                        Ok(stream) => {
-                            state.projects_stream = stream;
+                        Ok(new_stream) => {
+                            // Flush any events held in the old stream's 10 ms buffer
+                            // before tearing it down.
+                            // SAFETY: running on the owning `CFRunLoop` thread.
+                            unsafe { flush_stop_and_release_stream(&mut state.projects_stream) };
+                            state.projects_stream = new_stream;
+                            *state.projects_cb_ctx.roots.borrow_mut() = next_roots;
+                            if state.projects_stream.is_none() {
+                                state.projects_cb_ctx.last_event_id.set(0);
+                            } else if !had_old_stream
+                                && cur_event_id != 0
+                                && cur_event_id != ffi::K_FS_EVENT_STREAM_EVENT_ID_SINCE_NOW
+                                && state.projects_cb_ctx.last_event_id.get() < cur_event_id
+                            {
+                                state.projects_cb_ctx.last_event_id.set(cur_event_id);
+                            }
                             let _ = ack.send(Ok(()));
                         }
-                        Err(e) => {
-                            let _ = ack.send(Err(e));
+                        Err(err) => {
+                            *state.projects_cb_ctx.roots.borrow_mut() = old_roots;
+                            let old_stream_alive = state.projects_stream.is_some();
+                            let _ = ack.send(Err(StreamUpdateError {
+                                err,
+                                old_stream_alive,
+                            }));
                         }
                     }
                 }
                 Command::SetWakeDir { path, ack } => {
-                    // SAFETY: running on the owning `CFRunLoop` thread.
-                    unsafe { stop_and_release_stream(&mut state.wake_stream) };
                     let slice: Vec<PathBuf> = path.into_iter().collect();
                     // SAFETY: `wake_cb_ctx` outlives the created stream.
                     let res = unsafe {
-                        create_and_start_stream(&slice, &state.wake_cb_ctx, state.runloop)
+                        create_and_start_stream(
+                            &slice,
+                            ffi::K_FS_EVENT_STREAM_EVENT_ID_SINCE_NOW,
+                            &state.wake_cb_ctx,
+                            state.runloop,
+                            #[cfg(test)]
+                            &state.fail_next_create,
+                        )
                     };
                     match res {
-                        Ok(stream) => {
-                            state.wake_stream = stream;
+                        Ok(new_stream) => {
+                            // SAFETY: running on the owning `CFRunLoop` thread.
+                            unsafe { flush_stop_and_release_stream(&mut state.wake_stream) };
+                            state.wake_stream = new_stream;
                             let _ = ack.send(Ok(()));
                         }
                         Err(e) => {
@@ -598,31 +862,40 @@ extern "C" fn on_command_source(info: *mut c_void) {
 struct RunLoopHandle {
     runloop: SendPtr,
     source: SendPtr,
-    cmds: Arc<Mutex<VecDeque<Command>>>,
+    cmds: Arc<Mutex<CommandQueue>>,
     shutting_down: Arc<AtomicBool>,
     #[cfg(test)]
     exited: Arc<AtomicBool>,
+    #[cfg(test)]
+    fail_next_create: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl RunLoopHandle {
     fn start(tx: mpsc::Sender<Msg>) -> Result<Self> {
-        let cmds = Arc::new(Mutex::new(VecDeque::new()));
+        let cmds = Arc::new(Mutex::new(CommandQueue::new()));
         let shutting_down = Arc::new(AtomicBool::new(false));
         #[cfg(test)]
         let exited = Arc::new(AtomicBool::new(false));
+        #[cfg(test)]
+        let fail_next_create = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(SendPtr, SendPtr)>>(1);
 
         let thread_cmds = Arc::clone(&cmds);
         let thread_shutting_down = Arc::clone(&shutting_down);
         #[cfg(test)]
         let thread_exited = Arc::clone(&exited);
+        #[cfg(test)]
+        let thread_fail_next_create = Arc::clone(&fail_next_create);
 
         let thread = std::thread::Builder::new()
             .name("agent-index-fsevents".into())
             .spawn(move || {
+                // Reverse drop order: `_queue_guard` closes & drains pending
+                // commands BEFORE `_exit_guard` marks the thread exited.
                 #[cfg(test)]
                 let _exit_guard = ExitFlagGuard(thread_exited);
+                let _queue_guard = QueueCloseGuard(Arc::clone(&thread_cmds));
 
                 // SAFETY: returns this thread's CFRunLoop (always non-null).
                 let rl = unsafe { ffi::CFRunLoopGetCurrent() };
@@ -633,15 +906,17 @@ impl RunLoopHandle {
                     ffi::CFRetain(rl);
                 }
 
-                let projects_cb_ctx = Box::new(StreamCallbackCtx {
+                let projects_cb_ctx = Rc::new(StreamCallbackCtx {
                     kind: StreamKind::Projects,
                     tx: tx.clone(),
-                    suppress_flush: Cell::new(false),
+                    roots: RefCell::new(Vec::new()),
+                    last_event_id: Cell::new(0),
                 });
-                let wake_cb_ctx = Box::new(StreamCallbackCtx {
+                let wake_cb_ctx = Rc::new(StreamCallbackCtx {
                     kind: StreamKind::WakeDir,
                     tx: tx.clone(),
-                    suppress_flush: Cell::new(false),
+                    roots: RefCell::new(Vec::new()),
+                    last_event_id: Cell::new(0),
                 });
 
                 let mut state = Box::new(ThreadState {
@@ -653,6 +928,8 @@ impl RunLoopHandle {
                     wake_stream: None,
                     projects_cb_ctx,
                     wake_cb_ctx,
+                    #[cfg(test)]
+                    fail_next_create: thread_fail_next_create,
                 });
 
                 let state_ptr = (&mut *state as *mut ThreadState).cast::<c_void>();
@@ -720,6 +997,12 @@ impl RunLoopHandle {
                     ffi::CFRelease(rl);
                 }
 
+                // Close and drain pending commands BEFORE emitting `FsEnded` so
+                // any caller racing with runloop exit wakes immediately.
+                if let Ok(mut q) = state.cmds.lock() {
+                    q.close_and_drain();
+                }
+
                 if !thread_shutting_down.load(Ordering::Acquire) {
                     let _ = state.tx.send(Msg::FsEnded);
                 }
@@ -734,6 +1017,8 @@ impl RunLoopHandle {
                 shutting_down,
                 #[cfg(test)]
                 exited,
+                #[cfg(test)]
+                fail_next_create,
                 thread: Some(thread),
             }),
             Ok(Err(e)) => {
@@ -756,24 +1041,42 @@ impl RunLoopHandle {
         }
     }
 
-    fn set_projects(&self, paths: Vec<PathBuf>) -> Result<()> {
+    fn set_projects(&self, paths: Vec<PathBuf>) -> std::result::Result<(), StreamUpdateError> {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        self.cmds
-            .lock()
-            .map_err(|_| anyhow!("FSEvents command queue poisoned"))?
-            .push_back(Command::SetProjects { paths, ack: ack_tx });
+        {
+            let mut q = self.cmds.lock().map_err(|_| StreamUpdateError {
+                err: anyhow!("FSEvents command queue poisoned"),
+                old_stream_alive: false,
+            })?;
+            if q.closed {
+                return Err(StreamUpdateError {
+                    err: anyhow!("FSEvents runloop thread is no longer running"),
+                    old_stream_alive: false,
+                });
+            }
+            q.pending
+                .push_back(Command::SetProjects { paths, ack: ack_tx });
+        }
         self.wake();
-        ack_rx
-            .recv()
-            .map_err(|_| anyhow!("FSEvents runloop thread stopped during reload"))?
+        ack_rx.recv().map_err(|_| StreamUpdateError {
+            err: anyhow!("FSEvents runloop thread stopped during reload"),
+            old_stream_alive: false,
+        })?
     }
 
     fn set_wake_dir(&self, path: Option<PathBuf>) -> Result<()> {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        self.cmds
-            .lock()
-            .map_err(|_| anyhow!("FSEvents command queue poisoned"))?
-            .push_back(Command::SetWakeDir { path, ack: ack_tx });
+        {
+            let mut q = self
+                .cmds
+                .lock()
+                .map_err(|_| anyhow!("FSEvents command queue poisoned"))?;
+            if q.closed {
+                return Err(anyhow!("FSEvents runloop thread is no longer running"));
+            }
+            q.pending
+                .push_back(Command::SetWakeDir { path, ack: ack_tx });
+        }
         self.wake();
         ack_rx
             .recv()
@@ -784,8 +1087,10 @@ impl RunLoopHandle {
 impl Drop for RunLoopHandle {
     fn drop(&mut self) {
         self.shutting_down.store(true, Ordering::Release);
-        if let Ok(mut q) = self.cmds.lock() {
-            q.push_back(Command::Shutdown);
+        if let Ok(mut q) = self.cmds.lock()
+            && !q.closed
+        {
+            q.pending.push_back(Command::Shutdown);
         }
         self.wake();
         // Belt-and-suspenders stop so `CFRunLoopRun` exits promptly even if no
@@ -1026,6 +1331,7 @@ pub(crate) struct DarwinWatcher {
     runloop: RunLoopHandle,
     watched_roots: Vec<WatchedRoot>,
     active_stream_paths: BTreeSet<PathBuf>,
+    needs_reload: bool,
     wake_dir: Option<PathBuf>,
 }
 
@@ -1036,6 +1342,7 @@ impl DarwinWatcher {
             runloop,
             watched_roots: Vec::new(),
             active_stream_paths: BTreeSet::new(),
+            needs_reload: false,
             wake_dir: None,
         })
     }
@@ -1048,6 +1355,13 @@ impl DarwinWatcher {
             ));
             return;
         };
+        if canon.to_str().is_none() {
+            log(&format!(
+                "not watching {} for the bus's sockets (non-UTF-8 path): an ended task feed waits for a tidy",
+                canon.display()
+            ));
+            return;
+        }
         if let Err(e) = self.runloop.set_wake_dir(Some(canon.clone())) {
             log(&format!(
                 "not watching {} for the bus's sockets ({e:#}): an ended task feed waits for a tidy",
@@ -1059,10 +1373,10 @@ impl DarwinWatcher {
     }
 
     pub(crate) fn watch_initial(&mut self, projects: &[Project], log: &mut impl FnMut(&str)) {
-        let _ = self.reconcile_inner(projects, false);
+        let _ = self.reconcile_inner(projects, false, log);
         log(&format!(
             "watching {} roots of {} projects via FSEvents",
-            self.watched_roots.len(),
+            self.watched_count(),
             projects.len()
         ));
     }
@@ -1073,25 +1387,34 @@ impl DarwinWatcher {
     }
 
     pub(crate) fn reconcile(&mut self, projects: &[Project], log: &mut impl FnMut(&str)) {
-        let (added, dropped) = self.reconcile_inner(projects, false);
+        let (added, dropped) = self.reconcile_inner(projects, false, log);
         log(&format!(
             "watching {} roots of {} projects via FSEvents ({added} added, {dropped} dropped)",
-            self.watched_roots.len(),
+            self.watched_count(),
             projects.len()
         ));
     }
 
-    pub(crate) fn sync_after_flush(&mut self, projects: &[Project], _flushed_names: &[String]) {
-        // Only reloads the FSEventStream if the watched project root set changed.
-        let _ = self.reconcile_inner(projects, false);
+    pub(crate) fn sync_after_flush(
+        &mut self,
+        projects: &[Project],
+        _flushed_names: &[String],
+        log: &mut impl FnMut(&str),
+    ) {
+        // Only reloads the FSEventStream if the watched project root set changed
+        // or a previous stream update needs retry.
+        let _ = self.reconcile_inner(projects, false, log);
     }
 
-    pub(crate) fn sync_after_tidy(&mut self, projects: &[Project]) {
-        let _ = self.reconcile_inner(projects, false);
+    pub(crate) fn sync_after_tidy(&mut self, projects: &[Project], log: &mut impl FnMut(&str)) {
+        let _ = self.reconcile_inner(projects, false, log);
     }
 
     pub(crate) fn watched_count(&self) -> usize {
-        self.watched_roots.len()
+        self.watched_roots
+            .iter()
+            .filter(|r| self.active_stream_paths.contains(&r.canonical_root))
+            .count()
     }
 
     pub(crate) fn over_limit(&self) -> usize {
@@ -1102,14 +1425,35 @@ impl DarwinWatcher {
         "FSEvents' runloop stopped"
     }
 
-    fn reconcile_inner(&mut self, projects: &[Project], force_reload: bool) -> (usize, usize) {
+    fn reconcile_inner(
+        &mut self,
+        projects: &[Project],
+        force_reload: bool,
+        log: &mut impl FnMut(&str),
+    ) -> (usize, usize) {
         let mut next_roots: Vec<WatchedRoot> = Vec::with_capacity(projects.len());
         let mut seen_canon: BTreeSet<PathBuf> = BTreeSet::new();
 
         for p in projects {
+            if p.path.to_str().is_none() {
+                log(&format!(
+                    "skipping project {} ({}): non-UTF-8 path cannot be watched by FSEvents",
+                    p.name,
+                    p.path.display()
+                ));
+                continue;
+            }
             let Some(canon) = canonical_dir_path(&p.path) else {
                 continue;
             };
+            if canon.to_str().is_none() {
+                log(&format!(
+                    "skipping project {} ({}): non-UTF-8 canonical path cannot be watched by FSEvents",
+                    p.name,
+                    canon.display()
+                ));
+                continue;
+            }
             if !seen_canon.insert(canon.clone()) {
                 // Keep the latest project name if two entries map to the same canonical root.
                 if let Some(existing) = next_roots.iter_mut().find(|r| r.canonical_root == canon) {
@@ -1141,12 +1485,38 @@ impl DarwinWatcher {
             })
             .count();
 
-        if force_reload || seen_canon != self.active_stream_paths {
+        if force_reload || self.needs_reload || seen_canon != self.active_stream_paths {
             let paths: Vec<PathBuf> = seen_canon.iter().cloned().collect();
-            if self.runloop.set_projects(paths).is_ok() {
-                self.active_stream_paths = seen_canon;
+            match self.runloop.set_projects(paths) {
+                Ok(()) => {
+                    self.active_stream_paths = seen_canon;
+                    self.watched_roots = next_roots;
+                    self.needs_reload = false;
+                    return (added, dropped);
+                }
+                Err(StreamUpdateError {
+                    err,
+                    old_stream_alive,
+                }) => {
+                    self.needs_reload = true;
+                    if !old_stream_alive {
+                        let lost = self.watched_count();
+                        self.active_stream_paths.clear();
+                        self.watched_roots.clear();
+                        log(&format!(
+                            "FSEvents stream update failed ({err:#}); no active stream (watching 0 roots, will retry)"
+                        ));
+                        return (0, lost);
+                    }
+                    log(&format!(
+                        "FSEvents stream update failed ({err:#}); keeping previous stream watching {} root(s) (will retry)",
+                        self.watched_count()
+                    ));
+                    return (0, 0);
+                }
             }
         }
+
         self.watched_roots = next_roots;
         (added, dropped)
     }
@@ -1161,14 +1531,14 @@ impl DarwinWatcher {
         status: &Arc<Mutex<Status>>,
         q: &mut Debounce,
         log: &mut impl FnMut(&str),
-    ) -> bool {
+    ) {
         match batch.kind {
             StreamKind::WakeDir => {
                 let Some(wake_dir) = self.wake_dir.as_deref() else {
-                    return false;
+                    return;
                 };
                 let Some(f) = feed.as_mut() else {
-                    return false;
+                    return;
                 };
                 let mut need_scan = false;
                 for ev in &batch.events {
@@ -1184,7 +1554,6 @@ impl DarwinWatcher {
                         f.wake(&name, status);
                     }
                 }
-                false
             }
             StreamKind::Projects => {
                 let mut relevant = 0usize;
@@ -1230,16 +1599,14 @@ impl DarwinWatcher {
                 }
 
                 if reload_roots {
-                    let _ = self.reconcile_inner(projects, true);
+                    let _ = self.reconcile_inner(projects, true, log);
                 }
 
-                if relevant == 0 {
-                    return false;
-                }
-                if let Ok(mut st) = status.lock() {
+                if relevant > 0
+                    && let Ok(mut st) = status.lock()
+                {
                     st.events += relevant;
                 }
-                true
             }
         }
     }
@@ -1462,40 +1829,45 @@ mod tests {
         // 1. File create
         let file_a = proj_dir.join("src/a.rs");
         std::fs::write(&file_a, "fn a() {}\n").unwrap();
-        let got = drain_project_events(&rx, &mut w, &projects, Duration::from_secs(5));
+        let seen = collect_until(&rx, &mut w, &projects, Duration::from_secs(5), |s| {
+            s.contains(&("alpha".to_string(), file_a.clone()))
+        });
         assert!(
-            got.iter()
-                .any(|(name, paths)| name == "alpha" && paths.contains(&file_a)),
-            "create event missing: {got:?}"
+            seen.contains(&("alpha".to_string(), file_a.clone())),
+            "create event missing: {seen:?}"
         );
 
         // 2. File modify
         std::fs::write(&file_a, "fn a() { let _ = 1; }\n").unwrap();
-        let got = drain_project_events(&rx, &mut w, &projects, Duration::from_secs(5));
+        let seen = collect_until(&rx, &mut w, &projects, Duration::from_secs(5), |s| {
+            s.contains(&("alpha".to_string(), file_a.clone()))
+        });
         assert!(
-            got.iter()
-                .any(|(name, paths)| name == "alpha" && paths.contains(&file_a)),
-            "modify event missing: {got:?}"
+            seen.contains(&("alpha".to_string(), file_a.clone())),
+            "modify event missing: {seen:?}"
         );
 
         // 3. File rename
         let file_b = proj_dir.join("src/b.rs");
         std::fs::rename(&file_a, &file_b).unwrap();
-        let got = drain_project_events(&rx, &mut w, &projects, Duration::from_secs(5));
+        let seen = collect_until(&rx, &mut w, &projects, Duration::from_secs(5), |s| {
+            s.contains(&("alpha".to_string(), file_a.clone()))
+                || s.contains(&("alpha".to_string(), file_b.clone()))
+        });
         assert!(
-            got.iter().any(|(name, paths)| {
-                name == "alpha" && (paths.contains(&file_a) || paths.contains(&file_b))
-            }),
-            "rename event missing: {got:?}"
+            seen.contains(&("alpha".to_string(), file_a))
+                || seen.contains(&("alpha".to_string(), file_b.clone())),
+            "rename event missing: {seen:?}"
         );
 
         // 4. File delete
         std::fs::remove_file(&file_b).unwrap();
-        let got = drain_project_events(&rx, &mut w, &projects, Duration::from_secs(5));
+        let seen = collect_until(&rx, &mut w, &projects, Duration::from_secs(5), |s| {
+            s.contains(&("alpha".to_string(), file_b.clone()))
+        });
         assert!(
-            got.iter()
-                .any(|(name, paths)| name == "alpha" && paths.contains(&file_b)),
-            "delete event missing: {got:?}"
+            seen.contains(&("alpha".to_string(), file_b)),
+            "delete event missing: {seen:?}"
         );
 
         // 5. Skipped-dir & swap/secret suppression: write ignored paths, then a
@@ -1572,7 +1944,8 @@ mod tests {
             name: "a-renamed".into(),
             ..proj_a.clone()
         };
-        let (added, dropped) = w.reconcile_inner(std::slice::from_ref(&renamed_a), false);
+        let (added, dropped) =
+            w.reconcile_inner(std::slice::from_ref(&renamed_a), false, &mut |_| {});
         assert_eq!((added, dropped), (1, 0));
         let f_renamed = dir_a.join("src/r.rs");
         std::fs::write(&f_renamed, "fn r() {}\n").unwrap();
@@ -1588,7 +1961,7 @@ mod tests {
         );
 
         // Reload to drop `a` and watch `b`.
-        let (added, dropped) = w.reconcile_inner(std::slice::from_ref(&proj_b), false);
+        let (added, dropped) = w.reconcile_inner(std::slice::from_ref(&proj_b), false, &mut |_| {});
         assert_eq!((added, dropped), (1, 1));
         assert_eq!(w.watched_count(), 1);
 
@@ -1597,21 +1970,22 @@ mod tests {
         let f_b = dir_b.join("src/live.rs");
         std::fs::write(&f_b, "fn b() {}\n").unwrap();
 
-        let got = drain_project_events(
+        let seen = collect_until(
             &rx,
             &mut w,
             std::slice::from_ref(&proj_b),
             Duration::from_secs(5),
+            |s| s.contains(&("b".to_string(), f_b.clone())),
         );
         assert!(
-            got.iter()
-                .any(|(name, paths)| name == "b" && paths.contains(&f_b)),
-            "reloaded root b missed event: {got:?}"
+            seen.contains(&("b".to_string(), f_b)),
+            "reloaded root b missed event: {seen:?}"
         );
         assert!(
-            !got.iter()
+            !seen
+                .iter()
                 .any(|(name, _)| name == "a" || name == "a-renamed"),
-            "dropped root a should no longer produce events: {got:?}"
+            "dropped root a should no longer produce events: {seen:?}"
         );
 
         // Repeated open/watch/drop cycles: every CFRunLoop thread exits cleanly
@@ -1756,15 +2130,451 @@ mod tests {
         // recreated root must still be delivered.
         let new_file = root_dir.join("src/after_move.rs");
         std::fs::write(&new_file, "fn after() {}\n").unwrap();
-        let got = drain_project_events(&rx, &mut w, &projects, Duration::from_secs(5));
+        let seen = collect_until(&rx, &mut w, &projects, Duration::from_secs(5), |s| {
+            s.contains(&("proj".to_string(), new_file.clone()))
+        });
         assert!(
-            got.iter()
-                .any(|(name, paths)| name == "proj" && paths.contains(&new_file)),
-            "re-attached stream missed write after root replace: {got:?}"
+            seen.contains(&("proj".to_string(), new_file)),
+            "re-attached stream missed write after root replace: {seen:?}"
         );
 
         let exited = Arc::clone(&w.runloop.exited);
         drop(w);
         assert!(exited.load(Ordering::Acquire));
+    }
+
+    /// Collects dirty paths from `rx` until `pred` returns `true` or `timeout`
+    /// expires (resilient to multi-batch FSEvents delivery).
+    fn collect_until(
+        rx: &mpsc::Receiver<Msg>,
+        watcher: &mut DarwinWatcher,
+        projects: &[Project],
+        timeout: Duration,
+        pred: impl Fn(&BTreeSet<(String, PathBuf)>) -> bool,
+    ) -> BTreeSet<(String, PathBuf)> {
+        let deadline = Instant::now() + timeout;
+        let mut seen = BTreeSet::new();
+        while !pred(&seen) && Instant::now() < deadline {
+            let rem = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(250));
+            for (name, paths) in drain_project_events(rx, watcher, projects, rem) {
+                for p in paths {
+                    seen.insert((name.clone(), p));
+                }
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn metadata_only_flags_are_ignored() {
+        let root_path = PathBuf::from("/private/tmp/meta");
+        let roots = vec![test_root("meta", &root_path)];
+        let cb_roots = vec![CallbackRoot {
+            path: root_path.clone(),
+            min_event_id: 0,
+        }];
+        let target = PathBuf::from("/private/tmp/meta/src/lib.rs");
+
+        // D3: metadata-only flags (InodeMetaMod, FinderInfoMod, ChangeOwner,
+        // XattrMod) must be dropped both in callback pre-filtering and in
+        // classify_project_event.
+        let metadata_flags = [
+            ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_INODE_META_MOD,
+            ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_FINDER_INFO_MOD,
+            ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_CHANGE_OWNER,
+            ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_XATTR_MOD,
+            ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_INODE_META_MOD
+                | ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_XATTR_MOD
+                | ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_FINDER_INFO_MOD
+                | ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_CHANGE_OWNER,
+        ];
+        for flags in metadata_flags {
+            assert!(
+                !should_forward_project_event(&cb_roots, &target, flags, 10),
+                "callback filter must drop metadata-only flags {flags:#x}"
+            );
+            assert_eq!(
+                classify_project_event(
+                    &roots,
+                    &DarwinEvent {
+                        path: target.clone(),
+                        flags,
+                    }
+                ),
+                ProjectEventAction::Ignore,
+                "classify_project_event must ignore metadata-only flags {flags:#x}"
+            );
+        }
+
+        // Content/structure mutations must survive both callback filter and classifier.
+        for flags in [
+            ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_CREATED,
+            ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_REMOVED,
+            ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_RENAMED,
+            ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_MODIFIED,
+            ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_CLONED,
+        ] {
+            assert!(
+                should_forward_project_event(&cb_roots, &target, flags, 10),
+                "callback filter must forward change flags {flags:#x}"
+            );
+            assert_eq!(
+                classify_project_event(
+                    &roots,
+                    &DarwinEvent {
+                        path: target.clone(),
+                        flags,
+                    }
+                ),
+                ProjectEventAction::DirtyPath {
+                    project: "meta".into(),
+                    path: target.clone(),
+                },
+                "classify_project_event must accept change flags {flags:#x}"
+            );
+        }
+
+        // Callback pre-filter also drops skipped directories before queuing.
+        assert!(!should_forward_project_event(
+            &cb_roots,
+            Path::new("/private/tmp/meta/target/debug/out"),
+            ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_CREATED,
+            10,
+        ));
+        assert!(!should_forward_project_event(
+            &cb_roots,
+            Path::new("/private/tmp/meta/node_modules/pkg/index.js"),
+            ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_MODIFIED,
+            10,
+        ));
+
+        // End-to-end check through the real `extern "C" fn fsevents_callback`
+        // (including `kFSEventStreamEventFlagItemIsFile` = 0x10000 as macOS
+        // CoreServices sets it): metadata-only and skip-dir events must be
+        // dropped before queuing onto `tx`, while real edits pass through.
+        const ITEM_IS_FILE: u32 = 0x0001_0000;
+        let (tx, rx) = mpsc::channel();
+        let cb_ctx = Rc::new(StreamCallbackCtx {
+            kind: StreamKind::Projects,
+            tx,
+            roots: RefCell::new(cb_roots),
+            last_event_id: Cell::new(0),
+        });
+        let p_xattr = CString::new("/private/tmp/meta/src/xattr_only.rs").unwrap();
+        let p_inode = CString::new("/private/tmp/meta/src/inode_only.rs").unwrap();
+        let p_finder = CString::new("/private/tmp/meta/src/finder_only.rs").unwrap();
+        let p_owner = CString::new("/private/tmp/meta/src/owner_only.rs").unwrap();
+        let p_skip = CString::new("/private/tmp/meta/target/debug/build.o").unwrap();
+        let p_real = CString::new("/private/tmp/meta/src/real_edit.rs").unwrap();
+        let mut c_paths = [
+            p_xattr.as_ptr(),
+            p_inode.as_ptr(),
+            p_finder.as_ptr(),
+            p_owner.as_ptr(),
+            p_skip.as_ptr(),
+            p_real.as_ptr(),
+        ];
+        let flags = [
+            ITEM_IS_FILE | ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_XATTR_MOD,
+            ITEM_IS_FILE | ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_INODE_META_MOD,
+            ITEM_IS_FILE | ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_FINDER_INFO_MOD,
+            ITEM_IS_FILE | ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_CHANGE_OWNER,
+            ITEM_IS_FILE | ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_CREATED,
+            ITEM_IS_FILE | ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_MODIFIED,
+        ];
+        let ids = [1u64, 2, 3, 4, 5, 6];
+        fsevents_callback(
+            std::ptr::null(),
+            Rc::as_ptr(&cb_ctx).cast::<c_void>().cast_mut(),
+            c_paths.len(),
+            c_paths.as_mut_ptr().cast::<c_void>(),
+            flags.as_ptr(),
+            ids.as_ptr(),
+        );
+
+        let batch = match rx.try_recv().expect("expected forwarded batch") {
+            Msg::Fs(b) => b,
+            _ => panic!("expected Msg::Fs"),
+        };
+        assert_eq!(batch.kind, StreamKind::Projects);
+        assert_eq!(
+            batch.events,
+            vec![DarwinEvent {
+                path: PathBuf::from("/private/tmp/meta/src/real_edit.rs"),
+                flags: ITEM_IS_FILE | ffi::K_FS_EVENT_STREAM_EVENT_FLAG_ITEM_MODIFIED,
+            }],
+            "only real_edit.rs should pass callback filtering: {:?}",
+            batch.events
+        );
+        assert!(rx.try_recv().is_err(), "no extra batches should be queued");
+    }
+
+    #[test]
+    fn failed_stream_create_preserves_old_stream_and_accurate_watched_count() {
+        let t = tempfile::Builder::new().prefix("aid1-").tempdir().unwrap();
+        let dir_a = t.path().join("a");
+        let dir_b = t.path().join("b");
+        std::fs::create_dir_all(dir_a.join("src")).unwrap();
+        std::fs::create_dir_all(dir_b.join("src")).unwrap();
+
+        let proj_a = Project {
+            name: "a".into(),
+            path: dir_a.clone(),
+            git: false,
+            dirs: vec![dir_a.clone(), dir_a.join("src")],
+        };
+        let proj_b = Project {
+            name: "b".into(),
+            path: dir_b.clone(),
+            git: false,
+            dirs: vec![dir_b.clone(), dir_b.join("src")],
+        };
+
+        let (tx, rx) = mpsc::channel();
+        let mut w = DarwinWatcher::new(tx).expect("start DarwinWatcher");
+
+        // 1. Initial create fails: error is logged, watched_count is 0, and
+        // active_stream_paths stays empty so the next reconcile retries.
+        w.runloop.fail_next_create.store(true, Ordering::Release);
+        let mut logs = Vec::new();
+        w.watch_initial(std::slice::from_ref(&proj_a), &mut |s| {
+            logs.push(s.to_string())
+        });
+        assert_eq!(
+            w.watched_count(),
+            0,
+            "failed initial create must report 0 watched roots"
+        );
+        assert!(w.active_stream_paths.is_empty());
+        assert!(w.needs_reload);
+        assert!(
+            logs.iter().any(|l| l.contains("stream update failed")),
+            "failed create must be logged: {logs:?}"
+        );
+
+        // Retry succeeds without changing the project list.
+        logs.clear();
+        w.reconcile(std::slice::from_ref(&proj_a), &mut |s| {
+            logs.push(s.to_string())
+        });
+        assert_eq!(w.watched_count(), 1);
+        assert!(!w.needs_reload);
+
+        // 2. Swap failure when adding `b`: old stream watching `a` must stay
+        // alive and watched_count must remain 1 (NOT 2, NOT 0).
+        w.runloop.fail_next_create.store(true, Ordering::Release);
+        logs.clear();
+        let both = vec![proj_a.clone(), proj_b.clone()];
+        w.reconcile(&both, &mut |s| logs.push(s.to_string()));
+        assert_eq!(
+            w.watched_count(),
+            1,
+            "failed swap must keep previous watched_count"
+        );
+        assert!(w.needs_reload);
+        assert!(
+            logs.iter().any(|l| l.contains("keeping previous stream")),
+            "failed swap should log preservation of old stream: {logs:?}"
+        );
+
+        // Verify old stream for `a` is still live and delivering events!
+        let f_a = dir_a.join("src/still_alive.rs");
+        std::fs::write(&f_a, "fn alive() {}\n").unwrap();
+        let seen = collect_until(&rx, &mut w, &both, Duration::from_secs(5), |s| {
+            s.contains(&("a".to_string(), f_a.clone()))
+        });
+        assert!(
+            seen.contains(&("a".to_string(), f_a)),
+            "surviving old stream must still deliver events: {seen:?}"
+        );
+
+        // Next sync retries automatically and starts watching both `a` and `b`.
+        w.sync_after_tidy(&both, &mut |s| logs.push(s.to_string()));
+        assert_eq!(w.watched_count(), 2);
+        assert!(!w.needs_reload);
+
+        // 3. Forced reload (`RootChanged`) failure with unchanged root set sets
+        // `needs_reload = true` so the next non-forced reconcile retries.
+        w.runloop.fail_next_create.store(true, Ordering::Release);
+        logs.clear();
+        let _ = w.reconcile_inner(&both, true, &mut |s| logs.push(s.to_string()));
+        assert!(w.needs_reload);
+        assert_eq!(w.watched_count(), 2);
+        assert!(
+            logs.iter().any(|l| l.contains("stream update failed")),
+            "forced reload failure must be logged: {logs:?}"
+        );
+        let _ = w.reconcile_inner(&both, false, &mut |s| logs.push(s.to_string()));
+        assert!(
+            !w.needs_reload,
+            "subsequent reconcile must retry failed forced reload even with same roots"
+        );
+
+        // 4. Non-UTF-8 bad root is skipped individually (and logged) rather
+        // than aborting valid roots; direct `set_projects` with non-UTF-8 also
+        // preserves the existing stream.
+        let bad_path = PathBuf::from(OsString::from_vec(vec![b'/', b't', b'm', b'p', b'/', 0xff]));
+        let bad_proj = Project {
+            name: "bad-utf8".into(),
+            path: bad_path.clone(),
+            git: false,
+            dirs: vec![bad_path.clone()],
+        };
+        logs.clear();
+        w.reconcile(&[proj_a.clone(), bad_proj], &mut |s| {
+            logs.push(s.to_string())
+        });
+        assert_eq!(
+            w.watched_count(),
+            1,
+            "valid root must stay watched despite non-UTF-8 sibling"
+        );
+        assert!(
+            logs.iter().any(|l| l.contains("non-UTF-8")),
+            "non-UTF-8 root skip must be logged: {logs:?}"
+        );
+
+        let err = w
+            .runloop
+            .set_projects(vec![bad_path])
+            .expect_err("CFStringCreateWithBytes must reject non-UTF-8");
+        assert!(
+            err.old_stream_alive,
+            "direct set_projects error must preserve existing stream"
+        );
+        let f_after_bad = dir_a.join("src/after_bad.rs");
+        std::fs::write(&f_after_bad, "fn ok() {}\n").unwrap();
+        let seen = collect_until(
+            &rx,
+            &mut w,
+            std::slice::from_ref(&proj_a),
+            Duration::from_secs(5),
+            |s| s.contains(&("a".to_string(), f_after_bad.clone())),
+        );
+        assert!(
+            seen.contains(&("a".to_string(), f_after_bad)),
+            "stream preserved after CFString failure must still deliver events: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn live_fsevents_stream_swap_does_not_drop_events() {
+        let t = tempfile::Builder::new().prefix("aid2-").tempdir().unwrap();
+        let dir_a = t.path().join("a");
+        let dir_b = t.path().join("b");
+        std::fs::create_dir_all(dir_a.join("src")).unwrap();
+        std::fs::create_dir_all(dir_b.join("src")).unwrap();
+
+        let proj_a = Project {
+            name: "a".into(),
+            path: dir_a.clone(),
+            git: false,
+            dirs: vec![dir_a.clone(), dir_a.join("src")],
+        };
+        let proj_b = Project {
+            name: "b".into(),
+            path: dir_b.clone(),
+            git: false,
+            dirs: vec![dir_b.clone(), dir_b.join("src")],
+        };
+        let only_a = vec![proj_a.clone()];
+        let both = vec![proj_a.clone(), proj_b.clone()];
+
+        let (tx, rx) = mpsc::channel();
+        let mut w = DarwinWatcher::new(tx).expect("start DarwinWatcher");
+        w.watch_initial(&only_a, &mut |_| {});
+
+        // 1. Write immediately before a stream swap (still within fseventsd's
+        // 10 ms buffer) and immediately after: neither may be lost.
+        let before_swap = dir_a.join("src/before_swap.rs");
+        std::fs::write(&before_swap, "fn before() {}\n").unwrap();
+        w.reconcile(&both, &mut |_| {});
+        let after_swap = dir_a.join("src/after_swap.rs");
+        let in_b = dir_b.join("src/in_b.rs");
+        std::fs::write(&after_swap, "fn after() {}\n").unwrap();
+        std::fs::write(&in_b, "fn b() {}\n").unwrap();
+
+        let seen = collect_until(&rx, &mut w, &both, Duration::from_secs(5), |s| {
+            s.contains(&("a".to_string(), before_swap.clone()))
+                && s.contains(&("a".to_string(), after_swap.clone()))
+                && s.contains(&("b".to_string(), in_b.clone()))
+        });
+        assert!(
+            seen.contains(&("a".to_string(), before_swap)),
+            "event buffered right before swap was lost: {seen:?}"
+        );
+        assert!(
+            seen.contains(&("a".to_string(), after_swap)),
+            "event right after swap was lost: {seen:?}"
+        );
+        assert!(
+            seen.contains(&("b".to_string(), in_b)),
+            "event in newly added root b was lost: {seen:?}"
+        );
+
+        // 2. Concurrent writes to `a` while swapping `[a, b]` <-> `[a]` three
+        // times: every single file written during the swaps must be delivered.
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let writer_barrier = Arc::clone(&barrier);
+        let writer_dir = dir_a.join("src");
+        let expected: Vec<PathBuf> = (0..20)
+            .map(|i| writer_dir.join(format!("swap_{i}.rs")))
+            .collect();
+        let writer_files = expected.clone();
+        let writer = std::thread::spawn(move || {
+            writer_barrier.wait();
+            for (i, path) in writer_files.iter().enumerate() {
+                std::fs::write(path, format!("fn s{i}() {{}}\n")).unwrap();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        });
+
+        barrier.wait();
+        w.reconcile(&only_a, &mut |_| {});
+        w.reconcile(&both, &mut |_| {});
+        w.reconcile(&only_a, &mut |_| {});
+        w.reconcile(&both, &mut |_| {});
+        writer.join().unwrap();
+
+        let seen = collect_until(&rx, &mut w, &both, Duration::from_secs(5), |s| {
+            expected
+                .iter()
+                .all(|p| s.contains(&("a".to_string(), p.clone())))
+        });
+        for p in &expected {
+            assert!(
+                seen.contains(&("a".to_string(), p.clone())),
+                "concurrent swap dropped event for {}: {seen:?}",
+                p.display()
+            );
+        }
+    }
+
+    #[test]
+    fn unexpected_runloop_exit_drains_commands_without_hanging() {
+        let (tx, rx) = mpsc::channel();
+        let w = DarwinWatcher::new(tx).expect("start DarwinWatcher");
+
+        // Stop the CFRunLoop directly without going through Shutdown.
+        // SAFETY: `CFRunLoopStop` is thread-safe and `w` retains `runloop`.
+        unsafe { ffi::CFRunLoopStop(w.runloop.runloop.0) };
+
+        // The thread must emit `Msg::FsEnded` and close/drain its queue.
+        let msg = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected Msg::FsEnded after unexpected CFRunLoopStop");
+        assert!(matches!(msg, Msg::FsEnded));
+
+        // Subsequent commands must return Err immediately (never block forever).
+        let t0 = Instant::now();
+        assert!(w.runloop.set_projects(Vec::new()).is_err());
+        assert!(w.runloop.set_wake_dir(None).is_err());
+        assert!(
+            t0.elapsed() < Duration::from_secs(1),
+            "commands on exited runloop took too long: {:?}",
+            t0.elapsed()
+        );
     }
 }

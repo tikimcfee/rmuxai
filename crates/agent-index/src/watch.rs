@@ -4,9 +4,12 @@
 //! On Linux, `inotify` watches every indexed directory of the full-depth
 //! projects (the directories the crawl recorded, and new ones as they appear,
 //! never the build output the crawl skips: `target/`, `node_modules/`,
-//! `.git/`...), so a cargo or npm build makes no events at all. On macOS,
-//! CoreServices `FSEvents` (`watch_darwin`) watches project roots recursively
-//! in O(1) streams and filters skipped directories and secrets identically.
+//! `.git/`... or git-ignored directories), so a cargo or npm build makes no
+//! kernel events at all. On macOS, CoreServices `FSEvents` (`watch_darwin`)
+//! watches project roots recursively in an O(1) stream, drops skipped
+//! directories, swap/secret files, and metadata-only flags in the callback
+//! before queuing, and filters git-ignored paths at flush time without
+//! counting all-ignored bursts as tidy activity.
 //! A changed project is flushed once its files have been quiet for
 //! `[watch].settle_ms`, or `max_wait_ms` after its first change however busy
 //! it stays, and held while git holds `.git/index.lock` (a checkout or rebase
@@ -460,7 +463,12 @@ impl LinuxWatcher {
         ));
     }
 
-    fn sync_after_flush(&mut self, projects: &[Project], flushed_names: &[String]) {
+    fn sync_after_flush(
+        &mut self,
+        projects: &[Project],
+        flushed_names: &[String],
+        _log: &mut impl FnMut(&str),
+    ) {
         for p in projects {
             if flushed_names.contains(&p.name) {
                 for d in &p.dirs {
@@ -472,7 +480,7 @@ impl LinuxWatcher {
         }
     }
 
-    fn sync_after_tidy(&mut self, projects: &[Project]) {
+    fn sync_after_tidy(&mut self, projects: &[Project], _log: &mut impl FnMut(&str)) {
         for p in projects {
             for d in &p.dirs {
                 if !self.watches.watches(d, &p.name) {
@@ -504,7 +512,7 @@ impl LinuxWatcher {
         status: &Arc<Mutex<Status>>,
         q: &mut Debounce,
         log: &mut impl FnMut(&str),
-    ) -> bool {
+    ) {
         // The bus's directory: a socket appearing wakes the feed (and
         // is no project's activity).
         let (wakes, batch): (Vec<_>, Vec<_>) = batch
@@ -518,7 +526,7 @@ impl LinuxWatcher {
             }
         }
         if batch.is_empty() {
-            return false;
+            return;
         }
         let mut st = status.lock().unwrap();
         st.events += batch.len();
@@ -558,7 +566,6 @@ impl LinuxWatcher {
             }
             q.note(&project, Some(path), now);
         }
-        true
     }
 }
 
@@ -1008,10 +1015,7 @@ pub fn run_with_feed(
         match next {
             Ok(Msg::Fs(batch)) => {
                 let now = Instant::now();
-                if w.handle_batch(batch, &projects, now, &mut feed, &status, &mut q, &mut log) {
-                    activity = true;
-                    last_activity = now;
-                }
+                w.handle_batch(batch, &projects, now, &mut feed, &status, &mut q, &mut log);
             }
             Ok(Msg::Touch(paths)) => {
                 let now = Instant::now();
@@ -1031,8 +1035,10 @@ pub fn run_with_feed(
                 st.touched += paths.len();
                 st.outside += outside;
                 drop(st);
-                activity = true;
-                last_activity = now;
+                if outside > 0 {
+                    activity = true;
+                    last_activity = now;
+                }
             }
             Ok(Msg::Reload) => {
                 // Two edits in a row cost one tidy: what else is queued is
@@ -1187,39 +1193,40 @@ pub fn run_with_feed(
                 }
                 names.push(name.clone());
             }
-            if names.is_empty() {
-                continue;
-            }
-            let t = Instant::now();
-            let res = keeper.flush(&names);
-            let ms = t.elapsed().as_millis();
-            let mut st = status.lock().unwrap();
-            match &res {
-                Ok(line) => {
-                    st.flushes += 1;
-                    st.texts_waiting = keeper.texts_waiting();
-                    st.last_flush = format!("{} ({events} events): {line}", names.join(", "));
-                    st.last_flush_at = now_rfc3339();
-                    st.last_commit_ms = jiff::Timestamp::now().as_millisecond();
-                    log(&format!(
-                        "flushed {} ({events} events) in {ms} ms: {line}",
-                        names.join(", ")
-                    ));
-                }
-                Err(e) => {
-                    st.last_error = format!("{e:#}");
-                    log(&format!("flushing {} failed: {e:#}", names.join(", ")));
-                }
-            }
-            drop(st);
-            // New directories the crawl now knows, and the projects' list.
-            if let Ok(ps) = keeper.projects() {
-                projects = ps;
-                w.sync_after_flush(&projects, &names);
+            if !names.is_empty() {
+                activity = true;
+                let t = Instant::now();
+                let res = keeper.flush(&names);
+                let ms = t.elapsed().as_millis();
                 let mut st = status.lock().unwrap();
-                st.projects = projects.len();
-                st.watched_dirs = w.watched_count();
-                st.over_limit = w.over_limit();
+                match &res {
+                    Ok(line) => {
+                        st.flushes += 1;
+                        st.texts_waiting = keeper.texts_waiting();
+                        st.last_flush = format!("{} ({events} events): {line}", names.join(", "));
+                        st.last_flush_at = now_rfc3339();
+                        st.last_commit_ms = jiff::Timestamp::now().as_millisecond();
+                        log(&format!(
+                            "flushed {} ({events} events) in {ms} ms: {line}",
+                            names.join(", ")
+                        ));
+                    }
+                    Err(e) => {
+                        st.last_error = format!("{e:#}");
+                        log(&format!("flushing {} failed: {e:#}", names.join(", ")));
+                    }
+                }
+                drop(st);
+                // New directories the crawl now knows, and the projects' list.
+                if let Ok(ps) = keeper.projects() {
+                    projects = ps;
+                    w.sync_after_flush(&projects, &names, &mut log);
+                    let mut st = status.lock().unwrap();
+                    st.projects = projects.len();
+                    st.watched_dirs = w.watched_count();
+                    st.over_limit = w.over_limit();
+                }
+                last_activity = Instant::now();
             }
         }
         st_pending(&status, q.len());
@@ -1249,7 +1256,7 @@ pub fn run_with_feed(
                 f.start(&status);
             }
             if let Ok(ps) = keeper.projects() {
-                w.sync_after_tidy(&ps);
+                w.sync_after_tidy(&ps, &mut log);
                 projects = ps;
                 let mut st = status.lock().unwrap();
                 st.projects = projects.len();
@@ -1778,9 +1785,9 @@ mod tests {
                 }
                 wf.ids(vec!["hub-t5".into()]);
                 // Subscribed until the watcher stops: reads EOF then.
-                // SAFETY: the watcher keeps `stop` open while the feed runs.
                 let mut byte = [0u8; 1];
                 loop {
+                    // SAFETY: the watcher keeps `stop` open while the feed runs.
                     let rc = unsafe { libc::read(stop, byte.as_mut_ptr().cast(), 1) };
                     if rc < 0
                         && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
@@ -1805,6 +1812,147 @@ mod tests {
             ["hub-t5"],
             "subscribed again"
         );
+    }
+
+    /// Real filesystem activity triggers a quiet-period tidy after its flush,
+    /// while a gitignored-only burst (such as build output outside the skip
+    /// list) triggers neither a flush nor a spurious tidy.
+    #[test]
+    fn filesystem_activity_triggers_tidy_and_gitignored_only_does_not() {
+        struct ActivityFake {
+            project: Project,
+            flushed: mpsc::Sender<Vec<String>>,
+            tidied: mpsc::Sender<()>,
+        }
+
+        impl Keeper for ActivityFake {
+            fn projects(&mut self) -> Result<Vec<Project>> {
+                Ok(vec![self.project.clone()])
+            }
+            fn flush(&mut self, projects: &[String]) -> Result<String> {
+                let _ = self.flushed.send(projects.to_vec());
+                Ok("ok".into())
+            }
+            fn tidy(&mut self) -> Result<String> {
+                let _ = self.tidied.send(());
+                Ok("tidy".into())
+            }
+        }
+
+        let t = tempfile::Builder::new().prefix("ait-").tempdir().unwrap();
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        let p = root.join("p");
+        std::fs::create_dir_all(p.join("src")).unwrap();
+        std::fs::create_dir_all(p.join(".ignored_build")).unwrap();
+        std::fs::write(p.join(".gitignore"), "*.log\n.ignored_build/\n").unwrap();
+        let git_ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&p)
+            .status()
+            .expect("git init")
+            .success();
+        assert!(git_ok, "git init failed");
+
+        let socket = t.path().join("w.sock");
+        let (flushed_tx, flushed_rx) = mpsc::channel();
+        let (tidied_tx, tidied_rx) = mpsc::channel();
+        {
+            let project = Project {
+                name: "p".into(),
+                path: p.clone(),
+                git: true,
+                dirs: vec![p.clone(), p.join("src")],
+            };
+            let socket = socket.clone();
+            std::thread::spawn(move || {
+                let s = Settings {
+                    settle_ms: 80,
+                    max_wait_ms: 500,
+                    tidy_quiet_s: 0,
+                    tidy_every_s: 0,
+                    ..Default::default()
+                };
+                let mut k = ActivityFake {
+                    project,
+                    flushed: flushed_tx,
+                    tidied: tidied_tx,
+                };
+                let _ = run(&mut k, &s, &socket, |_| {});
+            });
+        }
+
+        let ask_req = |req: Request| ask(&socket, &req, Duration::from_secs(2));
+        let wait_status = |pred: &dyn Fn(&Status) -> bool| {
+            let t0 = Instant::now();
+            loop {
+                if let Ok(st) = ask_req(Request {
+                    status: true,
+                    ..Default::default()
+                }) && pred(&st)
+                {
+                    return st;
+                }
+                assert!(
+                    t0.elapsed() < Duration::from_secs(10),
+                    "timed out waiting for status: {:?}",
+                    ask_req(Request {
+                        status: true,
+                        ..Default::default()
+                    })
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        // Initial catch-up tidy + watches live.
+        tidied_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("catch-up tidy");
+        let min_watched = if cfg!(target_os = "macos") { 1 } else { 2 };
+        let baseline = wait_status(&|st| st.watched_dirs >= min_watched);
+
+        // 1. Gitignored-only burst: writes into watched `src/` (`*.log`) and an
+        // unskipped gitignored directory (`.ignored_build/`).
+        std::fs::write(p.join("src/noise.log"), "ignored\n").unwrap();
+        std::fs::write(p.join(".ignored_build/out.o"), "ignored\n").unwrap();
+
+        // Confirm the OS watcher delivered the ignored write, then fence through
+        // the main loop until the debounce queue drains and the tidy check runs.
+        wait_status(&|st| st.events > baseline.events);
+        ask_req(Request {
+            embed_catchup: true,
+            ..Default::default()
+        })
+        .unwrap();
+        wait_status(&|st| st.embed_catchups >= 1);
+        wait_status(&|st| st.pending == 0);
+        ask_req(Request {
+            embed_catchup: true,
+            ..Default::default()
+        })
+        .unwrap();
+        wait_status(&|st| st.embed_catchups >= 2);
+
+        assert!(
+            flushed_rx.try_recv().is_err(),
+            "gitignored-only burst must not flush"
+        );
+        assert!(
+            tidied_rx.try_recv().is_err(),
+            "gitignored-only burst must not trigger a tidy"
+        );
+
+        // 2. Real non-ignored filesystem edit must flush AND trigger a tidy.
+        std::fs::write(p.join("src/real.rs"), "pub fn ok() {}\n").unwrap();
+        assert_eq!(
+            flushed_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("flush after real edit"),
+            vec!["p".to_string()]
+        );
+        tidied_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("filesystem activity must trigger a quiet-period tidy");
     }
 
     #[test]

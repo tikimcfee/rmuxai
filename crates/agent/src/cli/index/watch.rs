@@ -26,18 +26,18 @@ pub const WATCH: Doc = Doc {
     use_line: "watch",
     short: "Keep the pg store current as files change (a file watcher)",
     long: r#"Watch keeps the pg store current with no one running a crawl. It first
-catches up (a full crawl, sync and embed), then watches every indexed
-directory of the full-depth projects with inotify (never target/,
-node_modules/, .git/ or the other build output the crawl skips, so a build
-makes no events). A changed project is flushed once its files have been
-quiet for [watch].settle_ms (1 s), or [watch].max_wait_ms (10 s) after its
-first change however busy it stays, and held while git holds
-.git/index.lock: a crawl of that project, a sync of its rows in one
-transaction, and the embed of the cards that changed. A changed file shows
-its seed until the next summary batch (agent index stale lists it). The
-tidy (a full crawl and sync: edges across projects, importance, word
-counts, new projects, memory, friction and sessions) runs once all has been
-quiet for [watch].tidy_quiet_s, at most every [watch].tidy_every_s.
+catches up (a full crawl, sync and embed), then watches the full-depth
+projects with the OS file watcher (inotify on Linux, FSEvents on macOS;
+ignoring target/, node_modules/, .git/ and the other build output the crawl
+skips). A changed project is flushed once its files have been quiet for
+[watch].settle_ms (1 s), or [watch].max_wait_ms (10 s) after its first
+change however busy it stays, and held while git holds .git/index.lock: a
+crawl of that project, a sync of its rows in one transaction, and the embed
+of the cards that changed. A changed file shows its seed until the next
+summary batch (agent index stale lists it). The tidy (a full crawl and
+sync: edges across projects, importance, word counts, new projects, memory,
+friction and sessions) runs once all has been quiet for
+[watch].tidy_quiet_s, at most every [watch].tidy_every_s.
 
 Its socket ([watch].socket, else index-watch.sock beside the ledger) takes
 changed paths from agent index touch (an edit hook) and from search's stale
@@ -325,8 +325,13 @@ fn run_watch_status(ctx: &Ctx, a: &WatchArgs, socket: &std::path::Path) -> anyho
             st.started
         ));
     }
+    let watched_unit = if cfg!(target_os = "macos") {
+        "project roots via FSEvents"
+    } else {
+        "directories"
+    };
     ctx.write_out(&format!(
-        "Watching {} directories of {} projects since {}{}; {} events, {} paths named on the socket ({} outside every project), {} flushes, {} tidies, {} projects waiting.\nLast flush ({}): {}\nLast tidy: {}\n{}{}{}",
+        "Watching {} {watched_unit} of {} projects since {}{}; {} events, {} paths named on the socket ({} outside every project), {} flushes, {} tidies, {} projects waiting.\nLast flush ({}): {}\nLast tidy: {}\n{}{}{}",
         st.watched_dirs,
         st.projects,
         st.started,
@@ -530,9 +535,9 @@ pub const TOUCH: Doc = Doc {
     use_line: "touch PATH...",
     short: "Tell the index watcher that files changed (for edit hooks)",
     long: r#"Touch names changed files to the running index watcher (agent index
-watch), which flushes them as it does what inotify reports: an editor's or
-agent's hook can call it after each write. With no watcher it says so and
-succeeds, so a hook never fails an edit."#,
+watch), which flushes them as it does what the OS file watcher reports: an
+editor's or agent's hook can call it after each write. With no watcher it
+says so and succeeds, so a hook never fails an edit."#,
     example: r#"  agent index touch src/lib.rs
   agent index touch /abs/path/one.rs /abs/path/two.md"#,
     args: ArgRule::Min(1),

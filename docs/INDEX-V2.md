@@ -188,7 +188,8 @@ answer.
   reconnect, dropped events, a host back), and the corpus becomes exactly
   what it read (under the sync's lock; leftover `friction:*` rows go). A
   feed whose transport ended (a bus restart, or no bus yet) subscribes
-  again when the bus makes its socket (inotify on the bus's directory),
+  again when the bus makes its socket (OS file watch on the bus's
+  directory: `inotify` on Linux, `FSEvents` on macOS),
   or after the next tidy; a watcher that stops tells its feed to stop and
   joins it.
 - **Search on intake**: `friction add`, `task create` and `spawn
@@ -833,14 +834,19 @@ cross-project misses were stale files. Two parts: a watcher keeps the
 store current within seconds of a save, and a search never serves a
 changed file silently.
 
-**The watcher** (`agent index watch`, `watch.rs`; Linux, inotify), its own
+**The watcher** (`agent index watch`, `watch.rs`; `inotify` on Linux,
+CoreServices `FSEvents` in `watch_darwin.rs` on macOS), its own
 process and unit, not part of `serve`: serve stays the read-only query
 path (restarted with each build or configuration), and the watcher is
 the one writer.
-- **What it watches**: every indexed directory of the full-depth projects
-  (what the crawl recorded), and a new one as it appears, unless the crawl
-  skips it (`target/`, `node_modules/`, `.git/`, `build/`, git-ignored).
-  Build output is never watched, so a cargo or npm build makes no events.
+- **What it watches**: on Linux, every indexed directory of the full-depth
+  projects (what the crawl recorded), and a new one as it appears, unless
+  the crawl skips it (`target/`, `node_modules/`, `.git/`, `build/`,
+  git-ignored), so a cargo or npm build makes no kernel events; on macOS,
+  project roots recursively in an O(1) `FSEvents` stream, dropping skipped
+  directories, swap/secret files, and metadata-only flags in the callback
+  before queuing, and filtering git-ignored paths at flush time without
+  counting all-ignored bursts as tidy activity.
   Editors' swap and backup files are dropped. The crawl, too, now leaves
   out an untracked file under such a directory even when git doesn't
   ignore it (an old commit checked out, from before its `.gitignore`).
