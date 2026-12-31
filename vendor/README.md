@@ -4,7 +4,7 @@
 
 `zenoh-link-tls/` is zenoh-link-tls 1.10.2 exactly as published on crates.io (upstream
 eclipse-zenoh/zenoh, tag 1.10.2, commit cc839802639e3b7ebea50990f7a819fe8990b0fe,
-`io/zenoh-links/zenoh-link-tls`), with four patches on top. The root `Cargo.toml` puts it in
+`io/zenoh-links/zenoh-link-tls`), with five patches on top. The root `Cargo.toml` puts it in
 place with `[patch.crates-io]`, and pins `zenoh` with `=1.10.2`: a [patch] for any other version
 would be silently unused.
 
@@ -143,6 +143,24 @@ tests (valid to 2126); they identify nothing. Their keys are stored as the base6
 is committed for push-scan to refuse. `peer-a-reissued.crt` is `peer-a.crt` signed again with
 peer-a's key (same name, key and extensions; new serial and dates).
 
+### 5. A trusted peer vouches for itself only (`zenoh-link-tls-pinned-peers.patch`, ours)
+
+**Why.** The bus gives the TLS layer its peers' self-signed certificates as trust anchors, and to
+webpki an anchor is an authority: it ignores what the certificate says of itself (ours say they
+are no CA) and accepts anything the anchor's key signed. So any trusted peer could sign itself a
+certificate in another's name and link as that host, since Zenoh's access list goes by the
+certificate's common name. With this patch (`client_pins` and `server_pins` in `src/trust.rs`)
+the peer must present a certificate with the name and the key of one of the anchors, so one of
+them, or it re-signed (`agent bus reissue`). The webpki checks then run as before, on that
+certificate alone. It holds in both directions, with dynamic trust and with configured roots.
+
+This is stricter than upstream means `root_ca_certificate` to be: a real CA there would no longer
+work. The bus never uses one.
+
+**What guards it.** `zpolicy.rs`'s `test_a_trusted_host_cannot_sign_itself_another_name`
+(configured roots) and agent-busd's `a_certificate_a_trusted_host_signed_is_refused` (dynamic
+trust, the real binary).
+
 ### To update (`zenoh-link-tls`)
 
 1. Copy the new crates.io source over `zenoh-link-tls/` (omit `.cargo-ok` and `Cargo.lock`:
@@ -155,6 +173,7 @@ peer-a's key (same name, key and extensions; new serial and dates).
      `src/concurrent_io_tests.rs` from upstream commit `169d9182cb` (or keep the current copy).
    - `patch -p1 -d zenoh-link-tls < zenoh-link-tls-probe-redial.patch`
    - `patch -p1 -d zenoh-link-tls < zenoh-link-tls-dynamic-trust.patch`
+   - `patch -p1 -d zenoh-link-tls < zenoh-link-tls-pinned-peers.patch`
 3. Update the version pins, and run `make test`.
 
 ## zenoh 1.10.2, patched

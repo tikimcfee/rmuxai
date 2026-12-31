@@ -22,10 +22,9 @@ use std::{
 };
 
 use rustls::{
-    client::{danger::ServerCertVerifier, Resumption, WebPkiServerVerifier},
-    crypto::CryptoProvider,
+    client::{danger::ServerCertVerifier, Resumption},
     pki_types::{CertificateDer, PrivateKeyDer, TrustAnchor},
-    server::{danger::ClientCertVerifier, NoServerSessionStorage, WebPkiClientVerifier},
+    server::{danger::ClientCertVerifier, NoServerSessionStorage},
     version::TLS13,
     ClientConfig, RootCertStore, ServerConfig,
 };
@@ -38,7 +37,6 @@ use zenoh_link_commons::{
     tcp::TcpSocketConfig,
     tls::{
         config::{self, *},
-        WebPkiVerifierAnyServerName,
     },
     ConfigurationInspector, BIND_INTERFACE, BIND_SOCKET, TCP_SO_RCV_BUF, TCP_SO_SND_BUF,
 };
@@ -248,7 +246,8 @@ impl<'a> TlsServerConfig<'a> {
                     || Err(zerror!("Missing root certificates while mTLS is enabled.")),
                     Ok,
                 )?;
-                WebPkiClientVerifier::builder(root_cert_store.into()).build()?
+                // rmuxai patch: a client is one of these certificates, not one they signed.
+                crate::trust::client_pins(root_cert_store)?
             };
             ServerConfig::builder_with_protocol_versions(&[&TLS13])
                 .with_client_cert_verifier(client_auth)
@@ -420,11 +419,7 @@ impl<'a> TlsClientConfig<'a> {
             }
 
             let builder = ClientConfig::builder_with_protocol_versions(&[&TLS13]);
-            let verifier = dial_verifier(
-                root_cert_store,
-                tls_server_name_verification,
-                builder.crypto_provider(),
-            )?;
+            let verifier = dial_verifier(root_cert_store, tls_server_name_verification)?;
             builder
                 .dangerous()
                 .with_custom_certificate_verifier(verifier)
@@ -432,11 +427,7 @@ impl<'a> TlsClientConfig<'a> {
                 .map_err(|e| zerror!("Bad certificate/key: {}", e))?
         } else {
             let builder = ClientConfig::builder();
-            let verifier = dial_verifier(
-                root_cert_store,
-                tls_server_name_verification,
-                builder.crypto_provider(),
-            )?;
+            let verifier = dial_verifier(root_cert_store, tls_server_name_verification)?;
             builder
                 .dangerous()
                 .with_custom_certificate_verifier(verifier)
@@ -503,21 +494,15 @@ impl<'a> TlsClientConfig<'a> {
 
 /// rmuxai patch: the verifier a dial checks the listener's certificate with. `roots` is `None`
 /// when dynamic trust is on (src/trust.rs); otherwise it is the configured roots, verified as
-/// upstream's `with_root_certificates` (name checks on) or `WebPkiVerifierAnyServerName` (off).
+/// upstream does, except that the listener must be one of them, not one they signed.
 fn dial_verifier(
     roots: Option<RootCertStore>,
     verify_name: bool,
-    provider: &Arc<CryptoProvider>,
 ) -> ZResult<Arc<dyn ServerCertVerifier>> {
-    Ok(match roots {
-        None => crate::trust::server_verifier(verify_name),
-        Some(roots) if verify_name => {
-            WebPkiServerVerifier::builder_with_provider(Arc::new(roots), Arc::clone(provider))
-                .build()
-                .map_err(|e| zerror!("Bad root certificates: {}", e))?
-        }
-        Some(roots) => Arc::new(WebPkiVerifierAnyServerName::new(roots)),
-    })
+    match roots {
+        None => Ok(crate::trust::server_verifier(verify_name)),
+        Some(roots) => crate::trust::server_pins(roots, verify_name),
+    }
 }
 
 fn process_pem(pem: &mut dyn io::BufRead) -> ZResult<Vec<TrustAnchor<'static>>> {

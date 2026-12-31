@@ -13,8 +13,15 @@
 //! The guarantees of patch #1 hold in both directions: the anchors are exactly the bundle's
 //! certificates (never the public WebPKI roots), and an empty bundle refuses every peer
 //! (`UnknownIssuer`). Client authentication stays mandatory whenever mTLS is enabled.
-//! Without [`enable_dynamic_trust`] nothing here is used, and links behave as upstream does
-//! with patch #1 (so in-process multi-router tests keep their own per-config trust).
+//! Without [`enable_dynamic_trust`] the anchors here are not used, and links trust their own
+//! config's roots, as upstream does with patch #1 (so in-process multi-router tests keep their
+//! own per-config trust).
+//!
+//! Either way a peer must present one of the trusted certificates itself, or that certificate
+//! signed again under its name and key ([`client_pins`], [`server_pins`]; patch #5,
+//! `zenoh-link-tls-pinned-peers.patch`). To webpki a trust anchor is an authority, whatever the
+//! certificate says of itself: each trusted peer's key could sign a certificate in any other
+//! peer's name, and the access list goes by that name.
 
 use std::{
     io::Cursor,
@@ -49,8 +56,8 @@ static ANCHORS: OnceLock<RwLock<Arc<Anchors>>> = OnceLock::new();
 #[derive(Default)]
 struct Anchors {
     client: Option<Arc<dyn ClientCertVerifier>>,
-    server_named: Option<Arc<WebPkiServerVerifier>>,
-    server_any_name: Option<Arc<WebPkiVerifierAnyServerName>>,
+    server_named: Option<Arc<dyn ServerCertVerifier>>,
+    server_any_name: Option<Arc<dyn ServerCertVerifier>>,
 }
 
 fn anchors_cell() -> &'static RwLock<Arc<Anchors>> {
@@ -127,7 +134,7 @@ pub fn set_trust_anchors(pem: &[u8]) -> ZResult<usize> {
 /// dialed one as a dial verifies the listener, without the name check (the link table does not
 /// keep the name dialed). This is the handshake's own test, so a certificate re-signed under a
 /// trusted name and key passes, as it did at the handshake. Only the end-entity certificate is
-/// recorded: the bundles hold self-signed certificates, so no chain is needed.
+/// recorded, and no other counts: a peer is one of the bundle's certificates.
 pub(crate) fn peer_cert_trusted(der: &[u8], is_outbound: bool) -> bool {
     let cert = CertificateDer::from(der);
     let now = UnixTime::now();
@@ -171,22 +178,149 @@ fn build_anchors(pem: &[u8]) -> ZResult<(usize, Anchors)> {
             .map_err(|e| zerror!("trust anchors: certificate is not a usable anchor: {e}"))?;
         roots.roots.push(anchor.to_owned());
     }
-    let roots = Arc::new(roots);
-    let client = WebPkiClientVerifier::builder_with_provider(Arc::clone(&roots), provider())
-        .build()
-        .map_err(|e| zerror!("trust anchors: client verifier: {e}"))?;
-    let server_named = WebPkiServerVerifier::builder_with_provider(Arc::clone(&roots), provider())
-        .build()
-        .map_err(|e| zerror!("trust anchors: server verifier: {e}"))?;
-    let server_any_name = Arc::new(WebPkiVerifierAnyServerName::new((*roots).clone()));
     Ok((
         certs.len(),
         Anchors {
-            client: Some(client),
-            server_named: Some(server_named),
-            server_any_name: Some(server_any_name),
+            client: Some(client_pins(roots.clone())?),
+            server_named: Some(server_pins(roots.clone(), true)?),
+            server_any_name: Some(server_pins(roots, false)?),
         },
     ))
+}
+
+/// Trusted peers' certificates, each vouching for itself and for nothing it signs.
+#[derive(Debug)]
+struct Pins<V: ?Sized> {
+    roots: Arc<RootCertStore>,
+    /// Checks the rest as before: validity, use, and for a dial the name.
+    webpki: Arc<V>,
+}
+
+impl<V: ?Sized> Pins<V> {
+    /// Passes a certificate with the name and the key of one of `roots`. The handshake then
+    /// proves its holder has that key.
+    fn check(&self, cert: &CertificateDer<'_>) -> Result<(), Error> {
+        let cert = anchor_from_trusted_cert(cert)
+            .map_err(|_| Error::InvalidCertificate(CertificateError::BadEncoding))?;
+        let pinned = self.roots.roots.iter().any(|root| {
+            root.subject == cert.subject
+                && root.subject_public_key_info == cert.subject_public_key_info
+        });
+        if pinned {
+            Ok(())
+        } else {
+            Err(unknown_issuer())
+        }
+    }
+}
+
+/// How a listener verifies its clients: as one of `roots` themselves.
+pub(crate) fn client_pins(roots: RootCertStore) -> ZResult<Arc<dyn ClientCertVerifier>> {
+    let roots = Arc::new(roots);
+    let webpki = WebPkiClientVerifier::builder_with_provider(Arc::clone(&roots), provider())
+        .build()
+        .map_err(|e| zerror!("trust anchors: client verifier: {e}"))?;
+    Ok(Arc::new(Pins { roots, webpki }))
+}
+
+/// How a dial verifies the listener: as one of `roots` itself, and by the name dialed too if
+/// `verify_name`.
+pub(crate) fn server_pins(
+    roots: RootCertStore,
+    verify_name: bool,
+) -> ZResult<Arc<dyn ServerCertVerifier>> {
+    let roots = Arc::new(roots);
+    let webpki: Arc<dyn ServerCertVerifier> = if verify_name {
+        WebPkiServerVerifier::builder_with_provider(Arc::clone(&roots), provider())
+            .build()
+            .map_err(|e| zerror!("trust anchors: server verifier: {e}"))?
+    } else {
+        Arc::new(WebPkiVerifierAnyServerName::new((*roots).clone()))
+    };
+    Ok(Arc::new(Pins { roots, webpki }))
+}
+
+impl ClientCertVerifier for Pins<dyn ClientCertVerifier> {
+    fn offer_client_auth(&self) -> bool {
+        self.webpki.offer_client_auth()
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.webpki.client_auth_mandatory()
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        self.webpki.root_hint_subjects()
+    }
+
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, Error> {
+        self.check(end_entity)?;
+        self.webpki.verify_client_cert(end_entity, &[], now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.webpki.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.webpki.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.webpki.supported_verify_schemes()
+    }
+}
+
+impl ServerCertVerifier for Pins<dyn ServerCertVerifier> {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        self.check(end_entity)?;
+        self.webpki
+            .verify_server_cert(end_entity, &[], server_name, ocsp_response, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.webpki.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        self.webpki.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.webpki.supported_verify_schemes()
+    }
 }
 
 fn pem_kind(item: &rustls_pemfile::Item) -> &'static str {
