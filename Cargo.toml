@@ -96,6 +96,12 @@ debug = "line-tables-only"
 debug = 0
 opt-level = 2
 
+# Bundled sqlite3.c (271K lines) takes ~54s at gcc -O2 and stalls the entire
+# cold workspace `cargo check`; -O0 drops it to ~5.6s with zero check impact.
+[profile.dev.package.libsqlite3-sys]
+debug = 0
+opt-level = 0
+
 # Fast incremental release profile for local `--release` builds and optimized test runs.
 # Shipped/installed binaries (`xtask release`, `make build`, `make macos`, `make arm64`)
 # use `[profile.dist]` below for thin-LTO + stripped output.
@@ -104,6 +110,11 @@ opt-level = 2
 incremental = true
 lto = "off"
 debug = "line-tables-only"
+
+# Avoid emitting line-table debuginfo for bundled C sqlite3.c in release builds
+# (cuts libsqlite3.a size and C compile time while keeping Rust line tables intact).
+[profile.release.package.libsqlite3-sys]
+debug = 0
 
 [profile.dist]
 inherits = "release"
