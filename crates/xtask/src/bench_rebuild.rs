@@ -103,10 +103,12 @@ pub struct BenchRebuildArgs {
     /// Timed runs per repeated scenario (`noop`, `edit_leaf`, `edit_mid`; 1..=20).
     #[arg(long, default_value_t = 3, value_name = "N")]
     pub runs: usize,
-    /// Parent directory for the private 0700 scratch directory (default: /var/tmp if dir, else temp dir).
+    /// Parent directory for the private 0700 scratch directory (default: /var/tmp if dir, else
+    /// temp dir). Benchmarks HEAD (not uncommitted edits); dropped on normal exit (Ctrl-C leaves
+    /// scratch in /var/tmp to age out).
     #[arg(long, value_name = "DIR")]
     pub work_dir: Option<PathBuf>,
-    /// Write schema-1 JSON report atomically to this path.
+    /// Write schema-1 JSON report (or comparison report in offline mode) atomically to this path.
     #[arg(long, value_name = "FILE")]
     pub out: Option<PathBuf>,
     /// Output format on stdout.
@@ -122,9 +124,10 @@ pub struct BenchRebuildArgs {
     #[arg(long, default_value_t = 15.0, value_name = "PCT")]
     pub max_regression_pct: f64,
     /// Minimum absolute median wall-time delta in ms before flagging a regression (finite, >= 0.0).
-    #[arg(long, default_value_t = 50.0, value_name = "MS")]
+    #[arg(long, default_value_t = 20.0, value_name = "MS")]
     pub noise_floor_ms: f64,
-    /// Exit 1 on regression, missing row, or cache/parity contract failure.
+    /// Exit 1 on timing regression or missing comparison row (live cache/parity contract failures
+    /// always exit 1).
     #[arg(long)]
     pub fail_on_regression: bool,
     /// Skip the sibling copy-on-write worktree scenario (`wt_cow`).
@@ -143,6 +146,8 @@ pub struct Sample {
     pub hit_ratio: f64,
     pub sha256: String,
     pub ok: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compiled_unit_names: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -183,6 +188,7 @@ pub enum CompareStatus {
     Regressed,
     Missing,
     ContractFail,
+    Invalid,
 }
 
 impl CompareStatus {
@@ -192,6 +198,7 @@ impl CompareStatus {
             Self::Regressed => "REGRESSED",
             Self::Missing => "MISSING",
             Self::ContractFail => "CONTRACT_FAIL",
+            Self::Invalid => "INVALID",
         }
     }
 }
@@ -212,6 +219,8 @@ pub struct CompareReport {
     pub max_regression_pct: f64,
     pub noise_floor_ms: f64,
     pub passed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub failures: Vec<String>,
     pub rows: Vec<CompareRow>,
 }
@@ -220,6 +229,7 @@ pub struct CompareReport {
 pub struct CargoBuildSummary {
     pub compiled_units: usize,
     pub fresh_units: usize,
+    pub compiled_unit_names: Vec<String>,
     pub leaf_rmeta: Option<PathBuf>,
     pub leaf_rlib: Option<PathBuf>,
 }
@@ -412,6 +422,7 @@ pub fn ensure_outside_repo(repo_root: &Path, work_dir: &Path) -> Result<(), Stri
 pub fn parse_cargo_json(stdout: &str, leaf_lib_name: &str) -> Result<CargoBuildSummary, String> {
     let mut compiled_units = 0usize;
     let mut fresh_units = 0usize;
+    let mut compiled_unit_names = Vec::new();
     let mut leaf_rmeta = None;
     let mut leaf_rlib = None;
 
@@ -425,10 +436,13 @@ pub fn parse_cargo_json(stdout: &str, leaf_lib_name: &str) -> Result<CargoBuildS
         if msg.reason != "compiler-artifact" {
             continue;
         }
-        match msg.fresh {
-            Some(false) => compiled_units += 1,
-            Some(true) => fresh_units += 1,
-            None => {}
+        if msg.fresh.unwrap_or(false) {
+            fresh_units += 1;
+        } else {
+            compiled_units += 1;
+            if let Some(target) = &msg.target {
+                compiled_unit_names.push(target.name.clone());
+            }
         }
         if let Some(target) = &msg.target
             && target.name == leaf_lib_name
@@ -447,6 +461,7 @@ pub fn parse_cargo_json(stdout: &str, leaf_lib_name: &str) -> Result<CargoBuildS
     Ok(CargoBuildSummary {
         compiled_units,
         fresh_units,
+        compiled_unit_names,
         leaf_rmeta,
         leaf_rlib,
     })
@@ -562,7 +577,15 @@ fn check_contract(
     fresh_units: usize,
     hit_ratio: f64,
     sha256: &str,
+    compiled_unit_names: &[String],
 ) -> Option<String> {
+    let unit_list = || -> String {
+        if compiled_unit_names.is_empty() {
+            String::new()
+        } else {
+            format!(" (recompiled: {})", compiled_unit_names.join(", "))
+        }
+    };
     match contract {
         Contract::Cold => {
             if compiled_units < 1 {
@@ -577,8 +600,8 @@ fn check_contract(
             let mut errs = Vec::new();
             if compiled_units != 0 {
                 errs.push(format!(
-                    "expected compiled_units == 0 on noop, got {compiled_units} \
-                     (check build.rs rerun-if-changed directives)"
+                    "expected compiled_units == 0 on noop, got {compiled_units}{}",
+                    unit_list()
                 ));
             }
             if sha256 != baseline_sha256 {
@@ -596,7 +619,8 @@ fn check_contract(
             if hit_ratio < MIN_WT_COW_HIT_RATIO {
                 errs.push(format!(
                     "CoW hit ratio {hit_ratio:.3} < required {MIN_WT_COW_HIT_RATIO:.2} \
-                     (fresh={fresh_units}, compiled={compiled_units})"
+                     (fresh={fresh_units}, compiled={compiled_units}{})",
+                    unit_list()
                 ));
             }
             (!errs.is_empty()).then(|| errs.join("; "))
@@ -608,7 +632,8 @@ fn check_contract(
             let mut errs = Vec::new();
             if compiled_units < min_compiled {
                 errs.push(format!(
-                    "expected compiled_units >= {min_compiled}, got {compiled_units}"
+                    "expected compiled_units >= {min_compiled}, got {compiled_units}{}",
+                    unit_list()
                 ));
             }
             if sha256 == baseline_sha256 {
@@ -625,7 +650,8 @@ fn check_contract(
             let mut errs = Vec::new();
             if compiled_units < min_compiled {
                 errs.push(format!(
-                    "expected compiled_units >= {min_compiled}, got {compiled_units}"
+                    "expected compiled_units >= {min_compiled}, got {compiled_units}{}",
+                    unit_list()
                 ));
             }
             if sha256 != baseline_sha256 {
@@ -675,6 +701,7 @@ fn run_cargo_sample(
         summary.fresh_units,
         hit_ratio,
         &sha256,
+        &summary.compiled_unit_names,
     );
     Ok(Sample {
         wall_ms,
@@ -683,6 +710,7 @@ fn run_cargo_sample(
         hit_ratio,
         sha256,
         ok: reason.is_none(),
+        compiled_unit_names: summary.compiled_unit_names,
         reason,
     })
 }
@@ -753,6 +781,7 @@ pub fn compare_reports(
     noise_floor_ms: f64,
 ) -> CompareReport {
     let mut failures = Vec::new();
+    let mut warnings = Vec::new();
     if base.schema != SCHEMA_VERSION {
         failures.push(format!(
             "baseline report schema {} != expected {SCHEMA_VERSION}",
@@ -765,11 +794,29 @@ pub fn compare_reports(
             cand.schema
         ));
     }
+    if base.repo != cand.repo {
+        failures.push(format!(
+            "repo mismatch: baseline={} candidate={}",
+            base.repo, cand.repo
+        ));
+    }
     if base.slice != cand.slice {
         failures.push(format!(
             "slice mismatch: baseline={} candidate={}",
             base.slice.as_str(),
             cand.slice.as_str()
+        ));
+    }
+    if base.rustc_version != cand.rustc_version {
+        warnings.push(format!(
+            "rustc_version differs: baseline=\"{}\" candidate=\"{}\"",
+            base.rustc_version, cand.rustc_version
+        ));
+    }
+    if base.runs != cand.runs {
+        warnings.push(format!(
+            "measured runs differ: baseline={} candidate={}",
+            base.runs, cand.runs
         ));
     }
     if !base.all_ok {
@@ -809,9 +856,31 @@ pub fn compare_reports(
             continue;
         };
 
+        if !base_row.median_wall_ms.is_finite()
+            || base_row.median_wall_ms < 0.0
+            || !cand_row.median_wall_ms.is_finite()
+            || cand_row.median_wall_ms < 0.0
+        {
+            failures.push(format!(
+                "invalid median_wall_ms in {}: base={}, cand={}",
+                base_row.scenario, base_row.median_wall_ms, cand_row.median_wall_ms
+            ));
+            rows.push(CompareRow {
+                scenario: base_row.scenario.clone(),
+                base_median_ms: Some(base_row.median_wall_ms),
+                cand_median_ms: Some(cand_row.median_wall_ms),
+                delta_ms: None,
+                delta_pct: None,
+                status: CompareStatus::Invalid,
+            });
+            continue;
+        }
+
         let delta_ms = cand_row.median_wall_ms - base_row.median_wall_ms;
         let delta_pct = if base_row.median_wall_ms > 0.0 {
             Some((delta_ms / base_row.median_wall_ms) * 100.0)
+        } else if delta_ms == 0.0 {
+            Some(0.0)
         } else {
             None
         };
@@ -857,6 +926,7 @@ pub fn compare_reports(
         max_regression_pct,
         noise_floor_ms,
         passed: failures.is_empty(),
+        warnings,
         failures,
         rows,
     }
@@ -945,6 +1015,9 @@ fn format_compare_table(cmp: &CompareReport) -> String {
             dpct_s,
             row.status.as_str()
         );
+    }
+    for w in &cmp.warnings {
+        let _ = writeln!(out, "WARN: {w}");
     }
     for f in &cmp.failures {
         let _ = writeln!(out, "FAIL: {f}");
@@ -1129,6 +1202,9 @@ pub fn run(args: &BenchRebuildArgs) -> Result<(), String> {
         let base = load_report(base_path)?;
         let cand = load_report(cand_path)?;
         let cmp = compare_reports(&base, &cand, args.max_regression_pct, args.noise_floor_ms);
+        if let Some(out_path) = &args.out {
+            atomic_write_json(out_path, &cmp)?;
+        }
         match args.format {
             OutputFormat::Table => print!("{}", format_compare_table(&cmp)),
             OutputFormat::Json => {
@@ -1166,10 +1242,16 @@ pub fn run(args: &BenchRebuildArgs) -> Result<(), String> {
                 println!("{json}");
             }
         }
-        if args.fail_on_regression && (!report.all_ok || !cmp.passed) {
+        if !report.all_ok {
             return Err(format!(
-                "bench-rebuild gated failure (all_ok={}, compare_passed={})",
-                report.all_ok, cmp.passed
+                "bench-rebuild contract failure ({} issue(s))",
+                report.failures.len()
+            ));
+        }
+        if args.fail_on_regression && !cmp.passed {
+            return Err(format!(
+                "bench-rebuild comparison failed ({} issue(s))",
+                cmp.failures.len()
             ));
         }
         return Ok(());
@@ -1183,7 +1265,7 @@ pub fn run(args: &BenchRebuildArgs) -> Result<(), String> {
             println!("{json}");
         }
     }
-    if args.fail_on_regression && !report.all_ok {
+    if !report.all_ok {
         return Err(format!(
             "bench-rebuild contract failure ({} issue(s))",
             report.failures.len()
@@ -1238,6 +1320,7 @@ mod tests {
                         hit_ratio: 0.9,
                         sha256: "deadbeef".to_owned(),
                         ok,
+                        compiled_unit_names: Vec::new(),
                         reason: (!ok).then(|| "failed".to_owned()),
                     }],
                 })
@@ -1250,14 +1333,15 @@ mod tests {
         let stream = r#"
 {"reason":"build-script-executed","package_id":"serde"}
 {"reason":"compiler-artifact","target":{"name":"serde","kind":["lib"]},"filenames":["/t/libserde.rlib"],"fresh":true}
-{"reason":"compiler-artifact","target":{"name":"agent_wire","kind":["lib"]},"filenames":["/t/libagent_wire.rlib","/t/libagent_wire.rmeta"],"fresh":false}
+{"reason":"compiler-artifact","target":{"name":"agent_wire","kind":["lib"]},"filenames":["/t/libagent_wire.rlib","/t/libagent_wire.rmeta"]}
 {"reason":"compiler-artifact","target":{"name":"agent_base","kind":["lib"]},"filenames":["/t/libagent_base.rlib","/t/libagent_base.rmeta"],"fresh":false}
-{"reason":"compiler-artifact","target":{"name":"agent_base","kind":["custom-build"]},"filenames":["/t/build_script"],"fresh":true}
+{"reason":"compiler-artifact","target":{"name":"agent_base","kind":["custom-build"]},"filenames":["/t/build_script","/t/build_script.rmeta"],"fresh":true}
 {"reason":"build-finished","success":true}
 "#;
         let summary = parse_cargo_json(stream, "agent_base").unwrap();
         assert_eq!(summary.compiled_units, 2);
         assert_eq!(summary.fresh_units, 2);
+        assert_eq!(summary.compiled_unit_names, ["agent_wire", "agent_base"]);
         assert!((summary.hit_ratio() - 0.5).abs() < 1e-9);
         assert_eq!(
             summary.leaf_rlib.as_deref(),
@@ -1267,6 +1351,146 @@ mod tests {
             summary.leaf_rmeta.as_deref(),
             Some(Path::new("/t/libagent_base.rmeta"))
         );
+    }
+
+    #[test]
+    fn contracts_stats_summarize_and_atomic_json_roundtrip() {
+        let units = vec!["zenoh".to_owned(), "agent_bus".to_owned()];
+
+        assert!(check_contract(Contract::Cold, 1, 0, 0.0, "abc", &units).is_none());
+        assert!(check_contract(Contract::Cold, 0, 0, 0.0, "abc", &[]).is_some());
+
+        assert!(
+            check_contract(
+                Contract::Noop {
+                    baseline_sha256: "abc"
+                },
+                0,
+                10,
+                1.0,
+                "abc",
+                &[]
+            )
+            .is_none()
+        );
+        let noop_err = check_contract(
+            Contract::Noop {
+                baseline_sha256: "abc",
+            },
+            2,
+            8,
+            0.8,
+            "def",
+            &units,
+        )
+        .unwrap();
+        assert!(
+            noop_err.contains("recompiled: zenoh, agent_bus") && noop_err.contains("sha256"),
+            "{noop_err}"
+        );
+
+        assert!(check_contract(Contract::WtCow, 2, 18, 0.9, "abc", &[]).is_none());
+        assert!(check_contract(Contract::WtCow, 5, 5, 0.5, "abc", &units).is_some());
+        assert!(check_contract(Contract::WtCow, 5, 0, 0.0, "abc", &units).is_some());
+
+        assert!(
+            check_contract(
+                Contract::Edit {
+                    min_compiled: 2,
+                    baseline_sha256: "abc"
+                },
+                2,
+                8,
+                0.8,
+                "def",
+                &units,
+            )
+            .is_none()
+        );
+        assert!(
+            check_contract(
+                Contract::Edit {
+                    min_compiled: 2,
+                    baseline_sha256: "abc"
+                },
+                1,
+                9,
+                0.9,
+                "abc",
+                &units,
+            )
+            .is_some()
+        );
+
+        assert!(
+            check_contract(
+                Contract::Revert {
+                    min_compiled: 1,
+                    baseline_sha256: "abc"
+                },
+                1,
+                9,
+                0.9,
+                "abc",
+                &units,
+            )
+            .is_none()
+        );
+        assert!(
+            check_contract(
+                Contract::Revert {
+                    min_compiled: 1,
+                    baseline_sha256: "abc"
+                },
+                1,
+                9,
+                0.9,
+                "def",
+                &units,
+            )
+            .is_some()
+        );
+
+        assert_eq!(stats(&[]), (0.0, 0.0, 0.0));
+        assert_eq!(stats(&[30.0, 10.0, 20.0]), (20.0, 10.0, 30.0));
+        assert_eq!(stats(&[40.0, 10.0, 20.0, 30.0]), (25.0, 10.0, 40.0));
+
+        let mut failures = Vec::new();
+        let row = summarize_row(
+            "noop",
+            vec![
+                Sample {
+                    wall_ms: 10.0,
+                    compiled_units: 0,
+                    fresh_units: 10,
+                    hit_ratio: 1.0,
+                    sha256: "a".to_owned(),
+                    ok: true,
+                    compiled_unit_names: Vec::new(),
+                    reason: None,
+                },
+                Sample {
+                    wall_ms: 30.0,
+                    compiled_units: 2,
+                    fresh_units: 8,
+                    hit_ratio: 0.8,
+                    sha256: "a".to_owned(),
+                    ok: false,
+                    compiled_unit_names: units,
+                    reason: Some("recompiled: zenoh, agent_bus".to_owned()),
+                },
+            ],
+            &mut failures,
+        );
+        assert!(!row.ok);
+        assert_eq!(row.median_wall_ms, 20.0);
+        assert_eq!(failures, ["noop[2]: recompiled: zenoh, agent_bus"]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/report.json");
+        let rep = sample_report(vec![("cold", 123.5, true)], true);
+        atomic_write_json(&path, &rep).unwrap();
+        assert_eq!(load_report(&path).unwrap(), rep);
     }
 
     #[test]
@@ -1283,23 +1507,24 @@ mod tests {
 
         // 1. Pass + noise floor absorption:
         //    - cold +5% (+500ms, within 15%) -> Pass
-        //    - noop +30% (+36ms, below 50ms noise floor) -> Pass
+        //    - noop +15% (+18ms, below 20ms noise floor) -> Pass
         //    - edit_leaf -10% -> Pass
         //    - edit_mid +14% (+112ms, within 15%) -> Pass
         let cand_pass = sample_report(
             vec![
                 ("cold", 10_500.0, true),
-                ("noop", 156.0, true),
+                ("noop", 138.0, true),
                 ("edit_leaf", 450.0, true),
                 ("edit_mid", 912.0, true),
             ],
             true,
         );
-        let cmp = compare_reports(&base, &cand_pass, 15.0, 50.0);
+        let cmp = compare_reports(&base, &cand_pass, 15.0, 20.0);
         assert!(cmp.passed, "{:?}", cmp.failures);
+        assert!(cmp.warnings.is_empty());
         assert!(cmp.rows.iter().all(|r| r.status == CompareStatus::Pass));
 
-        // 2. Real regression: edit_leaf +25% AND +125ms > 50ms -> Regressed
+        // 2. Real regression: edit_leaf +25% AND +125ms > 20ms -> Regressed
         let cand_reg = sample_report(
             vec![
                 ("cold", 10_000.0, true),
@@ -1309,11 +1534,44 @@ mod tests {
             ],
             true,
         );
-        let cmp_reg = compare_reports(&base, &cand_reg, 15.0, 50.0);
+        let cmp_reg = compare_reports(&base, &cand_reg, 15.0, 20.0);
         assert!(!cmp_reg.passed);
         assert_eq!(cmp_reg.rows[2].status, CompareStatus::Regressed);
 
-        // 3. Missing row -> Missing & failed
+        // 3. Zero-baseline handling: 0 -> 0 passes; 0 -> 25ms (> 20ms floor) regresses.
+        let z_base = sample_report(vec![("noop", 0.0, true)], true);
+        let z_same = sample_report(vec![("noop", 0.0, true)], true);
+        let cmp_z0 = compare_reports(&z_base, &z_same, 15.0, 20.0);
+        assert!(cmp_z0.passed);
+        assert_eq!(cmp_z0.rows[0].delta_pct, Some(0.0));
+        let z_slow = sample_report(vec![("noop", 25.0, true)], true);
+        let cmp_z1 = compare_reports(&z_base, &z_slow, 15.0, 20.0);
+        assert!(!cmp_z1.passed);
+        assert_eq!(cmp_z1.rows[0].delta_pct, None);
+        assert_eq!(cmp_z1.rows[0].status, CompareStatus::Regressed);
+
+        // 4. Negative median fails as Invalid; repo mismatch fails; rustc mismatch warns only.
+        let cand_neg = sample_report(vec![("cold", -1.0, true)], true);
+        let cmp_neg = compare_reports(&base, &cand_neg, 15.0, 20.0);
+        assert!(!cmp_neg.passed);
+        assert_eq!(cmp_neg.rows[0].status, CompareStatus::Invalid);
+
+        let mut wrong_repo = cand_pass.clone();
+        wrong_repo.repo = "other".to_owned();
+        assert!(!compare_reports(&base, &wrong_repo, 15.0, 20.0).passed);
+
+        let mut diff_rustc = cand_pass.clone();
+        diff_rustc.rustc_version = "rustc 1.103.0-nightly".to_owned();
+        let cmp_warn = compare_reports(&base, &diff_rustc, 15.0, 20.0);
+        assert!(cmp_warn.passed);
+        assert!(
+            cmp_warn
+                .warnings
+                .iter()
+                .any(|w| w.contains("rustc_version"))
+        );
+
+        // 5. Missing row -> Missing & failed
         let cand_missing = sample_report(
             vec![
                 ("cold", 10_000.0, true),
@@ -1322,11 +1580,11 @@ mod tests {
             ],
             true,
         );
-        let cmp_missing = compare_reports(&base, &cand_missing, 15.0, 50.0);
+        let cmp_missing = compare_reports(&base, &cand_missing, 15.0, 20.0);
         assert!(!cmp_missing.passed);
         assert_eq!(cmp_missing.rows[3].status, CompareStatus::Missing);
 
-        // 4. Candidate contract failure -> failed even with faster timings
+        // 6. Candidate contract failure -> failed even with faster timings
         let cand_bad = sample_report(
             vec![
                 ("cold", 9_000.0, true),
@@ -1336,7 +1594,7 @@ mod tests {
             ],
             false,
         );
-        let cmp_bad = compare_reports(&base, &cand_bad, 15.0, 50.0);
+        let cmp_bad = compare_reports(&base, &cand_bad, 15.0, 20.0);
         assert!(!cmp_bad.passed);
         assert_eq!(cmp_bad.rows[1].status, CompareStatus::ContractFail);
     }

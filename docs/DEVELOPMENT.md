@@ -235,6 +235,19 @@ cargo test -p <crate>
   agent run --promote --from-store rmuxai --force
   ```
 
+- **Portable Linux `x86_64` release guard & rebuild harness.** `xtask build`
+  (`agent` / `tools` on Linux `x86_64`) automatically overrides host linkers
+  with `ld.lld` when available on `PATH` (`-C linker=clang -C link-arg=--ld-path=<ld.lld>`,
+  or `-C link-arg=-fuse-ld=lld` on gcc-only hosts) and `xtask read-back`
+  verifies both zero machine-path leaks and zero `GNU_PROPERTY_X86_ISA_1_NEEDED`
+  bits above `x86-64-v2`. To measure rebuild timings and verify Cargo freshness
+  / `.rmeta` parity contracts in an isolated `HEAD` clone outside the checkout:
+
+  ```bash
+  cargo run --quiet --locked -p xtask -- bench-rebuild --slice core --runs 3
+  cargo run --quiet --locked -p xtask -- bench-rebuild --slice bus --runs 2
+  ```
+
 - **Outgoing push scan.** Before pushing any branch, run:
 
   ```bash

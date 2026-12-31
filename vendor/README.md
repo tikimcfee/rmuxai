@@ -349,6 +349,23 @@ when a release can change the ACL and the connect endpoints of a running session
   `closed_transport_is_redialed_while_configured`.
 - `update_connect_endpoints_is_refused_on_a_client`.
 
+### 4. Pin `GIT_COMMIT` to `"release"` when vendored (`zenoh-no-git-version-in-vendor.patch`, ours)
+
+**Why.** Upstream `zenoh/src/lib.rs` computes `GIT_COMMIT` via
+`git_version::git_version!(args = ["--always", "--dirty=-modified", ...], fallback = "release")`.
+When `zenoh` is built from a crates.io tarball outside a git checkout, `git_version!` takes the
+`"release"` fallback with no repository dependency. Vendored under `rmuxai/vendor/zenoh/`,
+however, `git_version!` walks up to `rmuxai/.git`, stamps `rmuxai`'s own commit hash onto
+`zenoh::GIT_VERSION`, records `rmuxai/.git/index` as a tracked compile input, and runs
+`git describe --dirty` (which refreshes `.git/index` in fresh clones) — forcing `zenoh` and
+`agent-bus` to recompile on every git commit, index refresh, or fresh-clone build. Pinning
+`GIT_COMMIT` to `"release"` restores crates.io tarball behavior.
+
+Drop this patch whenever `vendor/zenoh` is retired back to a crates.io dependency.
+
+**What guards it.** `xtask bench-rebuild --slice bus` (`noop` requires `0` compiled units right
+after `cold` in a freshly cloned repository).
+
 ### To update (`zenoh`)
 
 1. Copy the new crates.io source over `zenoh/` (omit `.cargo-ok`).
@@ -356,5 +373,6 @@ when a release can change the ACL and the connect endpoints of a running session
    - `patch -p1 -d zenoh < zenoh-trees-recycled-nodeindex.patch`
    - `patch -p1 -d zenoh < zenoh-liveliness-get-current-ordering.patch`
    - `patch -p1 -d zenoh < zenoh-reload-peers.patch`
+   - `patch -p1 -d zenoh < zenoh-no-git-version-in-vendor.patch`
 3. Update the `zenoh` version pin in `Cargo.toml`, and run `make test` (which runs
    `make test-vendor`).

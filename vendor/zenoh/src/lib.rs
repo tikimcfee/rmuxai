@@ -237,15 +237,12 @@ lazy_static::lazy_static!(
     static ref LONG_VERSION: String = format!("{} built with {}", GIT_VERSION, env!("RUSTC_VERSION"));
 );
 
-const GIT_COMMIT: &str = git_version::git_version!(
-    args = [
-        "--always",
-        "--dirty=-modified",
-        "--abbrev=40",
-        "--exclude=*"
-    ],
-    fallback = "release"
-);
+// rmuxai patch (zenoh-no-git-version-in-vendor.patch): crates.io tarballs unpack
+// outside any git repository so `git_version!` falls back to "release". Vendoring
+// zenoh inside rmuxai/.git caused `git_version!` to track rmuxai's `.git/index` and
+// run `git describe --dirty`, recompiling zenoh + agent-bus on every git index
+// refresh/commit (and breaking `xtask bench-rebuild --slice bus` noop).
+const GIT_COMMIT: &str = "release";
 
 pub const GIT_VERSION: &str =
     const_format::concatcp!("v", env!("CARGO_PKG_VERSION"), "-", GIT_COMMIT);

@@ -1,8 +1,10 @@
 //! `xtask`: what this repository's `make` targets run.
 //!
 //! `make` names the targets and their variables; everything past calling cargo is here, typed and
-//! tested: release builds that name no machine path ([`release`]), the install ([`install`]),
-//! macOS signing ([`signing`]) and seeded worktrees ([`wt`]).
+//! tested: portable release builds that name no machine path and enforce `<= x86-64-v2` via
+//! `ld.lld` ([`release`]), the install ([`install`]), macOS signing ([`signing`]), seeded
+//! worktrees ([`wt`]), full workspace checks ([`check`]), and isolated rebuild cache-contract
+//! benchmarks ([`bench_rebuild`]).
 
 mod bench_rebuild;
 mod check;

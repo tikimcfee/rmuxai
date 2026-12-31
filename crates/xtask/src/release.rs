@@ -290,7 +290,8 @@ fn check_gnu_properties(desc: &[u8]) -> Result<(), String> {
                 return Err(format!(
                     "ELF requires non-portable ISA level(s) {} \
                      (GNU_PROPERTY_X86_ISA_1_NEEDED={mask:#x}); link with ld.lld so \
-                     /usr/lib/Scrt1.o does not stamp x86-64-v4 onto x86-64-v2 fleet binaries",
+                     host CRT startup objects do not stamp x86-64-v3/v4 notes onto portable \
+                     x86-64-v2 fleet binaries",
                     levels.join(", ")
                 ));
             }
@@ -309,35 +310,34 @@ fn check_gnu_properties(desc: &[u8]) -> Result<(), String> {
 fn check_note_segment(seg: &[u8], align: usize) -> Result<(), String> {
     let mut pos = 0usize;
     while let Some(hdr) = seg.get(pos..).and_then(|s| s.get(..12)) {
-        let Some(namesz_u32) = read_u32_le(hdr, 0) else {
+        let namesz = read_u32_le(hdr, 0)
+            .ok_or_else(|| format!("malformed PT_NOTE header at offset {pos}"))?
+            as usize;
+        let descsz = read_u32_le(hdr, 4)
+            .ok_or_else(|| format!("malformed PT_NOTE header at offset {pos}"))?
+            as usize;
+        let ntype = read_u32_le(hdr, 8).unwrap_or(0);
+        if namesz == 0 && descsz == 0 && ntype == 0 {
             break;
-        };
-        let Some(descsz_u32) = read_u32_le(hdr, 4) else {
-            break;
-        };
-        let Some(ntype) = read_u32_le(hdr, 8) else {
-            break;
-        };
-        let namesz = namesz_u32 as usize;
-        let descsz = descsz_u32 as usize;
-        let Some(name_start) = pos.checked_add(12) else {
-            break;
-        };
-        let Some(name_end) = name_start.checked_add(namesz) else {
-            break;
-        };
-        let Some(name) = seg.get(name_start..name_end) else {
-            break;
-        };
-        let Some(desc_start) = align_up(name_end, align) else {
-            break;
-        };
-        let Some(desc_end) = desc_start.checked_add(descsz) else {
-            break;
-        };
-        let Some(desc) = seg.get(desc_start..desc_end) else {
-            break;
-        };
+        }
+        let name_start = pos
+            .checked_add(12)
+            .ok_or_else(|| format!("PT_NOTE offset overflow at {pos}"))?;
+        let name_end = name_start
+            .checked_add(namesz)
+            .ok_or_else(|| format!("PT_NOTE name size overflow at {pos}"))?;
+        let name = seg
+            .get(name_start..name_end)
+            .ok_or_else(|| format!("truncated PT_NOTE name at offset {pos}"))?;
+        let desc_start = align_up(name_end, align)
+            .filter(|&s| s <= seg.len())
+            .ok_or_else(|| format!("truncated PT_NOTE name padding at offset {pos}"))?;
+        let desc_end = desc_start
+            .checked_add(descsz)
+            .ok_or_else(|| format!("PT_NOTE descriptor size overflow at {pos}"))?;
+        let desc = seg
+            .get(desc_start..desc_end)
+            .ok_or_else(|| format!("truncated PT_NOTE descriptor at offset {pos}"))?;
         if ntype == NT_GNU_PROPERTY_TYPE_0 && name == b"GNU\0" {
             check_gnu_properties(desc)?;
         }
@@ -355,8 +355,9 @@ fn check_note_segment(seg: &[u8], align: usize) -> Result<(), String> {
 /// Checks that a little-endian ELF64 `x86_64` binary does not declare a forbidden
 /// `GNU_PROPERTY_X86_ISA_1_NEEDED` level (`x86-64-v3` or `x86-64-v4`).
 ///
-/// Non-ELF, non-ELF64, non-LSB, non-`EM_X86_64` (e.g. macOS Mach-O or arm64 ELFs), and truncated
-/// headers/segments pass cleanly without panicking.
+/// Non-ELF, non-ELF64, non-LSB, and non-`EM_X86_64` (e.g. macOS Mach-O or arm64 ELFs) pass
+/// cleanly without panicking. Truncated or malformed `EM_X86_64` program headers or
+/// `PT_NOTE`/`PT_GNU_PROPERTY` segments fail closed with `Err`.
 pub fn check_portable_x86_64_isa(bytes: &[u8]) -> Result<(), String> {
     if bytes.len() < 64
         || bytes[0..4] != ELF_MAGIC
@@ -371,48 +372,58 @@ pub fn check_portable_x86_64_isa(bytes: &[u8]) -> Result<(), String> {
     if e_machine != EM_X86_64 {
         return Ok(());
     }
-    let Some(phoff) = read_u64_le(bytes, 32).and_then(|v| usize::try_from(v).ok()) else {
-        return Ok(());
-    };
-    let Some(phentsize) = read_u16_le(bytes, 54).map(usize::from) else {
-        return Ok(());
-    };
-    let Some(phnum) = read_u16_le(bytes, 56).map(usize::from) else {
-        return Ok(());
-    };
-    if phentsize < 56 || phnum == 0 {
+    let phoff_raw = read_u64_le(bytes, 32).unwrap_or(0);
+    let phentsize = read_u16_le(bytes, 54).map(usize::from).unwrap_or(0);
+    let phnum = read_u16_le(bytes, 56).map(usize::from).unwrap_or(0);
+    if phoff_raw == 0 || phnum == 0 {
         return Ok(());
     }
+    if phentsize < 56 {
+        return Err(format!(
+            "malformed ELF64 x86_64 program header entry size ({phentsize} < 56)"
+        ));
+    }
+    let phoff = usize::try_from(phoff_raw)
+        .map_err(|_| format!("ELF64 x86_64 e_phoff ({phoff_raw}) overflows usize"))?;
+    let _ph_table_end = phnum
+        .checked_mul(phentsize)
+        .and_then(|sz| phoff.checked_add(sz))
+        .filter(|&end| end <= bytes.len())
+        .ok_or_else(|| {
+            format!(
+                "truncated ELF64 x86_64 program header table (phoff={phoff}, phnum={phnum}, \
+                 phentsize={phentsize}, len={})",
+                bytes.len()
+            )
+        })?;
     for i in 0..phnum {
-        let Some(off) = i.checked_mul(phentsize).and_then(|d| phoff.checked_add(d)) else {
-            break;
-        };
-        let Some(ph) = bytes.get(off..).and_then(|s| s.get(..56)) else {
-            break;
-        };
-        let Some(p_type) = read_u32_le(ph, 0) else {
-            break;
-        };
+        let off = phoff + i * phentsize;
+        let ph = &bytes[off..off + 56];
+        let p_type = read_u32_le(ph, 0).unwrap_or(0);
         if p_type != PT_NOTE && p_type != PT_GNU_PROPERTY {
             continue;
         }
-        let Some(p_offset) = read_u64_le(ph, 8).and_then(|v| usize::try_from(v).ok()) else {
-            continue;
-        };
-        let Some(p_filesz) = read_u64_le(ph, 32).and_then(|v| usize::try_from(v).ok()) else {
-            continue;
-        };
-        let Some(p_align) = read_u64_le(ph, 48) else {
-            continue;
-        };
-        let Some(seg_end) = p_offset.checked_add(p_filesz) else {
-            continue;
-        };
-        let Some(seg) = bytes.get(p_offset..seg_end) else {
-            continue;
-        };
+        let p_offset_raw = read_u64_le(ph, 8).unwrap_or(0);
+        let p_filesz_raw = read_u64_le(ph, 32).unwrap_or(0);
+        let p_align = read_u64_le(ph, 48).unwrap_or(4);
+        let p_offset = usize::try_from(p_offset_raw).map_err(|_| {
+            format!("ELF64 note segment[{i}] offset ({p_offset_raw}) overflows usize")
+        })?;
+        let p_filesz = usize::try_from(p_filesz_raw).map_err(|_| {
+            format!("ELF64 note segment[{i}] size ({p_filesz_raw}) overflows usize")
+        })?;
+        let seg_end = p_offset
+            .checked_add(p_filesz)
+            .filter(|&end| end <= bytes.len())
+            .ok_or_else(|| {
+                format!(
+                    "truncated ELF64 x86_64 note segment[{i}] (offset={p_offset}, \
+                     size={p_filesz}, len={})",
+                    bytes.len()
+                )
+            })?;
         let align = if p_align == 8 { 8 } else { 4 };
-        check_note_segment(seg, align)?;
+        check_note_segment(&bytes[p_offset..seg_end], align)?;
     }
     Ok(())
 }
@@ -455,10 +466,11 @@ fn on_path(program: &str) -> bool {
 /// builds override host `Wild`/`ld.bfd` settings with `ld.lld`.
 ///
 /// Cargo appends `CARGO_TARGET_<TRIPLE>_RUSTFLAGS` after `~/.cargo/config.toml`'s
-/// `[target.<triple>].rustflags`, so `--ld-path=<ld.lld>` overrides an earlier
-/// `--ld-path=/usr/bin/wild` without duplicating `--jobs-frontend=8`. Passing `-C linker=clang`
-/// alongside `--ld-path` when `clang` is present also works on hosts whose default linker is `gcc`
-/// (which rejects `--ld-path=`); without `clang`, `-C link-arg=-fuse-ld=lld` is used for `gcc`.
+/// `[target.<triple>].rustflags`, so `-C linker=clang -C link-arg=--ld-path=<ld.lld>` overrides
+/// an earlier `--ld-path=/usr/bin/wild` without duplicating `--jobs-frontend=8` and also works on
+/// gcc-default hosts. On gcc-only hosts where `clang` is not on `PATH`, `-C link-arg=-fuse-ld=lld`
+/// selects LLD through `gcc` (clang's `--ld-path=` outranks `-fuse-ld=`, and `read_back` fails
+/// closed if any host-configured non-LLD linker still emits a v3/v4 ISA note).
 fn portable_x86_64_lld_rustflags(
     existing: Option<&str>,
     ld_lld: Option<&Path>,
@@ -486,6 +498,17 @@ fn apply_portable_linux_x86_64_lld(cmd: &mut Command) {
     if let Some(flags) =
         portable_x86_64_lld_rustflags(existing.as_deref(), ld_lld.as_deref(), has_clang)
     {
+        if let Some(lld) = &ld_lld {
+            let driver = if has_clang {
+                "clang"
+            } else {
+                "cc -fuse-ld=lld"
+            };
+            eprintln!(
+                "xtask: portable Linux x86_64 link via {driver} ({})",
+                lld.display()
+            );
+        }
         cmd.env(X86_64_LINUX_RUSTFLAGS_ENV, flags);
     }
 }
@@ -684,11 +707,7 @@ mod tests {
         );
     }
 
-    fn build_synthetic_elf64(
-        e_machine: u16,
-        p_align: u64,
-        notes: &[(&[u8], u32, Vec<u8>)],
-    ) -> Vec<u8> {
+    fn encode_note_segment(p_align: u64, notes: &[(&[u8], u32, Vec<u8>)]) -> Vec<u8> {
         let align = if p_align == 8 { 8usize } else { 4usize };
         let mut seg = Vec::new();
         for (name, ntype, desc) in notes {
@@ -704,12 +723,15 @@ mod tests {
                 seg.push(0);
             }
         }
+        seg
+    }
 
+    fn build_synthetic_elf64_segments(e_machine: u16, segments: &[(u32, u64, Vec<u8>)]) -> Vec<u8> {
         let ehdr_len = 64usize;
         let phdr_len = 56usize;
-        let note_offset = align_up(ehdr_len + phdr_len, 8).unwrap();
+        let ph_table_end = align_up(ehdr_len + phdr_len * segments.len(), 8).unwrap();
 
-        let mut elf = vec![0u8; note_offset];
+        let mut elf = vec![0u8; ph_table_end];
         elf[0..4].copy_from_slice(&ELF_MAGIC);
         elf[4] = ELFCLASS64;
         elf[5] = ELFDATA2LSB;
@@ -720,18 +742,33 @@ mod tests {
         elf[32..40].copy_from_slice(&(ehdr_len as u64).to_le_bytes()); // e_phoff
         elf[52..54].copy_from_slice(&(ehdr_len as u16).to_le_bytes()); // e_ehsize
         elf[54..56].copy_from_slice(&(phdr_len as u16).to_le_bytes()); // e_phentsize
-        elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        elf[56..58].copy_from_slice(&(segments.len() as u16).to_le_bytes()); // e_phnum
 
-        let ph = &mut elf[ehdr_len..ehdr_len + phdr_len];
-        ph[0..4].copy_from_slice(&PT_NOTE.to_le_bytes());
-        ph[4..8].copy_from_slice(&4u32.to_le_bytes()); // PF_R
-        ph[8..16].copy_from_slice(&(note_offset as u64).to_le_bytes());
-        ph[32..40].copy_from_slice(&(seg.len() as u64).to_le_bytes());
-        ph[40..48].copy_from_slice(&(seg.len() as u64).to_le_bytes());
-        ph[48..56].copy_from_slice(&p_align.to_le_bytes());
-
-        elf.extend_from_slice(&seg);
+        for (i, (p_type, p_align, payload)) in segments.iter().enumerate() {
+            while elf.len() % 8 != 0 {
+                elf.push(0);
+            }
+            let seg_offset = elf.len();
+            elf.extend_from_slice(payload);
+            let ph_off = ehdr_len + i * phdr_len;
+            let ph = &mut elf[ph_off..ph_off + phdr_len];
+            ph[0..4].copy_from_slice(&p_type.to_le_bytes());
+            ph[4..8].copy_from_slice(&4u32.to_le_bytes()); // PF_R
+            ph[8..16].copy_from_slice(&(seg_offset as u64).to_le_bytes());
+            ph[32..40].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+            ph[40..48].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+            ph[48..56].copy_from_slice(&p_align.to_le_bytes());
+        }
         elf
+    }
+
+    fn build_synthetic_elf64(
+        e_machine: u16,
+        p_align: u64,
+        notes: &[(&[u8], u32, Vec<u8>)],
+    ) -> Vec<u8> {
+        let seg = encode_note_segment(p_align, notes);
+        build_synthetic_elf64_segments(e_machine, &[(PT_NOTE, p_align, seg)])
     }
 
     fn gnu_property_desc(props: &[(u32, &[u8])]) -> Vec<u8> {
@@ -842,7 +879,10 @@ mod tests {
             let _ = check_portable_x86_64_isa(&v4[..len]);
         }
 
-        // Adversarial huge offsets / sizes must not overflow or panic.
+        // Truncating inside a PT_NOTE segment fails closed rather than silently passing.
+        assert!(check_portable_x86_64_isa(&v4[..v4.len() - 4]).is_err());
+
+        // Adversarial huge offsets / sizes must not overflow or panic, and must fail closed.
         let mut bogus = vec![0u8; 128];
         bogus[0..4].copy_from_slice(&ELF_MAGIC);
         bogus[4] = ELFCLASS64;
@@ -851,7 +891,127 @@ mod tests {
         bogus[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
         bogus[54..56].copy_from_slice(&56u16.to_le_bytes());
         bogus[56..58].copy_from_slice(&u16::MAX.to_le_bytes());
-        check_portable_x86_64_isa(&bogus).unwrap();
+        assert!(check_portable_x86_64_isa(&bogus).is_err());
+    }
+
+    #[test]
+    fn elf_isa_guard_exercises_alignment_multi_note_multi_prop_multi_phdr_and_gnu_property() {
+        let v4_desc = gnu_property_desc(&[(GNU_PROPERTY_X86_ISA_1_NEEDED, &0x8u32.to_le_bytes())]);
+
+        // 1. 20-byte build-id ahead of v4 property in p_align=4 and p_align=8 segments:
+        //    kills hardcoded align=8, hardcoded align=4, and stopping after the first note.
+        let align4_multi = build_synthetic_elf64(
+            EM_X86_64,
+            4,
+            &[
+                (b"GNU\0", 3, vec![0xaa; 20]),
+                (b"GNU\0", NT_GNU_PROPERTY_TYPE_0, v4_desc.clone()),
+            ],
+        );
+        assert!(
+            check_portable_x86_64_isa(&align4_multi)
+                .unwrap_err()
+                .contains("x86-64-v4")
+        );
+
+        let align8_multi = build_synthetic_elf64(
+            EM_X86_64,
+            8,
+            &[
+                (b"GNU\0", 3, vec![0xaa; 20]),
+                (b"GNU\0", NT_GNU_PROPERTY_TYPE_0, v4_desc.clone()),
+            ],
+        );
+        assert!(
+            check_portable_x86_64_isa(&align8_multi)
+                .unwrap_err()
+                .contains("x86-64-v4")
+        );
+
+        // 2. Preceding note with a 5-byte name (12+5=17 -> padded to 24 at align=8) and 4-byte
+        //    descriptor ahead of v4 note: kills dropping descriptor-start alignment.
+        let odd_name_align8 = build_synthetic_elf64(
+            EM_X86_64,
+            8,
+            &[
+                (b"TEST\0", 1, vec![0x11; 4]),
+                (b"GNU\0", NT_GNU_PROPERTY_TYPE_0, v4_desc.clone()),
+            ],
+        );
+        assert!(
+            check_portable_x86_64_isa(&odd_name_align8)
+                .unwrap_err()
+                .contains("x86-64-v4")
+        );
+
+        // 3. Forbidden ISA as the third property in a single note (after two 4-byte properties
+        //    padded to 8 bytes): kills stopping after the first property or 4-byte property pad.
+        let third_prop = build_synthetic_elf64(
+            EM_X86_64,
+            8,
+            &[(
+                b"GNU\0",
+                NT_GNU_PROPERTY_TYPE_0,
+                gnu_property_desc(&[
+                    (0xc000_0002, &0x3u32.to_le_bytes()),
+                    (0xc001_0002, &0x3u32.to_le_bytes()),
+                    (GNU_PROPERTY_X86_ISA_1_NEEDED, &0x8u32.to_le_bytes()),
+                ]),
+            )],
+        );
+        assert!(
+            check_portable_x86_64_isa(&third_prop)
+                .unwrap_err()
+                .contains("x86-64-v4")
+        );
+
+        // 4. Multi-segment ELF (PT_LOAD + ABI PT_NOTE + second PT_NOTE carrying v4):
+        //    kills reading only the first program header.
+        let multi_phdr = build_synthetic_elf64_segments(
+            EM_X86_64,
+            &[
+                (1 /* PT_LOAD */, 4096, vec![0u8; 16]),
+                (
+                    PT_NOTE,
+                    4,
+                    encode_note_segment(4, &[(b"GNU\0", 1, vec![0u8; 16])]),
+                ),
+                (
+                    PT_NOTE,
+                    8,
+                    encode_note_segment(8, &[(b"GNU\0", NT_GNU_PROPERTY_TYPE_0, v4_desc.clone())]),
+                ),
+            ],
+        );
+        assert!(
+            check_portable_x86_64_isa(&multi_phdr)
+                .unwrap_err()
+                .contains("x86-64-v4")
+        );
+
+        // 5. Forbidden ISA reachable ONLY via PT_GNU_PROPERTY (no PT_NOTE carries it):
+        //    kills ignoring PT_GNU_PROPERTY.
+        let gnu_prop_only = build_synthetic_elf64_segments(
+            EM_X86_64,
+            &[
+                (1 /* PT_LOAD */, 4096, vec![0u8; 16]),
+                (
+                    PT_GNU_PROPERTY,
+                    8,
+                    encode_note_segment(8, &[(b"GNU\0", NT_GNU_PROPERTY_TYPE_0, v4_desc.clone())]),
+                ),
+            ],
+        );
+        assert!(
+            check_portable_x86_64_isa(&gnu_prop_only)
+                .unwrap_err()
+                .contains("x86-64-v4")
+        );
+
+        // 6. Foreign note sharing ntype=NT_GNU_PROPERTY_TYPE_0 with name != b"GNU\0" must pass.
+        let foreign_note =
+            build_synthetic_elf64(EM_X86_64, 8, &[(b"FOO\0", NT_GNU_PROPERTY_TYPE_0, v4_desc)]);
+        check_portable_x86_64_isa(&foreign_note).unwrap();
     }
 
     #[test]
