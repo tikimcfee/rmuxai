@@ -4484,9 +4484,14 @@ async fn m5_oversized_stream_new_cancels_prior_outbound_uni_and_inbound_protocol
         .await
         .unwrap();
 
-    let got_in_rst = tokio::task::spawn_blocking(move || {
-        loop {
-            match read_data_frame(&mut app_std).unwrap() {
+    // Clone `app_std` (as in step 2) so the app end of `data_fd` stays open
+    // until after explicit cancellation; moving the sole handle into
+    // `spawn_blocking` drops it on the blocking thread as soon as the frame is
+    // read, racing EOF-driven pump exit against `ch_cancel_tx.send(true)`.
+    let got_in_rst = tokio::task::spawn_blocking({
+        let mut rd = app_std.try_clone().unwrap();
+        move || loop {
+            match read_data_frame(&mut rd).unwrap() {
                 DataFrame::PathTelemetry(_) => continue,
                 other => return other,
             }
@@ -4504,6 +4509,7 @@ async fn m5_oversized_stream_new_cancels_prior_outbound_uni_and_inbound_protocol
 
     ch_cancel_tx.send(true).unwrap();
     let _ = tokio::time::timeout(TEST_TIMEOUT, pump_task).await.unwrap();
+    drop(app_std);
     cli_ep.close(quinn::VarInt::from_u32(0), b"done");
     srv_ep.close(quinn::VarInt::from_u32(0), b"done");
 }
